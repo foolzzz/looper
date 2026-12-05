@@ -142,7 +142,8 @@ def test_the_seam_runs_docker_update_with_the_computed_cap(stored, notes, regist
     monkeypatch.setattr(tc, "_active_task_ids", active)
     asyncio.run(steward.handle(tc.Event.SEEN, "task-1"))
     expected = 16 * GIB - 2 * GIB - GIB
-    assert [c for c in docker.calls if c[0] == "update"] == [["update", "--memory", str(expected), "id-a"]]
+    assert [c for c in docker.calls if c[0] == "update"] == [
+        ["update", "--memory", str(expected), "--memory-swap", str(expected), "id-a"]]
     assert registry.rows[("task-1", "id-a")]["limit_outcome"] == "applied"
 
 
@@ -153,6 +154,122 @@ def test_a_failed_update_is_recorded_as_failed_not_applied(stored, notes, regist
     asyncio.run(steward.handle(tc.Event.SEEN, "task-1"))
     assert registry.rows[("task-1", "id-a")]["limit_outcome"] == "failed"
     assert any("Could not apply the memory cap" in n["summary"] for n in notes)
+
+
+# --- the usage guard: a running container is never capped below what it already uses ------------------------------
+
+# With the stand-in's 16 GiB machine and no other limited container, the computed cap is 13 GiB.
+DEFAULT_CAP = 16 * GIB - 2 * GIB - GIB
+
+
+class StatsRunner:
+    """Answers one scripted ``docker stats`` call, raw or human-readable, so the parser covers both daemon styles."""
+
+    def __init__(self, stdout="", *, fail=False, raise_exc=False):
+        self.calls = []
+        self._stdout = stdout
+        self._fail = fail
+        self._raise = raise_exc
+
+    async def __call__(self, argv):
+        self.calls.append(list(argv))
+        if self._raise:
+            raise tc.DockerUnavailable("no daemon")
+        return tc.RunResult(1 if self._fail else 0, self._stdout)
+
+
+def test_container_memory_usage_parses_the_stats_line_raw_and_human_readable():
+    raw = StatsRunner("4026531840 / 17179869184\n")
+    assert asyncio.run(tc.container_memory_usage(raw, "id-a")) == 4026531840
+    assert raw.calls == [["stats", "--no-stream", "--format", "{{.MemUsage}}", "id-a"]]
+    human = StatsRunner("3.75GiB / 16GiB\n")
+    assert asyncio.run(tc.container_memory_usage(human, "id-a")) == int(3.75 * GIB)
+
+
+@pytest.mark.parametrize("stdout, fail, raise_exc", [
+    ("", False, False), ("nonsense / 16GiB\n", False, False), ("", True, False), ("", False, True)])
+def test_container_memory_usage_is_none_when_it_cannot_be_read(stdout, fail, raise_exc):
+    runner = StatsRunner(stdout, fail=fail, raise_exc=raise_exc)
+    if raise_exc:
+        with pytest.raises(tc.DockerUnavailable):
+            asyncio.run(tc.container_memory_usage(runner, "id-a"))
+    else:
+        assert asyncio.run(tc.container_memory_usage(runner, "id-a")) is None
+
+
+def _register_with_usage(docker, clock, monkeypatch):
+    steward = make_steward(docker, clock, monkeypatch, status="running")
+
+    async def active():
+        return ["task-1"]
+
+    monkeypatch.setattr(tc, "_active_task_ids", active)
+    asyncio.run(steward.handle(tc.Event.SEEN, "task-1"))
+    return steward
+
+
+def test_a_container_below_ninety_percent_usage_is_capped_and_swap_is_pinned_to_the_cap(
+        stored, notes, registry, clock, monkeypatch):
+    switch_on(stored)
+    usage = DEFAULT_CAP * 899 // 1000  # 89.9 % of the cap
+    docker = FakeDocker([view("a")], mem_usage={"id-a": usage})
+    _register_with_usage(docker, clock, monkeypatch)
+    assert [c for c in docker.calls if c[0] == "stats"] == [
+        ["stats", "--no-stream", "--format", "{{.MemUsage}}", "id-a"]]
+    # --memory-swap equals --memory: with Docker's default the container could use twice the cap through swap
+    assert [c for c in docker.calls if c[0] == "update"] == [
+        ["update", "--memory", str(DEFAULT_CAP), "--memory-swap", str(DEFAULT_CAP), "id-a"]]
+    row = registry.rows[("task-1", "id-a")]
+    assert row["limit_outcome"] == "applied" and row["limit_detail"] is None
+
+
+def test_usage_just_below_the_boundary_is_capped_but_exactly_ninety_percent_is_not(
+        stored, notes, registry, clock, monkeypatch):
+    switch_on(stored)
+    threshold = (DEFAULT_CAP * 90 + 99) // 100  # smallest usage with usage * 100 >= cap * 90
+    below = FakeDocker([view("a")], mem_usage={"id-a": threshold - 1})
+    _register_with_usage(below, clock, monkeypatch)
+    assert [c for c in below.calls if c[0] == "update"] and registry.rows[("task-1", "id-a")]["limit_outcome"] == "applied"
+
+    at = FakeDocker([view("a")], mem_usage={"id-a": threshold})
+    registry.rows.clear()
+    _register_with_usage(at, clock, monkeypatch)
+    assert [c for c in at.calls if c[0] == "update"] == []
+    row = registry.rows[("task-1", "id-a")]
+    assert row["limit_outcome"] == "skipped-over-usage"
+    assert row["limit_detail"] == {"cap_bytes": DEFAULT_CAP, "usage_bytes": threshold}
+
+
+@pytest.mark.parametrize("num, den", [(90, 100), (95, 100), (100, 100), (120, 100)])
+def test_a_container_at_or_above_ninety_percent_is_never_capped(stored, notes, registry, clock, monkeypatch,
+                                                                 num, den):
+    switch_on(stored)
+    usage = (DEFAULT_CAP * num + den - 1) // den  # ceil: the 90 % case lands exactly on the skip boundary
+    docker = FakeDocker([view("a")], mem_usage={"id-a": usage})
+    _register_with_usage(docker, clock, monkeypatch)
+    assert [c for c in docker.calls if c[0] == "update"] == []  # the workload keeps running, uncapped
+    assert any(c[0] == "stats" for c in docker.calls)
+    row = registry.rows[("task-1", "id-a")]
+    assert row["limit_outcome"] == "skipped-over-usage"
+    assert row["limit_detail"] == {"cap_bytes": DEFAULT_CAP, "usage_bytes": usage}
+    note = next(n["summary"] for n in notes if "memory cap" in n["summary"])
+    assert "90%" in note and str(usage) in note and str(DEFAULT_CAP) in note and "a" in note
+
+
+@pytest.mark.parametrize("how", ["exits", "raises"])
+def test_an_unreadable_usage_is_never_capped_and_recorded_as_unknown_usage(
+        stored, notes, registry, clock, monkeypatch, how):
+    switch_on(stored)
+    if how == "exits":
+        docker = FakeDocker([view("a")], stats_fail={"id-a"})
+    else:
+        docker = FakeDocker([view("a")], stats_raise={"id-a"})
+    _register_with_usage(docker, clock, monkeypatch)
+    assert [c for c in docker.calls if c[0] == "update"] == []
+    row = registry.rows[("task-1", "id-a")]
+    assert row["limit_outcome"] == "unknown-usage"
+    assert row["limit_detail"] == {"cap_bytes": DEFAULT_CAP, "usage_bytes": None}
+    assert any("memory usage could not be read" in n["summary"] for n in notes)
 
 
 # --- the cleanup age and the terminal-task gate ------------------------------------------------------------------

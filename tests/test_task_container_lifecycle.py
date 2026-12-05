@@ -239,7 +239,8 @@ def test_polling_registers_the_containers_of_running_tasks_only(stored, notes, r
     assert registry.states("task-1") == {"id-a": "running"} and registry.states("task-2") == {}
     # Only the running task's newly registered container is capped, once; the stopped task is never touched.
     expected = 16 * 1024 ** 3 - 2 * 1024 ** 3 - 1024 ** 3
-    assert [c for c in docker.calls if c[0] == "update"] == [["update", "--memory", str(expected), "id-a"]]
+    assert [c for c in docker.calls if c[0] == "update"] == [
+        ["update", "--memory", str(expected), "--memory-swap", str(expected), "id-a"]]
     assert registry.rows[("task-1", "id-a")]["limit_outcome"] == "applied"
     asyncio.run(steward.handle(tc.Event.SEEN, None))  # a second look applies nothing again
     assert len([c for c in docker.calls if c[0] == "update"]) == 1
@@ -261,7 +262,8 @@ def test_a_new_container_is_capped_once_through_the_update_seam(stored, notes, r
     monkeypatch.setattr(tc, "_active_task_ids", active)
     asyncio.run(steward.handle(tc.Event.SEEN, None))
     expected = 16 * 1024 ** 3 - 2 * 1024 ** 3 - 1024 ** 3  # total minus the DB reserve and headroom
-    assert [c for c in docker.calls if c[0] == "update"] == [["update", "--memory", str(expected), "id-a"]]
+    assert [c for c in docker.calls if c[0] == "update"] == [
+        ["update", "--memory", str(expected), "--memory-swap", str(expected), "id-a"]]
     assert docker.memory_limits == {"id-a": expected}
     assert registry.rows[("task-1", "id-a")]["limit_outcome"] == "applied"
     assert any("memory cap" in n["summary"] for n in notes)

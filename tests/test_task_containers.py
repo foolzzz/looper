@@ -40,7 +40,8 @@ class FakeDocker:
     """A stand-in Docker client: ``ps`` lists ``containers``; pause, unpause, stop and rm change them."""
 
     def __init__(self, containers=(), *, down=False, fail=(), raise_on=(), delay=0.0, slow=None, hang=(),
-                 mem_total=str(16 * 1024 ** 3), info_fail=False, update_fail=(), limits=None):
+                 mem_total=str(16 * 1024 ** 3), info_fail=False, update_fail=(), limits=None,
+                 mem_usage=None, stats_fail=(), stats_raise=()):
         self.containers = {c.id: c for c in containers}
         self.calls = []
         self.down = down
@@ -54,6 +55,9 @@ class FakeDocker:
         self.info_fail = info_fail  # `docker info` exits non-zero
         self.update_fail = set(update_fail)  # container ids whose `docker update` exits non-zero
         self.memory_limits = dict(limits or {})  # container id -> bytes, as `docker inspect` would report
+        self.mem_usage = dict(mem_usage or {})  # container id -> used bytes, as `docker stats` would report
+        self.stats_fail = set(stats_fail)  # container ids whose `docker stats` exits non-zero
+        self.stats_raise = set(stats_raise)  # container ids whose `docker stats` loses the daemon
 
     async def __call__(self, argv):
         self.calls.append(list(argv))
@@ -77,6 +81,14 @@ class FakeDocker:
         if verb == "inspect":
             ids = argv[1:argv.index("--format")]
             return tc.RunResult(0, "\n".join(str(self.memory_limits.get(cid, 0)) for cid in ids))
+        if verb == "stats":
+            cid = argv[-1]
+            if cid in self.stats_raise:
+                raise tc.DockerUnavailable("the daemon went away")
+            if cid in self.stats_fail:
+                return tc.RunResult(1)
+            # A live container always uses some memory; 1 MiB is the stand-in's low-usage default.
+            return tc.RunResult(0, f"{self.mem_usage.get(cid, 1024 ** 2)} / {self.mem_total}\n")
         if verb == "update":
             cid = argv[-1]
             if cid in self.update_fail:
@@ -132,10 +144,13 @@ class FakeRegistry:
             "paused_at": None if state == "running" else ((old["paused_at"] if was_paused else now) if paused
                                                           else (old or {}).get("paused_at")),
             "stopped_at": ((old["stopped_at"] if was_stopped else now) if stopped else None),
-            "limit_outcome": (old or {}).get("limit_outcome")}
+            "limit_outcome": (old or {}).get("limit_outcome"),
+            "limit_detail": (old or {}).get("limit_detail")}
 
-    async def set_limit_outcome(self, task_id, container_id, outcome, *, pool=None):
-        self.rows[(task_id, container_id)]["limit_outcome"] = outcome
+    async def set_limit_outcome(self, task_id, container_id, outcome, *, detail=None, pool=None):
+        row = self.rows[(task_id, container_id)]
+        row["limit_outcome"] = outcome
+        row["limit_detail"] = detail
 
     async def forget(self, task_id, container_ids=None, *, pool=None):
         for key in [k for k in self.rows if k[0] == task_id and (container_ids is None or k[1] in container_ids)]:

@@ -311,3 +311,30 @@ def test_the_migration_imports_paused_ids_and_keeps_a_key_it_cannot_read(monkeyp
 
     run_db(run, monkeypatch, timeout=30)
     assert caplog.text.count("could not be read") >= 2
+
+
+def test_the_limit_detail_migration_adds_a_nullable_jsonb_column_and_set_limit_outcome_fills_it(monkeypatch):
+    from looper.db.migrations import task_containers_limit_detail as migration
+
+    async def run(pool):
+        async with pool.acquire() as conn:
+            await conn.execute("ALTER TABLE task_containers DROP COLUMN IF EXISTS limit_detail")
+            await conn.execute("DELETE FROM schema_migrations WHERE name = $1", migration.name)
+            assert await migration.pending(conn)
+            assert await migration.apply(conn, sql=None, state=None) is True
+            assert await migration.apply(conn, sql=None, state=None) is False  # once
+            nullable = await conn.fetchval(
+                "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'task_containers' "
+                "AND column_name = 'limit_detail'")
+            assert nullable == "YES"
+        await registry.register("t", "c", ownership="strong", state="running", pool=pool)
+        detail = {"cap_bytes": 13 * 1024 ** 3, "usage_bytes": 12 * 1024 ** 3}
+        await registry.set_limit_outcome("t", "c", "skipped-over-usage", detail=detail, pool=pool)
+        row = (await registry.list_for_task("t", pool=pool))[0]
+        assert row["limit_outcome"] == "skipped-over-usage" and row["limit_detail"] == detail
+        # an outcome without detail clears the JSONB instead of leaving stale numbers behind
+        await registry.set_limit_outcome("t", "c", "applied", pool=pool)
+        row = (await registry.list_for_task("t", pool=pool))[0]
+        assert row["limit_outcome"] == "applied" and row["limit_detail"] is None
+
+    run_db(run, monkeypatch, timeout=30)

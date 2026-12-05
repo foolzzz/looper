@@ -10,7 +10,10 @@ A newly registered container also gets a default memory cap, applied through ``d
 registration: the Docker machine's total memory minus a reserve for the live database, headroom and the limits of
 the other long-running containers, floored at 512 MiB. A project may set an explicit byte limit or disable the cap
 (``none``). When the machine's total memory cannot be read no cap is guessed: the outcome is recorded as a typed
-warning on the container's registry row.
+warning on the container's registry row. Before the limit is applied the container's current usage is read
+(read-only ``docker stats``): a container already using 90 % of the planned cap or more is left uncapped, because on
+cgroup v2 lowering the limit below current usage can OOM-kill the running workload, and an unreadable usage is
+treated the same way.
 
 Ownership comes only from what Docker records about a container (its compose working directory and its one-off
 flag), never from a label an agent could set:
@@ -61,6 +64,9 @@ DEFAULT_DB_RESERVE_BYTES = 2 * 1024 ** 3  # memory guaranteed to the live databa
 DEFAULT_HEADROOM_BYTES = 1024 ** 3  # everything else on the machine that is not a limited container
 MIN_CAP_BYTES = 512 * 1024 ** 2
 MAX_CAP_BYTES = 2 ** 54
+# A cap is applied only while the container's current usage stays below this share of it: at or above the line the
+# limit could sit below what the workload already uses, which cgroup v2 may answer with an OOM kill.
+USAGE_GUARD_PERCENT = 90
 DOCKER_TIMEOUT_SEC = 15.0
 EVENT_DEADLINE_SEC = 20.0  # reading the container list for one event
 POLL_SECONDS = 30.0
@@ -77,6 +83,9 @@ _SEP = "\t"
 _LIST_FORMAT = _SEP.join(("{{.ID}}", "{{.Names}}", "{{.State}}", f'{{{{.Label "{_PROJECT_LABEL}"}}}}',
                           f'{{{{.Label "{_WORKING_DIR_LABEL}"}}}}', f'{{{{.Label "{_ONEOFF_LABEL}"}}}}'))
 _DELETED_STATUS = "deleted"
+# ``docker stats`` is read-only and served by the daemon from the container's cgroup, so the same call works on a
+# native Linux daemon and on Docker Desktop (whose VM cgroup filesystem is not reachable from the host).
+_STATS_USAGE_FORMAT = "{{.MemUsage}}"
 
 # A task in one of these states runs no more: only its stopped containers may be removed by the age-based cleanup.
 TERMINAL_STATUSES = frozenset(("completed", "failed", "cancelled"))
@@ -123,6 +132,8 @@ class LimitOutcome(StrEnum):
     APPLIED = "applied"  # a ``docker update --memory`` succeeded
     NO_CAP = "no-cap"  # the project explicitly runs the container without a cap
     UNKNOWN_TOTAL = "unknown-total"  # the machine's total memory could not be read: nothing was guessed
+    SKIPPED_OVER_USAGE = "skipped-over-usage"  # current usage is at/above 90 % of the cap: capping could OOM-kill it
+    UNKNOWN_USAGE = "unknown-usage"  # current usage could not be read: a limit below an unknown usage is never set
     FAILED = "failed"  # the update call failed or did not answer in time
 
 
@@ -300,6 +311,20 @@ async def docker_total_memory(runner: Runner) -> int | None:
     if result.returncode != 0:
         raise DockerUnavailable(f"docker info exited {result.returncode}")
     return parse_bytes(result.stdout)
+
+
+async def container_memory_usage(runner: Runner, container_id: str) -> int | None:
+    """The container's current memory usage in bytes, read without touching it. The stats line is
+    ``"<used> / <limit>"`` in raw bytes or a human-readable form (``1.5GiB / 16GiB``); only the used side is parsed.
+    None when the call fails or its output cannot be parsed; a dead or timed-out client raises DockerUnavailable."""
+    try:
+        result = await runner(["stats", "--no-stream", "--format", _STATS_USAGE_FORMAT, container_id])
+    except (OSError, asyncio.TimeoutError) as exc:
+        raise DockerUnavailable(str(exc)) from None
+    if result.returncode != 0:
+        return None
+    used = result.stdout.split(" / ", 1)[0]
+    return parse_bytes(used)
 
 
 async def other_limited_memory(runner: Runner, views: Sequence[ContainerView], *,
@@ -484,7 +509,8 @@ class Outcome:
     stopped: list[ContainerView] = field(default_factory=list)
     removed: list[ContainerView] = field(default_factory=list)
     capped: list[tuple[ContainerView, int]] = field(default_factory=list)
-    cap_warnings: list[tuple[ContainerView, LimitOutcome]] = field(default_factory=list)
+    # (view, outcome, detail): detail carries cap_bytes/usage_bytes for the usage-guard outcomes, else is empty
+    cap_warnings: list[tuple[ContainerView, LimitOutcome, dict[str, int | None]]] = field(default_factory=list)
     failed: list[tuple[Action, ContainerView]] = field(default_factory=list)
     weak: list[ContainerView] = field(default_factory=list)
     unknown: list[tuple[Action, ContainerView]] = field(default_factory=list)  # the call went out, no answer in time
@@ -517,10 +543,19 @@ async def _notes(task_id: str, event: Event, out: Outcome) -> None:
                     out.removed)
     for view, cap in out.capped:
         await _note(task_id, f"Applied a memory cap of {cap} bytes to container {view.name}.", [view])
-    for view, outcome in out.cap_warnings:
+    for view, outcome, detail in out.cap_warnings:
         if outcome is LimitOutcome.UNKNOWN_TOTAL:
             await _note(task_id, f"Container {view.name} runs without a memory cap because the Docker machine's "
                                  "total memory could not be read. No value was guessed.", [view])
+        elif outcome is LimitOutcome.SKIPPED_OVER_USAGE:
+            await _note(task_id, f"Container {view.name} was left without a memory cap: it already uses "
+                                 f"{detail['usage_bytes']} bytes, at least {USAGE_GUARD_PERCENT}% of the planned "
+                                 f"{detail['cap_bytes']}-byte cap, so applying it could OOM-kill its running "
+                                 "workload. It keeps running uncapped.", [view])
+        elif outcome is LimitOutcome.UNKNOWN_USAGE:
+            await _note(task_id, f"Container {view.name} runs without a memory cap because its current memory "
+                                 f"usage could not be read; the planned {detail['cap_bytes']}-byte cap is never "
+                                 "applied below an unknown usage.", [view])
         elif outcome is LimitOutcome.FAILED:
             await _note(task_id, f"Could not apply the memory cap to container {view.name}. It keeps running "
                                  "without the cap.", [view])
@@ -808,11 +843,27 @@ class Steward:
         if outcome is LimitOutcome.APPLIED and cap is not None:
             await self._update_memory(task_id, view, cap, out)
             return
-        out.cap_warnings.append((view, outcome))
+        out.cap_warnings.append((view, outcome, {}))
         await db_task_containers.set_limit_outcome(task_id, view.id, outcome.value)
 
     async def _update_memory(self, task_id: str, view: ContainerView, cap: int, out: Outcome) -> None:
-        argv = ["update", "--memory", str(cap), view.id]
+        # Never lower a limit under what the container already uses: on cgroup v2 that can OOM-kill the workload.
+        # The read is read-only and goes through the daemon, so it works on Docker Desktop as well as native Linux.
+        try:
+            usage = await container_memory_usage(self.runner, view.id)
+        except (DockerUnavailable, OSError, asyncio.TimeoutError):
+            logger.warning("task %s: could not read container %s's current memory usage", task_id, view.name,
+                           exc_info=True)
+            usage = None
+        if usage is None:
+            await self._skip_for_usage(task_id, view, cap, None, LimitOutcome.UNKNOWN_USAGE, out)
+            return
+        if usage * 100 >= cap * USAGE_GUARD_PERCENT:
+            await self._skip_for_usage(task_id, view, cap, usage, LimitOutcome.SKIPPED_OVER_USAGE, out)
+            return
+        # Pin --memory-swap to the same value: Docker otherwise defaults memory-swap to twice the memory limit, so
+        # the container could keep allocating up to two caps through swap and the cap would not mean what it says.
+        argv = ["update", "--memory", str(cap), "--memory-swap", str(cap), view.id]
         try:
             async with asyncio.timeout(call_deadline(argv)):
                 ok = (await self.runner(argv)).returncode == 0
@@ -828,8 +879,15 @@ class Steward:
         if ok:
             out.capped.append((view, cap))
         else:
-            out.cap_warnings.append((view, outcome))
+            out.cap_warnings.append((view, outcome, {}))
         await db_task_containers.set_limit_outcome(task_id, view.id, outcome.value)
+
+    async def _skip_for_usage(self, task_id: str, view: ContainerView, cap: int, usage: int | None,
+                              outcome: LimitOutcome, out: Outcome) -> None:
+        """No ``docker update`` is made: the registry row and the task activity record why, with the numbers."""
+        detail = {"cap_bytes": cap, "usage_bytes": usage}
+        out.cap_warnings.append((view, outcome, detail))
+        await db_task_containers.set_limit_outcome(task_id, view.id, outcome.value, detail=detail)
 
 
 async def _paused_rows(task_id: str) -> list[dict]:
