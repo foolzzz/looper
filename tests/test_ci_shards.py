@@ -1050,3 +1050,135 @@ def test_ignore_collect_skips_foreign_files_but_keeps_split_files(tmp_path: Path
             assert conftest.pytest_ignore_collect(tmp_path / path, config) is (not expected)
         # Paths the plan does not mention (helpers, conftest modules) are never blocked.
         assert conftest.pytest_ignore_collect(tmp_path / "tests" / "conftest.py", config) is None
+
+
+# ---------------------------------------------------------------------------
+# Real collection: against the repository's actual test tree, the collection
+# time plan an xdist controller hands its workers must assign every node id to
+# the same shard as the old collect-everything-then-deselect path. xdist skips
+# itself under --collect-only, so a driver plugin adopts the controller's plan
+# the way pytest_configure_node ships it to a worker; the same ignore_collect
+# and collection_modifyitems hooks then run over the real ~1500 test files.
+# ---------------------------------------------------------------------------
+
+_REAL_TREE_RECORDER = """
+import json, os
+from pathlib import Path
+
+def pytest_collection_finish(session):
+    Path(os.environ['COLLECTION_IDS']).write_text(
+        json.dumps([item.nodeid for item in session.items]))
+"""
+
+_REAL_TREE_DRIVER = """
+from pathlib import Path
+
+import pytest
+
+
+def _loaded_conftest(config):
+    # pytest imports tests/conftest.py as its own plugin instance. Importing the
+    # module by name here builds a second instance with different StashKey objects,
+    # so a plan written through it is invisible to the hooks that actually run.
+    # Take the registered plugin instead, whose keys and hooks are the live ones.
+    target = (config.rootpath / "tests" / "conftest.py").resolve()
+    for _name, plugin in config.pluginmanager.list_name_plugin():
+        if Path(getattr(plugin, "__file__", "")).resolve() == target:
+            return plugin
+    raise pytest.UsageError("the tests/conftest.py plugin is not registered")
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_configure(config):
+    # xdist is inactive under --collect-only; adopt the plan the controller would
+    # ship to a worker so the collection-time hooks run against the real tree.
+    conftest = _loaded_conftest(config)
+    if conftest._TEST_SHARD not in config.stash:
+        return
+    conftest._adopt_shard_plan(config, conftest._build_shard_plan(config))
+"""
+
+
+def _write_real_tree_plugins(directory: Path) -> Path:
+    plugin_dir = directory / "real_tree_plugins"
+    plugin_dir.mkdir()
+    (plugin_dir / "real_tree_collection_ids.py").write_text(_REAL_TREE_RECORDER, encoding="utf-8")
+    (plugin_dir / "real_tree_shard_driver.py").write_text(_REAL_TREE_DRIVER, encoding="utf-8")
+    return plugin_dir
+
+
+def _collect_real_tree(plugin_dir: Path, output: Path, shard: str | None) -> list[str]:
+    """One collect-only subprocess over the real tests dir.
+
+    With a shard, the driver adopts the controller's plan and the collection-time
+    ignore/deselect hooks decide the items; without one, the full tree is collected.
+    """
+    env = os.environ.copy()
+    # Collection needs no database, even when this test runs inside a CI worker.
+    for key in ("LOOPER_TEST_DATABASE_URL", "LOOPER_TEST_SHARD", "LOOPER_TEST_SHARD_BY",
+                "PYTEST_ADDOPTS"):
+        env.pop(key, None)
+    if shard is not None:
+        env["LOOPER_TEST_SHARD"] = shard
+    output.unlink(missing_ok=True)
+    env["COLLECTION_IDS"] = str(output)
+    env["PYTHONPATH"] = os.pathsep.join([str(plugin_dir), env.get("PYTHONPATH", "")])
+    plugins = ["real_tree_collection_ids"]
+    if shard is not None:
+        plugins.append("real_tree_shard_driver")
+    args = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-m", PR_MARKERS,
+            "-p", "no:cacheprovider"]
+    for plugin in plugins:
+        args += ["-p", plugin]
+    result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+def _post_collection_node_shards(baseline: list[str], total: int) -> dict[str, int]:
+    """The per-node assignment the non-xdist path makes in pytest_collection_modifyitems."""
+    file_counts = Counter(node.split("::", 1)[0] for node in baseline)
+    durations = json.loads((ROOT / "tests/shard_durations.json").read_text(encoding="utf-8"))
+    per_test_path = ROOT / "tests/shard_test_durations.json"
+    test_durations = (
+        json.loads(per_test_path.read_text(encoding="utf-8")) if per_test_path.is_file() else {}
+    )
+    nodes: dict[str, list[str]] = {}
+    for node in baseline:
+        nodes.setdefault(node.split("::", 1)[0], []).append(node)
+    assigned = conftest._assign_shard_units(
+        dict(file_counts), durations, total, nodes=nodes, test_durations=test_durations)
+    spans = conftest._file_spans(
+        dict(file_counts), durations, nodes=nodes, test_durations=test_durations)
+    seen: Counter[str] = Counter()
+    node_shard: dict[str, int] = {}
+    for node in baseline:
+        path = node.split("::", 1)[0]
+        index = seen[path]
+        seen[path] += 1
+        chunk = next(number for number, (start, end) in enumerate(spans[path])
+                     if start <= index < end)
+        node_shard[node] = assigned[(path, chunk)]
+    return node_shard
+
+
+@pytest.mark.parametrize("total", [4, 8])  # pool runs split by 4, hosted runs by 8
+def test_collection_time_assignment_matches_post_collection_on_real_tree(
+    tmp_path: Path, total: int,
+) -> None:
+    plugin_dir = _write_real_tree_plugins(tmp_path)
+    baseline = _collect_real_tree(plugin_dir, tmp_path / "all.json", None)
+    assert baseline and len(baseline) == len(set(baseline))
+    expected = _post_collection_node_shards(baseline, total)
+    by_shard: dict[int, list[str]] = {}
+    for shard in range(1, total + 1):
+        nodes = _collect_real_tree(plugin_dir, tmp_path / f"shard-{shard}.json", f"{shard}/{total}")
+        assert nodes, f"shard {shard}/{total} is empty"
+        # Same node id -> same shard as the old post-collection assignment, for every test.
+        assert nodes == [node for node in baseline if expected[node] == shard]
+        by_shard[shard] = nodes
+    union = [node for nodes in by_shard.values() for node in nodes]
+    # The shards are pairwise disjoint and their union is every collected test.
+    assert set(union) == set(baseline)
+    assert len(union) == len(set(union))
+    print(f"real tree: {len(baseline)} tests; shard counts: {[len(by_shard[s]) for s in by_shard]}")
