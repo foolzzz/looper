@@ -1,0 +1,104 @@
+"""The degraded episode's retry loop and the transition back to the normal start-up. No database."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock
+
+import pytest
+
+from looper.agents import serve
+from looper.agents.degraded import DatabaseDegraded
+
+SINCE = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+
+def test_wait_for_database_retries_with_backoff_until_it_answers(monkeypatch):
+    async def run():
+        scheduled = []
+        monkeypatch.setattr(serve, "backoff_delay", lambda attempt: scheduled.append(attempt) or 0.01)
+        attempts = {"n": 0}
+
+        async def connection_error(dsn):
+            attempts["n"] += 1
+            return ConnectionRefusedError("synthetic outage") if attempts["n"] < 3 else None
+
+        monkeypatch.setattr(serve.self_check, "database_connection_error", connection_error)
+        state = DatabaseDegraded(since=SINCE)
+
+        answered = await serve._wait_for_database("postgresql://unused", state, asyncio.Event())
+
+        assert answered is True
+        assert scheduled == [1, 2, 3]  # one backoff wait before every connection attempt
+        assert state.attempts == 2 and state.last_error_class == "ConnectionRefusedError"
+
+    asyncio.run(run())
+
+
+def test_wait_for_database_returns_false_without_connecting_when_stopped(monkeypatch):
+    async def run():
+        monkeypatch.setattr(serve, "backoff_delay", lambda attempt: 30.0)
+
+        async def must_not_connect(dsn):
+            raise AssertionError("a shutdown during the outage must not open another connection")
+
+        monkeypatch.setattr(serve.self_check, "database_connection_error", must_not_connect)
+        stop = asyncio.Event()
+        stop.set()
+        state = DatabaseDegraded(since=SINCE)
+
+        answered = await serve._wait_for_database("postgresql://unused", state, stop)
+
+        assert answered is False and state.attempts == 0
+
+    asyncio.run(run())
+
+
+def test_recovery_reruns_the_database_check_and_then_keeps_the_normal_startup_order(monkeypatch, tmp_path, caplog):
+    """Once the retry loop connects, the same start-up check runs again; a still-failing check is the fatal
+    pre-lease error it always was, and the degraded listener is left for the process-exit cleanup."""
+    from looper import db
+    from looper.ops_config import KeeperMode, OpsConfig
+
+    async def run():
+        fail = serve.self_check.Check("database", "PostgreSQL", serve.self_check.FAIL, "unavailable", "fix")
+        checks = AsyncMock(side_effect=[fail, fail])  # the initial check fails, and so does the recovery re-check
+        monkeypatch.setattr(serve.self_check, "check_database", checks)
+        acquire = AsyncMock()
+        monkeypatch.setattr(serve.ControlPlaneLease, "acquire", acquire)
+        monkeypatch.setattr(db, "init_pool", AsyncMock())
+        events = []
+
+        class FakeServer:
+            listening = True
+
+            async def start(self):
+                events.append("started")
+
+            async def stop(self):
+                events.append("stopped")
+
+        async def start_listener(**kwargs):
+            server = FakeServer()
+            await server.start()
+            return server
+
+        async def wait_for_database(dsn, state, stop_event):
+            return True  # the database answers again
+
+        monkeypatch.setattr(serve, "_start_degraded_listener", start_listener)
+        monkeypatch.setattr(serve, "_wait_for_database", wait_for_database)
+        ops = OpsConfig(runtime_root=tmp_path, path=tmp_path / "ops.toml", keeper_mode=KeeperMode.ON)
+
+        with pytest.raises(serve.StartupCheckFailed, match="unavailable"):
+            await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path)
+
+        assert checks.await_count == 2  # the initial check and the post-recovery re-check, in that order
+        acquire.assert_not_awaited()  # the re-check fails before the lease, exactly like a cold failed start
+        assert events == ["started"]  # recovery keeps the listener; only process exit reclaims it
+        assert "degraded: database unreachable since" in caplog.text
+        assert "recovered after" in caplog.text
+
+    caplog.set_level("WARNING")
+    asyncio.run(run())
