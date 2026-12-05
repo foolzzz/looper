@@ -337,11 +337,13 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "model_uses.list",  # read-only registry of where a model is called
         "model_uses.set", "model_uses.clear",  # write the global profile of one use (the role layer's own write)
         "mid_turn_steer.get", "mid_turn_steer.update",  # operator-only, no Manager tool
+        "task_manager_direct_sandbox.get", "task_manager_direct_sandbox.update",  # operator-only, no Manager tool
         "tasks.create_draft", "task_conversations.get", "task_conversations.update", "tasks.done",
         "tasks.task_manager_profile_get", "tasks.task_manager_profile_set",
         "tasks.task_manager_branch_set", "tasks.task_manager_ref_report_resolve",  # operator-only, no Manager tool
         "projects.task_manager_sandbox_get", "projects.task_manager_sandbox_update",  # operator-only, no Manager tool
         "network_pause.get", "network_pause.update",
+        "task_container_guard.get", "task_container_guard.update",  # operator-only, no Manager tool
         "manager_shell_sandbox.get", "manager_shell_sandbox.update",  # operator-only, no Manager tool
         # worker.interrupted_hint.enabled (default off; these only read and store it)
         "worker_interrupted_hint.get", "worker_interrupted_hint.update",

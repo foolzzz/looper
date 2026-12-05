@@ -111,21 +111,26 @@ def test_cli_cancels_its_uploaded_import_over_http(tmp_path, monkeypatch, capsys
             server._client_ops = ClientOps(SimpleNamespace())
             client = tmp_path / "client.json"
             loopercli.write_client(client, f"http://127.0.0.1:{server._port}", CLIENT_TOKEN)
+            token_file = tmp_path / "operator-token"
+            token_file.write_text(TOKEN + "\n")
+            token_file.chmod(0o600)
+            # Configuration commands send the operator's token: an API client's is refused.
             argv = ["--client-file", str(client), "--json", "config"]
+            operator = ["--url", f"http://127.0.0.1:{server._port}", "--operator-token-file", str(token_file)]
             try:
                 assert await asyncio.to_thread(loopercli.main, [*argv, "import-upload", "--format",
-                                                                "looper-config/v4"]) == 0
+                                                                "looper-config/v4", *operator]) == 0
                 import_id = json.loads(capsys.readouterr().out)["result"]["import_id"]
                 staged = tmp_path / config_imports.DIRNAME / f"{import_id}.json"
                 assert json.loads(staged.read_text()) == {"format": "looper-config/v4"}
-                cancel = [*argv, "import-cancel", "--import-id", import_id]
+                cancel = [*argv, "import-cancel", "--import-id", import_id, *operator]
                 assert await asyncio.to_thread(loopercli.main, cancel) == 0
                 assert json.loads(capsys.readouterr().out)["result"] == {"deleted": import_id}
                 assert not staged.exists()
                 assert await asyncio.to_thread(loopercli.main, cancel) == 1
                 captured = capsys.readouterr()
                 assert json.loads(captured.out)["error"]["code"] == "not_found"
-                assert CLIENT_TOKEN not in captured.out + captured.err
+                assert TOKEN not in captured.out + captured.err
             finally:
                 server._config_imports.clear()
     asyncio.run(run())

@@ -18,6 +18,71 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.61] - 2026-12-05
+
+Frozen at `0dbd491d75dbe40926cdc25e44020c2ebf3b4543`: everything merged to main after the v2.15.60 cut `a5ad0bd1f` except the v2.15.60 release merge ([#2142](https://github.com/foolzzz/looper/pull/2142)): #2140, #2132, #2120, #2112, #2148, #2144, #2150, #2115, #2145, #2131, #2138. No migration and no dependency change.
+
+### Added
+
+- **Card buttons on the lark-cli channel** ([#2144](https://github.com/foolzzz/looper/pull/2144)): with `cards.actions.enabled` on, the lark-cli channel sends cards with buttons, updates them with the result of a press and reads presses from a second lark-cli consumer. Default off; nothing changes until enabled.
+- **The number of daily message backups kept is configurable** ([#2145](https://github.com/foolzzz/looper/pull/2145)): `[backup] messages_keep` in the ops file, 1 to 60, default 7 (unchanged). An existing backup directory with group or other permissions is tightened to 0700 before the next backup.
+- **Usage-limit pauses and refusals are visible** ([#2138](https://github.com/foolzzz/looper/pull/2138)): with `engine.admission.enabled` on, one alert when an account's background lane pauses and one when it resumes, held firings stay due with a typed `usage_hold`, and a synthetic refusal freezes the account until its reset; `engine.limit_signals.enabled` also records the rejected window. Both default off; nothing changes until enabled.
+
+### Internal
+
+- **CI pool and evals** ([#2140](https://github.com/foolzzz/looper/pull/2140), [#2148](https://github.com/foolzzz/looper/pull/2148), [#2150](https://github.com/foolzzz/looper/pull/2150), [#2112](https://github.com/foolzzz/looper/pull/2112), [#2115](https://github.com/foolzzz/looper/pull/2115), [#2131](https://github.com/foolzzz/looper/pull/2131)): pool-job workarounds removed, a pod reserved for the summary job, a memory breakdown in the CI report, and eval expectations and the `worker_interrupted` grader corrected. No product behaviour.
+
+### Changed
+
+- **A configuration export without secrets no longer contains env values (provider, settings layers, MCP, command schedules); it keeps the names.** Each value is the secret placeholder; "include secrets" writes them as before. Importing such a file keeps the values already stored; a variable the file has no stored value for is left out and listed under the secrets still to fill in.
+- **Sign-in is separate from the operator token, and credentials are accepted from this machine only** ([#2120](https://github.com/foolzzz/looper/pull/2120)). Every item below has a way to undo or adjust it:
+  - Browser sessions are now signed with their own key (`session-key` in the runtime root), no longer with the operator token. After the upgrade every browser signs in once (a new password sign-in or "looper dashboard"). From then on, changing the operator token no longer signs browsers out. To sign everyone out later, delete `session-key` and restart.
+  - The operator token (as a Bearer token), agent tokens, `lmr_` and `lpc_` tokens are accepted only on a direct connection from this machine: the caller is on loopback or on the address the server itself listens on, the Host names this machine, and the request carries no reverse-proxy header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `Via`). A request from another machine, or one that passed through a reverse proxy, now gets 401 with these credentials. Browsers keep working through a proxy with their password session. Looper's own agents, keeper, runners and schedules run on this machine and are unchanged. To manage a remote server, sign in to its dashboard, or run `loopercli` on the server itself; there is no switch that accepts these tokens from other machines.
+  - An API client token (`lpc_`) can no longer export or import the configuration (including the export file the Manager tool writes) or run `system.check`. Use the operator token: `loopercli config ...` and `loopercli doctor` now need `--operator-token-file <file>`.
+  - A server on a non-loopback address now refuses requests whose Host is not an IP address, `localhost`, the host of `public_url`, or a name listed in the new `allowed_hosts` of the `[server]` section of the ops file (file only, for example `allowed_hosts = ["mac.local"]`); the refusal names the setting. A loopback server now also accepts the host of `public_url` and the names in `allowed_hosts`. To undo, list the name you use in `allowed_hosts`.
+  - Failed password sign-ins are limited per source and the counts survive a restart (`login-limits` in the runtime root): five failures lock that source for 60 seconds, doubling up to 900. There is no longer one global lock, so one source's failures never lock another source or the owner signing in on this machine; many failures within ten minutes only log a warning and show as `sign-in attempts` in the startup self-check. A forwarding header never chooses the source: requests that arrive through a proxy on this machine share one count, or, if the proxy appends `X-Forwarded-For` and you set `trusted_proxy = true` in the `[server]` section of the ops file, count per client address. If the owner is locked out, sign in at this machine with "looper dashboard", or delete `login-limits` and restart.
+- **An API client chat with a scenario Manager runs in the client's own session with that Manager** ([#2132](https://github.com/foolzzz/looper/pull/2132)): the Manager's persona and task scope stay in the turn, the tools are the Manager's own tools that the API client allowlist names, and a client turn never confirms a pending operation (a high-risk call is refused; only the operator can authorize it). The operator's own chats and a client's chat with the default Manager are unchanged.
+
+## [2.15.60] - 2026-12-04
+
+Frozen at `a5ad0bd1f4eece694d0c265ef3e179508169e84a`: everything merged to main after the v2.15.59 cut `d9494e899` except the v2.15.59 release merge ([#2130](https://github.com/foolzzz/looper/pull/2130)): #2135, #2136, #2106, #2122 (merged as #2141), #2137. One migration (`task_containers`, order 2360) and no dependency change.
+
+### Changed
+
+- **A control-plane lock check that times out or errors keeps the service in its degraded mode instead of ending it** ([#2135](https://github.com/foolzzz/looper/pull/2135)): it exits only when another server is seen holding the lock or nobody holds it; the service exited once under database stalls and no longer does.
+- **A planned restart no longer waits for subscription runs that wait for a model slot** ([#2136](https://github.com/foolzzz/looper/pull/2136)): they are interrupted, the next firing reads the same window.
+- **Internal/CI: pool shard 4's test database keeps its data on the node's disk instead of the 10 GB tmpfs** ([#2137](https://github.com/foolzzz/looper/pull/2137)): CI only, no user-facing behaviour.
+- **A stopped task's own containers are paused by an operator switch, default off; container registry and lifecycle** ([#2106](https://github.com/foolzzz/looper/pull/2106), [#2122](https://github.com/foolzzz/looper/pull/2122)): `task_containers.guard.enabled`, new table `task_containers` (migration order 2360), one background steward, stop after `stop_after_hours` (default 24), no removal unless `remove_after_days` is set.
+
+## [2.15.59] - 2026-12-04
+
+Frozen at `d9494e899`: everything merged to main after the v2.15.58 cut `c1f7f9d5d` except the v2.15.58 release merge ([#2113](https://github.com/foolzzz/looper/pull/2113)): #2019, #2022, #2052, #2091, #2101, #2118, #1920, #2038, #2049, #2064, #2098, #2110 and #2128. No migration and no dependency change.
+
+### Changed
+
+- **Leads and intents extraction, and on-request intent recognition, now default to on** ([#2038](https://github.com/foolzzz/looper/pull/2038)): `leads.enabled`, `intents.enabled` and `intents.on_request.enabled` are on when no value has ever been stored. An installation with a confirmed, enabled leads or intents subscription that never stored the switch starts paid model extraction after the upgrade; installations without such a subscription are unchanged. New spend is bounded at $18 per day with one subscription of each kind: leads $10 plus intents $3 (each subscription's daily budget) plus the on-request recognition cap of $5 over 24 hours (`intents.on_request.daily_cap_usd`, default 5, range 0 to 100). The triage budget of $3 is unchanged. Before the first paid extraction a one-time notice is written to Needs you; if it cannot be written, nothing is extracted. To switch off: `loopercli leads settings-put --no-enabled`, `loopercli intents settings-put --no-enabled`, `loopercli intent-recognitions settings-put --no-enabled`, or `loopercli intent-recognitions settings-put --daily-cap-usd 0`.
+- **A server bound beyond loopback without a dashboard password refuses to start** ([#2110](https://github.com/foolzzz/looper/pull/2110)): also on upgrade (`looper service install`, `restart` and `upgrade` refuse before stopping anything); set a password first with `looper auth set-password`. A loopback bind without a password keeps working and logs one notice. A new install gets a random user name and password, kept in a local 0600 file until the password is changed (`looper auth show-password`); `loopercli login --local` gives `loopercli` its own client token.
+- **Clean kept runs survive an unconfirmed control-plane lock exit** ([#2101](https://github.com/foolzzz/looper/pull/2101)): they are handed to the next server (exit code 75 is a planned restart), and a lock degraded for 10 minutes while still ours restarts the server in a planned way; the delayed resume reads the stored step columns.
+- **Agent processes start on a worker thread** ([#2064](https://github.com/foolzzz/looper/pull/2064)): the event loop is no longer held during the fork and exec of Worker, Planner, keeper, gate and wait-service starts.
+- **The task Manager's runtime checks decide by capability, with a new `task_manager_direct_sandbox` setting** ([#2091](https://github.com/foolzzz/looper/pull/2091)): moving the task Manager's profile onto a runtime without a shell sandbox is refused for the Manager tool and API clients (operator only); default `not_required`, the Claude Code launch is unchanged.
+- **A resumed Claude session with lower reported totals records the turn's own usage** ([#2049](https://github.com/foolzzz/looper/pull/2049)).
+- **Work conversation full screen and a collapsible global sidebar** ([#2019](https://github.com/foolzzz/looper/pull/2019)).
+- **The experimental DSH sdk Worker path gets a read-only guard, pull-only steer and tool deadlines** ([#2022](https://github.com/foolzzz/looper/pull/2022)) (default off).
+- **A bridge pass reads its name files off the event-loop thread** ([#2052](https://github.com/foolzzz/looper/pull/2052)).
+- **CI only: failed pool-shard tests are rerun once and flaky ones recorded** ([#2098](https://github.com/foolzzz/looper/pull/2098)); **the loop-tick timing test is retried once on the pool** ([#2118](https://github.com/foolzzz/looper/pull/2118)); **the pool's PostgreSQL image comes through a Docker Hub mirror** ([#2128](https://github.com/foolzzz/looper/pull/2128)).
+
+### Added
+
+- **A default-off desktop RPC contract and in-memory driver** ([#1920](https://github.com/foolzzz/looper/pull/1920)): nothing in the service starts the listener.
+
+## [2.15.58] - 2026-12-04
+
+Frozen at `c1f7f9d5d` (the merge of [#2103](https://github.com/foolzzz/looper/pull/2103)): everything merged to main after the v2.15.57 cut `96f53f13c` except the v2.15.57 release merge ([#2109](https://github.com/foolzzz/looper/pull/2109)): [#2103](https://github.com/foolzzz/looper/pull/2103). No migration and no dependency change.
+
+### Fixed
+
+- **A Planner's task token stops working no later than the moment its task is observably ended** ([#2103](https://github.com/foolzzz/looper/pull/2103)): for a short window after a task ended (stopped, cancelled, finished), its Planner token still worked against the Planner API; the token is now revoked before the task's end is recorded, and requests in that window get 401. Every Planner request also re-reads its task and is refused once the task has ended.
+
 ## [2.15.57] - 2026-12-04
 
 Frozen at `96f53f13c` (the merge of [#2108](https://github.com/foolzzz/looper/pull/2108)): everything merged to main after the v2.15.56 cut `af1762628` except the v2.15.56 release merge ([#2088](https://github.com/foolzzz/looper/pull/2088)): [#2039](https://github.com/foolzzz/looper/pull/2039), [#2045](https://github.com/foolzzz/looper/pull/2045), [#2056](https://github.com/foolzzz/looper/pull/2056), [#2066](https://github.com/foolzzz/looper/pull/2066), [#2069](https://github.com/foolzzz/looper/pull/2069), [#2070](https://github.com/foolzzz/looper/pull/2070), [#2071](https://github.com/foolzzz/looper/pull/2071), [#2074](https://github.com/foolzzz/looper/pull/2074), [#2080](https://github.com/foolzzz/looper/pull/2080), [#2081](https://github.com/foolzzz/looper/pull/2081), [#2083](https://github.com/foolzzz/looper/pull/2083), [#2084](https://github.com/foolzzz/looper/pull/2084), [#2085](https://github.com/foolzzz/looper/pull/2085); the CI and test-tooling pull requests [#2107](https://github.com/foolzzz/looper/pull/2107) and [#2108](https://github.com/foolzzz/looper/pull/2108) and the documentation-only [#2093](https://github.com/foolzzz/looper/pull/2093) and [#2097](https://github.com/foolzzz/looper/pull/2097) have no entry. The release body is [docs/releases/v2.15.57.md](docs/releases/v2.15.57.md). Two database migrations (orders 2320 and 2330) and no dependency change.

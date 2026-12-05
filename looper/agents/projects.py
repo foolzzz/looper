@@ -39,6 +39,7 @@ from ..db import ledger as db_ledger, projects as db_projects, schedules as db_s
 from .agent_settings import CONCURRENCY_MAX, PLANNER_CHOICE_ROLES, TASK_LIMIT_ROLES, AgentType, SettingsError
 from .agent_settings import concurrency, index_layers, task_agents_view
 from .agent_settings import TASK_ROLES, AgentSettings, Layer, resolve, resolve_task_concurrency
+from . import task_containers
 from .bus import MessageBus
 from .message import CancelBy, TASK_ROUTER_ADDRESS, AgentAddress, MessageEnvelope, MessageType, RestartMode, planner_address
 from .project_execution import FIELDS as EXECUTION_FIELDS, ProjectExecution, TaskWorkspaces, execution_fields
@@ -294,7 +295,7 @@ async def _validate_knowledge_dir(fields: dict[str, Any]) -> None:
         return
     from . import knowledge_directory, vault
 
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if config is None:
         raise RequestError(HTTP_400, problem or "the knowledge vault is not configured")
     try:
@@ -522,6 +523,8 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
     from .tiers.task_manager import current_pool
     if manager_pool := current_pool():
         await manager_pool.forget(task_id)
+    # Read before the task's rows go: the steward finds the task's containers from these directories afterwards.
+    container_roots = await task_containers.capture_roots(task_id, runtime_root)
     async with db_connection.transaction() as conn:
         # Serialize cleanup with start_ready_task's UPDATE, using this connection throughout
         # so cleanup cannot wait for another connection while holding the row lock.
@@ -539,6 +542,7 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
         # Steps belong to the task checkout. Commit what the task left to its result branch, which stays.
         await task_workspaces.finish(task_id, deleted=True, pool=conn)
         await db_tasks.delete_task(task_id, pool=conn)
+    task_containers.on_task_deleted(task_id, container_roots)  # queued for the steward; never waits for Docker
     if runtime_root is not None:
         from .acceptance_artifacts import remove_task as remove_evidence
         from .room import remove_run_sessions
@@ -1033,9 +1037,13 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
             if status in db_tasks.ACTIVE_STATUSES:
                 # The pause is durable before the TaskRouter consumes the Planner's status message.
                 phase = "waiting" if network_pause["state"] == network_pauses.State.PAUSED else "waiting_user"
+    from . import admission
+    # A turn of this task that account admission holds for usage now: typed, beside the activity text.
+    usage_hold = admission.task_hold(task_id)
     return {
         **({"holds": failure_holds} if failure_holds is not None else {}),
         **({"network_pause": network_pauses.view(network_pause)} if network_pause is not None else {}),
+        **({"usage_hold": usage_hold.view()} if usage_hold is not None else {}),
         "task_id": raw.get("id", ""),
         "requirement": raw.get("requirement", ""),
         "name": raw.get("name", ""),

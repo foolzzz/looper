@@ -19,6 +19,7 @@ from . import Tool, Turn
 LevelOf = Callable[[Mapping[str, Any], Turn], Awaitable[ActionLevel]]
 
 INSIDE, OPERATOR, ORIGIN, MACHINE = ActionLevel.INSIDE, ActionLevel.OPERATOR, ActionLevel.ORIGIN, ActionLevel.MACHINE
+EXTERNAL = ActionLevel.EXTERNAL
 
 
 async def _projects(arguments: Mapping[str, Any], turn: Turn) -> ActionLevel:
@@ -27,8 +28,32 @@ async def _projects(arguments: Mapping[str, Any], turn: Turn) -> ActionLevel:
 
 
 async def _settings(arguments: Mapping[str, Any], turn: Turn) -> ActionLevel:
-    # the local gateway listens on this machine; the knowledge vault is a directory of the operator's
-    return MACHINE if arguments.get("action") in ("gateway", "knowledge_vault") else INSIDE
+    # the local gateway listens on this machine; the knowledge vault is a directory of the operator's, or an obs-srv
+    # service: one that is not on this machine makes the notes leave it
+    from .. import vault_obs_srv
+
+    action = arguments.get("action")
+    if action == "knowledge_vault":
+        body = arguments.get("knowledge_vault")
+        if isinstance(body, Mapping) and body.get("backend") == "obs-srv" and not vault_obs_srv.is_loopback_url(
+                body.get("obs_srv_url") if isinstance(body.get("obs_srv_url"), str) else None):
+            return EXTERNAL
+        return MACHINE
+    return MACHINE if action == "gateway" else INSIDE
+
+
+async def _vault_write(arguments: Mapping[str, Any], turn: Turn) -> ActionLevel:
+    """A note written into a directory of this machine is ``machine``; into an obs-srv service that is not on this
+    machine it leaves it (``external``). A vault setting that cannot be read is ``unknown``: it is reviewed."""
+    from .. import vault, vault_obs_srv
+
+    try:
+        config = await vault.active()
+    except Exception:
+        return ActionLevel.UNKNOWN
+    if config is not None and config.backend == vault.OBS_SRV and not vault_obs_srv.is_loopback_url(config.obs_url):
+        return EXTERNAL
+    return MACHINE
 
 
 async def _schedules(arguments: Mapping[str, Any], turn: Turn) -> ActionLevel:
@@ -100,8 +125,9 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     "looper_room_read": INSIDE, "looper_room_watch": INSIDE,
     # Bounded read-only children and their results stay within this task.
     "looper_agent_spawn": INSIDE, "looper_agent_wait": INSIDE, "looper_agent_cancel": INSIDE,
-    # The knowledge vault: reading, or writing and committing the operator's notes (never pushed)
-    "looper_vault_search": INSIDE, "looper_vault_read": INSIDE, "looper_vault_write": MACHINE,
+    # The knowledge vault: reading, or writing and committing the operator's notes (never pushed); a write to an
+    # obs-srv service that is not on this machine leaves it. A read sends only its query and stays inside.
+    "looper_vault_search": INSIDE, "looper_vault_read": INSIDE, "looper_vault_write": _vault_write,
 }
 
 

@@ -1135,8 +1135,7 @@ class PlannerAgent:
     async def stop(self) -> None:
         """Stop handling messages and end the Planner's Claude."""
         self._running = False
-        if self._ops is not None and self._token is not None:
-            self._ops.revoke(self._token)
+        self._retire_token()
         # The files that carry the token go with it, before this stop waits for anything: a stop the server's
         # shutdown cuts off would leave them behind.
         self._remove_token_files()
@@ -1196,6 +1195,11 @@ class PlannerAgent:
             if hurried:
                 raise asyncio.CancelledError
             cleaning.result()
+
+    def _retire_token(self) -> None:
+        """The Planner's token stops working (idempotent); ``stop`` does the same, later."""
+        if self._ops is not None and self._token is not None:
+            self._ops.revoke(self._token)
 
     def _remove_token_files(self) -> None:
         """Delete the MCP configuration files that carry this Planner's token, which no longer works."""
@@ -4222,6 +4226,7 @@ class PlannerAgent:
         assert self._bus is not None
         plan = self._plan
         if plan is None:
+            self._retire_token()  # before the task shows as failed, as every ending does
             await self._bus.publish(MessageEnvelope.create(
                 source=self.agent_address,
                 target=TASK_ROUTER_ADDRESS,
@@ -6628,13 +6633,20 @@ class PlannerAgent:
         plan.status = "completed"
         await self._clear_failure_holds()
         await self._save(plan, plan_row=True)
-        await update_task_phase(self._task_id, "completed")
         await self._activity("phase", "All steps verified — task completed", category=db_activity.ActivityCategory.STEP_FINISHED)
         await self._remove_workspaces()
         if self._execution.lessons_on and not await self._project_lessons_enabled():
             # Before the final status: the TaskRouter ends the Planner when it gets it.
             await self._distill_lessons(plan)
         await self._vault_closeout(plan, "completed")
+        # The closeout was the last use of the token: it stops working before the task shows as completed.
+        self._retire_token()
+        await self._end_after_revoke(plan, "completed", self._send_completed(plan))
+
+    async def _send_completed(self, plan: TaskPlan) -> None:
+        """The task shows as completed and the router gets its final status, with the summary."""
+        assert self._bus is not None
+        await update_task_phase(self._task_id, "completed")
 
         summary = plan.final_summary
         if not summary:
@@ -6733,7 +6745,7 @@ class PlannerAgent:
             try:
                 self._vault_closed = True
                 self._fence = await untrusted.enabled()
-                line = await self._ask(TurnKind.VAULT, self._vault_message(plan, ended, config, rules), parse_vault)
+                line = await self._ask(TurnKind.VAULT, self._vault_message(plan, ended, config, rules, problem), parse_vault)
             except PlannerTurnError as exc:
                 if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                     return
@@ -6749,7 +6761,8 @@ class PlannerAgent:
             except Exception:
                 logger.warning("planner %s cannot record the vault closeout warning", self.agent_id, exc_info=True)
 
-    def _vault_message(self, plan: TaskPlan, ended: str, config: VaultConfig, rules: str | None) -> str:
+    def _vault_message(self, plan: TaskPlan, ended: str, config: VaultConfig, rules: str | None,
+                       rules_problem: str | None = None) -> str:
         return "\n".join([
             f"[VAULT] The task {ended}. Keep what later work should know in the operator's knowledge vault, "
             "following its rules below: search before you add, read a note before you change it (pass its "
@@ -6758,6 +6771,8 @@ class PlannerAgent:
             "still hold. Do not change any other files.",
             "",
             *([f"The vault's rules ({config.rules_file}):", rules] if config.rules_file and rules is not None else [
+                f"{rules_problem}. Keep notes short, one topic each, and update a note rather than add a "
+                "near-duplicate." if rules_problem else
                 "The vault has no rules file: keep notes short, one topic each, and update a note rather than "
                 "add a near-duplicate."]),
             "",
@@ -6828,7 +6843,6 @@ class PlannerAgent:
         await self._clear_failure_holds()
         plan.fail_reason = reason or plan.fail_reason
         await self._save(plan, plan_row=True)
-        await update_task_phase(self._task_id, "failed")
 
         await self._activity("error", f"Task failed: {plan.fail_reason or 'see step details'}"[:500],
                              category=db_activity.ActivityCategory.STEP_FAILED)
@@ -6839,6 +6853,15 @@ class PlannerAgent:
         if model_closeout:
             await self._vault_closeout(
                 plan, f"failed: {_clip(plan.fail_reason or 'a step failed and the Planner could not go on', 300)}")
+        self._retire_token()  # before the task shows as failed, as for a completed one
+        outcome = (attempts.TaskFailure.STEPS_FAILED if plan.has_failed else attempts.TaskFailure.PLANNER_FAILED).value
+        await self._end_after_revoke(plan, "failed", self._send_failed(plan, fail_kind, outcome),
+                                     fail_kind=fail_kind.value if fail_kind else None, outcome_failure_kind=outcome)
+
+    async def _send_failed(self, plan: TaskPlan, fail_kind: FailKind | None, outcome: str) -> None:
+        """The task shows as failed and the router gets its final status, with the summary."""
+        assert self._bus is not None
+        await update_task_phase(self._task_id, "failed")
 
         process = await self._process_record(plan)
         summary = closing_note(plan.fail_reason or "A step failed and the Planner could not go on.",
@@ -6862,14 +6885,36 @@ class PlannerAgent:
                 "summary": summary,
                 **({"acceptance": evidence.payload()} if evidence else {}),
                 "fail_kind": fail_kind.value if fail_kind else None,
-                "outcome_failure_kind": (attempts.TaskFailure.STEPS_FAILED if plan.has_failed else
-                                         attempts.TaskFailure.PLANNER_FAILED).value,
+                "outcome_failure_kind": outcome,
                 **({"process_record": process, "delivery_summary": workflows.process_record_summary(process)}
                    if process is not None else {}),
             },
             correlation_id=plan.correlation_id,
             metadata={"origin_channel_id": plan.origin_channel_id},
         ))
+
+    async def _end_after_revoke(self, plan: TaskPlan, status: str, sending: Awaitable[None], **fields: Any) -> None:
+        """Run ``sending``, the rest of an ending whose token is already revoked. Without its token the Planner can
+        do nothing more, so the task must end even when a step of it fails (a phase or summary that cannot be
+        written): the router still gets ``status``, with a short summary that says why, and persists it."""
+        try:
+            await sending
+        except Exception as exc:
+            assert self._bus is not None
+            logger.exception("planner %s: its %s ending broke off; it sends its final status anyway", self.agent_id,
+                             status)
+            why = f"Looper could not finish writing the task's ending ({type(exc).__name__}); see the server's log."
+            if status == "failed" and plan.fail_reason:
+                why = f"{plan.fail_reason}\n\n{why}"
+            await self._bus.publish(MessageEnvelope.create(
+                source=self.agent_address,
+                target=TASK_ROUTER_ADDRESS,
+                message_type=MessageType.GOAL_STATUS,
+                payload={"task_id": self._task_id, "goal_id": plan.goal_id, "plan_id": plan.plan_id,
+                         "status": status, "summary": why, **fields},
+                correlation_id=plan.correlation_id,
+                metadata={"origin_channel_id": plan.origin_channel_id},
+            ))
 
     async def _process_record(self, plan: TaskPlan) -> dict[str, Any] | None:
         if not self._workflow:
@@ -6912,12 +6957,12 @@ class PlannerAgent:
     # --- Persistence ---
 
     async def _activity(self, kind: str, summary: str, *, worker: str | None = None,
-                        category: db_activity.ActivityCategory) -> None:
+                        category: db_activity.ActivityCategory, metadata: dict | None = None) -> None:
         """Record planner activity; the writer always says which category the row means."""
         try:
             await db_activity.insert_activity(
                 task_id=self._task_id, worker=worker or self.agent_id, kind=kind, category=category,
-                summary=summary,
+                summary=summary, metadata=metadata,
             )
         except Exception:
             logger.exception("failed to record planner activity for task %s", self._task_id)

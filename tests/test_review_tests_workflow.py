@@ -45,7 +45,10 @@ def test_it_has_a_read_only_token_and_no_secrets() -> None:
 def test_it_runs_on_the_pool_with_the_same_database_service_as_the_shards() -> None:
     job = _doc()["jobs"]["review"]
     assert job["runs-on"] == "phy-looper"
-    assert job["services"]["postgres"]["image"] == "postgres:16"
+    assert job["services"]["postgres"]["image"] == "${{ vars.POOL_POSTGRES_IMAGE || 'postgres:16' }}"
+    # The shards' database limit, inside the pod's Docker container; no tmpfs, so the data stays on disk.
+    options = job["services"]["postgres"]["options"]
+    assert "--memory 13g --memory-swap 13g" in options and "tmpfs" not in options
     assert job["env"]["LOOPER_TEST_DATABASE_URL"].startswith("postgresql://postgres:postgres@localhost:5432/")
 
 
@@ -53,12 +56,12 @@ def test_python_gets_the_tool_cache_path_its_shared_library_needs() -> None:
     job = _doc()["jobs"]["review"]
     # Hosted runners already use this path; on the pool, child processes otherwise cannot load libpython (exit 127).
     assert job["env"]["AGENT_TOOLSDIRECTORY"] == "/opt/hostedtoolcache"
+    # The pool's runner image owns that directory and has Python 3.11 in it; no job step creates it any more.
     names = [step.get("name") or step.get("uses") for step in job["steps"]]
-    prepare = names.index("Use the hosted tool cache path on the self-hosted pool")
     setup = names.index("actions/setup-python@v6")
     check = names.index("Check that Python starts without LD_LIBRARY_PATH")
-    assert prepare < setup < check
-    assert "sudo mkdir -p /opt/hostedtoolcache" in job["steps"][prepare]["run"]
+    assert setup < check
+    assert not any("hostedtoolcache" in (step.get("run") or "") for step in job["steps"])
     assert job["steps"][check]["run"].startswith("env -u LD_LIBRARY_PATH python")
 
 
@@ -86,6 +89,30 @@ def test_artifact_carries_junit_and_logs() -> None:
     upload = next(step for step in _steps() if step.get("uses", "").startswith("actions/upload-artifact@"))
     assert upload["if"] == "always()"
     assert "review-*.xml" in upload["with"]["path"] and "review-*.log" in upload["with"]["path"]
+
+
+MEMORY_STAT_LINE = (
+    'echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) '
+    'shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) '
+    'file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) '
+    'max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) '
+    'oom_kill=$(cg_field "$2" memory.events oom_kill)"'
+)
+
+
+def test_the_memory_report_prints_a_memory_stat_breakdown_for_both_cgroups() -> None:
+    step = _step("Report the job's memory use")
+    assert step["if"] == "${{ always() }}"
+    run = step["run"]
+    # One memory.stat line per cgroup: the job's own cgroup and the database container's.
+    assert 'sh -c "$MEM_STAT" sh job /sys/fs/cgroup' in run
+    assert 'docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup' in run
+    assert MEMORY_STAT_LINE in run  # the exact fields, in order, numbers only
+    # Every lookup degrades to n/a, and the container calls are guarded so the step cannot fail the job.
+    assert "value=n/a" in run
+    assert run.count("|| true") >= 2
+    # The breakdown reaches the job summary just like the existing report lines.
+    assert run.count('tee -a "$GITHUB_STEP_SUMMARY"') >= 4
 
 
 def _validator(env: dict[str, str]) -> subprocess.CompletedProcess:

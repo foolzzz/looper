@@ -19,7 +19,54 @@ from typing import Any
 
 import pytest
 
+from tests.time_scale_support import time_scale
+
 DSN = os.environ.get("LOOPER_TEST_DATABASE_URL")
+# Switches whose missing row is on. Tests that pin another feature's catalog store explicit false.
+MESSAGE_SWITCHES_DEFAULT_ON = ("leads.enabled", "intents.enabled", "intents.on_request.enabled")
+
+
+async def explicit_message_switches_off(pool: Any) -> None:
+    """Store ``false`` for the message switches that are on when the row is absent."""
+    await pool.execute(
+        "INSERT INTO system_settings (key, value) VALUES "
+        "('leads.enabled', 'false'), ('intents.enabled', 'false'), "
+        "('intents.on_request.enabled', 'false') "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+
+
+async def usable_message_source(pool: Any, source_id: str = "src_gate") -> None:
+    """A message source that ingests, without any subscription: recognition does not appear with it alone."""
+    await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) VALUES ($1, 'lark_user', 'Gate', "
+                       "'collect') ON CONFLICT (id) DO UPDATE SET ingest_mode = 'collect'", source_id)
+
+
+async def recognition_ready(pool: Any, source_id: str = "src_gate", schedule_id: str = "sched_gate") -> None:
+    """A confirmed intents subscription on a message source that ingests: the recognition contract and tool appear in
+    a Manager's turn only with one (``message_parts.recognition_state``)."""
+    from looper.agents import subscriptions
+    from looper.db import subscriptions as db_subs
+
+    await usable_message_source(pool, source_id)
+    await pool.execute("INSERT INTO projects (id, name) VALUES ('p_gate', 'Gate project') ON CONFLICT (id) DO NOTHING")
+    await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, kind, run_budget_usd, "
+                       "run_timeout_mode, run_timeout_seconds) VALUES ($1, 'p_gate', 'Gate intents', '*/10 * * * *', "
+                       "'UTC', 'Synthetic', 'subscription', 0.3, 'seconds', 20) ON CONFLICT (id) DO NOTHING", schedule_id)
+    if not await pool.fetchval("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE schedule_id = $1)", schedule_id):
+        await db_subs.create(pool, schedule_id, subscriptions.preset("intents", source_id=source_id,
+                                                                     zone_name="UTC")["subscription"])
+    await pool.execute("UPDATE subscriptions SET target_confirmed_at = now() WHERE schedule_id = $1", schedule_id)
+
+
+async def stored_lead(pool: Any, source_id: str = "src_lead") -> None:
+    """One stored lead on a source that does not ingest: the leads search appears in a Manager's turn with it, and
+    recognition (which needs an ingesting source) does not."""
+    await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) VALUES ($1, 'lark_user', 'Lead', "
+                       "'off') ON CONFLICT (id) DO NOTHING", source_id)
+    await pool.execute(
+        "INSERT INTO message_leads (source_id, kind, summary, confidence, valid_until, first_sent_at, last_sent_at) "
+        "VALUES ($1, 'fact', 'Synthetic lead', 'high', now() + interval '30 days', now(), now())", source_id)
+
 # Schema DDL and DROP SCHEMA get this budget of their own. The caller's ``timeout`` stays on the test body, so a
 # migration that stalls under load is not reported as a slow test, and a slow test still fails at its own deadline.
 SCHEMA_PHASE_TIMEOUT = 30.0
@@ -132,29 +179,59 @@ async def _bounded(awaitable: Awaitable[Any], timeout: float | None, *, phase: s
     raise TimeoutError(f"{phase} exceeded {timeout:g}s")
 
 
+def _template_enabled() -> bool:
+    """Whether schemas are copied from the worker's template: not when a test replaced ``ensure_schema`` or the
+    switch is off."""
+    from looper.db import connection
+
+    ensure = connection.ensure_schema
+    return not (os.environ.get("LOOPER_TEST_SCHEMA_TEMPLATE") == "0"
+                or getattr(ensure, "__module__", None) != connection.__name__ or not asyncio.iscoroutinefunction(ensure))
+
+
 async def _copy_template(pool: Any) -> bool:
     """Fill the new schema from the worker's template. False when this run must use the migrations."""
+    from tests import schema_template
+
+    return _template_enabled() and await schema_template.populate(pool, DSN)
+
+
+@asynccontextmanager
+async def reused_schema(*, max_size: int = 3) -> AsyncIterator[Any]:
+    """A pool on the worker's one schema, emptied back to the migrated template before the test and kept after it.
+
+    Creating and dropping a schema per test is what bloats the catalog (see ``tests/schema_template.py``). A test
+    that changes the schema with DDL does not break the next one: the schema is rebuilt when its structure differs
+    from the template's. Where the template cannot be copied this is a fresh migrated schema, dropped afterwards.
+    """
     from looper.db import connection
     from tests import schema_template
 
-    ensure = connection.ensure_schema
-    if (os.environ.get("LOOPER_TEST_SCHEMA_TEMPLATE") == "0" or getattr(ensure, "__module__", None) != connection.__name__
-            or not asyncio.iscoroutinefunction(ensure)):
-        return False
-    return await schema_template.populate(pool, DSN)
+    pool = await schema_template.reuse(DSN, max_size) if _template_enabled() else None
+    if pool is None:
+        async with fresh_schema(max_size=max_size) as pool:
+            await connection.ensure_schema(pool)
+            yield pool
+        return
+    try:
+        yield pool
+    finally:
+        await pool.close()
 
 
 def run_db(
     test: Callable[[Any], Awaitable[None]], monkeypatch: pytest.MonkeyPatch | None = None, *,
     before: str | Callable[[Any], Awaitable[None]] | None = None, setup: Callable[[Any], Awaitable[None]] | None = None,
-    timeout: float | None = None, max_size: int = 3, migrate: bool = False,
+    timeout: float | None = None, max_size: int = 3, migrate: bool = False, fresh: bool = False,
 ) -> None:
-    """Run ``test(pool)`` on a new, migrated schema. With ``monkeypatch`` the pool is also the server's pool.
+    """Run ``test(pool)`` on a migrated schema that holds only the template's rows. With ``monkeypatch`` the pool is
+    also the server's pool.
 
-    The schema is a copy of one the migrations built once for this worker (``tests/schema_template.py``). ``migrate``
-    runs ``ensure_schema`` into the new schema instead, for a test that is about the migration itself; so does a
-    ``before`` (the migration then meets a database that already has tables), a replaced ``ensure_schema``, and
-    ``LOOPER_TEST_SCHEMA_TEMPLATE=0``.
+    By default the schema is the worker's one reused schema, emptied before the test (``reused_schema``). A test that
+    needs a schema of its own says so: ``fresh=True`` for a new copy of the template (the test alters the schema
+    itself, or looks at what the schema's creation leaves), ``migrate=True`` to run ``ensure_schema`` into a new schema
+    (the test is about the migration itself). A ``before`` (the migration then meets a database that already has
+    tables), a replaced ``ensure_schema`` and ``LOOPER_TEST_SCHEMA_TEMPLATE=0`` also give a schema of its own.
 
     ``before`` (SQL, or a coroutine function of the pool) runs ahead of the migration, ``setup(pool)`` after it and
     ahead of the test. ``timeout`` bounds ``setup`` and the test body only. Opening the schema, ``before``, and
@@ -165,8 +242,10 @@ def run_db(
         pytest.skip("LOOPER_TEST_DATABASE_URL is not set")
     from looper.db import connection
 
+    reuse = not (migrate or fresh or before) and _template_enabled()
+
     async def _main() -> None:
-        schema = fresh_schema(max_size=max_size)
+        schema = reused_schema(max_size=max_size) if reuse else fresh_schema(max_size=max_size)
         entered = False
 
         async def open_schema():
@@ -177,7 +256,7 @@ def run_db(
                 await before(pool)
             elif before:
                 await pool.execute(before)
-            if migrate or before or not await _copy_template(pool):
+            if not reuse and (migrate or before or not await _copy_template(pool)):
                 await connection.ensure_schema(pool)
             return pool
 
@@ -191,7 +270,7 @@ def run_db(
                     await setup(pool)
                 await test(pool)
 
-            await _bounded(exercise(), timeout, phase="test body")
+            await _bounded(exercise(), None if timeout is None else timeout * time_scale(), phase="test body")
         finally:
             if entered:
                 await _bounded(schema.__aexit__(None, None, None), SCHEMA_PHASE_TIMEOUT, phase="schema teardown")

@@ -49,7 +49,7 @@ from ..message import (
     manager_address,
     planner_address,
 )
-from .. import acceptance_result
+from .. import acceptance_result, task_containers
 from ..task_notice import Notice, NotifyTarget, ends_task, notice_text, notify_channel
 from .planner import PlannerAgent, closing_note
 
@@ -624,6 +624,8 @@ class TaskRouter:
 
         if task.status == "awaiting_budget" and not ends_task(status):
             status = "awaiting_budget"
+        if ends_task(status):
+            self._end_planner_token(task_id)  # before the status below shows the task as ended
         summary = envelope.payload.get("summary") or None
         branch_line = await self._finish_workspace(task) if status == "completed" else None
         fail_kind = envelope.payload.get("fail_kind") if status == "failed" else None
@@ -784,6 +786,7 @@ class TaskRouter:
         if not task:
             return
 
+        self._end_planner_token(task_id)
         task.status = "cancelled"
         from .. import cost_guard
         await cost_guard.release_queued(task_id)
@@ -807,6 +810,9 @@ class TaskRouter:
     async def _handle_stop(self, envelope: MessageEnvelope) -> None:
         assert self._bus is not None
         task_id = envelope.payload.get("task_id", "")
+        # Its Planner's token stops working before the task can show as stopped: a turn still running gets nothing
+        # done through it from here on.
+        self._end_planner_token(task_id)
         # A stop is the user's explicit end state: a failing cleanup step is logged and must not keep ``stopped`` unwritten
         # (the bus has already marked the message delivered, so nothing retries it).
         await self._stop_step("clear_failure_holds", task_id, self._clear_failure_holds(task_id))
@@ -930,6 +936,7 @@ class TaskRouter:
                 return claimed
             task, ended = claimed
             self._tasks[task_id] = task
+            task_containers.on_task_restarted(task_id)  # queued for the container steward; never waits for Docker
 
             # The Planner plans the request, unless it carries on with the plan (``restart``) of a task that ran before
             # and ended as ``ended`` says.
@@ -1007,6 +1014,12 @@ class TaskRouter:
         if self._broadcaster:
             self._broadcaster.close_task(task_id)
 
+    def _end_planner_token(self, task_id: str) -> None:
+        """The task's Planner's token stops working (``PlannerOps.revoke_task``); called before anything shows the
+        task as ended, so no request finds it ended with a token that still works."""
+        if self.planner_ops is not None:
+            self.planner_ops.revoke_task(task_id)
+
     async def _stop_step(self, step: str, task_id: str, step_call: Awaitable[Any]) -> None:
         """Run one cleanup step of a stop; a failure is logged and does not stop the rest."""
         try:
@@ -1016,6 +1029,8 @@ class TaskRouter:
 
     async def _task_ended(self, task_id: str, status: str) -> None:
         from .. import cost_guard
+
+        task_containers.on_task_ended(task_id, status)  # queued for the container steward; never waits for Docker
 
         await self._stop_step("release_queued", task_id, cost_guard.release_queued(task_id))
         if self._on_task_end is None:
