@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import uuid
 from enum import Enum
 from pathlib import Path
 from time import time
@@ -15,6 +17,10 @@ PROCESSED_KEPT = 20_000
 THREADS_KEPT = 1_000
 THREAD_MAX_AGE = 7 * 24 * 60 * 60
 BOT_ACTIVITY_MAX_AGE = 7 * 24 * 60 * 60
+
+
+_RECORD_COLUMNS = ("record_id, pass_id, chat_id, chat_name, message_count, oldest, newest, reason, detail, "
+                   "window_keys, recorded_at, notified_at")
 
 
 class CatchupState(str, Enum):
@@ -30,6 +36,18 @@ class CatchupDropReason(str, Enum):
     PAGINATION = "pagination"
     PERMISSION = "permission"
     TOO_LARGE = "too_large"  # one message over the event-size cap that could not be fetched by id
+
+
+class UnhandledReason(str, Enum):
+    """Why a catch-up pass did not handle messages (``catchup_unhandled.reason``)."""
+
+    TOO_OLD = "too_old"
+    BOUNDARY_EXPIRED = "boundary_expired"
+    FAILURE = "failure"
+
+
+def window_key(chat_id: str, thread_id: str, start: float, end: float, reason: str) -> str:
+    return f"{chat_id}|{thread_id}|{start!r}|{end!r}|{reason}"
 
 
 class LarkInbox(SQLiteInbox):
@@ -68,6 +86,13 @@ class LarkInbox(SQLiteInbox):
             self._db.execute("ALTER TABLE catchup_dropped ADD COLUMN note TEXT NOT NULL DEFAULT ''")
         self._db.execute("CREATE TABLE IF NOT EXISTS catchup_thread_debt (thread_id TEXT PRIMARY KEY, "
                          "chat_id TEXT NOT NULL, start REAL NOT NULL, end REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)")
+        # What one catch-up pass could not handle, per chat; the operator notice and the self-check read it.
+        self._db.execute("CREATE TABLE IF NOT EXISTS catchup_unhandled (record_id TEXT PRIMARY KEY, pass_id TEXT NOT NULL, "
+                         "chat_id TEXT NOT NULL, chat_name TEXT NOT NULL, message_count INTEGER, oldest REAL NOT NULL, "
+                         "newest REAL NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL, window_keys TEXT NOT NULL, "
+                         "recorded_at REAL NOT NULL, notified_at REAL)")
+        # Message ids and window keys already recorded: a later pass over the same loss adds nothing.
+        self._db.execute("CREATE TABLE IF NOT EXISTS catchup_unhandled_seen (key TEXT PRIMARY KEY, at REAL NOT NULL)")
         self._db.commit()
         row = self._db.execute("SELECT at FROM boundary WHERE id = 1").fetchone()
         self.boundary: float | None = row[0] if row else None
@@ -200,15 +225,95 @@ class LarkInbox(SQLiteInbox):
                        "SELECT chat_id, start, end, attempts, thread_id FROM catchup_thread_debt ORDER BY start, end, chat_id")]
         from ..attention import DELIVERY_WINDOW
 
+        cutoff = time() - DELIVERY_WINDOW.total_seconds()
         with self._db:
-            self._db.execute("DELETE FROM catchup_dropped WHERE recorded_at < ?", (time() - DELIVERY_WINDOW.total_seconds(),))
+            self._db.execute("DELETE FROM catchup_dropped WHERE recorded_at < ?", (cutoff,))
+            self._db.execute("DELETE FROM catchup_unhandled WHERE recorded_at < ?", (cutoff,))
+            self._db.execute("DELETE FROM catchup_unhandled_seen WHERE at < ?", (cutoff,))
+        records = [self._record(row) for row in self._db.execute(f"SELECT {_RECORD_COLUMNS} FROM catchup_unhandled "
+                                                                  "ORDER BY oldest, record_id")]
+        covered = {key for record in records for key in record["window_keys"]}
         pending = len(windows)
         windows.extend({"chat_id": chat, "start": start, "end": end, "attempts": attempts,
                         "state": CatchupState.DROPPED.value, "reason": reason, "recorded_at": recorded_at,
                         **({"thread_id": thread_id} if thread_id else {}), **({"note": note} if note else {})}
                        for chat, start, end, attempts, reason, recorded_at, thread_id, note in self._db.execute(
-                           "SELECT chat_id, start, end, attempts, reason, recorded_at, thread_id, note FROM catchup_dropped ORDER BY start, end, chat_id"))
-        return {"pending": pending, "dropped": len(windows) - pending, "windows": windows}
+                           "SELECT chat_id, start, end, attempts, reason, recorded_at, thread_id, note FROM catchup_dropped ORDER BY start, end, chat_id")
+                       # A window a record already reports is shown through that record.
+                       if window_key(chat, thread_id, start, end, reason) not in covered)
+        return {"pending": pending, "dropped": len(windows) - pending + len(records), "windows": windows,
+                "unhandled": records}
+
+    @staticmethod
+    def _record(row: tuple[Any, ...]) -> dict[str, Any]:
+        (record_id, pass_id, chat_id, chat_name, count, oldest, newest, reason, detail, keys, recorded_at,
+         notified_at) = row
+        return {"record_id": record_id, "pass_id": pass_id, "chat_id": chat_id, "chat_name": chat_name,
+                "message_count": count, "oldest": oldest, "newest": newest, "reason": reason, "detail": detail,
+                "window_keys": json.loads(keys), "recorded_at": recorded_at, "notified_at": notified_at}
+
+    @serialized
+    def record_unhandled(self, pass_id: str, pass_started: float, messages: dict[str, dict[str, float]],
+                         names: dict[str, str], *, expired: bool) -> list[dict[str, Any]]:
+        """Write what one pass did not handle: the messages it counted (``chat id -> {message id: sent at}``) and
+        the windows it dropped since ``pass_started``. Anything an earlier pass already recorded is left out, so
+        replaying the same loss after a restart adds nothing. Returns the records written."""
+        now = time()
+        created: list[dict[str, Any]] = []
+
+        def seen(key: str) -> bool:
+            return self._db.execute("SELECT 1 FROM catchup_unhandled_seen WHERE key = ?", (key,)).fetchone() is not None
+
+        def write(chat: str, count: int | None, oldest: float, newest: float, reason: UnhandledReason,
+                  detail: str, keys: list[str], marks: list[str]) -> None:
+            record_id = uuid.uuid4().hex[:12]
+            self._db.execute("INSERT INTO catchup_unhandled (record_id, pass_id, chat_id, chat_name, message_count, "
+                             "oldest, newest, reason, detail, window_keys, recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                             (record_id, pass_id, chat, names.get(chat, ""), count, oldest, newest, reason.value,
+                              detail, json.dumps(keys), now))
+            self._db.executemany("INSERT OR IGNORE INTO catchup_unhandled_seen (key, at) VALUES (?, ?)",
+                                 [(mark, now) for mark in [*marks, *keys]])
+            created.append(self._record(self._db.execute(f"SELECT {_RECORD_COLUMNS} FROM catchup_unhandled "
+                                                         "WHERE record_id = ?", (record_id,)).fetchone()))
+
+        with self._db:
+            windows: dict[str, list[tuple[str, float, float, str, str]]] = {}
+            for chat, start, end, reason, thread_id in self._db.execute(
+                    "SELECT chat_id, start, end, reason, thread_id FROM catchup_dropped WHERE recorded_at >= ?",
+                    (pass_started,)).fetchall():
+                key = window_key(chat, thread_id, start, end, reason)
+                if not seen(key):
+                    windows.setdefault(chat, []).append((key, start, end, reason, thread_id))
+            message_reason = UnhandledReason.BOUNDARY_EXPIRED if expired else UnhandledReason.TOO_OLD
+            for chat, found in messages.items():
+                fresh = {message_id: at for message_id, at in found.items() if not seen(f"message:{message_id}")}
+                if not fresh:
+                    continue
+                absorbed = [item for item in windows.pop(chat, [])
+                            if item[3] in (CatchupDropReason.STALE.value, CatchupDropReason.BOUNDARY_EXPIRED.value)]
+                write(chat, len(fresh), min(fresh.values()), max(fresh.values()), message_reason, message_reason.value,
+                      [item[0] for item in absorbed], [f"message:{message_id}" for message_id in fresh])
+            for chat, items in windows.items():
+                groups: dict[UnhandledReason, list[tuple[str, float, float, str, str]]] = {}
+                for item in items:
+                    category = (UnhandledReason.BOUNDARY_EXPIRED if item[3] == CatchupDropReason.BOUNDARY_EXPIRED.value
+                                else UnhandledReason.TOO_OLD if item[3] == CatchupDropReason.STALE.value
+                                else UnhandledReason.FAILURE)
+                    groups.setdefault(category, []).append(item)
+                for category, group in groups.items():
+                    write(chat, None, min(item[1] for item in group), max(item[2] for item in group), category,
+                          ",".join(sorted({item[3] for item in group})), [item[0] for item in group], [])
+        return created
+
+    @serialized
+    def claim_notice(self) -> list[dict[str, Any]]:
+        """Records no operator notice covers yet, now marked as noticed: a restart cannot send them again."""
+        with self._db:
+            rows = self._db.execute(f"SELECT {_RECORD_COLUMNS} FROM catchup_unhandled WHERE notified_at IS NULL "
+                                    "ORDER BY oldest, record_id").fetchall()
+            self._db.executemany("UPDATE catchup_unhandled SET notified_at = ? WHERE record_id = ?",
+                                 [(time(), row[0]) for row in rows])
+        return [self._record(row) for row in rows]
 
     @serialized
     def processed(self, message_id: str) -> bool:

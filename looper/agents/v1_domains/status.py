@@ -25,12 +25,19 @@ _CATCHUP_WINDOW = _object({
     "reason": {"enum": [None, *(reason.value for reason in CatchupDropReason)]},
     "recorded_at": {"type": "number"}, "thread_id": _STR, "note": _STR,
 }, ["chat_id", "start", "end", "state", "attempts", "reason"])
+_CATCHUP_RECORD = _object({
+    "record_id": _STR, "pass_id": _STR, "chat_id": _STR, "chat_name": _STR,
+    "message_count": {"type": ["integer", "null"]}, "oldest": {"type": "number"}, "newest": {"type": "number"},
+    "reason": {"enum": ["too_old", "boundary_expired", "failure"]}, "detail": _STR,
+    "window_keys": _array(_STR), "recorded_at": {"type": "number"}, "notified_at": {"type": ["number", "null"]},
+}, ["record_id", "chat_id", "message_count", "oldest", "newest", "reason"])
 _CHANNELS = _object({"web": _object({"channel": {"const": "web"}, "healthy": _BOOL,
                                    "active_sse_streams": _INT})})
 _CHANNELS["additionalProperties"] = _object({
     "channel_id": _STR, "channel_type": _STR, "channel": _STR, "healthy": _BOOL,
     "active_conversations": _INT, "lark_cli_available": _BOOL, "transport": _STR,
-    "catchup": _object({"pending": _INT, "dropped": _INT, "windows": _array(_CATCHUP_WINDOW)}),
+    "catchup": _object({"pending": _INT, "dropped": _INT, "windows": _array(_CATCHUP_WINDOW),
+                        "unhandled": _array(_CATCHUP_RECORD)}),
 }, ["channel_id", "channel_type", "channel", "healthy", "catchup"])
 _STATUS = _object({
     "startup_steps": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},

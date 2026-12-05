@@ -313,6 +313,25 @@ async def _source_stream_items(limit: int = SHOWN) -> tuple[list[dict[str, Any]]
     return await attention_items(limit, since=datetime.now(timezone.utc) - DELIVERY_WINDOW)
 
 
+async def settle_catchup_checks(checks: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The self-check rows with each catch-up row the operator acknowledged in Needs you shown as ``ok``: it
+    stops failing under the same rule that lists the item again (its text changed, or a day passed)."""
+    failing = [check for check in checks if check.get("status") == "fail"
+               and str(check.get("id", "")).startswith("lark_catchup:")]
+    if not failing:
+        return checks
+    try:
+        acks = {row["item_key"]: row for row in await db_acks.active(kinds=["deliveries"])}
+    except Exception:
+        logger.exception("self-check: could not read the acknowledgements; catch-up rows stay failing")
+        return checks
+    now = datetime.now(timezone.utc)
+    settled = {check["id"] for check in failing if check["id"] in acks and not attention_acks.reappears(
+        "deliveries", acks[check["id"]], {"facts": {"source": "catchup"}, "title": check["detail"]}, now)}
+    return [{**check, "status": "ok", "detail": f"{check['detail']}; acknowledged"} if check.get("id") in settled
+            else check for check in checks]
+
+
 async def _catchup_items() -> list[dict[str, Any]]:
     if _catchup_checks is None:
         return []

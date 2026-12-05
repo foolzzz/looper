@@ -90,6 +90,18 @@ class ChannelRegistry:
                            else "Check the chat and forward any missed messages to Looper." if state == "dropped"
                            else "Looper will retry this window automatically.",
                 })
+            for record in channel.get("catchup", {}).get("unhandled", []):
+                times = [datetime.fromtimestamp(record[key], timezone.utc).isoformat() for key in ("oldest", "newest")]
+                count = record["message_count"]
+                checks.append({
+                    "id": f"lark_catchup:{channel['channel_id']}:record:{record['record_id']}",
+                    "label": "Lark catch-up dropped",
+                    "status": "fail",
+                    "detail": f"{record['chat_name'] or record['chat_id'] or 'Unknown chat'}: "
+                              f"{'an unknown number of' if count is None else count} messages not handled, "
+                              f"{times[0]} – {times[1]}; {record['reason']}",
+                    "fix": "Forward any you still need to Looper, then acknowledge this item in Needs you.",
+                })
         return checks
 
     async def start_bot(self, channel_id: str, start: Callable[[bool], Awaitable[bool]]) -> None:
