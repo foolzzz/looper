@@ -1924,14 +1924,18 @@ directly. It is not an isolation boundary.
   session back and carries on without planning again: a step whose Worker was
   running and cannot be adopted runs again as the same attempt with its feedback
   and workspace kept. With `worker.interrupted_hint.enabled` on (default off),
-  only when that attempt's latest Worker record ended `interrupted`, its new
+  only when the step's latest Worker record ended `interrupted` (the attempt's
+  own, else the same step's earlier attempts, so an operator stop followed by a
+  restart, which opens a new run and attempt, counts; never another step or
+  task) or was cut off by a model API connection failure (typed
+  `network failure`, written only with the switch on), its new
   Worker's first user message adds one fixed English line immediately after
   "Start your step": it names a typed, short reason (`deploy drain`,
-  `restart not adopted` or `run stopped`), warns about partial workspace changes,
+  `restart not adopted`, `run stopped` or `network failure`), warns about partial workspace changes,
   asks it to inspect git status and the files it will touch, and to check whether
   external side effects already happened before repeating them. Free-form errors
-  never reach this line. First runs, normal failures, new attempts and other
-  roles' prompts stay unchanged. The operator-only `worker_interrupted_hint.get`
+  never reach this line. First runs, other failures, steps whose last Worker record
+  completed and other roles' prompts stay unchanged. The operator-only `worker_interrupted_hint.get`
   and `worker_interrupted_hint.update` operations read/store the switch; null
   restores off. These operations also provide the generated CLI control;
   dashboard and channel task entry points need no companion changes because

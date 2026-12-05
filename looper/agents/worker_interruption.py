@@ -17,6 +17,7 @@ class InterruptionReason(StrEnum):
     DEPLOY_DRAIN = "deploy drain"
     RESTART_NOT_ADOPTED = "restart not adopted"
     RUN_STOPPED = "run stopped"
+    NETWORK_FAILURE = "network failure"
 
 
 # Exact legacy record values only. Never interpolate free-form errors into a prompt.
@@ -33,6 +34,16 @@ def reason_for(record: Mapping[str, Any]) -> InterruptionReason:
             pass
     return (InterruptionReason.RESTART_NOT_ADOPTED if record.get("error") in _RESTART_ERRORS
             else InterruptionReason.RUN_STOPPED)
+
+
+def interrupted(record: Mapping[str, Any]) -> bool:
+    """Whether a Worker record ended without finishing its work: stopped by Looper, or cut off by a model API
+    connection failure (its tools may already have acted). Any other failure is an ordinary retry."""
+    if record.get("status") == llm_records.RecordStatus.INTERRUPTED:
+        return True
+    metadata = record.get("metadata")
+    return (record.get("status") == llm_records.RecordStatus.FAILED and isinstance(metadata, dict)
+            and metadata.get("interruption_reason") == InterruptionReason.NETWORK_FAILURE.value)
 
 
 def instruction(reason: InterruptionReason) -> str:
