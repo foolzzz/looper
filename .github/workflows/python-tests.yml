@@ -62,6 +62,23 @@ jobs:
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
+  changelog-fragment:
+    # Hosted and cheap: a pull request that changes looper/ or web/src/ must add a fragment under changes/.
+    # A separate job keeps a missing-fragment failure from cancelling the test shards' routing inputs.
+    name: Changelog fragment
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check the changelog fragment
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: python3 scripts/ci/check_changelog_fragment.py
+
   route:
     # Always hosted: it must work when the self-hosted pool is down. Fork pull requests, and anything the pool
     # cannot take right now, get hosted runners; see scripts/ci/phy_route.py. The name is read by that script.
@@ -596,7 +613,7 @@ jobs:
 
   agent-system-result:
     name: Agent system tests
-    needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke]
+    needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]
     if: always()
     # On the pool only when every shard ran there AND they all succeeded (the pool is then known to be alive, and the
     # check is not stuck behind a lost pool's queue even though this job runs after a cancel or a failure); hosted
@@ -613,10 +630,12 @@ jobs:
           DASHBOARD_RESULT: ${{ needs.dashboard.result }}
           WHEEL_RESULT: ${{ needs.wheel-smoke.result }}
           PARTITION_RESULT: ${{ needs.shard-partition.result }}
+          CHANGELOG_RESULT: ${{ needs.changelog-fragment.result }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
           test "$CHANGES_RESULT" = success
           test "$SHARDS_RESULT" = success
+          test "$CHANGELOG_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
           for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT"; do
             case "$result" in
