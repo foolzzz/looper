@@ -1067,7 +1067,6 @@ async def _run_agent_system_watched(
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop_signal_handler(degraded_stop))
-        logger.warning("start-up is degraded: %s", database_check.detail)
         try:
             database_came_back = await _wait_for_database(dsn, degraded_state, degraded_stop)
             if not database_came_back:
