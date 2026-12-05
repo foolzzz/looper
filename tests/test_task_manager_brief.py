@@ -94,6 +94,56 @@ def test_looper_edit_appears_only_in_the_edit_line():
     assert "looper-edit" not in instructions(InteractionMode.ORCHESTRATED)
 
 
+# The DSH runner has no OS sandbox for its shell: its variant is selected by ``shell_sandbox=False`` only.
+DSH_HEAD = (
+    "You are this task's own session inside Looper. The user talks to you here about this one task.\n"
+    "Looper's task brief follows: what the task is, where it works and what happened so far.\n")
+
+
+def test_shell_sandbox_true_is_the_default_and_today_s_text():
+    for mode in (InteractionMode.DIRECT, InteractionMode.ORCHESTRATED):
+        assert instructions(mode, shell_sandbox=True) == instructions(mode)
+    assert brief_module._direct_lines(BUILTIN_TOOLS, shell_sandbox=True) == brief_module._direct_lines(BUILTIN_TOOLS)
+
+
+def test_dsh_orchestrated_text_differs_from_the_default_only_in_the_head():
+    default = instructions(InteractionMode.ORCHESTRATED)
+    dsh = instructions(InteractionMode.ORCHESTRATED, shell_sandbox=False)
+    assert dsh == default.replace(COMMON_HEAD, DSH_HEAD) and dsh != default
+
+
+def test_dsh_direct_instructions_exact():
+    assert brief_module.DSH_BUILTIN_TOOLS == ("read", "glob", "grep", "write", "edit", "bash")
+    assert instructions(InteractionMode.DIRECT, shell_sandbox=False) == (
+        DSH_HEAD
+        + "You work directly in the task's directory: it is the user's real checkout, so your changes land in their files.\n"
+        "Your built-in tools are read, glob, grep, write, edit and bash, besides Looper's task tools.\n"
+        "The file tools (read, glob, grep, write, edit) reach only the task directory; a path outside it is refused. "
+        "Your shell is not sandboxed: bash runs as the user, with their files, network and local ports, so the file tools' boundary is yours to keep there. "
+        "Use bash for what the task needs, such as running tests and builds or inspecting git state, and do not read or change anything outside the task directory with it.\n"
+        "Read and change the task through your task tools, and leave pushing and opening pull requests to the user.\n"
+        "When a tool refuses a path, do not retry it or look for a way around it, bash included; say what you could not do.\n"
+        "Looper reports changes to branches and tags to the user, and switching the checked-out branch stops your next turn until the user sorts it out, so do not switch branches unless the user asks.\n"
+        + COMMON_TAIL)
+
+
+def test_dsh_direct_text_makes_no_sandbox_claim_and_has_no_claude_code_only_content():
+    text = instructions(InteractionMode.DIRECT, shell_sandbox=False)
+    assert "looper-edit" not in text and "Claude Code" not in text and "MCP" not in text
+    assert "run in a sandbox" not in text and "sandbox denies" not in text
+    assert "not sandboxed" in text
+
+
+def test_dsh_builtin_names_follow_the_runner_allowlist():
+    from looper.agents.runtimes.dsh_runner import RUN_TOOLS
+    assert brief_module.DSH_BUILTIN_TOOLS == RUN_TOOLS
+
+
+def test_default_text_keeps_the_sandbox_sentences():
+    text = instructions(InteractionMode.DIRECT)
+    assert "Your shell commands run in a sandbox" in text and "When the sandbox denies a command" in text
+
+
 def test_container_and_host_notes_not_in_brief(monkeypatch, tmp_path):
     """The container steward's notes are for the operator: the task Manager's brief, its status tool and the
     Planner's per-worker view carry the same bytes with them as without."""

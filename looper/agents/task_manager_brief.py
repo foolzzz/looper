@@ -21,11 +21,38 @@ EDIT_LINE = (
     "before you retry.")
 
 
+_BRANCH_LINE = (
+    "Looper reports changes to branches and tags to the user, and switching the checked-out branch stops your "
+    "next turn until the user sorts it out, so do not switch branches unless the user asks.")
+
+
 def _listed(names: list[str], word: str) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} {word} {names[-1]}"
 
 
-def _direct_lines(builtin: tuple[str, ...]) -> list[str]:
+# The DSH runner's built-in tools (``dsh_runner.RUN_TOOLS``; a test pins the equality). Its shell has no OS sandbox.
+DSH_BUILTIN_TOOLS: tuple[str, ...] = ("read", "glob", "grep", "write", "edit", "bash")
+
+
+def _dsh_direct_lines() -> list[str]:
+    return [
+        "You work directly in the task's directory: it is the user's real checkout, so your changes land in their "
+        "files.",
+        f"Your built-in tools are {_listed(list(DSH_BUILTIN_TOOLS), 'and')}, besides Looper's task tools.",
+        "The file tools (read, glob, grep, write, edit) reach only the task directory; a path outside it is refused. "
+        "Your shell is not sandboxed: bash runs as the user, with their files, network and local ports, so the file "
+        "tools' boundary is yours to keep there. Use bash for what the task needs, such as running tests and builds "
+        "or inspecting git state, and do not read or change anything outside the task directory with it.",
+        "Read and change the task through your task tools, and leave pushing and opening pull requests to the user.",
+        "When a tool refuses a path, do not retry it or look for a way around it, bash included; say what you could "
+        "not do.",
+        _BRANCH_LINE,
+    ]
+
+
+def _direct_lines(builtin: tuple[str, ...], *, shell_sandbox: bool = True) -> list[str]:
+    if not shell_sandbox:
+        return _dsh_direct_lines()
     tools = (f"Your only built-in tool is {builtin[0]}" if len(builtin) == 1 else
              f"Your built-in tools are {_listed(list(builtin), 'and')}")
     missing = [name for name in _HABITUAL if name not in builtin]
@@ -49,18 +76,19 @@ def _direct_lines(builtin: tuple[str, ...]) -> list[str]:
         "through your task tools, and leave pushing and opening pull requests to the user.",
         "When the sandbox denies a command, do not retry it or look for a way around the sandbox; say what you could "
         "not do.",
-        "Looper reports changes to branches and tags to the user, and switching the checked-out branch stops your "
-        "next turn until the user sorts it out, so do not switch branches unless the user asks.",
+        _BRANCH_LINE,
     ]
 
 
-def instructions(mode: InteractionMode | str) -> str:
-    mode_line = ("\n".join(_direct_lines(BUILTIN_TOOLS))
+def instructions(mode: InteractionMode | str, *, shell_sandbox: bool = True) -> str:
+    """``shell_sandbox`` False is the DSH runner's wording: no OS sandbox, the file tools' roots are the boundary."""
+    mode_line = ("\n".join(_direct_lines(BUILTIN_TOOLS, shell_sandbox=shell_sandbox))
                  if InteractionMode(mode) is InteractionMode.DIRECT else
                  "Looper's background agents are working on this task now: you can read, but not change, "
                  "its files; answer questions from what you can read.")
+    who = "Claude Code session" if shell_sandbox else "session"
     return (
-        "You are this task's own Claude Code session inside Looper. The user talks to you here about this one task.\n"
+        f"You are this task's own {who} inside Looper. The user talks to you here about this one task.\n"
         "Looper's task brief follows: what the task is, where it works and what happened so far.\n"
         f"{mode_line}\n"
         "Looper commits the files you change at the end of each turn when the task works in its own worktree; "

@@ -56,7 +56,9 @@ async function validate(params: Record<string, any>): Promise<{ roots: string[];
   // Even a rejected credential must be scrubbed before any SDK work or diagnostic.
   if (typeof provider?.api_key === 'string') addSecret(provider.api_key);
   if (!nonempty(params.session_key) || !/^[A-Za-z0-9_-]+$/.test(params.session_key)
-      || !['manager', 'planner', 'worker', 'reviewer'].includes(params.role)
+      || !['manager', 'planner', 'worker', 'reviewer', 'task_manager'].includes(params.role)
+      // Looper's platform tools are the only tools beyond the built-ins: no session loads an MCP server.
+      || 'mcp_servers' in params || 'mcp' in params
       || !await directory(params.cwd) || !await directory(params.home, true) || !await directory(params.state_dir, true)
       || !Array.isArray(params.add_dirs) || !(await Promise.all(params.add_dirs.map((path: unknown) => directory(path)))).every(Boolean)
       || !params.env || typeof params.env !== 'object' || Array.isArray(params.env)
@@ -196,7 +198,9 @@ async function compose(params: Record<string, any>, resumed: boolean): Promise<o
     }
     if (!resumed) await ctx!.sessionPersistence.flush();
     sessions.set(record.id, record);
-    return { session_id: record.id, ...(resumed ? { resumed: true } : {}) };
+    // The launch check: what the guard admits and which roots it confines, as the runner holds them.
+    return { session_id: record.id, ...(resumed ? { resumed: true } : {}),
+      report: { tools: [...record.allowed].sort(), roots: [...record.roots] } };
   } catch (error) {
     let disposed = false;
     try { await record.handle?.dispose(); disposed = true; }
