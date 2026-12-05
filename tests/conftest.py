@@ -814,6 +814,26 @@ async def _created_project(
 
 
 @pytest.fixture(autouse=True)
+def _fallback_switch_without_a_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A launch test with no database pool has unreadable settings, and an unreadable cross-runtime fallback
+    switch counts as refuse (a security switch fails closed), which would stop every such launch. Those tests
+    are about something else, so the switch reads as its default (no row, allow) while no pool exists. A test
+    with a pool reads the real row; a test of the fail-closed read replaces ``get_settings`` itself."""
+    from looper.agents import fallback_policy
+    from looper.db.connection import PoolNotInitializedError
+
+    real = fallback_policy.system_settings.get_settings
+
+    async def get_settings(keys, pool=None):
+        try:
+            return await real(keys, pool=pool)
+        except PoolNotInitializedError:
+            return {}
+
+    monkeypatch.setattr(fallback_policy.system_settings, "get_settings", get_settings)
+
+
+@pytest.fixture(autouse=True)
 def _root_log_level() -> Iterator[None]:
     """Every test starts with the root logger at WARNING, Python's default. serve, mcp-server and the claude-code
     MCP entry set it to INFO in-process (log_redaction.log_to_stderr); without this, caplog in a later test of the

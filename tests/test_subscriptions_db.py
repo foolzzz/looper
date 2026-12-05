@@ -15,6 +15,7 @@ import pytest
 
 from looper.agents import processor
 from looper.agents.channels.base import PostOutcome, PostReceipt
+from looper.agents.ops.client_policy import MESSAGE
 from looper.agents.task_notice import TargetKind
 from looper.db import schedules as db_schedules, subscriptions as db_subs
 from tests.db_support import DSN, run_db, v1_api
@@ -505,7 +506,7 @@ def test_a_cursor_reset_waits_for_the_sources_writer_and_refuses_a_time_in_the_f
     scenario(check, monkeypatch, tmp_path)
 
 
-def test_a_client_enabling_with_a_profile_change_in_the_same_request_is_refused(monkeypatch, tmp_path):
+def test_a_client_enabling_with_a_profile_change_in_the_same_request_is_refused_by_the_policy(monkeypatch, tmp_path):
     async def run(pool):
         await lark_targets(pool)
         await source(pool)
@@ -520,11 +521,12 @@ def test_a_client_enabling_with_a_profile_change_in_the_same_request_is_refused(
             fields = {"name": "gossip", "cron": "5 * * * *", "timezone": "UTC", "kind": "subscription",
                       "requirement": INSTRUCTIONS, "run_budget_usd": 0.5, "notify_target": {"channel": "lark", "chat": DM},
                       "subscription": SUBSCRIPTION}
-            _, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields}, client=True)
+            _, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields}, client=False)
             sid = created["result"]["schedule"]["schedule_id"]
             status, refused = await call("schedule_admin.update", {"schedule_id": sid, "fields": {
                 "enabled": True, "profile_overrides": {"processor": "profile-gossip"}}}, client=True)
-            assert status == 400 and "request of its own" in refused["error"]["message"], refused
+            assert status == 403 and refused["error"]["code"] == "forbidden", refused
+            assert refused["error"]["message"] == MESSAGE, refused
             assert not await pool.fetchval("SELECT enabled FROM schedules WHERE id = $1", sid)
 
     run_db(run, monkeypatch, timeout=60, max_size=4)
@@ -887,7 +889,7 @@ def test_a_subscription_with_a_processor_that_cannot_run_is_not_enabled(monkeypa
 # --- Through the client API: the confirmation the operator gives ---
 
 
-def test_a_client_enabling_a_subscription_is_shown_what_it_will_do_and_confirms_the_target(monkeypatch, tmp_path):
+def test_a_clients_enabling_or_retargeting_a_subscription_is_refused_by_the_policy_and_changes_nothing(monkeypatch, tmp_path):
     class Hooks:
         source = "/Library/managed.json"
         events = ("UserPromptSubmit",)
@@ -906,41 +908,27 @@ def test_a_client_enabling_a_subscription_is_shown_what_it_will_do_and_confirms_
             fields = {"name": "gossip", "cron": "5 * * * *", "timezone": "America/Los_Angeles", "kind": "subscription",
                       "requirement": INSTRUCTIONS, "run_budget_usd": 0.5, "daily_budget_usd": 5,
                       "notify_target": {"channel": "lark", "chat": DM}, "subscription": SUBSCRIPTION}
-            status, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields},
+            status, refused = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields},
                                          client=True)
+            assert status == 403 and refused["error"]["code"] == "forbidden", refused
+            assert await pool.fetchval("SELECT count(*) FROM schedules") == 0
+            status, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields},
+                                         client=False)
             assert status == 200, created
             sid = created["result"]["schedule"]["schedule_id"]
-            status, pending = await call("schedule_admin.update", {"schedule_id": sid, "fields": {"enabled": True}},
-                                         client=True)
-            assert status == 202 and pending["status"] == "needs_confirmation", pending
-            text = pending["impact"]
-            for fact in (f"推送目标：Lark · {DM}", "（私聊）", "机器人身份：", "channel-lark", "每小时第 5 分钟（America/Los_Angeles）",
-                         "接下来 3 次：", "每天最多推送：24 次", "处理 Profile：", "来源：", "processor.chosen_profile",
-                         "本机有企业管理的 hooks，会看到处理的消息（UserPromptSubmit）", "单次 $0.5；每日 $5"):
-                assert fact in text, (fact, text)
-            assert text.count("-") >= 7
-            assert await pool.fetchval("SELECT enabled FROM schedules WHERE id = $1", sid) is False  # nothing yet
-            status, done = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 200, done
-            row = await pool.fetchrow("SELECT s.enabled, u.target_confirmed_at FROM schedules s "
+            for change in ({"enabled": True}, {"name": "renamed"}, {"notify_target": {"channel": "lark", "chat": GROUP}}):
+                status, refused = await call("schedule_admin.update", {"schedule_id": sid, "fields": change},
+                                             client=True)
+                assert status == 403 and refused["error"]["code"] == "forbidden", (change, refused)
+                assert refused["error"]["message"] == MESSAGE, refused
+            row = await pool.fetchrow("SELECT s.enabled, s.name, s.notify_chat, u.target_confirmed_at FROM schedules s "
                                       "JOIN subscriptions u ON u.schedule_id = s.id WHERE s.id = $1", sid)
-            assert row["enabled"] and row["target_confirmed_at"] is not None
-            # A rename needs no word; a new target does, and confirming it confirms it.
-            status, _ = await call("schedule_admin.update", {"schedule_id": sid, "fields": {"name": "renamed"}}, client=True)
-            assert status == 200
-            status, pending = await call("schedule_admin.update", {"schedule_id": sid, "fields": {
-                "notify_target": {"channel": "lark", "chat": GROUP}}}, client=True)
-            assert status == 202 and f"Lark · {GROUP}" in pending["impact"] and "（群聊）" in pending["impact"]
-            assert (await pool.fetchval("SELECT notify_chat FROM schedules WHERE id = $1", sid)) == DM
-            await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            row = await pool.fetchrow("SELECT s.notify_chat, u.target_confirmed_at FROM schedules s "
-                                      "JOIN subscriptions u ON u.schedule_id = s.id WHERE s.id = $1", sid)
-            assert row["notify_chat"] == GROUP and row["target_confirmed_at"] is not None
+            assert (row["enabled"], row["name"], row["notify_chat"], row["target_confirmed_at"]) == (False, "gossip", DM, None)
 
     run_db(run, monkeypatch, timeout=60, max_size=4)
 
 
-def test_a_client_can_confirm_the_target_as_it_is_and_reset_the_cursor_after_confirming_it_too(monkeypatch, tmp_path):
+def test_a_client_cannot_confirm_a_target_or_reset_a_cursor_and_nothing_is_pending(monkeypatch, tmp_path):
     async def run(pool):
         await lark_targets(pool)
         await source(pool)
@@ -951,25 +939,21 @@ def test_a_client_can_confirm_the_target_as_it_is_and_reset_the_cursor_after_con
             fields = {"name": "gossip", "cron": "5 * * * *", "timezone": "UTC", "kind": "subscription",
                       "requirement": INSTRUCTIONS, "run_budget_usd": 0.5, "notify_target": {"channel": "lark", "chat": DM},
                       "subscription": SUBSCRIPTION}
-            _, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields}, client=True)
+            _, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields}, client=False)
             sid = created["result"]["schedule"]["schedule_id"]
-            status, pending = await call("schedule_admin.confirm_target", {"schedule_id": sid}, client=True)
-            assert status == 202 and "确认推送目标" in pending["impact"] and "推送目标：" in pending["impact"]
+            status, refused = await call("schedule_admin.confirm_target", {"schedule_id": sid}, client=True)
+            assert status == 403 and refused["error"]["code"] == "forbidden" and refused["error"]["message"] == MESSAGE
+            assert "confirmation_id" not in refused
             assert await pool.fetchval("SELECT target_confirmed_at FROM subscriptions WHERE schedule_id = $1", sid) is None
-            status, done = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 200 and done["result"]["schedule"]["subscription"]["target_confirmed_at"]
             when = "2026-01-01T00:00:00-08:00"
-            status, pending = await call("schedule_admin.reset_cursor", {"schedule_id": sid, "after": when}, client=True)
-            assert status == 202 and "Reset the cursor" in pending["impact"] and "2026-01-01T08:00:00+00:00" in pending["impact"]
-            status, done = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 200 and done["result"]["cursor"]["events_after"] == 0
-            status, refused = await call("schedule_admin.confirm_target", {"schedule_id": sid + "x"}, client=True)
-            assert status == 404
+            status, refused = await call("schedule_admin.reset_cursor", {"schedule_id": sid, "after": when}, client=True)
+            assert status == 403 and refused["error"]["code"] == "forbidden", refused
+            assert "confirmation_id" not in refused
 
     run_db(run, monkeypatch, timeout=60, max_size=4)
 
 
-def test_a_confirmation_does_not_apply_to_a_schedule_that_changed_after_it_was_shown(monkeypatch, tmp_path):
+def test_a_confirmation_id_of_a_refused_client_call_does_not_exist(monkeypatch, tmp_path):
     async def run(pool):
         await lark_targets(pool)
         await source(pool)
@@ -980,13 +964,12 @@ def test_a_confirmation_does_not_apply_to_a_schedule_that_changed_after_it_was_s
             fields = {"name": "gossip", "cron": "5 * * * *", "timezone": "UTC", "kind": "subscription",
                       "requirement": INSTRUCTIONS, "run_budget_usd": 0.5, "notify_target": {"channel": "lark", "chat": DM},
                       "subscription": SUBSCRIPTION}
-            _, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields}, client=True)
+            _, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields}, client=False)
             sid = created["result"]["schedule"]["schedule_id"]
-            status, pending = await call("schedule_admin.confirm_target", {"schedule_id": sid}, client=True)
-            assert status == 202
-            await call("schedule_admin.update", {"schedule_id": sid, "fields": {"subscription": {"max_events": 7}}})
-            status, refused = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 409 and "changed" in refused["error"]["message"]
+            status, refused = await call("schedule_admin.confirm_target", {"schedule_id": sid}, client=True)
+            assert status == 403
+            status, refused = await call("/api/v1/confirm", {"confirmation_id": "none"}, client=True)
+            assert status == 404 and refused["error"]["code"] == "not_found", refused
             assert await pool.fetchval("SELECT target_confirmed_at FROM subscriptions WHERE schedule_id = $1", sid) is None
 
     run_db(run, monkeypatch, timeout=60, max_size=4)
