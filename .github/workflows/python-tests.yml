@@ -299,6 +299,7 @@ jobs:
           # Pool only: the test guard writes its session-level failures here (they are not in the JUnit file); the
           # rerun step reruns nothing unless the file exists and lists none. Empty on hosted runners: nothing written.
           PYTEST_LOOPER_SESSION_REPORT: ${{ matrix.runner == 'phy-looper' && 'agent-shard-session.json' || '' }}
+          LOOPER_TEST_REUSE_LOG: ${{ runner.temp }}/reuse.log
         # Let idle workers take queued slow cases instead of leaving one worker with a long tail. The partition tests
         # (tests/test_ci_shards.py, about 11 min of real collections) run in their own job, not on a shard's critical path.
         # A test running longer than 240 s dumps every thread's stack (no kill). Near the job limit pytest gets SIGINT
@@ -342,6 +343,8 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           echo "PGCAT shard=$SHARD"
+          echo "PGCAT rebuilds=$(grep -c REBUILT "$RUNNER_TEMP/reuse.log" 2>/dev/null || echo 0)"
+          grep REBUILT "$RUNNER_TEMP/reuse.log" 2>/dev/null | sed 's/^/PGCAT /' | sort | uniq -c | sort -rn | head -80 || true
           bash scripts/ci/pg_peak_report.sh "$RUNNER_TEMP/pg-peak.csv" || true
           bash scripts/ci/job_mem_report.sh "$RUNNER_TEMP/job-mem.csv" "$RUNNER_TEMP/job-mem-top.txt" || true
 

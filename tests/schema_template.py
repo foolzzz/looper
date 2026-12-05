@@ -381,6 +381,7 @@ async def populate(target: Any, dsn: str) -> bool:
 
 _REUSE_PREFIX = "looper_reuse_"
 _reused: dict[str, tuple[str, str, str]] = {}  # dsn -> (schema, fingerprint, structure of the untouched copy)
+_last_test = ""
 _denied: set[str] = set()  # dsns where this role may not switch off foreign-key triggers: no reuse there
 
 
@@ -479,6 +480,8 @@ async def reuse(dsn: str, max_size: int) -> Any | None:
     fp = fingerprint()
     baseline = _baselines[(dsn, fp)]
     schema, known_fp, expected = _reused.get(dsn, ("", "", ""))
+    global _last_test
+    handed_to, _last_test = _last_test, os.environ.get("PYTEST_CURRENT_TEST", "")
     if schema:
         pool = await asyncpg.create_pool(dsn, min_size=1, max_size=max_size, server_settings={"search_path": schema})
         try:
@@ -494,6 +497,9 @@ async def reuse(dsn: str, max_size: int) -> Any | None:
         await pool.close()
         _reused.pop(dsn, None)
         await _drop(dsn, schema)
+        if os.environ.get("LOOPER_TEST_REUSE_LOG"):
+            with open(os.environ["LOOPER_TEST_REUSE_LOG"], "a") as log:
+                log.write(f"REBUILT after {handed_to}\n")
         if dsn in _denied:
             return None
     schema = f"{_REUSE_PREFIX}{os.getpid()}_{uuid.uuid4().hex[:8]}"
