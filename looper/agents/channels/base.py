@@ -12,9 +12,23 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from ..bus import MessageBus
+from ..bus import MessageBus, _journaled
 from ..message import MessageEnvelope, MessageType
 from ..task_notice import NotifyTarget
+
+
+def settle_sent(bus: MessageBus, envelope: MessageEnvelope) -> None:
+    """Mark an envelope the channel finished sending as delivered, without an await a stop could land on.
+
+    Call it right after ``deliver`` returned, before the loop's next await. ``MessageBus.settle_soon`` counts the
+    id as delivered in memory at once and queues the durable write, which ``MessageBus.shutdown`` waits for; a
+    graceful shutdown's compaction drops the entry by the in-memory mark even if that write failed. So a stop
+    landing at any later await cannot leave a sent message undelivered, and a restart does not send it a second
+    time. An envelope whose send did not finish never reaches this call and stays undelivered for replay. A
+    transient envelope (a status) was never journaled and is not marked, as ``subscribe`` would not mark it.
+    """
+    if _journaled(envelope):
+        bus.settle_soon([envelope.message_id])
 
 
 class DeliveryFailure(StrEnum):
