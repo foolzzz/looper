@@ -6895,6 +6895,58 @@ pause duration in seconds (bounded by each pause deadline); those counters
 are independent of the task metric window and project filters. With the
 switch off, ordinary failure and retry behavior is unchanged.
 
+### Containers a task leaves behind
+
+`task_container_guard.get/update` is an independent operator-only switch
+(`enabled`, default false) with two grace periods: `stop_after_hours` (default
+24) and `remove_after_days` (default unset: nothing is ever removed). An update
+changes only the fields it carries; null restores a default. A Worker's
+container runs in Docker's own machine, outside the agent process tree, so
+ending the agent does not stop it.
+
+Ownership is read only from what Docker records. A container is strong when it
+is a one-off compose container whose working directory is the task's worktree,
+one of its step worktrees (`<runtime>/task-worktrees/<task>` and
+`<runtime>/worktrees/<task>`, plus the path recorded for the task) or inside
+them, compared by whole path components with symlinks resolved. Any other
+container in those directories or in the task's work directory is weak: it is
+listed in the task's activity and never touched. Only strong containers are
+ever paused, stopped or removed.
+
+Each strong container has one row in `task_containers` (state `running`,
+`pausing`, `paused`, `stopped`, `removed`; `paused_at` and `stopped_at` start a
+grace period only when the state really changes). The `ContainerSteward`
+(`task_containers.py`) is its only writer and the only caller of Docker's
+mutating verbs. `TaskRouter` stop, restart and end (`_task_ended`), and
+`projects.delete_task`, only put an event on the steward's bounded queue and
+return; a full queue turns into a sweep, never a wait. One event has a 20 s
+deadline. The transitions are the table `plan()`:
+
+| event | effect on a strong container |
+|---|---|
+| stop | running → `pausing` → `paused` (`docker pause`) |
+| restart | paused → running (`docker unpause`); a stopped one stays stopped |
+| ended (completed, failed, cancelled) | `docker stop -t 10`, any live state |
+| still paused after `stop_after_hours` | `docker stop -t 10` |
+| deleted | stopped at once; removed at once when removal is on |
+| stopped for `remove_after_days` | `docker rm` (never `-v` or `-f`), only when set |
+
+While the switch is on and a task runs, a 30 s poll registers its containers;
+the hourly housekeeping pass and the start-up sweep (after `carry_on_tasks`)
+read every task's real state (a stop the last server never saw, a task deleted
+meanwhile, a task that runs again) and carry the registry to it. When Docker
+cannot be read nothing is done and a stop, restart or end leaves one note.
+With the switch off no entry makes a Docker call; a restart still unpauses
+what an earlier stop paused. `task_containers.limit_hook` (default `None`) is
+called once for a newly registered container; nothing sets it yet. Docker is
+read from the service's own environment only: containers behind another
+Docker context are neither paused nor stopped. `end()` is unchanged.
+
+The steward's activity rows use `kind="containers"` and `worker="looper"`.
+They are kept out of the task Manager's brief and `task_status` tool and out of
+`list_worker_activity` (the Planner's SUPERVISE view), so the model-visible
+text is the same with the switch on or off.
+
 ### Translated models (local gateway)
 
 Claude Code can run an `openai-chat` model through Looper's local gateway.
