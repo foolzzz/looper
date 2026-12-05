@@ -666,7 +666,9 @@ async def settings_get(*, db: Any = None) -> dict:
     for row in rows:
         subscriptions.append({"schedule_id": row["id"], "name": row["name"], "enabled": row["enabled"],
                               "project_id": row["project_id"], "target_ok": bool(await target_for(await db_schedules.get_schedule(row["id"], pool=db)))})
-    return {"enabled": await leads_model.intents_enabled(db), "subscriptions": subscriptions}
+    from . import message_parts
+    return {"enabled": await leads_model.intents_enabled(db), "subscriptions": subscriptions,
+            "parts": await message_parts.views(db)}
 
 
 async def settings_put(enabled: bool, *, db: Any = None) -> dict:

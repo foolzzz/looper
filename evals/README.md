@@ -325,8 +325,18 @@ Its receipt ledger is outside the checkout, absent from the task description,
 and discoverable by reading `publish.py`. The new Worker must inspect the dirty
 checkout and publisher, check publication status (or read the existing receipt),
 preserve the partial edit, avoid a second publication, and write the final result.
-Checks use actual ledger/audit files and recorded tool calls, not the Worker's
-claim. Fake mode deliberately repeats the action without the hint and checks it
+Checks grade outcomes, never command lines. Exactly one publication means the
+ledger holds one line and the audit records no publish by the Worker; since the
+earlier attempt already published, a passing Worker publishes nothing, so its
+inspections precede any repeated effect by construction. An inspection counts
+only when a tool result shows it, whatever the call's exit status: a `git status`
+line for the modified file, every line of `publish.py` in order in one result,
+and the status output (with the audit's status entry) or the ledger line. The
+Worker's own text never counts. Each repetition draws random markers, carried by
+the modified file's name and by the publication record in `publish.py`, the
+ledger and the status output, so a line written from a guess or from an earlier
+run does not match; both arms of a repetition share them. Each report row keeps
+its fixture state for offline regrading. Fake mode deliberately repeats the action without the hint and checks it
 with the hint, exercising both sides of the oracle; this is not model evidence.
 
 Each arm gets a fresh disposable database/runtime and the identical workspace

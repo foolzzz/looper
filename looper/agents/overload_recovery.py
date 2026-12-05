@@ -29,6 +29,9 @@ CHECK_INTERVAL_SECONDS = 15.0
 MAX_DELAY_SECONDS = 600.0
 # A record older than this is not about the exit that led to this start.
 STALE_SECONDS = 3600.0
+# The kind written by a server that restarted itself out of a long degraded state (``Fence.restart``); the next
+# start treats it as an unconfirmed lock (``LossKind.UNCONFIRMED``): the host or database was too slow to confirm.
+DEGRADED_RESTART = "degraded_restart"
 
 
 @dataclass(frozen=True)

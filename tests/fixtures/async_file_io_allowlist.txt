@@ -65,7 +65,6 @@ looper/agents/kept_dirs.py	scan_at_start	.exists	0	existing
 looper/agents/kept_dirs.py	scan_at_start	.iterdir	0	existing
 looper/agents/kept_dirs.py	scan_at_start	.is_dir	0	existing
 looper/agents/kept_dirs.py	scan_at_start	.exists	1	existing
-looper/agents/kept_dirs.py	scan_at_start	shutil.rmtree	0	existing
 looper/agents/kept_run.py	KeptRun.attach	.stat	0	existing
 looper/agents/kept_run.py	KeptRun.attach	.open	0	existing
 looper/agents/kept_run.py	KeptRun.attach	.open	1	existing

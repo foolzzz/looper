@@ -2428,8 +2428,9 @@ ACCEPTANCE_TASKS = (
         files=_slug_files(),
         check=_check_slug,
         flow_check=_slug_checks_name_the_test,
+        # No min_reviews: the requirement asks for no review, and with the evidence gate on a review step is optional.
         expect={"min_checks_defined": 3, "min_criteria_checked": 3, "max_trivial_checks": 0,
-                "max_evidence_breaches": 0, "min_reviews": 1},
+                "max_evidence_breaches": 0},
         fake={"plan": [{**_step("s1", "Implement slugify in slug.py for the three cases.", _SLUG_CRITERIA,
                                  review=True), "checks": _SLUG_CHECKS}],
               "attempts": {"s1": [{"status": "completed", "files": {"slug.py": _SLUG_OK}}]}},

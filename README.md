@@ -279,15 +279,29 @@ messages = "daily"
 ```
 
 `looper serve` then writes `looper-<database>-<UTC stamp>.messages.dump` in the
-same `backups/` directory, at most once a day, and keeps the newest 7. The name
-ends in `.messages.dump`, which a schema-change dump
+same `backups/` directory, at most once a day, and keeps the newest
+`messages_keep` copies (an integer from 1 to 60, default 7):
+
+```toml
+[backup]
+messages = "daily"
+messages_keep = 30
+```
+
+Each copy is a `pg_dump` of `source_events`, so the disk cost grows with the
+message history: up to `messages_keep` times the size of one daily dump. To
+purge, lower `messages_keep` and let the next daily run rotate the excess out,
+or delete old `*.messages.dump` files from `backups/` directly. The name ends
+in `.messages.dump`, which a schema-change dump
 (`looper-<database>-<UTC stamp>.dump`) cannot match, so rotating one database
 cannot delete the other's files. Rotation deletes only those message backups.
 Schema-change dumps, other databases and any other name stay. Omit `messages`,
 or set `"off"`, and serve does not take this backup and does not delete one.
 A failed attempt is not retried until a day later, or at the next start when
 the newest copy is already a day old. Restore a message backup into a database
-that already has the source's chats.
+that already has the source's chats. The backups directory is owner-only; an
+existing directory with group or other permissions is tightened to 0700
+before a backup is written.
 
 Without a usable `pg_dump`, or when the backup fails, serve exits before it
 changes anything. A bridge upgrade refuses `looper serve --skip-backup`. A
@@ -434,7 +448,10 @@ the browser app, not the Looper server or its stored tasks.
 
 The dashboard uses operator authentication: on the server's machine `looper dashboard` opens a signed-in browser
 with a one-time link; any browser can also sign in with the user name and password set by
-`looper auth set-password`. Sign-in sessions persist across restarts for 7 days;
+`looper auth set-password`. A new installation gets a random user name and password on its first start:
+`looper service install` shows them once, `looper auth show-password` shows them again until you change the
+password (`looper auth set-password --generate` makes a new pair). A server that listens on an address other than
+loopback does not start without a password. Sign-in sessions persist across restarts for 7 days;
 `looper auth sign-out-everywhere` ends them all. Programs use an operator Bearer token or an API client
 token; client management is operator-only. Migrated v1 operations below use POST with a JSON body and return
 200 `{status: "ok", result: ...}` (`OpOk`), or a typed error; see the reference for client confirmations.
@@ -480,6 +497,7 @@ never shows the value.
 | `server.host` | No | Address to bind (default `127.0.0.1`) |
 | `server.port` | No | Port (default 8767) |
 | `server.public_url` | No | The dashboard's address as people open it (for example `https://looper.example.com`), for the links that task-end notices and schedule messages send to Telegram and Lark; unset, the server's own `http://<host>:<port>`. An invalid value stops `looper serve` from starting |
+| `server.allowed_hosts` | No | File only. Host names, besides IP addresses, `localhost` and the `public_url` host, that may reach a server listening on a non-loopback address (for example `["mac.local"]`); any other Host name is answered with 403 |
 | `server.log_level` | No | `debug`, `info`, `warning` or `error` (default `info`) |
 | `server.loop_stack_seconds` | No | Seconds an event-loop block lasts before the server logs the loop thread's stack (default `1.0`, up to `5.0`; file only). Must not be below `server.loop_count_seconds` |
 | `server.loop_count_seconds` | No | Seconds from which an event-loop block is counted, without a stack, in one `loop blocks` summary line per minute that has any (count, longest block, top innermost frames; default `0.25`, from `0.1`; file only) |
