@@ -281,7 +281,7 @@ def _portable_layer_environment(raw: Any) -> Any:
     return [entry for entry in raw if not isinstance(entry, Mapping) or entry.get("key") != AGENT_TEAMS]
 
 
-def layer_entry(row: Mapping[str, Any], include_secrets: bool) -> dict[str, Any]:
+def layer_entry(row: Mapping[str, Any], *, include_secrets: bool) -> dict[str, Any]:
     entry = {"scope": row["scope"]}
     if row.get("role"):
         entry["role"] = row["role"]
@@ -473,7 +473,7 @@ async def stored_cost_guard_settings(conn: Any) -> dict[str, Any]:
 
 
 def schedule_entry(row: Mapping[str, Any], profile_names: Mapping[str, str],
-                   include_secrets: bool) -> dict[str, Any]:
+                   *, include_secrets: bool) -> dict[str, Any]:
     """A schedule as the file holds it: no enabled flag, runs or counters, and no directory (``repoint`` when it had
     one of its own)."""
     entry = {name: row[name] for name in _SCHEDULE_FIELDS}
@@ -558,7 +558,7 @@ async def export_chunks(
         "providers": providers,
         "models": [model_entry(r) for r in await db.read_models(conn) if not r["builtin"]],
         "profiles": [profile_entry(r) for r in await db.read_profiles(conn) if not r["builtin"]],
-        "settings": {"layers": [layer_entry(r, include_secrets) for r in layers if r["project_id"] is None],
+        "settings": {"layers": [layer_entry(r, include_secrets=include_secrets) for r in layers if r["project_id"] is None],
                      "roles": [role_entry(r) for r in await db.read_roles(conn)]},
         "channels": channels,
         "installs": [install_entry(r) for r in installs if r["scope"] == "global"],
@@ -656,7 +656,7 @@ async def export_chunks(
                     {"acceptance_checks": project["acceptance_checks"]} if project.get("acceptance_checks") else {}) | (
                     {"memory_closeout": "on"} if project.get("memory_closeout") == "on" else {}),
                 **({"skill_proposals": project["skill_proposals"]} if project.get("skill_proposals") else {}),
-                "layers": [layer_entry(r, include_secrets) for r in layers if r["project_id"] == project["id"]],
+                "layers": [layer_entry(r, include_secrets=include_secrets) for r in layers if r["project_id"] == project["id"]],
                 "knowledge": [document_entry(r) for r in documents[project["id"]]],
                 "items": owned,
                 "installs": [install_entry(r) for r in installs if r["project_id"] == project["id"]],
@@ -666,7 +666,7 @@ async def export_chunks(
                 by_id = {row["id"]: row for row in items}
                 entry["role_templates"] = [role_template_entry(r, by_id) for r in templates[project["id"]]]
             if schedules[project["id"]]:  # likewise its schedules
-                entry["schedules"] = [schedule_entry(r, profile_names, include_secrets)
+                entry["schedules"] = [schedule_entry(r, profile_names, include_secrets=include_secrets)
                                   for r in schedules[project["id"]]]
             summary.secrets += sum(_env_secret_count(layer["env"]) for layer in entry["layers"])
             summary.secrets += sum(len(s["env"]) for s in entry.get("schedules", ()) if s.get("kind") == "command")
