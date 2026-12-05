@@ -352,7 +352,7 @@ def test_an_api_client_cannot_write_engine_options_but_the_operator_can(tmp_path
             assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE name = 'Client made'") == 0
             # a read-modify-write body that sends the stored value back unchanged is accepted, and writes nothing
             status, answer = await call("profiles.update", {"profile_id": pid, "fields": {
-                "engine_options": json.loads(before), "custom_prompt": "client edit"}}, client=True)
+                "engine_options": json.loads(before), "web_search": False}}, client=True)
             assert status != 403, answer
             # the operator writes as today
             status, answer = await call("profiles.update", {"profile_id": pid, "fields": {

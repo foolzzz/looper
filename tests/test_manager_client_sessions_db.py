@@ -348,6 +348,120 @@ def test_a_client_turn_cannot_confirm_a_pending_item_even_in_the_same_chat(
     _run(test, mode, tmp_path)
 
 
+def test_a_client_session_writes_only_its_own_tasks_and_nothing_off_its_allowlist(
+        mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """``client_policy`` in the client's chat session: a supplement or control for another client's, the operator's
+    or a scheduled task, a project that does not exist, an Agent Profile choice and a confirmation are refused before
+    anything is validated, asked or registered; the client's own task takes its supplement."""
+    from types import SimpleNamespace
+
+    from looper.agents.ops import client_policy
+    from looper.db import projects, task_changes, tasks
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        project = await projects.create_project(name="calc", work_dir="/w", pool=pool)
+        await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement) "
+                           "VALUES ('sched-1', $1, 'nightly', '0 9 * * *', 'UTC', 'Check it')", project["id"])
+        for task_id, client_id, schedule_id in (("task-own", "client-a", None), ("task-other", "client-b", None),
+                                                ("task-operator", None, None), ("task-scheduled", None, "sched-1")):
+            await tasks.create_task(task_id=task_id, requirement="build calc", project_id=project["id"],
+                                    work_dir="/w", status="running", client_id=client_id, schedule_id=schedule_id,
+                                    pool=pool)
+        ops = ManagerOps(Platform(bus=None, task_router=SimpleNamespace(has_planner=lambda task_id: False),
+                                  manager=rig.manager), url="http://127.0.0.1:9/", token="synthetic-token")
+        ops._working_at = ops._clock()
+        rig.manager.ops = ops
+        await _thread(pool, "thread-a", "client-a")
+        a = _client_resident(rig, "client-a", _Resident("sess-a"))
+        refused = [*(("looper_task_instruct", {"task_id": task_id, "text": "also do this"})
+                     for task_id in ("task-other", "task-operator", "task-scheduled", "no-such-task")),
+                   *(("looper_task_control", {"task_id": task_id, "action": action})
+                     for task_id in ("task-other", "task-operator", "task-scheduled")
+                     for action in ("stop", "cancel", "restart")),
+                   ("looper_task_create", {"requirement": "r", "title": "t", "project": "no-such-project"}),
+                   ("looper_task_create", {"requirement": "r", "title": "t", "project": "calc",
+                                           "profiles": {"worker": "agent-sonnet"}})]
+        seen: dict[str, Any] = {"refused": []}
+
+        async def calls(on_event: Any) -> None:
+            binding = rig.manager._running_token.binding
+            for name, arguments in refused:
+                seen["refused"].append((name, arguments, await ops.call(name, arguments, binding=binding,
+                                                                         session_key=_key("client-a"))))
+            seen["update"] = await ops.call("looper_task_update", {"task_id": "task-own", "title": "renamed"},
+                                            binding=binding, session_key=_key("client-a"))
+            seen["pending"] = dict(ops._pending)
+            # The stand-in's stream has no tool_use to match a write against; the policy is what this test is about.
+            rig.manager._running_token.ops_turn.require_match = False
+            seen["own"] = await ops.call("looper_task_instruct", {"task_id": "task-own", "text": "also do this"},
+                                         binding=binding, session_key=_key("client-a"))
+
+        a.on_turn = calls
+        await rig.reply(await _sent(rig, pool, _client("change these tasks", "client-a", "thread-a")))
+        assert len(seen["refused"]) == len(refused)
+        for name, arguments, answer in seen["refused"]:
+            assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", (name, arguments, answer)
+            assert answer["error"]["message"] == client_policy.MESSAGE, (name, arguments, answer)
+        assert seen["update"]["error"]["code"] == "forbidden", seen["update"]  # no longer on the session's list
+        assert seen["pending"] == {}
+        for task_id in ("task-other", "task-operator", "task-scheduled"):
+            row = await tasks.get_task(task_id, pool=pool)
+            assert row["status"] == "running" and row["requirement"] == "build calc", row
+            assert await task_changes.supplements(task_id, limit=10, pool=pool) == []
+        assert await pool.fetchval("SELECT count(*) FROM tasks") == 4
+        assert (await tasks.get_task("task-own", pool=pool)).get("title") != "renamed"
+        assert seen["own"]["status"] == "ok", seen["own"]  # positive control: its own task takes the supplement
+        assert len(await task_changes.supplements("task-own", limit=10, pool=pool)) == 1
+
+    _run(test, mode, tmp_path)
+
+
+def test_a_scenario_managers_client_session_is_judged_by_the_client_policy_too(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The client session of a scenario Manager is a CLIENT-kind session: a write on a task that is not the client's
+    own is refused there before it is validated, asked or registered, as in the default Manager's."""
+    from types import SimpleNamespace
+
+    from looper.agents.ops import client_policy
+    from looper.agents.ops.service import scope_for
+    from looper.db import projects, task_changes, tasks
+    from tests.test_scenario_session_routing_db import MANAGER, _scenario
+
+    async def body(pool: Any) -> None:
+        rig = await _scenario(pool, tmp_path, "per_chat")
+        await rig.start()
+        try:
+            project = await projects.create_project(name="calc", work_dir="/w", pool=pool)
+            for task_id, client_id in (("task-own", "client-a"), ("task-other", "client-b"), ("task-operator", None)):
+                await tasks.create_task(task_id=task_id, requirement="build calc", project_id=project["id"],
+                                        work_dir="/w", status="running", client_id=client_id, pool=pool)
+            ops = ManagerOps(Platform(bus=None, task_router=SimpleNamespace(has_planner=lambda task_id: False),
+                                      manager=rig.manager), url="http://127.0.0.1:9/", token="synthetic-token",
+                             scope=scope_for(rig.manager._definition))
+            ops._working_at = ops._clock()
+            rig.manager.ops = ops
+            scope = ops.scope
+            assert scope.manager_id == MANAGER and "looper_task_instruct" in scope.tools  # a scenario Manager's scope
+            key = _key("client-a")
+            assert session_routing.parse_key_text(key).kind is session_routing.SessionKind.CLIENT
+            answers = [(task_id, await ops.call("looper_task_instruct", {"task_id": task_id, "text": "also do this"},
+                                                 session_key=key))
+                       for task_id in ("task-other", "task-operator", "no-such-task")]
+            for task_id, answer in answers:
+                assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", (task_id, answer)
+                assert answer["error"]["message"] == client_policy.MESSAGE, (task_id, answer)
+            assert not ops._pending
+            for task_id in ("task-other", "task-operator"):
+                assert await task_changes.supplements(task_id, limit=10, pool=pool) == []
+            # Positive control: the policy lets the client's own task through (it is not the allowlist refusing above).
+            assert await ops._client_policy("looper_task_instruct", {"task_id": "task-own", "text": "x"},
+                                            "client-a") is None
+        finally:
+            await rig.close()
+
+    run_db(body, monkeypatch, timeout=90)
+
+
 def test_the_operators_session_list_does_not_show_client_sessions(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
     async def test(rig: _Rig, pool: Any) -> None:
         await _thread(pool, "thread-a", "client-a")

@@ -23,6 +23,11 @@ def isolated_scheduler(monkeypatch):
         monkeypatch.setattr(scheduler_settings, name, getattr(scheduler_settings, name))
 
 
+def _refused(status, answer):  # configuration export and import are operator-only operations
+    assert status == 403 and answer["error"] == {"code": "forbidden", "message": "operator identity is required"}, answer
+    assert "confirmation_id" not in answer
+
+
 async def request(server, token, action, data):
     status, _, answer = await _send(server, f"POST /api/v1/{action}", _bearer(token), json.dumps(data))
     return status, answer
@@ -56,17 +61,19 @@ def test_import_rechecks_cost_enforcement_before_execution(tmp_path, monkeypatch
         async with _serving(tmp_path, listen=True) as server:
             server._client_ops = ClientOps(SimpleNamespace())
             status, staged = await request(server, token, "config/import_preview", {"document": baseline})
+            if token == CLIENT_TOKEN:
+                # A client cannot stage an import, so there is nothing to recheck at execution.
+                _refused(status, staged)
+                assert not server._config_imports._pending
+                assert await pool.fetch("SELECT key, value FROM system_settings ORDER BY key") == before
+                server._config_imports.clear()
+                return
             assert status == 200, staged
             import_id = staged["result"]["import_id"]
-            if token == CLIENT_TOKEN:
-                status, pending = await request(server, token, "config/import_apply", {"import_id": import_id})
-                assert status == 202, pending
             path = server._config_imports._pending[import_id].path
             baseline["settings"]["cost_guard"] = {"mode": "enforce"}
             path.write_text(json.dumps(baseline))
-            route, body = (("confirm", {"confirmation_id": pending["confirmation_id"]}) if token == CLIENT_TOKEN else
-                           ("config/import_apply", {"import_id": import_id}))
-            status, refused = await request(server, token, route, body)
+            status, refused = await request(server, token, "config/import_apply", {"import_id": import_id})
             assert status == status_code, refused
             assert await pool.fetch("SELECT key, value FROM system_settings ORDER BY key") == before
             server._config_imports.clear()
@@ -142,6 +149,9 @@ def test_default_manager_export_preview_apply_round_trip(tmp_path, monkeypatch, 
         async with _serving(tmp_path, listen=True) as server:
             server._client_ops = ClientOps(SimpleNamespace())
             status, exported = await request(server, token, "config/export", {})
+            if token == CLIENT_TOKEN:  # never an API client's: it exports with the operator's token only
+                _refused(status, exported)
+                status, exported = await request(server, TOKEN, "config/export", {})
             assert status == 200, exported
             document = exported["result"]["document"]
             if include_default:
@@ -151,14 +161,15 @@ def test_default_manager_export_preview_apply_round_trip(tmp_path, monkeypatch, 
             for route in ("import_preview", "import_upload"):
                 body = {"document": document} if route == "import_preview" else document
                 status, staged = await request(server, token, f"config/{route}", body)
+                if token == CLIENT_TOKEN:
+                    _refused(status, staged)
+                    assert not server._config_imports._pending
+                    assert await pool.fetch("SELECT * FROM managers ORDER BY id") == before
+                    continue
                 assert status == 200, staged
                 assert not staged["result"]["plan"]["applied"]
                 status, applied = await request(server, token, "config/import_apply",
                                                 {"import_id": staged["result"]["import_id"]})
-                if token == CLIENT_TOKEN:
-                    assert status == 202, applied
-                    status, applied = await request(server, token, "confirm",
-                                                    {"confirmation_id": applied["confirmation_id"]})
                 assert status == 200 and applied["result"]["plan"]["applied"], applied
                 assert await pool.fetch("SELECT * FROM managers ORDER BY id") == before
             server._config_imports.clear()
