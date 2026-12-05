@@ -17,6 +17,7 @@ import pytest
 from looper.agents import agent_settings, chat_settings, task_conversations_settings, task_manager_runtime
 from looper.agents import task_manager_settings as settings
 from looper.agents.ops import ErrorCode, OpError
+from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.profile_registry import create_model
 from looper.agents.runtimes import ADAPTERS
 from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
@@ -89,8 +90,9 @@ async def _move(call, caller: str, model_id: str):
 MOVES = [
     ("manager_tool", "not_required", ("forbidden", "operator_only")),
     ("manager_tool", "required", ("forbidden", "operator_only")),
-    ("api_client", "not_required", ("forbidden", "operator_only")),
-    ("api_client", "required", ("forbidden", "operator_only")),
+    # an API client's move of a profile's model is refused by the client policy (model routing), before the guard
+    ("api_client", "not_required", ("forbidden", None)),
+    ("api_client", "required", ("forbidden", None)),
     ("operator", "required", ("invalid", task_manager_runtime.SANDBOX_REQUIRED_REASON)),
     ("operator", "not_required", None),
 ]
@@ -115,6 +117,8 @@ def test_only_the_operator_moves_the_task_manager_onto_the_runner(monkeypatch, t
             assert await _runtime(db) == DSH_RUNTIME
         else:
             assert status != 200 and _refusal(body) == refused, (status, body)
+            if caller == "api_client":
+                assert body["error"]["message"] == never_message(Never.MODEL_ROUTING), body
             assert await _runtime(db) == "rt-claude-code"
     run_db(check, monkeypatch)
 

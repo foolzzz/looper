@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 
 from looper.agents import agent_settings, chat_settings, task_manager_runtime
+from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.ops.settings import _TOOL_ROLES
 from tests.db_support import run_db, v1_api
 from tests.test_task_manager_dsh_entries_db import REASON, _dsh_profile, isolated  # noqa: F401  (autouse fixture)
@@ -34,8 +35,9 @@ ENTRY_POINTS = {
 }
 
 MOVES = [
-    ("client", "not_required", ("forbidden", "operator_only")),
-    ("client", "required", ("forbidden", "operator_only")),
+    # an API client's role-layer choice is refused by the client policy (model routing), before the sandbox guard
+    ("client", "not_required", ("forbidden", None)),
+    ("client", "required", ("forbidden", None)),
     ("operator", "required", ("invalid", task_manager_runtime.SANDBOX_REQUIRED_REASON)),
     ("operator", "not_required", None),
 ]
@@ -64,7 +66,13 @@ def test_the_role_layer_selection_is_the_operators(monkeypatch, tmp_path, op, ca
             assert REASON in str(body), body  # the save carries the notice
         else:
             assert status != 200, body
-            assert _refusal(body)[0] == refused[0] and refused[1] in str(body), (status, body)
+            if caller == "client":
+                # the client policy refuses before the sandbox guard, with no nested guard reason
+                assert _refusal(body) == refused, (status, body)
+                assert body["error"]["message"] == never_message(Never.MODEL_ROUTING), body
+            else:
+                # model_uses.set nests the sandbox reason under its own incompatibility reason
+                assert _refusal(body)[0] == refused[0] and refused[1] in str(body), (status, body)
             assert await db.fetchval(ROLE_LAYER) is None
     run_db(check, monkeypatch)
 
@@ -75,18 +83,17 @@ def test_clearing_the_role_layer_stays_open(monkeypatch, tmp_path) -> None:
         monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "required")
         await db.execute("INSERT INTO agent_setting_layers (scope, role, profile_id) VALUES ('role', 'task_manager', $1)",
                          profile)
+        # Clearing is the same operator-only edit as setting it: the client policy refuses a client's call (covered
+        # by the matrix above), so the open path is exercised as the operator.
         async with v1_api(tmp_path, db) as call:
             status, body = await call("agent_settings.update_role",
-                                      {"role": "task_manager", "values": {"profile_id": None}}, client=True)
-            assert status in (200, 202), body
-            if status == 202:  # a client's change asks the operator-side confirmation first
-                status, body = await call("confirm", {"confirmation_id": body["confirmation_id"]}, client=True)
-                assert status == 200, body
+                                      {"role": "task_manager", "values": {"profile_id": None}})
+            assert status == 200, body
             assert await db.fetchval(ROLE_LAYER) is None
             await db.execute(
                 "INSERT INTO agent_setting_layers (scope, role, profile_id) VALUES ('role', 'task_manager', $1) "
                 "ON CONFLICT DO NOTHING", profile)
-            status, body = await call("model_uses.clear", {"use_id": "task_manager"}, client=True)
+            status, body = await call("model_uses.clear", {"use_id": "task_manager"})
             assert status == 200, body
             assert await db.fetchval(ROLE_LAYER) is None
     run_db(check, monkeypatch)

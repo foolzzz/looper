@@ -26,9 +26,9 @@ COPY = ("INSERT INTO agent_profiles(id,name,runtime_id,model_id) SELECT $1,$2,ru
         "FROM agent_profiles WHERE id='agent-claude-code-opus'")
 
 
-@pytest.mark.parametrize(("name", "operation", "arguments", "operator"), SELECTIONS, ids=[s[0] for s in SELECTIONS])
+@pytest.mark.parametrize(("name", "operation", "arguments"), SELECTIONS, ids=[s[0] for s in SELECTIONS])
 def test_a_selection_holding_the_lock_finishes_while_the_pool_waits_for_it(
-        monkeypatch, tmp_path, name, operation, arguments, operator) -> None:
+        monkeypatch, tmp_path, name, operation, arguments) -> None:
     out: dict = {}
 
     async def check(db):
@@ -63,7 +63,9 @@ def test_a_selection_holding_the_lock_finishes_while_the_pool_waits_for_it(
         monkeypatch.setattr(registry, "check_selection", paused)
         monkeypatch.setattr(settings, "check_selection", paused)
         async with v1_api(tmp_path, db) as call:
-            select = asyncio.create_task(call(operation, body, client=not operator))
+            # The selection is operator-only (a client is refused before the lock); act as the operator so it reaches
+            # the registry lock and proves the pool does not starve while it holds it.
+            select = asyncio.create_task(call(operation, body))
             await asyncio.wait_for(reached.wait(), 20)
             edits = [asyncio.create_task(registry.update_profile(f"tm-w{i}", {"custom_prompt": f"p{i}"}))
                      for i in range(POOL - 1)]

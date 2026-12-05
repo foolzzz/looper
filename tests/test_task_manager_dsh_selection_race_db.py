@@ -2,9 +2,12 @@
 
 Each selection decides on the profile's runtime and then writes; a profile edit decides on the roles that select the
 profile and then writes. Without a shared lock both decisions can pass on the state the other one is about to change,
-and a non-operator ends with the task Manager on a runtime without a shell sandbox. Here the selection is paused
-after its decision and before its write (the first ``check_selection`` for the task Manager) while an API client
-moves the same profile onto the DSH runner; once the pause ends, one of the two must have been refused.
+and the task Manager can end on a runtime without a shell sandbox. Choosing the profile and moving its runtime are
+operator-only changes: the client policy refuses an API client before either reaches the lock, so both sides act as
+the operator here, and with the direct sandbox required the operator's move onto the no-sandbox DSH runner is refused.
+The selection is paused after its decision and before its write (the first ``check_selection`` for the task Manager)
+while the move waits for the same lock; once the pause ends, the two cannot both land and nothing selects the profile
+on the no-sandbox runtime.
 
 The profile is a copy of the built-in Claude Code one that nothing selects yet, so the move is not guarded by the
 roles that select it at the time it starts.
@@ -15,7 +18,7 @@ import asyncio
 
 import pytest
 
-from looper.agents import profile_registry as registry
+from looper.agents import chat_settings, profile_registry as registry
 from looper.agents import task_manager_settings as settings
 from tests.db_support import run_db, v1_api
 from tests.test_task_manager_dsh_entries_db import DSH_RUNTIME, _dsh_profile, isolated  # noqa: F401  (autouse fixture)
@@ -29,30 +32,29 @@ SELECTED_ON_DSH = (
     "UNION ALL SELECT profile_id FROM task_profile_overrides WHERE role = 'task_manager') s "
     "JOIN agent_profiles p ON p.id = s.profile_id WHERE p.runtime_id = $1")
 
-# (name, operation, arguments, operator): the operations the selection side is made of.
+# (name, operation, arguments): the operator-only operations the selection side is made of. The client policy refuses
+# an API client before any of them reaches the registry lock, so every selection here acts as the operator.
 SELECTIONS = [
-    ("role layer", "agent_settings.update_role", {"role": "task_manager", "values": {"profile_id": RACE}}, False),
-    ("model use", "model_uses.set", {"use_id": "task_manager", "profile_id": RACE}, False),
-    ("task level", "tasks.task_manager_profile_set", {"task_id": "task-profile", "profile_id": RACE}, True),
-    ("draft", "tasks.create_draft", {"task_manager_profile_id": RACE}, True),
+    ("role layer", "agent_settings.update_role", {"role": "task_manager", "values": {"profile_id": RACE}}),
+    ("model use", "model_uses.set", {"use_id": "task_manager", "profile_id": RACE}),
+    ("task level", "tasks.task_manager_profile_set", {"task_id": "task-profile", "profile_id": RACE}),
+    ("draft", "tasks.create_draft", {"task_manager_profile_id": RACE}),
 ]
 
 
-async def _confirmed(call, status, body):
-    if status == 202 and isinstance(body, dict) and body.get("confirmation_id"):
-        return await call("confirm", {"confirmation_id": body["confirmation_id"]}, client=True)
-    return status, body
-
-
-@pytest.mark.parametrize(("name", "operation", "arguments", "operator"), SELECTIONS, ids=[s[0] for s in SELECTIONS])
+@pytest.mark.parametrize(("name", "operation", "arguments"), SELECTIONS, ids=[s[0] for s in SELECTIONS])
 def test_a_selection_and_a_runtime_move_of_its_profile_cannot_both_land(
-        monkeypatch, tmp_path, name, operation, arguments, operator) -> None:
+        monkeypatch, tmp_path, name, operation, arguments) -> None:
     async def check(db):
         owner = await create(db, tmp_path)
         model_id, _ = await _dsh_profile(db)
         await db.execute("INSERT INTO agent_profiles(id,name,runtime_id,model_id) SELECT $1,'Race Claude',"
                          "runtime_id,model_id FROM agent_profiles WHERE id='agent-claude-code-opus'", RACE)
         body = {**arguments, **({"project_id": owner["id"]} if operation == "tasks.create_draft" else {})}
+        # Both sides are operator-only by design, so they act as the operator. With the sandbox required the
+        # operator's move onto the no-sandbox DSH runner is the side that must be refused, keeping the serialisation
+        # guarantee the test proves.
+        monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "required")
         reached, gate = asyncio.Event(), asyncio.Event()
         real = registry.check_selection
 
@@ -67,15 +69,15 @@ def test_a_selection_and_a_runtime_move_of_its_profile_cannot_both_land(
         monkeypatch.setattr(registry, "check_selection", paused)
         monkeypatch.setattr(settings, "check_selection", paused)
         async with v1_api(tmp_path, db) as call:
-            select = asyncio.create_task(call(operation, body, client=not operator))
+            select = asyncio.create_task(call(operation, body))
             await asyncio.wait_for(reached.wait(), 20)
             move = asyncio.create_task(call(UPDATE, {"profile_id": RACE, "fields": {
-                "runtime_id": DSH_RUNTIME, "model_id": model_id}}, client=True))
+                "runtime_id": DSH_RUNTIME, "model_id": model_id}}))
             # An unserialised move commits inside this pause; a serialised one is still waiting for the lock.
             await asyncio.sleep(0.5)
             gate.set()
             status_select, answer_select = await asyncio.wait_for(select, 20)
-            status_move, answer_move = await _confirmed(call, *await asyncio.wait_for(move, 20))
+            status_move, answer_move = await asyncio.wait_for(move, 20)
         assert (status_select, status_move) != (200, 200), (answer_select, answer_move)
         assert await db.fetchval(SELECTED_ON_DSH, DSH_RUNTIME) == 0, (status_select, status_move)
     run_db(check, monkeypatch)
