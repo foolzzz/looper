@@ -6,6 +6,7 @@ to bridge between channel-native events and the internal MessageEnvelope format.
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,6 +16,26 @@ from typing import Any
 from ..bus import MessageBus
 from ..message import MessageEnvelope, MessageType
 from ..task_notice import NotifyTarget
+
+
+async def settle_delivered(bus: MessageBus, envelope: MessageEnvelope) -> None:
+    """Mark an envelope the channel finished sending as delivered, without letting a stop cancel the mark.
+
+    The journal write runs on its own shielded task. A cancellation arriving while it runs is held back until
+    the mark has landed on disk and in memory, then re-raised, so the outbound task still ends cancelled and a
+    restart never replays (and re-sends) a message that already went out. An envelope whose send did not finish
+    never reaches this call and correctly stays undelivered for replay.
+    """
+    mark = asyncio.ensure_future(bus.settle_handled(envelope))
+    cancelled = False
+    while not mark.done():
+        try:
+            await asyncio.shield(mark)
+        except asyncio.CancelledError:
+            cancelled = True
+    mark.result()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 class DeliveryFailure(StrEnum):
