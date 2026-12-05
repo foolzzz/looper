@@ -1,18 +1,21 @@
 """Whether an Agent Profile's fallback may start a different runtime, and how a chain is described.
 
 A profile's ``fallback_profile_id`` names the profile a launch moves to when the first one cannot start or
-fails with a fallback-worthy error. The target may use another runtime, which is another provider that then
-sees the run's data. This module keeps the operator's switch for that and the shared descriptions:
+fails with a fallback-worthy error. The target may use another runtime or another provider account, which
+then sees the run's data. This module keeps the operator's switch for that and the shared descriptions:
 
 - ``model_uses.cross_runtime_fallback`` is ``allow`` or ``refuse``. No row means ``allow``: launches behave
-  exactly as before. ``refuse`` makes a launch whose fallback would cross runtimes fail with the typed code
+  exactly as before. ``refuse`` makes a launch whose fallback would change the runtime or the provider fail with the typed code
   ``cross_runtime_fallback_refused`` instead of starting the other runtime. A stored value that is not one of
   the two, or a store that cannot be read, counts as ``refuse``: a security switch fails closed.
-- ``chain`` / ``describe`` name the fallback chain of a profile with each step's runtime, and flag a chain that
-  crosses runtimes with the typed code ``cross_runtime_fallback``.
+- ``chain`` / ``describe`` name the fallback chain of a profile with each step's runtime and provider, and flag a
+  chain that crosses with the typed code ``cross_runtime_fallback``.
 - ``event`` is the typed record written when a fallback fires or is refused.
 
-"Runtime" is ``AgentProfile.runtime.type`` (claude, codex, dsh, ...): two profiles of one type share a runtime.
+A step "crosses" when the runtime type (``AgentProfile.runtime.type``: claude-code, codex, dsh, ...) OR the
+provider (``AgentProfile.provider.id``, the identity a kept run's adoption compares) changes: two profiles of one
+runtime type on different provider accounts (another vendor, an API key against a subscription login) send the
+run's data to different parties, so that is a crossing as well. The typed code keeps its historical name.
 """
 
 from __future__ import annotations
@@ -45,7 +48,7 @@ DEFAULT = Mode.ALLOW
 
 
 class CrossRuntimeFallbackRefused(RuntimeError):
-    """A launch's fallback would cross runtimes while the switch says ``refuse``."""
+    """A launch's fallback would change the runtime or the provider while the switch says ``refuse``."""
 
     code = REFUSED
 
@@ -53,8 +56,9 @@ class CrossRuntimeFallbackRefused(RuntimeError):
         self.from_profile = dict(from_profile)
         self.to_profile = dict(to_profile)
         super().__init__(
-            f"{REFUSED}: the fallback from {from_profile['name']!r} ({from_profile['runtime']}) to "
-            f"{to_profile['name']!r} ({to_profile['runtime']}) would start another runtime, and "
+            f"{REFUSED}: the fallback from {from_profile['name']!r} ({from_profile['runtime']}, "
+            f"{from_profile['provider']}) to {to_profile['name']!r} ({to_profile['runtime']}, "
+            f"{to_profile['provider']}) would change the runtime or the provider, and "
             f"{KEY} is {Mode.REFUSE.value}")
 
 
@@ -89,12 +93,14 @@ async def update(value: Any, *, pool=None) -> Mode:
 
 
 def step(profile: Any) -> dict[str, str]:
-    """One profile in a chain: its id, name and runtime type."""
-    return {"profile_id": profile.id, "name": profile.name, "runtime": profile.runtime.type}
+    """One profile in a chain: its id, name, runtime type and provider (id and name)."""
+    return {"profile_id": profile.id, "name": profile.name, "runtime": profile.runtime.type,
+            "provider_id": profile.provider.id, "provider": profile.provider.name}
 
 
 def crosses(left: Any, right: Any) -> bool:
-    return left.runtime.type != right.runtime.type
+    """Whether a launch moving from ``left`` to ``right`` changes the runtime type or the provider."""
+    return left.runtime.type != right.runtime.type or left.provider.id != right.provider.id
 
 
 def chain(start: Any, profiles: Mapping[str, Any]) -> list[Any]:
@@ -132,18 +138,18 @@ def use_for(role: str) -> str:
 
 
 def notices(start: Any, profiles: Mapping[str, Any], mode: Mode) -> Sequence[dict[str, Any]]:
-    """The typed save-time notice for a profile whose chain crosses runtimes while ``mode`` is ``refuse``."""
+    """The typed save-time notice for a profile whose chain crosses (another runtime or provider) while ``mode`` is ``refuse``."""
     shown = describe(start, profiles)
     if mode is not Mode.REFUSE or not shown["cross_runtime"]:
         return []
     return [{"kind": CROSS_RUNTIME, "profile_id": start.id, "chain": [step(start), *shown["chain"]],
-             "message": f"This fallback chain crosses runtimes, and {KEY} is refuse: launches that would "
-                        "fall back to another runtime fail instead."}]
+             "message": f"This fallback chain changes the runtime or the provider, and {KEY} is refuse: "
+                        "launches that would fall back across that boundary fail instead."}]
 
 
 async def save_notices(profile_id: str) -> list[dict[str, Any]]:
     """The save-time notices for the stored profile ``profile_id`` (empty unless the mode is ``refuse`` and its
-    chain crosses runtimes). Reads only; a profile row that cannot be read is skipped."""
+    chain crosses). Reads only; a profile row that cannot be read is skipped."""
     from ..db import profile_registry as db
     from .profile_registry import AgentProfile
 

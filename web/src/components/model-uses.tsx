@@ -259,11 +259,13 @@ type PendingWrite =
 function ModelUseEditor({
   use,
   locked,
+  crossRuntimeMode,
   onChanged,
   onForbidden,
 }: {
   use: ModelUseItem;
   locked: boolean;
+  crossRuntimeMode: "allow" | "refuse";
   onChanged: () => void;
   onForbidden: () => void;
 }) {
@@ -560,15 +562,17 @@ function ModelUseRow({
 
             {use.fallback && use.fallback.chain.length > 0 && (
               <div data-fallback-chain={use.id} className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <span className="text-muted-foreground">失败时回落：</span>
+                <span className="text-muted-foreground">失败时回落（开关：{crossRuntimeMode}）：</span>
                 {use.fallback.chain.map((step) => (
                   <span key={step.profile_id} className="text-foreground">
-                    → {step.name}（{step.runtime}）
+                    → {step.name}（{step.runtime} · {step.provider}）
                   </span>
                 ))}
                 {use.fallback.code && (
                   <Badge variant="outline" className="border-warning/50 text-warning" title={use.fallback.code}>
-                    跨运行时回落 (cross_runtime_fallback)
+                    {crossRuntimeMode === "refuse"
+                      ? "跨运行时/提供方回落，将被拒绝 (cross_runtime_fallback)"
+                      : "跨运行时/提供方回落 (cross_runtime_fallback)"}
                   </Badge>
                 )}
               </div>
@@ -791,6 +795,8 @@ export function ModelUsesSection() {
   const [revision, setRevision] = useState(0);
   // The list says whether its caller holds the operator identity: a non-operator viewer locks on load.
   const [operator, setOperator] = useState<boolean | null>(null);
+  // The switch for a fallback that changes the runtime or the provider: absent from an older server (allow).
+  const [fallbackMode, setFallbackMode] = useState<"allow" | "refuse">("allow");
   // A 403 operator_only answer on a write locks the controls as well, e.g. when the identity changed after load.
   const [forbidden, setForbidden] = useState(false);
 
@@ -807,6 +813,7 @@ export function ModelUsesSection() {
         if (controller.signal.aborted) return;
         setUses(result.uses);
         setOperator(result.operator);
+        setFallbackMode(result.cross_runtime_fallback ?? "allow");
         setError("");
       })
       .catch((reason: unknown) => {
@@ -920,6 +927,7 @@ export function ModelUsesSection() {
                     key={item.id}
                     use={item}
                     locked={locked}
+                    crossRuntimeMode={fallbackMode}
                     onChanged={reload}
                     onForbidden={() => setForbidden(true)}
                   />

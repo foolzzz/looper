@@ -45,9 +45,11 @@ export interface ModelUseFallbackStep {
   profile_id: string;
   name: string;
   runtime: string;
+  provider_id: string;
+  provider: string;
 }
 
-/** The profiles a launch of this use falls back to, in order. code marks a step that changes the runtime. */
+/** The profiles a launch of this use falls back to, in order. code marks a step that changes the runtime or the provider. */
 export interface ModelUseFallback {
   chain: ModelUseFallbackStep[];
   cross_runtime: boolean;

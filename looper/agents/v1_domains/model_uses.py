@@ -70,15 +70,16 @@ _COMPATIBLE = _object({
 }, closed=True)
 _OVERRIDES = _object({name: _INT for name in ("project", "task", "schedule", "manager", "conversation")},
                      closed=True)
-_FALLBACK_STEP = _object({"profile_id": _STR, "name": _STR, "runtime": _STR}, closed=True)
+_FALLBACK_STEP = _object({"profile_id": _STR, "name": _STR, "runtime": _STR, "provider_id": _STR, "provider": _STR},
+                        closed=True)
 _FALLBACK = {**_object({
     "chain": _array(_FALLBACK_STEP),
     "cross_runtime": _BOOL,
     "code": {"type": ["string", "null"], "enum": [None, CROSS_RUNTIME]},
 }, closed=True), "type": ["object", "null"],
     "description": (
-        "The profiles a launch of this use falls back to, in order, each with its runtime type; null for a use "
-        "whose launch has no fallback. code is cross_runtime_fallback when a step changes the runtime. "
+        "The profiles a launch of this use falls back to, in order, each with its runtime type and provider; null "
+        "for a use whose launch has no fallback. code is cross_runtime_fallback when a step changes the runtime or the provider. "
         "Whether such a launch is allowed is the top-level cross_runtime_fallback mode.")}
 _USE = _object({
     "id": _STR,

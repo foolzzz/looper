@@ -44,8 +44,10 @@ def test_a_chain_names_every_step_with_its_runtime_and_flags_a_crossing():
     crossing = _profile("claude-c", "claude-code")
     view = fallback_policy.describe(primary, {p.id: p for p in (primary, same, crossing)})
     assert view == {
-        "chain": [{"profile_id": "codex-b", "name": "Codex-B", "runtime": "codex"},
-                  {"profile_id": "claude-c", "name": "Claude-C", "runtime": "claude-code"}],
+        "chain": [{"profile_id": "codex-b", "name": "Codex-B", "runtime": "codex",
+                   "provider_id": same.provider.id, "provider": same.provider.name},
+                  {"profile_id": "claude-c", "name": "Claude-C", "runtime": "claude-code",
+                   "provider_id": crossing.provider.id, "provider": crossing.provider.name}],
         "cross_runtime": True, "code": "cross_runtime_fallback"}
     only_same = fallback_policy.describe(primary, {p.id: p for p in (primary, same)})
     assert only_same["cross_runtime"] is False and only_same["code"] is None
@@ -81,7 +83,7 @@ def test_the_list_schema_accepts_the_chain_and_the_mode():
     primary = _profile("codex-a", "codex", fallback="claude-c")
     catalog = _catalog(primary, _profile("claude-c", "claude-code"))
     body = {"uses": [assemble_use(use, _settings_for(primary), catalog, ()) for use in REGISTRY],
-            "cross_runtime_fallback": "refuse"}
+            "operator": True, "cross_runtime_fallback": "refuse"}
     assert api_v1.validate_arguments(operation.result, body) == body
 
 
@@ -163,6 +165,59 @@ def test_with_no_row_or_allow_the_crossing_fallback_launches_as_before(monkeypat
     assert followed.profile.id == "claude-c"
 
 
+# --- a change of provider under one runtime type is a crossing too -------------------------------------------
+
+def _on_provider(profile_id: str, runtime: str, vendor, fallback: str | None = None):
+    """A resolved profile on ``runtime`` whose provider account is ``vendor`` (its id follows the profile id)."""
+    from looper.agents.profile_registry import (
+        Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel, RuntimeSpec)
+    from looper.agents.runtimes import ADAPTERS, ApiProtocol
+
+    provider = ProviderSpec("prov-" + profile_id, profile_id, vendor, vendor.auth_kind, vendor.oauth_runtime_type)
+    login = vendor.auth_kind.value == "oauth"
+    protocol = vendor.login_protocol if login else ApiProtocol.ANTHROPIC_MESSAGES
+    model = ModelSpec("model-" + profile_id, provider.id, "stand-in-model", protocol)
+    return ResolvedAgentProfile(
+        profile_id, profile_id.title(),
+        RuntimeSpec("rt-" + runtime, runtime, runtime, "", ADAPTERS[runtime].capabilities), model.id,
+        resolved_model=ResolvedModel(model, provider,
+                                     Endpoint(provider.id, protocol, "" if login else "https://x.example")),
+        fallback_profile_id=fallback)
+
+
+def _provider_pairs():
+    from looper.agents.runtimes import VendorType
+
+    return [("dsh", VendorType.DEEPSEEK, VendorType.CUSTOM),
+            ("claude-code", VendorType.DEEPSEEK, VendorType.CLAUDE_SUBSCRIPTION),
+            ("claude-code", VendorType.CLAUDE_SUBSCRIPTION, VendorType.DEEPSEEK)]
+
+
+@pytest.mark.parametrize(("runtime", "left", "right"), _provider_pairs(), ids=["dsh-vendor", "api-key-to-login", "login-to-api-key"])
+def test_a_provider_change_under_one_runtime_type_crosses_in_every_surface(monkeypatch, runtime, left, right):
+    source, target = _on_provider("src", runtime, left, "tgt"), _on_provider("tgt", runtime, right)
+    profiles = {"src": source, "tgt": target}
+    shown = fallback_policy.describe(source, profiles)
+    assert shown["cross_runtime"] is True and shown["code"] == "cross_runtime_fallback"
+    assert shown["chain"][0]["provider_id"] == "prov-tgt" and shown["chain"][0]["runtime"] == runtime
+    assert fallback_policy.event("worker", source, target, "start_error")["cross_runtime"] is True
+    assert [n["kind"] for n in fallback_policy.notices(source, profiles, Mode.REFUSE)] == ["cross_runtime_fallback"]
+    assert list(fallback_policy.notices(source, profiles, Mode.ALLOW)) == []
+    # The launch: refuse stops it, allow (and no row) keeps the earlier behaviour.
+    settings = _launch_settings(monkeypatch, source, target, "refuse")
+    with pytest.raises(CrossRuntimeFallbackRefused) as caught:
+        asyncio.run(agent_settings.fallback_settings(settings, AgentType.WORKER))
+    assert caught.value.to_profile["provider_id"] == "prov-tgt"
+    allowed = _launch_settings(monkeypatch, source, target, "allow")
+    assert asyncio.run(agent_settings.fallback_settings(allowed, AgentType.WORKER)).profile.id == "tgt"
+
+
+def test_one_runtime_and_one_provider_does_not_cross_even_across_profiles():
+    source, target = _profile("codex-a", "codex", "codex-b"), _profile("codex-b", "codex")
+    assert source.provider.id == target.provider.id
+    assert fallback_policy.describe(source, {"codex-a": source, "codex-b": target})["cross_runtime"] is False
+
+
 # --- the worker records it --------------------------------------------------------------------------------
 
 def _events(agent_db):
@@ -176,15 +231,15 @@ def test_a_fallback_that_fires_is_recorded_with_use_profiles_runtimes_and_reason
     (event,) = _events(agent_db)
     assert event["metadata"] == {
         "event": "profile_fallback", "use": "worker",
-        "from": {"profile_id": "primary", "name": "Primary", "runtime": "claude-code"},
-        "to": {"profile_id": "backup", "name": "Backup", "runtime": "claude-code"},
+        "from": {"profile_id": "primary", "name": "Primary", "runtime": "claude-code", "provider_id": "provider", "provider": "Stand-in login"},
+        "to": {"profile_id": "backup", "name": "Backup", "runtime": "claude-code", "provider_id": "provider", "provider": "Stand-in login"},
         "reason": event["metadata"]["reason"], "cross_runtime": False}
 
 
 def test_a_refused_fallback_never_launches_the_other_runtime_and_is_recorded(run_primary, agent_db, monkeypatch):
     refusal = CrossRuntimeFallbackRefused(
-        {"profile_id": "primary", "name": "Primary", "runtime": "claude-code"},
-        {"profile_id": "backup", "name": "Backup", "runtime": "codex"})
+        {"profile_id": "primary", "name": "Primary", "runtime": "claude-code", "provider_id": "provider", "provider": "Stand-in login"},
+        {"profile_id": "backup", "name": "Backup", "runtime": "codex", "provider_id": "provider", "provider": "Stand-in login"})
     monkeypatch.setattr(worker, "fallback_settings", AsyncMock(side_effect=refusal))
     result, records = run_primary("claude-code")
     assert result["status"] == "failed"
@@ -197,8 +252,8 @@ def test_a_refused_fallback_never_launches_the_other_runtime_and_is_recorded(run
 
 def test_a_refused_fallback_at_a_profile_error_fails_with_the_typed_code(run_primary, agent_db, monkeypatch, tmp_path):
     refusal = CrossRuntimeFallbackRefused(
-        {"profile_id": "primary", "name": "Primary", "runtime": "claude-code"},
-        {"profile_id": "backup", "name": "Backup", "runtime": "codex"})
+        {"profile_id": "primary", "name": "Primary", "runtime": "claude-code", "provider_id": "provider", "provider": "Stand-in login"},
+        {"profile_id": "backup", "name": "Backup", "runtime": "codex", "provider_id": "provider", "provider": "Stand-in login"})
     monkeypatch.setattr(worker, "fallback_settings", AsyncMock(side_effect=refusal))
     broken = replace(_worker_settings("claude-code", "/nonexistent", fallback="backup"), profile_error="not signed in")
     monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=broken))
@@ -250,7 +305,7 @@ def test_a_planner_fallback_that_fires_is_recorded_as_a_typed_event(agent_db, mo
                 if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback"]
     assert event["use"] == "planner" and event["reason"] == "profile_error"
     assert event["from"]["profile_id"] == "primary" and event["from"]["runtime"] == "claude-code"
-    assert event["to"] == {"profile_id": "backup", "name": "Backup", "runtime": "codex"}
+    assert event["to"] == {"profile_id": "backup", "name": "Backup", "runtime": "codex", "provider_id": "provider", "provider": "Stand-in login"}
     assert event["cross_runtime"] is True
 
 
@@ -258,8 +313,8 @@ def test_a_refused_planner_fallback_fails_with_the_typed_code_and_launches_nothi
     from looper.agents.tiers import planner
 
     refusal = CrossRuntimeFallbackRefused(
-        {"profile_id": "primary", "name": "Primary", "runtime": "claude-code"},
-        {"profile_id": "backup", "name": "Backup", "runtime": "codex"})
+        {"profile_id": "primary", "name": "Primary", "runtime": "claude-code", "provider_id": "provider", "provider": "Stand-in login"},
+        {"profile_id": "backup", "name": "Backup", "runtime": "codex", "provider_id": "provider", "provider": "Stand-in login"})
     agent, error, attached = _planner_turn(agent_db, monkeypatch, tmp_path, AsyncMock(side_effect=refusal))
     assert isinstance(error, planner.PlannerTurnError)
     assert str(error) == "unavailable [cross_runtime_fallback_refused]"
