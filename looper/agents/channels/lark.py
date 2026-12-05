@@ -200,6 +200,27 @@ class CardWrites:
             await direct()
 
 
+# The platform refuses a card update over 30 KB: the text of a card patched in place is cut to fit.
+_PATCH_CARD_BYTES = 28_000
+
+
+def _fitted(card: card_actions.Card) -> dict[str, Any]:
+    """``card`` as Lark card JSON no larger than ``_PATCH_CARD_BYTES`` (its text ends with an ellipsis when cut)."""
+    content = card_actions.lark_card(card)
+    size = len(json.dumps(content, ensure_ascii=False).encode())
+    if size <= _PATCH_CARD_BYTES:
+        return content
+    text = card.text
+    for _ in range(8):
+        # Cut in proportion to the overshoot (the text is most of the card), a little more each round.
+        text = text[:max(0, int(len(text) * _PATCH_CARD_BYTES / size * 0.9) - 1)] + "…"
+        content = card_actions.lark_card(replace(card, text=text))
+        size = len(json.dumps(content, ensure_ascii=False).encode())
+        if size <= _PATCH_CARD_BYTES:
+            break
+    return content
+
+
 class LarkChannelAdapter(ChannelAdapter):
     """Bridge a Lark transport and the agent message bus."""
 
@@ -595,7 +616,7 @@ class LarkChannelAdapter(ChannelAdapter):
                     return
                 async with patching:
                     settled.set()
-                    await cards.update(message_id, card_actions.lark_card(card))
+                    await cards.update(message_id, _fitted(card))
 
         async def working() -> None:
             # Only a press that passed every check changes the card everyone sees (never one that was refused,
@@ -606,7 +627,7 @@ class LarkChannelAdapter(ChannelAdapter):
             if message_id and cards is not None and card is not None:
                 async with patching:
                     if not settled.is_set():  # the press may have ended while this waited: nothing to show then
-                        await cards.update(message_id, card_actions.lark_card(card_actions.pending(card)))
+                        await cards.update(message_id, _fitted(card_actions.pending(card)))
                         original.append(card)
 
         async def restore() -> None:
@@ -615,7 +636,7 @@ class LarkChannelAdapter(ChannelAdapter):
                 was_settled = settled.is_set()
                 settled.set()  # a "working" patch that has not gone out yet no longer will
                 if original and not was_settled and message_id and cards is not None:
-                    await cards.update(message_id, card_actions.lark_card(original[0]))
+                    await cards.update(message_id, _fitted(original[0]))
 
         answer = await card_actions.respond(card_actions.Press(self.channel_id, presser, str(event.get("value") or ""),
                                                                chat=chat, message_id=message_id, direct=direct),

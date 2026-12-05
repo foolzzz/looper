@@ -552,3 +552,13 @@ def test_a_fast_press_with_no_card_never_touches_the_card(tmp_path: Path, monkey
         assert transport.patches == []
 
     asyncio.run(main())
+
+
+def test_a_card_patched_in_place_is_cut_to_the_platform_limit() -> None:
+    from looper.agents.channels.lark import _PATCH_CARD_BYTES, _fitted
+
+    for text in ("short", "长" * 40_000, "x" * 90_000):
+        content = _fitted(card_actions.Card(text, (card_actions.Button("Yes", "tok:yes"),)))
+        assert len(json.dumps(content, ensure_ascii=False).encode()) <= _PATCH_CARD_BYTES
+    assert "short" in json.dumps(_fitted(card_actions.Card("short")))
+    assert json.dumps(_fitted(card_actions.Card("长" * 40_000)), ensure_ascii=False).count("…") == 1

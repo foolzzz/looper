@@ -201,6 +201,10 @@ def cli_write_flags(source: str) -> list[tuple[str, int]]:
         for node in ast.walk(function):
             if isinstance(node, ast.Constant) and node.value in CLI_WRITE_FLAGS:
                 found.append((function.name, node.lineno))
+        # The generic ``messages patch`` sub-command (a card replaced in place) carries no flag of its own.
+        words = {node.value for node in ast.walk(function) if isinstance(node, ast.Constant)}
+        if {"messages", "patch"} <= words:
+            found.append((function.name, function.lineno))
     return found
 
 
@@ -265,7 +269,8 @@ def test_lark_cli_write_flags_live_only_in_the_neutralizing_commands() -> None:
     # The card commands carry no Markdown body of their own: a card's text is neutralized where the card is built
     # (``card_actions.lark_card``).
     assert set(found) == {(CLI_WRITE_FILE, name) for name in (
-        "send_command", "reply_command", "edit_command", "send_card_command", "reply_card_command")}, found
+        "send_command", "reply_command", "edit_command", "send_card_command", "reply_card_command",
+        "update_card_command")}, found
 
 
 # --- The mention is validated where the Card is built ---
