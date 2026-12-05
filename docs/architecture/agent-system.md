@@ -12322,6 +12322,30 @@ implementation supplies it and is retested.
   `DELIVERY_WINDOW` (72 hours) from `recorded_at`; reads filter expired entries
   and inbox status refreshes clean them up. A catch-up gap can be acknowledged like any Needs you item
   ([Needs you: acknowledging items](#needs-you-acknowledging-items)); it shows again when its detail changes or after 24 hours.
+  **What the operator sees.** Each startup or retry pass that did not handle
+  messages writes one typed record per chat to the same inbox
+  (`catchup_unhandled`): chat id, chat name when observed, message count (unknown
+  for a window that was dropped without listing), oldest and newest time, and a
+  reason: `too_old` (older than the recovery start or the age cap),
+  `boundary_expired` (the restart boundary had expired) or `failure` (a window
+  dropped after a listing failure, with the drop reason in `detail`). Only
+  messages addressed to the bot (direct, or a group mention) that no earlier
+  pass handled are counted. Message ids and window keys already recorded are
+  remembered for `DELIVERY_WINDOW`, so replaying the same loss after a restart
+  adds nothing. `system.status.channels.<channel-id>.catchup.unhandled` lists the
+  records (omitted while there are none) and a dropped window a record covers
+  carries its `record_id`; the self-check shows the record instead of that window
+  (`lark_catchup:<channel>:record:<id>`).
+  After the records are written the adapter sends the operator one direct message
+  from the bot (the channel's `operator_sender_id`; never a chat, and nothing is
+  sent while that id is unset or not a user id): the chats by name, the message
+  counts, the time span and a request to forward what is still needed. Records are
+  marked noticed before the send, so a restart or a later pass does not repeat
+  it; a record written while no operator id is set is announced by the first pass
+  after one is set. Acknowledging the record's Needs you item
+  ([Needs you: acknowledging items](#needs-you-acknowledging-items)) turns its
+  self-check row to `ok`, under the same rule that lists the item again (its text
+  changes, or 24 hours pass).
   Thread containers use the same raw history API;
   no message search or search scopes are required. Raw parent/root ids take the
   same gate routing path as live replies.
