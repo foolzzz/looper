@@ -18,6 +18,24 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.63] - 2026-12-05
+
+Frozen at `2c49efabf0c04c1126dfeb1f8fbdb697a7edb670`: everything merged to main after the v2.15.62 release merge ([#2160](https://github.com/foolzzz/looper/pull/2160)): #2123, #2159, #2127, #2155, #2158. Two migrations (2380 and 2390, additive); no dependency change.
+
+### Changed
+
+- **The cost guard separates a missing price from a run without a reported cost** ([#2155](https://github.com/foolzzz/looper/pull/2155)): a scope that showed `unknown` only because of interrupted, token-bearing records of a priced model now shows `estimated`, and the estimated dollars count toward caps; a subscription run without a per-token price no longer makes a scope `unknown`; only a genuine missing catalog price on a priced account stays `unknown`. The cost guard snapshot gains additive fields (`unpriced_models`, `estimated_runs`, `subscription_unpriced_runs`, `costless_runs`); `unknown_models` stays. The dashboard headroom line and the settings table show the typed states. Nothing is written back to stored records.
+
+### Added
+
+- **Host-level admission for heavy work** ([#2127](https://github.com/foolzzz/looper/pull/2127)): operator-only `host_admission.get`, `.update` and `.release`; mode `off` (default), `observe` (counts and logs what it would hold, never delays) or `enforce` (delays new Worker and Reviewer starts, acceptance checks and wait-command checks while the host is overloaded). Background work gives up after 30 minutes with the transient failure cause `host_overload`; a user task is never failed automatically, appears in "needs you" after 10 minutes and can be released. Manager and Planner turns are never gated. Migration 2380 widens the `llm_records` failure check.
+- **Escalation ladder, first layer** ([#2123](https://github.com/foolzzz/looper/pull/2123)): operator-only `ladder_settings.get` and `.update` (project `ladder` off/on, `ladder_strong_profile`, `ladder_repeat` 2 to 3), the typed five-level state machine, and a nullable `step_attempts.ladder_level`. Default off, and nothing in the Planner uses it yet, so no run changes. Migration 2390 adds four nullable columns.
+
+### Internal
+
+- **Changelog fragments, one file per pull request** ([#2158](https://github.com/foolzzz/looper/pull/2158)): each pull request adds a Markdown file under `changes/` instead of editing `CHANGELOG.md`; the release step assembles every fragment and the remaining `Unreleased` entries into the new version section, and a pull-request check asks for a fragment when code under `looper/` or `web/src/` changes. Tooling, tests and documentation only; no runtime behaviour change.
+- **CI: shard 4 of the runner pool back on tmpfs, memory breakdown in the CI report** ([#2159](https://github.com/foolzzz/looper/pull/2159)): CI only; no product behaviour.
+
 ## [2.15.62] - 2026-12-05
 
 Frozen at `1b85a9e708fd31714fdf7535e3c86ec0d85d07d7`: everything merged to main after the v2.15.61 release merge ([#2154](https://github.com/foolzzz/looper/pull/2154)): #2124, #2133, #2086, #2147, #2156, #2157, #2114, #2015, #2134, #2149, #2096, #2153, #2151, #2143, #2102, #2111. Two migrations (2410 and 2420, each adds a nullable column); no dependency change.
