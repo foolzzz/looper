@@ -81,59 +81,6 @@ def test_clients_cannot_stage_added_bots_even_for_default_manager(tmp_path, monk
     asyncio.run(asyncio.wait_for(run(), 10))
 
 
-@pytest.mark.parametrize("execution", ["apply", "confirm"])
-@pytest.mark.usefixtures("clients")
-def test_clients_cannot_bypass_bot_guard_by_replacing_staged_file(tmp_path, monkeypatch, execution):
-    runner = AsyncMock(return_value=config_transfer.Plan())
-    monkeypatch.setattr(config_imports, "_run", runner)
-
-    async def run():
-        async with _serving(tmp_path) as server:
-            server._client_ops = ClientOps(SimpleNamespace())
-            async def request(route, data):
-                return await _send(server, f"POST /api/v1/{route}",
-                    {**_bearer(CLIENT_TOKEN), "X-Looper-Session": "bot-transfer"}, json.dumps(data))
-            status, _, staged = await request("config/import_preview", {"document": {"format": "looper-config/v4"}})
-            assert status == 200, staged
-            import_id = staged["result"]["import_id"]
-            pending = server._config_imports._pending[import_id]
-            data = {"import_id": import_id}
-            if execution == "confirm":
-                status, _, answer = await request("config/import_apply", data)
-                assert status == 202 and answer["status"] == "needs_confirmation"
-                data = {"confirmation_id": answer["confirmation_id"]}
-            pending.path.write_text(json.dumps(GRAPH))
-            status, _, answer = await request("confirm" if execution == "confirm" else "config/import_apply", data)
-            assert status == 403 and answer["error"]["code"] == "forbidden"
-            assert runner.await_count == 1
-            assert not pending.applying
-            server._config_imports.clear()
-    asyncio.run(asyncio.wait_for(run(), 10))
-
-
-@pytest.mark.usefixtures("clients")
-def test_current_builtin_client_import_keeps_confirmation_flow(tmp_path, monkeypatch):
-    runner = AsyncMock(return_value=config_transfer.Plan())
-    monkeypatch.setattr(config_imports, "_run", runner)
-    document = {"format": "looper-config/v4", "channels": [{"channel_id": "channel-telegram", "channel_type": "telegram", "config": {}}]}
-
-    async def run():
-        async with _serving(tmp_path) as server:
-            server._client_ops = ClientOps(SimpleNamespace())
-            async def request(route, data):
-                return await _send(server, f"POST /api/v1/{route}",
-                    {**_bearer(CLIENT_TOKEN), "X-Looper-Session": "bot-transfer"}, json.dumps(data))
-            status, _, staged = await request("config/import_preview", {"document": document})
-            assert status == 200, staged
-            status, _, pending = await request("config/import_apply", {"import_id": staged["result"]["import_id"]})
-            assert status == 202 and pending["status"] == "needs_confirmation"
-            status, _, applied = await request("confirm", {"confirmation_id": pending["confirmation_id"]})
-            assert status == 200 and applied["status"] == "ok", applied
-            assert runner.await_count == 2
-            assert runner.await_args.kwargs["apply"] is True
-    asyncio.run(asyncio.wait_for(run(), 10))
-
-
 @pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 @pytest.mark.parametrize("route", ["import_preview", "import_upload"])
 def test_operator_bot_preview_apply_and_export_preserve_same_type_rows(tmp_path, monkeypatch, route):

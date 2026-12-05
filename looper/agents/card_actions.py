@@ -45,7 +45,7 @@ OPEN_ID = re.compile(r"ou_[A-Za-z0-9]+")
 
 ENABLED_KEY = "cards.actions.enabled"
 # The channel types whose adapter sends buttons and receives their presses; any other shows the card's text.
-BUTTON_CHANNELS = frozenset({"lark_bot", "telegram"})
+BUTTON_CHANNELS = frozenset({"lark", "lark_bot", "telegram"})
 # How long a channel waits for a press's answer (Lark gives 3 s); past it the channel is told it was received and
 # the card is updated when the action ends.
 ANSWER_SECONDS = 2.5
@@ -199,10 +199,12 @@ def has_buttons(channel_id: str | None) -> bool:
     return parsed is not None and parsed.channel_type in BUTTON_CHANNELS
 
 
-async def press(event: Press, *, check_until: float | None = None) -> Answer:
+async def press(event: Press, *, check_until: float | None = None, authorized: asyncio.Event | None = None) -> Answer:
     """The answer to a press, written by code (module docstring). Its checks end by ``check_until`` (the event
     loop's clock; by default ``AUTHORIZE_SECONDS`` from now) or the press is refused (``UNCHECKED``), the checks
-    cancelled and nothing claimed; only a press that passed them goes on to its handler."""
+    cancelled and nothing claimed; only a press that passed them goes on to its handler. ``authorized`` is set,
+    right before the handler runs, by exactly the presses that passed: a channel that changes a card before the
+    answer is due (``respond``) waits for it and never infers it from the answer's timing."""
     loop = asyncio.get_running_loop()
     check_until = loop.time() + AUTHORIZE_SECONDS if check_until is None else check_until
     try:
@@ -216,6 +218,8 @@ async def press(event: Press, *, check_until: float | None = None) -> Answer:
     if isinstance(checked, Answer):
         return checked
     handler, row, choice = checked
+    if authorized is not None:
+        authorized.set()
     return await handler(row, event, choice)
 
 
@@ -275,20 +279,24 @@ async def bind(card: Card, message_id: str | None, chat: str | None = None) -> N
 
 
 async def respond(event: Press, update: Callable[[Card], Awaitable[None]], *,
-                  seconds: float | None = None, started: float | None = None) -> Answer:
+                  seconds: float | None = None, started: float | None = None,
+                  authorized: asyncio.Event | None = None,
+                  unanswered: Callable[[], Awaitable[None]] | None = None) -> Answer:
     """``press`` answered within ``seconds``, with the card as it is when the action ends in that time too. A press
     that takes longer is told ``RECEIVED`` and ``update`` gets its card when it is answered; an action that goes on
-    longer comes back as the answer's ``later``, which the channel ``follow``s once it showed the answer."""
+    longer comes back as the answer's ``later``, which the channel ``follow``s once it showed the answer.
+    ``authorized`` is passed on to ``press``; ``unanswered`` is awaited when a press the channel was told
+    ``RECEIVED`` ends without a card to show (a channel that changed the card meanwhile puts it back)."""
     seconds = ANSWER_SECONDS if seconds is None else seconds
     loop = asyncio.get_running_loop()
     started = loop.time() if started is None else started  # when the channel got the press
     deadline = started + seconds
     # Checked within AUTHORIZE_SECONDS of ``started``, before the answer is due: what goes on past the answer is
     # only the action of a press that passed its checks.
-    task = asyncio.create_task(press(event, check_until=started + AUTHORIZE_SECONDS))
+    task = asyncio.create_task(press(event, check_until=started + AUTHORIZE_SECONDS, authorized=authorized))
     done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - loop.time()))
     if not done:
-        _keep(_finish_late(task, update))
+        _keep(_finish_late(task, update, unanswered))
         return Answer(RECEIVED)
     try:
         answer = task.result()
@@ -330,16 +338,36 @@ async def _update_later(later: Awaitable[Card], update: Callable[[Card], Awaitab
         logger.warning("could not update a card after its action ended", exc_info=True)
 
 
-async def _finish_late(task: asyncio.Task[Answer], update: Callable[[Card], Awaitable[None]]) -> None:
+async def _finish_late(task: asyncio.Task[Answer], update: Callable[[Card], Awaitable[None]],
+                       unanswered: Callable[[], Awaitable[None]] | None = None) -> None:
     try:
         answer = await task
     except Exception:
         logger.exception("a card press failed")
-        return
-    if answer.card is not None:
+        answer = None
+    if answer is not None and answer.card is not None:
         await _update_later(_ready(answer.card), update)
-    if answer.later is not None:
+    if answer is not None and answer.later is not None:
         await _update_later(answer.later, update)
+    elif (answer is None or answer.card is None) and unanswered is not None:
+        try:
+            await unanswered()
+        except Exception:
+            logger.warning("could not put a card back after its press ended", exc_info=True)
+
+
+async def pressed_card(value: str, channel_id: str) -> Card | None:
+    """The card a press names, as it was sent; None when it names no card of this channel."""
+    token = value.partition(":")[0]
+    row = await db_cards.get(token) if token else None
+    if row is None or row["channel_id"] != channel_id:
+        return None
+    return Card.from_dict(row["payload"].get("card") or {})
+
+
+def pending(card: Card) -> Card:
+    """``card`` as a channel shows it while its press is worked on: its text and ``RECEIVED``, no buttons."""
+    return card.settled(f"⏳ {RECEIVED}")
 
 
 async def _ready(card: Card) -> Card:

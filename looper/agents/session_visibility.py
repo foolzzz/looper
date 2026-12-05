@@ -2,7 +2,8 @@
 
 NON_MAIN_ALLOWLIST is the complete grant, for both inputs and tools. New global
 sections, contracts and tools do not inherit permission. Main (including every
-turn while routing is off) and unscoped scenario sessions keep their existing assembly and authorization.
+turn while routing is off) and unscoped scenario sessions keep their existing assembly and authorization. An API
+client's session is CLIENT_ALLOWLIST with every Manager, a scenario Manager's too.
 """
 
 from collections.abc import Mapping
@@ -121,8 +122,9 @@ def scoped_for(manager_id: str, key: str) -> SessionAllowlist | None:
     return _SCOPED.get((manager_id, key))
 
 
-# An API client's session: its tools are this list, one by one. A new Manager tool is not on it until someone adds it
-# here with a reason. Each entry is a task-control tool open to any turn (not the operator's own turns only):
+# An API client's session (with any Manager): its tools are this list, one by one, and of them only those the Manager
+# itself has (a scenario Manager's tool scope). A new Manager tool is not on it until someone adds it here with a
+# reason. Each entry is a task-control tool open to any turn (not the operator's own turns only):
 #   looper_tasks            read: list, search and get the tasks (the client's way to see a task's state and result)
 #   looper_task_create      create a task in an existing project
 #   looper_task_control     start, stop, restart and cancel a task
@@ -227,10 +229,10 @@ def for_session(key: SessionKey, *, manager_id: str) -> SessionAllowlist | None:
 
     if (scoped := scoped_for(manager_id, key.text)) is not None:
         return scoped
+    if key.kind is SessionKind.CLIENT:
+        return CLIENT_ALLOWLIST  # an API client's session of any Manager: the Manager's tools this list names
     if manager_id != DEFAULT_MANAGER_ID or full_capability(key) or operator_group(key):
         return None  # the operator's own sessions and the default Manager's operator group session: ``OPERATOR_GROUP_INPUTS``
-    if key.kind is SessionKind.CLIENT:
-        return CLIENT_ALLOWLIST
     return NON_MAIN_WITH_TOOLS if session_tools_settings.enabled() else NON_MAIN_ALLOWLIST
 
 
