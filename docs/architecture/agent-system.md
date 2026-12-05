@@ -10961,10 +10961,12 @@ can hold API keys.
 When the database URL names a loopback host (`localhost`, `127.0.0.1` or
 `::1`) and either the backup command starts with `docker` or a `docker` CLI is
 on PATH, `looper service status` treats the database as Docker-hosted and,
-while the service is not answering, probes Docker with read-only calls only:
-`docker info` (bounded by a 3 s timeout) says whether the daemon runs, then
-`docker ps` says whether the container named by the backup command, or the one
-publishing the database URL's port, is up. If the daemon is down it adds one
+when the service is not answering or answers with a failing or warning check
+(a degraded service that still exits 0), probes Docker with read-only calls
+only: `docker info` (bounded by a 3 s timeout) says whether the daemon runs,
+then `docker ps` (also bounded by a 3 s timeout) says whether the container
+named by the backup command, or the one publishing the database URL's port,
+is up. If the daemon is down it adds one
 line telling the operator to start Docker Desktop, and if only the container
 is down it names that container; both point at Docker Desktop's "Start Docker
 Desktop when you sign in" setting. The probe never starts Docker or a
