@@ -148,7 +148,7 @@ async def put_layer(
     values: Mapping[str, Any],
     *,
     expected_env: Mapping[str, str | None] | None = None,
-    pool: asyncpg.Pool | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> None:
     """Set the fields in ``values`` on one layer (``None`` unsets a field; ``env`` replaces the list).
 
@@ -167,7 +167,7 @@ async def put_layer(
     params = [scope, role, project_id, *stored.values()]
     placeholders = [f"${i}" + ("::jsonb" if c == "env" else "") for i, c in enumerate(columns, start=4)]
     assignments = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns)
-    async with pool.acquire() as conn, conn.transaction():
+    async with (pool.acquire() if isinstance(pool, asyncpg.Pool) else nullcontext(pool)) as conn, conn.transaction():
         if expected_env is not None:
             # Insert an empty row or take the existing one's lock, whichever it is: a change in flight is waited
             # for, and its environment is what comes back. The rollback of a refusal removes an inserted row.
