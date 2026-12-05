@@ -2,12 +2,13 @@
 
 Each selection decides on the profile's runtime and then writes; a profile edit decides on the roles that select the
 profile and then writes. Without a shared lock both decisions can pass on the state the other one is about to change,
-and the task Manager can end on a runtime without a shell sandbox. Choosing the profile and moving its runtime are
-operator-only changes: the client policy refuses an API client before either reaches the lock, so both sides act as
-the operator here, and with the direct sandbox required the operator's move onto the no-sandbox DSH runner is refused.
-The selection is paused after its decision and before its write (the first ``check_selection`` for the task Manager)
-while the move waits for the same lock; once the pause ends, the two cannot both land and nothing selects the profile
-on the no-sandbox runtime.
+and the task Manager can end on a runtime without a shell sandbox. The selection is operator-only: the client policy
+refuses an API client before the call reaches the registry lock, so the selection side acts as the operator. The move
+is the profile-edit dispatch path with ``operator=False`` (the default of ``update_profile``): no client policy stands
+in front of an in-process edit, and with the direct sandbox not required its only guard is the typed ``operator_only``
+refusal once the profile is selected for the task Manager. The selection is paused after its decision and before its
+write (the first ``check_selection`` for the task Manager) while the move waits for the same lock; once the pause ends,
+the two cannot both land and nothing selects the profile on the no-sandbox runtime.
 
 The profile is a copy of the built-in Claude Code one that nothing selects yet, so the move is not guarded by the
 roles that select it at the time it starts.
@@ -18,12 +19,12 @@ import asyncio
 
 import pytest
 
-from looper.agents import chat_settings, profile_registry as registry
+from looper.agents import profile_registry as registry
 from looper.agents import task_manager_settings as settings
+from looper.agents.ops import OpError
 from tests.db_support import run_db, v1_api
 from tests.test_task_manager_dsh_entries_db import DSH_RUNTIME, _dsh_profile, isolated  # noqa: F401  (autouse fixture)
 from tests.test_task_manager_profile_db import create
-from tests.test_task_manager_sandbox_notice_db import UPDATE
 
 RACE = "tm-race"
 # Every place a task Manager selection is stored: the role layer, and a task's own choice (a draft's included).
@@ -51,10 +52,6 @@ def test_a_selection_and_a_runtime_move_of_its_profile_cannot_both_land(
         await db.execute("INSERT INTO agent_profiles(id,name,runtime_id,model_id) SELECT $1,'Race Claude',"
                          "runtime_id,model_id FROM agent_profiles WHERE id='agent-claude-code-opus'", RACE)
         body = {**arguments, **({"project_id": owner["id"]} if operation == "tasks.create_draft" else {})}
-        # Both sides are operator-only by design, so they act as the operator. With the sandbox required the
-        # operator's move onto the no-sandbox DSH runner is the side that must be refused, keeping the serialisation
-        # guarantee the test proves.
-        monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "required")
         reached, gate = asyncio.Event(), asyncio.Event()
         real = registry.check_selection
 
@@ -68,16 +65,28 @@ def test_a_selection_and_a_runtime_move_of_its_profile_cannot_both_land(
         # the role layer imports it from the registry when it runs; the task-level and draft checks bound it already
         monkeypatch.setattr(registry, "check_selection", paused)
         monkeypatch.setattr(settings, "check_selection", paused)
+
+        async def non_operator_move():
+            # A non-operator profile edit the client policy does not gate: update_profile's default operator=False,
+            # and the sandbox is not required, so only the operator_only guard of a used profile can stop it.
+            try:
+                await registry.update_profile(RACE, {"runtime_id": DSH_RUNTIME, "model_id": model_id})
+            except OpError as exc:
+                return "refused", exc.details
+            return "applied", None
+
         async with v1_api(tmp_path, db) as call:
             select = asyncio.create_task(call(operation, body))
             await asyncio.wait_for(reached.wait(), 20)
-            move = asyncio.create_task(call(UPDATE, {"profile_id": RACE, "fields": {
-                "runtime_id": DSH_RUNTIME, "model_id": model_id}}))
+            move = asyncio.create_task(non_operator_move())
             # An unserialised move commits inside this pause; a serialised one is still waiting for the lock.
             await asyncio.sleep(0.5)
             gate.set()
             status_select, answer_select = await asyncio.wait_for(select, 20)
-            status_move, answer_move = await asyncio.wait_for(move, 20)
-        assert (status_select, status_move) != (200, 200), (answer_select, answer_move)
-        assert await db.fetchval(SELECTED_ON_DSH, DSH_RUNTIME) == 0, (status_select, status_move)
+            outcome_move, details_move = await asyncio.wait_for(move, 20)
+        assert (status_select, outcome_move) != (200, "applied"), (answer_select, details_move)
+        # The serialised move loses the race after the selection lands, and is refused by the typed operator guard.
+        assert status_select == 200 and details_move == {"reason": "operator_only"}, (
+            status_select, answer_select, outcome_move, details_move)
+        assert await db.fetchval(SELECTED_ON_DSH, DSH_RUNTIME) == 0, (status_select, outcome_move)
     run_db(check, monkeypatch)
