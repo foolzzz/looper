@@ -341,6 +341,37 @@ describe("Settings → 模型使用", () => {
     expect(explorer.textContent).toContain("引擎选项无法读取");
   });
 
+  it("shows the fallback chain with its runtimes and flags a chain that crosses runtimes", async () => {
+    const data = sampleList();
+    data.uses.push(makeUse({
+      id: "reviewer",
+      role: "reviewer",
+      group: "task_execution",
+      layer: "role",
+      fallback: {
+        chain: [{ profile_id: "prof-claude", name: "claude-code/opus", runtime: "claude-code" }],
+        cross_runtime: true,
+        code: "cross_runtime_fallback",
+      },
+    }));
+    data.uses.push(makeUse({
+      id: "planner",
+      role: "planner",
+      group: "task_execution",
+      layer: "role",
+      fallback: { chain: [], cross_runtime: false, code: null },
+    }));
+    vi.mocked(fetchModelUses).mockResolvedValue(data);
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const reviewer = container.querySelector('[data-model-use-id="reviewer"]')!;
+    expect(reviewer.textContent).toContain("失败时回落");
+    expect(reviewer.textContent).toContain("claude-code/opus（claude-code）");
+    expect(reviewer.textContent).toContain("cross_runtime_fallback");
+    const planner = container.querySelector('[data-model-use-id="planner"]')!;
+    expect(planner.querySelector('[data-fallback-chain="planner"]')).toBeNull();
+  });
+
   it("shows incompatible row problem inline and expands incompatible profiles with typed reason labels", async () => {
     vi.mocked(fetchModelUses).mockResolvedValue(sampleList());
     const container = await renderComponent(<ModelUsesSection />);

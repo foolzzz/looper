@@ -545,6 +545,22 @@ function ModelUseRow({
               </div>
             )}
 
+            {use.fallback && use.fallback.chain.length > 0 && (
+              <div data-fallback-chain={use.id} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="text-muted-foreground">失败时回落：</span>
+                {use.fallback.chain.map((step) => (
+                  <span key={step.profile_id} className="text-foreground">
+                    → {step.name}（{step.runtime}）
+                  </span>
+                ))}
+                {use.fallback.code && (
+                  <Badge variant="outline" className="border-warning/50 text-warning" title={use.fallback.code}>
+                    跨运行时回落 (cross_runtime_fallback)
+                  </Badge>
+                )}
+              </div>
+            )}
+
             {unreadableOptions && (
               <p className="flex items-start gap-1.5 text-warning">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
