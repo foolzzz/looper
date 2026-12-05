@@ -323,8 +323,10 @@ def test_a_planner_fallback_that_fires_is_recorded_as_a_typed_event(agent_db, mo
     backup = AgentSettings(profile=replace(_profile("backup", "codex"), id="backup"))
     agent, error, attached = _planner_turn(agent_db, monkeypatch, tmp_path, AsyncMock(return_value=backup))
     assert "launch reached" in str(error) and [launch.profile.id for launch in attached] == ["backup"]
-    (event,) = [call.kwargs["metadata"] for call in agent_db.insert_activity.await_args_list
-                if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback"]
+    (row,) = [call.kwargs for call in agent_db.insert_activity.await_args_list
+              if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback"]
+    assert row["kind"] == "profile_fallback"  # its own kind: the task Manager's brief leaves it out
+    event = row["metadata"]
     assert event["use"] == "planner" and event["reason"] == "profile_error"
     assert event["from"]["profile_id"] == "primary" and event["from"]["runtime"] == "claude-code"
     assert event["to"] == {"profile_id": "backup", "name": "Backup", "runtime": "codex", "provider_id": "provider", "provider": "Stand-in login"}
@@ -398,7 +400,7 @@ def test_allow_keeps_launching_the_built_in_default_and_writes_the_typed_event(a
     _pool, result = _worker_turn(agent_db, monkeypatch, tmp_path, _unreadable())
     assert "unreadable_settings_refused" not in json.dumps(result)
     (event,) = _events(agent_db)
-    assert event["kind"] == "phase" and event["metadata"]["event"] == "profile_fallback"
+    assert event["kind"] == "profile_fallback" and event["metadata"]["event"] == "profile_fallback"
     assert event["metadata"]["reason"] == "settings_unreadable" and event["metadata"]["cross_runtime"] is None
     assert event["metadata"]["use"] == "worker"
 
@@ -437,6 +439,15 @@ def test_allow_lets_the_first_planner_turn_start_the_built_in_default_and_writes
     broken = AgentSettings(profile=builtin_resolved_profile(), error=_UNREADABLE)
     agent, error, attached = _planner_turn(agent_db, monkeypatch, tmp_path, AsyncMock(), original=broken)
     assert "launch reached" in str(error) and len(attached) == 1
-    (event,) = [call.kwargs["metadata"] for call in agent_db.insert_activity.await_args_list
-                if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback"]
+    (row,) = [call.kwargs for call in agent_db.insert_activity.await_args_list
+              if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback"]
+    assert row["kind"] == "profile_fallback"
+    event = row["metadata"]
     assert event["use"] == "planner" and event["reason"] == "settings_unreadable"
+
+
+def test_every_new_record_kind_is_one_the_task_manager_brief_leaves_out():
+    from looper.db import activity
+
+    assert activity.PROFILE_FALLBACK_KIND == fallback_policy.EVENT_KIND
+    assert fallback_policy.EVENT_KIND in activity.BRIEF_EXCLUDED_KINDS

@@ -2422,7 +2422,7 @@ class WorkerPool:
                 agent_settings = replace(agent_settings, profile_error=agent_settings.error)
             else:
                 if parent_task_id:
-                    await self._activity(parent_task_id, worker_id, "phase",
+                    await self._activity(parent_task_id, worker_id, fallback_policy.EVENT_KIND,
                                          "Agent settings unreadable; starting the built-in default",
                                          metadata=unreadable, category=db_activity.ActivityCategory.PROGRESS)
         agent_settings = await plugins_checked(agent_settings)

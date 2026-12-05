@@ -5388,7 +5388,7 @@ class PlannerAgent:
                                      category=db_activity.ActivityCategory.PROGRESS)
                 raise PlannerTurnError(f"{agent_settings.error} [{exc.code}]",
                                        failure=failures.Failure(failures.FailureCause.PROFILE)) from None
-            await self._activity("phase", "Agent settings unreadable; starting the built-in default",
+            await self._activity(fallback_policy.EVENT_KIND, "Agent settings unreadable; starting the built-in default",
                                  metadata=unreadable_event, category=db_activity.ActivityCategory.PROGRESS)
         visited = {agent_settings.profile.id}
         changes = []
@@ -5408,7 +5408,7 @@ class PlannerAgent:
             agent_settings = following
         await self._record_profile_fallbacks(plan, "planner", changes)
         for event in fired:
-            await self._activity("phase", f"Agent Profile fallback: {event['from']['name']} → {event['to']['name']} "
+            await self._activity(fallback_policy.EVENT_KIND, f"Agent Profile fallback: {event['from']['name']} → {event['to']['name']} "
                                           f"({event['reason']})", metadata=event,
                                  category=db_activity.ActivityCategory.PROGRESS)
         if refused is not None:

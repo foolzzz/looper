@@ -13,8 +13,11 @@ from .connection import get_pool
 
 # Written by Looper for the operator about containers it paused or stopped; no model-facing view includes them.
 CONTAINERS_KIND = "containers"
+# Written for the operator when a launch falls back to the built-in default or another profile (planner fallbacks,
+# unreadable settings); same string as fallback_policy.EVENT_KIND (a test pins that). Not brief material.
+PROFILE_FALLBACK_KIND = "profile_fallback"
 # The kinds the task Manager's brief leaves out (its ``task_status`` tool leaves out only ``CONTAINERS_KIND``).
-BRIEF_EXCLUDED_KINDS = ("sandbox_denial", CONTAINERS_KIND)
+BRIEF_EXCLUDED_KINDS = ("sandbox_denial", CONTAINERS_KIND, PROFILE_FALLBACK_KIND)
 
 
 class ActivityCategory(StrEnum):
