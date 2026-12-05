@@ -10661,7 +10661,10 @@ deleted.
 
 ## Data Persistence
 
-PostgreSQL is a hard startup dependency. All data paths:
+PostgreSQL backs every data path. It is still the first startup check, but a
+server whose database cannot be reached no longer exits: `looper serve` stays
+up in a typed degraded state (`looper/agents/degraded.py`) and finishes the
+normal startup once the database answers. All data paths:
 
 | Table | Purpose |
 |---|---|
@@ -10977,6 +10980,41 @@ every file that user can read: the ops file, the operator token, a `.env`,
 the service unit. Isolating that needs a separate OS user or a sandbox, which
 is not done.
 
+### Degraded start with an unreachable database
+
+When the startup database check fails, `looper serve` does not exit and need
+no service-manager restart loop: it opens its HTTP listener at once in a
+typed degraded state and retries the database with exponential backoff
+(1 s, 2 s, 4 s, … capped at 60 s). The wait is interruptible, so a shutdown
+signal during the outage still stops the process promptly. Once a retry
+connects, the same startup steps run in the same order on the already
+listening server — the database pool, schema, lease, agents and channels —
+and the degraded routing is cleared without a port rebind or process
+restart. No lease is acquired and no connection pool is opened while the
+database is unreachable.
+
+While degraded, only file-based and liveness paths work:
+
+- `POST /api/v1/system/health` answers without a credential with the typed
+  body `{"state": "degraded", "reason": "database_unreachable", "since",
+  "attempts", "last_error_class"}` — no URL, host or credential. Every other
+  `/api/` path answers a typed 503 `unavailable` carrying the same reason;
+  the sign-in route and the static dashboard pages keep working, and the
+  dashboard shows a banner it polls from that health body.
+- `looper service status` and `loopercli system health` print the degraded
+  state, how long it has lasted, the retry count and the hint
+  "the database is not reachable — is its container or server running?".
+  Both keep a non-zero exit code while degraded: the process answers, but
+  the service is not healthy.
+- The service log gets one WARNING on each state change (`degraded:
+  database unreachable since …`, and `recovered after …`), plus at most one
+  summary line every ten minutes while retries continue — never one line per
+  retry.
+
+Recovery needs no Looper action: start the database (for example its
+container or server). The retry loop then finishes the startup itself; the
+banner clears on the dashboard's next health poll.
+
 ## Web Dashboard
 
 The Work page is called 工作台 in the Chinese UI, with the bilingual sidebar label
@@ -11000,7 +11038,11 @@ Single-page React app served from `web/dist/` via the built-in HTTP server
 (`looper/agents/http_server.py`). Default port: 8767. An installed wheel has no
 `web/`; it serves the copy staged into the package (`looper/web/dashboard`,
 built by `scripts/stage-dashboard.sh` at release time), and it carries
-`looper/db/schema.sql` the same way.
+`looper/db/schema.sql` the same way. The page still loads during a degraded
+start: a banner polls the unauthenticated health route and shows the
+database outage, the retry count and the recovery hint, clearing itself once
+the server finishes starting (see
+[Degraded start with an unreachable database](#degraded-start-with-an-unreachable-database)).
 
 ### Pages
 
@@ -11254,6 +11296,11 @@ from Settings → API clients, accepted only from a loopback peer with a loopbac
 and a client token is refused on every other `/api/` path; all other
 `/api/` paths, including unknown paths and `OPTIONS`, answer only the operator.
 Only dashboard `OPTIONS` requests return 204 without authentication.
+The one unauthenticated exception is a degraded start: while the database is
+unreachable, `POST /api/v1/system/health` answers with the typed degraded
+body (it carries no private data) and every other `/api/` path gets a typed
+503 `unavailable` with reason `database_unreachable`, before the normal
+credential checks; see [Degraded start with an unreachable database](#degraded-start-with-an-unreachable-database).
 At startup it creates a missing runtime root with mode 0700 and checks that
 the directory is owned by the current user and not writable by group or others
 (an existing 0755 directory is allowed; `looper service install` creates the
@@ -11686,7 +11733,9 @@ the token only to that URL and never follows a redirect.
 - **Commands.** Each operation of `/api/v1/openapi.json` becomes a command at run time, so a new operation needs no
   command-line code; `loopercli --help` lists them. Hand-written are `login`, `confirm`, `chat`, `wait` and `skill`, and
   the aliases `create`, `list`, `status`, `pipeline`, `start`, `stop` and `delete` for the common task operations; stage 2a adds
-  `auth set-password` / `clear-password`, `doctor` and `config export` / `import`. Generated client-management
+  `auth set-password` / `clear-password`, `doctor`, `system health` and `config export` / `import`. `system health`
+  reads the liveness route directly without the OpenAPI document, so it still works while a degraded start answers
+  only liveness: it prints the degraded state, duration, retry count and the database hint, and exits non-zero. Generated client-management
   commands are `loopercli clients list`, `loopercli clients create --name NAME` and
   `loopercli clients revoke --client-id ID`. They require operator authentication via `--url URL` and
   `--operator-token-file PATH` (default stdin), never save that token, and create prints the new client token once.
