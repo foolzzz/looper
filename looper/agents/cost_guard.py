@@ -59,6 +59,23 @@ def _row_usage(row: dict) -> Usage:
     return Usage(**{name: row.get(name) if isinstance(row.get(name), int) else None for name in _TOKEN_COLUMNS})
 
 
+def _row_model(row: dict):
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    return row.get("model") or metadata.get("model_reported")
+
+
+def _no_recorded_spend(usage: Usage) -> bool:
+    """True when no token kind records a positive count (unreported or zero)."""
+    return all(getattr(usage, name) is None or getattr(usage, name) == 0 for name in _TOKEN_COLUMNS)
+
+
+def _verified_costless(model, usage: Usage, explicit_gaps: tuple) -> bool:
+    """The only $0 verdict: a run that never called a model (no model name and no recorded spend) and no record
+    of an explicit price gap. A run with a model but unrecorded tokens is not costless — unknown dollars are
+    never a free run."""
+    return not explicit_gaps and not model and _no_recorded_spend(usage)
+
+
 def _frozen_pricer(metadata: dict):
     """The price snapshot the run froze in ``metadata.pricing``; None when it has none (a runtime bill or an old row)."""
     pricing = metadata.get("pricing")
@@ -98,12 +115,13 @@ def classify_unpriced_row(row: dict, *, subscription: bool, price_override=None)
     metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     explicit_gaps = tuple(metadata.get("unknown_price_models") or ())
     usage = _row_usage(row)
+    model = _row_model(row)
     # A run that ended before any model call spent nothing and leaves the scope's status untouched; an explicit
-    # gap flag still wins, since the record itself says the cap cannot be verified.
-    if not explicit_gaps and all(getattr(usage, name) in (None, 0) for name in _TOKEN_COLUMNS):
+    # gap flag still wins, since the record itself says the cap cannot be verified. A run that has a model but
+    # no recorded tokens is not costless: its dollars are unknown, never a verified $0.
+    if _verified_costless(model, usage, explicit_gaps):
         return RecordCoverage(CostStatus.KNOWN, costless=True), ()
     price = price_override or _frozen_pricer(metadata) or _fallback_pricer(metadata)
-    model = row.get("model") or metadata.get("model_reported")
     estimated = price(model, usage) if model else None
     if estimated is not None and not explicit_gaps:
         return RecordCoverage(CostStatus.ESTIMATED, estimated_usd=estimated), ()
@@ -111,7 +129,10 @@ def classify_unpriced_row(row: dict, *, subscription: bool, price_override=None)
         # A subscription run without a per-token price is governed by usage windows, never dollar caps.
         return RecordCoverage(CostStatus.SUBSCRIPTION_UNPRICED), ()
     gap_models = explicit_gaps or (model or "<unreported>",)
-    return RecordCoverage(CostStatus.UNKNOWN), gap_models
+    # An interrupted or failed run with neither a cost nor any recorded tokens still joins the no-cost count,
+    # while its status stays unknown until a price gap or a later rebuild resolves it.
+    costless = not explicit_gaps and _no_recorded_spend(usage)
+    return RecordCoverage(CostStatus.UNKNOWN, costless=costless), gap_models
 
 
 class Currency(str, Enum):
@@ -569,12 +590,11 @@ class Guard:
         self._warn_unknown(reservation.scopes, reservation.currency)
 
     def _classify_settlement(self, usage, price, model, unknown_models, reservation, subscription):
-        """Typing for a run that settles without a cost; callers without token evidence keep the old gap behaviour."""
+        """Typing for a run that settles without a cost. Both paths classify through ``classify_unpriced_row``
+        on the same rule: a settlement without token evidence settles as all-None token counts."""
         named_model = model or reservation.model
-        if usage is None:
-            return RecordCoverage(CostStatus.UNKNOWN), tuple(unknown_models) or (named_model or '<unreported>',)
         row = {"model": named_model,
-               **{name: getattr(usage, name) for name in _TOKEN_COLUMNS},
+               **{name: (None if usage is None else getattr(usage, name)) for name in _TOKEN_COLUMNS},
                "metadata": {"unknown_price_models": tuple(unknown_models)}}
         return classify_unpriced_row(row, subscription=subscription, price_override=price)
 
