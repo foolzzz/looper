@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from looper.agents import api_v1, operator_notes, schedules
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.db import projects, tasks
 from tests.db_support import DSN, run_db, v1_api as _api
 
@@ -106,7 +107,7 @@ def test_move_preview_refuses_relative_submodule_worktree_outside_project(tmp_pa
 
 @pytest.mark.parametrize("client", [True, False], ids=["client", "operator"])
 @pytest.mark.parametrize("compact", [False, True], ids=["admin", "compact"])
-def test_move_confirms_clients_and_runs_for_operator_with_schedule_readback(tmp_path, monkeypatch, client, compact):
+def test_move_is_refused_for_clients_and_runs_for_operator_with_schedule_readback(tmp_path, monkeypatch, client, compact):
     old, new = tmp_path / "source", tmp_path / "destination"
     old.mkdir()
     (old / "reports").mkdir()
@@ -121,15 +122,14 @@ def test_move_confirms_clients_and_runs_for_operator_with_schedule_readback(tmp_
         async with _api(tmp_path, pool) as call:
             status, answer = await call(path, body, client=client)
             if client:
-                assert status == 202 and answer["status"] == "needs_confirmation", answer
-                impact = answer["impact"]
-                for text in ("Example", str(old), str(new), "command schedule", "agent schedule", "5"):
-                    assert text in impact, impact
-                assert "文件" in impact and "字节" in impact and "符号链接" in impact, impact
-                assert "中断" in impact, impact
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert "confirmation_id" not in answer and "impact" not in answer
                 assert old.is_dir() and not old.is_symlink() and not new.exists()
                 assert (await projects.get_project(project["id"], pool=pool))["work_dir"] == str(old)
-                status, answer = await call("confirm", {"confirmation_id": answer["confirmation_id"]}, client=True)
+                for made, directory in ((command, old), (agent, old / "reports")):
+                    saved = await schedules.get_schedule(made["schedule"]["schedule_id"])
+                    assert saved["schedule"]["work_dir"] == str(directory)
+                return
             assert status == 200 and answer["status"] == "ok", answer
             result = answer["result"]
             operation = api_v1.find("POST", "/api/v1/ops/projects/move" if compact else
@@ -166,30 +166,21 @@ def test_admin_move_resolves_name_and_omitted_destination_and_disables_link(tmp_
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("change", ["schedule", "directory", "name"])
-def test_client_move_confirmation_binds_exact_project_and_affected_configuration(tmp_path, monkeypatch, change):
+def test_client_move_is_refused_and_nothing_is_pending(tmp_path, monkeypatch):
     old, new = tmp_path / "source", tmp_path / "destination"
     old.mkdir()
     (old / "notes").write_text("keep")
 
     async def run(pool):
         project = await projects.create_project(name="Example", work_dir=str(old), pool=pool)
-        made = await _schedule(project["id"], "command", old)
+        await _schedule(project["id"], "command", old)
         async with _api(tmp_path, pool) as call:
-            status, asked = await call("project_admin.move_dir", {"project": "Example", "to": str(new)}, client=True)
-            assert status == 202, asked
-            if change == "schedule":
-                await schedules.update_schedule(made["schedule"]["schedule_id"], {"command": "git diff"})
-            elif change == "directory":
-                await projects.update_project(project["id"], work_dir=str(tmp_path / "elsewhere"), pool=pool)
-            else:
-                await projects.update_project(project["id"], name="Renamed", pool=pool)
-                # The original name can now identify a different project; confirmation must never follow it.
-                await projects.create_project(name="Example", pool=pool)
-            status, answer = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
-            assert status == 409 and answer["error"]["code"] == "conflict", answer
+            status, answer = await call("project_admin.move_dir", {"project": "Example", "to": str(new)}, client=True)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+            assert "confirmation_id" not in answer and "impact" not in answer
             assert old.is_dir() and not old.is_symlink() and not new.exists()
             assert (old / "notes").read_text() == "keep"
+            assert (await projects.get_project(project["id"], pool=pool))["work_dir"] == str(old)
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -198,8 +189,12 @@ def test_client_move_confirmation_binds_exact_project_and_affected_configuration
 def test_invalid_move_requests_refused_before_confirmation(tmp_path, monkeypatch, body):
     async def run(pool):
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("project_admin.move_dir", body, client=True)
+            # The operator's validation still refuses the body; a client is refused by the policy before it.
+            status, answer = await call("project_admin.move_dir", body)
             assert status == 400 and answer["status"] == "error", answer
+            status, answer = await call("project_admin.move_dir", body, client=True)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+            assert "confirmation_id" not in answer
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -227,9 +222,13 @@ def test_admin_move_keeps_specific_refusal_message_and_status(
         async with _api(tmp_path, pool) as call:
             status, answer = await call(f"project_admin.{action}", {
                 "project": project["id"], "to": destination}, client=client)
-            assert status == expected_status and answer["status"] == "error", answer
-            assert answer["error"]["message"] == message, answer
-            assert answer["error"]["code"] == ("conflict" if expected_status == 409 else "invalid"), answer
+            refused = client and action == "move_dir"
+            # A client's move is refused by the policy before the specific guard looks at the request.
+            want_status = 403 if refused else expected_status
+            assert status == want_status and answer["status"] == "error", answer
+            assert answer["error"]["message"] == (CLIENT_REFUSAL if refused else message), answer
+            assert answer["error"]["code"] == ("forbidden" if refused else
+                                               "conflict" if expected_status == 409 else "invalid"), answer
             assert old.is_dir() and not old.is_symlink()
             assert (old / "notes").read_text() == "keep"
             assert (await projects.get_project(project["id"], pool=pool))["work_dir"] == str(old)
@@ -258,9 +257,10 @@ def test_move_preview_is_readonly_and_returns_versioned_confirmation_impact(tmp_
             # A client-supplied token cannot bypass the server's own confirmation snapshot.
             status, answer = await call("project_admin.move_dir", {**body, "move_version": "stale"}, client=client)
             if client:
-                assert status == 202 and answer["status"] == "needs_confirmation", answer
-                status, answer = await call("confirm", {"confirmation_id": answer["confirmation_id"]}, client=True)
-                assert status == 200 and answer["result"]["new_dir"] == str(new), answer
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert "confirmation_id" not in answer
+                assert old.is_dir() and not old.is_symlink() and not new.exists()
+                assert await projects.get_project(project["id"], pool=pool) == before
             else:
                 assert status == 409 and answer["error"]["code"] == "conflict", answer
                 assert old.is_dir() and not old.is_symlink() and not new.exists()
@@ -303,9 +303,15 @@ def test_move_rechecks_task_and_path_dependencies_after_preview(tmp_path, monkey
         project = await projects.create_project(name="Example", work_dir=str(old), pool=pool)
         async with _api(tmp_path, pool) as call:
             body = {"project": project["id"], "to": str(new), "link_old": False}
-            action = "project_admin.move_dir" if client else "project_admin.preview_move_dir"
-            status, preview = await call(action, body, client=client)
-            assert status == (202 if client else 200), preview
+            if client:
+                status, answer = await call("project_admin.move_dir", body, client=True)
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert "confirmation_id" not in answer
+                assert old.is_dir() and not old.is_symlink() and not new.exists()
+                assert (await projects.get_project(project["id"], pool=pool))["work_dir"] == str(old)
+                return
+            status, preview = await call("project_admin.preview_move_dir", body)
+            assert status == 200, preview
             if change == "active-task":
                 await tasks.create_task(task_id="between-turns", requirement="Continue next turn",
                                         project_id=project["id"], work_dir=str(old) + "-other",
@@ -313,11 +319,8 @@ def test_move_rechecks_task_and_path_dependencies_after_preview(tmp_path, monkey
             else:
                 await pool.execute("INSERT INTO manager_task_templates (manager_id,key,name,project_id,work_dir) "
                                    "VALUES ('manager','recorded','Recorded',$1,$2)", project["id"], str(old))
-            if client:
-                status, answer = await call("confirm", {"confirmation_id": preview["confirmation_id"]}, client=True)
-            else:
-                status, answer = await call("project_admin.move_dir", {
-                    **body, "move_version": preview["result"]["move_version"]})
+            status, answer = await call("project_admin.move_dir", {
+                **body, "move_version": preview["result"]["move_version"]})
             assert status == 409 and answer["error"]["code"] == "conflict", answer
             assert old.is_dir() and not old.is_symlink() and not new.exists()
             assert (old / "notes").read_text() == "keep"
