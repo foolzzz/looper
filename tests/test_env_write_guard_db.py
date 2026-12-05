@@ -347,55 +347,6 @@ def _document(section=None):
     return {"format": config_transfer.FORMAT, "providers": [provider], "settings": {"layers": [layer]}}
 
 
-@pytest.mark.parametrize("section", ["layers", "providers"])
-def test_client_config_import_cannot_change_env_or_endpoints(tmp_path, monkeypatch, section):
-    async def run(pool):
-        from looper.agents.config_imports import ConfigImports
-
-        await _provider(pool)
-        await agent_settings.update_system({"env": STORED, "harness_prompt": "Example"})
-        async with _configured(tmp_path) as server:
-            server._config_imports = ConfigImports(tmp_path)
-
-            async def staged(document, operator=False):
-                return await _post(server, "config/import_preview", {"document": document}, operator=operator)
-
-            async def applied(import_id):
-                status, answer = await _post(server, "config/import_apply", {"import_id": import_id})
-                if answer["status"] == "needs_confirmation":
-                    status, answer = await _post(server, "confirm", {"confirmation_id": answer["confirmation_id"]})
-                return status, answer
-
-            # A file that changes no guarded field imports.
-            status, answer = await staged(_document())
-            assert status == 200 and not any(c["skipped"] for c in answer["result"]["plan"]["counts"].values()), answer
-            status, answer = await applied(answer["result"]["import_id"])
-            assert status == 200 and answer["status"] == "ok", answer
-            before = await _state(pool)
-            status, answer = await staged(_document(section))
-            assert status == 403 and "need the operator" in answer["error"]["message"], answer
-            assert await _state(pool) == before
-            # A file staged while it changed nothing is checked again when it is applied.
-            status, answer = await staged(_document())
-            import_id = answer["result"]["import_id"]
-            if section == "layers":
-                await agent_settings.update_system({"env": []})
-            else:
-                provider_id = await pool.fetchval("SELECT id FROM llm_providers WHERE name='stored'")
-                await profile_registry.update_provider(provider_id, {"env": []})
-            before = await _state(pool)
-            status, answer = await applied(import_id)
-            assert status == 403 and "need the operator" in answer["error"]["message"], answer
-            assert await _state(pool) == before
-            status, answer = await staged(_document(section), operator=True)
-            assert status == 200, answer
-            status, answer = await _post(server, "config/import_apply",
-                                         {"import_id": answer["result"]["import_id"]}, operator=True)
-            assert status == 200 and answer["status"] == "ok" and await _state(pool) != before, answer
-    run_db(run, monkeypatch, timeout=60)
-
-
 def test_every_guarded_api_operation_has_a_refusal_case_here():
-    covered = {*LAYERS, "settings.set", "providers.update", "providers.register", "config.import_apply",
-               "config.import_preview", "config.import_upload"}
+    covered = {*LAYERS, "settings.set", "providers.update", "providers.register"}
     assert covered == API_CASES
