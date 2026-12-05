@@ -54,7 +54,9 @@ not an access boundary (see "Who can run code on the pool").
   therefore not serialized; each route job instead counts the other runs' route jobs that are still queued or running,
   or finished less than 10 minutes ago without shard jobs yet, as `PER_RUN` reserved pods (`RESERVE_MIN`; a run that
   decided hosted reserves too, which is conservative). Shard jobs only exist after the route job and the `changes` job
-  have finished, which is why the reservation is needed. Bound: two `auto` route jobs that run at the same instant see each other (both are queued or running), so
+  have finished, which is why the reservation is needed. A run whose shards all ran on the pool and succeeded, and
+  whose summary job does not exist yet (it waits for the hosted prerequisites), reserves 1 pod for that job; once
+  created and queued, the job counts in `in_flight` instead. Bound: two `auto` route jobs that run at the same instant see each other (both are queued or running), so
   `auto` runs never commit more than `POD_CAP` pods. What can exceed it: a dispatch with `runner=phy` (it skips the
   rule), review-test pods (counted while they are queued or running, but they start independently of any route
   decision), a run whose `changes` job takes longer than 10 minutes (it stops reserving), and the listing lag of the
@@ -197,8 +199,9 @@ later full run in foolzzz/looper#2139 peaked higher (data directory up to 9.6 GB
   (8 pods) were measured with at least 54 GB available at the lowest point.
 - `review-tests` pods are counted in `PHY_POD_CAP` (they are `phy-looper` jobs), but a dispatch of that workflow is
   never refused, so they can add pods on top of the cap. Measured on one run (185 tests from four files, 29 s): the job
-  cgroup peak was 4.6 GB and the database container's peak 1.5 GB (its database is on the disk, not a tmpfs, and it
-  has no memory limit), about 6 GB against about 21 GB for a pull-request shard. The figure depends on the selected
+  cgroup peak was 4.6 GB and the database container's peak 1.5 GB (its database is on the disk, not a tmpfs; it now
+  has the shards' 13 GiB memory limit), about 6 GB against about 21 GB for a pull-request shard. A 40-minute review run
+  read 10.9 GB, mostly page cache of the on-disk data. The figure depends on the selected
   tests; a long DB-heavy selection was not measured. Under the cap of 6, one pool run (4 pods) leaves room for 2 review
   pods. A third review run at the same time, or an explicit `runner=phy` dispatch, waits for a pod, and a pool job
   that waits more than 5 minutes makes the route send later runs hosted. So keep at most two review runs going while
