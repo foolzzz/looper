@@ -39,7 +39,7 @@ const DESCRIPTIONS: Record<Exclude<SettingsPageId, "roles">, React.ReactNode> = 
     "The agent runtimes this version can run, as found on the server's PATH. A runtime's capabilities decide the " +
     "roles it can run. Runtimes are built in; a different binary comes from the server's PATH.",
   [AGENT_PROFILE.slug]: AGENT_PROFILE.help,
-  models: "一处查看系统中每一处调用模型的位置、当前生效的 Agent Profile、来源层、兼容约束与其他层覆盖（只读）。",
+  models: "一处查看系统中每一处调用模型的位置、当前生效的 Agent Profile、来源层、兼容约束与其他层覆盖；非派生使用点可直接切换或重置其全局 Profile。",
   workflows: "Reusable task roles, review conditions and execution settings, snapshotted when a task is created.",
   managers:
     "Managers you talk to, each with its own duty, session and spend. Task templates set what a Manager's tasks run with.",

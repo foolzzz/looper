@@ -3,13 +3,24 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelUsesSection } from "@/components/model-uses";
+import { MODEL_USE_REGISTRY } from "@/components/model-uses.registry.generated";
 import { SettingsPage } from "@/pages/settings";
-import { fetchModelUses, type ModelUseItem, type ModelUsesListResult } from "@/lib/api-model-uses";
+import {
+  clearModelUse,
+  fetchModelUses,
+  setModelUse,
+  type ModelUseItem,
+  type ModelUsesListResult,
+  type ModelUseWriteResult,
+} from "@/lib/api-model-uses";
+import { V1Error } from "@/lib/v1";
 import { SETTINGS_PAGES, isSettingsPage, settingsHref } from "@/lib/settings-pages";
 
 vi.mock("@/lib/api-model-uses", async (original) => ({
   ...await original<typeof import("@/lib/api-model-uses")>(),
   fetchModelUses: vi.fn(),
+  setModelUse: vi.fn(),
+  clearModelUse: vi.fn(),
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -43,6 +54,7 @@ function makeUse(overrides: Partial<ModelUseItem> & Pick<ModelUseItem, "id" | "r
 
 function sampleList(): ModelUsesListResult {
   return {
+    operator: true,
     uses: [
       makeUse({
         id: "manager",
@@ -179,6 +191,27 @@ function sampleList(): ModelUsesListResult {
   };
 }
 
+/** A list result the operator identity receives: write controls stay enabled on load. */
+function operatorList(uses: ModelUseItem[]): ModelUsesListResult {
+  return { operator: true, uses };
+}
+
+/**
+ * One list row per entry of the generated registry snapshot, so the structural test covers the real
+ * registry: regenerating the fixture after a registry change changes this set and the coverage with it.
+ */
+function registryList(operator = true): ModelUsesListResult {
+  return {
+    operator,
+    uses: MODEL_USE_REGISTRY.map((entry) => makeUse({
+      id: entry.id,
+      role: entry.role,
+      group: entry.group,
+      follows: entry.follows,
+    })),
+  };
+}
+
 let host: HTMLDivElement | null = null;
 let root: ReturnType<typeof createRoot> | null = null;
 
@@ -190,6 +223,8 @@ async function renderComponent(node: React.ReactNode) {
   return host;
 }
 
+const originalScrollIntoView = Element.prototype.scrollIntoView;
+
 afterEach(() => {
   if (root) {
     act(() => root!.unmount());
@@ -197,11 +232,12 @@ afterEach(() => {
   }
   host?.remove();
   host = null;
+  Element.prototype.scrollIntoView = originalScrollIntoView;
   vi.clearAllMocks();
 });
 
-describe("Settings → 模型使用 (read-only)", () => {
-  it("registers the models Settings page and renders it without calling other APIs", async () => {
+describe("Settings → 模型使用", () => {
+  it("registers the models Settings page and renders one selector per switchable use", async () => {
     expect(SETTINGS_PAGES.some((p) => p.id === "models" && p.label === "模型使用")).toBe(true);
     expect(isSettingsPage("models")).toBe(true);
     expect(settingsHref("models")).toBe("#settings/models");
@@ -210,8 +246,112 @@ describe("Settings → 模型使用 (read-only)", () => {
     const container = await renderComponent(<SettingsPage sub="models" />);
     expect(fetchModelUses).toHaveBeenCalledTimes(1);
     expect(container.querySelector("h1")?.textContent).toBe("模型使用");
-    // Read-only: no form controls to edit or save profiles
-    expect(container.querySelectorAll("select, input, textarea, form")).toHaveLength(0);
+
+    // Every follows-free row in this fixture gets an editor; the registry-wide coverage lives below.
+    const switchable = sampleList().uses.filter((item) => item.follows === null);
+    expect(switchable).toHaveLength(6);
+    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(6);
+    for (const item of switchable) {
+      const row = container.querySelector(`[data-model-use-id="${item.id}"]`)!;
+      expect(row.querySelector("[data-profile-select]")).not.toBeNull();
+    }
+    // Derived rows link to their target instead of offering any write control.
+    for (const id of ["manager.background", "manager.handoff", "consult", "gate"]) {
+      const row = container.querySelector(`[data-model-use-id="${id}"]`)!;
+      expect(row.querySelector("[data-profile-select]")).toBeNull();
+      expect(row.querySelector("[data-reset]")).toBeNull();
+    }
+    // The section edits through selects and buttons only; no free-text form or textarea.
+    expect(container.querySelectorAll("form, input, textarea")).toHaveLength(0);
+    // The operator-only row is marked statically for every viewer.
+    expect(container.querySelector('[data-operator-only-notice="outbound_check"]')).not.toBeNull();
+  });
+
+  it("renders an editor for every switchable use in the generated registry snapshot", async () => {
+    vi.mocked(fetchModelUses).mockResolvedValue(registryList());
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const switchable = MODEL_USE_REGISTRY.filter((entry) => entry.follows === null);
+    const derived = MODEL_USE_REGISTRY.filter((entry) => entry.follows !== null);
+    expect(MODEL_USE_REGISTRY).toHaveLength(20);
+    expect(switchable).toHaveLength(16);
+    expect(derived).toHaveLength(4);
+
+    // Every registry row is rendered exactly once.
+    expect(container.querySelectorAll("[data-model-use-id]")).toHaveLength(MODEL_USE_REGISTRY.length);
+    for (const entry of MODEL_USE_REGISTRY) {
+      expect(container.querySelector(`[data-model-use-id="${entry.id}"]`)).not.toBeNull();
+    }
+
+    // Every switchable (follows-free) use gets exactly one editor selector.
+    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(switchable.length);
+    for (const entry of switchable) {
+      const row = container.querySelector(`[data-model-use-id="${entry.id}"]`)!;
+      expect(row.querySelector("[data-profile-select]")).not.toBeNull();
+    }
+    // Derived rows offer no write control; they follow another use.
+    for (const entry of derived) {
+      const row = container.querySelector(`[data-model-use-id="${entry.id}"]`)!;
+      expect(row.querySelector("[data-profile-select]")).toBeNull();
+      expect(row.querySelector("[data-reset]")).toBeNull();
+    }
+  });
+
+  it("locks every write control on load when the list says the viewer is not the operator", async () => {
+    vi.mocked(fetchModelUses).mockResolvedValue(registryList(false));
+    const container = await renderComponent(<ModelUsesSection />);
+
+    // The read-only notice is visible before any write attempt.
+    expect(container.querySelector('[data-forbidden-notice="true"]')?.textContent).toContain("不是操作者");
+    const controls = container.querySelectorAll<HTMLSelectElement | HTMLButtonElement>(
+      "[data-profile-select], [data-reset]",
+    );
+    expect(controls.length).toBeGreaterThan(0);
+    for (const control of controls) {
+      expect(control.disabled).toBe(true);
+    }
+    // The list itself stays readable: every registry row is still on the page.
+    expect(container.querySelectorAll("[data-model-use-id]")).toHaveLength(MODEL_USE_REGISTRY.length);
+  });
+
+  it("marks the four processor rows as sharing one role layer", async () => {
+    vi.mocked(fetchModelUses).mockResolvedValue(registryList());
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const processorIds = MODEL_USE_REGISTRY
+      .filter((entry) => entry.id.startsWith("processor."))
+      .map((entry) => entry.id);
+    expect(processorIds).toHaveLength(4);
+    for (const id of processorIds) {
+      const note = container.querySelector(`[data-processor-shared-note="${id}"]`);
+      expect(note?.textContent).toContain("同时改变全部四行");
+    }
+    expect(container.querySelectorAll("[data-processor-shared-note]")).toHaveLength(4);
+    // Non-processor editors carry no such note.
+    expect(container.querySelector('[data-model-use-id="worker"] [data-processor-shared-note]')).toBeNull();
+  });
+
+  it("links each follows badge to its target row without changing the hash route", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.mocked(fetchModelUses).mockResolvedValue(sampleList());
+    const container = await renderComponent(<ModelUsesSection />);
+    const beforeHash = window.location.hash;
+
+    const cases: Record<string, string> = {
+      "manager.background": "manager",
+      "manager.handoff": "manager",
+      consult: "worker",
+      gate: "planner",
+    };
+    for (const [rowId, target] of Object.entries(cases)) {
+      const link = container.querySelector<HTMLButtonElement>(
+        `[data-model-use-id="${rowId}"] [data-follows-link="${target}"]`,
+      )!;
+      expect(link).not.toBeNull();
+      await act(async () => { link.click(); });
+      expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ block: "center" });
+      expect(window.location.hash).toBe(beforeHash);
+    }
   });
 
   it("groups all use points by group in stable order", async () => {
@@ -317,6 +457,7 @@ describe("Settings → 模型使用 (read-only)", () => {
 
   it("translates all incompatibility reason codes and problem codes", async () => {
     vi.mocked(fetchModelUses).mockResolvedValue({
+      operator: true,
       uses: [
         makeUse({
           id: "task_manager",
@@ -374,6 +515,7 @@ describe("Settings → 模型使用 (read-only)", () => {
 
   it("labels the conditional platform-tools requirement and restricted-session problem code", async () => {
     vi.mocked(fetchModelUses).mockResolvedValue({
+      operator: true,
       uses: [
         makeUse({
           id: "manager",
@@ -439,6 +581,7 @@ describe("Settings → 模型使用 (read-only)", () => {
     host = null;
 
     vi.mocked(fetchModelUses).mockResolvedValue({
+      operator: true,
       uses: [
         makeUse({
           id: "memory_retro",
@@ -459,7 +602,7 @@ describe("Settings → 模型使用 (read-only)", () => {
   it("shows error state and retries fetchModelUses when clicking retry", async () => {
     vi.mocked(fetchModelUses)
       .mockRejectedValueOnce(new Error("Server unavailable"))
-      .mockResolvedValueOnce({ uses: [] });
+      .mockResolvedValueOnce(operatorList([]));
     const container = await renderComponent(<ModelUsesSection />);
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Server unavailable");
 
@@ -467,5 +610,225 @@ describe("Settings → 模型使用 (read-only)", () => {
     await act(async () => { retry.click(); });
     expect(fetchModelUses).toHaveBeenCalledTimes(2);
     expect(container.textContent).toContain("未找到任何模型使用点");
+  });
+
+  function writeableUse(overrides: Partial<ModelUseItem> & Pick<ModelUseItem, "id" | "role" | "group">): ModelUseItem {
+    return makeUse({
+      layer: "role",
+      compatible_profiles: [
+        { profile_id: "prof-current", name: "current profile", compatible: true, reasons: [] },
+        { profile_id: "prof-other", name: "other profile", compatible: true, reasons: [] },
+        {
+          profile_id: "prof-bad",
+          name: "bad profile",
+          compatible: false,
+          reasons: ["runtime_lacks_no_tools", "gateway_translated"],
+        },
+      ],
+      ...overrides,
+    });
+  }
+
+  function writeResult(use: ModelUseItem, overrides: Partial<ModelUseWriteResult> = {}): ModelUseWriteResult {
+    return { use_id: use.id, status: "applied", affected_subscriptions: 0, use, ...overrides };
+  }
+
+  function changeSelect(select: HTMLSelectElement, value: string) {
+    return act(async () => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  it("switches a use through model_uses.set and reads the list back", async () => {
+    const worker = writeableUse({ id: "worker", role: "worker", group: "task_execution" });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([worker]));
+    vi.mocked(setModelUse).mockResolvedValue(writeResult(worker));
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const select = container.querySelector<HTMLSelectElement>('[data-profile-select="worker"]')!;
+    await changeSelect(select, "prof-other");
+    expect(setModelUse).toHaveBeenCalledWith("worker", "prof-other", false);
+    // The section re-reads model_uses.list after the applied write.
+    expect(fetchModelUses).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps incompatible profiles as disabled options carrying the typed reason labels", async () => {
+    const processor = writeableUse({
+      id: "processor.subscription",
+      role: "processor",
+      group: "message_processing",
+      profile: {
+        profile_id: "prof-current",
+        name: "current profile",
+        runtime: "claude-code",
+        model: "opus",
+        effort: null,
+      },
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([processor]));
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const select = container.querySelector<HTMLSelectElement>('[data-profile-select="processor.subscription"]')!;
+    const bad = [...select.options].find((option) => option.value === "prof-bad")!;
+    expect(bad.disabled).toBe(true);
+    expect(bad.textContent).toContain("运行时不支持无工具模式");
+    expect(bad.textContent).toContain("不支持经本地网关翻译的 Profile");
+    const good = [...select.options].find((option) => option.value === "prof-other")!;
+    expect(good.disabled).toBe(false);
+  });
+
+  it("shows the acknowledgement step for an invalidating write and re-sends with the flag", async () => {
+    const processor = writeableUse({
+      id: "processor.subscription",
+      role: "processor",
+      group: "message_processing",
+      side_effects: ["INVALIDATES_SUBSCRIPTIONS"],
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([processor]));
+    vi.mocked(setModelUse)
+      .mockResolvedValueOnce(writeResult(processor, {
+        status: "needs_acknowledgement",
+        affected_subscriptions: 2,
+      }))
+      .mockResolvedValueOnce(writeResult(processor));
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const select = container.querySelector<HTMLSelectElement>('[data-profile-select="processor.subscription"]')!;
+    await changeSelect(select, "prof-other");
+    expect(setModelUse).toHaveBeenCalledTimes(1);
+    const panel = container.querySelector('[data-ack-panel="processor.subscription"]')!;
+    expect(panel.textContent).toContain("2 个已确认订阅失效");
+    expect(fetchModelUses).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-ack-confirm="processor.subscription"]')!.click();
+    });
+    expect(setModelUse).toHaveBeenLastCalledWith("processor.subscription", "prof-other", true);
+    expect(container.querySelector('[data-ack-panel="processor.subscription"]')).toBeNull();
+    expect(fetchModelUses).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels the acknowledgement without writing and leaves the selector usable", async () => {
+    const processor = writeableUse({
+      id: "processor.subscription",
+      role: "processor",
+      group: "message_processing",
+      side_effects: ["INVALIDATES_SUBSCRIPTIONS"],
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([processor]));
+    vi.mocked(setModelUse).mockResolvedValue(writeResult(processor, {
+      status: "needs_acknowledgement",
+      affected_subscriptions: 1,
+    }));
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const select = container.querySelector<HTMLSelectElement>('[data-profile-select="processor.subscription"]')!;
+    await changeSelect(select, "prof-other");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-ack-cancel="processor.subscription"]')!.click();
+    });
+    expect(setModelUse).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-ack-panel="processor.subscription"]')).toBeNull();
+    expect(fetchModelUses).toHaveBeenCalledTimes(1);
+    expect(select.disabled).toBe(false);
+  });
+
+  it("offers reset only for a role-layer choice and clears it through model_uses.clear", async () => {
+    const worker = writeableUse({ id: "worker", role: "worker", group: "task_execution" });
+    const manager = writeableUse({
+      id: "manager",
+      role: "manager",
+      group: "conversation",
+      layer: "system",
+      profile: {
+        profile_id: "prof-current",
+        name: "current profile",
+        runtime: "claude-code",
+        model: "opus",
+        effort: null,
+      },
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([worker, manager]));
+    vi.mocked(clearModelUse).mockResolvedValue(writeResult(worker));
+    const container = await renderComponent(<ModelUsesSection />);
+
+    expect(container.querySelector('[data-reset="worker"]')).not.toBeNull();
+    expect(container.querySelector('[data-reset="manager"]')).toBeNull();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-reset="worker"]')!.click();
+    });
+    expect(clearModelUse).toHaveBeenCalledWith("worker", false);
+    expect(fetchModelUses).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks for acknowledgement on a reset that invalidates confirmed subscriptions", async () => {
+    const processor = writeableUse({
+      id: "processor.subscription",
+      role: "processor",
+      group: "message_processing",
+      side_effects: ["INVALIDATES_SUBSCRIPTIONS"],
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([processor]));
+    vi.mocked(clearModelUse)
+      .mockResolvedValueOnce(writeResult(processor, {
+        status: "needs_acknowledgement",
+        affected_subscriptions: 3,
+      }))
+      .mockResolvedValueOnce(writeResult(processor));
+    const container = await renderComponent(<ModelUsesSection />);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-reset="processor.subscription"]')!.click();
+    });
+    expect(clearModelUse).toHaveBeenLastCalledWith("processor.subscription", false);
+    expect(container.querySelector('[data-ack-panel="processor.subscription"]')).not.toBeNull();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-ack-confirm="processor.subscription"]')!.click();
+    });
+    expect(clearModelUse).toHaveBeenLastCalledWith("processor.subscription", true);
+  });
+
+  it("locks every write control and shows the notice when the API answers 403 operator_only", async () => {
+    const worker = writeableUse({ id: "worker", role: "worker", group: "task_execution" });
+    const outbound = writeableUse({
+      id: "outbound_check",
+      role: "outbound_check",
+      group: "review_advice",
+      side_effects: ["OPERATOR_ONLY"],
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([worker, outbound]));
+    vi.mocked(setModelUse).mockRejectedValue(
+      new V1Error(403, "forbidden", "outbound_check settings require operator identity", { reason: "operator_only" }),
+    );
+    const container = await renderComponent(<ModelUsesSection />);
+    expect(container.querySelector('[data-forbidden-notice="true"]')).toBeNull();
+
+    const select = container.querySelector<HTMLSelectElement>('[data-profile-select="outbound_check"]')!;
+    await changeSelect(select, "prof-other");
+    expect(container.querySelector('[data-forbidden-notice="true"]')?.textContent).toContain("不是操作者");
+    expect(container.querySelector('[data-write-error="outbound_check"]')?.textContent)
+      .toContain("require operator identity");
+    for (const element of container.querySelectorAll<HTMLSelectElement | HTMLButtonElement>(
+      "[data-profile-select], [data-reset]",
+    )) {
+      expect(element.disabled).toBe(true);
+    }
+  });
+
+  it("shows a non-forbidden write error inline without locking the other rows", async () => {
+    const worker = writeableUse({ id: "worker", role: "worker", group: "task_execution" });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([worker]));
+    vi.mocked(setModelUse).mockRejectedValue(
+      new V1Error(400, "invalid", "Agent Profile 'prof-other' cannot run worker", { reason: "incompatible_profile" }),
+    );
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const select = container.querySelector<HTMLSelectElement>('[data-profile-select="worker"]')!;
+    await changeSelect(select, "prof-other");
+    expect(container.querySelector('[data-write-error="worker"]')?.textContent).toContain("cannot run worker");
+    expect(container.querySelector('[data-forbidden-notice="true"]')).toBeNull();
+    expect(select.disabled).toBe(false);
   });
 });
