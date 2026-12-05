@@ -244,6 +244,7 @@ RULES: dict[str, SectionRule | None] = {
     "reminders": None,  # terminal reminder failures surface only in /todo and the morning brief
     "vault_commits": None,  # git recovery stays in the operator summary, outside model-visible idle context
     "task_manager_refs": None,  # ref reports stay in the task conversation and the operator summary, not model-visible
+    "manager_limit": None,  # the cap waits for an operator decision, never a model-visible idle nudge
     "host_holds": None,  # host holds wait for the host or an operator release, never a model-visible idle nudge
 }
 

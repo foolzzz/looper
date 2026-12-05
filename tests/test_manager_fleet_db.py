@@ -1014,3 +1014,54 @@ def test_failed_deletion_preserves_session_and_running_manager(tmp_path, monkeyp
             assert r.fleet.is_running(review)
 
     run_db(body, monkeypatch, timeout=20)
+
+
+def test_a_custom_limit_skips_managers_and_raises_one_attention_item(tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import attention, manager_limit_alerts, manager_limit_settings
+
+    async def body(pool: Any) -> None:
+        manager_limit_alerts.reset()
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2)",
+                           manager_limit_settings.KEY, "2")
+        for i in range(3):
+            await _insert(pool, f"m{i}")
+        async with rig(tmp_path) as r:
+            # The default Manager plus one scenario Manager run; the other two enabled Managers are skipped.
+            assert len(r.fleet.agents()) == 2
+            skipped = manager_limit_alerts.skipped_items()
+            assert [item["manager_id"] for item in skipped] == ["manager-m1", "manager-m2"]
+            assert {item["limit"] for item in skipped} == {2}
+            read = await attention.read_section("manager_limit", r.fleet)
+            assert read["state"] == "ok" and read["count"] == 1
+            assert read["pending"][0]["facts"]["skipped"] == ["manager-m1", "manager-m2"]
+
+    run_db(body, monkeypatch)
+
+
+def test_a_skipped_manager_that_starts_clears_its_alert(tmp_path: Path,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import managers as managers_module
+    from looper.agents import manager_limit_alerts, manager_limit_settings
+
+    async def body(pool: Any) -> None:
+        monkeypatch.setattr(managers_module, "RETRY_DELAYS", (0,))
+        monkeypatch.setattr(managers_module, "RETRY_LATER_SECONDS", 0.05)
+        manager_limit_alerts.reset()
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2)",
+                           manager_limit_settings.KEY, "2")
+        for i in range(3):
+            await _insert(pool, f"m{i}")
+        async with rig(tmp_path) as r:
+            assert len(r.fleet.agents()) == 2
+            assert {item["manager_id"] for item in manager_limit_alerts.skipped_items()} == {
+                "manager-m1", "manager-m2"}
+            # Retiring a running Manager frees a place; the sync retry starts one skipped Manager and clears it.
+            await _set_enabled(pool, "manager-m0", False)
+            await r.fleet.apply("manager-m0")
+            await until(lambda: r.fleet.state("manager-m1")["sync"] == "ok"
+                        or r.fleet.state("manager-m2")["sync"] == "ok", "a skipped Manager starts")
+            remaining = {item["manager_id"] for item in manager_limit_alerts.skipped_items()}
+            assert len(remaining) == 1 and remaining <= {"manager-m1", "manager-m2"}
+
+    run_db(body, monkeypatch)
