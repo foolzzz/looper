@@ -18,6 +18,17 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.60] - 2026-12-04
+
+Frozen at `a5ad0bd1f4eece694d0c265ef3e179508169e84a`: everything merged to main after the v2.15.59 cut `d9494e899` except the v2.15.59 release merge ([#2130](https://github.com/foolzzz/looper/pull/2130)): #2135, #2136, #2106, #2122 (merged as #2141), #2137. One migration (`task_containers`, order 2360) and no dependency change.
+
+### Changed
+
+- **A control-plane lock check that times out or errors keeps the service in its degraded mode instead of ending it** ([#2135](https://github.com/foolzzz/looper/pull/2135)): it exits only when another server is seen holding the lock or nobody holds it; the service exited once under database stalls and no longer does.
+- **A planned restart no longer waits for subscription runs that wait for a model slot** ([#2136](https://github.com/foolzzz/looper/pull/2136)): they are interrupted, the next firing reads the same window.
+- **Internal/CI: pool shard 4's test database keeps its data on the node's disk instead of the 10 GB tmpfs** ([#2137](https://github.com/foolzzz/looper/pull/2137)): CI only, no user-facing behaviour.
+- **A stopped task's own containers are paused by an operator switch, default off; container registry and lifecycle** ([#2106](https://github.com/foolzzz/looper/pull/2106), [#2122](https://github.com/foolzzz/looper/pull/2122)): `task_containers.guard.enabled`, new table `task_containers` (migration order 2360), one background steward, stop after `stop_after_hours` (default 24), no removal unless `remove_after_days` is set.
+
 ## [2.15.59] - 2026-12-04
 
 Frozen at `d9494e899`: everything merged to main after the v2.15.58 cut `c1f7f9d5d` except the v2.15.58 release merge ([#2113](https://github.com/foolzzz/looper/pull/2113)): #2019, #2022, #2052, #2091, #2101, #2118, #1920, #2038, #2049, #2064, #2098, #2110 and #2128. No migration and no dependency change.

@@ -270,16 +270,16 @@ def test_confirmation_hijack_uses_the_next_messages_typed_sender(monkeypatch, tm
             await rig.manager._handle(envelope(speaker))
             assert len(listings) == 2
             assert all("looper_leads_search" not in listing for listing in listings)
-            if speaker == OPEN_ID or speaker == "client":
+            if speaker == OPEN_ID:
                 assert answers[1] == {"status": "ok", "result": {"done": True}}
-                assert ran == [None if speaker == "client" else OPEN_ID]
-            else:
+                assert ran == [OPEN_ID]
+            else:  # an API client's turn never confirms either: what waits is the operator's
                 assert answers[1]["error"]["code"] == "forbidden" and not ran
             assert not ops._pending
             await asyncio.gather(*ops._lapsing)
             assert await restored_count() == 0
             assert await pool.fetchval("SELECT outcome FROM card_actions") == (
-                "ok" if speaker in (OPEN_ID, "client") else "lapsed")
+                "ok" if speaker == OPEN_ID else "lapsed")
         finally:
             await rig.close()
 
