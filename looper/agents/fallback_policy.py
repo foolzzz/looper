@@ -199,16 +199,16 @@ async def save_notices(profile_id: str) -> list[dict[str, Any]]:
     """The save-time notices for the stored profile ``profile_id`` (empty unless the mode is ``refuse`` and its
     chain crosses). Reads only; a profile row that cannot be read is skipped."""
     from ..db import profile_registry as db
-    from .profile_registry import AgentProfile
+    from .model_uses import _parse_profile
 
     if await load() is not Mode.REFUSE:
         return []
     profiles: dict[str, Any] = {}
     for row in await db.list_profiles():
-        try:
-            profile = AgentProfile.from_row(row)
-        except Exception:
-            continue
-        profiles[profile.id] = profile
+        # Resolved, as the listing view and a launch see it: an unresolved profile has no provider, so every chain
+        # would read as crossing. A row that cannot be parsed at all is skipped.
+        profile = _parse_profile(row)
+        if profile is not None:
+            profiles[profile.id] = profile
     start = profiles.get(profile_id)
     return list(notices(start, profiles, Mode.REFUSE)) if start is not None else []

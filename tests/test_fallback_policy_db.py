@@ -6,7 +6,7 @@ from looper.agents import fallback_policy, profile_registry
 from looper.agents.v1_domains import cross_runtime_fallback as switch_api
 from looper.agents.model_uses import list_uses
 from looper.db import system_settings
-from tests.db_support import DSN, run_with_models
+from tests.db_support import DSN, run_db, run_with_models
 from tests.test_api_v1_profiles_db import _api
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -59,3 +59,50 @@ def test_a_save_notes_a_crossing_chain_only_while_the_switch_is_refuse(tmp_path,
                                                             "fields": {"fallback_profile_id": None}})
             assert status == 200 and "fallback_notices" not in answer["result"]
     run_with_models(run, monkeypatch)
+
+
+def test_a_chain_on_one_runtime_and_provider_gets_no_notice_under_refuse(tmp_path, monkeypatch):
+    async def run(pool):
+        async with _api(tmp_path, pool) as call:
+            target = (await _create(call, "rt-claude-code", "anthropic-messages", name="Target"))["profile"]
+            await system_settings.put_settings({fallback_policy.KEY: "refuse"}, pool=pool)
+            created = await _create(call, "rt-claude-code", "anthropic-messages", name="Source",
+                                    fallback_profile_id=target["profile_id"])
+            assert "fallback_notices" not in created
+            assert await fallback_policy.save_notices(created["profile"]["profile_id"]) == []
+    run_with_models(run, monkeypatch)
+
+
+def test_with_the_switch_at_allow_the_task_manager_brief_is_byte_identical_to_before(tmp_path, monkeypatch):
+    """The records a fallback or unreadable settings now write (planner and worker alike) never reach the brief."""
+    from looper.agents.task_manager_brief import brief
+    from looper.agents.task_workspaces import Reopened, ReopenMode
+    from looper.agents.tiers import task_manager as tier
+    from looper.db import activity, projects as db_projects, tasks
+
+    async def run(pool):
+        project = await db_projects.create_project(name="Example", pool=pool)
+        await tasks.create_task(task_id="task-b", requirement="Build", project_id=project["id"],
+                                work_dir=str(tmp_path), status="stopped", manager_id="manager", pool=pool)
+        category = activity.ActivityCategory.PROGRESS
+        for i in range(3):
+            await activity.insert_activity(task_id="task-b", worker="w", kind="text", category=category,
+                                           summary=f"work {i}", pool=pool)
+        task = dict(await tasks.get_task("task-b", pool=pool))
+        opened = Reopened(ReopenMode.READ_ONLY, "synthetic/work", "branch_gone")
+
+        async def rendered():
+            rows = await tier.brief_activity("task-b", pool=pool)
+            return brief(task, recent_activity=list(reversed(rows)), reopened=opened)
+
+        before = await rendered()
+        event = {"event": fallback_policy.EVENT_KIND, "use": "planner", "reason": "profile_error"}
+        for worker, summary in (("planner-task-b", "Agent Profile fallback: A \u2192 B (profile_error)"),
+                                ("w", "Agent settings unreadable; starting the built-in default")):
+            await activity.insert_activity(task_id="task-b", worker=worker, kind=fallback_policy.EVENT_KIND,
+                                           category=category, summary=summary, metadata=event, pool=pool)
+        assert await rendered() == before
+        # the operator still sees them
+        assert len([r for r in await activity.list_activity("task-b", pool=pool)
+                    if r["kind"] == fallback_policy.EVENT_KIND]) == 2
+    run_db(run, monkeypatch, timeout=30)
