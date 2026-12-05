@@ -11,7 +11,7 @@ RESULTS = {}
 OPERATIONS = (
     Operation("cross_runtime_fallback.get", "POST", "/api/v1/cross_runtime_fallback/get",
               "Read whether a profile fallback may start another runtime.",
-              "Read whether a profile fallback may start another runtime: allow (the default) or refuse.",
+              "Read whether a profile fallback may start another runtime. The mode is allow (the default) or refuse.",
               _object({}, closed=True), VIEW, operator_only=True,
               level=ActionLevel.INSIDE),  # reads only Looper's own setting
     Operation("cross_runtime_fallback.update", "POST", "/api/v1/cross_runtime_fallback/update",

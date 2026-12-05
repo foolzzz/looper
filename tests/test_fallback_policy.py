@@ -1,0 +1,213 @@
+"""A profile's fallback may start another runtime: visible chain, typed records, and an operator switch."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from looper.agents import agent_settings, api_v1, fallback_policy
+from looper.agents.agent_settings import AgentSettings, AgentType
+from looper.agents.fallback_policy import CrossRuntimeFallbackRefused, Mode
+from looper.agents.model_uses import REGISTRY, assemble_use
+from looper.agents.tiers import worker
+from looper.agents.v1_domains import cross_runtime_fallback as switch_api, model_uses as model_uses_api
+from test_worker_profile_fallback import run_primary  # noqa: F401  (fixture)
+from test_worker_profile_fallback import _settings as _worker_settings
+
+_BY_ID = {use.id: use for use in REGISTRY}
+
+
+def _profile(profile_id: str, runtime: str, fallback: str | None = None):
+    """A resolved profile on ``runtime`` (claude-code or codex) with just the id, name and fallback set."""
+    base = _worker_settings(runtime, "/nonexistent").profile
+    return replace(base, id=profile_id, name=profile_id.title(), fallback_profile_id=fallback)
+
+
+def _catalog(*profiles):
+    return tuple((p.id, p.name, p) for p in profiles)
+
+
+def _settings_for(profile) -> dict:
+    return {role: replace(agent_settings.resolve(role, {}), profile=profile) for role in AgentType}
+
+
+# --- the chain a use shows -------------------------------------------------------------------------------
+
+def test_a_chain_names_every_step_with_its_runtime_and_flags_a_crossing():
+    primary = _profile("codex-a", "codex", fallback="codex-b")
+    same = _profile("codex-b", "codex", fallback="claude-c")
+    crossing = _profile("claude-c", "claude-code")
+    view = fallback_policy.describe(primary, {p.id: p for p in (primary, same, crossing)})
+    assert view == {
+        "chain": [{"profile_id": "codex-b", "name": "Codex-B", "runtime": "codex"},
+                  {"profile_id": "claude-c", "name": "Claude-C", "runtime": "claude-code"}],
+        "cross_runtime": True, "code": "cross_runtime_fallback"}
+    only_same = fallback_policy.describe(primary, {p.id: p for p in (primary, same)})
+    assert only_same["cross_runtime"] is False and only_same["code"] is None
+    assert fallback_policy.describe(crossing, {crossing.id: crossing}) == {
+        "chain": [], "cross_runtime": False, "code": None}
+
+
+def test_a_chain_stops_at_a_cycle_a_missing_target_and_three_hops():
+    a, b = _profile("a", "codex", "b"), _profile("b", "codex", "a")
+    assert [s["profile_id"] for s in fallback_policy.describe(a, {"a": a, "b": b})["chain"]] == ["b"]
+    assert fallback_policy.describe(a, {"a": a})["chain"] == []
+    chain = [_profile(name, "codex", nxt) for name, nxt in (("p0", "p1"), ("p1", "p2"), ("p2", "p3"),
+                                                         ("p3", "p4"), ("p4", None))]
+    assert len(fallback_policy.describe(chain[0], {p.id: p for p in chain})["chain"]) == fallback_policy.MAX_HOPS
+
+
+def test_model_uses_list_shows_the_chain_for_launches_that_fall_back_and_null_for_the_rest():
+    primary = _profile("codex-a", "codex", fallback="claude-c")
+    target = _profile("claude-c", "claude-code")
+    catalog = _catalog(primary, target)
+    settings = _settings_for(primary)
+    for use_id in ("planner", "worker", "reviewer", "gate"):
+        view = assemble_use(_BY_ID[use_id], settings, catalog, ())["fallback"]
+        assert view["code"] == "cross_runtime_fallback", use_id
+        assert [s["runtime"] for s in view["chain"]] == ["claude-code"], use_id
+    for use in REGISTRY:
+        if use.id not in fallback_policy.FALLBACK_USES:
+            assert assemble_use(use, settings, catalog, ())["fallback"] is None, use.id
+
+
+def test_the_list_schema_accepts_the_chain_and_the_mode():
+    operation = model_uses_api.OPERATIONS[0]
+    primary = _profile("codex-a", "codex", fallback="claude-c")
+    catalog = _catalog(primary, _profile("claude-c", "claude-code"))
+    body = {"uses": [assemble_use(use, _settings_for(primary), catalog, ()) for use in REGISTRY],
+            "cross_runtime_fallback": "refuse"}
+    assert api_v1.validate_arguments(operation.result, body) == body
+
+
+# --- the switch -------------------------------------------------------------------------------------------
+
+def _stored(monkeypatch, value=None, *, error=None):
+    async def get_settings(keys, pool=None):
+        if error is not None:
+            raise error
+        return {} if value is None else {fallback_policy.KEY: value}
+
+    monkeypatch.setattr(fallback_policy.system_settings, "get_settings", get_settings)
+
+
+@pytest.mark.parametrize(("stored", "error", "expected"), [
+    (None, None, Mode.ALLOW),          # no row: today's behaviour
+    ("allow", None, Mode.ALLOW),
+    ("refuse", None, Mode.REFUSE),
+    ("Refuse ", None, Mode.REFUSE),    # an invalid value fails closed
+    ("", None, Mode.REFUSE),
+    (None, ConnectionError("down"), Mode.REFUSE),  # an unreadable store fails closed
+])
+def test_the_stored_mode_defaults_to_allow_and_fails_closed(monkeypatch, stored, error, expected):
+    _stored(monkeypatch, stored, error=error)
+    assert asyncio.run(fallback_policy.load()) is expected
+
+
+@pytest.mark.parametrize("bad", ["deny", "", 1, True, ["refuse"]])
+def test_only_allow_refuse_or_null_can_be_stored(bad):
+    with pytest.raises(ValueError):
+        fallback_policy.checked(bad)
+    assert fallback_policy.checked(None) is None and fallback_policy.checked("refuse") == "refuse"
+
+
+def test_the_switch_operations_are_operator_only_and_confirmed():
+    get, update = switch_api.OPERATIONS
+    assert get.operator_only and update.operator_only and update.confirms and update.risk == "high"
+    assert all(0 < len(op.summary) <= 120 and op.description.startswith(op.summary) for op in (get, update))
+    assert api_v1.validate_arguments(update.request, {"mode": None}) == {"mode": None}
+    with pytest.raises(Exception):
+        api_v1.validate_arguments(update.request, {"mode": "deny"})
+
+
+# --- the launch -------------------------------------------------------------------------------------------
+
+def _launch_settings(monkeypatch, source, target, mode):
+    """``fallback_settings`` for ``source`` with ``target`` stored and the switch at ``mode`` (None: no row)."""
+    from looper.db import profile_registry as db
+
+    monkeypatch.setattr(db, "get_profile", AsyncMock(return_value={"id": target.id}))
+    monkeypatch.setattr(agent_settings, "_stored_profile", lambda row: target)
+    monkeypatch.setattr(agent_settings, "_check_profile_settings", AsyncMock(
+        side_effect=lambda settings, role, **kw: settings))
+    _stored(monkeypatch, mode)
+    return replace(agent_settings.resolve(AgentType.WORKER, {}), profile=source)
+
+
+def test_refuse_stops_a_launch_whose_fallback_would_cross_runtimes(monkeypatch):
+    source, target = _profile("codex-a", "codex", "claude-c"), _profile("claude-c", "claude-code")
+    settings = _launch_settings(monkeypatch, source, target, "refuse")
+    with pytest.raises(CrossRuntimeFallbackRefused) as caught:
+        asyncio.run(agent_settings.fallback_settings(settings, AgentType.WORKER))
+    assert caught.value.code == "cross_runtime_fallback_refused"
+    assert caught.value.from_profile["runtime"] == "codex" and caught.value.to_profile["runtime"] == "claude-code"
+
+
+def test_refuse_still_allows_a_fallback_inside_one_runtime(monkeypatch):
+    source, target = _profile("codex-a", "codex", "codex-b"), _profile("codex-b", "codex")
+    settings = _launch_settings(monkeypatch, source, target, "refuse")
+    followed = asyncio.run(agent_settings.fallback_settings(settings, AgentType.WORKER))
+    assert followed.profile.id == "codex-b"
+
+
+@pytest.mark.parametrize("stored", [None, "allow"])
+def test_with_no_row_or_allow_the_crossing_fallback_launches_as_before(monkeypatch, stored):
+    source, target = _profile("codex-a", "codex", "claude-c"), _profile("claude-c", "claude-code")
+    settings = _launch_settings(monkeypatch, source, target, stored)
+    followed = asyncio.run(agent_settings.fallback_settings(settings, AgentType.WORKER))
+    assert followed.profile.id == "claude-c"
+
+
+# --- the worker records it --------------------------------------------------------------------------------
+
+def _events(agent_db):
+    return [call.kwargs for call in agent_db.insert_activity.await_args_list
+            if (call.kwargs.get("metadata") or {}).get("event", "").startswith("profile_fallback")]
+
+
+def test_a_fallback_that_fires_is_recorded_with_use_profiles_runtimes_and_reason(run_primary, agent_db):
+    result, records = run_primary("claude-code")
+    assert result["status"] == "completed"
+    (event,) = _events(agent_db)
+    assert event["metadata"] == {
+        "event": "profile_fallback", "use": "worker",
+        "from": {"profile_id": "primary", "name": "Primary", "runtime": "claude-code"},
+        "to": {"profile_id": "backup", "name": "Backup", "runtime": "claude-code"},
+        "reason": event["metadata"]["reason"], "cross_runtime": False}
+    assert records[1]["metadata"]["fallback"][0]["from_runtime"] == "claude-code"
+
+
+def test_a_refused_fallback_never_launches_the_other_runtime_and_is_recorded(run_primary, agent_db, monkeypatch):
+    refusal = CrossRuntimeFallbackRefused(
+        {"profile_id": "primary", "name": "Primary", "runtime": "claude-code"},
+        {"profile_id": "backup", "name": "Backup", "runtime": "codex"})
+    monkeypatch.setattr(worker, "fallback_settings", AsyncMock(side_effect=refusal))
+    result, records = run_primary("claude-code")
+    assert result["status"] == "failed"
+    assert len(records) == 1  # the backup was never started
+    (event,) = _events(agent_db)
+    assert event["kind"] == "profile_fallback_refused"
+    assert event["metadata"]["code"] == "cross_runtime_fallback_refused"
+    assert event["metadata"]["use"] == "worker" and event["metadata"]["to"]["runtime"] == "codex"
+
+
+def test_a_refused_fallback_at_a_profile_error_fails_with_the_typed_code(run_primary, agent_db, monkeypatch, tmp_path):
+    refusal = CrossRuntimeFallbackRefused(
+        {"profile_id": "primary", "name": "Primary", "runtime": "claude-code"},
+        {"profile_id": "backup", "name": "Backup", "runtime": "codex"})
+    monkeypatch.setattr(worker, "fallback_settings", AsyncMock(side_effect=refusal))
+    broken = replace(_worker_settings("claude-code", "/nonexistent", fallback="backup"), profile_error="not signed in")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=broken))
+    from test_agent_planner_worker import _step_envelope
+
+    pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=tmp_path / "runtime")
+    result = asyncio.run(pool._execute(_step_envelope(tmp_path / "work", verify=False), is_verify=False))
+    assert result["status"] == "failed"
+    assert result["error"] == "not signed in [cross_runtime_fallback_refused]"
+    assert [e["kind"] for e in _events(agent_db)] == ["profile_fallback_refused"]
+    assert json.dumps(pool._fallback_refused) == "{}"  # the note is consumed, not leaked

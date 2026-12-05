@@ -280,7 +280,8 @@ def test_the_list_shape_matches_the_operation_schema() -> None:
     assert operation.operator_only is False
     assert 0 < len(operation.summary) <= 120 and operation.description.startswith(operation.summary)
     catalog = ((_legacy("claude-code").id, "claude-code/opus", _legacy("claude-code")),)
-    body = {"uses": [assemble_use(use, _settings(), catalog, ()) for use in REGISTRY]}
+    body = {"uses": [assemble_use(use, _settings(), catalog, ()) for use in REGISTRY],
+            "cross_runtime_fallback": "allow"}
     assert api_v1.validate_arguments(operation.result, body) == body
     assert api_v1.validate_arguments(operation.request, {}) == {}
     broken = _legacy("codex")
