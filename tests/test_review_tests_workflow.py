@@ -45,7 +45,7 @@ def test_it_has_a_read_only_token_and_no_secrets() -> None:
 def test_it_runs_on_the_pool_with_the_same_database_service_as_the_shards() -> None:
     job = _doc()["jobs"]["review"]
     assert job["runs-on"] == "phy-looper"
-    assert job["services"]["postgres"]["image"] == "${{ vars.POOL_POSTGRES_IMAGE || 'mirror.gcr.io/library/postgres:16' }}"
+    assert job["services"]["postgres"]["image"] == "${{ vars.POOL_POSTGRES_IMAGE || 'postgres:16' }}"
     assert job["env"]["LOOPER_TEST_DATABASE_URL"].startswith("postgresql://postgres:postgres@localhost:5432/")
 
 
@@ -53,12 +53,12 @@ def test_python_gets_the_tool_cache_path_its_shared_library_needs() -> None:
     job = _doc()["jobs"]["review"]
     # Hosted runners already use this path; on the pool, child processes otherwise cannot load libpython (exit 127).
     assert job["env"]["AGENT_TOOLSDIRECTORY"] == "/opt/hostedtoolcache"
+    # The pool's runner image owns that directory and has Python 3.11 in it; no job step creates it any more.
     names = [step.get("name") or step.get("uses") for step in job["steps"]]
-    prepare = names.index("Use the hosted tool cache path on the self-hosted pool")
     setup = names.index("actions/setup-python@v6")
     check = names.index("Check that Python starts without LD_LIBRARY_PATH")
-    assert prepare < setup < check
-    assert "sudo mkdir -p /opt/hostedtoolcache" in job["steps"][prepare]["run"]
+    assert setup < check
+    assert not any("hostedtoolcache" in (step.get("run") or "") for step in job["steps"])
     assert job["steps"][check]["run"].startswith("env -u LD_LIBRARY_PATH python")
 
 
