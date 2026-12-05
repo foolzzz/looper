@@ -768,3 +768,285 @@ def test_canary_reuses_release_wheel_smoke_without_extras() -> None:
         assert step == next(step for step in release_steps if step.get("name") == name)
     assert job["timeout-minutes"]
     assert "wheel-smoke" in _workflow()["jobs"]["agent-system-result"]["needs"]
+
+
+# ---------------------------------------------------------------------------
+# Collection-time sharding: the xdist controller plans once, workers ignore
+# foreign files before importing them. The assignment math is unchanged, so the
+# tests below pin the old (collect everything, then deselect) and new (plan,
+# ignore, then deselect split files) paths against each other.
+# ---------------------------------------------------------------------------
+
+_SYN_RECORDER = """
+import json, os
+from pathlib import Path
+
+def pytest_sessionfinish(session, exitstatus):
+    stem = Path(os.environ["SYN_SHARD_IDS"])
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "controller")
+    stem.with_name(stem.name + "." + worker).write_text(
+        json.dumps([item.nodeid for item in session.items]))
+"""
+
+_SYN_TREE = {
+    "tests/test_alpha.py": (
+        "import pytest\n"
+        "@pytest.mark.parametrize('i', range(6))\n"
+        "def test_alpha(i):\n    assert True\n"
+        "def test_plain():\n    assert True\n"
+        "@pytest.mark.provenance\n"
+        "def test_provenance_only():\n    assert True\n"
+    ),
+    "tests/test_beta.py": (
+        "import pytest\n"
+        "@pytest.mark.parametrize('j', range(4))\n"
+        "def test_beta(j):\n    assert True\n"
+    ),
+    "tests/test_gamma.py": "def test_gamma_one():\n    assert True\ndef test_gamma_two():\n    assert True\n",
+    "tests/test_delta.py": (
+        "import pytest\n"
+        "@pytest.mark.parametrize('k', range(5))\n"
+        "def test_delta(k):\n    assert True\n"
+    ),
+    "tests/test_ignored.py": "def test_never_collected():\n    assert True\n",
+    # Import-time side effect: every process that imports this module names itself in the import log.
+    "tests/test_import_marker.py": (
+        "import os\n"
+        "_log = os.environ.get('SYN_IMPORT_LOG')\n"
+        "if _log:\n"
+        "    _worker = os.environ.get('PYTEST_XDIST_WORKER', 'controller')\n"
+        "    with open(_log + '.' + _worker, 'a', encoding='utf-8') as _handle:\n"
+        "        _handle.write('tests/test_import_marker.py\\n')\n"
+        "def test_import_marker():\n    assert True\n"
+    ),
+}
+
+
+def _write_synthetic_tree(root: Path) -> Path:
+    plugin_dir = root / "plugins"
+    plugin_dir.mkdir()
+    (plugin_dir / "syn_shard_recorder.py").write_text(_SYN_RECORDER, encoding="utf-8")
+    tests_dir = root / "tests"
+    tests_dir.mkdir()
+    for name, content in _SYN_TREE.items():
+        (root / name).write_text(content, encoding="utf-8")
+    return plugin_dir
+
+
+def _run_synthetic_shard(
+    root: Path,
+    plugin_dir: Path,
+    total: int,
+    shard: int | None,
+    *,
+    xdist: bool,
+    shard_by: str | None = None,
+    markexpr: str | None = None,
+    extra_args: tuple[str, ...] = (),
+) -> list[str]:
+    """Collect (xdist=False) or run (xdist=True) one shard of the synthetic tree."""
+    env = os.environ.copy()
+    for key in ("LOOPER_TEST_DATABASE_URL", "LOOPER_TEST_SHARD", "LOOPER_TEST_SHARD_BY",
+                "PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER"):
+        env.pop(key, None)
+    if shard is not None:
+        env["LOOPER_TEST_SHARD"] = f"{shard}/{total}"
+    if shard_by is not None:
+        env["LOOPER_TEST_SHARD_BY"] = shard_by
+    output = root / "ids"
+    for old in root.glob("ids.*"):
+        old.unlink()
+    for old in root.glob("importlog.*"):
+        old.unlink()
+    env["SYN_SHARD_IDS"] = str(output)
+    env["SYN_IMPORT_LOG"] = str(root / "importlog")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT), str(ROOT / "tests"), str(plugin_dir), env.get("PYTHONPATH", "")])
+    args = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider",
+            "-p", "tests.conftest", "-p", "syn_shard_recorder"]
+    if xdist:
+        # Real run: the controller builds the plan and each worker collects only its own files.
+        args += ["-n", "2"]
+    else:
+        # Old behaviour: one process collects the whole tree and deselects foreign nodes.
+        args += ["--collect-only", "-p", "no:xdist"]
+    if markexpr is not None:
+        args += ["-m", markexpr]
+    args += [*extra_args, "tests"]
+    result = subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=120)
+    # Exit code 5 (no tests collected) is a legitimate empty shard on this tiny tree.
+    assert result.returncode in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED), \
+        result.stdout + result.stderr
+    merged: list[str] = []
+    for report in sorted(root.glob("ids.*")):
+        merged += json.loads(report.read_text(encoding="utf-8"))
+    return sorted(set(merged))
+
+
+@pytest.mark.parametrize("total", [4, 8])
+def test_collection_time_sharding_keeps_the_old_assignment(tmp_path: Path, total: int) -> None:
+    plugin_dir = _write_synthetic_tree(tmp_path)
+    baseline = _run_synthetic_shard(tmp_path, plugin_dir, total, None, xdist=False)
+    assert baseline  # the unsharded collection is non-empty
+    old_by_shard, new_by_shard = [], []
+    for shard in range(1, total + 1):
+        old = _run_synthetic_shard(tmp_path, plugin_dir, total, shard, xdist=False)
+        new = _run_synthetic_shard(tmp_path, plugin_dir, total, shard, xdist=True)
+        assert old == new, f"shard {shard}/{total} moved: {old} != {new}"
+        old_by_shard.append(old)
+        new_by_shard.append(new)
+    # Every node lands in exactly one shard: the shards partition the unsharded collection.
+    old_union = sorted(node for nodes in old_by_shard for node in nodes)
+    new_union = sorted(node for nodes in new_by_shard for node in nodes)
+    assert old_union == baseline
+    assert new_union == baseline
+    assert len(new_union) == len(set(new_union))  # pairwise disjoint
+
+
+def test_collection_time_sharing_applies_marker_and_ignore_selection_identically(tmp_path: Path) -> None:
+    plugin_dir = _write_synthetic_tree(tmp_path)
+    total = 4
+    common = dict(markexpr="not installed and not provenance",
+                  extra_args=("--ignore", "tests/test_ignored.py"))
+    baseline = _run_synthetic_shard(tmp_path, plugin_dir, total, None, xdist=False, **common)
+    assert baseline and not any("provenance_only" in node for node in baseline)
+    assert not any(node.startswith("tests/test_ignored.py::") for node in baseline)
+    for shard in range(1, total + 1):
+        old = _run_synthetic_shard(tmp_path, plugin_dir, total, shard, xdist=False, **common)
+        new = _run_synthetic_shard(tmp_path, plugin_dir, total, shard, xdist=True, **common)
+        assert old == new
+
+
+@pytest.mark.parametrize("shard_by", [conftest.SHARD_BY_COUNT, conftest.SHARD_BY_DURATIONS])
+def test_collection_time_whole_file_strategies_match(tmp_path: Path, shard_by: str) -> None:
+    plugin_dir = _write_synthetic_tree(tmp_path)
+    total = 4
+    for shard in range(1, total + 1):
+        old = _run_synthetic_shard(tmp_path, plugin_dir, total, shard, xdist=False, shard_by=shard_by)
+        new = _run_synthetic_shard(tmp_path, plugin_dir, total, shard, xdist=True, shard_by=shard_by)
+        assert old == new
+        # Whole-file strategies keep every file in a single shard.
+        owners = {node.split("::", 1)[0] for node in new}
+        for path in owners:
+            assert all(node.split("::", 1)[0] != path or node in new for node in new)
+
+
+def test_new_test_file_lands_in_exactly_one_shard(tmp_path: Path) -> None:
+    # None of the synthetic files appear in the committed duration table, so each is a "new" file.
+    plugin_dir = _write_synthetic_tree(tmp_path)
+    total = 4
+    owners: dict[str, set[int]] = {}
+    for shard in range(1, total + 1):
+        nodes = _run_synthetic_shard(tmp_path, plugin_dir, total, shard, xdist=True)
+        for node in nodes:
+            owners.setdefault(node, set()).add(shard)
+    baseline = _run_synthetic_shard(tmp_path, plugin_dir, total, None, xdist=False)
+    assert set(owners) == set(baseline)
+    assert all(len(shards) == 1 for shards in owners.values())
+
+
+def test_workers_do_not_import_foreign_files(tmp_path: Path) -> None:
+    # End-to-end import side effect: only shards owning the module may have a worker import it.
+    plugin_dir = _write_synthetic_tree(tmp_path)
+    total = 4
+    marker = "tests/test_import_marker.py"
+    owner_shard: int | None = None
+    foreign_shard: int | None = None
+    for shard in range(1, total + 1):
+        nodes = _run_synthetic_shard(tmp_path, plugin_dir, total, shard, xdist=True)
+        worker_logs = [path.read_text(encoding="utf-8") for path in tmp_path.glob("importlog.gw*")]
+        imported_by_workers = any(marker in text for text in worker_logs)
+        if any(node.startswith(f"{marker}::") for node in nodes):
+            owner_shard = shard
+            assert imported_by_workers  # positive control: the owning shard's workers import the module
+        else:
+            foreign_shard = shard
+            assert not imported_by_workers  # the feature's point: no worker imports another shard's file
+    # The controller's one planning collection is allowed to import everything (importlog.controller).
+    assert owner_shard is not None and foreign_shard is not None
+    planning_log = tmp_path / "importlog.controller"
+    assert planning_log.is_file() and marker in planning_log.read_text(encoding="utf-8")
+
+
+def test_nodeid_shards_reproduce_the_post_collection_math_with_real_durations() -> None:
+    """Same inputs must give the same shards: the plan helper vs the explicit modifyitems loop."""
+    durations = json.loads((ROOT / "tests/shard_durations.json").read_text(encoding="utf-8"))
+    per_test_path = ROOT / "tests/shard_test_durations.json"
+    test_durations = (
+        json.loads(per_test_path.read_text(encoding="utf-8")) if per_test_path.is_file() else {}
+    )
+    # A heavy, split file with recorded per-test seconds, two ordinary recorded files, and one new file.
+    heavy = "tests/test_prompt_eval.py"
+    light = ["tests/test_acceptance_checks.py", "tests/test_admission_lending.py"]
+    new_file = "tests/test_not_in_the_duration_table.py"
+    counts: dict[str, int] = {}
+    nodes: dict[str, list[str]] = {}
+    heavy_ids = list(test_durations[heavy])[:12]
+    counts[heavy], nodes[heavy] = len(heavy_ids), heavy_ids
+    for index, path in enumerate(light, start=1):
+        ids = [f"{path}::test_case_{number}" for number in range(index * 2)]
+        counts[path], nodes[path] = len(ids), ids
+    new_ids = [f"{new_file}::test_new_{number}" for number in range(3)]
+    counts[new_file], nodes[new_file] = len(new_ids), new_ids
+    config = SimpleNamespace(stash=pytest.Stash())
+    config.stash[conftest._SHARD_DURATIONS] = durations
+    config.stash[conftest._SHARD_TEST_DURATIONS] = test_durations
+    config.stash[conftest._SHARD_BY] = ""
+    for total in (4, 8):
+        config.stash[conftest._TEST_SHARD] = (1, total)
+        planned = conftest._nodeid_shards(counts, nodes, config)
+        # The loop pytest_collection_modifyitems used before collection-time sharding.
+        assigned = conftest._assign_shard_units(
+            counts, durations, total, nodes=nodes, test_durations=test_durations)
+        spans = conftest._file_spans(counts, durations, nodes=nodes, test_durations=test_durations)
+        seen: Counter[str] = Counter()
+        expected: dict[str, int] = {}
+        for path in counts:
+            for nodeid in nodes[path]:
+                index = seen[path]
+                seen[path] += 1
+                chunk = next(number for number, (start, end) in enumerate(spans[path])
+                             if start <= index < end)
+                expected[nodeid] = assigned[(path, chunk)]
+        assert planned == expected
+        assert set(planned.values()) <= set(range(1, total + 1))
+        # The heavy file's chunks really do span more than one shard on this input.
+        assert len({planned[nodeid] for nodeid in heavy_ids}) > 1
+
+
+def test_ignore_collect_skips_foreign_files_but_keeps_split_files(tmp_path: Path) -> None:
+    heavy = "tests/test_heavy.py"
+    foreign = "tests/test_foreign.py"
+    shared = "tests/test_shared.py"
+    counts = {heavy: 10, foreign: 2, shared: 3}
+    nodes = {
+        heavy: [f"{heavy}::test_{index}" for index in range(10)],
+        foreign: [f"{foreign}::test_{index}" for index in range(2)],
+        shared: [f"{shared}::test_{index}" for index in range(3)],
+    }
+    durations = {heavy: 900.0, foreign: 6.0, shared: 9.0}
+    total = 4
+
+    def config_for(shard: int) -> SimpleNamespace:
+        config = SimpleNamespace(stash=pytest.Stash(), rootpath=tmp_path)
+        config.stash[conftest._TEST_SHARD] = (shard, total)
+        config.stash[conftest._SHARD_BY] = ""
+        config.stash[conftest._SHARD_DURATIONS] = durations
+        config.stash[conftest._SHARD_TEST_DURATIONS] = {}
+        conftest._adopt_shard_plan(config, {"strategy": "", "counts": counts, "nodes": nodes})
+        return config
+
+    whole_owners = conftest._assign_shard_units(counts, durations, total)
+    heavy_shards = {shard for (path, _chunk), shard in whole_owners.items() if path == heavy}
+    assert len(heavy_shards) > 1  # the heavy file really is split
+    assert len(heavy_shards) < total  # and not every shard owns a chunk, so one must ignore it
+    for shard in range(1, total + 1):
+        config = config_for(shard)
+        # The split file is imported only by shards that own one of its chunks; the others ignore it.
+        assert conftest.pytest_ignore_collect(tmp_path / heavy, config) is (shard not in heavy_shards)
+        # Every whole file is imported only by its single owning shard.
+        for path in (foreign, shared):
+            expected = whole_owners[(path, 0)] == shard
+            assert conftest.pytest_ignore_collect(tmp_path / path, config) is (not expected)
+        # Paths the plan does not mention (helpers, conftest modules) are never blocked.
+        assert conftest.pytest_ignore_collect(tmp_path / "tests" / "conftest.py", config) is None
