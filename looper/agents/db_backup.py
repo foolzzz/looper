@@ -33,15 +33,18 @@ included. Delivered subscription output stays too.
 A daily dump of just those message-body tables is off until ``[backup]
 messages = "daily"`` (``message_backup_for``). It writes
 ``looper-<database>-<stamp>.messages.dump`` in the same directory, at most
-once a day, and keeps the newest ``MESSAGE_KEEP``. The ``.messages.dump``
+once a day, and keeps the newest ``[backup] messages_keep`` copies
+(``MESSAGE_KEEP`` = 7 when the key is absent). The ``.messages.dump``
 suffix is one a schema-change backup cannot have, so the two rotations do
 not match each other's files (a database named ``demo-messages`` would
 otherwise share ``looper-demo-messages-<stamp>.dump`` with ``demo``'s message
 backups). Rotation deletes only its own files. Omit the key, or set
-``"off"``, and nothing is dumped or deleted. The daily dump is an asyncio
-subprocess: cancelling it terminates the process, kills it if it is still
-running, and reaps it, so stopping the service does not leave ``pg_dump``
-behind.
+``"off"``, and nothing is dumped or deleted. The backup directory is
+owner-only: a pre-existing directory with group or other permissions is
+tightened to 0700 before writing, and that is logged once. The daily dump is
+an asyncio subprocess: cancelling it terminates the process, kills it if it
+is still running, and reaps it, so stopping the service does not leave
+``pg_dump`` behind.
 
 The dump is proved readable by, in order: ``backup.verify_command`` (the
 dump on its stdin; it must list the archive like ``pg_restore --list``;
@@ -62,9 +65,11 @@ import datetime
 import getpass
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import urllib.parse
 from collections.abc import Callable
@@ -77,6 +82,8 @@ from ..ops_config import OpsConfig, Origin
 
 if TYPE_CHECKING:
     from ..components import Manifest
+
+logger = logging.getLogger(__name__)
 
 ONLINE_BACKUP_MAX_AGE = datetime.timedelta(minutes=15)
 BACKUP_DIRNAME = "backups"
@@ -329,7 +336,7 @@ def back_up(dumper: Dumper, dsn: str, backup_dir: Path, *, now: datetime.datetim
     """
     return _write_dump(dumper, dsn, backup_dir, now=now, extra=_SCHEMA_EXCLUDES, require_extra=False,
                        name_for=lambda dbname, stamp: f"{_file_stem(dbname)}-{stamp}.dump",
-                       keep_own=prune)
+                       keep_own=prune, keep=KEEP)
 
 
 async def schema_state(conn: Any) -> dict:
@@ -468,14 +475,14 @@ async def reusable_upgrade_backup(conn: Any, ops: OpsConfig, runtime_root: Path,
 
 
 def back_up_messages(dumper: Dumper, dsn: str, backup_dir: Path, *,
-                     now: datetime.datetime | None = None) -> tuple[Path, str]:
-    """Write a verified dump of the message-body tables into ``backup_dir``, then keep ``MESSAGE_KEEP`` of them.
+                     now: datetime.datetime | None = None, keep: int = MESSAGE_KEEP) -> tuple[Path, str]:
+    """Write a verified dump of the message-body tables into ``backup_dir``, then keep the newest ``keep`` of them.
 
     The file is ``looper-<database>-<stamp>.messages.dump``. A command that is
     not pg_dump is refused, so this cannot take a full database dump by mistake.
     """
     return _write_dump(dumper, dsn, backup_dir, now=now, extra=_MESSAGE_TABLES, require_extra=True,
-                       name_for=_message_name, keep_own=prune_messages)
+                       name_for=_message_name, keep_own=prune_messages, keep=keep)
 
 
 def _message_name(dbname: str, stamp: str) -> str:
@@ -489,6 +496,7 @@ class MessageBackup:
     dsn: str
     backup_dir: Path
     ops: OpsConfig
+    messages_keep: int  # the [backup] messages_keep value; how many daily copies rotation leaves
 
     @property
     def dbname(self) -> str:
@@ -499,7 +507,7 @@ def message_backup_for(ops: OpsConfig, runtime_root: Path) -> MessageBackup | No
     """The daily message backup ``ops`` asks for; None when ``[backup] messages`` is off (the default)."""
     if ops.message_backups != "daily":
         return None
-    return MessageBackup(ops.database_url, runtime_root / BACKUP_DIRNAME, ops)
+    return MessageBackup(ops.database_url, runtime_root / BACKUP_DIRNAME, ops, ops.messages_keep)
 
 
 async def run_message_backup(job: MessageBackup, server_major: int | None, now: datetime.datetime) -> tuple[Path, str]:
@@ -510,7 +518,7 @@ async def run_message_backup(job: MessageBackup, server_major: int | None, now: 
     """
     return await _write_dump_async(find_dumper(server_major, job.ops), job.dsn, job.backup_dir, now=now,
                                    extra=_MESSAGE_TABLES, require_extra=True, name_for=_message_name,
-                                   keep_own=prune_messages)
+                                   keep_own=prune_messages, keep=job.messages_keep)
 
 
 @dataclass
@@ -523,6 +531,22 @@ class _PlannedDump:
     dumper: Dumper
     fill: Callable[[str], str]
     dbname: str
+
+
+def _ensure_private_backup_dir(backup_dir: Path) -> None:
+    """Make sure ``backup_dir`` exists and is owner-only (0700) before a dump is written into it.
+
+    A newly created directory gets 0700 straight away; an existing one whose group/other bits are set is
+    tightened, once, with a warning naming the old and new modes.
+    """
+    if not backup_dir.exists():
+        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return
+    mode = stat.S_IMODE(backup_dir.stat().st_mode)
+    if mode & 0o077:
+        backup_dir.chmod(0o700)
+        logger.warning("backup directory %s had mode %04o; tightened it to 0700 before writing a backup",
+                       backup_dir, mode)
 
 
 def _plan_dump(dumper: Dumper, dsn: str, backup_dir: Path, *, now: datetime.datetime | None,
@@ -545,7 +569,7 @@ def _plan_dump(dumper: Dumper, dsn: str, backup_dir: Path, *, now: datetime.date
         # Options stay in front of --dbname. pg_dump accepts either order; the last argument is the database.
         argv = [*dumper.argv, "--format=custom", "--no-password", *extra, f"--dbname={bare_dsn}"]
         env = {**child_env.backup(), **({"PGPASSWORD": password} if password else {})}
-    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _ensure_private_backup_dir(backup_dir)
     stamp = (now or datetime.datetime.now(datetime.timezone.utc)).strftime(_STAMP)
     path = backup_dir / name_for(dbname, stamp)
     return _PlannedDump(argv, env, path, path.with_name(path.name + ".partial"), password, dumper, fill, dbname)
@@ -553,11 +577,11 @@ def _plan_dump(dumper: Dumper, dsn: str, backup_dir: Path, *, now: datetime.date
 
 def _write_dump(dumper: Dumper, dsn: str, backup_dir: Path, *, now: datetime.datetime | None,
                 extra: tuple[str, ...], require_extra: bool, name_for: Callable[[str, str], str],
-                keep_own: Callable[[Path, str], list[Path]]) -> tuple[Path, str]:
+                keep_own: Callable[..., list[Path]], keep: int) -> tuple[Path, str]:
     plan = _plan_dump(dumper, dsn, backup_dir, now=now, extra=extra, require_extra=require_extra, name_for=name_for)
     try:
         _run_dump(plan)
-        return _checked(plan, keep_own)
+        return _checked(plan, keep_own, keep)
     except BaseException:
         plan.partial.unlink(missing_ok=True)
         raise
@@ -565,22 +589,22 @@ def _write_dump(dumper: Dumper, dsn: str, backup_dir: Path, *, now: datetime.dat
 
 async def _write_dump_async(dumper: Dumper, dsn: str, backup_dir: Path, *, now: datetime.datetime | None,
                             extra: tuple[str, ...], require_extra: bool, name_for: Callable[[str, str], str],
-                            keep_own: Callable[[Path, str], list[Path]]) -> tuple[Path, str]:
+                            keep_own: Callable[..., list[Path]], keep: int) -> tuple[Path, str]:
     plan = _plan_dump(dumper, dsn, backup_dir, now=now, extra=extra, require_extra=require_extra, name_for=name_for)
     try:
         await _run_dump_async(plan)
-        return _checked(plan, keep_own)
+        return _checked(plan, keep_own, keep)
     except BaseException:
         plan.partial.unlink(missing_ok=True)
         raise
 
 
-def _checked(plan: _PlannedDump, keep_own: Callable[[Path, str], list[Path]]) -> tuple[Path, str]:
+def _checked(plan: _PlannedDump, keep_own: Callable[..., list[Path]], keep: int) -> tuple[Path, str]:
     checked = _verify(plan.partial, plan.dumper.pg_restore, password=plan.password,
                       verify=tuple(plan.fill(arg) for arg in plan.dumper.verify),
                       verify_label=plan.fill(plan.dumper.verify_label))
     os.replace(plan.partial, plan.path)
-    keep_own(plan.path.parent, plan.dbname)
+    keep_own(plan.path.parent, plan.dbname, keep)
     return plan.path, checked
 
 

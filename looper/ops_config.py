@@ -137,6 +137,8 @@ class OpsConfig:
     backup_command: tuple[str, ...] = ()
     backup_verify_command: tuple[str, ...] = ()
     message_backups: str = "off"  # "daily" dumps source_events once a day; omitted from the file until then
+    # How many daily message backups are kept; db_backup.MESSAGE_KEEP is the same default. Omitted until not 7.
+    messages_keep: int = 7
     operator_notes_root: str = ""
     projects_root: str = ""
     manager_work_dir: str = ""  # base directory of the Managers' own work directories; "" keeps the process cwd
@@ -263,6 +265,12 @@ def _message_backups(value: Any, where: str) -> str:
     return value
 
 
+def _messages_keep(value: Any, where: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 60:
+        raise OpsConfigError(f"{where} must be an integer from 1 to 60")
+    return value
+
+
 def _command(value: Any, where: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not value or not all(isinstance(word, str) and word for word in value):
         raise OpsConfigError(f"{where} must be a non-empty array of non-empty strings, the program first")
@@ -331,6 +339,7 @@ SETTINGS = (
     _Setting("backup_verify_command", "backup", "verify_command", _command, variable="LOOPER_BACKUP_VERIFY_CMD",
              legacy_prefix=False, from_variable=_split),
     _Setting("message_backups", "backup", "messages", _message_backups),
+    _Setting("messages_keep", "backup", "messages_keep", _messages_keep),
     _Setting("operator_notes_root", "operator_notes", "root", _absolute_path, variable="LOOPER_OPERATOR_NOTES_ROOT",
              legacy_prefix=False, from_variable=lambda value, where: os.path.expanduser(value.strip())),
 )
@@ -612,6 +621,7 @@ def render(config: OpsConfig) -> str:
          if config.backup_verify_command
          else '# verify_command = ["docker", "exec", "-i", "<container>", "pg_restore", "--list"]'),
         *(['messages = "daily"'] if config.message_backups == "daily" else []),
+        *([f"messages_keep = {config.messages_keep}"] if config.messages_keep != 7 else []),
         "",
         "[operator_notes]",
         f"root = {_toml_string(config.operator_notes_root)}" if config.operator_notes_root

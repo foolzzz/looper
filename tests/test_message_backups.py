@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
+import stat
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -502,3 +504,127 @@ def test_stopping_the_scheduler_reaps_a_running_message_dump(
                     pass
 
     asyncio.run(run())
+
+
+def test_messages_keep_defaults_to_seven_and_is_omitted_from_the_rendered_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the key the load is unchanged: default 7, no source, and the rendered ops file has no such line."""
+    config = _ops(tmp_path)
+    assert config.messages_keep == db_backup.MESSAGE_KEEP == 7
+    assert "messages_keep" not in config.sources
+    rendered = ops_config.render(config)
+    assert "messages_keep" not in rendered
+
+    ops_config.write_private(config.path, rendered)
+    again = ops_config.load(ops_config.Flags(runtime_root=config.runtime_root))
+    assert again == config and again.messages_keep == 7
+
+
+def test_messages_keep_30_loads_renders_and_reaches_the_backup_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _ops(tmp_path / "keep30", 'messages = "daily"\nmessages_keep = 30\n')
+    assert config.messages_keep == 30
+    assert config.sources["messages_keep"].origin is ops_config.Origin.FILE
+    assert "messages_keep = 30" in ops_config.render(config)
+    job = db_backup.message_backup_for(config, config.runtime_root)
+    assert job is not None and job.messages_keep == 30
+
+
+@pytest.mark.parametrize("value", [1, 60])
+def test_messages_keep_accepts_the_bounds(tmp_path: Path, value: int) -> None:
+    assert _ops(tmp_path / f"bounds-{value}", f"messages_keep = {value}\n").messages_keep == value
+
+
+@pytest.mark.parametrize("value", ["0", "61", '"x"', "true", "1.5"])
+def test_messages_keep_rejects_values_outside_1_to_60_naming_the_key(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "runtime" / ops_config.FILE
+    ops_config.write_private(
+        path, '[database]\nurl = "postgresql://u@127.0.0.1:1/loopx"\n[backup]\n'
+        f"messages_keep = {value}\n")
+    with pytest.raises(OpsConfigError, match=r"backup\.messages_keep.*must be an integer from 1 to 60"):
+        ops_config.load(ops_config.Flags(runtime_root=tmp_path / "runtime"))
+
+
+def test_a_message_backup_keeps_the_configured_number_and_never_schema_dumps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    old = [_touch(backups, f"looper-loopx-{_stamp(NOW - timedelta(days=31 - index))}.messages.dump")
+           for index in range(31)]
+    schema = [_touch(backups, f"looper-loopx-2026100{day}T120000.000000Z.dump") for day in range(1, 4)]
+
+    new, _ = db_backup.back_up_messages(db_backup.find_dumper(16), DSN, backups, now=NOW, keep=30)
+
+    kept = [path for path in backups.iterdir() if path.name.endswith(".messages.dump")]
+    assert len(kept) == 30 and new in kept
+    assert not old[0].exists() and not old[1].exists() and old[2].exists()
+    assert all(path.exists() for path in schema)
+
+
+def test_prune_messages_with_a_custom_keep_never_touches_schema_dumps(tmp_path: Path) -> None:
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    schema = [_touch(backups, f"looper-loopx-2026100{day}T120000.000000Z.dump") for day in range(1, 5)]
+    messages = [_touch(backups, f"looper-loopx-2026110{day}T120000.000000Z.messages.dump") for day in range(1, 4)]
+
+    removed = db_backup.prune_messages(backups, "loopx", keep=1)
+
+    assert removed == messages[:2]
+    assert all(path.exists() for path in schema)
+
+
+def test_run_message_backup_prunes_to_the_jobs_configured_keep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scheduler's path takes the keep count from the ops file, not from the module default."""
+    _install(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    config = _ops(tmp_path / "daily", 'messages = "daily"\nmessages_keep = 2\n')
+    job = db_backup.message_backup_for(config, config.runtime_root)
+    assert job is not None
+    job.backup_dir.mkdir(parents=True)
+    old = [_touch(job.backup_dir, f"looper-loopx-{_stamp(NOW - timedelta(days=3 - index))}.messages.dump")
+           for index in range(3)]
+
+    path, _ = asyncio.run(db_backup.run_message_backup(job, 16, NOW))
+
+    kept = [item for item in job.backup_dir.iterdir() if item.name.endswith(".messages.dump")]
+    assert len(kept) == 2 and path in kept and not old[0].exists() and old[2].exists()
+
+
+def test_an_existing_wide_backup_directory_is_tightened_to_0700_and_logged_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _install(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    backups.chmod(0o755)
+    caplog.set_level(logging.WARNING, logger="looper.agents.db_backup")
+
+    path, _ = db_backup.back_up_messages(db_backup.find_dumper(16), DSN, backups, now=NOW)
+
+    assert stat.S_IMODE(backups.stat().st_mode) == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert len([record for record in caplog.records if "0700" in record.getMessage()]) == 1
+
+
+def test_an_owner_only_backup_directory_stays_0700_without_a_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _install(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    backups.chmod(0o700)
+    caplog.set_level(logging.WARNING, logger="looper.agents.db_backup")
+
+    db_backup.back_up_messages(db_backup.find_dumper(16), DSN, backups, now=NOW)
+
+    assert stat.S_IMODE(backups.stat().st_mode) == 0o700
+    assert [record for record in caplog.records if "0700" in record.getMessage()] == []
