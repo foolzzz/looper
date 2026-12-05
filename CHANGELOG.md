@@ -18,10 +18,6 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
-### Fixed
-
-- **An API client's task creation accepts `start: false`** ([#2161](https://github.com/foolzzz/looper/pull/2161)): the client write policy treated the explicit boolean `start: false` as an operator-only field and refused the call, although a client-created task never starts in the creation call, so it is the same as omitting the field. It is now normalized away as a no-op and the task is created ready; `start: true` and any non-boolean `start` value stay refused, and no other field is loosened. Operators are unaffected.
-
 ## [2.15.62] - 2026-12-05
 
 Frozen at `1b85a9e708fd31714fdf7535e3c86ec0d85d07d7`: everything merged to main after the v2.15.61 release merge ([#2154](https://github.com/foolzzz/looper/pull/2154)): #2124, #2133, #2086, #2147, #2156, #2157, #2114, #2015, #2134, #2149, #2096, #2153, #2151, #2143, #2102, #2111. Two migrations (2410 and 2420, each adds a nullable column); no dependency change.
