@@ -45,7 +45,11 @@ A usage-window hold, when cost guard enforcement is on, leaves this firing due
 (``last_fired_at`` and ``next_fire_at`` unchanged, no skipped fire, a
 subscription cursor unmoved). While it lasts, another pass records and logs the
 hold only when ``until`` changes. When the hold lifts, the latest occurrence
-fires on time (``scheduled``, not catch-up).
+fires on time (``scheduled``, not catch-up). With account admission on, its
+hold does the same: a frozen account, or an account whose background lane is
+paused (a window at its threshold), leaves an agent or subscription firing due
+and noted, so no task waits for a slot and no run timeout counts the wait.
+
 A schedule with a ``gate_command`` records the run ``gating`` and runs the
 gate outside the transaction (``schedule_gate``): a failure or timeout is
 ``gate_failed`` (a failure); nothing printed is ``skipped_gate``, unless the
@@ -474,6 +478,8 @@ class Scheduler:
         self._message_backup_not_before: datetime | None = None
         self._message_backup_running = False
         self._adopted: set[str] = set()
+        # Agent runs whose task waited on a paused background lane: (held since, or None; time held before).
+        self._usage_paused: dict[str, tuple[datetime | None, timedelta]] = {}
         # Gates and messages under way; stopping cancels them.
         self._background: set[asyncio.Task[Any]] = set()
         # The one notice-retry task. The loop does not wait for it.
@@ -666,6 +672,9 @@ class Scheduler:
         for schedule_id in await db_schedules.schedules_with_queued_runs(kinds=kinds):
             await self._start_queued(schedule_id)
         await self._fire_due(now, kinds=kinds)
+        from . import admission
+
+        await admission.recheck_pauses()
         await self._notifier.check_stale(now)
         await self._notifier.check_deadlines(now)
         if self._runtime_root is not None and (self._housekeeping_at is None or now >= self._housekeeping_at):
@@ -742,7 +751,7 @@ class Scheduler:
 
         found = await schedule_enforced_hold(schedule)
         if not found or found[0] is None:
-            return None
+            return await self._admission_block(schedule, now)
         hold, provider_id = found
         noted = usage_windows.schedule_hold(schedule["id"], now=now)
         new_window = noted is None or noted["until"] != hold.until.isoformat()
@@ -763,6 +772,29 @@ class Scheduler:
                     admission.reset_known, admission.window)))
                 logger.info("schedule %s waits for a usage window until %s (%s)", schedule["id"],
                             admission.until.isoformat(), admission.reason)
+        return _UsageWindowHeld(hold.until, hold.reason.value)
+
+    async def _admission_block(self, schedule: Mapping[str, Any], now: datetime) -> _UsageWindowHeld | None:
+        """Account admission's hold on this firing (a frozen account, or a paused background lane), or None.
+
+        Only with account admission on. Like a usage-window hold the row stays due and the schedule is noted
+        (``usage_hold``), so no task or Planner waits for a slot and no run timeout counts the wait; when the hold
+        lifts the latest occurrence fires as scheduled. Admission sends the pause alerts itself."""
+        from . import admission, usage_windows
+        from .cost_guard import schedule_provider
+
+        if not admission.enabled():
+            return None
+        provider_id = await schedule_provider(schedule)
+        hold = await admission.schedule_hold(provider_id, schedule["id"]) if provider_id else None
+        if hold is None:
+            return None
+        noted = usage_windows.schedule_hold(schedule["id"], now=now)
+        if noted is None or noted["until"] != hold.until.isoformat():
+            usage_windows.note_schedule(schedule["id"], until=hold.until, reason=hold.reason.value,
+                                        reset_known=hold.reset_known, window=hold.window)
+            logger.info("schedule %s waits for account %s until %s (%s)", schedule["id"], provider_id,
+                        hold.until.isoformat(), hold.reason.value)
         return _UsageWindowHeld(hold.until, hold.reason.value)
 
     async def _publish_hold_notices(self, notices: list[FiringNotice]) -> None:
@@ -1535,6 +1567,8 @@ class Scheduler:
         if self._commands is not None:
             self._commands.reap()
         rows = await db_schedules.running_runs()
+        for run_id in set(self._usage_paused) - {run["id"] for run in rows}:
+            del self._usage_paused[run_id]
         commands = [run for run in rows if run["kind"] == "command"]
         observations = (await asyncio.to_thread(self._commands.inspect, commands, now)
                         if self._commands is not None else
@@ -1605,6 +1639,25 @@ class Scheduler:
         self._spawn(self._notifier.run_ended(run_id))
         await self._start_queued(run["schedule_id"])
 
+    def _usage_paused_for(self, run: Mapping[str, Any], now: datetime) -> timedelta:
+        """How long the run's timeout clock has stood still: while a turn of its task waits on a paused background
+        lane whose reset is known (``admission.task_hold``), the clock does not advance. Kept in memory; a restart
+        starts the count again. A frozen account keeps its own bounds (failure handling's quota deadline)."""
+        from . import admission, usage_windows
+
+        hold = admission.task_hold(run["task_id"])
+        paused = hold is not None and hold.reason == usage_windows.HoldReason.HIGH_UTILIZATION.value and hold.reset_known
+        since, before = self._usage_paused.get(run["id"], (None, timedelta(0)))
+        if paused and since is None:
+            since = now
+            logger.info("schedule %s: run %s waits on a paused background lane; its timeout clock stands still",
+                        run["schedule_id"], run["id"])
+        elif not paused and since is not None:
+            since, before = None, before + (now - since)
+        if since is not None or before:
+            self._usage_paused[run["id"]] = (since, before)
+        return before + (now - since if since is not None else timedelta(0))
+
     async def _settle(self, run: dict[str, Any], now: datetime) -> None:
         task_status = run["task_status"]
         if run["task_id"] is None or task_status is None:
@@ -1625,7 +1678,7 @@ class Scheduler:
         timeout = run["run_timeout_seconds"]
         # Only a start actually deferred by a drain excludes the wait before TASK_START.
         timeout_from = run["started_at"] if run["deferred_by_drain"] else run["fired_at"]
-        if timeout and timeout_from and now - timeout_from >= timedelta(seconds=timeout):
+        if timeout and timeout_from and now - timeout_from - self._usage_paused_for(run, now) >= timedelta(seconds=timeout):
             cost = (await db_llm_records.task_costs([run["task_id"]]))[run["task_id"]]["cost_usd"]
             async with db_connection.transaction() as conn:
                 finished = await db_schedules.finish_run(

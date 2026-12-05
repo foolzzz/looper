@@ -2806,8 +2806,9 @@ class WorkerPool:
                     max(0, (deadline - datetime.now(timezone.utc)).total_seconds()))
 
         async def enter():
-            slot = admission.slot(ctx.launch.profile.provider.id, lane, owner=ctx.worker_id,
-                on_wait=lambda text: self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text, category=db_activity.ActivityCategory.PROGRESS),
+            slot = admission.slot(ctx.launch.profile.provider.id, lane, owner=ctx.worker_id, task_id=ctx.parent_task_id,
+                on_wait=lambda text: self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text, category=db_activity.ActivityCategory.PROGRESS,
+                                                    metadata=admission.wait_metadata(ctx.worker_id)),
                 draining=lambda: self._drain is not None and self._drain.draining,
                 **({"on_frozen": frozen} if act and schedule else {}))
             await stack.enter_async_context(slot)
