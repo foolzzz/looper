@@ -7652,7 +7652,11 @@ them. Each entry has one of four classes, its reason and, where it applies, the 
 `ALLOW_OWN` — creating a task in an existing project with a requirement and a title only (a directory, Agent
 Profiles, a workflow, task configuration, a new project or any project field are refused), and a supplement, start,
 stop, restart, start over or cancel, and a user gate's reply or end, each only for a task whose `client_id` is exactly
-the caller's (a task without one, older or the operator's, is not); `ALLOW` — its own conversation (`chat/send`),
+the caller's (a task without one, older or the operator's, is not). A task creation may also carry `start` with the
+typed boolean `false`: a client's task is created ready and can never be started in the creation call, so `start:
+false` is normalized away as a no-op, exactly like not sending the field; `start: true` (only an operator's own
+direct turn creates and starts in one call) and any non-boolean `start` value stay refused, as does every other
+field not listed above; `ALLOW` — its own conversation (`chat/send`),
 its confirmation (`/api/v1/confirm`, which runs only a call the policy let through), `runtimes.probe` and
 `schedule_admin.reset_planner_session` with its schedule id only; `AWAIT_REQUEST` — the operator's change, refused
 today, which the request-and-confirm flow for clients derives from this table (`client_policy.requestable`);
