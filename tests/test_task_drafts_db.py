@@ -343,6 +343,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "tasks.task_manager_branch_set", "tasks.task_manager_ref_report_resolve",  # operator-only, no Manager tool
         "projects.task_manager_sandbox_get", "projects.task_manager_sandbox_update",  # operator-only, no Manager tool
         "network_pause.get", "network_pause.update",
+        "cross_runtime_fallback.get", "cross_runtime_fallback.update",  # operator-only, no Manager tool
         "task_container_guard.get", "task_container_guard.update",  # operator-only, no Manager tool
         "manager_shell_sandbox.get", "manager_shell_sandbox.update",  # operator-only, no Manager tool
         # worker.interrupted_hint.enabled (default off; these only read and store it)
