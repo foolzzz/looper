@@ -109,6 +109,7 @@ _BOOTSTRAP_ATTEMPTS = 10
 _COMMAND_TIMEOUT_SECONDS = 30.0
 _UPGRADE_READ_TIMEOUT_SECONDS = 15
 _DOCKER_INFO_TIMEOUT_SECONDS = 3.0  # `docker info` against a stopped Docker Desktop fails fast; never wait longer.
+_DOCKER_PS_TIMEOUT_SECONDS = 3.0  # `docker ps` is read-only and local; a hung daemon must not stall status for 30 s per call.
 _LOCAL_DATABASE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _DOCKER_START_AT_LOGIN = "Start Docker Desktop when you sign in"
 _KILL_MODE_WARNING = ("the unit predates KillMode=process: restarting it ends running command schedules; "
@@ -983,7 +984,7 @@ def _docker(host: Host, argv: Sequence[str], *, timeout: float) -> subprocess.Co
 
 def _docker_ps_names(host: Host, *filters: str) -> list[str]:
     """The names of the running containers ``docker ps`` lists for the given filters; [] on any failure."""
-    result = _docker(host, ["ps", "--format", "{{.Names}}", *filters], timeout=_COMMAND_TIMEOUT_SECONDS)
+    result = _docker(host, ["ps", "--format", "{{.Names}}", *filters], timeout=_DOCKER_PS_TIMEOUT_SECONDS)
     if result is None or result.returncode != 0:
         return []
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
@@ -1016,7 +1017,8 @@ def docker_state(host: Host, ops: OpsConfig) -> DockerState:
 
 
 def docker_status_line(host: Host, ops: OpsConfig) -> str | None:
-    """The one-line hint ``service status`` adds when the database's Docker is why the service is down, else None."""
+    """The one-line hint ``service status`` adds when the database's Docker is down while the service is down or
+    degraded, else None (including a healthy answer whose database container is running)."""
     state = docker_state(host, ops)
     if state is DockerState.NOT_APPLICABLE or state is DockerState.RUNNING:
         return None
@@ -1188,6 +1190,9 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
     address = _connect_address(ops.host if ops else "127.0.0.1")
     token = operator_auth.read_token(state.runtime_root) if state.runtime_root is not None else None
     answer = host.get_status(state.port, token, address) if state.port else None
+    # A serving process whose checks fail or warn is degraded: the API still answers (exit 0), but a Docker-hosted
+    # database may be why, so the Docker hint applies to this state too, not only when nothing answers.
+    degraded = False
     if state.port is None:
         lines.append("api        unknown port")
     elif answer is None:
@@ -1200,12 +1205,13 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
         tasks = answer.get("tasks") or {}
         failing = [check.get("label", "?") for check in answer.get("checks") or []
                    if isinstance(check, dict) and check.get("status") in ("fail", "warn")]
+        degraded = bool(failing)
         lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: {answer.get('status', '?')}, "
                      f"{tasks.get('total', '?')} task(s), {tasks.get('running', '?')} running"
                      + (f"; check problems: {', '.join(failing)}" if failing else ""))
     lines.extend(_probe_status(host, label, state.runtime_root))
     code = 0 if state.running and answer is not None else 1
-    if code == 1 and ops is not None and (docker_line := docker_status_line(host, ops)) is not None:
+    if ops is not None and (code == 1 or degraded) and (docker_line := docker_status_line(host, ops)) is not None:
         lines.append(f"docker     {docker_line}")
     return code, "\n".join(lines)
 
