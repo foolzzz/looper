@@ -8,6 +8,7 @@ from looper.agents.ops import Risk, Tool, Turn
 from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.turn_context import SpeakerKind
 from looper.db import connection
+from tests.client_confirm_support import OWN_TASK, cancel_tool, seed_own_task
 from tests.db_support import DSN, run_db
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -102,11 +103,19 @@ def test_unknown_speaker_is_refused_on_a_bot_channel_only(monkeypatch, channel, 
     async def check(pool):
         monkeypatch.setattr(connection, "_pool", pool)
         ran = []
-        ops = make_ops(ran)
+        # An API client's write must be one the client policy allows (cancelling its own task) to reach the
+        # confirmation step; any other synthetic tool is refused by the policy before it escalates.
+        if client_id is None:
+            ops, tool, arguments = make_ops(ran), "t_delete", {}
+        else:
+            await seed_own_task(pool, client_id=client_id)
+            ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1",
+                             tools=(cancel_tool(ran),))
+            tool, arguments = "looper_task_control", {"task_id": OWN_TASK, "action": "cancel"}
         asking = Turn(channel=channel, chat="group", message_id="m1", client_id=client_id)
         assert asking.speaker is None
         ops.begin_turn(asking)
-        asked = await ops.call("t_delete", {})
+        asked = await ops.call(tool, arguments)
         if not allowed:
             assert asked["error"]["code"] == "forbidden" and not ops._pending
             return

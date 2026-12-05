@@ -211,8 +211,9 @@ def test_draft_console_http_lifecycle(monkeypatch, tmp_path):
                     assert response.status_code == 200, response.text
                     response = await client.post("/api/v1/ops/task_control/start", json={"task_id": task_id},
                         headers={"Authorization": f"Bearer {client_token}"})
-                    assert response.status_code == 409, response.text
-                    assert response.json()["error"]["code"] == "conflict"
+                    # a client starts only a task it created: this draft is the operator's, so the policy refuses it
+                    assert response.status_code == 403, response.text
+                    assert response.json()["error"]["code"] == "forbidden"
                     assert (await tasks.get_task(task_id))["status"] == "draft"
                     response = await client.post("/api/v1/ops/task_control/start", json={"task_id": task_id})
                     assert response.status_code == 200, response.text

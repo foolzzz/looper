@@ -9,6 +9,7 @@ import pytest
 
 from looper.agents import api_v1, schedules
 from looper.agents.agent_settings import BUDGET_MAX_USD, CONCURRENCY_MAX
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL, Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.agents.scheduler import Scheduler
@@ -74,6 +75,15 @@ async def _api(tmp_path, pool, *, scheduler=True):
                 await server._scheduler.idle()
 
 
+def _refused(status, answer):
+    """The client policy's refusal: nothing was validated, asked or applied. A command, a gate command or an
+    environment is never a client's (tests/test_client_policy.py pins which refusal names which)."""
+    assert status == 403, answer
+    assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", answer
+    assert answer["error"]["message"] in {CLIENT_REFUSAL, never_message(Never.COMMAND),
+                                          never_message(Never.ENVIRONMENT), never_message(Never.SCHEDULE_CURSOR)}
+
+
 async def _seed(pool, **fields):
     project = await projects.create_project(name="Reports", work_dir="/srv/reports")
     view = (await schedules.create_schedule(project["id"], {**FIELDS, **fields}))["schedule"]
@@ -88,7 +98,7 @@ def test_create_is_disabled_rejects_enabled_and_reads_back_saved_fields(tmp_path
             status, answer = await call("create", {"project_id": project["id"], "fields": {**fields, "enabled": True}})
             assert status == 400 and answer["error"]["code"] == "invalid"
             assert await pool.fetchval("SELECT count(*) FROM schedules") == 0
-            status, answer = await call("create", {"project_id": project["id"], "fields": fields}, client=True)
+            status, answer = await call("create", {"project_id": project["id"], "fields": fields})
             assert status == 200, answer
             view = answer["schedule"]
             assert view["enabled"] is False and view["next_fire_at"] is None
@@ -149,164 +159,107 @@ def test_invalid_caps_fail_without_saving_fields(tmp_path, monkeypatch, fields):
         _, sid = await _seed(pool)
         before = await db_schedules.get_schedule(sid)
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("update", {"schedule_id": sid, "fields": fields}, client=True)
+            status, answer = await call("update", {"schedule_id": sid, "fields": fields})
             assert status == 400 and answer["error"]["code"] == "invalid"
             assert await db_schedules.get_schedule(sid) == before
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_client_enable_and_cap_raise_wait_for_confirmation_and_disable_clears_fire(tmp_path, monkeypatch, fixed_clock):
+def test_client_enable_and_cap_changes_are_refused_and_the_operator_applies_them_and_disable_clears_fire(
+        tmp_path, monkeypatch, fixed_clock):
     async def run(pool):
         _, sid = await _seed(pool, run_budget_usd=1)
         async with _api(tmp_path, pool, scheduler=Scheduler(bus=Bus(), clock=fixed_clock)) as call:
             for fields in ({"enabled": True}, {"run_budget_usd": 2}, {"run_budget_usd": None}):
                 before = await db_schedules.get_schedule(sid)
-                status, pending = await call("update", {"schedule_id": sid, "fields": fields}, client=True)
-                assert status == 202 and pending["status"] == "needs_confirmation"
+                _refused(*await call("update", {"schedule_id": sid, "fields": fields}, client=True))
                 assert await db_schedules.get_schedule(sid) == before
-                confirmation = {"confirmation_id": pending["confirmation_id"]}
-                assert (await call("/api/v1/confirm", confirmation, client=True, session="other"))[0] == 404
-                assert (await call("/api/v1/confirm", confirmation, client=True))[0] == 200
+                status, result = await call("update", {"schedule_id": sid, "fields": fields})
+                assert status == 200, result
             row = await db_schedules.get_schedule(sid)
             assert row["enabled"] and row["next_fire_at"] > fixed_clock()
-            status, result = await call("update", {"schedule_id": sid, "fields": {"enabled": False}}, client=True)
+            _refused(*await call("update", {"schedule_id": sid, "fields": {"enabled": False}}, client=True))
+            assert (await db_schedules.get_schedule(sid))["enabled"]
+            status, result = await call("update", {"schedule_id": sid, "fields": {"enabled": False}})
             assert status == 200 and result["schedule"]["next_fire_at"] is None
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("kind,action,command,command_patch,work_dir,fence", [
-    ("agent", "enable", None, None, "", ""), ("agent", "run", None, None, "", ""),
-    ("command", "enable", "exit 0", None, "", "```"),
-    ("command", "enable", "exit 0", "printf '`updated`'\nexit 0", "", "```"),
-    ("command", "enable", "printf '`ok`'\nexit 0", None, "", "```"),
-    ("command", "run", "exit 0", None, "", "```"),
-    ("command", "run", "printf '`ok`'\nexit 0", None, "/srv/reports", "```"),
-    ("command", "enable", "exit 0\n# ````", None, "", "`````"),
-    ("command", "run", "exit 0\n# ````", None, "", "`````"),
-])
-def test_client_start_impact_describes_schedule_kind(tmp_path, monkeypatch, action, kind, command,
-                                                   command_patch, work_dir, fence):
+@pytest.mark.parametrize("kind", ["agent", "command"])
+@pytest.mark.parametrize("action", ["enable", "run"])
+def test_client_start_of_a_schedule_is_refused_for_every_kind(tmp_path, monkeypatch, action, kind):
     async def run(pool):
-        _, sid = await _seed(pool, kind=kind, work_dir=work_dir,
-                             **({"command": command, "requirement": ""} if kind == "command" else {}))
-        subject = "schedule 'Hourly' in project 'Reports'"
+        _, sid = await _seed(pool, kind=kind,
+                             **({"command": "exit 0", "requirement": ""} if kind == "command" else {}))
+        before = await db_schedules.get_schedule(sid)
         async with _api(tmp_path, pool) as call:
-            fields = {"enabled": True, **({"command": command_patch} if command_patch else {})}
-            status, pending = await call("update" if action == "enable" else "run",
-                {"schedule_id": sid, **({"fields": fields} if action == "enable" else {})}, client=True)
-            assert status == 202, pending
-            if kind == "command":
-                fenced = f"\n{fence}\n{command_patch or command}\n{fence}\n"
-                expected = (f"Update {subject}: enabled: False → True. Enabling runs its shell command "
-                            f"{fenced} in {work_dir or 'the project directory (/srv/reports)'} unattended at each fire, without an agent or model spend."
-                            if action == "enable" else
-                            f"Run {subject}'s shell command once now, without an agent or model spend: "
-                            f"{fenced} in {work_dir or 'the project directory (/srv/reports)'}. Its next fire stays.")
-            else:
-                expected = (f"Update {subject}: enabled: False → True. Enabling starts unattended scheduled tasks; "
-                            "raised or removed caps allow more spending." if action == "enable" else
-                            f"Run {subject} once now through its overlap check, spending within its caps. Its next fire stays.")
-            assert pending["impact"] == expected
-            assert not (await db_schedules.get_schedule(sid))["enabled"]
+            _refused(*await call("update" if action == "enable" else "run",
+                {"schedule_id": sid, **({"fields": {"enabled": True}} if action == "enable" else {})}, client=True))
+            assert await db_schedules.get_schedule(sid) == before
             assert await pool.fetchval("SELECT count(*) FROM schedule_runs") == 0
     run_db(run, monkeypatch, timeout=30)
 
 
 @pytest.mark.parametrize("action", ["enable", "run"])
-@pytest.mark.parametrize("when", ["before-confirm", "before-lock"])
 @pytest.mark.parametrize("changed", [{"command": "exit 7"}, {"env": {"MODE": "apply"}}])
-def test_client_command_confirmation_is_bound_to_locked_configuration(tmp_path, monkeypatch, action, when, changed):
+def test_client_command_start_is_refused_while_the_operator_changes_the_command(tmp_path, monkeypatch, action, changed):
     async def run(pool):
         _, sid = await _seed(pool, kind="command", command="exit 0", requirement="", work_dir=str(tmp_path))
-        scheduler = Scheduler(bus=Bus(), runtime_root=tmp_path)
-        scheduler._commands.prepare()
-        try:
-            async with _api(tmp_path, pool, scheduler=scheduler) as call:
-                body = {"schedule_id": sid, **({"fields": {"enabled": True}} if action == "enable" else {})}
-                operation = "update" if action == "enable" else "run"
-                status, pending = await call(operation, body, client=True)
-                assert status == 202, pending
-                assert "\n```\nexit 0\n```\n" in pending["impact"]
-                if when == "before-lock":
-                    lock = db_schedules.lock_schedule
-
-                    async def change_before_lock(conn, schedule_id):
-                        monkeypatch.setattr(db_schedules, "lock_schedule", lock)
-                        assert (await call("update", {"schedule_id": sid, "fields": changed}))[0] == 200
-                        return await lock(conn, schedule_id)
-
-                    monkeypatch.setattr(db_schedules, "lock_schedule", change_before_lock)
-                else:
-                    assert (await call("update", {"schedule_id": sid, "fields": changed}))[0] == 200
-
-                status, refused = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-                assert status == 409 and refused["error"]["code"] == "conflict", refused
-                assert "confirm" in refused["error"]["message"].lower()
-                assert not (await db_schedules.get_schedule(sid))["enabled"]
-                assert await pool.fetchval("SELECT count(*) FROM schedule_runs") == 0
-
-                status, fresh = await call(operation, body, client=True)
-                assert status == 202, fresh
-                assert f"\n```\n{changed.get('command', 'exit 0')}\n```\n" in fresh["impact"]
-                status, done = await call("/api/v1/confirm", {"confirmation_id": fresh["confirmation_id"]}, client=True)
-                assert status == 200, done
-                if action == "enable":
-                    assert (await db_schedules.get_schedule(sid))["enabled"]
-                else:
-                    run_id = done["run"]["run_id"]
-                    await asyncio.to_thread(scheduler._commands._owned[run_id].wait, timeout=10)
-                    await scheduler.tick()
-                    saved = await db_schedules.get_run(run_id)
-                    assert saved["exit_code"] == (7 if "command" in changed else 0)
-        finally:
-            await scheduler.stop()
-            for process in list(scheduler._commands._owned.values()):
-                if process.poll() is None:
-                    process.terminate()
-                await asyncio.to_thread(process.wait, timeout=10)
-
+        async with _api(tmp_path, pool) as call:
+            body = {"schedule_id": sid, **({"fields": {"enabled": True}} if action == "enable" else {})}
+            operation = "update" if action == "enable" else "run"
+            _refused(*await call(operation, body, client=True))
+            assert (await call("update", {"schedule_id": sid, "fields": changed}))[0] == 200
+            before = await db_schedules.get_schedule(sid)
+            _refused(*await call(operation, body, client=True))
+            assert await db_schedules.get_schedule(sid) == before
+            assert not before["enabled"]
+            assert await pool.fetchval("SELECT count(*) FROM schedule_runs") == 0
     run_db(run, monkeypatch, timeout=30)
 
 
-
-@pytest.mark.parametrize("schedule_cap,project_cap,after,high", [(None, 1, 2, True), (None, 2, 1, False),
-    (1, 2, None, True), (2, 1, None, False)])
-def test_run_cap_uses_inherited_project_budget_for_risk(tmp_path, monkeypatch, schedule_cap, project_cap, after, high):
+@pytest.mark.parametrize("schedule_cap,project_cap,after", [(None, 1, 2), (None, 2, 1), (1, 2, None), (2, 1, None)])
+def test_run_cap_change_is_refused_for_a_client_and_applied_for_the_operator(
+        tmp_path, monkeypatch, schedule_cap, project_cap, after):
     async def run(pool):
         pid, sid = await _seed(pool, run_budget_usd=schedule_cap)
         await projects.update_project(pid, execution={"task_budget_usd": project_cap})
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("update", {"schedule_id": sid, "fields": {"run_budget_usd": after}}, client=True)
-            assert status == (202 if high else 200), answer
-            if high:
-                assert (await db_schedules.get_schedule(sid))["run_budget_usd"] == schedule_cap
-                assert (await call("/api/v1/confirm", {"confirmation_id": answer["confirmation_id"]}, client=True))[0] == 200
+            _refused(*await call("update", {"schedule_id": sid, "fields": {"run_budget_usd": after}}, client=True))
+            assert (await db_schedules.get_schedule(sid))["run_budget_usd"] == schedule_cap
+            status, answer = await call("update", {"schedule_id": sid, "fields": {"run_budget_usd": after}})
+            assert status == 200, answer
             assert (await db_schedules.get_schedule(sid))["run_budget_usd"] == after
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("action", ["delete", "reset_planner_session"])
-def test_client_delete_and_reset_wait_without_mutation_until_confirmed(tmp_path, monkeypatch, action):
+def test_client_reset_waits_without_mutation_until_confirmed(tmp_path, monkeypatch):
     async def run(pool):
         _, sid = await _seed(pool)
         await pool.execute("UPDATE schedules SET planner_session_id='stored-session' WHERE id=$1", sid)
         async with _api(tmp_path, pool) as call:
-            status, pending = await call(action, {"schedule_id": sid}, client=True)
+            status, pending = await call("reset_planner_session", {"schedule_id": sid}, client=True)
             assert status == 202 and pending["impact"]
             assert (await db_schedules.get_schedule(sid))["planner_session_id"] == "stored-session"
             status, result = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
             assert status == 200, result
-            row = await db_schedules.get_schedule(sid)
-            assert row is None if action == "delete" else row["planner_session_id"] is None
+            assert (await db_schedules.get_schedule(sid))["planner_session_id"] is None
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("kind,status,effect", [
-    ("command", "queued", " The queued run will not execute. It has no tasks."),
-    ("command", None, " It has no tasks."),
-    ("agent", None, " Its created tasks stay."),
-])
-def test_client_delete_impact_describes_schedule_kind(tmp_path, monkeypatch, kind, status, effect):
+def test_client_delete_is_refused_and_changes_nothing(tmp_path, monkeypatch):
+    async def run(pool):
+        _, sid = await _seed(pool)
+        await pool.execute("UPDATE schedules SET planner_session_id='stored-session' WHERE id=$1", sid)
+        before = await db_schedules.get_schedule(sid)
+        async with _api(tmp_path, pool) as call:
+            _refused(*await call("delete", {"schedule_id": sid}, client=True))
+            assert await db_schedules.get_schedule(sid) == before
+    run_db(run, monkeypatch, timeout=30)
+
+
+@pytest.mark.parametrize("kind,status", [("command", "queued"), ("command", None), ("agent", None)])
+def test_client_delete_is_refused_for_every_schedule_kind_and_the_operator_deletes(tmp_path, monkeypatch, kind, status):
     async def run(pool):
         _, sid = await _seed(pool, kind=kind,
                              **({"command": "exit 0", "requirement": ""} if kind == "command" else {}))
@@ -314,13 +267,10 @@ def test_client_delete_impact_describes_schedule_kind(tmp_path, monkeypatch, kin
             await db_schedules.insert_run(pool, schedule_id=sid, scheduled_for=datetime.now(timezone.utc),
                                           trigger="manual", status=status)
         async with _api(tmp_path, pool) as call:
-            code, pending = await call("delete", {"schedule_id": sid}, client=True)
-            assert code == 202, pending
-            assert pending["impact"] == (
-                "Delete schedule 'Hourly' in project 'Reports', its runs and notifications." + effect)
+            _refused(*await call("delete", {"schedule_id": sid}, client=True))
             assert await db_schedules.get_schedule(sid) is not None
             assert len(await db_schedules.open_runs(pool, sid)) == int(status is not None)
-            code, result = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
+            code, result = await call("delete", {"schedule_id": sid})
             assert code == 200, result
             assert await db_schedules.get_schedule(sid) is None
             assert await db_schedules.open_runs(pool, sid) == []
@@ -339,6 +289,10 @@ def test_client_delete_of_a_running_command_schedule_is_refused_before_asking(tm
                                           trigger="manual", status="queued")
         async with _api(tmp_path, pool) as call:
             status, refused = await call("delete", {"schedule_id": sid}, client=client)
+            if client:
+                _refused(status, refused)
+                assert await db_schedules.get_schedule(sid) is not None
+                return
             assert status == 409, refused
             assert refused["error"]["code"] == "conflict"
             assert refused["error"]["message"] == (
@@ -353,7 +307,8 @@ def test_client_delete_of_a_running_command_schedule_is_refused_before_asking(tm
 
 @pytest.mark.parametrize("queued", [False, True])
 @pytest.mark.parametrize("refused_delete", [False, True])
-def test_client_disables_a_running_command_without_confirmation(tmp_path, monkeypatch, queued, refused_delete):
+def test_disabling_a_running_command_schedule_needs_no_confirmation_and_a_client_may_not(
+        tmp_path, monkeypatch, queued, refused_delete):
     async def run(pool):
         _, sid = await _seed(pool, kind="command", command="exit 0", requirement="", overlap="queue")
         await schedules.update_schedule(sid, {"enabled": True})
@@ -365,10 +320,12 @@ def test_client_disables_a_running_command_without_confirmation(tmp_path, monkey
         runs = await db_schedules.open_runs(pool, sid)
         async with _api(tmp_path, pool) as call:
             if refused_delete:
-                status, refused = await call("/api/v1/ops/schedules/delete", {"schedule": sid}, client=True)
+                status, refused = await call("/api/v1/ops/schedules/delete", {"schedule": sid})
                 assert status == 409 and refused["error"]["code"] == "conflict"
                 assert (await db_schedules.get_schedule(sid))["enabled"]
-            status, result = await call("/api/v1/ops/schedules/disable", {"schedule": sid}, client=True)
+            _refused(*await call("/api/v1/ops/schedules/disable", {"schedule": sid}, client=True))
+            assert (await db_schedules.get_schedule(sid))["enabled"]
+            status, result = await call("/api/v1/ops/schedules/disable", {"schedule": sid})
             assert status == 200, result
             assert result["schedule"]["enabled"] is False
             assert result["schedule"]["next_fire_at"] is None
@@ -377,15 +334,14 @@ def test_client_disables_a_running_command_without_confirmation(tmp_path, monkey
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_confirming_deleted_schedule_rechecks_existence(tmp_path, monkeypatch):
+def test_a_client_run_of_a_schedule_is_refused_and_starts_nothing(tmp_path, monkeypatch):
     async def run(pool):
         _, sid = await _seed(pool)
         async with _api(tmp_path, pool) as call:
-            status, pending = await call("run", {"schedule_id": sid}, client=True)
-            assert status == 202 and await pool.fetchval("SELECT count(*) FROM schedule_runs") == 0
+            _refused(*await call("run", {"schedule_id": sid}, client=True))
+            assert await pool.fetchval("SELECT count(*) FROM schedule_runs") == 0
             assert (await call("delete", {"schedule_id": sid}))[0] == 200
-            status, answer = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 404 and answer["error"]["code"] == "not_found"
+            assert await pool.fetchval("SELECT count(*) FROM schedule_runs") == 0
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -459,58 +415,38 @@ def test_retired_write_is_404_with_successful_authenticated_v1_control(tmp_path,
 
 
 @pytest.mark.parametrize("action", ["enable", "run"])
-def test_client_command_confirmation_is_bound_to_the_project_directory(tmp_path, monkeypatch, action):
+def test_client_command_start_is_refused_after_the_project_directory_changes(tmp_path, monkeypatch, action):
     async def run(pool):
         pid, sid = await _seed(pool, kind="command", command="pwd", requirement="")
         async with _api(tmp_path, pool) as call:
             body = {"schedule_id": sid, **({"fields": {"enabled": True}} if action == "enable" else {})}
-            status, pending = await call("update" if action == "enable" else "run", body, client=True)
-            assert status == 202, pending
+            operation = "update" if action == "enable" else "run"
+            _refused(*await call(operation, body, client=True))
             await projects.update_project(pid, work_dir=str(tmp_path))
-            status, answer = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 409 and answer["error"]["code"] == "conflict", answer
+            _refused(*await call(operation, body, client=True))
             assert not (await db_schedules.get_schedule(sid))["enabled"]
             assert await pool.fetchval("SELECT count(*) FROM schedule_runs") == 0
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("when", ["before-confirm", "before-lock"])
-def test_client_directory_edit_confirmation_binds_the_inherited_destination(tmp_path, monkeypatch, when):
+def test_client_directory_edit_is_refused_and_the_operator_applies_it(tmp_path, monkeypatch):
     async def run(pool):
         pid, sid = await _seed(pool, kind="command", command="pwd", requirement="", work_dir=str(tmp_path))
         await schedules.update_schedule(sid, {"enabled": True})
         before = await db_schedules.get_schedule(sid)
         body = {"schedule_id": sid, "fields": {"work_dir": ""}}
         async with _api(tmp_path, pool) as call:
-            status, pending = await call("update", body, client=True)
-            assert status == 202, pending
-            assert "the project directory (/srv/reports)" in pending["impact"]
-            destination = "/srv/reports-after"
-            if when == "before-lock":
-                lock = db_schedules.lock_schedule
-
-                async def change_before_lock(conn, schedule_id):
-                    monkeypatch.setattr(db_schedules, "lock_schedule", lock)
-                    await projects.update_project(pid, work_dir=destination)
-                    return await lock(conn, schedule_id)
-
-                monkeypatch.setattr(db_schedules, "lock_schedule", change_before_lock)
-            else:
-                await projects.update_project(pid, work_dir=destination)
-            status, refused = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 409 and refused["error"]["code"] == "conflict", refused
+            _refused(*await call("update", body, client=True))
+            await projects.update_project(pid, work_dir="/srv/reports-after")
             assert await db_schedules.get_schedule(sid) == before
-            status, fresh = await call("update", body, client=True)
-            assert status == 202, fresh
-            assert f"the project directory ({destination})" in fresh["impact"]
-            status, done = await call("/api/v1/confirm", {"confirmation_id": fresh["confirmation_id"]}, client=True)
+            status, done = await call("update", body)
             assert status == 200, done
             assert (await db_schedules.get_schedule(sid))["work_dir"] == ""
     run_db(run, monkeypatch, timeout=30)
 
 
 @pytest.mark.parametrize("state", ["enabled", "queued", "disabled"])
-def test_client_command_edit_of_an_enabled_schedule_waits_for_confirmation(tmp_path, monkeypatch, state):
+def test_client_command_edit_is_refused_in_every_state_and_the_operator_applies_it(tmp_path, monkeypatch, state):
     async def run(pool):
         _, sid = await _seed(pool, kind="command", command="exit 0", requirement="", env={"MODE": "dry-run"})
         if state == "enabled":
@@ -521,19 +457,10 @@ def test_client_command_edit_of_an_enabled_schedule_waits_for_confirmation(tmp_p
         before = await db_schedules.get_schedule(sid)
         fields = {"command": "exit 7", "env": {"MODE": "apply"}}
         async with _api(tmp_path, pool) as call:
-            status, pending = await call("update", {"schedule_id": sid, "fields": fields}, client=True)
-            if state != "disabled":
-                assert status == 202, pending
-                effect = ("It is enabled: its later runs execute the changed command unattended, without an agent or model spend."
-                          if state == "enabled" else
-                          "It is disabled but has a queued run, which executes the changed command when it starts, without an agent or model spend.")
-                assert pending["impact"] == (
-                    "Update schedule 'Hourly' in project 'Reports': command: \n```\nexit 0\n```\n → "
-                    "\n```\nexit 7\n```\n; env keys: MODE → MODE (values changed: MODE); "
-                    "directory: the project directory (/srv/reports). " + effect)
-                assert await db_schedules.get_schedule(sid) == before
-                status, _ = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 200
+            _refused(*await call("update", {"schedule_id": sid, "fields": fields}, client=True))
+            assert await db_schedules.get_schedule(sid) == before
+            status, done = await call("update", {"schedule_id": sid, "fields": fields})
+            assert status == 200, done
             row = await db_schedules.get_schedule(sid)
             assert all(row[key] == value for key, value in fields.items())
     run_db(run, monkeypatch, timeout=30)
@@ -544,7 +471,7 @@ def test_client_command_edit_of_an_enabled_schedule_waits_for_confirmation(tmp_p
     ("enabled", {"enabled": False}),
     ("queued", {"run_budget_usd": None, "daily_budget_usd": None}),
 ])
-def test_client_command_edit_names_and_applies_combined_changes(tmp_path, monkeypatch, state, extra):
+def test_client_combined_command_edit_is_refused_and_the_operator_applies_it(tmp_path, monkeypatch, state, extra):
     async def run(pool):
         _, sid = await _seed(pool, kind="command", command="exit 0", requirement="")
         if state == "enabled":
@@ -558,13 +485,9 @@ def test_client_command_edit_names_and_applies_combined_changes(tmp_path, monkey
         before = await db_schedules.get_schedule(sid)
         fields = {"command": "exit 7", **extra}
         async with _api(tmp_path, pool) as call:
-            status, pending = await call("update", {"schedule_id": sid, "fields": fields}, client=True)
-            assert status == 202, pending
-            assert "\n```\nexit 0\n```\n → \n```\nexit 7\n```\n" in pending["impact"]
-            for key, value in extra.items():
-                assert f"{key}: {before[key]!r} → {value!r}" in pending["impact"]
+            _refused(*await call("update", {"schedule_id": sid, "fields": fields}, client=True))
             assert await db_schedules.get_schedule(sid) == before
-            status, done = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
+            status, done = await call("update", {"schedule_id": sid, "fields": fields})
             assert status == 200, done
             row = await db_schedules.get_schedule(sid)
             assert all(row[key] == value for key, value in fields.items())
@@ -572,35 +495,35 @@ def test_client_command_edit_names_and_applies_combined_changes(tmp_path, monkey
 
 
 @pytest.mark.parametrize("fields", [{"command": ""}, {"command": "exit 7", "cron": "not a rule"}, {"work_dir": ""}])
-def test_client_invalid_command_edit_is_refused_before_confirmation(tmp_path, monkeypatch, fields):
+def test_client_invalid_command_edit_is_refused_by_the_client_policy(tmp_path, monkeypatch, fields):
     async def run(pool):
         pid, sid = await _seed(pool, kind="command", command="exit 0", requirement="", work_dir=str(tmp_path))
         await schedules.update_schedule(sid, {"enabled": True})
         await projects.update_project(pid, work_dir="")
         before = await db_schedules.get_schedule(sid)
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("update", {"schedule_id": sid, "fields": fields}, client=True)
-            assert status == 400 and answer["error"]["code"] == "invalid", answer
+            _refused(*await call("update", {"schedule_id": sid, "fields": fields}, client=True))
             assert await db_schedules.get_schedule(sid) == before
     run_db(run, monkeypatch, timeout=30)
 
 
 @pytest.mark.parametrize("key", ["env_file", "work_dir"])
-def test_client_command_edit_shows_environment_file_and_effective_directory(tmp_path, monkeypatch, key):
+def test_client_command_edit_of_environment_file_or_directory_is_refused_and_the_operator_applies_it(
+        tmp_path, monkeypatch, key):
     async def run(pool):
         _, sid = await _seed(pool, kind="command", command="exit 0", requirement="", work_dir=str(tmp_path))
         await schedules.update_schedule(sid, {"enabled": True})
         env_file = tmp_path / "settings.env"
         env_file.write_text("MODE=private-mode\n")
         fields = {key: str(env_file) if key == "env_file" else ""}
-        line = (f"env_file: none → {env_file}" if key == "env_file" else
-                f"directory: {tmp_path} → the project directory (/srv/reports)")
+        before = await db_schedules.get_schedule(sid)
         async with _api(tmp_path, pool) as call:
-            status, pending = await call("update", {"schedule_id": sid, "fields": fields}, client=True)
-            assert status == 202, pending
-            assert line in pending["impact"] and "private-mode" not in pending["impact"]
-            status, _ = await call("/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 200
+            status, refused = await call("update", {"schedule_id": sid, "fields": fields}, client=True)
+            _refused(status, refused)
+            assert "private-mode" not in json.dumps(refused)
+            assert await db_schedules.get_schedule(sid) == before
+            status, done = await call("update", {"schedule_id": sid, "fields": fields})
+            assert status == 200, done
             assert ((await db_schedules.get_schedule(sid))[key] or "") == fields[key]
     run_db(run, monkeypatch, timeout=30)
 
@@ -619,19 +542,17 @@ def test_equivalent_daily_budget_round_trips_and_can_be_cleared(tmp_path, monkey
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize('before,mixed,after,high', [(None, 1, 5, True), (5, 1, None, False),
-    (5, None, None, True), (1, 1, 5, True)])
-def test_equivalent_cap_confirmation_compares_the_effective_mixed_or_split_limit(
-        tmp_path, monkeypatch, before, mixed, after, high):
+@pytest.mark.parametrize('before,mixed,after', [(None, 1, 5), (5, 1, None), (5, None, None), (1, 1, 5)])
+def test_equivalent_cap_change_is_refused_for_a_client_and_applied_for_the_operator(
+        tmp_path, monkeypatch, before, mixed, after):
     async def run(pool):
         _, sid = await _seed(pool, daily_budget_usd=mixed, daily_budget_equivalent_usd=before)
         async with _api(tmp_path, pool) as call:
+            _refused(*await call('update', {'schedule_id': sid,
+                'fields': {'daily_budget_equivalent_usd': after}}, client=True))
+            assert (await db_schedules.get_schedule(sid))['daily_budget_equivalent_usd'] == before
             status, answer = await call('update', {'schedule_id': sid,
-                'fields': {'daily_budget_equivalent_usd': after}}, client=True)
-            assert status == (202 if high else 200), answer
-            if high:
-                assert 'daily_budget_equivalent_usd' in answer['impact']
-                assert (await db_schedules.get_schedule(sid))['daily_budget_equivalent_usd'] == before
-                assert (await call('/api/v1/confirm', {'confirmation_id': answer['confirmation_id']}, client=True))[0] == 200
+                'fields': {'daily_budget_equivalent_usd': after}})
+            assert status == 200, answer
             assert (await db_schedules.get_schedule(sid))['daily_budget_equivalent_usd'] == after
     run_db(run, monkeypatch, timeout=30)
