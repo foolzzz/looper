@@ -115,10 +115,10 @@ async def update(value: Any, *, pool=None) -> Mode:
 
 
 def _provider(profile: Any) -> tuple[str, str] | None:
-    """The provider (id, name) of ``profile``; None for a stored profile whose model binding does not resolve."""
+    """The provider (id, name) of ``profile``; None for a profile whose model binding does not resolve."""
     try:
         return profile.provider.id, profile.provider.name
-    except AttributeError:
+    except Exception:  # a binding that does not resolve (missing model, runtime and provider that do not pair)
         return None
 
 
