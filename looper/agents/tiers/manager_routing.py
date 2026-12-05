@@ -360,7 +360,7 @@ class SessionRouter:
                                wake.payload["check_id"], exc, exc_info=True)
                 continue
             if self._agent._bus is not None:
-                self._agent._bus.settle_handled(wake)
+                await self._agent._bus.settle_handled(wake)
 
     def _enqueue(self, session: ManagerSession, item: MessageEnvelope | _Completion) -> None:
         queue = self._queues.setdefault(session.key, _Queues())
@@ -615,7 +615,7 @@ class SessionRouter:
                     return True  # held unsettled; restart recovers the claimed batch
                 outcome = await self._scope_error(item, exc)
                 if outcome is RouteOutcome.ANSWERED and self._agent._bus is not None:
-                    self._agent._bus.settle_handled(item)
+                    await self._agent._bus.settle_handled(item)
                 return True
         remaining = item.deadline.when() - asyncio.get_running_loop().time() if isinstance(item, _Completion) \
             and item.deadline else None
@@ -748,7 +748,7 @@ class SessionRouter:
             logger.exception("could not expire completion batch %s; restart will recover it", item.batch)
             return
         if self._agent._running and self._agent._bus is not None:
-            self._agent._bus.settle_handled(item.envelope)
+            await self._agent._bus.settle_handled(item.envelope)
             self._completion_ids.discard(item.envelope.message_id)
 
     def holds_completion(self, envelope: MessageEnvelope) -> bool:
@@ -869,7 +869,7 @@ class SessionRouter:
                         if isinstance(target, ManagerSession):
                             self._enqueue(target, envelope)
                         elif target is RouteOutcome.ANSWERED and agent._bus is not None:
-                            agent._bus.settle_handled(envelope)
+                            await agent._bus.settle_handled(envelope)
                         if session.retired is not None and self.idle(session):
                             await self._end_retired(session)
                             break
@@ -891,7 +891,7 @@ class SessionRouter:
                     break  # left unsettled: a restart replays it
                 if isinstance(item, _Completion) or not self.holds_completion(envelope):
                     if agent._bus is not None:
-                        agent._bus.settle_handled(envelope)
+                        await agent._bus.settle_handled(envelope)
                     self._completion_ids.discard(envelope.message_id)
                 self._principals.pop(envelope.message_id, None)
                 await self._turn_ended(session)

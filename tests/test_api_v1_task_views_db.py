@@ -65,13 +65,13 @@ def test_full_detail_retains_history_ownership_workspaces_and_saved_core_fields(
         async with _configured(tmp_path) as server:
             config = {"nested": {"enabled": False, "limits": [0, 2]}, "verify": True}
             status, body = await _post(server, "tasks/configure", {"task_id": "task-a", "config": config,
-                "work_dir": str(tmp_path), "requirement": "Build calculator and tests"})
+                "work_dir": str(tmp_path), "requirement": "Build calculator and tests"}, operator=True)
             assert status == 200, body
             await pool.execute("INSERT INTO agent_profiles (id,name,runtime_id,model_id) VALUES "
                 "('profile-choice','Choice','rt-claude-code',(SELECT id FROM llm_models "
                 "WHERE provider_id='prov-claude-subscription' AND name='sonnet'))")
             status, body = await _post(server, "tasks/agents", {"task_id": "task-a",
-                "profiles": {"worker": "profile-choice"}, "concurrency": {"worker": 2}})
+                "profiles": {"worker": "profile-choice"}, "concurrency": {"worker": 2}}, operator=True)
             assert status == 200, body
             await _steps(pool, "task-a", s1="verified", s2="pending")
             gate = Gate("Delivery format", (AgendaItem(

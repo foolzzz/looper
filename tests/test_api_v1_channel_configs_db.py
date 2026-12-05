@@ -8,6 +8,7 @@ import pytest
 
 from looper.agents import api_v1
 from looper.agents.bus import MessageBus
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.agents.serve import seed_channel_configs
@@ -199,24 +200,24 @@ def test_duplicate_concurrent_creates_leave_one_added_bot(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("mode", ["confirm", "cancel", "gone"])
-def test_client_delete_waits_for_confirmation_and_rechecks_current_row(tmp_path, monkeypatch, mode):
+def test_client_delete_is_refused_and_the_operator_deletes_the_current_row(tmp_path, monkeypatch, mode):
     async def run(pool):
         async with _api(tmp_path, pool) as call:
             channel_id = (await call("create", CREATE))[1]["result"]["channel_id"]
-            status, pending = await call("delete", {"channel_id": channel_id}, client=True)
-            assert status == 202 and pending["status"] == "needs_confirmation"
-            assert channel_id in pending["impact"]
-            confirm = {"confirmation_id": pending["confirmation_id"]}
-            assert (await call("confirm", confirm, client=True, session="other"))[0] == 404
+            status, refused = await call("delete", {"channel_id": channel_id}, client=True)
+            assert status == 403 and refused["error"]["code"] == "forbidden", refused
+            assert refused["error"]["message"] == CLIENT_REFUSAL and "confirmation_id" not in refused
             assert await channel_configs.get_config(channel_id) is not None
+            assert await channel_configs.get_bot_token(channel_id) == SECRET
             if mode == "cancel":
-                return  # Declining the dialog never sends confirm.
+                return  # The client's refused call leaves the row alone.
             if mode == "gone":
                 assert (await call("delete", {"channel_id": channel_id}))[0] == 200
-            status, answer = await call("confirm", confirm, client=True)
-            assert status == (404 if mode == "gone" else 200), answer
-            if mode == "confirm":
-                assert answer["result"] == {"deleted": channel_id, "restart": True}
+                status, answer = await call("delete", {"channel_id": channel_id})
+                assert status == 404, answer
+            else:
+                status, answer = await call("delete", {"channel_id": channel_id})
+                assert status == 200 and answer["result"] == {"deleted": channel_id, "restart": True}, answer
             assert await channel_configs.get_config(channel_id) is None
             assert await channel_configs.get_bot_token(channel_id) is None
             assert len(await channel_configs.list_configs()) == 3
