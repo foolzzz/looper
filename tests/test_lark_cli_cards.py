@@ -249,4 +249,4 @@ def test_the_lark_channel_wires_the_switch_to_its_transport_and_a_stub_without_c
                                  bot_open_id="ou_bot0000001")
     assert adapter._transport.inner.cards_enabled is card_actions.enabled
     assert adapter._cards is not None  # the CLI transport has card writes
-    assert "lark" in card_actions.BUTTON_CHANNELS and card_actions.has_buttons("lark")
+    assert "lark" in card_actions.BUTTON_CHANNELS and card_actions.has_buttons(adapter.channel_id)
