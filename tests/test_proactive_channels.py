@@ -159,14 +159,14 @@ def test_off_outbound_keeps_the_original_delivery(monkeypatch, tmp_path, channel
                                          message_type=MessageType.AGENT_REPLY, payload={"text": "A reply"},
                                          metadata={"reply_route": {"chat_id": "synthetic-chat"} if channel == "telegram" else ["legacy"]})
 
-        async def subscribe(channel):
+        async def subscribe(channel, settle=True):
             yield envelope
 
         module = telegram if channel == "telegram" else lark
         adapter = (telegram.TelegramChannelAdapter(allowlist=SenderAllowlist("channel-telegram", frozenset({"42"})))
                    if channel == "telegram" else lark.LarkChannelAdapter(runtime_root=tmp_path, allowlist=SenderAllowlist("channel-lark", frozenset({"synthetic-sender"}))))
         adapter._running = True
-        adapter._bus = SimpleNamespace(subscribe=subscribe, runtime_root=tmp_path)
+        adapter._bus = SimpleNamespace(subscribe=subscribe, settle_soon=lambda ids: None, runtime_root=tmp_path)
         delivery = AsyncMock(return_value=DeliveryReceipt(channel, True))
         recorded = AsyncMock()
         metrics = []
