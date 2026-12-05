@@ -1584,9 +1584,9 @@ async def _run_agent_system_watched(
             http_server._source_service = source_service
             http_server._memory_drafter = memory_drafter
         fence.http_server = http_server
-        if not http_server.listening:
-            with startup.measure("http"):
-                await http_server.start()
+        # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
+        with startup.measure("http"):
+            await http_server.start()
         logger.info("startup steps: %s", startup.finish())
         if keep_sessions is not None:
             from .room import start_run_session_sweep

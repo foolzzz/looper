@@ -413,6 +413,10 @@ class AgentHTTPServer:
         self._degraded = None
 
     async def start(self) -> None:
+        # A degraded start already opened this listener and ran the preparation below; recovery reuses the same
+        # server, so a second start is a no-op rather than binding the port twice.
+        if self._server is not None:
+            return
         from .. import components
 
         # Snapshot the loaded installation once, before accepting requests.
