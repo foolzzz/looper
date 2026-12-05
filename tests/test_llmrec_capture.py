@@ -176,3 +176,42 @@ def test_chat_cache_split_preserves_prompt_total(explicit_miss):
                             response_data=json.dumps({'usage': usage}).encode(), path='/v1/chat/completions')
     assert (capture.input_tokens, capture.cache_read_tokens, capture.cache_write_tokens) == (50, 40, 10)
     assert capture.input_tokens + capture.cache_read_tokens + capture.cache_write_tokens == usage['prompt_tokens']
+
+
+@pytest.mark.parametrize('fragments,expected', [
+    ([''], {}),
+    (['', ''], {}),
+    (['{"x":', '1}'], {'x': 1}),
+])
+def test_tool_use_without_arguments_assembles_empty_input(fragments, expected):
+    # A tool call with no arguments streams an empty partial_json; the block keeps its declared input.
+    result = assemble('/v1/messages', 'text/event-stream', sse(
+        {'type': 'message_start', 'message': {'id': 'msg', 'usage': {'input_tokens': 7}, 'content': []}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 't', 'name': 'read', 'input': {}}},
+        *[{'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': f}} for f in fragments],
+        {'type': 'content_block_stop', 'index': 0},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}, 'usage': {'output_tokens': 3}},
+        {'type': 'message_stop'}))
+    assert result.gap is None
+    assert result.body['content'] == [{'type': 'tool_use', 'id': 't', 'name': 'read', 'input': expected}]
+
+
+def test_truncated_tool_arguments_stay_a_stream_gap():
+    result = assemble('/v1/messages', 'text/event-stream', sse(
+        {'type': 'message_start', 'message': {'id': 'msg', 'content': []}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 't', 'name': 'read', 'input': {}}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '{"x":'}}))
+    assert result.gap == 'unparsable_stream'
+
+
+@pytest.mark.parametrize('error,status,outcome,gap', [
+    ('ConnectTimeout', 502, 'upstream_error', None),
+    ('ReadError', 200, 'upstream_error', None),
+    (None, 200, 'completed', 'unparsable_stream'),
+])
+def test_exchange_without_any_response_bytes(error, status, outcome, gap):
+    # No response body arrived: a recorded transport error explains it; only an empty "completed" reply is a gap.
+    capture = build_capture(request_body=b'{}', response_data=b'', path='/v1/messages', status=status, outcome=outcome,
+                            error=error, response_headers={})
+    assert capture.record_gap == gap
+    assert capture.response_body is None
