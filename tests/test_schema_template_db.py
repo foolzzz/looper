@@ -115,7 +115,7 @@ def test_run_db_hands_the_test_a_copy_and_keeps_the_migration_path_when_asked(mo
         return calls[-1]
 
     monkeypatch.setattr(schema_template, "populate", spy)
-    run_db(check, monkeypatch, timeout=30)
+    run_db(check, monkeypatch, timeout=30, fresh=True)  # a test that wants a schema of its own gets a copy
     assert calls == [True]
     run_db(check, monkeypatch, timeout=30, migrate=True)  # a test about the migration keeps ensure_schema
     assert calls == [True]
