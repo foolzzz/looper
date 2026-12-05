@@ -76,6 +76,8 @@ _TOO_LARGE_REPLY = "这条消息太大，没有处理"
 _THREAD_MESSAGES_KEPT = 1_000
 _DOWNLOAD_MESSAGE_SECONDS = 60.0
 _CATCHUP_MAX_AGE = 15 * 60
+# How long reading the operator id may hold up the end of a catch-up pass; the records stay for a later pass.
+_UNHANDLED_NOTICE_SECONDS = 10.0
 _CATCHUP_RETRY_DELAYS = (30, 60, 120, 300, 600)
 _CATCHUP_MAX_ATTEMPTS = 10
 _CATCHUP_OVERLAP = 10
@@ -1211,7 +1213,10 @@ class LarkChannelAdapter(ChannelAdapter):
         from ..operator_identity import operator_sender_id
 
         assert self._inbox is not None
-        operator = await operator_sender_id(self.channel_id)
+        if not await self._inbox.has_unnoticed():
+            return  # Nothing to tell: a pass with no loss must not wait on the database for the operator id.
+        async with asyncio.timeout(_UNHANDLED_NOTICE_SECONDS):
+            operator = await operator_sender_id(self.channel_id)
         if not operator or not operator.startswith("ou_"):
             return  # The records stay on the dashboard; a later pass tells the operator once one is set.
         records = await self._inbox.claim_notice()
@@ -1219,7 +1224,8 @@ class LarkChannelAdapter(ChannelAdapter):
             return
         text = unhandled_notice(records)
         try:
-            receipt = await asyncio.wait_for(self.notify(operator, text), 20)
+            async with asyncio.timeout(20):
+                receipt = await self.notify(operator, text)
             if not receipt.success:
                 logger.warning("%s: catch-up notice not delivered: %s", self.channel_id, receipt.error)
         except Exception:

@@ -311,6 +311,11 @@ class LarkInbox(SQLiteInbox):
         return created
 
     @serialized
+    def has_unnoticed(self) -> bool:
+        """Whether any record still waits for an operator notice (read only; nothing is claimed)."""
+        return self._db.execute("SELECT 1 FROM catchup_unhandled WHERE notified_at IS NULL LIMIT 1").fetchone() is not None
+
+    @serialized
     def claim_notice(self) -> list[dict[str, Any]]:
         """Records no operator notice covers yet, now marked as noticed: a restart cannot send them again."""
         with self._db:
