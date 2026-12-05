@@ -37,7 +37,11 @@ def _client_writes():
     return operations | _tool_writes(MANAGER_TOOLS)
 
 
-NEVER_READS = {"config.export", "config_export", "system.check"}  # reads a client may not make either
+NEVER_READS = {"config_export"}  # a read a client may not make either
+# Operator-only operations never reach the table over /api/v1 (refused before it); their entries stay as the second
+# line, and the Manager tool "config_export" is judged by it.
+OPERATOR_ONLY_ENTRIES = {"config.export", "config.import_preview", "config.import_upload", "config.import_apply",
+                         "config.import_cancel", "system.check"}
 
 
 def _of(kind):
@@ -47,7 +51,9 @@ def _of(kind):
 def test_the_table_is_total_over_every_client_reachable_write():
     writes = _client_writes()
     assert writes - set(POLICY) == set(), "classify the new write in ops/client_policy.py"
-    assert set(POLICY) - writes == NEVER_READS, "a stale entry: the write is gone"
+    operator_only = {op.operation_id for op in api_v1.operations() if op.operator_only}
+    assert OPERATOR_ONLY_ENTRIES <= operator_only and OPERATOR_ONLY_ENTRIES <= _of(Class.NEVER)
+    assert set(POLICY) - writes == NEVER_READS | OPERATOR_ONLY_ENTRIES, "a stale entry: the write is gone"
     reads = {op.operation_id for op in api_v1.operations() if not op.operator_only} | {
         tool.name.removeprefix("looper_") for tool in MANAGER_TOOLS}
     assert NEVER_READS <= reads and NEVER_READS <= _of(Class.NEVER)

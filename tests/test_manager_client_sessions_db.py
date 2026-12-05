@@ -423,6 +423,7 @@ def test_a_scenario_managers_client_session_is_judged_by_the_client_policy_too(
     from types import SimpleNamespace
 
     from looper.agents.ops import client_policy
+    from looper.agents.ops.service import scope_for
     from looper.db import projects, task_changes, tasks
     from tests.test_scenario_session_routing_db import MANAGER, _scenario
 
@@ -435,10 +436,11 @@ def test_a_scenario_managers_client_session_is_judged_by_the_client_policy_too(
                 await tasks.create_task(task_id=task_id, requirement="build calc", project_id=project["id"],
                                         work_dir="/w", status="running", client_id=client_id, pool=pool)
             ops = ManagerOps(Platform(bus=None, task_router=SimpleNamespace(has_planner=lambda task_id: False),
-                                      manager=rig.manager), url="http://127.0.0.1:9/", token="synthetic-token")
+                                      manager=rig.manager), url="http://127.0.0.1:9/", token="synthetic-token",
+                             scope=scope_for(rig.manager._definition))
             ops._working_at = ops._clock()
             rig.manager.ops = ops
-            scope = await ops.current_scope()
+            scope = ops.scope
             assert scope.manager_id == MANAGER and "looper_task_instruct" in scope.tools  # a scenario Manager's scope
             key = _key("client-a")
             assert session_routing.parse_key_text(key).kind is session_routing.SessionKind.CLIENT

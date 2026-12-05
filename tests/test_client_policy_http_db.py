@@ -168,10 +168,8 @@ REFUSED_SAMPLES = [
      Never.SCHEDULE_CURSOR),
     ("concurrency", lambda project: {"max_workers": 2}, Never.CONCURRENCY),
     ("providers.register", lambda project: {"name": "synthetic", "base_url": "http://127.0.0.1:9"}, Never.PROVIDER),
-    ("config.import_preview", lambda project: {"document": {"format": "looper-config/v4", "projects": []}},
-     Never.CONFIGURATION_IMPORT),
-    # reads that are never for clients (the system check: tests/test_api_v1_cli_ops.py)
-    ("config.export", lambda project: {"include_secrets": False}, Never.CONFIGURATION_EXPORT),
+    # the configuration export and import and the system check are operator-only operations: an API client gets
+    # "operator identity is required" before this table is asked (tests/test_api_v1_cli_ops.py); the tool remains
     ("config_export", lambda project: {}, Never.CONFIGURATION_EXPORT),
     # a requestable change carrying a never-for-clients field, in the real nested shape: refused whole
     ("profiles.update", lambda project: {"profile_id": "agent-sonnet", "fields": {"custom_prompt": "c",
@@ -240,7 +238,7 @@ def test_a_clients_configuration_upload_is_refused_before_its_body_is_read(tmp_p
             headers = {"Content-Type": "application/json", "X-Looper-Session": "policy"}
             status, _, answer = await _send(server, "POST /api/v1/config/import_upload",
                                             {**_bearer(token), **headers}, document)
-            _refused(status, answer, client_policy.never_message(Never.CONFIGURATION_IMPORT))
+            _refused(status, answer, "operator identity is required")
             assert received == []
             status, _, answer = await _send(server, "POST /api/v1/config/import_upload",
                                             {**_bearer(TOKEN), **headers}, document)

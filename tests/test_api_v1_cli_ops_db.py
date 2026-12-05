@@ -27,7 +27,7 @@ def test_config_round_trip_matches_dashboard_and_refuses_client_imports(
     async def run(pool):
         await pool.execute("UPDATE managers SET name=$1, description=$2 WHERE id='manager'",
                            manager_name, manager_description)
-        document = {"format": "looper-config/v4", "projects": [{"name": "Portable", "description": "context"}]}
+        document = {"format": "looper-config/v4", "projects": [{"name": "Portable", "background": "context"}]}
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(Platform(bus=MessageBus(runtime_root=tmp_path),
                                                    task_router=server._task_router, runtime_root=tmp_path))
