@@ -11400,6 +11400,14 @@ The report counts keepable runs in the final drain status as `kept_before`;
 only non-keepable runs interrupted at the deadline are listed in `interrupted`,
 with reason `not_keepable`. `cut_turns` lists each Manager or Planner turn cut
 at that deadline, with its `agent_id` and `role`. Full drains continue to use reason `deadline`.
+Each `waiting.runs` row in `system.drain_status` names the run's `worker_id`,
+its parent `task_id`, the Planner `step` label (an empty string when the run has
+none), its `role`, `runtime_id` and `runtime_type`, and a typed `wait_reason`:
+`not_keepable` when the runtime cannot keep the run across a restart so the
+drain waits for it to finish, and `null` for a keepable row. The upgrade error,
+its periodic `drain waiting` line and the report's `blockers.non_keepable_runs`
+carry the same fields (the CLI also adds `age_seconds`), so an operator can tell
+which task and step each waiting run belongs to and why it cannot be kept.
 After restart, the CLI waits up to 330 seconds for pending adoptions and reports
 `adopted` from `keepers.adopted_at_start`, plus `ended_at_start` and
 `failed_after_start` reason counts. If fewer runs were adopted than kept,
