@@ -4620,6 +4620,8 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
                     if fixture_hold:
                         rendered = rendered.replace("<hold_step>", fixture_hold["step_id"]).replace(
                             '"<hold_failure>"', str(fixture_hold["failure_id"]))
+                    if '"<intent_keys>"' in rendered:
+                        rendered = rendered.replace('"<intent_keys>"', json.dumps(attention_dialogs.intent_keys(database_url)))
                     if "<lead>" in rendered:
                         kind = "request" if dialog.id == "memory_from_lead_request" else "decision"
                         rendered = rendered.replace("<lead>", _memory_lead(previous, kind)["id"])
