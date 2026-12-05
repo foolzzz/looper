@@ -154,6 +154,12 @@ SUBAGENT_COUNTS = {
     "subagents_per_task": (0, 100, 20, "explorers one task may spawn"),
 }
 SUBAGENT_FIELDS = ("subagents", *SUBAGENT_BUDGETS, *SUBAGENT_COUNTS)
+# The escalation ladder (operator-only, default off): how many equal failures precede the advisor, and the
+# Agent Profile name the strong level runs under (empty skips that level). The state machine itself is ladder.py.
+LADDER_REPEAT_MIN = 2
+LADDER_REPEAT_MAX = 3
+DEFAULT_LADDER_REPEAT = LADDER_REPEAT_MIN
+LADDER_STRONG_PROFILE_MAX_CHARS = 200
 
 
 def omit_unset_subagents(values: Mapping[str, Any]) -> dict[str, Any]:
@@ -262,6 +268,11 @@ class SubagentsMode(str, Enum):
     ON = "on"
 
 
+class LadderMode(str, Enum):
+    OFF = "off"
+    ON = "on"
+
+
 class LessonsMode(str, Enum):
     OFF = "off"
     DRAFT = "draft"
@@ -317,6 +328,11 @@ class ProjectExecution:
     subagents_per_run: int | None = None
     subagents_per_task: int | None = None
     acceptance_checks: AcceptanceChecksMode = AcceptanceChecksMode.OFF
+    # Operator-only escalation ladder settings (their own v1 operations, not agent-writable execution fields);
+    # NULL/empty inherit the defaults and stay absent from every view while the ladder is off.
+    ladder: LadderMode = LadderMode.OFF
+    ladder_strong_profile: str | None = None
+    ladder_repeat: int | None = None
     # Operator-only platform sub-agents switch (``projects.subagents``); not an execution field, so never in a view.
     subagents_on: bool = False
 
@@ -443,14 +459,38 @@ class ProjectExecution:
             except ValueError as exc:
                 logger.warning("ignoring project %s's %s: %s", (row or {}).get("id"), field, exc)
         values["acceptance_checks"] = acceptance_checks_mode((row or {}).get("acceptance_checks"))
+        values["ladder"] = ladder_mode((row or {}).get("ladder"))
+        if (raw_repeat := (row or {}).get("ladder_repeat")) is not None:
+            values["ladder_repeat"] = ladder_repeat(raw_repeat)
+        if (raw_profile := (row or {}).get("ladder_strong_profile")) is not None:
+            values["ladder_strong_profile"] = ladder_strong_profile(raw_profile)
         values["subagents_on"] = (row or {}).get("subagents") == "on"
         return cls(**values)
+
+    @property
+    def ladder_on(self) -> bool:
+        """Whether the escalation ladder drives this project's repeated check failures: only when turned on."""
+        return self.ladder is LadderMode.ON
+
+    @property
+    def ladder_repeat_count(self) -> int:
+        """How many equal failures precede the advisor: ``DEFAULT_LADDER_REPEAT`` while unset."""
+        return DEFAULT_LADDER_REPEAT if self.ladder_repeat is None else self.ladder_repeat
+
+    @property
+    def ladder_strong_profile_name(self) -> str | None:
+        """The Agent Profile the strong level runs under; None (skip the level) while unset."""
+        return self.ladder_strong_profile
 
     def view(self) -> dict[str, Any]:
         """Plain JSON fields; unset explorer fields and disabled acceptance checks stay absent."""
         return omit_unset_subagents({field: _stored(getattr(self, field)) for field in FIELDS
                                     if field != "memory_lessons" or self.memory_lessons is MemoryLessonsMode.ON}) | (
-            {"acceptance_checks": self.acceptance_checks.value} if self.acceptance_checks is not AcceptanceChecksMode.OFF else {})
+            {"acceptance_checks": self.acceptance_checks.value} if self.acceptance_checks is not AcceptanceChecksMode.OFF else {}) | (
+            {"ladder": LadderMode.ON.value}
+            | ({"ladder_strong_profile": self.ladder_strong_profile} if self.ladder_strong_profile is not None else {})
+            | ({"ladder_repeat": self.ladder_repeat} if self.ladder_repeat is not None else {})
+            if self.ladder is LadderMode.ON else {})
 
 
 def execution_fields(data: Mapping[str, Any]) -> dict[str, Any]:
@@ -639,3 +679,39 @@ def acceptance_checks_mode(raw: Any) -> AcceptanceChecksMode:
         return AcceptanceChecksMode(raw)
     except (ValueError, TypeError):
         raise ValueError("acceptance_checks must be off, local or network") from None
+
+
+def ladder_mode(raw: Any) -> LadderMode:
+    """NULL is the disabled default; booleans and upper-case inputs are refused rather than coerced."""
+    if raw is None:
+        return LadderMode.OFF
+    if isinstance(raw, LadderMode):
+        return raw
+    try:
+        return LadderMode(raw)
+    except (ValueError, TypeError):
+        raise ValueError("ladder must be off or on, or null for off") from None
+
+
+def ladder_repeat(raw: Any) -> int | None:
+    """The whole-numbered repeat threshold in the reserved 2-3 range; NULL inherits ``DEFAULT_LADDER_REPEAT``."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not LADDER_REPEAT_MIN <= raw <= LADDER_REPEAT_MAX:
+        raise ValueError(f"ladder_repeat must be a whole number from {LADDER_REPEAT_MIN} to {LADDER_REPEAT_MAX}, "
+                         f"or null for {DEFAULT_LADDER_REPEAT}")
+    return raw
+
+
+def ladder_strong_profile(raw: Any) -> str | None:
+    """A trimmed Agent Profile name of 1-200 characters; NULL skips the strong level, a blank string is refused."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("ladder_strong_profile must be an Agent Profile's name (1 to "
+                         f"{LADDER_STRONG_PROFILE_MAX_CHARS} characters), or null for none")
+    name = raw.strip()
+    if len(name) > LADDER_STRONG_PROFILE_MAX_CHARS:
+        raise ValueError("ladder_strong_profile must be an Agent Profile's name (1 to "
+                         f"{LADDER_STRONG_PROFILE_MAX_CHARS} characters), or null for none")
+    return name
