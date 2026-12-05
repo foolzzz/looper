@@ -17,6 +17,7 @@ import logging
 import math
 import errno
 import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -25,11 +26,11 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .held_file import HeldFile, Unusable
-from .request_guard import hostname, is_loopback
+from .request_guard import hostname, ip_address, is_loopback
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,13 @@ TOKEN_FILE = "operator-token"
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 TOKEN_COOKIE_PREFIX = "looper_operator_"  # Not accepted; the server removes it from browsers that still hold one.
 PASSWORD_FILE = "operator-password"
+# Keys the session digests. Apart from the operator token: a new token (or a leaked Bearer) does not end or forge
+# browser sessions.
+SESSION_KEY_FILE = "session-key"
+# The generated password in the clear, until the operator changes it: it sits beside the operator token, which
+# already opens everything this password does.
+CREDENTIALS_FILE = "sign-in-credentials"
+NOTICE_FILE = "auth-notice-v1"
 USER_PATTERN = r"[A-Za-z0-9._-]{1,64}"
 PASSWORD_MIN_CHARS = 8
 SESSION_TTL_SECONDS = 7 * 24 * 3600
@@ -52,6 +60,8 @@ LINK_SESSION = b"sign-in-link"
 REFUSAL = ("this API answers the operator only: on the server's machine run looper dashboard to sign a browser in, "
            "or sign in at /login with the user name and password set by looper auth set-password; "
            "the looper CLI sends the token itself")
+NOT_LOCAL = ("operator and agent tokens are accepted only from the server's own machine: sign in at /login from a "
+             "browser instead")
 WRONG = ("the operator credential does not match this server's: sign the browser in again, or read the token again")
 
 
@@ -68,6 +78,10 @@ def _remedy(path: Path) -> str:
         return f"delete it, or run looper auth sign-out-everywhere: {path}"
     if path.name == TOKEN_FILE:
         return f"delete it and start looper serve again to make a new one: {path}"
+    if path.name == LOGIN_LIMITS_FILE:
+        return f"delete it: {path}"
+    if path.name == SESSION_KEY_FILE:
+        return f"delete it and restart looper serve to make a new one (every browser signs in again): {path}"
     return f"delete it and run looper auth set-password to make a new one: {path}"
 
 
@@ -119,7 +133,9 @@ def _read_credential(runtime_root: Path, name: str, held: HeldFile | None, limit
 
 def _read_private(dir_fd: int, name: str, path: Path, limit: int = 4096) -> bytes | None:
     remedy = _remedy(path)
-    kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store"}.get(name, "password record")
+    kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store", SESSION_KEY_FILE: "session key",
+            LOGIN_LIMITS_FILE: "sign-in limit store",
+            CREDENTIALS_FILE: "sign-in record"}.get(name, "password record")
     fd = None
     try:
         try:
@@ -226,6 +242,36 @@ def ensure_token(runtime_root: Path) -> str:
         os.close(dir_fd)
 
 
+def ensure_session_key(runtime_root: Path) -> bytes:
+    """The 32-byte key of the session digests, made once (like the token, without replacing a concurrent one)."""
+    path = runtime_root / SESSION_KEY_FILE
+    dir_fd = _open_root(runtime_root)
+    try:
+        data = _read_private(dir_fd, SESSION_KEY_FILE, path)
+        if data is None:
+            tmp = f".{SESSION_KEY_FILE}-{secrets.token_hex(16)}.tmp"
+            try:
+                _write_private(dir_fd, tmp, (secrets.token_hex(32) + "\n").encode())
+                try:
+                    os.link(tmp, SESSION_KEY_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+                except FileExistsError:
+                    pass
+            finally:
+                try:
+                    os.unlink(tmp, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+            data = _read_private(dir_fd, SESSION_KEY_FILE, path)
+        text = data.decode("ascii", "replace").strip() if data is not None else ""
+        if not re.fullmatch(r"[0-9a-f]{64}", text):
+            raise OperatorTokenError(f"operator credential {path} is not a session key; {_remedy(path)}")
+        return bytes.fromhex(text)
+    except OSError as exc:
+        raise OperatorTokenError(f"cannot use operator credential {path}: {exc}; {_remedy(path)}") from None
+    finally:
+        os.close(dir_fd)
+
+
 @dataclass(frozen=True)
 class PasswordRecord:
     user: str
@@ -240,33 +286,135 @@ def _hash(password: str, *, salt: bytes, n: int, r: int, p: int) -> bytes:
     return hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p, maxmem=64 * 1024 * 1024, dklen=32)
 
 
-def set_password(runtime_root: Path, user: str, password: str) -> None:
+def _check_input(user: str, password: str) -> None:
     if not re.fullmatch(USER_PATTERN, user):
         raise ValueError("user name must contain 1 to 64 letters, digits, dots, underscores or hyphens")
     if len(password) < PASSWORD_MIN_CHARS:
         raise ValueError(f"password must contain at least {PASSWORD_MIN_CHARS} characters")
+
+
+def _write_password(fd: int, runtime_root: Path, user: str, password: str) -> None:
+    """Replace the password record and end every session. The caller holds the lock."""
+    _check_input(user, password)
     salt = secrets.token_bytes(16)
     record = {"user": user, "scheme": "scrypt", "n": 32768, "r": 8, "p": 1,
               "salt": base64.urlsafe_b64encode(salt).decode(),
               "hash": base64.urlsafe_b64encode(_hash(password, salt=salt, n=32768, r=8, p=1)).decode()}
+    # First, so no session outlives the change.
+    _drop_sessions(fd, runtime_root)
+    try:
+        _write_private(fd, PASSWORD_FILE, (json.dumps(record) + "\n").encode())
+    except OSError as exc:
+        path = runtime_root / PASSWORD_FILE
+        raise OperatorTokenError(f"cannot write operator credential {path}: {exc}; {_remedy(path)}") from None
+
+
+def _drop_credentials(dir_fd: int, runtime_root: Path) -> None:
+    """Remove the stored clear-text sign-in: a changed password is the operator's own. The caller holds the lock."""
+    try:
+        os.unlink(CREDENTIALS_FILE, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise OperatorTokenError(f"cannot remove {runtime_root / CREDENTIALS_FILE}: {exc}") from None
+
+
+def set_password(runtime_root: Path, user: str, password: str) -> None:
+    _check_input(user, password)  # Before anything is removed.
     with _locked_root(runtime_root) as fd:
-        # First, so no session outlives the change.
-        _drop_sessions(fd, runtime_root)
-        try:
-            _write_private(fd, PASSWORD_FILE, (json.dumps(record) + "\n").encode())
-        except OSError as exc:
-            path = runtime_root / PASSWORD_FILE
-            raise OperatorTokenError(f"cannot write operator credential {path}: {exc}; {_remedy(path)}") from None
+        _drop_credentials(fd, runtime_root)
+        _write_password(fd, runtime_root, user, password)
 
 
 def clear_password(runtime_root: Path) -> bool:
     """Remove the password and end every browser session; False when no password was set."""
     with _locked_root(runtime_root) as fd:
         _drop_sessions(fd, runtime_root)
+        _drop_credentials(fd, runtime_root)
         try:
             os.unlink(PASSWORD_FILE, dir_fd=fd)
         except FileNotFoundError:
             return False
+        return True
+
+
+@dataclass(frozen=True)
+class Credentials:
+    user: str
+    password: str = field(repr=False)
+
+
+def _generate(fd: int, runtime_root: Path, user: str | None, *, clear_text_first: bool = False) -> Credentials:
+    """``clear_text_first`` is for a root with no password yet: a crash between the two writes then leaves a
+    clear-text sign-in nobody can use, which the next start replaces, instead of a password nobody was shown."""
+    credentials = Credentials(user or f"looper-{secrets.token_hex(4)}", secrets.token_urlsafe(18))
+    if clear_text_first:
+        _check_input(credentials.user, credentials.password)
+        _write_clear_text(fd, runtime_root, credentials)
+    _write_password(fd, runtime_root, credentials.user, credentials.password)
+    if not clear_text_first:
+        _write_clear_text(fd, runtime_root, credentials)
+    return credentials
+
+
+def _write_clear_text(fd: int, runtime_root: Path, credentials: Credentials) -> None:
+    try:
+        _write_private(fd, CREDENTIALS_FILE, (json.dumps({"user": credentials.user,
+                                                          "password": credentials.password}) + "\n").encode())
+    except OSError as exc:
+        raise OperatorTokenError(f"cannot write {runtime_root / CREDENTIALS_FILE}: {exc}") from None
+
+
+def generate_password(runtime_root: Path, user: str | None = None) -> Credentials:
+    """Replace the password with a random one (and a random user name unless given), kept in the clear in
+    ``CREDENTIALS_FILE`` until the operator changes it."""
+    if user is not None:
+        _check_input(user, "x" * PASSWORD_MIN_CHARS)
+    with _locked_root(runtime_root) as fd:
+        _drop_credentials(fd, runtime_root)
+        return _generate(fd, runtime_root, user)
+
+
+def read_credentials(runtime_root: Path) -> Credentials | None:
+    """The generated sign-in still on disk, or None once the password was changed by hand."""
+    path = runtime_root / CREDENTIALS_FILE
+    data = _read_credential(runtime_root, CREDENTIALS_FILE, None, 4096)
+    if data is None:
+        return None
+    try:
+        value = json.loads(data)
+        user, password = value["user"], value["password"]
+        if not isinstance(user, str) or not isinstance(password, str) or set(value) != {"user", "password"}:
+            raise ValueError
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        raise OperatorTokenError(f"operator credential {path} is not a sign-in record; delete it and run "
+                                 "looper auth set-password --generate") from None
+    return Credentials(user, password)
+
+
+def bootstrap(runtime_root: Path) -> bool:
+    """The first start of a runtime root: make its token and, unless a password is already there, a generated
+    sign-in. True only for the process that did it; concurrent starts wait on the root lock and see False. A root
+    that has a token is never touched, so an existing installation keeps what it has."""
+    with _locked_root(runtime_root) as fd:
+        if os.path.lexists(runtime_root / TOKEN_FILE):
+            return False
+        generated = not os.path.lexists(runtime_root / PASSWORD_FILE)
+        if generated:
+            # Before the token: a crash leaves a root that is still "new".
+            _generate(fd, runtime_root, None, clear_text_first=True)
+        ensure_token(runtime_root)
+        return generated
+
+
+def take_notice(runtime_root: Path) -> bool:
+    """True once per runtime root: the first caller creates the marker of the one-time notice."""
+    with _locked_root(runtime_root) as fd:
+        try:
+            marker = os.open(NOTICE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        except FileExistsError:
+            return False
+        os.close(marker)
         return True
 
 
@@ -334,16 +482,18 @@ def _parse_sessions(data: bytes) -> list[_Session]:
 
 class Sessions:
     """Browser sessions, kept in a 0600 file of the runtime root so that they last across restarts (in memory
-    without a runtime root). The file never holds a session id or the operator token: an entry's digest is keyed
-    with the token and bound to what signed in (``LINK_SESSION`` or the password record's hash), so a new token
-    or password matches nothing. Every check reads the file, so a sign-out or a change made by the CLI counts at
+    without a runtime root). The file never holds a session id or a key: an entry's digest is keyed with the root's
+    ``session-key`` (not the operator token, so a new token leaves the sessions alone) and bound to what signed in
+    (``LINK_SESSION`` or the password record's hash), so a new key or password matches nothing. Every check reads the file, so a sign-out or a change made by the CLI counts at
     once. A file that can't be trusted means no session.
     """
 
     def __init__(self, runtime_root: Path | None = None, *, token: str | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         self._root = runtime_root
-        self._key = (token or "").encode()
+        # With a runtime root the key is its session-key file (read on first use, so that signing everyone out
+        # needs none); without one, only this process's memory holds sessions and the token keys them.
+        self._key: bytes | None = None if runtime_root is not None else (token or "").encode()
         self._clock = clock
         self._memory: list[_Session] = []
         self._reported: str | None = None
@@ -359,9 +509,14 @@ class Sessions:
                 self._parsed = None
             self._held.drop()
 
+    def _session_key(self) -> bytes:
+        if self._key is None:
+            self._key = ensure_session_key(self._root)
+        return self._key
+
     def _digest(self, session_id: str, binding: bytes) -> str:
         message = b"looper-session-v1\0" + binding + b"\0" + session_id.encode("utf-8", "surrogatepass")
-        return hmac.new(self._key, message, hashlib.sha256).hexdigest()
+        return hmac.new(self._session_key(), message, hashlib.sha256).hexdigest()
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[int | None]:
@@ -430,14 +585,23 @@ class Sessions:
         return session_id
 
     def valid(self, session_id: str, binding: bytes) -> bool:
-        digest = self._digest(session_id, binding)
+        try:
+            digest = self._digest(session_id, binding)
+        except OperatorTokenError as exc:
+            logger.error("no browser session is accepted until this is fixed: %s", exc)
+            return False
         return any(hmac.compare_digest(s.digest, digest) for s in self._live(self._read() or []))
 
     def end(self, session_id: str, record_hash: bytes | None = None) -> None:
         """Sign one session out. Without the password record to match, every password session ends."""
         if not session_id:
             return
-        digests = {self._digest(session_id, binding) for binding in (LINK_SESSION, record_hash) if binding}
+        try:
+            digests = {self._digest(session_id, binding) for binding in (LINK_SESSION, record_hash) if binding}
+        except OperatorTokenError as exc:
+            logger.error("%s; ending every browser session instead", exc)
+            self.clear()
+            return
         with self._locked() as fd:
             stored = self._read()
             if stored is not None:
@@ -501,30 +665,175 @@ class SignInCodes:
         return expires is not None and expires > self._clock()
 
 
+LOGIN_LIMITS_FILE = "login-limits"
+_LIMITS_MAX_BYTES = 256 * 1024
+LIMITS_ENTRIES = 1024
+LIMITS_IDLE_SECONDS = 24 * 3600
+# Failures from all sources within this window that make the server say so (nobody is locked for it).
+ATTEMPT_ALERT_FAILURES = 30
+ATTEMPT_ALERT_WINDOW_SECONDS = 600
+
+
+def _first_address(value: str) -> str | None:
+    """An address from one ``for=`` / ``X-Forwarded-For`` item: quotes, brackets and a port removed."""
+    value = value.strip().strip('"')
+    if value.startswith("["):
+        value = value[1:].partition("]")[0]
+    elif value.count(":") == 1:
+        value = value.partition(":")[0]
+    return value if ip_address(value) is not None else None
+
+
+def _proxied_address(headers: Mapping[str, str]) -> str | None:
+    """The client a same-machine proxy reports: the rightmost ``X-Forwarded-For`` entry (the one the proxy itself
+    appended), else the rightmost ``for=`` of ``Forwarded``. None when there is none or it is not an address."""
+    if "x-forwarded-for" in headers:
+        return _first_address(headers["x-forwarded-for"].rsplit(",", 1)[-1])
+    if "forwarded" in headers:
+        for item in reversed(headers["forwarded"].split(",")):
+            for part in item.split(";"):
+                name, _, value = part.strip().partition("=")
+                if name.lower() == "for":
+                    return _first_address(value)
+    return None
+
+
+def source_key(peer_host: str | None, headers: Mapping[str, str], *, trusted_proxy: bool = False) -> str:
+    """Who a sign-in attempt counts against. A direct peer is its own address (an IPv6 one as its /64); a header
+    from any peer is never trusted for that, because anyone can write one. A request that arrives through a proxy on
+    this machine (a loopback peer with any header `direct_local` treats as a proxy's) never shares the owner's direct loopback count: with
+    ``trusted_proxy`` it counts against ``fwd:`` plus the client the proxy reports, otherwise (or when the proxy
+    reports nothing usable) all of them share ``fwd:unknown``. So a remote client can neither pick its own count nor
+    lock the owner's sign-in at this machine."""
+    address = ip_address(peer_host)
+    if address is None:
+        return "unknown"
+    prefix = ""
+    if address.is_loopback and _proxied(headers):
+        reported = ip_address(_proxied_address(headers)) if trusted_proxy else None
+        if reported is None:
+            return "fwd:unknown"
+        address, prefix = reported, "fwd:"
+    if address.version == 6:
+        return prefix + str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return prefix + str(address)
+
+
+def _parse_limits(data: bytes) -> dict[str, tuple[int, float, float]]:
+    value = json.loads(data)
+    if set(value) != {"version", "sources"} or value["version"] != 1 or not isinstance(value["sources"], dict):
+        raise ValueError
+    sources = {}
+    for key, item in value["sources"].items():
+        failures, until, last = item["failures"], item["until"], item["last"]
+        if (not isinstance(key, str) or set(item) != {"failures", "until", "last"} or type(failures) is not int
+                or failures < 1 or any(isinstance(n, bool) or not isinstance(n, (int, float)) for n in (until, last))):
+            raise ValueError
+        sources[key] = (failures, float(until), float(last))
+    if len(sources) > LIMITS_ENTRIES:
+        raise ValueError
+    return sources
+
+
 class LoginLimiter:
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    """Failed password sign-ins per source: five failures lock that source for 60 seconds, then twice as long up to
+    900. With a runtime root the counts are a 0600 file (under the root's lock, like the sessions), so a restart
+    does not clear them; without one they are kept in memory. A source is ``source_key``; the loopback sources
+    (the owner at this machine) have their own counts, which nobody else's failures change. No source's failures
+    lock another, and there is no global lock: many failures in ``ATTEMPT_ALERT_WINDOW_SECONDS`` only log and show
+    in ``recent_failures``."""
+
+    def __init__(self, runtime_root: Path | None = None, clock: Callable[[], float] = time.time) -> None:
+        self._root = runtime_root
         self._clock = clock
-        self._clients: dict[str | None, tuple[int, float]] = {}
+        self._memory: dict[str, tuple[int, float, float]] = {}
         self._failures: deque[float] = deque()
+        self._failures_lock = threading.Lock()  # failure() runs on a worker thread, recent_failures() on the loop
+        self._reported: str | None = None
+        self._alerted_at = -math.inf
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[int | None]:
+        if self._root is None:
+            yield None
+        else:
+            with _locked_root(self._root) as fd:
+                yield fd
+
+    def _read(self, fd: int | None) -> dict[str, tuple[int, float, float]]:
+        """The stored counts, pruned of idle sources. A store that can't be trusted counts as empty (and is
+        replaced by the next failure): the file is the server's own, so a bad one is a fault, not an attacker."""
+        if fd is None:
+            sources = dict(self._memory)
+        else:
+            path = self._root / LOGIN_LIMITS_FILE
+            try:
+                data = _read_private(fd, LOGIN_LIMITS_FILE, path, _LIMITS_MAX_BYTES)
+                sources = {} if data is None else _parse_limits(data)
+            except (OperatorTokenError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                reason = str(exc) if isinstance(exc, OperatorTokenError) else f"{path} is not a sign-in limit store"
+                if reason != self._reported:
+                    logger.error("sign-in limits start again from nothing: %s", reason)
+                    self._reported = reason
+                sources = {}
+            else:
+                self._reported = None
+        now = self._clock()
+        return {key: item for key, item in sources.items() if item[2] > now - LIMITS_IDLE_SECONDS}
+
+    def _write(self, fd: int | None, sources: dict[str, tuple[int, float, float]]) -> None:
+        if len(sources) > LIMITS_ENTRIES:
+            # Sources that are locked now, then those with more failures, then the more recent, are kept: a client
+            # that cycles through many sources only evicts counts below the lock, never its own locked count.
+            now = self._clock()
+            sources = dict(sorted(sources.items(), key=lambda kv: (kv[1][1] > now, kv[1][0], kv[1][2]))[-LIMITS_ENTRIES:])
+        if fd is None:
+            self._memory = sources
+            return
+        value = {"version": 1, "sources": {key: {"failures": f, "until": u, "last": last}
+                                           for key, (f, u, last) in sources.items()}}
+        try:
+            _write_private(fd, LOGIN_LIMITS_FILE, (json.dumps(value) + "\n").encode())
+        except OSError as exc:
+            # The count is lost, not the sign-in: it is a limit, and the failure itself is already refused.
+            logger.error("cannot write %s: %s", self._root / LOGIN_LIMITS_FILE, exc)
 
     def retry_after(self, client: str | None) -> int:
-        now = self._clock()
-        while self._failures and self._failures[0] <= now - 600:
-            self._failures.popleft()
-        until = self._clients.get(client, (0, 0.0))[1]
-        if len(self._failures) > 30:
-            until = max(until, self._failures[len(self._failures) - 31] + 600)
-        return max(0, math.ceil(until - now))
+        with self._locked() as fd:
+            until = self._read(fd).get(client or "unknown", (0, 0.0, 0.0))[1]
+        return max(0, math.ceil(until - self._clock()))
 
     def failure(self, client: str | None) -> None:
         now = self._clock()
-        failures = self._clients.get(client, (0, 0.0))[0] + 1
-        delay = min(900, 60 * 2 ** min(failures - 5, 4)) if failures >= 5 else 0
-        self._clients[client] = (failures, now + delay)
-        self._failures.append(now)
+        key = client or "unknown"
+        with self._locked() as fd:
+            sources = self._read(fd)
+            failures = sources.get(key, (0, 0.0, 0.0))[0] + 1
+            delay = min(900, 60 * 2 ** min(failures - 5, 4)) if failures >= 5 else 0
+            sources[key] = (failures, now + delay, now)
+            self._write(fd, sources)
+        with self._failures_lock:
+            self._failures.append(now)
+        recent = self.recent_failures()
+        if recent > ATTEMPT_ALERT_FAILURES and now - self._alerted_at >= ATTEMPT_ALERT_WINDOW_SECONDS:
+            self._alerted_at = now
+            logger.warning("%d failed sign-ins in %d minutes (nobody is locked for the total; each source "
+                           "has its own limit)", recent, ATTEMPT_ALERT_WINDOW_SECONDS // 60)
 
     def success(self, client: str | None) -> None:
-        self._clients.pop(client, None)
+        key = client or "unknown"
+        with self._locked() as fd:
+            sources = self._read(fd)
+            if sources.pop(key, None) is not None:
+                self._write(fd, sources)
+
+    def recent_failures(self) -> int:
+        """Failed sign-ins of every source in the last ``ATTEMPT_ALERT_WINDOW_SECONDS``, since this server started."""
+        horizon = self._clock() - ATTEMPT_ALERT_WINDOW_SECONDS
+        with self._failures_lock:
+            while self._failures and self._failures[0] <= horizon:
+                self._failures.popleft()
+            return len(self._failures)
 
 
 def load_token(runtime_root: Path) -> str:
@@ -610,10 +919,12 @@ def retrieval_token(token: str) -> str:
     return "lmr_" + hmac.new(token.encode(), b"looper-memory-retrieval-v1", hashlib.sha256).hexdigest()
 
 
-def is_retrieval(headers: Mapping[str, str], *, token: str | None, peer_host: str | None) -> bool:
-    """A memory credential is accepted only as a bearer on a direct loopback connection."""
+def is_retrieval(headers: Mapping[str, str], *, token: str | None, peer_host: str | None,
+                 listen_host: str | None = None, bind_host: str | None = None) -> bool:
+    """A memory credential is accepted only as a bearer on a direct local connection."""
     credential = bearer(headers)
-    return bool(token and credential and direct_loopback(headers, peer_host=peer_host)
+    return bool(token and credential and direct_local(headers, peer_host=peer_host, listen_host=listen_host,
+                                                  bind_host=bind_host)
                 and hmac.compare_digest(credential.encode(), retrieval_token(token).encode()))
 
 
@@ -639,11 +950,39 @@ def is_operator(headers: Mapping[str, str], *, token: str | None) -> bool:
     return bool(token and credential is not None and hmac.compare_digest(credential.encode(), token.encode()))
 
 
+def _same_address(a: str | None, b: str | None) -> bool:
+    left, right = ip_address(a), ip_address(b)
+    return left is not None and left == right
+
+
+# Headers a reverse proxy adds; any of them means the request did not come straight from a local caller.
+PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via")
+
+
+def _proxied(headers: Mapping[str, str]) -> bool:
+    return any(name in headers for name in PROXY_HEADERS)
+
+
+def direct_local(headers: Mapping[str, str], *, peer_host: str | None, listen_host: str | None = None,
+                 bind_host: str | None = None) -> bool:
+    """A request from this machine itself, with no sign of a proxy in between: the peer is loopback or the very
+    address it connected to (``listen_host``, the listener's own address; an exposed server's own agents, whose
+    ``_local_url`` is that address, come from it), and the Host names loopback, that address or the name the server
+    was told to bind."""
+    if peer_host is None or _proxied(headers):
+        return False
+    host = hostname(headers.get("host", ""))
+    own = listen_host if ip_address(listen_host) is not None and not ip_address(listen_host).is_unspecified else None
+    bound = (bind_host or "").strip().lower()
+    return ((is_loopback(peer_host) or _same_address(peer_host, own))
+            and (is_loopback(host) or _same_address(host, own) or bool(bound and host == bound)))
+
+
 def direct_loopback(headers: Mapping[str, str], *, peer_host: str | None) -> bool:
     """A loopback peer and Host, with no sign of a proxy in between."""
     return bool(peer_host is not None and is_loopback(peer_host)
                 and is_loopback(hostname(headers.get("host", "")))
-                and "forwarded" not in headers and "x-forwarded-for" not in headers)
+                and not _proxied(headers))
 
 
 def expired_cookie(name: str) -> str:

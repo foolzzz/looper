@@ -27,7 +27,12 @@ def test_operator_search_mark_and_delete(monkeypatch, tmp_path):
         _, number = await seed(pool)
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call("leads.settings_get")
-            assert status == 200 and answer["result"] == {"enabled": False, "valid_days": 90, "subscriptions": []}
+            result = answer["result"]
+            assert status == 200 and {key: result[key] for key in ("enabled", "valid_days", "subscriptions")} == {
+                "enabled": True, "valid_days": 90, "subscriptions": []}
+            # Why each part is present or absent: the seeded source does not ingest and nothing is confirmed.
+            assert {item["part"]: item["reason"] for item in result["parts"]} == {
+                "recognition": "no_message_source", "extraction": "no_confirmed_subscription", "leads": "present"}
             status, answer = await call("leads.settings_put", {"enabled": True, "valid_days": 30})
             assert status == 200 and answer["result"]["valid_days"] == 30
             status, answer = await call("leads.search", {"query": "Ship Friday", "chat": "oc_ops",
@@ -61,6 +66,7 @@ def test_operator_search_mark_and_delete(monkeypatch, tmp_path):
 ])
 def test_disabled_operations_conflict(monkeypatch, tmp_path, action, body):
     async def check(pool):
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'false')")
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call("leads." + action, body)
             assert status == 409 and answer["error"]["message"] == "message leads are not enabled"
