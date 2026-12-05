@@ -66,7 +66,7 @@ from pathlib import Path
 
 from .. import child_env, ops_config
 from ..ops_config import OpsConfig
-from . import operator_auth
+from . import degraded, operator_auth
 from .self_check import OK, SKIP, WARN, Check
 
 DEFAULT_LABEL = "com.looper.serve"
@@ -141,6 +141,26 @@ def _get_status(port: int, token: str | None, address: str = "127.0.0.1", *, tim
         return None
     return (payload["result"] if isinstance(payload, dict) and payload.get("status") == "ok"
             and isinstance(payload.get("result"), dict) else None)
+
+
+def _get_degraded_health(port: int, *, address: str = "127.0.0.1", timeout: float = 3) -> dict | None:
+    """The unauthenticated liveness body when serve is degraded, or None for any other answer.
+
+    The degraded liveness route needs no credential (its body carries no private data), so this works even
+    when the operator token file is unavailable; a healthy server's 401 or full projection is not a degraded body.
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(f"{_base_url(address, port)}{degraded.HEALTH_PATH}",
+                                     data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            payload = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    return payload if degraded.is_degraded_health(payload) else None
 
 
 def _get_components(port: int, token: str | None, *, address: str = "127.0.0.1", timeout: float = 3) -> dict | None:
@@ -236,6 +256,7 @@ class Host:
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     get_status: Callable[..., dict | None] = _get_status
+    get_degraded_health: Callable[..., dict | None] = _get_degraded_health
     port_in_use: Callable[[int, str], bool] = _port_in_use
     get_components: Callable[..., dict | None] = _get_components
     system_operation: Callable[..., dict] = _system_operation
@@ -1057,8 +1078,15 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
     address = _connect_address(ops.host if ops else "127.0.0.1")
     token = operator_auth.read_token(state.runtime_root) if state.runtime_root is not None else None
     answer = host.get_status(state.port, token, address) if state.port else None
+    # The database-backed status API answers 503 (no JSON status) while serve is degraded; the unauthenticated
+    # liveness route then carries the typed degraded body instead.
+    degraded_body = host.get_degraded_health(state.port, address=address) if state.port and answer is None else None
     if state.port is None:
         lines.append("api        unknown port")
+    elif degraded_body is not None:
+        degraded_lines = degraded.describe_degraded_health(degraded_body)
+        lines.append(f"api        {_base_url(address, state.port)}{degraded.HEALTH_PATH}: {degraded_lines[0]}")
+        lines.extend(f"           {line}" for line in degraded_lines[1:])
     elif answer is None:
         lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: no answer")
     elif answer.get("status") == "unauthorized":
@@ -1073,7 +1101,8 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
                      f"{tasks.get('total', '?')} task(s), {tasks.get('running', '?')} running"
                      + (f"; check problems: {', '.join(failing)}" if failing else ""))
     lines.extend(_probe_status(host, label, state.runtime_root))
-    return (0 if state.running and answer is not None else 1), "\n".join(lines)
+    # Degraded is the process answering, not a healthy service: keep the non-zero exit so monitors notice.
+    return (0 if state.running and answer is not None and degraded_body is None else 1), "\n".join(lines)
 
 
 def doctor_check(host: Host | None = None, label: str = DEFAULT_LABEL) -> Check:

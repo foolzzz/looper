@@ -2,9 +2,11 @@
 
 ``looper doctor`` prints these checks and exits 1 when one failed. ``looper
 serve`` checks PostgreSQL first, then runs advisory checks after HTTP listens.
-An unreachable PostgreSQL stops it; a missing Claude Code CLI or login is
-logged as a warning, the dashboard still
-starts, and ``POST /api/v1/system/status`` reports every result under ``checks``. The
+An unreachable PostgreSQL no longer stops the process: serve stays up in a
+typed degraded state (``looper.agents.degraded``) and retries the database
+with backoff; a missing Claude Code CLI or login is logged as a warning, the
+dashboard still starts, and ``POST /api/v1/system/status`` reports every
+result under ``checks``. The
 ``pg_dump`` check matters only when the schema is about to change: serve then
 backs the database up first and does not start without a way to
 (``db_backup``); doctor reports it as a warning otherwise.
@@ -125,17 +127,25 @@ def _without_password(text: str, dsn: str) -> str:
     return text.replace(password, "***") if password else text
 
 
-async def check_database(dsn: str) -> Check:
-    """Can Looper open a connection to ``dsn``?"""
+async def database_connection_error(dsn: str) -> BaseException | None:
+    """The exception from opening a connection to ``dsn``, or None when it answers."""
     import asyncpg
 
-    shown = mask_dsn(dsn)
     try:
         conn = await asyncpg.connect(dsn, timeout=_DATABASE_TIMEOUT_SECONDS)
-    except Exception as exc:  # any failure to connect is this check's answer
+    except Exception as exc:  # any failure to connect is the caller's answer
+        return exc
+    await conn.close()
+    return None
+
+
+async def check_database(dsn: str) -> Check:
+    """Can Looper open a connection to ``dsn``?"""
+    shown = mask_dsn(dsn)
+    exc = await database_connection_error(dsn)
+    if exc is not None:
         reason = _without_password(f"{type(exc).__name__}: {exc}".strip(), dsn)
         return Check("database", "PostgreSQL", FAIL, f"cannot connect to {shown} ({reason})", DATABASE_FIX)
-    await conn.close()
     return Check("database", "PostgreSQL", OK, shown)
 
 

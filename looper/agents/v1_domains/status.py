@@ -81,7 +81,7 @@ OPERATIONS = (
               "Read the server's liveness: its scheduler's latest tick, and the Manager's completion turns. The "
               "completion counts are the waiting events, the last 24 hours by state and reason, and whether the "
               "turns keep falling back, as the completion service last read them.",
-              _object({}, closed=True), _HEALTH, risk="read"),
+              _object({}, closed=True), _HEALTH, risk="read", hand=True),
 )
 
 
