@@ -360,7 +360,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # The experimental switch for plugins on an Agent Profile: operator-only, no Manager tool.
         "dsh_plugins.switch_get", "dsh_plugins.switch_update",
         # The escalation ladder's project settings: operator-only, no Manager tool.
-        "ladder_settings.get", "ladder_settings.update"}
+        "ladder_settings.get", "ladder_settings.update",
+        # Host-level heavy-work admission: operator-only, no Manager tool.
+        "host_admission.get", "host_admission.update", "host_admission.release"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
