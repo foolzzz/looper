@@ -27,7 +27,7 @@ def _agent(root, monkeypatch, *, routing=False, enabled=True):
     agent = ManagerAgent(config=ManagerConfig(work_dir=root), runtime_root=root)
     agent._running = True
     settled = []
-    agent._bus = SimpleNamespace(settle_handled=lambda e: settled.append(e.message_id))
+    agent._bus = SimpleNamespace(settle_handled=AsyncMock(side_effect=lambda e: settled.append(e.message_id)))
     return agent, agent._sessions["main"], settled
 
 

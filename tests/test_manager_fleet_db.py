@@ -439,10 +439,10 @@ def test_a_crash_between_hand_over_and_settle_hands_over_again(tmp_path: Path,
         await until(lambda: len(seen) == 1, "the loop to block on a report", timeout=5)
         real_settle = r.bus.settle
 
-        def settle(message_id: str) -> None:
+        async def settle(message_id: str) -> None:
             if message_id == in_flight.message_id:
                 raise OSError("crash")
-            real_settle(message_id)
+            await real_settle(message_id)
 
         monkeypatch.setattr(r.bus, "settle", settle)
         await _set_enabled(pool, review, False)
@@ -826,6 +826,45 @@ def test_dependent_created_during_drain_refuses_delete_and_replays_messages(tmp_
             gate.set()
             await until(lambda: len(seen) == 2, timeout=1)
             assert [e.message_id for e in seen] == [first.message_id, queued.message_id]
+
+    run_db(body, monkeypatch, timeout=10)
+
+
+def test_a_message_published_during_the_rollback_stays_behind_the_queue(tmp_path, monkeypatch):
+    from looper.db import managers, tasks
+
+    async def body(pool):
+        review = await _insert(pool, "review")
+        await pool.execute("INSERT INTO projects (id, name) VALUES ('project', 'Project')")
+        gate, seen = _stub_answer(monkeypatch)
+        async with rig(tmp_path) as r:
+            agent = r.fleet.get(review)
+            stop = agent.stop
+            first, queued, late = _user(review, n=1), _user(review, n=2), _user(review, n=3)
+
+            async def stop_and_create_task():
+                await stop()
+                await r.bus.publish(first)
+                await r.bus.publish(queued)
+                async with pool.acquire() as conn, conn.transaction():
+                    assert await managers.lock_for_task(review, conn=conn)
+                    await tasks.create_task(task_id="late-task", requirement="Work.", project_id="project",
+                                            manager_id=review, pool=conn)
+
+            journal = r.bus.journal
+            run_exclusive = journal.run_exclusive
+
+            async def run_exclusive_with_a_publish(operation, *args):
+                if operation == journal.undelivered:  # the rollback's journal read: a new message arrives meanwhile
+                    r.bus.get_queue(review).put_nowait(late)
+                return await run_exclusive(operation, *args)
+
+            monkeypatch.setattr(agent, "stop", stop_and_create_task)
+            monkeypatch.setattr(journal, "run_exclusive", run_exclusive_with_a_publish)
+            assert await asyncio.wait_for(r.fleet.delete_manager(review), 2) == "has_tasks"
+            gate.set()
+            await until(lambda: len(seen) == 3, timeout=1)
+            assert [e.message_id for e in seen] == [first.message_id, queued.message_id, late.message_id]
 
     run_db(body, monkeypatch, timeout=10)
 
