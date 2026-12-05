@@ -178,8 +178,9 @@ def test_only_the_default_manager_has_them_only_while_on_and_only_in_the_users_o
             for name, arguments in ((ops_reminders.CREATE, {"text": "看 PR", "in_minutes": 5}),
                                     (ops_reminders.LIST, {}), (ops_reminders.CANCEL, {"id": 1})):
                 answer = await _call(ops, turn, name, arguments)
-                # an API client's turn is refused by the client policy before the tool's own turn rule
-                message = (MESSAGE if turn.client_id else
+                # an API client's write is refused by the client policy before the tool's own turn rule; a read
+                # (the list) reaches the tool's rule
+                message = (MESSAGE if turn.client_id and name != ops_reminders.LIST else
                            f"{name} runs only in the user's own direct chat or on the dashboard")
                 assert answer["status"] == "error" and answer["error"] == {"code": "forbidden", "message": message}
         scenario = ManagerDefinition(
