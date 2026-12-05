@@ -23,10 +23,11 @@
 - ``catalog``: every item outside projects with its files, or an MCP
   server's configuration.
 
-**Secrets** are an MCP server's environment and header values, a provider's
-API key and a channel config's keys other than its known public ones
+**Secrets** are an MCP server's environment and header values, the environment
+values of a provider, of every settings layer (system, role, project) and of a
+command schedule, a provider's API key and a channel config's keys other than its known public ones
 (``_CHANNEL_PUBLIC_KEYS``). Unless the export includes them, each is
-``PLACEHOLDER``. Channel credentials in ``channel_secrets`` never travel,
+``PLACEHOLDER``; an environment keeps its variable names. Channel credentials in ``channel_secrets`` never travel,
 even with secrets included. Local chat bindings and policy never travel.
 **Machine paths** stay out: a project's directory is not
 exported, an item's source or a runtime's executable that is a local path is
@@ -41,8 +42,8 @@ added, changed (with the fields), unchanged or skipped (with the reason),
 plus the secrets still to fill in. Applying writes the same plan in one
 transaction: an entry with the same key is updated in place (an item keeps
 its id and installs), nothing missing from the file is removed, and a
-placeholder never replaces a stored secret (without one, the value is left
-empty). Importing the same file again changes nothing.
+placeholder never replaces a stored secret (without one, an MCP value is left
+empty and an environment variable is left out). Importing the same file again changes nothing.
 
 **Schedules** carry their settings, their Agent Profiles by name and their
 task limits, not whether they are enabled, their runs or counters, nor their
@@ -247,8 +248,8 @@ def provider_entry(row: Mapping[str, Any], include_secrets: bool) -> dict[str, A
                                **({"use_runtime_default": True} if endpoint["use_runtime_default"] else {})}
         for endpoint in row["endpoints"]
     }
-    return {**{name: row[name] for name in ("name", "vendor_type", "auth", "oauth_runtime_type", "env",
-                                          "max_concurrency")},
+    return {**{name: row[name] for name in ("name", "vendor_type", "auth", "oauth_runtime_type", "max_concurrency")},
+            "env": _env_entries(row["env"], include_secrets),
             **({"enabled": False} if row.get("enabled") is False else {}), "endpoints": endpoints,
             "api_key": None if row["api_key"] is None else _secret(row["api_key"], include_secrets)}
 
@@ -280,12 +281,12 @@ def _portable_layer_environment(raw: Any) -> Any:
     return [entry for entry in raw if not isinstance(entry, Mapping) or entry.get("key") != AGENT_TEAMS]
 
 
-def layer_entry(row: Mapping[str, Any]) -> dict[str, Any]:
+def layer_entry(row: Mapping[str, Any], *, include_secrets: bool) -> dict[str, Any]:
     entry = {"scope": row["scope"]}
     if row.get("role"):
         entry["role"] = row["role"]
     entry = {**entry, **{name: row.get(name) for name in _LAYER_FIELDS},
-             "env": _portable_layer_environment(list(row.get("env") or []))}
+             "env": _env_entries(_portable_layer_environment(list(row.get("env") or [])), include_secrets)}
     # Only the shared defaults may hold boundaries, and only the Workers' and the Reviewers' role layers a
     # concurrency limit, and only role layers a system prompt mode; a file without one has none.
     for name in ("boundaries", "max_concurrency", "system_prompt_mode"):
@@ -303,6 +304,20 @@ def role_entry(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _secret(value: Any, include_secrets: bool) -> Any:
     return value if include_secrets else dict(PLACEHOLDER)
+
+
+def _env_entries(env: Any, include_secrets: bool) -> Any:
+    """An environment list (``[{"key", "value"}]``) as the file holds it: without secrets each variable keeps its
+    name and its string value becomes the placeholder (a null value, which unsets the variable, holds no secret)."""
+    if include_secrets or not isinstance(env, list):
+        return env
+    return [{**entry, "value": dict(PLACEHOLDER)} if isinstance(entry, Mapping) and isinstance(entry.get("value"), str)
+            else entry for entry in env]
+
+
+def _env_secret_count(env: Any) -> int:
+    return sum(1 for entry in env or () if isinstance(entry, Mapping) and (
+        isinstance(entry.get("value"), str) or is_placeholder(entry.get("value"))))
 
 
 def channel_entry(row: Mapping[str, Any], include_secrets: bool) -> dict[str, Any]:
@@ -457,7 +472,8 @@ async def stored_cost_guard_settings(conn: Any) -> dict[str, Any]:
     return await portable(conn)
 
 
-def schedule_entry(row: Mapping[str, Any], profile_names: Mapping[str, str]) -> dict[str, Any]:
+def schedule_entry(row: Mapping[str, Any], profile_names: Mapping[str, str],
+                   *, include_secrets: bool) -> dict[str, Any]:
     """A schedule as the file holds it: no enabled flag, runs or counters, and no directory (``repoint`` when it had
     one of its own)."""
     entry = {name: row[name] for name in _SCHEDULE_FIELDS}
@@ -469,6 +485,7 @@ def schedule_entry(row: Mapping[str, Any], profile_names: Mapping[str, str]) -> 
     if row.get("kind", "agent") == "command":
         entry["kind"] = "command"
         entry.update({name: row[name] for name in _COMMAND_FIELDS})
+        entry["env"] = {name: _secret(value, include_secrets) for name, value in sorted(dict(row["env"] or {}).items())}
         for name in (*_AGENT_SCHEDULE_FIELDS, "profiles", "task_limits"):
             entry.pop(name)
     entry.update({name: row[name] for name in _ALERT_FIELDS if row.get(name) is not None})
@@ -497,7 +514,7 @@ class ExportSummary:
 def _secret_count(entry: Mapping[str, Any]) -> int:
     """How many secret values a channel, MCP or provider entry holds, or stands in for."""
     if "api_key" in entry:
-        return int(entry["api_key"] is not None)
+        return int(entry["api_key"] is not None) + _env_secret_count(entry.get("env"))
     if "server" in entry:
         return len(entry["server"]["env"]) + len(entry["server"]["headers"])
     public = _CHANNEL_PUBLIC_KEYS.get(entry["channel_type"], frozenset())
@@ -541,7 +558,7 @@ async def export_chunks(
         "providers": providers,
         "models": [model_entry(r) for r in await db.read_models(conn) if not r["builtin"]],
         "profiles": [profile_entry(r) for r in await db.read_profiles(conn) if not r["builtin"]],
-        "settings": {"layers": [layer_entry(r) for r in layers if r["project_id"] is None],
+        "settings": {"layers": [layer_entry(r, include_secrets=include_secrets) for r in layers if r["project_id"] is None],
                      "roles": [role_entry(r) for r in await db.read_roles(conn)]},
         "channels": channels,
         "installs": [install_entry(r) for r in installs if r["scope"] == "global"],
@@ -607,6 +624,7 @@ async def export_chunks(
                            "channels": len(channels),
                            "installs": len(head["installs"])})
     summary.secrets += sum(_secret_count(entry) for entry in [*channels, *providers])
+    summary.secrets += sum(_env_secret_count(layer["env"]) for layer in head["settings"]["layers"])
     yield "{" + ",\n".join(f"{_dump(k)}:{_dump(v)}" for k, v in head.items())
 
     if include_projects:
@@ -638,7 +656,7 @@ async def export_chunks(
                     {"acceptance_checks": project["acceptance_checks"]} if project.get("acceptance_checks") else {}) | (
                     {"memory_closeout": "on"} if project.get("memory_closeout") == "on" else {}),
                 **({"skill_proposals": project["skill_proposals"]} if project.get("skill_proposals") else {}),
-                "layers": [layer_entry(r) for r in layers if r["project_id"] == project["id"]],
+                "layers": [layer_entry(r, include_secrets=include_secrets) for r in layers if r["project_id"] == project["id"]],
                 "knowledge": [document_entry(r) for r in documents[project["id"]]],
                 "items": owned,
                 "installs": [install_entry(r) for r in installs if r["project_id"] == project["id"]],
@@ -648,7 +666,10 @@ async def export_chunks(
                 by_id = {row["id"]: row for row in items}
                 entry["role_templates"] = [role_template_entry(r, by_id) for r in templates[project["id"]]]
             if schedules[project["id"]]:  # likewise its schedules
-                entry["schedules"] = [schedule_entry(r, profile_names) for r in schedules[project["id"]]]
+                entry["schedules"] = [schedule_entry(r, profile_names, include_secrets=include_secrets)
+                                  for r in schedules[project["id"]]]
+            summary.secrets += sum(_env_secret_count(layer["env"]) for layer in entry["layers"])
+            summary.secrets += sum(len(s["env"]) for s in entry.get("schedules", ()) if s.get("kind") == "command")
             summary.repoint += sum(1 for d in entry["knowledge"] if d.get("repoint"))
             yield ("\n" if index == 0 else ",\n") + _dump(entry)
         yield "]"
@@ -933,6 +954,25 @@ def _fill_placeholders(given: Mapping[str, Any], stored: Mapping[str, Any], *, s
         elif strings and not isinstance(value, str):
             raise _Skip(f"{strings} {name}: the value must be a string or the secret placeholder")
         resolved[str(name)] = value
+    return resolved, missing
+
+
+def _fill_env_entries(given: Any, stored: Any) -> tuple[Any, list[str]]:
+    """An environment list of the file with each placeholder value replaced by the value stored under the same name,
+    and the names that had none: such a variable is left out, so a placeholder is never stored and never clears a
+    value. Anything that is not a list of entries is returned as it is, for the ordinary validation to refuse."""
+    if not isinstance(given, list):
+        return given, []
+    values = {e.get("key"): e.get("value") for e in stored or () if isinstance(e, Mapping)}
+    resolved, missing = [], []
+    for entry in given:
+        if isinstance(entry, Mapping) and is_placeholder(entry.get("value")):
+            if isinstance(values.get(entry.get("key")), str):
+                entry = {**entry, "value": values[entry["key"]]}
+            else:
+                missing.append(str(entry.get("key")))
+                continue
+        resolved.append(entry)
     return resolved, missing
 
 
@@ -1387,9 +1427,12 @@ class _Importer:
             provider_id = row["id"] if row else f"new:{label}"
             key = entry.get("api_key")
             missing = is_placeholder(key) and not (row or {}).get("api_key")
+            missing_env: list[str] = []
             if is_placeholder(key):
                 key = (row or {}).get("api_key")
             fields = {k: v for k, v in entry.items() if k not in ("endpoints", "api_key")}
+            if "env" in fields:
+                fields["env"], missing_env = _fill_env_entries(fields["env"], (row or {}).get("env"))
             fields["enabled"] = entry.get("enabled", (row or {}).get("enabled", True))
             spec = ProviderSpec.from_entry({**fields, "id": provider_id, "api_key": key})
             label = spec.name
@@ -1447,8 +1490,10 @@ class _Importer:
             for model_key, resolved in list(self.models.items()):
                 if model_key[0] == label:
                     self.models[model_key] = ResolvedModel(resolved.model, spec, self.endpoints[(label, model_key[2])])
-            if missing:
-                self.plan.need_secret.append(NeededSecret("providers", label, ("api_key",), _stored("provider", provider_id)))
+            if missing or missing_env:
+                self.plan.need_secret.append(NeededSecret(
+                    "providers", label, (*(("api_key",) if missing else ()), *(f"env {n}" for n in missing_env)),
+                    _stored("provider", provider_id)))
         except (RegistryError, _Skip) as exc:
             self.blocked_providers.add(label)
             self.record("providers", label, Action.SKIPPED, reason=str(exc))
@@ -1708,13 +1753,17 @@ class _Importer:
                 raise _Skip(f"role {role!r} is not one of {', '.join(roles)}")
             if scope in ("system", "project") and role is not None:
                 raise _Skip(f"a {scope} layer has no role")
-            env = _portable_layer_environment(raw.get("env"))
+            portable_env = _portable_layer_environment(raw.get("env"))
+            env, missing_env = _fill_env_entries(
+                portable_env, (self.target.layers.get((scope, role, project_id)) or {}).get("env"))
             values = _layer_values({**raw, "env": env}, scope, role)
             profile_id = await self._layer_profile(values["profile"], scope, role)
         except _Skip as exc:
             self.record(section, label, Action.SKIPPED, reason=str(exc))
             return
-        if env != raw.get("env"):
+        if missing_env:
+            self.plan.need_secret.append(NeededSecret(section, label, tuple(f"env {n}" for n in missing_env)))
+        if portable_env != raw.get("env"):
             from .runtimes.claude_code import AGENT_TEAMS
 
             self.plan.notes.append(f"{label}: dropped {AGENT_TEAMS} from the layer environment; "
@@ -2658,7 +2707,7 @@ class _Importer:
             return False
 
     def _schedule_values(self, entry: Any, label: str, managers: Mapping[str, Mapping[str, Any]],
-                         ) -> tuple[dict[str, Any], dict[str, tuple[str, str]], dict[str, int]]:
+                         stored: Mapping[str, Mapping[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, tuple[str, str]], dict[str, int]]:
         """A schedule of the file, checked as the API checks one: its settings (``schedules.FIELDS`` but its
         directory), its Agent Profiles as role -> (name, id; ``new:...`` in a preview) and its task limits.
         ``_Skip`` otherwise; a notify target this machine's allowlists and bindings do not offer is dropped, with a note."""
@@ -2675,6 +2724,16 @@ class _Importer:
         kind = entry.get("kind", "agent")
         if kind not in ("agent", "command"):
             raise _Skip("kind must be one of agent, command")
+        if isinstance(entry.get("env"), Mapping):  # a placeholder keeps the stored value; with none it is left out
+            name = entry.get("name")
+            current = (stored or {}).get(name.lower()) if isinstance(name, str) else None
+            given, kept = dict(entry["env"]), dict((current or {}).get("env") or {})
+            missing = [str(k) for k, v in given.items() if is_placeholder(v) and not isinstance(kept.get(k), str)]
+            entry = {**entry, "env": {k: kept[k] if is_placeholder(v) else v
+                                      for k, v in given.items() if k not in missing}}
+            if missing:
+                self.plan.need_secret.append(NeededSecret("project.schedules", f"{label}{name}",
+                                                          tuple(f"env {n}" for n in missing)))
         owner = entry.get("manager", "manager")
         if not isinstance(owner, str) or owner not in managers:
             raise _Skip(f"Manager owner conflict: no nondeleted Manager {owner!r} here or in the file")
@@ -2769,7 +2828,7 @@ class _Importer:
         for entry in entries:
             raw_name = entry.get("name") if isinstance(entry, Mapping) else None
             try:
-                values, profiles, limits = self._schedule_values(entry, label, managers)
+                values, profiles, limits = self._schedule_values(entry, label, managers, stored)
                 if values["name"].lower() in seen:
                     raise _Skip("the file gives this schedule twice")
                 seen.add(values["name"].lower())
