@@ -372,14 +372,15 @@ _EVENT = {"type": "card.action.trigger", "operator_id": OPEN_ID, "chat_id": "oc_
 _SENT = card_actions.Card("pick", (card_actions.Button("Yes", "tok:yes"),))
 
 
-def _real_press(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, check: Any, handler: Any
-                ) -> tuple[LarkChannelAdapter, _Cli]:
+def _real_press(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, check: Any, handler: Any,
+                lookup_seconds: float = 0.0) -> tuple[LarkChannelAdapter, _Cli]:
     """An adapter whose press runs the real ``respond``/``press`` with ``check`` (the card checks) and ``handler``
     (the action), the answer window shortened so the tests run fast: checks by 0.2 s, answer by 0.4 s."""
     async def on() -> bool:
         return True
 
     async def sent(value: str, channel_id: str) -> card_actions.Card:
+        await asyncio.sleep(lookup_seconds)  # the card's lookup for the "working" patch
         return _SENT
 
     monkeypatch.setattr(card_actions, "enabled", on)
@@ -485,34 +486,38 @@ def test_an_authorised_slow_press_shows_working_then_its_result_and_the_result_i
     asyncio.run(main())
 
 
-def test_a_late_result_beating_the_working_patch_is_not_overwritten(
+def test_a_result_that_lands_before_the_working_patch_is_not_overwritten(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The settled flag: the press's result is patched while the ``working`` patch waits for the lock."""
+    """The settled flag: the press's result is patched while the ``working`` patch is still looking its card up."""
     done = card_actions.Card("done")
 
     async def slow(row: Any, event: Any, choice: str) -> card_actions.Answer:
         await asyncio.sleep(0.55)
         return card_actions.Answer("ok", "success", card=done)
 
-    adapter, transport = _real_press(tmp_path, monkeypatch, check=_passing(slow), handler=slow)
-    gate = asyncio.Event()
-    original = transport.update_card
-
-    async def delayed(message_id: str, card: dict[str, Any]) -> None:
-        if "⏳" in json.dumps(card, ensure_ascii=False):
-            await gate.wait()  # the working patch is slow to go out
-        await original(message_id, card)
-
-    transport.update_card = delayed  # type: ignore[method-assign]
+    adapter, transport = _real_press(tmp_path, monkeypatch, check=_passing(slow), handler=slow, lookup_seconds=0.4)
 
     async def main() -> None:
-        task = asyncio.create_task(adapter._card_action(dict(_EVENT)))
-        await asyncio.sleep(0.8)
-        gate.set()
-        await task
+        await adapter._card_action(dict(_EVENT))
         await _settle()
         texts = _texts(transport)
-        assert "done" in texts[-1] and "⏳" not in texts[-1]
+        assert len(texts) == 1 and "done" in texts[0] and "⏳" not in texts[0]
+
+    asyncio.run(main())
+
+
+def test_a_press_that_ends_without_a_card_before_the_working_patch_leaves_the_card_alone(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def slow(row: Any, event: Any, choice: str) -> card_actions.Answer:
+        await asyncio.sleep(0.55)
+        return card_actions.Answer(card_actions.HANDLED)
+
+    adapter, transport = _real_press(tmp_path, monkeypatch, check=_passing(slow), handler=slow, lookup_seconds=0.4)
+
+    async def main() -> None:
+        await adapter._card_action(dict(_EVENT))
+        await _settle()
+        assert transport.patches == []  # no stuck "working" card
 
     asyncio.run(main())
 
