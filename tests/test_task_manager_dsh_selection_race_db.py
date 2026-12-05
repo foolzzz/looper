@@ -57,7 +57,8 @@ def test_a_selection_and_a_runtime_move_of_its_profile_cannot_both_land(
         real = registry.check_selection
 
         async def paused(profile_id, roles, *args, **kwargs):
-            if "task_manager" in list(roles) and not reached.is_set():
+            # the decision made under the lock (it reads on the lock's connection); a draft's early check is not it
+            if kwargs.get("pool") is not None and "task_manager" in list(roles) and not reached.is_set():
                 reached.set()
                 await gate.wait()
             return await real(profile_id, roles, *args, **kwargs)
