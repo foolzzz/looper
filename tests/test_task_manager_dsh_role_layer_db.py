@@ -54,6 +54,7 @@ async def _write(call, op: str, caller: str, profile_id: str):
 def test_the_role_layer_selection_is_the_operators(monkeypatch, tmp_path, op, caller, value, refused) -> None:
     async def check(db):
         _, profile = await _dsh_profile(db)
+        await db.execute("INSERT INTO llm_provider_secrets VALUES ('prov-dsh-tm', 'sk-synthetic-role-layer-test-only')")
         monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", value)
         async with v1_api(tmp_path, db) as call:
             status, body = await _write(call, op, caller, profile)
@@ -63,7 +64,7 @@ def test_the_role_layer_selection_is_the_operators(monkeypatch, tmp_path, op, ca
             assert REASON in str(body), body  # the save carries the notice
         else:
             assert status != 200, body
-            assert _refusal(body)[0] == refused[0] and refused[1] in (_refusal(body)[1], str(body)), (status, body)
+            assert _refusal(body)[0] == refused[0] and refused[1] in str(body), (status, body)
             assert await db.fetchval(ROLE_LAYER) is None
     run_db(check, monkeypatch)
 

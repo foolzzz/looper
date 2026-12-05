@@ -169,6 +169,12 @@ async def set_use(use_id: str, profile_id: str, *, acknowledge: bool = False, pr
     ``operator`` says the operator is choosing: only then may the task Manager's use move to a runtime without a
     shell sandbox (``agent_settings.update_role`` decides)."""
     use = _settable(use_id)
+    if use.role is AgentType.TASK_MANAGER and not operator:
+        # A non-operator's choice of a runtime without a shell sandbox is forbidden whatever else is wrong with it.
+        try:
+            await agent_settings.check_task_manager_choice(profile_id, operator=False)
+        except agent_settings.SettingsError:
+            pass  # not this check's refusal: ``_check_compatible`` names it
     profile = await _check_compatible(use, profile_id)
     return await _write(use, profile, acknowledge=acknowledge, principal=principal, operator=operator)
 
