@@ -374,6 +374,21 @@ function ModelUseRow({ use }: { use: ModelUseItem }) {
         </div>
       )}
 
+      {/* Notes: not a problem, but worth knowing (a small max_turns is also a request limit here) */}
+      {(use.notes?.length ?? 0) > 0 && (
+        <div
+          data-use-notes="true"
+          role="status"
+          className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs text-warning"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <div className="min-w-0 space-y-0.5">
+            <p className="font-medium">注意</p>
+            {use.notes.map((note) => <p key={note} className="break-words">{note}</p>)}
+          </div>
+        </div>
+      )}
+
       {/* Constraints & Side effects */}
       {(use.requires.length > 0 || use.side_effects.length > 0) && (
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">

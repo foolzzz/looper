@@ -121,6 +121,7 @@ from typing import Any, TypeVar
 
 from . import planner_budget
 from ..acceptance_checks import Check, parse_checks
+from ..turn_request_cap import load_request_cap
 from .. import turn_admission
 from .. import acceptance_decisions, acceptance_result
 from ..project_execution import AcceptanceChecksMode
@@ -409,15 +410,26 @@ async def load_settings() -> PlannerSettings:
     )
 
 
+# How many turns follow one that stopped at its model-request limit before the request fails (a plan's stops instead).
+REQUEST_LIMIT_CONTINUATIONS = 3
+# What the [PLAN] turn of a task started again after planning stopped at the model-request limit adds.
+CONTINUE_PLANNING = ("Your planning stopped at its model-request limit before you replied, and the task was started "
+                     "again to continue it. What you did is kept in this conversation; continue from there and reply "
+                     "with the plan.")
+
+
 class PlannerTurnError(Exception):
     """A Planner turn produced no valid reply, retaining its runtime's typed cause."""
 
     def __init__(self, message: str, *, failure: failures.Failure | None = None,
-                 fail_kind: FailKind | None = None, network_unavailable: bool = False) -> None:
+                 fail_kind: FailKind | None = None, network_unavailable: bool = False,
+                 request_limit: bool = False) -> None:
         super().__init__(message)
         self.failure = failure
         self.fail_kind = fail_kind
         self.network_unavailable = network_unavailable
+        # The turn stopped at its model-request limit (``turn_request_cap``): its work so far is kept in the session.
+        self.request_limit = request_limit
 
 
 @dataclass
@@ -1358,13 +1370,64 @@ class PlannerAgent:
             reply = await self._ask(TurnKind.PLAN, self._plan_message(plan, [*await self._template_lines(plan), *offer]),
                                     await self._asking(plan, None, self._plan_parser(advise=spend is not None)))
         except PlannerTurnError as exc:
-            if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
-                return
-            await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+            await self._planning_failed(plan, exc)
             return
         if reply.advice_request is not None:
             await self._start_consult(plan, None, reply.advice_request, reply.advice_bindings,
                                       _Consult(changes=changes, envelope=envelope))
+            return
+        await self._planned(plan, reply, changes, envelope)
+
+    async def _planning_failed(self, plan: TaskPlan, exc: PlannerTurnError) -> None:
+        """A [PLAN] turn failed: the task fails, unless its turns stopped at the model-request limit after their
+        continuations (``_continuing``): planning then stops there, not failed (``_stop_at_request_cap``)."""
+        if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
+            return
+        if exc.request_limit:
+            await self._stop_at_request_cap(plan, exc)
+            return
+        await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+
+    async def _stop_at_request_cap(self, plan: TaskPlan, exc: PlannerTurnError) -> None:
+        """Planning stopped at the Planner's model-request limit (its ``max_turns``) after its continuations: the
+        task is stopped, not failed (``FailKind.PLANNER_REQUEST_CAP``), and the operator is told once, in its
+        progress. The plan and the Planner's session stay; a restart continues planning in that session with new
+        continuations (``_continue_planning``)."""
+        assert self._bus is not None
+        reason = (f"Planning paused at the Planner's model-request limit: its turns stopped there "
+                  f"{REQUEST_LIMIT_CONTINUATIONS + 1} times in a row ({_clip(str(exc), 200)}). Start the task again "
+                  "to continue planning where it stopped, or raise the Planner's max_turns first.")
+        plan.fail_reason = reason
+        await self._save(plan, plan_row=True)
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address, target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
+            payload={"task_id": self._task_id, "goal_id": plan.goal_id, "plan_id": plan.plan_id,
+                     "status": plan.status, "progress": plan.progress_summary(), "summary": reason},
+            correlation_id=plan.correlation_id, metadata={"origin_channel_id": plan.origin_channel_id}))
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_STOP,
+            payload={"task_id": self._task_id, "stop_note": reason,
+                     "fail_kind": FailKind.PLANNER_REQUEST_CAP.value},
+            correlation_id=plan.correlation_id))
+
+    async def _continue_planning(self, plan: TaskPlan, envelope: MessageEnvelope) -> None:
+        """A task stopped at the Planner's model-request limit (``_stop_at_request_cap``) started again: one [PLAN]
+        turn in the Planner's kept session continues the planning, with its continuations counted afresh; it ends
+        as a first plan's turn does."""
+        await self._refresh_project(plan)
+        plan.status, plan.fail_reason = "planning", ""
+        await self._save(plan, plan_row=True)
+        await update_task_phase(self._task_id, "planning")
+        await self._activity("phase", "Planner continues planning where the model-request limit stopped it",
+                             category=db_activity.ActivityCategory.PROGRESS)
+        changes = await self._pending_changes()
+        await self._read_changes(plan, changes)
+        try:
+            reply = await self._ask(TurnKind.PLAN, self._plan_message(
+                plan, [*await self._template_lines(plan), "", CONTINUE_PLANNING]),
+                await self._asking(plan, None, self._plan_parser()))
+        except PlannerTurnError as exc:
+            await self._planning_failed(plan, exc)
             return
         await self._planned(plan, reply, changes, envelope)
 
@@ -1861,9 +1924,7 @@ class PlannerAgent:
                 reply = await self._ask(TurnKind.PLAN, self._plan_message(
                     plan, [*await self._template_lines(plan), "", *lines]), self._plan_parser(answered=answered))
             except PlannerTurnError as exc:
-                if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
-                    return
-                await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+                await self._planning_failed(plan, exc)
                 return
             if answered:
                 await self._adopted(consult, reply.adoption, what)
@@ -4396,9 +4457,7 @@ class PlannerAgent:
                 plan, [*await self._template_lines(plan), "", *ended_lines("interrupted", "a server restart")]),
                 self._plan_parser())
         except PlannerTurnError as exc:
-            if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
-                return
-            await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+            await self._planning_failed(plan, exc)
             return
         await self._planned(plan, reply, changes, envelope)
 
@@ -4445,6 +4504,10 @@ class PlannerAgent:
         self._plan = None
         await self._load_plan(db_plans.STATUSES)
         plan = self._plan
+        if plan is not None and not plan.steps and \
+                envelope.payload.get("fail_kind") == FailKind.PLANNER_REQUEST_CAP.value:
+            await self._continue_planning(plan, envelope)
+            return
         if plan is None or not plan.steps:
             await self._activity("phase", "Restarted without a saved plan to continue from: planning anew", category=db_activity.ActivityCategory.PROGRESS)
             await self._plan_and_dispatch(envelope)
@@ -5112,7 +5175,7 @@ class PlannerAgent:
     ) -> T:
         self._turn_kind = kind
         await self._read_run_deadline()
-        run = run or self._turn
+        run = self._continuing(kind, run or self._turn)
         async with skill_proposal_sources.plan_message(self, kind, message) as message:
             reply = await run(message)
             await self._read_roles()  # a role the turn defined counts for its reply
@@ -5135,6 +5198,33 @@ class PlannerAgent:
                 except ProtocolError as second:
                     await attempts.count_contract_rejection(self._last_record_id, kind.value)
                     raise PlannerTurnError(f"invalid reply after a repair turn: {second}") from None
+
+    def _continuing(self, kind: TurnKind, run: Callable[[str], Awaitable[str]]) -> Callable[[str], Awaitable[str]]:
+        """``run``, where a turn that stops at its model-request limit is not a failed request: the session keeps
+        what the turn did, so the Planner gets up to ``REQUEST_LIMIT_CONTINUATIONS`` further turns to finish the same
+        request. The turn after the last one fails as before, saying so."""
+
+        async def continuing(text: str) -> str:
+            continued = 0
+            while True:
+                try:
+                    return await run(text)
+                except PlannerTurnError as exc:
+                    if not exc.request_limit:
+                        raise
+                    if continued >= REQUEST_LIMIT_CONTINUATIONS:
+                        raise PlannerTurnError(
+                            f"{exc} (still at the limit after {continued} continuation turns; raise the Planner's "
+                            "max_turns)"[:500], failure=exc.failure, request_limit=True) from None
+                    continued += 1
+                    await self._activity("error", f"The {kind.value} turn reached its model-request limit; the "
+                                                  f"Planner continues it ({continued}/{REQUEST_LIMIT_CONTINUATIONS})"
+                                                  [:500], category=db_activity.ActivityCategory.PROGRESS)
+                    text = (f"[{kind.value}] Your last turn stopped at its model-request limit before you "
+                            "replied. What you did is kept. Continue from there and finish the same request; end "
+                            "with the reply the request asked for.")
+
+        return continuing
 
     @property
     def _lessons_enabled(self) -> bool:
@@ -5875,6 +5965,7 @@ class PlannerAgent:
                 else:
                     self._ops.begin_turn(self._token)  # its tools may change things in this turn only
             try:
+                from ..runtimes.api.session import ApiSession
                 from ..runtimes.runner.session import RunnerSession
                 from ..runtimes.runner.turn import TurnLimits
 
@@ -5882,6 +5973,8 @@ class PlannerAgent:
                     from ..runtimes.api.tools import PlannerTurnTools
 
                     self._claude.set_turn_tools(PlannerTurnTools(self._ops, self._token))
+                if isinstance(self._claude, ApiSession):
+                    self._claude.set_turn_budget(max_requests=await load_request_cap("planner"))
                 if isinstance(self._claude, RunnerSession):
                     async def limits() -> TurnLimits:
                         settings = await load_agent_settings(AgentType.PLANNER, plan.project_id or None, self._task_id,
@@ -5895,7 +5988,8 @@ class PlannerAgent:
 
                     launch = process.launch
                     self._claude.set_turn_budget(provider_id=launch.profile.provider.id, model=launch.model,
-                                                 price=launch.price, limits=limits)
+                                                 price=launch.price, limits=limits,
+                                                 max_requests=await load_request_cap("planner"))
                 turn = await asyncio.wait_for(
                     self._claude.run_turn(text, on_event, stop=lambda: recorder.cap_stop, **turn_kwargs),
                     limit if limit > 0 else None)
@@ -6014,7 +6108,10 @@ class PlannerAgent:
                     logger.exception("cannot record schedule Planner usage for %s", self._task_id)
             if error:
                 raise PlannerTurnError(error, failure=recorder.failure_signal() if _delivery is not None else None,
-                                       network_unavailable=await self._exchange_network_unavailable(recorder))
+                                       network_unavailable=await self._exchange_network_unavailable(recorder),
+                                       request_limit=bool(
+                                           result_event is not None and process.launch.runtime.caps_turn_requests
+                                           and result_event.get("subtype") == "error_max_turns"))
             return final_text
 
     # --- The Planner changes no file ---

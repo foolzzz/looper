@@ -62,6 +62,8 @@ export interface ModelUseItem {
   profile: ModelUseProfile | null;
   layer: ModelUseGlobalLayer | null;
   problem: string | null;
+  /** What to know about this use that does not stop it: a small `max_turns` that is also a request limit. */
+  notes: string[];
   compatible_profiles: ModelUseCompatibleProfile[];
   overrides: ModelUseOverrides;
   /** Factual notices about the effective profile, e.g. a task Manager runtime without a shell sandbox. */

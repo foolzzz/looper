@@ -213,6 +213,12 @@ def test_resident_descriptor_prompt_and_environment(tmp_path, monkeypatch, runti
         "https://gateway.example.invalid/anthropic/v1/", MODEL, "high")
     assert descriptor.context_window == 1048576 and descriptor.reasoning
     assert descriptor.system_prompt_mode == "append"
+    # A resident session starts at the ceiling, whatever the role's max_turns: each turn's own limit
+    # (``set_turn_budget``, read at the turn's start) is what applies, so raising max_turns needs no restart.
+    for max_turns in (0, 50, 100_000):
+        limited = adapter.resident_command(executable, cwd=tmp_path, prompt_file=prompt, launch=selected,
+                                           max_turns=max_turns)
+        assert Descriptor.parse(limited).max_requests == 100_000
     assert descriptor.builtin == (("read", "glob", "grep") if role is AgentType.PLANNER
                                   else ("read", "glob", "grep", "write", "edit", "bash"))
     assert descriptor.read_only is (role is AgentType.PLANNER)
@@ -261,7 +267,7 @@ def test_launch_refusals_before_writes(tmp_path, runtime, failure):
 
 
 @pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER])
-@pytest.mark.parametrize("max_turns,timeout_s,requests", [(7, 30, 7), (7, 86400, 7), (0, 0, 1000)])
+@pytest.mark.parametrize("max_turns,timeout_s,requests", [(7, 30, 7), (7, 86400, 7), (0, 0, 10000)])
 def test_hosted_run_and_consult_fork(tmp_path, runtime, role, max_turns, timeout_s, requests):
     adapter, executable = runtime
     selected = launch(role)
