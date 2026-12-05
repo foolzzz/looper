@@ -152,6 +152,11 @@ class Refused(Exception):
         self.kind = kind
 
 
+def _unlink_all(paths: list[Any]) -> None:
+    for path in paths:
+        Path(path).unlink(missing_ok=True)
+
+
 class _Owned:
     """What every resident of a task Manager does for its owner: the token's turn window and the cleanup of what a
     session holds (token, generated MCP configs, directory lock, private temporary directory)."""
@@ -176,9 +181,10 @@ class _Owned:
                 self.owner.pool.ops.revoke(self.owner.token)
                 self.owner.token = None
             # They can hold server secrets: no file outlives its session or survives a replacement.
-            for path in self.owner.mcp_files:
-                Path(path).unlink(missing_ok=True)
+            files = list(self.owner.mcp_files)
             self.owner.mcp_files.clear()
+            if files:
+                await asyncio.shield(asyncio.to_thread(_unlink_all, files))
             lock, self.owner.dir_lock = self.owner.dir_lock, None
             if lock is not None:
                 lock.release()
@@ -700,7 +706,7 @@ class TaskManagerAgent:
         """The runner's startup report must name exactly the built-in tools and the directories Looper asked for; a
         runner that reports nothing (an older one) does not pass."""
         report = self.resident.startup_report
-        roots = [os.path.realpath(reopened.work_dir)]
+        roots = [await asyncio.to_thread(os.path.realpath, reopened.work_dir)]
         if (not isinstance(report, Mapping) or list(report.get("tools") or ()) != self._expected_tools()
                 or list(report.get("roots") or ()) != roots):
             await self._refuse_runner(f"tools/roots report {report!r} does not match {self._expected_tools()} {roots}",
