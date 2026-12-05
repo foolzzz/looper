@@ -103,7 +103,9 @@ class LarkTransport(Protocol):
 
 # All protocol writes require explicit wrappers. Forward only reviewed reads/receive state, so a newly added
 # transport write cannot silently bypass the gateway even before it is added to the protocol.
-LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'react', 'send_card', 'reply_card', 'update_card'})
+# The card writes of a transport that has cards (``CliTransport``, ``BotTransport``), gated like the text writes.
+LARK_CARD_WRITE_METHODS: frozenset[str] = frozenset({'send_card', 'reply_card', 'update_card'})
+LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'react'}) | LARK_CARD_WRITE_METHODS
 _LARK_READ_ATTRIBUTES = frozenset({'download', 'events', 'names', 'available', 'consumer_started',
                                  'get_message', 'list_messages', 'list_threads', 'list_thread_messages',
                                  'chat_mode'})  # card authorization checks whether the source chat is direct
@@ -607,16 +609,19 @@ class CliTransport:
         after it died, never faster than ``CARD_RESTART_SECONDS``."""
         assert self.cards_enabled is not None
         consumer: asyncio.Task[None] | None = None
-        retry_at = 0.0
+        retry_at, unchecked = 0.0, False
         loop = asyncio.get_running_loop()
         try:
             while True:
                 try:
                     on = bool(await self.cards_enabled())
                 except Exception:
-                    logger.warning("cannot tell whether card buttons are on; the card consumer is not started",
-                                   exc_info=True)
-                    on = False
+                    # Warn once per outage, not every poll.
+                    (logger.debug if unchecked else logger.warning)(
+                        "cannot tell whether card buttons are on; the card consumer is not started", exc_info=True)
+                    unchecked, on = True, False
+                else:
+                    unchecked = False
                 if consumer is not None and consumer.done():
                     consumer = None
                     retry_at = loop.time() + self.CARD_RESTART_SECONDS

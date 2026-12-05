@@ -240,3 +240,13 @@ def test_a_press_patches_the_card_and_a_non_operator_press_changes_nothing(
         assert len(transport.patches) == 1 and len(acted) == 1  # no check, no action, no patch
 
     asyncio.run(main())
+
+
+def test_the_lark_channel_wires_the_switch_to_its_transport_and_a_stub_without_cards_stays_without(
+        tmp_path: Path) -> None:
+    adapter = LarkChannelAdapter(runtime_root=tmp_path, channel_type="lark",
+                                 allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})),
+                                 bot_open_id="ou_bot0000001")
+    assert adapter._transport.inner.cards_enabled is card_actions.enabled
+    assert adapter._cards is not None  # the CLI transport has card writes
+    assert "lark" in card_actions.BUTTON_CHANNELS and card_actions.has_buttons("lark")

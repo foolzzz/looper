@@ -262,7 +262,10 @@ def test_lark_cli_write_flags_live_only_in_the_neutralizing_commands() -> None:
         relative = path.relative_to(REPO_ROOT).as_posix()
         for function, line in cli_write_flags(path.read_text()):
             found[(relative, function)] = line
-    assert set(found) == {(CLI_WRITE_FILE, name) for name in ("send_command", "reply_command", "edit_command")}, found
+    # The card commands carry no Markdown body of their own: a card's text is neutralized where the card is built
+    # (``card_actions.lark_card``).
+    assert set(found) == {(CLI_WRITE_FILE, name) for name in (
+        "send_command", "reply_command", "edit_command", "send_card_command", "reply_card_command")}, found
 
 
 # --- The mention is validated where the Card is built ---
