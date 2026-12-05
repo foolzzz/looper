@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
@@ -89,6 +90,15 @@ def test_recovery_reruns_the_database_check_and_then_keeps_the_normal_startup_or
 
         monkeypatch.setattr(serve, "_start_degraded_listener", start_listener)
         monkeypatch.setattr(serve, "_wait_for_database", wait_for_database)
+        # The degraded handlers must be removed when the episode ends, or a later signal is swallowed by an
+        # event nobody awaits any more (the normal shutdown handlers only install once the agents have started).
+        loop = asyncio.get_running_loop()
+        added, removed = [], []
+        add_handler, remove_handler = loop.add_signal_handler, loop.remove_signal_handler
+        monkeypatch.setattr(loop, "add_signal_handler",
+                            lambda sig, callback: (added.append(sig), add_handler(sig, callback)))
+        monkeypatch.setattr(loop, "remove_signal_handler",
+                            lambda sig: (removed.append(sig), remove_handler(sig)))
         ops = OpsConfig(runtime_root=tmp_path, path=tmp_path / "ops.toml", keeper_mode=KeeperMode.ON)
 
         with pytest.raises(serve.StartupCheckFailed, match="unavailable"):
@@ -97,6 +107,8 @@ def test_recovery_reruns_the_database_check_and_then_keeps_the_normal_startup_or
         assert checks.await_count == 2  # the initial check and the post-recovery re-check, in that order
         acquire.assert_not_awaited()  # the re-check fails before the lease, exactly like a cold failed start
         assert events == ["started"]  # recovery keeps the listener; only process exit reclaims it
+        assert added == [signal.SIGINT, signal.SIGTERM]
+        assert removed == [signal.SIGINT, signal.SIGTERM]
         assert "degraded: database unreachable since" in caplog.text
         assert "recovered after" in caplog.text
 

@@ -141,6 +141,11 @@ def test_serve_recovers_from_the_degraded_start_without_a_restart(tmp_path, monk
                     "the authenticated status projection", timeout=30)
                 assert status == 200 and healthy["result"]["status"] == "running"
 
+                # The normal shutdown handlers install a few statements after this log line; let them arm so the
+                # signal runs the graceful path instead of the pre-handler default disposition.
+                _wait_until(lambda: "agent system running" in log_path.read_text(),
+                            "the full start-up to finish arming shutdown", timeout=30)
+                time.sleep(1.0)
                 process.send_signal(signal.SIGINT)
                 process.wait(timeout=40)
             finally:
