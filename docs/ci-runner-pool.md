@@ -201,9 +201,10 @@ later full run in foolzzz/looper#2139 peaked higher (data directory up to 9.6 GB
   never refused, so they can add pods on top of the cap. Measured on one run (185 tests from four files, 29 s): the job
   cgroup peak was 4.6 GB and the database container's peak 1.5 GB (its database is on the disk, not a tmpfs; it now
   has the shards' 13 GiB memory limit), about 6 GB against about 21 GB for a pull-request shard. A 40-minute review run
-  read 10.9 GB, mostly page cache of the on-disk data. The figure depends on the selected
+  read 10.9 GB as the database container cgroup's `memory.peak` (its data on disk; how much of that was reclaimable
+  page cache was not measured). The figure depends on the selected
   tests; a long DB-heavy selection was not measured. Under the cap of 6, one pool run (4 pods) leaves room for 2 review
-  pods. A third review run at the same time, or an explicit `runner=phy` dispatch, waits for a pod, and a pool job
+  pods, and for 1 between its last shard and its summary job, which holds a reserved pod then. A third review run at the same time, or an explicit `runner=phy` dispatch, waits for a pod, and a pool job
   that waits more than 5 minutes makes the route send later runs hosted. So keep at most two review runs going while
   a pull-request run is on the pool. A review pod requests the same 22 GiB as a shard although it used about 6 GB.
 - If the **node** runs out of memory (other workloads share it) the kernel's OOM killer picks a process by its score;
