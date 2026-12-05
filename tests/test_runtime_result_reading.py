@@ -67,8 +67,20 @@ def test_the_default_models_are_the_model_usage_keys_sorted(result: dict[str, An
     ("claude-opus-5-5", {"modelUsage": "abc"}, None),
 ])
 def test_spawn_reads_claude_code_results_as_before(model: str, result: dict[str, Any], why: str | None) -> None:
-    assert _refusal(result, model, CLAUDE) == why
-    assert _refusal(result, model) == why  # without an adapter, Claude Code's reading
+    assert _refusal(result, model, runtime=CLAUDE) == why
+
+
+def test_the_runtime_is_required_so_a_result_never_silently_uses_claude_code() -> None:
+    with pytest.raises(TypeError):
+        _refusal({"stop_reason": "refusal"}, "deepseek-flash")
+
+
+def test_a_claude_shaped_refusal_is_not_read_as_one_for_another_runtime() -> None:
+    # Claude Code's refusal shape must never be applied to another runtime's result. The same result is not a
+    # refusal when the run went through DSH, while Claude Code still flags it.
+    claude_shaped = {"stop_reason": "refusal"}
+    assert _refusal(claude_shaped, "deepseek-flash", runtime=DSH) is None
+    assert _refusal(claude_shaped, "claude-opus-5-5", runtime=CLAUDE) == "its model refused to answer"
 
 
 def test_dsh_refusal_is_the_error_stop_with_its_code() -> None:
@@ -98,9 +110,9 @@ def test_dsh_models_are_not_observable() -> None:
 
 
 def test_spawn_judges_a_dsh_refusal_and_does_not_check_the_model() -> None:
-    assert _refusal(_dsh_result(REFUSED), "deepseek-flash", DSH) == "its model refused to answer"
+    assert _refusal(_dsh_result(REFUSED), "deepseek-flash", runtime=DSH) == "its model refused to answer"
     # DSH names only the model it asked for; another name in modelUsage proves nothing and is not compared
-    assert _refusal(_dsh_result(model="some-other-model"), "deepseek-flash", DSH) is None
+    assert _refusal(_dsh_result(model="some-other-model"), "deepseek-flash", runtime=DSH) is None
 
 
 def test_a_dsh_rate_limit_is_classified_as_one_and_other_results_stay_unknown() -> None:

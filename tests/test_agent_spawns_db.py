@@ -396,9 +396,11 @@ def test_a_spawn_runs_one_child_with_no_tools_in_an_empty_temporary_directory_an
 def test_an_answer_is_the_models_only_when_that_model_alone_gave_it(
     model: str, answered: dict[str, Any], refusal: str | None,
 ) -> None:
+    from looper.agents.runtimes import adapter
     from looper.agents.spawn import _refusal
 
-    assert _refusal({"stop_reason": "end_turn", "modelUsage": answered}, model) == refusal
+    assert _refusal({"stop_reason": "end_turn", "modelUsage": answered}, model,
+                    runtime=adapter("claude-code")) == refusal
 
 
 @pytest.mark.parametrize(("mode", "state", "failure"), [
