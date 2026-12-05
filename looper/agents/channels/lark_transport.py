@@ -325,8 +325,6 @@ class CliTransport:
     """Send through lark-cli and consume one event subprocess per connection."""
 
     kind = LarkTransportKind.CLI
-    CARD_POLL_SECONDS = 10.0
-    CARD_RESTART_SECONDS = 10.0
 
     def __init__(self, profile: str = "", *, max_event_bytes: int = DEFAULT_MAX_EVENT_BYTES) -> None:
         self._profile = profile
@@ -334,8 +332,6 @@ class CliTransport:
         self.consumer_started = asyncio.Event()
         self._history_chat_types: dict[str, str] = {}
         self.on_thread_activity: Callable[[str, str], Awaitable[None]] | None = None
-        # Whether the card buttons are on (the channel sets it); None: no card consumer, ever.
-        self.cards_enabled: Callable[[], Awaitable[bool]] | None = None
         self._card_events_seen: dict[str, None] = {}
 
     async def _history_chat_type(self, chat_id: str) -> str:
@@ -568,83 +564,6 @@ class CliTransport:
     async def aclose(self) -> None:
         self._history_chat_types.clear()
 
-    async def events(self) -> AsyncIterator[dict[str, Any]]:
-        """The messages the bot receives and, while ``cards_enabled`` says the card buttons are on, the presses of
-        its cards (a second lark-cli subscription: lark-cli subscribes to one event per process). Without
-        ``cards_enabled`` this is the message stream alone, as it always was."""
-        if self.cards_enabled is None:
-            async for event in self._message_events():
-                yield event
-            return
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-        end = object()
-
-        async def pump_messages() -> None:
-            try:
-                async for event in self._message_events():
-                    await queue.put(event)
-            except Exception as exc:
-                await queue.put(exc)
-            else:
-                await queue.put(end)
-
-        tasks = [asyncio.create_task(pump_messages()), asyncio.create_task(self._card_supervisor(queue))]
-        try:
-            while True:
-                item = await queue.get()
-                if item is end:
-                    return
-                if isinstance(item, Exception):
-                    raise item
-                yield item
-        finally:
-            for task in tasks:
-                task.cancel()
-            for task in tasks:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-
-    async def _card_supervisor(self, queue: asyncio.Queue[Any]) -> None:
-        """Run the card-press consumer while the switch is on; stop it when the switch goes off and start it again
-        after it died, never faster than ``CARD_RESTART_SECONDS``."""
-        assert self.cards_enabled is not None
-        consumer: asyncio.Task[None] | None = None
-        retry_at, unchecked = 0.0, False
-        loop = asyncio.get_running_loop()
-        try:
-            while True:
-                try:
-                    on = bool(await self.cards_enabled())
-                except Exception:
-                    # Warn once per outage, not every poll.
-                    (logger.debug if unchecked else logger.warning)(
-                        "cannot tell whether card buttons are on; the card consumer is not started", exc_info=True)
-                    unchecked, on = True, False
-                else:
-                    unchecked = False
-                if consumer is not None and consumer.done():
-                    consumer = None
-                    retry_at = loop.time() + self.CARD_RESTART_SECONDS
-                if on and consumer is None and loop.time() >= retry_at:
-                    consumer = asyncio.create_task(self._pump_cards(queue))
-                elif not on and consumer is not None:
-                    await self._stop_task(consumer)
-                    consumer = None
-                await asyncio.sleep(self.CARD_POLL_SECONDS)
-        finally:
-            if consumer is not None:
-                await self._stop_task(consumer)
-
-    @staticmethod
-    async def _stop_task(task: asyncio.Task[None]) -> None:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await task
-
-    async def _pump_cards(self, queue: asyncio.Queue[Any]) -> None:
-        async for event in self._card_events():
-            await queue.put(event)
-
     def _card_press(self, line: str) -> dict[str, Any] | None:
         """One press as the adapter's ``_card_action`` takes it, or None for a line that is not a press of one of
         our buttons (not JSON, no ``looper`` value in ``action_value``) or one seen before (by ``event_id``)."""
@@ -668,7 +587,7 @@ class CliTransport:
                 "operator_id": str(raw.get("operator_id") or ""), "chat_id": str(raw.get("chat_id") or ""),
                 "message_id": str(raw.get("message_id") or ""), "value": value}
 
-    async def _card_events(self) -> AsyncIterator[dict[str, Any]]:
+    async def card_events(self) -> AsyncIterator[dict[str, Any]]:
         """The presses one card consumer reports, until it ends; the process is stopped whenever this ends."""
         process = await _spawn_consumer(lark_cli.card_consume_command(self._profile), lark_cli.environment())
         assert process.stdout is not None and process.stderr is not None
@@ -707,7 +626,7 @@ class CliTransport:
                 logger.warning("lark card consumer stopped (exit %s); its last output: %s",
                                process.returncode, " | ".join(stderr_tail))
 
-    async def _message_events(self) -> AsyncIterator[dict[str, Any]]:
+    async def events(self) -> AsyncIterator[dict[str, Any]]:
         """Keep stdin open until cancellation, then let lark-cli end its subscription."""
         self.consumer_started.clear()
         process = await _spawn_consumer(lark_cli.consume_command(self._profile), lark_cli.environment())

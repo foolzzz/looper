@@ -204,6 +204,10 @@ class LarkChannelAdapter(ChannelAdapter):
     """Bridge a Lark transport and the agent message bus."""
 
     _RESTART_SECONDS = 10.0
+    _CARD_POLL_SECONDS = 10.0  # how often the press consumer's supervisor reads the card switch
+    _CARD_RESTART_SECONDS = 10.0  # the pause before a dead press consumer starts again; doubles up to the cap
+    _CARD_RESTART_CAP = 300.0
+    _CARD_PRESSES = 8  # presses answered at the same time
     _catchup_retry_wait = staticmethod(asyncio.sleep)
 
     def __init__(
@@ -248,9 +252,8 @@ class LarkChannelAdapter(ChannelAdapter):
         # Cards share the gateway while retaining the bot transport's card methods.
         self._cards = CardWrites(self._transport, gateway=self._gateway, enabled=chat_settings.outbound_enabled) \
             if hasattr(self._transport, "send_card") else None
-        if getattr(self._transport, "cards_enabled", False) is None and card_actions.has_buttons(self._channel_id):
-            self._transport.cards_enabled = card_actions.enabled  # type: ignore[attr-defined]
         self._card_tasks: set[asyncio.Task[None]] = set()
+        self._card_task: asyncio.Task[None] | None = None
         self._transport = GatedLarkTransport(self._transport, self._gateway,
                                              enabled=chat_settings.outbound_enabled, outbox=self._channel_outbox)
         self._allowlist = allowlist  # open_ids
@@ -332,6 +335,10 @@ class LarkChannelAdapter(ChannelAdapter):
         self._running = True
         self._outbound_task = asyncio.create_task(self._outbound_loop())
         self._collector_task = asyncio.create_task(self._event_collector_loop())
+        if self._transport.kind is LarkTransportKind.CLI and self._cards is not None \
+                and card_actions.has_buttons(self._channel_id):
+            # Presses come over their own lark-cli subscription, supervised apart from the message stream.
+            self._card_task = asyncio.create_task(self._card_supervisor())
         if self._inbox is not None:
             self._catchup_task = asyncio.create_task(self._startup_catchup(boundary))
             self._heartbeat_task = asyncio.create_task(self._heartbeat())
@@ -354,6 +361,9 @@ class LarkChannelAdapter(ChannelAdapter):
                                       if task is self._collector_task else RECANCEL_SEC)
                 if not task.cancelled():
                     task.result()  # a loop that had failed still raises here
+        if self._card_task is not None:
+            await cancel_and_wait(self._card_task, again_after=2 * _CONSUMER_STOP_GRACE_SEC + RECANCEL_SEC)
+            self._card_task = None
         for press in tuple(self._card_tasks):
             await cancel_and_wait(press, again_after=RECANCEL_SEC)
         await self._reactions.stop()
@@ -573,8 +583,10 @@ class LarkChannelAdapter(ChannelAdapter):
 
         # lark-cli acknowledges the callback itself, with no toast or card in its answer: the card is patched instead.
         patched = getattr(self._transport, "kind", None) is LarkTransportKind.CLI
+        authorized = asyncio.Event()  # set by the press itself once every check passed (card_actions.press)
         settled = asyncio.Event()  # the card got its result: a "working" patch must not replace it
         patching = asyncio.Lock()
+        original: list[card_actions.Card] = []  # the card as sent, once "working" replaced it
 
         async def update(card: card_actions.Card) -> None:
             if message_id and cards is not None:
@@ -586,18 +598,30 @@ class LarkChannelAdapter(ChannelAdapter):
                     await cards.update(message_id, card_actions.lark_card(card))
 
         async def working() -> None:
-            card = await card_actions.pending_card(str(event.get("value") or ""), self.channel_id)
+            # Only a press that passed every check changes the card everyone sees (never one that was refused,
+            # timed out in its checks or was cancelled).
+            if not authorized.is_set():
+                return
+            card = await card_actions.pressed_card(str(event.get("value") or ""), self.channel_id)
             if message_id and cards is not None and card is not None:
                 async with patching:
-                    if not settled.is_set():
-                        await cards.update(message_id, card_actions.lark_card(card))
+                    if not settled.is_set():  # the press may have ended while this waited: nothing to show then
+                        await cards.update(message_id, card_actions.lark_card(card_actions.pending(card)))
+                        original.append(card)
+
+        async def restore() -> None:
+            # The press ended without a card to show: the card goes back as it was sent.
+            async with patching:
+                was_settled = settled.is_set()
+                settled.set()  # a "working" patch that has not gone out yet no longer will
+                if original and not was_settled and message_id and cards is not None:
+                    await cards.update(message_id, card_actions.lark_card(original[0]))
 
         answer = await card_actions.respond(card_actions.Press(self.channel_id, presser, str(event.get("value") or ""),
                                                                chat=chat, message_id=message_id, direct=direct),
-                                            update, started=started)
+                                            update, started=started,
+                                            **({"authorized": authorized, "unanswered": restore} if patched else {}))
         if patched:
-            # Only a press that passed every check reaches the action (a refusal answers within the check window,
-            # before ``respond`` gives up waiting), so only an acted-on card is ever patched here.
             try:
                 if answer.card is not None:
                     await update(answer.card)
@@ -1219,11 +1243,6 @@ class LarkChannelAdapter(ChannelAdapter):
                 try:
                     if event.get("type") == OVERSIZED_EVENT:
                         await self._handle_oversized(event)
-                    elif event.get("type") == lark_cli.CARD_EVENT:
-                        # Answered off the stream: a press may take seconds, and messages must not wait for it.
-                        task = asyncio.create_task(self._card_press(event))
-                        self._card_tasks.add(task)
-                        task.add_done_callback(self._card_tasks.discard)
                     else:
                         await self._handle_lark_event(event)
                 except Exception:
@@ -1237,6 +1256,58 @@ class LarkChannelAdapter(ChannelAdapter):
             await self._card_action(event)
         except Exception:
             logger.warning("%s: a card press failed", self.channel_id, exc_info=True)
+
+    async def _card_supervisor(self) -> None:
+        """Run the press consumer while the card buttons are on, as a task of its own beside the message consumer
+        (nothing here touches the message stream): the switch is read on this loop's schedule, the consumer stops
+        when it goes off, and one that died is started again after a pause that doubles up to a cap."""
+        consumer: asyncio.Task[None] | None = None
+        retry_at, failures, started_at, unchecked = 0.0, 0, 0.0, False
+        try:
+            while True:
+                try:
+                    on = bool(await card_actions.enabled())
+                except Exception:
+                    # Warn once per outage, not every poll.
+                    (logger.debug if unchecked else logger.warning)(
+                        "%s: cannot tell whether card buttons are on; the press consumer is not started",
+                        self.channel_id, exc_info=True)
+                    unchecked, on = True, False
+                else:
+                    unchecked = False
+                now = monotonic()
+                if consumer is not None and consumer.done():
+                    started = consumer
+                    consumer = None
+                    if not started.cancelled() and (exc := started.exception()) is not None:
+                        logger.warning("%s: the press consumer failed: %s", self.channel_id, exc)
+                    failures = 1 if now - started_at >= 6 * self._CARD_RESTART_SECONDS else min(failures + 1, 16)
+                    retry_at = now + min(self._CARD_RESTART_SECONDS * 2 ** (failures - 1), self._CARD_RESTART_CAP)
+                if on and consumer is None and now >= retry_at:
+                    started_at = now
+                    consumer = asyncio.create_task(self._consume_cards())
+                elif not on and consumer is not None:
+                    await cancel_and_wait(consumer, again_after=2 * _CONSUMER_STOP_GRACE_SEC + RECANCEL_SEC)
+                    consumer = None
+                await asyncio.sleep(self._CARD_POLL_SECONDS)
+        finally:
+            if consumer is not None:
+                await cancel_and_wait(consumer, again_after=2 * _CONSUMER_STOP_GRACE_SEC + RECANCEL_SEC)
+
+    async def _consume_cards(self) -> None:
+        """Hand each press to its own task (a press may take seconds), at most ``_CARD_PRESSES`` at a time: the
+        consumer waits for a free place, so presses queue in the pipe, not in memory."""
+        places = asyncio.Semaphore(self._CARD_PRESSES)
+        events = self._transport.inner.card_events()
+        try:
+            async for event in events:
+                await places.acquire()
+                task = asyncio.create_task(self._card_press(event))
+                self._card_tasks.add(task)
+                task.add_done_callback(self._card_tasks.discard)
+                task.add_done_callback(lambda _task: places.release())
+        finally:
+            await events.aclose()
 
     async def _handle_oversized(self, marker: dict[str, Any]) -> None:
         """An event line over the cap: fetch the message by id and hand it to the normal inbound path, so a pasted long
