@@ -613,7 +613,7 @@ jobs:
 
   agent-system-result:
     name: Agent system tests
-    needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke]
+    needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]
     if: always()
     # On the pool only when every shard ran there AND they all succeeded (the pool is then known to be alive, and the
     # check is not stuck behind a lost pool's queue even though this job runs after a cancel or a failure); hosted
@@ -630,10 +630,12 @@ jobs:
           DASHBOARD_RESULT: ${{ needs.dashboard.result }}
           WHEEL_RESULT: ${{ needs.wheel-smoke.result }}
           PARTITION_RESULT: ${{ needs.shard-partition.result }}
+          CHANGELOG_RESULT: ${{ needs.changelog-fragment.result }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
           test "$CHANGES_RESULT" = success
           test "$SHARDS_RESULT" = success
+          test "$CHANGELOG_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
           for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT"; do
             case "$result" in

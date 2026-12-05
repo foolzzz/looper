@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
@@ -176,12 +177,118 @@ def test_main_fails_without_sha_environment(monkeypatch: pytest.MonkeyPatch) -> 
     assert checker.main() == 1
 
 
+def _git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8"
+    )
+    return completed.stdout
+
+
+def _init_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.test")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "looper").mkdir()
+    (repo / "looper" / "a.py").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    return repo
+
+
+def _run_checker(repo: Path, base: str, head: str, monkeypatch: pytest.MonkeyPatch) -> int:
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("BASE_SHA", base)
+    monkeypatch.setenv("HEAD_SHA", head)
+    monkeypatch.delenv("PR_LABELS", raising=False)
+    return checker.main()
+
+
+def test_a_branch_with_a_fragment_passes_after_merging_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feature")
+    (repo / "looper" / "feature.py").write_text("feature\n", encoding="utf-8")
+    (repo / "changes").mkdir()
+    (repo / "changes" / "feature.md").write_text(FRAGMENT, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "feature with fragment")
+
+    _git(repo, "checkout", "main")
+    (repo / "looper" / "main_only.py").write_text("main only\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main moves on")
+    main_tip = _git(repo, "rev-parse", "HEAD").strip()
+
+    _git(repo, "checkout", "feature")
+    _git(repo, "merge", "main", "-m", "merge main into feature")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Positive control: the three-dot diff the check uses excludes main's own changes.
+    changed = _git(repo, "diff", "--no-renames", "--name-only", f"{main_tip}...{head}").splitlines()
+    assert "looper/main_only.py" not in changed
+    assert "looper/feature.py" in changed and "changes/feature.md" in changed
+
+    assert _run_checker(repo, main_tip, head, monkeypatch) == 0
+
+
+def test_a_branch_that_only_merges_main_needs_no_fragment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "sync")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "note.md").write_text("docs only\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "docs-only branch commit")
+
+    _git(repo, "checkout", "main")
+    (repo / "looper" / "main_only.py").write_text("main only\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main moves on")
+    main_tip = _git(repo, "rev-parse", "HEAD").strip()
+
+    _git(repo, "checkout", "sync")
+    _git(repo, "merge", "main", "-m", "merge main into sync")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+
+    changed = _git(repo, "diff", "--no-renames", "--name-only", f"{main_tip}...{head}").splitlines()
+    assert changed == ["docs/note.md"]  # main's looper/ change is not attributed to the branch
+
+    assert _run_checker(repo, main_tip, head, monkeypatch) == 0
+
+
+def test_a_real_branch_code_change_without_a_fragment_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _init_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-b", "feature")
+    (repo / "looper" / "feature.py").write_text("feature\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "feature without fragment")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+
+    assert _run_checker(repo, base, head, monkeypatch) == 1
+
+
 def test_the_workflow_runs_the_checker_on_a_hosted_runner() -> None:
     doc = yaml.safe_load((ROOT / ".github/workflows/python-tests.yml").read_text())
     job = doc["jobs"]["changelog-fragment"]
     assert str(job["runs-on"]).startswith("ubuntu-")  # never the self-hosted pool
+    assert "phy" not in str(job["runs-on"])
     step = next(item for item in job["steps"] if item.get("name") == "Check the changelog fragment")
     assert step["run"] == "python3 scripts/ci/check_changelog_fragment.py"
     assert step["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
     assert step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert "PR_LABELS" in step["env"]
+
+
+def test_the_summary_job_waits_for_the_fragment_check_and_requires_success() -> None:
+    doc = yaml.safe_load((ROOT / ".github/workflows/python-tests.yml").read_text())
+    summary = doc["jobs"]["agent-system-result"]
+    assert "changelog-fragment" in summary["needs"]
+    step = next(
+        item for item in summary["steps"] if item.get("name") == "Require shards and any enabled checks to succeed"
+    )
+    assert step["env"]["CHANGELOG_RESULT"] == "${{ needs.changelog-fragment.result }}"
+    assert 'test "$CHANGELOG_RESULT" = success' in step["run"]
+    # The aggregate only waits on the hosted check; the check itself never moves to the pool.
+    assert "phy" not in str(doc["jobs"]["changelog-fragment"]["runs-on"])
