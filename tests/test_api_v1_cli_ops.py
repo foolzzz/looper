@@ -76,7 +76,7 @@ def test_system_check_returns_live_typed_checks(tmp_path, clients, monkeypatch):
     async def run():
         async with _serving(tmp_path) as server:
             server._ops_config = settings
-            status, _, answer = await _send(server, "POST /api/v1/system/check", _bearer(CLIENT_TOKEN), "{}")
+            status, _, answer = await _send(server, "POST /api/v1/system/check", _bearer(TOKEN), "{}")
             assert status == 200
             assert answer["result"] == {"checks": [{"id": "pg_dump", "label": "pg_dump", "status": "warn",
                                                      "detail": "missing", "fix": "install pg_dump"}]}
