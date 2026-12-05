@@ -226,7 +226,11 @@ LARK_USER = "ou_requester"
 @pytest.mark.parametrize(("on", "origin"), [(False, BOT), (True, "channel-lark")])
 def test_a_gate_message_posts_as_text_while_off_or_in_a_channel_without_buttons(
         monkeypatch: pytest.MonkeyPatch, on: bool, origin: str) -> None:
+    from looper.agents import card_actions
     from looper.agents.gate_courier import GateCourier
+
+    # A channel without buttons: the lark-cli channel has them now, so it stands in for one by leaving the set.
+    monkeypatch.setattr(card_actions, "BUTTON_CHANNELS", frozenset({"lark_bot", "telegram"}))
 
     async def test(pool: Any) -> None:
         await _switch(pool, on)
