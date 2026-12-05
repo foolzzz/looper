@@ -92,3 +92,54 @@ def test_looper_edit_appears_only_in_the_edit_line():
     assert text.count(brief_module.EDIT_LINE + "\n") == 1
     assert "looper-edit" not in text.replace(brief_module.EDIT_LINE, "")
     assert "looper-edit" not in instructions(InteractionMode.ORCHESTRATED)
+
+
+def test_container_and_host_notes_not_in_brief(monkeypatch, tmp_path):
+    """The container steward's notes are for the operator: the task Manager's brief, its status tool and the
+    Planner's per-worker view carry the same bytes with them as without."""
+    from types import SimpleNamespace
+
+    from looper.agents import task_containers
+    from looper.agents.ops import task_manager as ops_task_manager
+    from looper.agents.tiers import task_manager as tier
+    from looper.db import activity, projects as db_projects, tasks
+    from tests.db_support import run_db
+
+    async def run(pool):
+        project = await db_projects.create_project(name="Example", pool=pool)
+        await tasks.create_task(task_id="task-b", requirement="Build", project_id=project["id"],
+                                work_dir=str(tmp_path), status="stopped", manager_id="manager", pool=pool)
+        category = activity.ActivityCategory.PROGRESS
+        for i in range(3):
+            await activity.insert_activity(task_id="task-b", worker="w", kind="text", category=category,
+                                           summary=f"work {i}", pool=pool)
+        before = [row["summary"] for row in await tier.brief_activity("task-b", pool=pool)]
+        before_status = await ops_task_manager._status(SimpleNamespace(task_id="task-b"))
+        before_worker = await activity.list_worker_activity("task-b", "w", pool=pool)
+        task = dict(await tasks.get_task("task-b", pool=pool))
+        opened = Reopened(ReopenMode.READ_ONLY, "synthetic/work", "branch_gone")
+        before_bytes = brief(task, recent_activity=list(reversed(before)), reopened=opened)
+
+        container = task_containers.ContainerView("id-1", "c1", "running", "p", "/x", True)
+        for text in ("Paused 1 container(s) left by this task: c1.", "Resumed 1 paused container(s): c1."):
+            await activity.insert_activity(
+                task_id="task-b", worker="looper", kind=activity.CONTAINERS_KIND, category=category, summary=text,
+                metadata={"containers": [container.id]}, pool=pool)
+        await activity.insert_activity(task_id="task-b", worker="w", kind="sandbox_denial", category=category,
+                                       summary="a denial", pool=pool)
+
+        after = [row["summary"] for row in await tier.brief_activity("task-b", pool=pool)]
+        assert after == before
+        assert brief(task, recent_activity=list(reversed(after)), reopened=opened) == before_bytes
+        status = await ops_task_manager._status(SimpleNamespace(task_id="task-b"))
+        assert [a for a in status["activity"] if "container" in a["summary"]] == []
+        assert "a denial" in "".join(a["summary"] for a in status["activity"])  # the tool's denials are unchanged
+        assert [r["summary"] for r in await activity.list_worker_activity("task-b", "w", pool=pool)] == [
+            r["summary"] for r in before_worker] + ["a denial"]  # only the denial row is new: the Planner's view
+        assert await activity.list_worker_activity("task-b", activity.CONTAINERS_KIND, pool=pool) == []
+        assert await activity.list_worker_activity("task-b", "looper", pool=pool) == []
+        # the operator still sees them
+        assert len([r for r in await activity.list_activity("task-b", pool=pool) if r["kind"] == "containers"]) == 2
+        assert before_status["activity"] and len(status["activity"]) == len(before_status["activity"]) + 1
+
+    run_db(run, monkeypatch, timeout=30)
