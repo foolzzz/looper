@@ -357,7 +357,7 @@ describe("Settings → 模型使用", () => {
 
   it("shows a use's notes (a small max_turns that is also a request limit) and nothing for a use without", async () => {
     const note = "max_turns is 30 for the planner role: on DSH it limits the model requests of one turn to 30.";
-    vi.mocked(fetchModelUses).mockResolvedValue({ uses: [
+    vi.mocked(fetchModelUses).mockResolvedValue({ operator: true, uses: [
       makeUse({ id: "planner", role: "planner", group: "task_execution", notes: [note] }),
       makeUse({ id: "worker", role: "worker", group: "task_execution" }),
     ] });
