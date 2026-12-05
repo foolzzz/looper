@@ -761,6 +761,10 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   follow-up, produce the fixed failure notice with the turn's existing blocks. Off, replies, prompts,
   command lines, record writes and channel calls retain their existing behavior. Dashboard controls and
   turn metrics await their respective UI and metrics work.
+- **Host admission** (`host_admission.py`, `engine.host_admission.mode`, default off): the operator-only v1
+  operations `host_admission.get`, `host_admission.update` and `host_admission.release` read the mode and
+  waiters, switch between `off`/`observe`/`enforce`, or release one waiting run. They are not chat settings and
+  change no model-visible content; see [Host admission for heavy work](#host-admission-for-heavy-work).
 - **Session budget** (`session_budget.py`, `tiers/manager_budget.py`, `manager.turn_budget_usd`, default off;
   assistant-layer RFC section 5.4): after handing a user or completion turn's reply to its channel, the Manager
   keeps that session's lock while it records the final main-loop context and turn cost and applies `decide`.
@@ -1693,6 +1697,10 @@ directly. It is not an isolation boundary.
   plans it anew, deleting its steps, its plan, its Planner's session and its
   step worktrees and branches first; `at_cap` continues a task that failed at
   its spend cap once the cap is raised (`POST /api/tasks/:id/continue`). A
+  task its Planner stopped at the model-request limit (`stopped`, `fail_kind`
+  `planner_request_cap`, below) is continued by the same `continue`: the
+  router hands the kind to the Planner, which continues planning in its kept
+  session instead of planning anew. A
   ready task started this way is simply planned. A new Planner drops whatever
   an earlier Planner of the task left unread on the bus (a stop's cancel that
   came during its turn would otherwise end it at once)
@@ -3135,7 +3143,11 @@ Manager tools.
   cleanup phases, with a command hash rather than command text. These changes
   affect only operators who select the opt-in DSH runtime; dashboard, channels
   and CLI continue to show the paired tool result through their existing paths.
-  An unset run request limit becomes 1,000 requests.
+  A run's request limit is its role's `max_turns` when set, else 10,000 requests; a resident session's
+  turn has the same limit, read when the turn starts. A [PLAN] turn that ends at it is continued up to
+  three times in the same session; if the planning is still at the limit, the Planner stops the task
+  (`stopped`, `fail_kind` `planner_request_cap`, one progress notice) instead of failing it, and a
+  restart (`continue`) continues the planning with new continuations.
   Spend and request caps are checked before every model request, including
   compaction, with no provider retry. Per-request token buckets use the saved
   model's effective prices (`cost_source=provider_price`); these reservations
@@ -3947,8 +3959,11 @@ cost. The task cap and "raise the cap and continue" sum the recorded costs, so
 they use the same basis. `GET /api/tasks/:id` counts the runs of each basis
 (`equivalent_runs`: a runtime's own login, `provider_price_runs`: an API key provider).
 
-**Unknown prices.** `run_usage.CostStatus` is the shared `known` / `unknown` state for model prices,
-usage, cap accounting, consults and cost metrics. The Claude Code alias table follows actual reported model ids
+**Unknown prices.** `run_usage.CostStatus` is the shared coverage state for model prices,
+usage, cap accounting, consults and cost metrics: `known` and `unknown` keep their meaning, and the cost guard
+adds `estimated` (token-priced read-side for an interrupted or failed record) and `subscription_unpriced`
+(a subscription run without a per-token price, counted outside dollars). The Claude Code alias table follows
+actual reported model ids
 (`model` and `modelUsage`), including `haiku` → `claude-haiku-5-5`. Haiku 5.5 has no authoritative token-rate
 source in this repository, so it stays unknown; the Haiku 4.5 price is not reused. Known model rates retain their
 existing sources in `runtimes/pricing.py`; provider/protocol catalog overrides still take precedence.
@@ -4355,6 +4370,47 @@ start, and they reach the provider's rate limits, the machine's processes and
 memory, and the spend at once. The knobs that bound it: a schedule's
 `max_parallel_runs` and `task_limits`, the role defaults in Settings → Roles,
 and a task's own limits.
+
+### Host admission for heavy work
+
+`engine.host_admission.mode` (`off` by default; operator-only
+`host_admission.get/update/release`, never part of chat settings) adds a
+host-level gate in front of the account slot. It only wraps heavy process
+starts — Worker and Reviewer runs, acceptance checks and wait-command checks —
+and never a Manager or Planner turn, a consult, the processor or the routing
+loop, so decisions and message draining continue while the machine cannot
+start another heavy process. The verdict is a pure function of the host's
+one-minute load per CPU, available-memory ratio, the control-plane fence and
+the number of heavy runs already admitted, evaluated per lane with separate
+background and user-task thresholds and a lower resume threshold (hysteresis).
+At most one heavy run is admitted per 15 s check interval.
+
+In `observe` mode every entry reads the signals once, counts and logs what
+enforce mode would hold, and starts immediately: nothing is ever delayed. In
+`enforce` mode eligible runs queue in memory, oldest and highest-priority lane
+first. Background and scheduled work stops waiting after 30 minutes and fails
+with the typed transient cause `host_overload`, handled by the existing failure
+flow; a user task is never failed automatically — after 10 minutes it appears
+in the operator's "needs you" summary (`host_holds`) and keeps waiting until an
+operator releases it with `host_admission.release`. A run waiting here is
+excluded from a service drain, and a stop while waiting cancels it immediately
+without leaving state behind. The gate holds no durable state, so a server
+restart starts with an empty queue.
+
+The host signals describe the machine that runs the service. When heavy work
+shares a container VM with the service's database, the VM can run out of memory
+while the host looks fine, and the default signals cannot see it. An optional,
+default-off source covers that blind spot: set the environment variable
+`LOOPER_HOST_ADMISSION_VM_CONTAINER` to the name of a running container on the
+same VM and the gate reads `MemAvailable` and `SwapFree` from inside it
+(`docker exec <name> cat /proc/meminfo`, 5 s timeout) in a background refresher: one read in flight, refreshed every 30 s, and the start path only looks at the cached value (missing or older than 60 s counts as unknown, so the first starts after boot see no reading). Low
+available memory (hold below 10%, resume above 15%; background 15%/20%) or
+nearly exhausted swap (hold below 5%, resume above 10%; background 10%/15%)
+holds with reason `vm_memory`. A failed or timed-out read is "unknown" and
+never holds, delays or fails a start by itself; in `observe` mode the
+reading is only counted and logged. Without the variable nothing is read.
+Observe mode does not register running owners, so the concurrency-limit
+reason is not counted there; calibrate that limit in `enforce` only.
 
 ### Project lessons: bounded hints with frozen task snapshots
 
@@ -6751,8 +6807,18 @@ use the same role/currency's last 30 days' P95, at least $0.50 ($0.05 for proces
 No samples uses the floor with `estimate_source=floor_no_samples`. OAuth subscription equivalents and real spend
 use separate counters. Startup and each new scheduler day rebuild history, P95 and running reservations; the
 scheduler, subscriptions and guard share `Scheduler.day_start`, with the existing server-local default.
-A completed record replaces its reservation with actual cost. Unknown costs remain unknown; these estimates are
-admission accounting, not a provider billing guarantee.
+A completed record replaces its reservation with its reported cost. A finished record whose runtime never reported
+a cost is classified read-side into one of four coverage states instead of one undifferentiated unknown flag:
+`known` (a reported cost, or a run that ended before any model call — no model and no tokens — which counts zero
+dollars and leaves the scope's status untouched); `estimated` (recorded tokens priced from the run's frozen price
+snapshot, its provider catalog first and then the built-in table; the estimated dollars count toward the scope's
+caps and nothing is written back to the record); `subscription_unpriced` (a subscription/OAuth run whose runtime
+has no per-token price, counted by runs and never in dollars — its limits are the admission reservation and
+usage-window holds, not dollar caps); and `unknown` (a genuine price gap on a priced account, whose scope's cap
+cannot be verified). A scope's status is the worst of its records, ordered known < estimated < subscription_unpriced
+< unknown, and each scope also carries the typed run counts and its `unpriced_models`. A price gap is fixed by
+setting the model's price in the provider's model catalog, after which the next rebuild prices the records from
+that catalog. These estimates are admission accounting, not a provider billing guarantee.
 
 Observe adds only internal `metadata.reservation` and `metadata.cost_guard` and server log records. It records
 would-admit/ask/deny outcomes, but never enforces, asks, sends, changes retries, adds a soft cap or changes a
@@ -7652,7 +7718,11 @@ them. Each entry has one of four classes, its reason and, where it applies, the 
 `ALLOW_OWN` — creating a task in an existing project with a requirement and a title only (a directory, Agent
 Profiles, a workflow, task configuration, a new project or any project field are refused), and a supplement, start,
 stop, restart, start over or cancel, and a user gate's reply or end, each only for a task whose `client_id` is exactly
-the caller's (a task without one, older or the operator's, is not); `ALLOW` — its own conversation (`chat/send`),
+the caller's (a task without one, older or the operator's, is not). A task creation may also carry `start` with the
+typed boolean `false`: a client's task is created ready and can never be started in the creation call, so `start:
+false` is normalized away as a no-op, exactly like not sending the field; `start: true` (only an operator's own
+direct turn creates and starts in one call) and any non-boolean `start` value stay refused, as does every other
+field not listed above; `ALLOW` — its own conversation (`chat/send`),
 its confirmation (`/api/v1/confirm`, which runs only a call the policy let through), `runtimes.probe` and
 `schedule_admin.reset_planner_session` with its schedule id only; `AWAIT_REQUEST` — the operator's change, refused
 today, which the request-and-confirm flow for clients derives from this table (`client_policy.requestable`);
@@ -11901,7 +11971,9 @@ Agent behavior is configured via the `role_configs` table (Settings → Roles); 
 and so are the [concurrency limits](#concurrency-limits):
 
 - **system_prompt**: The role prompt: what this kind of agent is responsible for
-- **max_turns**: Maximum conversation turns (0 = unlimited)
+- **max_turns**: On Claude Code, the agent turns of one run (`--max-turns`; 0 = unlimited). On the DSH,
+  Pi and API runtimes, the model requests of one turn or one-shot run (0 = the default 10,000; at most
+  100,000)
 - **timeout_seconds**: Execution timeout. For workers it limits one Claude
   run's total time (default 86400, 0 = no limit). Workers read
   `timeout_seconds` and `max_turns` for every run, so an edit applies to the

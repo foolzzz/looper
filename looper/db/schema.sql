@@ -1279,6 +1279,7 @@ CREATE TABLE IF NOT EXISTS llm_records (
         (failure_class IS NOT NULL AND failure_cause IS NOT NULL AND
         (failure_class, failure_cause) IN (('quota', 'usage_limit'), ('quota', 'rate_limit'),
             ('transient', 'connection_failed'), ('transient', 'provider_overloaded'), ('transient', 'start_timeout'),
+            ('transient', 'host_overload'),
             ('environment', 'runtime_missing'), ('environment', 'login'), ('environment', 'tls'),
             ('environment', 'profile'), ('judgment', 'timeout'), ('judgment', 'context'), ('judgment', 'budget'),
             ('judgment', 'report'), ('judgment', 'unknown'))))
