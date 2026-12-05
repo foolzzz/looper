@@ -28,7 +28,7 @@ from ..message import (
     MessageType,
     channel_address,
 )
-from .base import ChannelAdapter, DeliveryReceipt
+from .base import ChannelAdapter, DeliveryReceipt, settle_delivered
 from .proactive import record_delivery, store_envelope_body
 
 logger = logging.getLogger(__name__)
@@ -323,10 +323,14 @@ class WebChannelAdapter(ChannelAdapter):
     async def _outbound_loop(self) -> None:
         assert self._bus is not None
         try:
-            async for envelope in self._bus.subscribe(self.channel_id):
+            # settle=False: a message is marked delivered only after it was handed to the SSE stream, not when
+            # the loop is cancelled mid-body, so a stop never replays an answer after a restart.
+            async for envelope in self._bus.subscribe(self.channel_id, settle=False):
                 if not self._running:
                     break
                 await self.deliver(envelope)
+                # A stop landing here must not cancel the journal mark: the write finishes before the task ends.
+                await settle_delivered(self._bus, envelope)
         except asyncio.CancelledError:
             pass
 
