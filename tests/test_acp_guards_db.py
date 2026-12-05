@@ -276,7 +276,9 @@ def test_launch_refusals_record_reason_and_never_spawn(monkeypatch, tmp_path, re
     current = replace(snapshot, enabled=False) if reason == "disabled" else replace(
         snapshot, model="different-model") if reason == "pairing" else snapshot
     monkeypatch.setattr(settings, "read", AsyncMock(return_value=current))
-    monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(None, None)))
+    obs_config = (worker.vault.check_config({"backend": "obs-srv", "obs_srv_root": "codex-mem", "obs_srv_url": "http://127.0.0.1:8080",
+                                             "obs_srv_token": "t" * 8}) if reason == "overlap" else None)
+    monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(obs_config, None)))
     if reason == "unavailable":
         monkeypatch.setattr(acp_policy, "_preflight", lambda _: False)
     spawn = AsyncMock(side_effect=AssertionError("a refused agent must not spawn"))
@@ -296,6 +298,8 @@ def test_launch_refusals_record_reason_and_never_spawn(monkeypatch, tmp_path, re
     assert record["reason"] == expected
     if reason == "disabled":
         assert "acp_reviewer.enabled" in record["detail"]
+    # A refused launch under obs-srv still says there was no vault directory to protect.
+    assert ("vault_protection" in record) is (reason == "overlap")
     assert subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"]) == b""
 
 
