@@ -2246,6 +2246,11 @@ class WorkerPool:
             from .. import network_pause_settings
             if (await network_pause_settings.load()).enabled and recorder.network_unavailable():
                 self._engine_runs[worker_id] = {'network_unavailable': {'endpoint': recorder.network_endpoint()}}
+                # The cut-off run's tools may have acted already: type it for the re-dispatch's recovery hint.
+                with contextlib.suppress(Exception):
+                    if await worker_interruption.enabled():
+                        await recorder.annotate(
+                            {"interruption_reason": worker_interruption.InterruptionReason.NETWORK_FAILURE.value})
             if await failures.typing_mode() is failures.FailureTyping.ACT:
                 signal = recorder.execution_signal()
                 if signal is not None:
@@ -2352,7 +2357,7 @@ class WorkerPool:
             if type(attempt_id := payload.get("attempt_id")) is int and await worker_interruption.enabled():
                 previous = await db_step_attempts.previous_worker_run(
                     attempt_id, parent_task_id, payload.get("task_id") or "")
-                if previous is not None and previous["status"] == db_llm_records.RecordStatus.INTERRUPTED:
+                if previous is not None and worker_interruption.interrupted(previous):
                     line = worker_interruption.instruction(worker_interruption.reason_for(previous))
                     opening, separator, rest = prompt.partition("\n")
                     prompt = opening + "\n" + line + separator + rest
