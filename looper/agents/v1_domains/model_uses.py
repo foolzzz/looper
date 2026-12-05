@@ -19,6 +19,8 @@ _SUMMARY = "List every place Looper calls a model, the Agent Profile that applie
 _DESCRIPTION = (
     _SUMMARY
     + " Read only: it does not change a profile or a setting."
+    + " operator is true only when the caller holds the operator identity, so a dashboard can lock write"
+    + " controls on load instead of waiting for a 403; an API client reads the same list."
     + " problem is null when every evaluated check passes, and null does not mean a launch will succeed."
     + " Evaluated checks, each the function the launch calls: profile_problem;"
     + " api_key_missing (whether an API-key provider has a stored key; the value is not read);"
@@ -121,7 +123,8 @@ RESULTS: dict = {}
 OPERATIONS = (
     Operation(
         "model_uses.list", "POST", "/api/v1/model_uses/list", _SUMMARY, _DESCRIPTION,
-        _object({}, closed=True), _object({"uses": _array(_USE)}, closed=True),
+        _object({}, closed=True),
+        _object({"uses": _array(_USE), "operator": _BOOL}, ["uses", "operator"], closed=True),
         risk="read", level=ActionLevel.INSIDE,
     ),
     Operation(
@@ -152,7 +155,10 @@ async def impact(server, operation, arguments, principal, headers):
 
 async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "model_uses.list":
-        return await list_uses()
+        body = await list_uses()
+        # The dashboard locks its write controls on load; the same list stays readable for an API client.
+        body["operator"] = principal.kind == "operator"
+        return body
     _require_operator(operation, arguments, principal)
     if operation.operation_id == "model_uses.set":
         await refuse_client_selection(principal, operation.operation_id, profile_id=arguments["profile_id"])
