@@ -10718,7 +10718,7 @@ files and historical rows stay.
 Deployment settings are the ops file, `<runtime root>/ops/server.toml`
 (`looper/ops_config.py`). `--config` on `looper serve`, `doctor`, `config init-ops` and `service install` names
 another file. The keys are `[database] url`, `[server]` `host`, `port`,
-`public_url`, `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
+`public_url`, `allowed_hosts` (file only; more Host names that may reach a non-loopback bind), `trusted_proxy` (file only, default false; true when a reverse proxy on this machine appends `X-Forwarded-For`, so sign-in limits count its clients), `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
 `pg_dump`, `command` (an argv array; `{dbname}` and `{user}` are filled
 in), `verify_command` (an argv array that lists the dump read on stdin like
 `pg_restore --list`) and `messages` (`"off"` by default, omitted from the file;

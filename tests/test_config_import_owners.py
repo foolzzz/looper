@@ -21,56 +21,53 @@ def preview(monkeypatch):
     monkeypatch.setattr(config_imports, "_run", AsyncMock(return_value=config_transfer.Plan()))
 
 
-def test_pending_import_limit_is_per_caller(tmp_path, clients, preview):
+def test_pending_import_limit_applies_to_the_operator_and_a_client_cannot_stage(tmp_path, clients, preview):
     async def run():
         async with _serving(tmp_path, listen=True) as server:
             server._client_ops = ClientOps(Platform(bus=MessageBus(runtime_root=tmp_path),
                                                    task_router=server._task_router, runtime_root=tmp_path))
             for _ in range(config_imports.PENDING_MAX):
                 status, _, answer = await _send(server, "POST /api/v1/config/import_preview",
-                                               _bearer(CLIENT_TOKEN), json.dumps({"document": DOCUMENT}))
+                                               _bearer(TOKEN), json.dumps({"document": DOCUMENT}))
                 assert status == 200, answer
             status, _, answer = await _send(server, "POST /api/v1/config/import_preview",
-                                           _bearer(CLIENT_TOKEN), json.dumps({"document": DOCUMENT}))
-            assert status == 409 and answer["error"]["code"] == "conflict"
-            status, _, answer = await _send(server, "POST /api/v1/config/import_preview",
                                            _bearer(TOKEN), json.dumps({"document": DOCUMENT}))
-            assert status == 200, answer
-            status, _, answer = await _send(server, "POST /api/v1/config/import_upload", _bearer(TOKEN),
-                                           json.dumps(DOCUMENT))
-            assert status == 200, answer
+            assert status == 409 and answer["error"]["code"] == "conflict"
+            # A client is refused outright (not told the operator's queue is full), on both routes.
+            for route, body in (("import_preview", {"document": DOCUMENT}), ("import_upload", DOCUMENT)):
+                status, _, answer = await _send(server, f"POST /api/v1/config/{route}", _bearer(CLIENT_TOKEN),
+                                               json.dumps(body))
+                assert status == 403 and answer["error"]["code"] == "forbidden", answer
 
     asyncio.run(asyncio.wait_for(run(), timeout=10))
 
 
-@pytest.mark.parametrize("token", [CLIENT_TOKEN, TOKEN])
-def test_v1_import_cancel_checks_owner_and_releases_capacity(tmp_path, monkeypatch, clients, preview, token):
+def test_v1_import_cancel_releases_capacity_and_a_client_cannot_cancel(tmp_path, monkeypatch, clients, preview):
     monkeypatch.setattr(config_imports, "PENDING_MAX", 1)
 
     async def run():
         async with _serving(tmp_path, listen=True) as server:
             server._client_ops = ClientOps(Platform(bus=MessageBus(runtime_root=tmp_path),
                                                    task_router=server._task_router, runtime_root=tmp_path))
-            status, _, answer = await _send(server, "POST /api/v1/config/import_preview", _bearer(token),
+            status, _, answer = await _send(server, "POST /api/v1/config/import_preview", _bearer(TOKEN),
                                            json.dumps({"document": DOCUMENT}))
             assert status == 200, answer
             import_id = answer["result"]["import_id"]
             path = tmp_path / config_imports.DIRNAME / f"{import_id}.json"
-            other = TOKEN if token == CLIENT_TOKEN else CLIENT_TOKEN
-            status, _, answer = await _send(server, "POST /api/v1/config/import_cancel", _bearer(other),
+            status, _, answer = await _send(server, "POST /api/v1/config/import_cancel", _bearer(CLIENT_TOKEN),
                                            json.dumps({"import_id": import_id}))
-            assert status == 404 and answer["error"]["code"] == "not_found"
+            assert status == 403 and answer["error"]["code"] == "forbidden"
             assert path.exists()
             status, _, _ = await _send(server, f"DELETE /api/config/imports/{import_id}", _bearer(TOKEN))
             assert status == 404 and path.exists()
-            status, _, answer = await _send(server, "POST /api/v1/config/import_cancel", _bearer(token),
+            status, _, answer = await _send(server, "POST /api/v1/config/import_cancel", _bearer(TOKEN),
                                            json.dumps({"import_id": import_id}))
             assert status == 200 and answer["result"] == {"deleted": import_id}
             assert not path.exists()
-            status, _, _ = await _send(server, "POST /api/v1/config/import_cancel", _bearer(token),
+            status, _, _ = await _send(server, "POST /api/v1/config/import_cancel", _bearer(TOKEN),
                                        json.dumps({"import_id": import_id}))
             assert status == 404
-            status, _, answer = await _send(server, "POST /api/v1/config/import_preview", _bearer(token),
+            status, _, answer = await _send(server, "POST /api/v1/config/import_preview", _bearer(TOKEN),
                                            json.dumps({"document": DOCUMENT}))
             assert status == 200, answer
 
