@@ -9405,7 +9405,7 @@ return) and deletes rows undone, or missing, for 30 days; a source that cannot b
 
 #### The Manager's acknowledgement tools
 
-`looper_attention_ack` (actions `preview`, `acknowledge`, `reject`) and `looper_attention_undo` are the default
+`looper_attention_list` (read-only), `looper_attention_ack` (actions `preview`, `acknowledge`, `reject`) and `looper_attention_undo` are the default
 Manager's, behind their own switch `attention.manager_ack.enabled` (operator only: `attention.manager_ack_get` /
 `attention.manager_ack_update`, default off, and in effect only while `attention.enabled` is on). Off, the tool list
 and the system prompt are byte-identical to before. They are `RestrictedTool(Audience.OPERATOR)` mounted in
@@ -9418,8 +9418,19 @@ same refusal of gates, confirmations, spend holds and failure holds with the ope
 rules), undo through `attention_acks.undo`, and `reject` (intents only) through `attention_acks.reject_intents`, that
 is `intents.reject`. The tool description says the difference in one line: acknowledging stops the reminders and the
 intent stays pending until it expires; rejecting closes it and the same request is not proposed again for 30 days.
-`preview` lists what a kinds filter holds (key, kind, title; at most 20) and changes nothing; the model acts on that
-list with keys or with kinds and `expect_count`.
+`looper_attention_list` is how the model reads the list: per kind the pending count and up to 20 items (id, a one-line
+summary, since when), changing nothing, with the same availability as the other two (the operator's own direct chat
+and console turns; never a group, an API client or another person's chat, pinned by tests). The list
+gives every item its kind's fixed label and its id, never a title: a title (a schedule's name, which an API client or a
+group-level task Manager can change; an intent's text; a reminder's text) can come from someone other than the
+operator, so the list holds no such text and does not mark the turn. A preview of ids shows titles and marks the turn
+as holding outside content (every kind). Every acknowledge or reject that covers at least one item, of any kind and in
+any turn, marked or not, shows the confirmation page: a title can reach the model by a read that marks nothing (a
+schedule tool's own list, an earlier turn), so there is no list-to-act path that skips it, and the page says the titles
+may have been written or changed by others. `preview` needs a non-empty
+`keys` list (ids from the list) and shows what exactly those items are (key, kind, title; at most 20), changes nothing,
+and without ids is refused with an error that names the list tool; the model acts with keys or with kinds and
+`expect_count` (the count the list gave).
 
 A turn that holds outside content (`Call.outside`: leads the turn's search found, a session that found leads,
 another person's message, a session mark that cannot be read) does not run an acknowledge or a reject: the tool
