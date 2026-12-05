@@ -41,6 +41,8 @@ start:
 - Stage explicit paths only, never `git add .`, and do not commit a generated
   `uv.lock`. Split commits by what a reviewer checks: behavior, docs,
   validation or cleanup.
+- Add a changelog fragment under `changes/` instead of editing
+  `CHANGELOG.md`; see `changes/README.md`.
 - Changes reach `main` only through a pull request. The description has
   Goal, Changes and Validation sections. It lists behavior changes
   explicitly, and contains no private context.
