@@ -17,6 +17,7 @@ export function RegistryList({
   form,
   children,
   defaultAdding = false,
+  addDisabled,
 }: {
   title: string;
   hint: React.ReactNode;
@@ -25,6 +26,8 @@ export function RegistryList({
   children: React.ReactNode;
   /** Open the add form at once (a link to it: #settings/providers/new). */
   defaultAdding?: boolean;
+  /** When set, the add button is disabled and this reason is shown on hover and to screen readers. */
+  addDisabled?: string;
 }) {
   const id = useId();
   const [adding, setAdding] = useState(defaultAdding);
@@ -34,7 +37,9 @@ export function RegistryList({
         <h3 id={`${id}-title`} className="text-sm font-semibold">{title}</h3>
         {/* A phone has no room for the hint between the title and the button: it takes the line under them. */}
         <p className="min-w-0 flex-1 text-[11px] text-muted-foreground max-sm:order-last max-sm:basis-full">{hint}</p>
-        <Button type="button" size="sm" variant="outline" onClick={() => setAdding(!adding)} aria-expanded={adding} className="ml-auto">
+        <Button type="button" size="sm" variant="outline" onClick={() => setAdding(!adding)} aria-expanded={adding}
+                disabled={!!addDisabled} title={addDisabled}
+                aria-label={addDisabled ? `${addLabel}: ${addDisabled}` : undefined} className="ml-auto">
           <Plus className="h-3.5 w-3.5" /> {addLabel}
         </Button>
       </div>

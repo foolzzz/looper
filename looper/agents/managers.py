@@ -17,12 +17,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..db import managers as db_managers
-from . import admission, card_actions, chat_settings, completion_events, intent_cards, ledger_cards
+from . import (
+    admission, card_actions, chat_settings, completion_events, intent_cards, ledger_cards,
+    manager_limit_alerts, manager_limit_settings,
+)
 from .channels.chat_routing import boundary_log
 from .channels.lark_quote import ReadQuote
 from .bus import MessageBus
 from .drain import DrainState
-from .managers_api import DEFAULT_MANAGER_ID, MAX_ENABLED_MANAGERS, ManagerDefinition
+from .managers_api import DEFAULT_MANAGER_ID, ManagerDefinition
 from .message import MANAGER_ADDRESS, MessageEnvelope, MessageType, manager_address
 from .ops.service import ManagerOps, Platform, scope_for
 from .supervisor import RECANCEL_SEC, AgentSupervisor, cancel_tasks
@@ -162,8 +165,8 @@ class ManagerFleet:
         self._ops.pop(manager_id, None)
 
     async def load(self) -> None:
-        """Build the default Manager and every enabled scenario Manager (at most MAX_ENABLED_MANAGERS) and register
-        them; the default one is built even when the definitions cannot be read."""
+        """Build the default Manager and every enabled scenario Manager (at most the operator's enabled limit) and
+        register them; the default one is built even when the definitions cannot be read."""
         try:
             rows = await db_managers.list_managers()
         except Exception:
@@ -177,12 +180,17 @@ class ManagerFleet:
         ledger_cards.install()
         self._supervisor.register(self._build(default))
         await self._restore(default.id)
+        limit = await manager_limit_settings.get_limit()
         for row in rows:
             if row["id"] == DEFAULT_MANAGER_ID or not row.get("enabled"):
                 continue
-            if len(self._agents) >= MAX_ENABLED_MANAGERS:
-                logger.error("Manager %s not started: at most %d Managers run at once", row["id"],
-                             MAX_ENABLED_MANAGERS)
+            if len(self._agents) >= limit:
+                logger.error("Manager %s not started: at most %d Managers run at once", row["id"], limit)
+                # The skip stays visible and the same retry path as a sync apply starts it once a place frees.
+                manager_limit_alerts.mark_skipped(row["id"], limit)
+                self._failed(row["id"],
+                             RuntimeError(f"Manager {row['id']} not started: at most {limit} Managers run at once"),
+                             attempt=1)
                 continue
             self._supervisor.register(self._build(ManagerDefinition.from_row(row), await self._template_keys(row["id"])))
             await self._restore(row["id"])
@@ -411,16 +419,20 @@ class ManagerFleet:
         if manager_id == DEFAULT_MANAGER_ID:
             return  # always on
         if not enabled:
+            manager_limit_alerts.clear(manager_id)
             if running:
                 await self._retire(manager_id)
         elif not running:
-            if len(self._agents) >= MAX_ENABLED_MANAGERS:
-                # Raising keeps the sync pending and the retry going: a Manager retiring meanwhile frees a place.
-                raise RuntimeError(f"Manager {manager_id} not started: at most {MAX_ENABLED_MANAGERS} Managers "
-                                   "run at once")
+            limit = await manager_limit_settings.get_limit()
+            if len(self._agents) >= limit:
+                # The skip stays visible; raising keeps the sync pending and the retry going, so a Manager
+                # retiring meanwhile frees a place and the retry starts this one.
+                manager_limit_alerts.mark_skipped(manager_id, limit)
+                raise RuntimeError(f"Manager {manager_id} not started: at most {limit} Managers run at once")
             agent = self._build(ManagerDefinition.from_row(row), await self._read_template_keys(manager_id))
             await self._restore(manager_id)
             await self._supervisor.start_agent(agent)
+            manager_limit_alerts.clear(manager_id)
         else:
             # Running and still enabled: the definition (tools, task scope, task policy, templates) may have changed.
             agent = self._agents[manager_id]

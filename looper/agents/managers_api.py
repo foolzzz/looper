@@ -20,13 +20,15 @@ import asyncpg
 from ..db import connection as db_connection, llm_records as db_llm_records, managers as db_managers, projects as db_projects
 from ..db import role_templates as db_role_templates
 from ..db.tasks import TaskFilter
-from . import projects, task_templates
+from . import manager_limit_settings, projects, task_templates
 from .profile_registry import RegistryError, check_selection
 from .projects import HTTP_400, HTTP_404, HTTP_409, RequestError
 
 logger = logging.getLogger(__name__)
 
-MAX_ENABLED_MANAGERS = 8  # includes the default Manager
+# The built-in fallback when the operator setting has no row; includes the default Manager. Every check reads the
+# effective limit through manager_limit_settings.get_limit(), never this constant directly.
+MAX_ENABLED_MANAGERS = manager_limit_settings.DEFAULT_LIMIT
 DEFAULT_MANAGER_ID = "manager"
 MANAGER_KEY_PATTERN = r"^[a-z][a-z0-9-]{1,30}$"
 MANAGER_FIELDS = ("key", "name", "description", "system_prompt", "profile_id", "tools", "task_scope", "task_policy",
@@ -328,14 +330,14 @@ async def managers_view(extra: Callable[[str], Mapping[str, Any]] | None = None)
         if extra is not None:
             view["state"] = extra(row["id"])
         views.append(view)
-    return {"managers": views, "max_enabled": MAX_ENABLED_MANAGERS}
+    return {"managers": views, "max_enabled": await manager_limit_settings.get_limit()}
 
 
 # --- Managers ---
 
 
-def _too_many() -> RequestError:
-    return _refuse(f"at most {MAX_ENABLED_MANAGERS} Managers can be enabled at once: disable one first", HTTP_409)
+def _too_many(limit: int) -> RequestError:
+    return _refuse(f"at most {limit} Managers can be enabled at once: disable one first", HTTP_409)
 
 
 async def create_manager(data: Mapping[str, Any]) -> dict[str, Any]:
@@ -363,8 +365,9 @@ async def create_manager(data: Mapping[str, Any]) -> dict[str, Any]:
             if scope is TaskScope.PROJECTS:
                 await _lock_scope_projects(ids, conn=conn)
             await db_managers.lock_managers(conn)
-            if values["enabled"] and await db_managers.count_enabled(conn=conn) >= MAX_ENABLED_MANAGERS:
-                raise _too_many()
+            limit = await manager_limit_settings.get_limit(conn)
+            if values["enabled"] and await db_managers.count_enabled(conn=conn) >= limit:
+                raise _too_many(limit)
             await db_managers.insert_manager({"id": manager_id, **values}, conn=conn)
             if scope is TaskScope.PROJECTS:
                 await _check_scope_templates(manager_id, ids, conn=conn)
@@ -446,8 +449,9 @@ async def update_manager(manager_id: str, data: Mapping[str, Any], *,
             values = dict(checked)
             scope, ids = final_scope(current, values)
             if values.get("enabled") is True and not current["enabled"]:
-                if await db_managers.count_enabled(conn=conn) >= MAX_ENABLED_MANAGERS:
-                    raise _too_many()
+                limit = await manager_limit_settings.get_limit(conn)
+                if await db_managers.count_enabled(conn=conn) >= limit:
+                    raise _too_many(limit)
             if await db_managers.update_manager(manager_id, values, conn=conn,
                                                 only_if_changed="scope_project_ids" in values) is None:
                 raise _refuse(f"no Manager {manager_id!r}", HTTP_404)

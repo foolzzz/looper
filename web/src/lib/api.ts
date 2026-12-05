@@ -790,6 +790,19 @@ export async function updateManagerMetricsSettings(body: { enabled: boolean | nu
   return result;
 }
 
+/** Operator-only cap on how many Managers can be enabled at once; an unset row keeps the built-in default. */
+export interface ManagerLimitSettings {
+  limit: number;
+  source: "built-in" | "setting";
+  built_in: number;
+}
+
+export async function fetchManagerLimitSettings(): Promise<ManagerLimitSettings> {
+  const result = await callV1<ManagerLimitSettings>("/api/v1/manager_limit_settings/get", {});
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
 /** Operator-only shared outbound gateway controls; separate from chat settings. */
 export interface OutboundGatewaySettings {
   outbound_enabled: boolean;

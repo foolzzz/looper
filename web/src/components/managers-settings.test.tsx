@@ -11,6 +11,7 @@ import { MANAGER_EXAMPLE } from "@/lib/manager-example";
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/api")>()),
   fetchManagers: vi.fn(),
+  fetchManagerLimitSettings: vi.fn(),
   createManager: vi.fn(),
   updateManager: vi.fn(),
   confirmManagerUpdate: vi.fn(),
@@ -76,6 +77,7 @@ describe("Managers settings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     m.fetchManagers.mockResolvedValue([DEFAULT]);
+    m.fetchManagerLimitSettings.mockResolvedValue({ limit: 8, source: "built-in", built_in: 8 });
     m.createManager.mockResolvedValue({ manager: manager() });
     m.updateManager.mockResolvedValue({ manager: manager() });
     container = document.createElement("div");
@@ -340,5 +342,51 @@ describe("Managers settings", () => {
     // happy-dom's URL cannot build a file: URL, so the path is relative to web/, where vitest runs.
     const file = "../docs/examples/manager-github-pr-review.json";
     expect(MANAGER_EXAMPLE).toEqual(JSON.parse(fs.readFileSync(file, "utf8")));
+  });
+
+  it("shows the enabled count against the limit and keeps adding available below it", async () => {
+    await render();
+    expect(container.textContent).toContain("Enabled 1 / 8");
+    expect((button("Add Manager") as HTMLButtonElement).disabled).toBe(false);
+    expect((button("New from example") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("disables add and the enable switch at the limit while an enabled Manager stays switchable", async () => {
+    m.fetchManagerLimitSettings.mockResolvedValue({ limit: 2, source: "setting", built_in: 8 });
+    m.fetchManagers.mockResolvedValue([
+      DEFAULT,
+      manager({ id: "manager-on", name: "On" }),
+      manager({ id: "manager-off", name: "Off", enabled: false }),
+    ]);
+    await render();
+    expect(container.textContent).toContain("Enabled 2 / 2");
+    const reason = "Enabled 2 of 2: disable a Manager or raise the limit before enabling another.";
+    const add = button("Add Manager") as HTMLButtonElement;
+    const example = button("New from example") as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    expect(add.title).toBe(reason);
+    expect(example.disabled).toBe(true);
+    expect(example.title).toBe(reason);
+
+    // A Manager that is off cannot be switched on while the cap is reached.
+    await click(find('[aria-label="Edit Manager Off"]'));
+    const blockedSwitch = find<HTMLButtonElement>('[role="switch"]');
+    expect(blockedSwitch.disabled).toBe(true);
+    expect(blockedSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(container.textContent).toContain(reason);
+
+    // An already-enabled Manager keeps its switch so the operator can always free a place.
+    await click(button("Cancel"));
+    await click(find('[aria-label="Edit Manager On"]'));
+    const enabledSwitch = find<HTMLButtonElement>('[role="switch"]');
+    expect(enabledSwitch.disabled).toBe(false);
+    expect(enabledSwitch.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("does not block the list or adding when the limit cannot be read", async () => {
+    m.fetchManagerLimitSettings.mockRejectedValue(new Error("settings unavailable"));
+    await render();
+    expect(container.textContent).not.toContain("/");
+    expect((button("Add Manager") as HTMLButtonElement).disabled).toBe(false);
   });
 });

@@ -20,6 +20,7 @@ import {
   createManager,
   deleteManager,
   deleteManagerTemplate,
+  fetchManagerLimitSettings,
   fetchManagers,
   fetchProjects,
   fetchRoleTemplates,
@@ -102,11 +103,14 @@ function ManagerForm({
   initial,
   reload,
   onDone,
+  enableBlocked,
 }: {
   manager: ManagerInfo | null;
   initial?: ManagerDraft;
   reload: Reload;
   onDone: () => void;
+  /** Why a Manager that is not already enabled cannot be switched on at the enabled limit; undefined when allowed. */
+  enableBlocked?: string;
 }) {
   const id = useId();
   const { registry } = useRegistry();
@@ -124,6 +128,10 @@ function ManagerForm({
   }, []);
   const action = useAction();
   const fixed = manager?.builtin ?? false;
+  // A Manager that is not already enabled cannot be switched on while the enabled limit is reached; the backend
+  // would refuse it. An already-enabled Manager keeps its switch so the operator can always disable one.
+  const enableBlockedNow = !!enableBlocked && !(manager?.enabled ?? false);
+  const enabled = enableBlockedNow ? false : draft.enabled;
   const set = (patch: Partial<ManagerDraft>) => {
     draftRevision.current += 1;
     setConfirmation(null);
@@ -138,7 +146,7 @@ function ManagerForm({
     const revision = draftRevision.current;
     const name = draft.name.trim();
     const description = draft.description.trim();
-    if (manager && !draft.enabled && manager.enabled && manager.state.running
+    if (manager && !enabled && manager.enabled && manager.state.running
         && !confirm("Disabling stops this Manager now, also a reply under way.")) return;
     let keyRejected = false;
     let awaitingConfirmation = false;
@@ -155,7 +163,7 @@ function ManagerForm({
         }
         if (!manager) {
           const { key, scope_project_ids, ...rest } = draft;
-          await createManager({ key: key.trim(), ...rest,
+          await createManager({ key: key.trim(), ...rest, enabled,
             ...(draft.task_scope === "projects" ? { scope_project_ids } : {}),
             name, description, idle_timeout_seconds: idleTimeout });
         } else if (fixed) {
@@ -175,7 +183,7 @@ function ManagerForm({
           }
           if (draft.task_policy !== manager.task_policy) changes.task_policy = draft.task_policy;
           if (idleTimeout !== manager.idle_timeout_seconds) changes.idle_timeout_seconds = idleTimeout;
-          if (draft.enabled !== manager.enabled) changes.enabled = draft.enabled;
+          if (enabled !== manager.enabled) changes.enabled = enabled;
           await updateManager(manager.id, changes);
         }
       } catch (err) {
@@ -184,8 +192,8 @@ function ManagerForm({
           if (revision === draftRevision.current) setConfirmation(err.confirmation);
           return;
         }
-        // The Switch returns to off when the enabled limit refused it.
-        if (draft.enabled && /enabled/i.test(errorText(err))) set({ enabled: false });
+        // The Switch returns to off when the enabled limit refused it (also covers a count changed since render).
+        if (enabled && /enabled/i.test(errorText(err))) set({ enabled: false });
         if (!manager && /deleted manager/i.test(errorText(err))) {
           setKeyError(errorText(err));
           keyRejected = true;
@@ -316,9 +324,13 @@ function ManagerForm({
               </p>
             </div>
           </div>
-          <label className="flex items-center gap-2 text-sm">
-            <Switch checked={draft.enabled} onChange={(enabled) => set({ enabled })} label="Enabled" />
+          <label className="flex flex-wrap items-center gap-2 text-sm">
+            <Switch checked={enabled} onChange={(next) => set({ enabled: next })} label="Enabled"
+                    disabled={enableBlockedNow} />
             Enabled
+            {enableBlockedNow && (
+              <span className="text-[11px] text-warning [overflow-wrap:anywhere]">{enableBlocked}</span>
+            )}
           </label>
         </>
       )}
@@ -630,9 +642,10 @@ function ProjectName({ id }: { id: string }) {
 
 // --- The list ---
 
-function ManagerRow({ manager, managers, bindings, snapshot, reload }: {
+function ManagerRow({ manager, managers, bindings, snapshot, reload, enableBlocked }: {
   manager: ManagerInfo; managers: ManagerInfo[]; bindings: Binding[];
   snapshot: Omit<ReturnType<typeof useManagerChatBindings>, "bindings">; reload: Reload;
+  enableBlocked?: string;
 }) {
   const [editing, setEditing] = useState(false);
   const action = useAction();
@@ -682,7 +695,8 @@ function ManagerRow({ manager, managers, bindings, snapshot, reload }: {
           {action.error && <p role="alert" className="text-xs text-destructive">{action.error}</p>}
           {editing && (
             <div className={EDIT_BOX}>
-              <ManagerForm manager={manager} reload={reload} onDone={() => setEditing(false)} />
+              <ManagerForm manager={manager} reload={reload} onDone={() => setEditing(false)}
+                           enableBlocked={enableBlocked} />
             </div>
           )}
           {!manager.builtin && (
@@ -718,6 +732,7 @@ function ManagerRow({ manager, managers, bindings, snapshot, reload }: {
 /** Settings → Managers: each Manager's duty, tools, task visibility and task templates. */
 export function ManagersSection() {
   const [managers, setManagers] = useState<ManagerInfo[] | null>(null);
+  const [limit, setLimit] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [example, setExample] = useState(0);
   const snapshot = useManagerChatBindings();
@@ -731,7 +746,14 @@ export function ManagersSection() {
     }).catch((err: unknown) => {
       if (version === managerVersion.current) setError(errorText(err));
     });
-    await Promise.all([definitions, refreshChats()]);
+    // The cap is read on its own so the source (built-in default vs a stored setting) stays available; a failed
+    // read must not block the list, and the backend still enforces the real limit on every write.
+    const limitRead = fetchManagerLimitSettings().then((settings) => {
+      if (version === managerVersion.current) setLimit(settings.limit);
+    }).catch(() => {
+      if (version === managerVersion.current) setLimit(null);
+    });
+    await Promise.all([definitions, limitRead, refreshChats()]);
   }, [refreshChats]);
 
   useEffect(() => {
@@ -764,6 +786,15 @@ export function ManagersSection() {
     group.push(binding);
     grouped.set(binding.manager_id, group);
   }
+  const enabledCount = managers.filter((m) => m.enabled).length;
+  // Lowering the limit never stops a running Manager, so an already-enabled Manager keeps its switch; only new
+  // enables (Add, New from example, or switching a disabled one on) are blocked at the cap.
+  const enableBlocked = limit !== null && enabledCount >= limit
+    ? `Enabled ${enabledCount} of ${limit}: disable a Manager or raise the limit before enabling another.`
+    : undefined;
+  const hint = limit === null
+    ? "Each Manager has its own prompt, tools and task visibility."
+    : `Enabled ${enabledCount} / ${limit}. Each Manager has its own prompt, tools and task visibility.`;
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -775,14 +806,16 @@ export function ManagersSection() {
       </div>
       <RegistryList
         title="Managers"
-        hint="Each Manager has its own prompt, tools and task visibility."
+        hint={hint}
         addLabel="Add Manager"
-        form={(close) => <ManagerForm manager={null} reload={load} onDone={close} />}
+        addDisabled={enableBlocked}
+        form={(close) => <ManagerForm manager={null} reload={load} onDone={close} enableBlocked={enableBlocked} />}
       >
         {managers.map((m) => <ManagerRow key={m.id} manager={m} managers={managers}
-          bindings={grouped.get(m.id) ?? []} snapshot={chatState} reload={load} />)}
+          bindings={grouped.get(m.id) ?? []} snapshot={chatState} reload={load} enableBlocked={enableBlocked} />)}
       </RegistryList>
-      <ExampleManager reload={load} key={`example-${example}`} onDone={() => setExample((n) => n + 1)} />
+      <ExampleManager reload={load} key={`example-${example}`} onDone={() => setExample((n) => n + 1)}
+                      enableBlocked={enableBlocked} />
       <ManagerCleanup />
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
     </div>
@@ -790,16 +823,20 @@ export function ManagersSection() {
 }
 
 /** "New from example": the create form filled from the GitHub example; nothing is saved until Save. */
-function ExampleManager({ reload, onDone }: { reload: Reload; onDone: () => void }) {
+function ExampleManager({ reload, onDone, enableBlocked }: {
+  reload: Reload; onDone: () => void; enableBlocked?: string;
+}) {
   const [open, setOpen] = useState(false);
   return (
     <div>
-      <Button type="button" size="sm" variant="outline" onClick={() => setOpen(!open)} aria-expanded={open}>
+      <Button type="button" size="sm" variant="outline" onClick={() => setOpen(!open)} aria-expanded={open}
+              disabled={!!enableBlocked} title={enableBlocked}>
         <Plus className="h-3.5 w-3.5" /> New from example
       </Button>
       {open && (
         <div className={EDIT_BOX}>
-          <ManagerForm manager={null} initial={exampleDraft()} reload={reload} onDone={() => { setOpen(false); onDone(); }} />
+          <ManagerForm manager={null} initial={exampleDraft()} reload={reload}
+                       onDone={() => { setOpen(false); onDone(); }} enableBlocked={enableBlocked} />
         </div>
       )}
     </div>

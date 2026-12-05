@@ -2446,7 +2446,7 @@ class _Importer:
     async def managers(self, entries: Sequence[Any]) -> None:
         """Validate the complete graph before writing any Manager, then merge by immutable identity."""
         from ..db import managers as db_managers, projects as db_projects
-        from . import managers_api
+        from . import manager_limit_settings, managers_api
         from .projects import RequestError
 
         checked: dict[str, dict[str, Any]] = {}
@@ -2625,8 +2625,9 @@ class _Importer:
                       for identity, row in self.target.managers.items() if row["deleted_at"] is None)
         enabled += sum(bool(v.get("enabled", True)) for identity, v in checked.items()
                        if identity not in self.target.managers)
-        if enabled > managers_api.MAX_ENABLED_MANAGERS:
-            raise ConfigFileError(f"at most {managers_api.MAX_ENABLED_MANAGERS} Managers may be enabled; disable one first")
+        limit = await manager_limit_settings.get_limit(self.conn)
+        if enabled > limit:
+            raise ConfigFileError(f"at most {limit} Managers may be enabled; disable one first")
         # Disables precede enables so the maximum is respected throughout, too.
         for identity, values in sorted(checked.items(), key=lambda pair: (bool(pair[1].get("enabled", True)), pair[0])):
             row = self.target.managers.get(identity)

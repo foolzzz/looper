@@ -34,6 +34,7 @@ const TITLES: Record<AttentionKind, string> = {
   cost: "花费等你决定",
   vault_commits: "知识库提交受阻",
   task_manager_refs: "任务管家改了别的分支或标签",
+  manager_limit: "达到启用上限的管家没有运行",
 };
 
 /** What to do about a section, said once under its heading. */
@@ -48,6 +49,7 @@ const HOW: Partial<Record<AttentionKind, string>> = {
   reminders: "在聊天里回复「取消提醒 #编号」移除此项；重新安排时取消旧提醒，再设置新提醒。最多展示 7 天。",
   vault_commits: "提交与工作区已保留。先处理知识库里的未提交改动，再检查并合入保留分支；不会自动覆盖你的改动。",
   task_manager_refs: "先在任务页的对话里看每个分支或标签的恢复命令，处理完后点「标为已处理」；Looper 不会自动恢复。",
+  manager_limit: "在管家设置里停用一个管家，或提高启用上限；腾出位置后，未运行的管家会自动启动。",
 };
 
 /** Kinds `attention.ack` accepts. The rest keep their own action and never show 「知道了」. */
@@ -135,6 +137,8 @@ function details(kind: AttentionKind, item: AttentionItem): { line: string; badg
           Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).join("、")), badges: [] };
       return { line: parts(context, `${count(facts.count)} 个分支或标签被改`,
         Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).slice(0, 5).join("、")), badges: [] };
+    case "manager_limit":
+      return { line: parts(context, `已达上限 ${count(facts.limit)}`), badges: [] };
   }
 }
 

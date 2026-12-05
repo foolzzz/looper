@@ -31,6 +31,7 @@ NOT_ACKABLE = {
     "cost": "decide the spend hold (cost_holds.decide)",
     "failure_holds": "release or stop the held task (tasks.hold_release, or stop the task)",
     "task_manager_refs": "mark the report handled (tasks.task_manager_ref_report_resolve)",
+    "manager_limit": "raise the enabled Manager limit or disable a Manager (manager_limit_settings.update)",
     "host_holds": "release the held heavy run (host_admission.release)",
 }
 _PREFIX_KIND = {"gate": "gates", "confirmation": "confirmations", "cost": "cost", "failure": "failure_holds",

@@ -59,7 +59,7 @@
 | 「同时在线」 | 满足 | 不满足：所有场景排一个队 | 满足 |
 | 迁移 | 已有的管家就是 id 为 `manager` 的默认定义，所有新列默认 `manager` | 同 A | 要拆数据，渠道和定时任务归属难定 |
 
-**推荐 A。** 它是唯一同时满足「同时在线」「各自的会话和花费」「通用管家不变」的方案，而且每个实例内部的代码路径（Stop v2 的令牌、会话切换、交接）一行不改，只是从一个变成几个。资源上加两道限制：同时启用的管家最多 `MAX_ENABLED_MANAGERS = 8` 个（含默认管家，API 拒绝第 9 个）；进程仍是首条消息才启动。闲置自动停进程记入待办（第 17 节）。
+**推荐 A。** 它是唯一同时满足「同时在线」「各自的会话和花费」「通用管家不变」的方案，而且每个实例内部的代码路径（Stop v2 的令牌、会话切换、交接）一行不改，只是从一个变成几个。资源上加两道限制：同时启用的管家数有一个操作者可配置的上限（系统设置 `manager.limit.enabled_max`，整数 1–32，内置默认 8，含默认管家；没有这行设置时就是 8，API 拒绝超过上限的启用）；进程仍是首条消息才启动。闲置自动停进程记入待办（第 17 节）。
 
 ## 4. 决定一览
 
@@ -220,7 +220,7 @@ CREATE TABLE IF NOT EXISTS chat_threads (
 | `supervisor` | 每个实例 `register`；新增 `start_agent`、`stop_agent`。`stop_agent(id)`：先摘掉它的条目（健康检查不再看它），**取消并等待**条目上排着的 `entry.restarting`（否则旧的恢复任务会按同一个 id 再起一个实例），再 `agent.stop()`。`start_agent` 起不来时照 `start_all` 的做法进入 `_schedule_restart`。`AGENT_LIFECYCLE` 仍发给默认管家（它只记日志） |
 | 停用时的消息 | `ManagerAgent.stop()` 今天只结算活的令牌，不清总线队列，也不碰正在处理的那条：`bus.subscribe` 在消费者处理完、取下一条时才把上一条记为已投递（`bus.py:186-192`），`stop()` 在 `_handle` 中途取消了循环，那条就一直是未投递，停用→启用→重启服务后会被重放、可能再执行一次操作。**正在处理的那条必须在取消之前记下：** 取消会跑 `_handle_user_message` 的 `finally`（`token.settle` → `TurnRegistry.drop` 把令牌移出登记表），循环里记「正在处理」的变量也在 `finally` 里清掉，取消之后再采集就什么都拿不到。所以 `stop()` 第一步（`cancel_and_wait` 之前）记下 `stopped_in_flight`：正在处理的信封（`_handling`）和所有活令牌的信封，之后才取消、结算令牌、停进程。停用（`ManagerFleet._retire`）随后：① `ManagerFleet` 先把它标成不在运行（TaskRouter 的 `manager_running` 从此答 False，新的汇报直接发给默认管家），再 `supervisor.stop_agent`；② 处理 `stopped_in_flight`：用户消息先发一条 `outcome=stopped` 的最终回复（页面的聊天流等的就是它，只 settle 不会结束流），再 `bus.settle(id)`；任务汇报（`GOAL_STATUS`、`TASK_ACCEPTED`、`WORK_RESULT`）**转交**默认管家（下面）；③ `bus.take_queue(id)`（取出、**不**记为已投递）：用户消息答一句「这个管家已停用，这条消息没有处理」（经它来源渠道的回复路径，web 聊天里显示为回复）后 settle；任务汇报转交；其他（`AGENT_LIFECYCLE`）直接 settle。**转交** = 以默认管家为目标重新 `publish` 一份（新的 `message_id`，同样的类型、payload、correlation、metadata，metadata 加 `handed_over_from`），发布进 journal 之后才 settle 原消息：任务结束后 TaskRouter 不会再发汇报（`tiers/task.py:484-486` 已 teardown），最后的 `GOAL_STATUS` 和其中的结束通知（`notice`）丢了就永远丢了；两步之间崩溃只会在重启后再转交一次（至多重复一条进度，不会丢）。正在处理的汇报可能已转发了一半，同样转交（宁可重复，不丢结束通知）。停服务时的 `stop()` 不 settle、不转交，重启后的重放和今天一样。重启服务时 journal 重放给停用或已删管家的消息按 ③ 同样处理 |
 | 改动生效 | 定义和模板的每次写入都在同一事务里 `revision = revision + 1`，提交后调 `ManagerFleet.apply(id)`（起、停实例，换 `OpsScope`，第 7 节）。`apply` 失败（读库失败、实例起不来）不撤销写入：`ManagerFleet` 记下 `sync_error` 并按 2、5、15、30、60 秒（之后每 60 秒）重试，直到成功或被下一次 `apply` 取代；`GET /api/managers` 的 `state.sync` 为 `pending` 并带原因，Settings 显示「改动未生效，正在重试」。重试期间旧授权**不**生效：`ManagerOps` 每次调用先比对数据库的 `revision`（第 7 节）。运行中的管家每轮开始时（`_load_db_config`）读到自己已停用或已删，就不跑这一轮、答「这个管家已停用」并再触发一次 `apply` |
-| 启用数上限 | **每个**新建和**每个**带 `enabled: true` 的更新（不论事务外读到它是否已启用）都在一个事务里：先 `SELECT … FROM managers WHERE id = 'manager' FOR NO KEY UPDATE`（默认行做所有启用的串行锁），更新时再 `SELECT … WHERE id = $1 FOR UPDATE` 重读目标行（已删：404；同时进行的停用要么已提交、要么等这个事务），目标在锁内读到是停用的才数 `enabled AND deleted_at IS NULL`，满 8 个答 409，否则写。只凭事务外读到「已启用」就跳过锁不行：那之后别的请求可以停用它、启用另一个填满 8 个，再无锁地把它写回启用，成了 9 个。`ManagerFleet` 启动时的上限只是兜底（直接改库的情况） |
+| 启用数上限 | 上限是操作者可配置的系统设置（整数 1–32，内置默认 8，每次检查当场读取，改完无需重启）。**每个**新建和**每个**带 `enabled: true` 的更新（不论事务外读到它是否已启用）都在一个事务里：先 `SELECT … FROM managers WHERE id = 'manager' FOR NO KEY UPDATE`（默认行做所有启用的串行锁），更新时再 `SELECT … WHERE id = $1 FOR UPDATE` 重读目标行（已删：404；同时进行的停用要么已提交、要么等这个事务），目标在锁内读到是停用的才数 `enabled AND deleted_at IS NULL`，达到当时的上限就答 409，否则写。只凭事务外读到「已启用」就跳过锁不行：那之后别的请求可以停用它、启用另一个把上限填满，再无锁地把它写回启用，就超出了上限。把上限调到低于当前启用数不会停掉在跑的管家，只是拒绝新的启用。`ManagerFleet` 启动时的上限只是兜底（直接改库的情况），被挡住没启动的管家会在 needs-you 里给一条提示，腾出位置后由重试自动启动 |
 | 概览 | `overview` 的 `agents.manager` 保留（默认管家），新增 `agents.managers` 列表 |
 | `chat_targets` | 列出所有启用的管家（默认管家在前），`{"kind": "manager", "id": "<agent id>"}`；`resolve_chat_target` 认 `id`，不认识的和已删除的答 400，停用的答 409 |
 | DSH 运行时 | `runtimes/dsh.py:955` 给 `role == "manager"` 的是模块常量 `MANAGER_TOOLS`；改成这个管家的 `ManagerOps` 的工具（D5） |
@@ -455,7 +455,7 @@ as for any task. When no template fits, say so[ and do not create a task].
 
 | 风险 | 缓解 |
 |---|---|
-| 资源：每个管家一个常驻进程（Claude Code 几百 MB 内存） | 首条消息才起；启用上限 8；闲置自动停记入待办；停用立即停 |
+| 资源：每个管家一个常驻进程（Claude Code 几百 MB 内存） | 首条消息才起；启用数有可配置上限（默认 8）；闲置自动停记入待办；停用立即停 |
 | 花费：每个管家各自重建缓存 | 各自独立计量（第 13 节），Settings 显示今天的花费；Profile 可单独选便宜的 |
 | 跨管家泄漏 | 各自的令牌、绑定文件、待确认操作、会话行；续接简报、会话列表按 `chat_threads` 筛，删除是软删除、线程归属不变；`Ready tasks`、`Open gates`、`/gates` 按 `manager_id` 筛；`task_scope = own` 的管家的读写和任务派生的读数限于自己的任务（代码强制；场景管家默认 `own`，设成 `all` 是操作者的明确选择），工作区冲突里别的管家的任务匿名；聊天页丢弃切换前的迟到响应，并清空上一个管家已加载的列表和会话；机器人所属的管家建了不改（阶段 2）。默认管家（`all`）看全部，这是它的职责 |
 | 授权变了、旧确认仍在 | 授权状态（工具和任务范围）是一个 `OpsScope` 值、一次换掉；确认时按当时的 scope 重查，不再允许就不执行；同步失败时按 `revision` 当场重建或拒绝，不沿用旧的 |
