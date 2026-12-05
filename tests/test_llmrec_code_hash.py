@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import Counter
+import os
 from pathlib import Path
 import threading
 import time
@@ -59,6 +60,33 @@ def test_startup_and_repeated_health_checks_read_code_once_per_process(tmp_path,
     assert reads == Counter({path: 1 for path in files})
 
 
+def loop_tick_attempts(env=None):
+    """Attempts for the loop-tick measurement: 1 unless the self-hosted pool sets LOOPER_TEST_LOOP_TICK_ATTEMPTS.
+
+    The pool shards share CPUs between workers, so one scheduling stall of the event loop (measured 0.40 s and 0.74 s
+    against the 0.25 s bound) can fail a run that passes alone and on hosted runners. A code read that really blocks
+    the loop stalls it for the whole 0.5 s read in every attempt, so a retry cannot hide that regression.
+    """
+    raw = (os.environ if env is None else env).get('LOOPER_TEST_LOOP_TICK_ATTEMPTS')
+    if raw is None:
+        return 1
+    # Strict: a set but invalid or out-of-range value is a CI configuration error, never a silent default.
+    if not raw.isdigit() or not 1 <= int(raw) <= 3:
+        raise ValueError(f'LOOPER_TEST_LOOP_TICK_ATTEMPTS must be 1, 2 or 3, got {raw!r}')
+    return int(raw)
+
+
+@pytest.mark.parametrize('raw, expected', [(None, 1), ('1', 1), ('2', 2), ('3', 3)])
+def test_loop_tick_attempts_parsing(raw, expected):
+    assert loop_tick_attempts({} if raw is None else {'LOOPER_TEST_LOOP_TICK_ATTEMPTS': raw}) == expected
+
+
+@pytest.mark.parametrize('raw', ['', 'x', '0', '-2', '4', '9', ' 2', '2.0'])
+def test_loop_tick_attempts_refuses_invalid_values(raw):
+    with pytest.raises(ValueError, match='LOOPER_TEST_LOOP_TICK_ATTEMPTS'):
+        loop_tick_attempts({'LOOPER_TEST_LOOP_TICK_ATTEMPTS': raw})
+
+
 def test_slow_code_reads_leave_loop_ticking_during_startup_and_health(tmp_path, monkeypatch, healthy_proxy):
     # A blocked loop shows a gap as long as one read (.5 s); .25 s is that bound at half. Scaling the read and the
     # allowed gap together keeps the ratio, so a slower runner's scheduling jitter is not mistaken for a stall.
@@ -94,10 +122,18 @@ def test_slow_code_reads_leave_loop_ticking_during_startup_and_health(tmp_path, 
             done.set()
             await task
         assert len(ticks) >= 5
-        assert max(b - a for a, b in zip(ticks, ticks[1:])) < .25 * scale
-        assert read_threads and threading.get_ident() not in read_threads
+        return max(b - a for a, b in zip(ticks, ticks[1:]))
 
-    asyncio.run(asyncio.wait_for(run(), 30 * scale))
+    attempts = loop_tick_attempts()
+    for attempt in range(1, attempts + 1):
+        # Each attempt must read the code again, or the retry would measure nothing.
+        monkeypatch.setattr(control, '_code_hash', None, raising=False)
+        gap = asyncio.run(asyncio.wait_for(run(), 30 * scale))
+        if gap < .25 * scale:
+            break
+        print(f'loop tick gap {gap:.3f}s >= {.25 * scale:.3f}s on attempt {attempt}/{attempts}')
+    assert gap < .25 * scale
+    assert read_threads and threading.get_ident() not in read_threads
 
 
 def test_different_proxy_hash_is_outdated_and_replaced(tmp_path, monkeypatch, healthy_proxy):

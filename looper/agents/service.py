@@ -901,6 +901,14 @@ def _describe(state: State) -> str:
     return f"{text}, last exit {state.last_exit}" if state.last_exit and state.last_exit != "(never exited)" else text
 
 
+def _refuse_exposed(ops: OpsConfig | None) -> None:
+    """Refuse, before anything stops, a start that ``looper serve`` would refuse for its bind address and password."""
+    from . import exposure
+
+    if ops is not None and (verdict := exposure.preflight(ops)).kind is exposure.Kind.REFUSE:
+        raise ServiceError(f"{verdict.message} The installed service was not stopped or changed.")
+
+
 def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int | None = None,
             extra_env: Sequence[str] = (), timeout: float = DEFAULT_TIMEOUT_SECONDS) -> str:
     """Write the unit for ``ops``, reload it and wait until it serves. Keep an installed unit's explicit port
@@ -914,12 +922,14 @@ def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int
                      if source.origin is ops_config.Origin.ENVIRONMENT]:
         raise ServiceError(f"{', '.join(transient)} still comes from the environment, which the unit does not carry; "
                            f"set these settings in {ops.path} before installing (the existing service is unchanged)")
+    _refuse_exposed(ops)
     if port is None:
         port, _, _ = mgr.unit_settings(explicit_port=True)
     runtime_root = _absolute_root(host, ops.runtime_root)
     spec = build_spec(host, label=label, port=port, runtime_root=runtime_root, config=ops.path, extra_env=extra_env)
     runtime_root.mkdir(mode=0o700, parents=True, exist_ok=True)  # private before logs/ under it (operator_auth)
     spec.log_path.parent.mkdir(parents=True, exist_ok=True)
+    first_start = not os.path.lexists(operator_auth.token_path(runtime_root))
     write_private(mgr.unit_path, mgr.render(spec))
     mgr.stop()
     serving_port = port if port is not None else ops.port
@@ -943,12 +953,40 @@ def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int
         f"  serving    {_base_url(address, serving_port)} (pid {serving.pid or 'unknown'})",
         f"  {probe_report}",
     ]
+    lines += _sign_in_lines(host, runtime_root, first_start)
     lines += [f"  not copied {', '.join(dropped)}: install no longer copies every LOOPER_*, ANTHROPIC_* and LARK_* "
               "variable; add --env NAME for one the service needs"] if dropped else []
     lines += [f"  warning    {warning}" for warning in ops.warnings]
     if host.system == "Linux":
         lines.append("  note       to run it without a login session too: loginctl enable-linger $USER")
     return "\n".join(lines)
+
+
+def _sign_in_lines(host: Host, runtime_root: Path, first_start: bool) -> list[str]:
+    """What a new installation shows once: the dashboard sign-in that its first start generated (on a terminal only;
+    anywhere else just the command that shows it), and a client file for ``loopercli`` made from the same root."""
+    from .. import loopercli
+
+    lines: list[str] = []
+    if first_start:
+        try:
+            credentials = operator_auth.read_credentials(runtime_root)
+        except (operator_auth.OperatorTokenError, OSError):
+            credentials = None
+        if credentials is not None and sys.stdout.isatty():
+            lines += ["  sign-in    shown once; the dashboard password is kept in "
+                      f"{runtime_root / operator_auth.CREDENTIALS_FILE} (mode 0600) until you change it with "
+                      "looper auth set-password, which deletes it; looper auth show-password shows it again",
+                      f"             user      {credentials.user}", f"             password  {credentials.password}"]
+        elif credentials is not None:
+            lines.append("  sign-in    a dashboard user name and password were generated; run looper auth "
+                         "show-password in a terminal to read them")
+    client_path = loopercli.client_file(None, host.environ)
+    try:
+        lines.append(f"  loopercli  {loopercli.login_local(runtime_root, client_path)}")
+    except (loopercli.CliError, OSError) as exc:
+        lines.append(f"  loopercli  not set up ({exc}); run loopercli login --local when the service is up")
+    return lines
 
 
 def restart(host: Host, *, label: str = DEFAULT_LABEL, timeout: float = DEFAULT_TIMEOUT_SECONDS,
@@ -963,6 +1001,7 @@ def restart(host: Host, *, label: str = DEFAULT_LABEL, timeout: float = DEFAULT_
     if port is None:
         raise ServiceError(f"{mgr.unit_path} names no --port; run `looper service install` again")
     ops = mgr.ops()
+    _refuse_exposed(ops)
     address = _connect_address(ops.host if ops else "127.0.0.1")
     before = mgr.state().pid
     mgr.stop()
@@ -1198,9 +1237,9 @@ class TargetOpsFileError(ServiceError):
 # Runs in a child interpreter started with -I against a private copy of the target's looper sources:
 # the target's own ``ops_config.read_file`` decides whether the target can start on this ops file.
 _TARGET_OPS_CHECK = r"""
-import importlib, json, sys
+import importlib, json, sys, types
 from pathlib import Path
-sources, ops_file = sys.argv[1], sys.argv[2]
+sources, ops_file, runtime_root = sys.argv[1], sys.argv[2], sys.argv[3]
 def done(**answer):
     print(json.dumps(answer))
     raise SystemExit(0)
@@ -1215,17 +1254,36 @@ read_file = getattr(module, "read_file", None)
 if not callable(read_file):
     done(status="no-read-file", message="ops_config has no read_file")
 try:
-    read_file(Path(ops_file))
+    values = read_file(Path(ops_file))
 except BaseException as exc:
     if type(exc).__name__ == "OpsConfigError":
         done(status="refused", message=str(exc))
     done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+# A target that checks who may reach it before it starts says so here, before anything is stopped.
+if not runtime_root:
+    done(status="ok", message="")
+try:
+    exposure = importlib.import_module("looper.agents.exposure")
+except ModuleNotFoundError as exc:
+    if exc.name != "looper.agents.exposure":
+        done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+    done(status="ok", message="")
+except BaseException as exc:
+    done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+try:
+    verdict = exposure.preflight(types.SimpleNamespace(host=values.get("host", "127.0.0.1"),
+                                                        public_url=values.get("public_url", ""),
+                                                        runtime_root=Path(runtime_root)))
+except BaseException as exc:
+    done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+if verdict.kind.value == "refuse":
+    done(status="exposure-refused", message=verdict.message)
 done(status="ok", message="")
 """
 
 
 def _check_target_ops_file(host: Host, source: str, *, wheel: bool, ops_path: Path | None, version: str,
-                           skip: bool = False) -> None:
+                           runtime_root: Path | None = None, skip: bool = False) -> None:
     """Refuse, before anything stops, a target whose own ops-file reader rejects the service's ops file.
 
     A rollback to a version older than the ops file (a newer section or key) would otherwise install,
@@ -1264,7 +1322,8 @@ def _check_target_ops_file(host: Host, source: str, *, wheel: bool, ops_path: Pa
             raise TargetOpsFileError(f"{cannot}: {exc}") from None
         if not (sources / "looper/ops_config.py").is_file():
             raise TargetOpsFileError(f"{cannot}: it has no looper/ops_config.py")
-        result = host.run([host.executable, "-I", "-c", _TARGET_OPS_CHECK, str(sources), str(ops_path)])
+        result = host.run([host.executable, "-I", "-c", _TARGET_OPS_CHECK, str(sources), str(ops_path),
+                           str(runtime_root or "")])
         try:
             answer = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else {}
         except (ValueError, IndexError):
@@ -1272,6 +1331,9 @@ def _check_target_ops_file(host: Host, source: str, *, wheel: bool, ops_path: Pa
         status, message = answer.get("status"), str(answer.get("message", ""))
         if status == "ok":
             return
+        if status == "exposure-refused":
+            raise TargetOpsFileError(f"the target {version} would refuse to start this server. {message} "
+                                     "The installed service was not stopped or changed.")
         if status == "refused":
             hint = ""
             found = re.search(r"unknown section \[([^\]]+)\]", message)
@@ -1810,6 +1872,7 @@ def _planned_restart(host: Host, *, label: str, timeout: float, drain_timeout: f
     if port is None or root is None or not mgr.state().running:
         raise ServiceError("cannot locate a running installed service to drain")
     ops = mgr.ops()
+    _refuse_exposed(ops)
     address = _connect_address(ops.host if ops else "127.0.0.1")
     token = operator_auth.read_token(root)
     try:
@@ -1882,6 +1945,7 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
         if port is None or root is None:
             raise ServiceError("cannot locate the service port and runtime root; install the service first")
         ops = mgr.ops()
+        _refuse_exposed(ops)
         address = _connect_address(ops.host if ops else "127.0.0.1")
         expected = looper_command(host.executable)
         try:
@@ -1919,7 +1983,7 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
                   else components.manifest_from_git(host.cwd, source))
         # Before anything is drained, stopped or installed (and in --dry-run too).
         _check_target_ops_file(host, source, wheel=wheel, ops_path=ops.path if ops else None,
-                               version=target.version, skip=skip_ops_check)
+                               version=target.version, runtime_root=root, skip=skip_ops_check)
         token = operator_auth.read_token(root)
         if not token:
             raise ServiceError("the service operator token is missing")

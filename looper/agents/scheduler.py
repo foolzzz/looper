@@ -480,7 +480,7 @@ class Scheduler:
         self._notice_retries: asyncio.Task[Any] | None = None
         self._drain = drain
         self._starting = 0
-        self._gates = 0
+        self._gates: set[asyncio.Task[Any]] = set()  # the drain's gates: a task leaves when it ends, however it ends
 
         async def no_apps() -> frozenset[str]:
             return frozenset()
@@ -494,7 +494,7 @@ class Scheduler:
         self.manager_busy: Callable[[str], bool] = lambda manager_id: False
 
     def drain_waiting(self) -> dict[str, int]:
-        return {"gates": self._gates, "starting": self._starting}
+        return {"gates": len(self._gates), "starting": self._starting}
 
     def observe_user(self, envelope: MessageEnvelope) -> None:
         self._subscriptions.observe_user(envelope)
@@ -633,12 +633,10 @@ class Scheduler:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
         if gate:
-            # Count before the task first executes: a drain can start in that scheduling gap.
-            self._gates += 1
-            task.add_done_callback(lambda _: self._gate_done())
-
-    def _gate_done(self) -> None:
-        self._gates -= 1
+            # Counted before the task first executes (a drain can start in that scheduling gap) and removed by its
+            # done-callback, which runs for a return, an exception and a cancellation, even before the first step.
+            self._gates.add(task)
+            task.add_done_callback(self._gates.discard)
 
     async def _loop(self) -> None:
         while True:
@@ -926,7 +924,9 @@ class Scheduler:
         if launched.command is not None:
             await self._start_runner(schedule, launched.command)
         if launched.subscription:
-            self._spawn(self._run_subscription(launched.run_id), gate=True)
+            # Not a drain gate: it may wait for a model slot that no drain or paused lane grants. A restart settles it
+            # (``SubscriptionRuns.settle``) without moving the cursor.
+            self._spawn(self._run_subscription(launched.run_id))
         if launched.gate is not None:
             self._spawn(self._gate(schedule["id"], launched.run_id, launched.gate, launched.fingerprint,
                                    launched.gate_enabled), gate=True)

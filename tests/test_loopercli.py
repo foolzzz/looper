@@ -161,6 +161,16 @@ def cli(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, cli
     return Run(capsys, monkeypatch, client)
 
 
+@pytest.fixture
+def operator_args(tmp_path: Path, looper: FakeLooper) -> list[str]:
+    """What configuration commands need: the operator's token (an API client's is refused), and where to send it."""
+    looper.token = "operator-config-test"  # the fake accepts the one token it is given
+    token_file = tmp_path / "operator-token"
+    token_file.write_text(looper.token + "\n")
+    token_file.chmod(0o600)
+    return ["--url", looper.url, "--operator-token-file", str(token_file)]
+
+
 def closed_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -242,10 +252,11 @@ def test_handwritten_children_and_flags_do_not_discover_openapi(
      {"document": {"format": "looper-config/v4"}}),
 ])
 def test_generated_config_children_discover_the_document_from_main(cli: Run, looper: FakeLooper,
-                                                                  action: str, flags: list[str], body: Any) -> None:
+                                                                  action: str, flags: list[str], body: Any,
+                                                                  operator_args: list[str]) -> None:
     answer = {"status": "ok", "result": {"import_id": "cfgimp-example"}}
     looper.answers.append((200, answer))
-    code, out, err = cli("config", action, "--session", "config-test", *flags, "--json")
+    code, out, err = cli("config", action, "--session", "config-test", *flags, "--json", *operator_args)
     assert code == 0 and json.loads(out) == answer and err == ""
     assert [(r[0], r[1]) for r in looper.requests] == [
         ("GET", "/api/v1/openapi.json"), ("POST", "/api/v1/config/" + action.replace("-", "_"))]
@@ -259,11 +270,12 @@ def test_generated_config_children_discover_the_document_from_main(cli: Run, loo
     (["import", "--cancel", "cfgimp-example"], "import_cancel", {"import_id": "cfgimp-example"}),
 ])
 def test_handwritten_config_commands_keep_their_parsers(cli: Run, looper: FakeLooper,
-                                                       argv: list[str], operation: str, body: Any) -> None:
+                                                       argv: list[str], operation: str, body: Any,
+                                                       operator_args: list[str]) -> None:
     document = {"format": "looper-config/v4"}
     answer = {"status": "ok", "result": {"document": document}}
     looper.answers.append((200, answer))
-    code, out, err = cli("--json", "config", *argv, stdin=json.dumps(document))
+    code, out, err = cli("--json", "config", *argv, *operator_args, stdin=json.dumps(document))
     assert code == 0 and json.loads(out) == (document if operation == "export" else answer) and err == ""
     assert [r[1] for r in looper.requests] == ["/api/v1/openapi.json", "/api/v1/config/" + operation]
     assert looper.calls()[0][3] == body

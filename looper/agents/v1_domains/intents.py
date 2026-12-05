@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 from ...db.intents import IntentRefused
 from .. import intents as service
-from .. import intent_recognition
+from .. import intent_recognition, message_parts
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..leads_model import Confidence, IntentPriority, IntentState, parse_intent_id
 from ..ops import ErrorCode, OpError
@@ -55,8 +55,11 @@ _GROUPS = _object({"enabled": _BOOL, "delivery_enabled": _BOOL, "run_max": _INT,
 _PREVIEW = _object({"group": _object({"chat_id": _STR, "name": _STR, "kind": _STR, "messages_24h": _INT,
     "estimate_usd": {**_array({"type": "number"}), "minItems": 2, "maxItems": 2}}, closed=True)}, closed=True)
 _CHAT = {"chat_id": {"type": "string", "minLength": 1}}
+PART_VIEW = _object({"part": _enum(message_parts.Part), "present": _BOOL, "reason": _enum(message_parts.Reason)},
+                    closed=True)
 _SETTINGS = _object({"enabled": _BOOL, "subscriptions": _array(_object({"schedule_id": _STR, "name": _STR,
-    "enabled": _BOOL, "project_id": _STR, "target_ok": _BOOL}, closed=True))}, closed=True)
+    "enabled": _BOOL, "project_id": _STR, "target_ok": _BOOL}, closed=True)), "parts": _array(PART_VIEW)},
+    closed=True)
 _STAT = _object({"key": _STR, "name": _STR,
     **dict.fromkeys(("recognized", "tasked", "rejected", "expired", "merged", "dropped"), _INT),
     **dict.fromkeys(("adoption_rate", "rejection_rate"), {"type": ["number", "null"]})}, closed=True)
@@ -79,7 +82,8 @@ _RECOGNITION = _object({"id": _STR, "source_id": _STR, "chat_id": _STR, "name": 
     "events_in_range": _INT, "events_read": _INT, "truncated": _nullable(_enum(("messages", "budget"))),
     "cost_usd": {"type": "number"}, "error": _NULL_STR, "created_at": _STR, "finished_at": _NULL_STR,
     "intents": _array(_RECOGNITION_INTENT)}, closed=True)
-_RECOGNITIONS = _object({"enabled": _BOOL, "recognitions": _array(_RECOGNITION)}, closed=True)
+_RECOGNITIONS = _object({"enabled": _BOOL, "daily_cap_usd": {"type": "number"},
+    "spent_24h_usd": {"type": "number"}, "recognitions": _array(_RECOGNITION)}, closed=True)
 _RECOGNITION_RANGE = {**_SOURCE_ID, **_CHAT, "since": _STR, "until": _STR}
 _RECOGNITION_PREVIEW = _object({"chat": _object({"chat_id": _STR, "name": _STR}, closed=True),
     "range_from": _STR, "range_to": _STR, "effective_from": _STR, "events": _INT,
@@ -143,8 +147,9 @@ OPERATIONS = (
         _object({"recognition": _RECOGNITION}, closed=True), required=["chat_id"], risk="write"),
     _op("intent_recognitions", "list", {**_SOURCE_ID,
         "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, _RECOGNITIONS, required=[]),
-    _op("intent_recognitions", "settings_put", {**_SOURCE_ID, "enabled": _BOOL}, _RECOGNITIONS,
-        required=["enabled"], risk="write"),
+    _op("intent_recognitions", "settings_put", {**_SOURCE_ID, "enabled": _BOOL,
+        "daily_cap_usd": {"type": "number", "minimum": 0, "maximum": 100}}, _RECOGNITIONS,
+        required=[], risk="write", at_least=("enabled", "daily_cap_usd")),
     _op("intent_group_reads", "list", _SOURCE_ID, _GROUPS, required=[]),
     _op("intent_group_reads", "preview", {**_SOURCE_ID, **_CHAT}, _PREVIEW, required=["chat_id"]),
     _op("intent_group_reads", "put", {**_SOURCE_ID, **_CHAT}, _GROUPS, required=["chat_id"], risk="write"),

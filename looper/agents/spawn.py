@@ -407,6 +407,8 @@ async def run_kept_child(handle: Any, recorder: Any, *, launch: Launch, prompt: 
     timed_out = False
     error = None
     started = False
+    if (mark_dirty := getattr(handle, "mark_dirty", None)) is not None:
+        recorder.on_persist_failure = mark_dirty  # a dropped write: the handle must not be detached past it
 
     async def consume():
         nonlocal result, started
