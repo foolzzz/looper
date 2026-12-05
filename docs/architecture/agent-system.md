@@ -3754,6 +3754,18 @@ Manager tools.
   `profile_fallback` journal entries and the ordered `{from, to, reason}` chain in
   `metadata.fallback` on the target run, including failed launches. `metadata.fallback_from`
   retains the last hop's source for compatibility. An old session's HANDOFF has no fallback metadata.
+  The operator-only switch `model_uses.cross_runtime_fallback` (`allow` by default) can
+  refuse a fallback that crosses: a different runtime type or a different provider
+  identity. A launcher change within one runtime type and one provider (native or
+  TTADK, for example) does not count as crossing, because the provider that sees the
+  run's data is the same; its start record is still written. Under `refuse`, an
+  unreadable switch or an invalid stored value also refuses, and so do launches whose
+  settings layers cannot be read (they would start the built-in default): the settings
+  store and the switch live in the same database, so an unreadable settings layer
+  usually means an unreadable switch too, and a default installation then refuses
+  these launches with `unreadable_settings_refused` instead of starting the default.
+  The records of a planner fallback and of unreadable settings have their own activity
+  kind (`profile_fallback`), which the task Manager's brief leaves out.
   Manager sessions do not follow fallback chains. Settings exposes the target;
   the same operator Profile API serves the CLI, without channel-specific settings.
   `runs.get` and `runs.list` expose `model_requested` and `model_reported`

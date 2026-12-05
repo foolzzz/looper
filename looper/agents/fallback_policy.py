@@ -131,7 +131,8 @@ def step(profile: Any) -> dict[str, str]:
 
 def crosses(left: Any, right: Any) -> bool:
     """Whether a launch moving from ``left`` to ``right`` changes the runtime type or the provider. A profile
-    whose provider cannot be resolved (an invalid model binding) counts as another provider: it fails closed."""
+    whose provider cannot be resolved (an invalid model binding) counts as another provider: it fails closed.
+    A different launcher under the same runtime type and provider does not cross: the provider is unchanged."""
     left_provider, right_provider = _provider(left), _provider(right)
     return (left.runtime.type != right.runtime.type or left_provider is None or right_provider is None
             or left_provider[0] != right_provider[0])
