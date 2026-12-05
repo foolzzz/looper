@@ -447,6 +447,8 @@
  "task_update": "inside",
  "task_container_guard.get": "inside",
  "task_container_guard.update": "inside",
+ "task_container_memory_cap.get": "inside",
+ "task_container_memory_cap.update": "inside",
  "tasks.activity": "inside",
  "tasks.activity_detail": "inside",
  "tasks.activity_stream": "inside",

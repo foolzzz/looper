@@ -1,16 +1,22 @@
-"""Containers a task clearly owns: a registry, and a steward that pauses, stops and (optionally) removes them.
+"""Containers a task clearly owns: a registry, and a steward that pauses, stops, caps and (optionally) removes them.
 
 A Worker's ``docker compose run`` client dies with the task, but the container it started lives in Docker's own
 machine, outside the agent's process tree, and keeps using CPU and memory. Behind an operator-only switch (default
 off) a stop pauses the containers the task strongly owns, a task that stays stopped has them stopped after a grace
-period, and a task that ends for good has them stopped at once. Removing them is a second, separate setting that is
-off unless the operator sets a number of days.
+period, and a task that ends for good has them stopped at once. A task that reached a terminal state has its stopped
+containers removed after a configurable number of days (seven by default; zero keeps them forever).
+
+A newly registered container also gets a default memory cap, applied through ``docker update --memory`` right after
+registration: the Docker machine's total memory minus a reserve for the live database, headroom and the limits of
+the other long-running containers, floored at 512 MiB. A project may set an explicit byte limit or disable the cap
+(``none``). When the machine's total memory cannot be read no cap is guessed: the outcome is recorded as a typed
+warning on the container's registry row.
 
 Ownership comes only from what Docker records about a container (its compose working directory and its one-off
 flag), never from a label an agent could set:
 
 * ``STRONG``: a one-off compose container whose working directory is the task's own worktree, one of its step
-  worktrees, or inside them. The only kind that is ever paused, stopped or removed.
+  worktrees, or inside them. The only kind that is ever paused, stopped, capped or removed.
 * ``WEAK``: anything else that sits in those directories or in the task's work directory (a long-lived stack, or any
   container of a task that has no worktree). Listed to the operator in the task's activity, never touched.
 * ``NONE``: everything else.
@@ -27,6 +33,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -35,6 +42,7 @@ from pathlib import Path
 
 from .. import child_env
 from ..db import activity as db_activity
+from ..db import projects as db_projects
 from ..db import system_settings
 from ..db import task_containers as db_task_containers
 from ..db import task_worktrees as db_task_worktrees
@@ -46,8 +54,13 @@ ENABLED_KEY = "task_containers.guard.enabled"
 STOP_AFTER_KEY = "task_containers.guard.stop_after_hours"
 REMOVE_AFTER_KEY = "task_containers.guard.remove_after_days"
 DEFAULT_STOP_AFTER_HOURS = 24
+DEFAULT_REMOVE_AFTER_DAYS = 7
 MAX_STOP_AFTER_HOURS = 24 * 365
 MAX_REMOVE_AFTER_DAYS = 3650
+DEFAULT_DB_RESERVE_BYTES = 2 * 1024 ** 3  # memory guaranteed to the live database
+DEFAULT_HEADROOM_BYTES = 1024 ** 3  # everything else on the machine that is not a limited container
+MIN_CAP_BYTES = 512 * 1024 ** 2
+MAX_CAP_BYTES = 2 ** 54
 DOCKER_TIMEOUT_SEC = 15.0
 EVENT_DEADLINE_SEC = 20.0  # reading the container list for one event
 POLL_SECONDS = 30.0
@@ -64,6 +77,9 @@ _SEP = "\t"
 _LIST_FORMAT = _SEP.join(("{{.ID}}", "{{.Names}}", "{{.State}}", f'{{{{.Label "{_PROJECT_LABEL}"}}}}',
                           f'{{{{.Label "{_WORKING_DIR_LABEL}"}}}}', f'{{{{.Label "{_ONEOFF_LABEL}"}}}}'))
 _DELETED_STATUS = "deleted"
+
+# A task in one of these states runs no more: only its stopped containers may be removed by the age-based cleanup.
+TERMINAL_STATUSES = frozenset(("completed", "failed", "cancelled"))
 
 
 class Ownership(StrEnum):
@@ -101,6 +117,15 @@ class Action(StrEnum):
     REMOVE = "remove"
 
 
+class LimitOutcome(StrEnum):
+    """What happened when a newly registered container was to get its memory cap; kept on the registry row."""
+
+    APPLIED = "applied"  # a ``docker update --memory`` succeeded
+    NO_CAP = "no-cap"  # the project explicitly runs the container without a cap
+    UNKNOWN_TOTAL = "unknown-total"  # the machine's total memory could not be read: nothing was guessed
+    FAILED = "failed"  # the update call failed or did not answer in time
+
+
 class DockerUnavailable(Exception):
     """The Docker daemon could not be read (no client, no daemon, a timeout or a failing listing)."""
 
@@ -130,11 +155,11 @@ class ContainerView:
 
 @dataclass(frozen=True)
 class Config:
-    """The operator's settings. ``remove_after_days`` is None (never remove) unless the operator sets it."""
+    """The operator's settings. ``remove_after_days`` 0 keeps every stopped container forever."""
 
     enabled: bool = False
     stop_after_hours: int = DEFAULT_STOP_AFTER_HOURS
-    remove_after_days: int | None = None
+    remove_after_days: int = DEFAULT_REMOVE_AFTER_DAYS
 
     def view(self) -> dict[str, object]:
         return {"enabled": self.enabled, "stop_after_hours": self.stop_after_hours,
@@ -170,17 +195,18 @@ _TABLE: dict[tuple[State | None, Event], Step] = {
 
 
 def plan(state: State | None, ownership: Ownership, event: Event, *, age_hours: float = 0.0,
-         config: Config = Config()) -> Step:
-    """What to do to one container. Only a strongly owned container is ever acted on."""
+         config: Config = Config(), task_terminal: bool = False) -> Step:
+    """What to do to one container. Only a strongly owned container is ever acted on. A stopped container is removed
+    on a tick only when its task has reached a terminal state and the age-based cleanup is enabled."""
     if ownership is not Ownership.STRONG:
         return NOTHING
     if event is Event.TICK:
         if state is State.PAUSED and age_hours >= config.stop_after_hours:
             return Step(Action.STOP, State.STOPPED)
-        if (state is State.STOPPED and config.remove_after_days is not None
+        if (state is State.STOPPED and task_terminal and config.remove_after_days > 0
                 and age_hours >= config.remove_after_days * 24):
             return Step(Action.REMOVE, State.REMOVED)
-    if event is Event.DELETED and state is State.STOPPED and config.remove_after_days is not None:
+    if event is Event.DELETED and state is State.STOPPED and config.remove_after_days > 0:
         return Step(Action.REMOVE, State.REMOVED)  # a deleted task has no grace period
     return _TABLE.get((state, event), NOTHING)
 
@@ -237,6 +263,116 @@ async def list_containers(runner: Runner) -> list[ContainerView]:
     return _parse(result.stdout)
 
 
+# --- memory: the machine total, the other containers' limits and the default cap --------------------------------
+
+# A size Docker prints either as raw bytes or, on older daemons, in a human-readable form ("7.7GiB", "512MB").
+_SIZE_UNITS = {
+    "": 1, "b": 1,
+    "k": 1024, "kb": 1024, "ki": 1024, "kib": 1024,
+    "m": 1024 ** 2, "mb": 1024 ** 2, "mi": 1024 ** 2, "mib": 1024 ** 2,
+    "g": 1024 ** 3, "gb": 1024 ** 3, "gi": 1024 ** 3, "gib": 1024 ** 3,
+    "t": 1024 ** 4, "tb": 1024 ** 4, "ti": 1024 ** 4, "tib": 1024 ** 4,
+}
+_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-z]*)\s*$", re.IGNORECASE)
+
+
+def parse_bytes(text: str | None) -> int | None:
+    """Parse Docker's byte output (raw bytes or ``7.7GiB``); None for empty, zero or unreadable output."""
+    if text is None:
+        return None
+    match = _SIZE_RE.match(text.strip())
+    if match is None:
+        return None
+    number, unit = match.groups()
+    factor = _SIZE_UNITS.get(unit.lower())
+    if factor is None:
+        return None
+    value = int(float(number) * factor) if "." in number else int(number) * factor
+    return value or None
+
+
+async def docker_total_memory(runner: Runner) -> int | None:
+    """The Docker machine's total memory in bytes; None when it cannot be read. Never guesses."""
+    try:
+        result = await runner(["info", "--format", "{{.MemTotal}}"])
+    except (OSError, asyncio.TimeoutError) as exc:
+        raise DockerUnavailable(str(exc)) from None
+    if result.returncode != 0:
+        raise DockerUnavailable(f"docker info exited {result.returncode}")
+    return parse_bytes(result.stdout)
+
+
+async def other_limited_memory(runner: Runner, views: Sequence[ContainerView], *,
+                               exclude: str | None = None) -> int:
+    """The sum of the memory limits of the other long-running (non one-off) containers. Unlimited containers and
+    one-off task containers add nothing; only a container with a positive limit reserves memory."""
+    ids = [view.id for view in views if not view.oneoff and view.id != exclude]
+    if not ids:
+        return 0
+    try:
+        result = await runner(["inspect", *ids, "--format", "{{.HostConfig.Memory}}"])
+    except (OSError, asyncio.TimeoutError) as exc:
+        raise DockerUnavailable(str(exc)) from None
+    if result.returncode != 0:
+        raise DockerUnavailable(f"docker inspect exited {result.returncode}")
+    total = 0
+    for line in result.stdout.splitlines():
+        try:
+            limit = int(line.strip())
+        except ValueError:
+            continue
+        if limit > 0:
+            total += limit
+    return total
+
+
+def default_cap(total: int | None, other_limits: int, *, db_reserve: int = DEFAULT_DB_RESERVE_BYTES,
+                headroom: int = DEFAULT_HEADROOM_BYTES) -> int | None:
+    """The default cap: total minus the database reserve, headroom and the other limited containers, never below
+    the floor. An unreadable (or non-positive) total means no cap, never a guess."""
+    if not total or total <= 0:
+        return None
+    return max(MIN_CAP_BYTES, total - db_reserve - headroom - other_limits)
+
+
+def checked_cap(value: object) -> str | None:
+    """Validate and serialize a project's cap override: null inherits the default, ``none`` removes the cap and a
+    whole number of bytes within the allowed range is stored as a digit string."""
+    if value is None:
+        return None
+    if type(value) is str and value == "none":
+        return "none"
+    if type(value) is int and MIN_CAP_BYTES <= value <= MAX_CAP_BYTES:
+        return str(value)
+    raise ValueError(f"task_container_memory_cap must be a whole number of bytes from {MIN_CAP_BYTES} to "
+                     f"{MAX_CAP_BYTES}, the string \"none\", or null")
+
+
+async def resolve_cap(task_id: str, runner: Runner, views: Sequence[ContainerView], *,
+                      pool=None) -> tuple[int | None, LimitOutcome]:
+    """The cap for a newly registered container and why. A project override (a byte limit or ``none``) wins and
+    needs no Docker read; otherwise the cap is computed from the machine, and an unreadable total yields no cap with
+    the typed ``unknown-total`` outcome."""
+    project = await db_projects.get_task_project(task_id, pool=pool)
+    override = project.get("task_container_memory_cap") if project else None
+    if override is not None:
+        if override == "none":
+            return None, LimitOutcome.NO_CAP
+        return int(override), LimitOutcome.APPLIED
+    try:
+        total = await docker_total_memory(runner)
+        if total is None:
+            return None, LimitOutcome.UNKNOWN_TOTAL
+        other_limits = await other_limited_memory(runner, views)
+    except (DockerUnavailable, OSError, asyncio.TimeoutError):
+        logger.warning("task %s: the Docker machine's total memory could not be read", task_id, exc_info=True)
+        return None, LimitOutcome.UNKNOWN_TOTAL
+    cap = default_cap(total, other_limits)
+    if cap is None:
+        return None, LimitOutcome.UNKNOWN_TOTAL
+    return cap, LimitOutcome.APPLIED
+
+
 def _real(path: str) -> str:
     return os.path.normpath(os.path.realpath(path)) if path else ""
 
@@ -287,17 +423,23 @@ async def config(*, pool=None) -> Config:
         logger.warning("Could not read the task container settings; the guard is off", exc_info=True)
         return Config()
     return Config(enabled=stored.get(ENABLED_KEY) == "true",
-                  stop_after_hours=_number(stored.get(STOP_AFTER_KEY), MAX_STOP_AFTER_HOURS)
+                  stop_after_hours=_number(stored.get(STOP_AFTER_KEY), MAX_STOP_AFTER_HOURS, minimum=1)
                   or DEFAULT_STOP_AFTER_HOURS,
-                  remove_after_days=_number(stored.get(REMOVE_AFTER_KEY), MAX_REMOVE_AFTER_DAYS))
+                  remove_after_days=_days(stored.get(REMOVE_AFTER_KEY)))
 
 
-def _number(stored: str | None, most: int) -> int | None:
+def _number(stored: str | None, most: int, *, minimum: int) -> int | None:
     try:
         value = int(stored) if stored is not None else None
     except ValueError:
         return None
-    return value if value is not None and 1 <= value <= most else None
+    return value if value is not None and minimum <= value <= most else None
+
+
+def _days(stored: str | None) -> int:
+    """The cleanup age in days; 0 disables it. Garbage falls back to the seven-day default."""
+    value = _number(stored, MAX_REMOVE_AFTER_DAYS, minimum=0)
+    return DEFAULT_REMOVE_AFTER_DAYS if value is None else value
 
 
 async def enabled(*, pool=None) -> bool:
@@ -318,12 +460,12 @@ def checked(values: Mapping[str, object]) -> dict[str, str | None]:
         if value is not None and type(value) is not bool:
             raise ValueError("enabled must be true, false or null")
         rows[ENABLED_KEY] = None if value is None else str(value).lower()
-    for name, key, most in (("stop_after_hours", STOP_AFTER_KEY, MAX_STOP_AFTER_HOURS),
-                            ("remove_after_days", REMOVE_AFTER_KEY, MAX_REMOVE_AFTER_DAYS)):
+    for name, key, most, minimum in (("stop_after_hours", STOP_AFTER_KEY, MAX_STOP_AFTER_HOURS, 1),
+                                     ("remove_after_days", REMOVE_AFTER_KEY, MAX_REMOVE_AFTER_DAYS, 0)):
         if name in values:
             value = values[name]
-            if value is not None and (type(value) is not int or not 1 <= value <= most):
-                raise ValueError(f"{name} must be a whole number from 1 to {most}, or null")
+            if value is not None and (type(value) is not int or not minimum <= value <= most):
+                raise ValueError(f"{name} must be a whole number from {minimum} to {most}, or null")
             rows[key] = None if value is None else str(value)
     return rows
 
@@ -341,16 +483,12 @@ class Outcome:
     resumed: list[ContainerView] = field(default_factory=list)
     stopped: list[ContainerView] = field(default_factory=list)
     removed: list[ContainerView] = field(default_factory=list)
+    capped: list[tuple[ContainerView, int]] = field(default_factory=list)
+    cap_warnings: list[tuple[ContainerView, LimitOutcome]] = field(default_factory=list)
     failed: list[tuple[Action, ContainerView]] = field(default_factory=list)
     weak: list[ContainerView] = field(default_factory=list)
     unknown: list[tuple[Action, ContainerView]] = field(default_factory=list)  # the call went out, no answer in time
     unavailable: bool = False
-
-
-# A hook the next change fills in: called once for a strongly owned container the first time the registry sees it;
-# returns a short outcome word the registry keeps. None (the default) means no limit is ever applied.
-LimitHook = Callable[[ContainerView], Awaitable[str | None]]
-limit_hook: LimitHook | None = None
 
 
 def _names(views: Sequence[ContainerView]) -> str:
@@ -377,6 +515,15 @@ async def _notes(task_id: str, event: Event, out: Outcome) -> None:
     if out.removed:
         await _note(task_id, f"Removed {len(out.removed)} stopped container(s) of this task: {_names(out.removed)}.",
                     out.removed)
+    for view, cap in out.capped:
+        await _note(task_id, f"Applied a memory cap of {cap} bytes to container {view.name}.", [view])
+    for view, outcome in out.cap_warnings:
+        if outcome is LimitOutcome.UNKNOWN_TOTAL:
+            await _note(task_id, f"Container {view.name} runs without a memory cap because the Docker machine's "
+                                 "total memory could not be read. No value was guessed.", [view])
+        elif outcome is LimitOutcome.FAILED:
+            await _note(task_id, f"Could not apply the memory cap to container {view.name}. It keeps running "
+                                 "without the cap.", [view])
     for action, views in _by_action(out.failed):
         await _note(task_id, f"Could not {action.value} {len(views)} container(s) of this task: {_names(views)}. "
                              "The next pass tries again.", views)
@@ -412,7 +559,7 @@ def _event_for(status: str | None) -> Event:
         return Event.RESTART
     if status == "stopped":
         return Event.STOP
-    if status in ("completed", "failed", "cancelled"):
+    if status in TERMINAL_STATUSES:
         return Event.ENDED
     return Event.TICK  # a draft or other not-yet-started task: only the grace periods apply
 
@@ -551,6 +698,7 @@ class Steward:
         events = (Event.TICK, _event_for(status)) if event is Event.TICK else (event,)
         if event is Event.TICK and status in db_tasks.ACTIVE_STATUSES:
             events = (Event.RESTART,)
+        task_terminal = status in TERMINAL_STATUSES
         out = Outcome()
         rows = {r["container_id"]: r for r in await db_task_containers.list_for_task(task_id)}
         try:
@@ -566,13 +714,14 @@ class Steward:
                 since = (row["stopped_at"] if state is State.STOPPED else row["paused_at"]) if row else None
                 step = NOTHING
                 for each in events:
-                    step = plan(state, ownership, each, age_hours=db_task_containers.age_hours(since, now), config=cfg)
+                    step = plan(state, ownership, each, age_hours=db_task_containers.age_hours(since, now),
+                                config=cfg, task_terminal=task_terminal)
                     if each is Event.SEEN and status not in db_tasks.ACTIVE_STATUSES:
                         step = NOTHING  # only the containers of a running task are registered by looking
                     if step.action is not Action.NOTHING:
                         break
-                await self._apply(task_id, view, state, step, out,
-                                  remove_too=Event.DELETED in events and cfg.remove_after_days is not None)
+                await self._apply(task_id, view, state, step, out, views,
+                                  remove_too=Event.DELETED in events and cfg.remove_after_days > 0)
             present = {view.id for view in views}
             for container_id, row in rows.items():
                 if container_id not in present and row["state"] != State.REMOVED:
@@ -586,13 +735,13 @@ class Steward:
             await self._tell(task_id, event, out)
 
     async def _apply(self, task_id: str, view: ContainerView, state: State | None, step: Step, out: Outcome,
-                     *, remove_too: bool = False) -> None:
+                     views: Sequence[ContainerView], *, remove_too: bool = False) -> None:
         action = step.action
         if action is Action.NOTHING or step.to is None:
             return
         if action is Action.REGISTER:
             await db_task_containers.register(task_id, view.id, ownership=Ownership.STRONG, state=State.RUNNING)
-            await self._limit(task_id, view)
+            await self._limit(task_id, view, views, out)
             return
         if action is Action.PAUSE:
             if view.state != "running":
@@ -646,17 +795,41 @@ class Steward:
         done.append(view)
         await db_task_containers.register(task_id, view.id, ownership=Ownership.STRONG, state=to)
 
-    async def _limit(self, task_id: str, view: ContainerView) -> None:
-        hook = limit_hook
-        if hook is None:
-            return
+    async def _limit(self, task_id: str, view: ContainerView, views: Sequence[ContainerView], out: Outcome) -> None:
+        """The cap seam: run once, right after a container's first registration. Looper never creates the container
+        (the Worker's compose client does), so ``docker update --memory`` here is the only place a default cap can be
+        applied. Every outcome is typed on the registry row."""
         try:
-            outcome = await hook(view)
+            cap, outcome = await resolve_cap(task_id, self.runner, views)
         except Exception:
-            logger.warning("task %s: the container limit hook failed for %s", task_id, view.name, exc_info=True)
-            outcome = "failed"
-        if outcome:
-            await db_task_containers.set_limit_outcome(task_id, view.id, outcome)
+            logger.warning("task %s: could not resolve the memory cap for container %s", task_id, view.name,
+                           exc_info=True)
+            cap, outcome = None, LimitOutcome.UNKNOWN_TOTAL
+        if outcome is LimitOutcome.APPLIED and cap is not None:
+            await self._update_memory(task_id, view, cap, out)
+            return
+        out.cap_warnings.append((view, outcome))
+        await db_task_containers.set_limit_outcome(task_id, view.id, outcome.value)
+
+    async def _update_memory(self, task_id: str, view: ContainerView, cap: int, out: Outcome) -> None:
+        argv = ["update", "--memory", str(cap), view.id]
+        try:
+            async with asyncio.timeout(call_deadline(argv)):
+                ok = (await self.runner(argv)).returncode == 0
+        except (TimeoutError, DockerTimeout):
+            logger.warning("task %s: the memory cap update for container %s did not answer in time",
+                           task_id, view.name)
+            ok = False
+        except (DockerUnavailable, OSError):
+            logger.warning("task %s: could not update the memory cap of container %s", task_id, view.name,
+                           exc_info=True)
+            ok = False
+        outcome = LimitOutcome.APPLIED if ok else LimitOutcome.FAILED
+        if ok:
+            out.capped.append((view, cap))
+        else:
+            out.cap_warnings.append((view, outcome))
+        await db_task_containers.set_limit_outcome(task_id, view.id, outcome.value)
 
 
 async def _paused_rows(task_id: str) -> list[dict]:
