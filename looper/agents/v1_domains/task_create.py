@@ -226,9 +226,9 @@ async def run(server, operation, arguments, principal, headers):
         if not task_conversations_settings.enabled():
             raise OpError(ErrorCode.CONFLICT, "work mode is off (tasks.conversations.enabled)")
         profile_id = arguments.get("task_manager_profile_id")
-        if profile_id:
-            # An early refusal, before anything is created; the decision that counts is made again under the lock.
-            await task_manager_settings.validate_task_manager_profile(profile_id)
+        # An early refusal, before anything is created (no choice: the role default must be one the task Manager
+        # can run on); a chosen profile's decision that counts is made again under the lock.
+        await task_manager_settings.validate_task_manager_profile(profile_id)
         result = await answered(projects.create_task_core(
             arguments, draft=True, task_fields={"manager_id": "manager", "client_id": principal.client_id}))
         if profile_id:
