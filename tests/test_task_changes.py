@@ -83,6 +83,9 @@ class TestDelivery:
         async def scenario(h: Harness) -> None:
             await h.start()
             await h.until(lambda: h.held)
+            # As above: stored only after the planning event's whole handling, the change is taken once, by the
+            # wake-up, and not a second time by that event's tail delivery ahead of s1's decision.
+            await h.until(lambda: not h.planner._handling_message)
             await _change(h, agent_db)
             await h.until(lambda: len(claude.turns()) == 2)  # the change turn, which fails
             await h.until(lambda: any("could not take a change" in line for line in activity(agent_db)))
