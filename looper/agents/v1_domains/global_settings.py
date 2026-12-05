@@ -173,6 +173,10 @@ async def impact(server, operation, arguments, principal, headers):
         return None
     await refuse_client_selection(principal, operation.operation_id, profile_id=arguments["values"].get("profile_id"))
     role = agent_settings.AgentType(arguments["role"]) if "role" in arguments else None
+    if role is agent_settings.AgentType.TASK_MANAGER and principal.kind != "operator":
+        # Refused before a client is asked to confirm; ``update_role`` decides again when it writes.
+        if profile_id := arguments["values"].get("profile_id"):
+            await answered(agent_settings.check_task_manager_choice(profile_id, operator=False))
     place = _Place(agent_settings.Layer.ROLE if role else agent_settings.Layer.SYSTEM, role, None)
     # Refused before a client is asked to confirm.
     await answered(env_guard.layer_data(principal.kind != "operator", arguments["values"], place.layer, role, None))
@@ -211,7 +215,7 @@ async def run(server, operation, arguments, principal, headers):
         return await answered(agent_settings.settings_view())
     if name == "agent_settings.update_system":
         return await answered(agent_settings.update_system(data))
-    result = await answered(agent_settings.update_role(arguments["role"], data))
+    result = await answered(agent_settings.update_role(arguments["role"], data, operator=principal.kind == "operator"))
     if "max_concurrency" in values:
         await server._recheck_concurrency()
     return result

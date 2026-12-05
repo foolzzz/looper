@@ -131,7 +131,8 @@ async def _result(use: ModelUse, status: str, count: int, notices: Mapping[str, 
     return {"use_id": use.id, "status": status, "affected_subscriptions": count, "use": row, **(notices or {})}
 
 
-async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal: str) -> dict[str, Any]:
+async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal: str,
+                 operator: bool) -> dict[str, Any]:
     count = 0
     if SideEffect.INVALIDATES_SUBSCRIPTIONS in use.side_effects:
         count = await affected_subscriptions(use.role, new)
@@ -139,7 +140,8 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
         return await _result(use, NEEDS_ACKNOWLEDGEMENT, count)
     before = await _role_profile_id(use.role)
     try:
-        saved = await agent_settings.update_role(use.role.value, {"profile_id": new.id if new is not None else None})
+        saved = await agent_settings.update_role(
+            use.role.value, {"profile_id": new.id if new is not None else None}, operator=operator)
     except agent_settings.SettingsError as exc:  # the profile changed or went away since the check above
         raise OpError(ErrorCode.INVALID, str(exc), details={"reason": "incompatible_profile"}) from None
     logger.info("model use %s: role profile %s -> %s, %d subscription confirmations invalidated, by %s",
@@ -161,14 +163,18 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
 
 
 async def set_use(use_id: str, profile_id: str, *, acknowledge: bool = False, principal: str = "operator",
-                  ) -> dict[str, Any]:
-    """Choose the global profile of ``use_id``; refuse a use that follows another and a profile that cannot run it."""
+                  operator: bool = False) -> dict[str, Any]:
+    """Choose the global profile of ``use_id``; refuse a use that follows another and a profile that cannot run it.
+
+    ``operator`` says the operator is choosing: only then may the task Manager's use move to a runtime without a
+    shell sandbox (``agent_settings.update_role`` decides)."""
     use = _settable(use_id)
     profile = await _check_compatible(use, profile_id)
-    return await _write(use, profile, acknowledge=acknowledge, principal=principal)
+    return await _write(use, profile, acknowledge=acknowledge, principal=principal, operator=operator)
 
 
-async def clear_use(use_id: str, *, acknowledge: bool = False, principal: str = "operator") -> dict[str, Any]:
+async def clear_use(use_id: str, *, acknowledge: bool = False, principal: str = "operator",
+                    operator: bool = False) -> dict[str, Any]:
     """Remove the role layer's choice for ``use_id``: it inherits again, or falls back to its built-in profile."""
     use = _settable(use_id)
-    return await _write(use, None, acknowledge=acknowledge, principal=principal)
+    return await _write(use, None, acknowledge=acknowledge, principal=principal, operator=operator)
