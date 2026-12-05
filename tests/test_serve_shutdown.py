@@ -224,8 +224,9 @@ def test_startup_failure_closes_the_pool_before_releasing_the_lease(monkeypatch,
     asyncio.run(run())
 
 
-def test_a_failed_database_check_runs_before_lock_acquisition(monkeypatch, tmp_path):
+def test_a_failed_database_check_enters_degraded_mode_before_lock_acquisition(monkeypatch, tmp_path, caplog):
     from unittest.mock import AsyncMock
+    from looper import db
     from looper.ops_config import KeeperMode, OpsConfig
     from looper.agents import operator_notes
 
@@ -235,10 +236,42 @@ def test_a_failed_database_check_runs_before_lock_acquisition(monkeypatch, tmp_p
         monkeypatch.setattr(serve.self_check, "check_database", AsyncMock(return_value=check))
         acquire = AsyncMock()
         monkeypatch.setattr(serve.ControlPlaneLease, "acquire", acquire)
+        init_pool = AsyncMock()
+        monkeypatch.setattr(db, "init_pool", init_pool)
+        started = []
+
+        class FakeServer:
+            listening = True
+
+            async def start(self) -> None:
+                started.append("started")
+
+            async def stop(self) -> None:
+                started.append("stopped")
+
+        captured: dict = {}
+
+        async def start_listener(**kwargs):
+            captured["state"] = kwargs["state"]
+            server = FakeServer()
+            await server.start()
+            return server
+
+        async def wait_for_database(dsn, state, stop_event):
+            assert state is captured["state"]  # one state object spans the listener and the retry loop
+            return False  # a shutdown signal during the outage
+
+        monkeypatch.setattr(serve, "_start_degraded_listener", start_listener)
+        monkeypatch.setattr(serve, "_wait_for_database", wait_for_database)
         ops = OpsConfig(runtime_root=tmp_path, path=tmp_path / "ops.toml", keeper_mode=KeeperMode.ON)
-        with pytest.raises(serve.StartupCheckFailed, match="unavailable"):
-            await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path)
-        acquire.assert_not_awaited()
+        # The process no longer exits: it stays up degraded, and the test's stop event ends the episode cleanly.
+        await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path)
+        acquire.assert_not_awaited()  # no control-plane lock while the database is unreachable
+        init_pool.assert_not_awaited()  # and no pool either
+        assert started == ["started", "stopped"]
+        assert captured["state"] is not None
+        assert "degraded: database unreachable since" in caplog.text
+    caplog.set_level("WARNING")
     asyncio.run(run())
 
 

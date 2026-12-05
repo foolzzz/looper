@@ -1770,3 +1770,80 @@ def test_gateway_env_refuses_unavailable_alias_without_revealing_key(tmp_path, m
         assert captured.out == '' and message in captured.err
     finally:
         server.close()
+
+
+def _health_server(respond):
+    return Server(respond)
+
+
+def test_system_health_prints_the_degraded_state_without_a_client_file(tmp_path, capsys):
+    from looper.agents.degraded import HINT, REASON
+
+    body = {"state": "degraded", "reason": REASON, "since": "2030-01-01T00:00:00+00:00",
+            "attempts": 3, "last_error_class": "ConnectError"}
+
+    def respond(handler, request):
+        method, path, headers, _ = request
+        assert (method, path) == ("POST", "/api/v1/system/health")
+        assert "authorization" not in headers  # degraded liveness must be readable without a credential
+        _send(handler, 200, body)
+
+    server = _health_server(respond)
+    try:
+        code = loopercli.main(["--client-file", str(tmp_path / "missing.json"),
+                               "system", "health", "--url", server.url])
+        out, err = capsys.readouterr()
+    finally:
+        server.close()
+    assert code == loopercli.EXIT_ERROR and err == ""
+    assert out.startswith("state      degraded (database_unreachable) for ")
+    assert "3 database connection attempt(s); last error ConnectError" in out and HINT in out
+
+
+def test_system_health_json_prints_the_degraded_body(tmp_path, capsys):
+    body = {"state": "degraded", "reason": "database_unreachable", "since": "2030-01-01T00:00:00+00:00",
+            "attempts": 0, "last_error_class": None}
+
+    def respond(handler, request):
+        _send(handler, 200, body)
+
+    server = _health_server(respond)
+    try:
+        code = loopercli.main(["--json", "--client-file", str(tmp_path / "missing.json"),
+                               "system", "health", "--url", server.url])
+        out, _ = capsys.readouterr()
+    finally:
+        server.close()
+    assert code == loopercli.EXIT_ERROR and json.loads(out) == body
+
+
+def test_system_health_of_a_running_server_is_ok(tmp_path, capsys):
+    def respond(handler, request):
+        assert request[2].get("authorization") == f"Bearer {TOKEN}"
+        _send(handler, 200, {"status": "ok", "result": {"status": "ok", "version": "v-test",
+                                                         "scheduler": {"running": True}}})
+
+    server = _health_server(respond)
+    try:
+        write_client_file(tmp_path / "client.json", server.url)
+        code = loopercli.main(["--client-file", str(tmp_path / "client.json"),
+                               "system", "health", "--url", server.url])
+        out, err = capsys.readouterr()
+    finally:
+        server.close()
+    assert code == loopercli.EXIT_OK and err == ""
+    assert "state      running; scheduler running=True; version=v-test" in out
+
+
+def test_system_health_is_a_hand_command_without_fetching_the_document(tmp_path, capsys):
+    # A hand command parses while the server serves no OpenAPI document at all.
+    def respond(handler, request):
+        raise AssertionError(f"unexpected request {request}")
+
+    server = _health_server(respond)
+    try:
+        code = loopercli.main(["system", "health", "--help"])
+        out = capsys.readouterr().out
+    finally:
+        server.close()
+    assert code == 0 and "system health" in out.replace("\n", " ")
