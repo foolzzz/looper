@@ -103,7 +103,7 @@ def chain(start: Any, profiles: Mapping[str, Any]) -> list[Any]:
     found: list[Any] = []
     seen = {start.id}
     current = start
-    while len(found) < MAX_HOPS and (target := profiles.get(current.fallback_profile_id or "")) is not None:
+    while len(found) < MAX_HOPS and (target := profiles.get(getattr(current, "fallback_profile_id", None) or "")) is not None:
         if target.id in seen:
             break
         found.append(target)

@@ -5375,6 +5375,7 @@ class PlannerAgent:
         visited = {agent_settings.profile.id}
         changes = []
         refused: fallback_policy.CrossRuntimeFallbackRefused | None = None
+        fired: list[dict[str, Any]] = []
         while agent_settings.profile_error and len(changes) < 3:
             try:
                 following = await fallback_settings(agent_settings, AgentType.PLANNER)
@@ -5383,26 +5384,20 @@ class PlannerAgent:
                 break
             if following is None or following.profile.id in visited:
                 break
-            changes.append({"from": agent_settings.profile.id, "to": following.profile.id, "reason": "profile_error",
-                            "from_runtime": agent_settings.profile.runtime.type,
-                            "to_runtime": following.profile.runtime.type})
+            changes.append({"from": agent_settings.profile.id, "to": following.profile.id, "reason": "profile_error"})
+            fired.append(fallback_policy.event("planner", agent_settings.profile, following.profile, "profile_error"))
             visited.add(following.profile.id)
             agent_settings = following
         await self._record_profile_fallbacks(plan, "planner", changes)
-        for change in changes:
-            await self._activity("phase", f"Agent Profile fallback: {change['from']} → {change['to']} ({change['reason']})",
-                                 metadata={"event": fallback_policy.EVENT_KIND, "use": "planner",
-                                           "from": {"profile_id": change["from"], "runtime": change["from_runtime"]},
-                                           "to": {"profile_id": change["to"], "runtime": change["to_runtime"]},
-                                           "reason": change["reason"],
-                                           "cross_runtime": change["from_runtime"] != change["to_runtime"]},
+        for event in fired:
+            await self._activity("phase", f"Agent Profile fallback: {event['from']['name']} → {event['to']['name']} "
+                                          f"({event['reason']})", metadata=event,
                                  category=db_activity.ActivityCategory.PROGRESS)
         if refused is not None:
             logger.warning("planner %s: %s", self.agent_id, refused)
             await self._record_profile_fallbacks(plan, "planner", [{
                 "from": refused.from_profile["profile_id"], "to": refused.to_profile["profile_id"],
-                "reason": "profile_error", "from_runtime": refused.from_profile["runtime"],
-                "to_runtime": refused.to_profile["runtime"], "refused": refused.code}])
+                "reason": "profile_error", "refused": refused.code}])
             await self._activity(fallback_policy.REFUSED_EVENT_KIND, str(refused)[:500],
                                  metadata={"event": fallback_policy.REFUSED_EVENT_KIND, "use": "planner",
                                            "from": refused.from_profile, "to": refused.to_profile,

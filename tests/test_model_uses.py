@@ -575,7 +575,8 @@ def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_prese
         }],
     }
     assert "never-leaked" not in str(view)
-    assert api_v1.validate_arguments(operation.result, {"uses": [view]}) == {"uses": [view]}
+    assert api_v1.validate_arguments(operation.result, {"uses": [view], "cross_runtime_fallback": "allow"}) == {
+        "uses": [view], "cross_runtime_fallback": "allow"}
 
     unreadable = ResolvedAgentProfile(
         "prof-dsh-bad", "dsh/worker-bad",
@@ -590,7 +591,8 @@ def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_prese
     }
     assert "raw-damaged-detail" not in str(bad_view)
     assert "secret-value" not in str(bad_view)
-    assert api_v1.validate_arguments(operation.result, {"uses": [bad_view]}) == {"uses": [bad_view]}
+    assert api_v1.validate_arguments(operation.result, {"uses": [bad_view], "cross_runtime_fallback": "allow"}) == {
+        "uses": [bad_view], "cross_runtime_fallback": "allow"}
 
 
 def test_platform_tools_is_a_typed_requirement_and_reason_but_never_a_static_requirement() -> None:
@@ -644,7 +646,8 @@ def test_the_marked_manager_row_validates_against_the_operation_schema(monkeypat
     monkeypatch.setattr(session_routing, "_routing_enabled", True)
     operation = model_uses_api.OPERATIONS[0]
     view = assemble_use(_BY_ID["manager"], _installed(_legacy("codex"), AgentType.MANAGER), (), ())
-    assert api_v1.validate_arguments(operation.result, {"uses": [view]}) == {"uses": [view]}
+    assert api_v1.validate_arguments(operation.result, {"uses": [view], "cross_runtime_fallback": "allow"}) == {
+        "uses": [view], "cross_runtime_fallback": "allow"}
 
 
 def test_the_restricted_session_warning_is_typed_and_never_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:

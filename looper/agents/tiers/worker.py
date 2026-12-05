@@ -2868,9 +2868,7 @@ class WorkerPool:
                                      category=db_activity.ActivityCategory.PROGRESS)
             return None
         if next_settings is not None:
-            fallbacks.append({"from": settings.profile.id, "to": next_settings.profile.id, "reason": reason,
-                              "from_runtime": settings.profile.runtime.type,
-                              "to_runtime": next_settings.profile.runtime.type})
+            fallbacks.append({"from": settings.profile.id, "to": next_settings.profile.id, "reason": reason})
             if task_id:
                 await self._activity(task_id, worker_id, "phase",
                                      f"Agent Profile fallback: {settings.profile.name} → {next_settings.profile.name} ({reason})",

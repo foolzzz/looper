@@ -179,7 +179,6 @@ def test_a_fallback_that_fires_is_recorded_with_use_profiles_runtimes_and_reason
         "from": {"profile_id": "primary", "name": "Primary", "runtime": "claude-code"},
         "to": {"profile_id": "backup", "name": "Backup", "runtime": "claude-code"},
         "reason": event["metadata"]["reason"], "cross_runtime": False}
-    assert records[1]["metadata"]["fallback"][0]["from_runtime"] == "claude-code"
 
 
 def test_a_refused_fallback_never_launches_the_other_runtime_and_is_recorded(run_primary, agent_db, monkeypatch):
