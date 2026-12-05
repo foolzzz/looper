@@ -299,6 +299,21 @@ def test_an_idle_reclaimable_session_is_stopped_at_the_limit_for_the_longest_idl
         for name in ("a", "b", "c"):
             await _thread(pool, f"thread-{name}", f"client-{name}")
         residents = {name: _client_resident(rig, f"client-{name}", _Resident(f"sess-{name}")) for name in "abc"}
+        # Routing off stops an idle resident from a router worker's finally block, off the turn the test awaits:
+        # wait on each stop's own signal instead of reading ``started`` while that stop is still queued.
+        stopped_events: dict[str, asyncio.Event] = {}
+        for name, resident in residents.items():
+            stopped = asyncio.Event()
+            stopped_events[name] = stopped
+            original_stop = resident.try_stop_if_idle
+
+            async def signal_stopped(orig=original_stop, event=stopped) -> bool:
+                did_stop = await orig()
+                if did_stop:
+                    event.set()
+                return did_stop
+
+            resident.try_stop_if_idle = signal_stopped
         await rig.reply(await _sent(rig, pool, _web("你好")))
         await rig.reply(await _sent(rig, pool, _client("one", "client-a", "thread-a")))
         await rig.reply(await _sent(rig, pool, _client("two", "client-b", "thread-b")))
@@ -308,6 +323,8 @@ def test_an_idle_reclaimable_session_is_stopped_at_the_limit_for_the_longest_idl
             assert [residents[n].started for n in "abc"] == [False, False, True]
             assert [len(residents[n].starts) for n in "abc"] == [1, 1, 1]
         else:
+            for event in stopped_events.values():
+                await asyncio.wait_for(event.wait(), 20)
             assert not any(r.started for r in residents.values())
         assert sum(r.started for r in (rig.main, *residents.values())) <= session_routing.max_resident()
 

@@ -136,6 +136,12 @@ class MessageJournal:
         """Run a blocking journal operation on the file-IO pool, in call order with every other exclusive one."""
         return await file_io.run_ordered(self._delivered_path(), operation, *args)
 
+    async def wait_for_writes(self) -> None:
+        """Barrier: return once every exclusive journal operation queued before it (a delivered mark, a compaction)
+        has run. The per-path lock is FIFO, so the no-op takes its turn behind them; a following ``undelivered``
+        read cannot observe a mark whose write is still queued."""
+        await self.run_exclusive(lambda: None)
+
     def _entries(self) -> list[tuple[int, dict[str, Any]]]:
         if not self._journal_path.exists():
             return []
@@ -323,6 +329,13 @@ class MessageBus:
         have marked it (a transient one never is)."""
         if _journaled(envelope):
             await self._journal.mark_delivered_async(envelope.message_id)
+
+    async def wait_for_delivered(self) -> None:
+        """Barrier for a reader of ``undelivered``: return once every delivered mark queued so far has run, including
+        the stop path's fire-and-forget ``settle_soon`` writes and the off-loop ``settle_handled`` ones."""
+        if self._settling:
+            await asyncio.gather(*self._settling, return_exceptions=True)
+        await self._journal.wait_for_writes()
 
     async def _journal_io(self, operation: Callable[..., _T], *args: Any) -> _T:
         if self._journal_executor is None:
