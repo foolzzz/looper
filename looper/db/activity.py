@@ -16,8 +16,11 @@ CONTAINERS_KIND = "containers"
 # Written for the operator when a launch falls back to the built-in default or another profile (planner fallbacks,
 # unreadable settings); same string as fallback_policy.EVENT_KIND (a test pins that). Not brief material.
 PROFILE_FALLBACK_KIND = "profile_fallback"
-# The kinds the task Manager's brief leaves out (its ``task_status`` tool leaves out only ``CONTAINERS_KIND``).
-BRIEF_EXCLUDED_KINDS = ("sandbox_denial", CONTAINERS_KIND, PROFILE_FALLBACK_KIND)
+# The kinds written for the operator only: no model-facing view (the task Manager's brief and ``task_status`` tool,
+# the Planner's per-worker view) reads them. The dashboard and API list them.
+OPERATOR_ONLY_KINDS = (CONTAINERS_KIND, PROFILE_FALLBACK_KIND)
+# The kinds the task Manager's brief leaves out: the operator-only ones and the sandbox denials.
+BRIEF_EXCLUDED_KINDS = ("sandbox_denial", *OPERATOR_ONLY_KINDS)
 
 
 class ActivityCategory(StrEnum):
@@ -111,11 +114,11 @@ async def list_worker_activity(
         SELECT seq, task_id, worker, kind, summary, metadata,
                input_tokens, output_tokens, created_at
         FROM activity
-        WHERE task_id = $1 AND worker = $2 AND kind <> 'containers'
+        WHERE task_id = $1 AND worker = $2 AND kind <> ALL($4::text[])
         ORDER BY seq DESC
         LIMIT $3
         """,
-        task_id, worker, limit,
+        task_id, worker, limit, list(OPERATOR_ONLY_KINDS),
     )
     return [dict(r) for r in reversed(rows)]
 

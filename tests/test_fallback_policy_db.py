@@ -73,8 +73,12 @@ def test_a_chain_on_one_runtime_and_provider_gets_no_notice_under_refuse(tmp_pat
     run_with_models(run, monkeypatch)
 
 
-def test_with_the_switch_at_allow_the_task_manager_brief_is_byte_identical_to_before(tmp_path, monkeypatch):
-    """The records a fallback or unreadable settings now write (planner and worker alike) never reach the brief."""
+def test_with_the_switch_at_allow_every_model_visible_view_is_byte_identical_to_before(tmp_path, monkeypatch):
+    """The records a fallback or unreadable settings now write (planner and worker alike) reach none of the three
+    model-visible readers: the task Manager's brief, its ``task_status`` tool and the Planner's per-worker view."""
+    from types import SimpleNamespace
+
+    from looper.agents.ops import task_manager as ops_task_manager
     from looper.agents.task_manager_brief import brief
     from looper.agents.task_workspaces import Reopened, ReopenMode
     from looper.agents.tiers import task_manager as tier
@@ -95,13 +99,21 @@ def test_with_the_switch_at_allow_the_task_manager_brief_is_byte_identical_to_be
             rows = await tier.brief_activity("task-b", pool=pool)
             return brief(task, recent_activity=list(reversed(rows)), reopened=opened)
 
-        before = await rendered()
+        async def status():
+            return (await ops_task_manager._status(SimpleNamespace(task_id="task-b")))["activity"]
+
+        async def worker_view():
+            return await activity.list_worker_activity("task-b", "w", pool=pool)
+
+        before, before_status, before_worker = await rendered(), await status(), await worker_view()
         event = {"event": fallback_policy.EVENT_KIND, "use": "planner", "reason": "profile_error"}
         for worker, summary in (("planner-task-b", "Agent Profile fallback: A \u2192 B (profile_error)"),
                                 ("w", "Agent settings unreadable; starting the built-in default")):
             await activity.insert_activity(task_id="task-b", worker=worker, kind=fallback_policy.EVENT_KIND,
                                            category=category, summary=summary, metadata=event, pool=pool)
         assert await rendered() == before
+        assert await status() == before_status
+        assert await worker_view() == before_worker
         # the operator still sees them
         assert len([r for r in await activity.list_activity("task-b", pool=pool)
                     if r["kind"] == fallback_policy.EVENT_KIND]) == 2
