@@ -9371,9 +9371,27 @@ when the channel has one.
 
 - **Where.** The bot-token Lark channel (`lark_bot`: card JSON 2.0, its
   presses as `card.action.trigger` events on its long connection, answered in
-  the frame's acknowledgement within 2.8 s) and Telegram (an inline keyboard,
-  callback queries). The lark-cli channel and the web chat show the text and
-  are answered by typing.
+  the frame's acknowledgement within 2.8 s), the lark-cli channel (`lark`, below)
+  and Telegram (an inline keyboard, callback queries). The web chat shows the
+  text and is answered by typing.
+- **On the lark-cli channel** cards are sent, replied and updated through
+  lark-cli as the bot (`im +messages-send` / `+messages-reply` with
+  `--msg-type interactive`, `im messages patch`), each through the outbound
+  gateway like a text write (`GatedLarkTransport`, `CardWrites`). While the
+  switch is on the transport runs a second lark-cli consumer for
+  `card.action.trigger` next to the message consumer (lark-cli subscribes to one
+  event per process; the switch is read every 10 s, the consumer is stopped when
+  it goes off and restarted after it died) and maps each press to what
+  `_card_action` takes, dropping a repeated `event_id` and any press whose
+  `action_value` carries no `looper` value. With the switch off there is no second
+  process and no card. lark-cli acknowledges the callback itself, with no toast
+  or card in its answer, so the checks and the claim are those of `lark_bot`
+  but the answer is a card update: the card is patched to its result, or to a
+  "working" card first when the action outlasts the 2.5 s answer window (never
+  before the checks passed); a press that may not act changes nothing, and its
+  refusal text can only be logged. Operator setup: the app's Callback
+  Configuration must have `card.action.trigger` enabled over the long
+  connection (no URL); lark-cli starts without it and then receives no press.
 - **The table** (`card_actions`; migration `card_actions`): one row per card,
   keyed by the opaque token that is all a button carries (`<token>:<choice>`),
   with its `kind` (`confirmation`, `gate`, `intent`, `ledger`), `subject`, the `digest` of the
