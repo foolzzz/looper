@@ -93,26 +93,62 @@ def test_artifact_carries_junit_and_logs() -> None:
 
 MEMORY_STAT_LINE = (
     'echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) '
-    'shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) '
+    'shmem=$(cg_field "$2" memory.stat shmem) file_mapped=$(cg_field "$2" memory.stat file_mapped) '
+    'file_dirty=$(cg_field "$2" memory.stat file_dirty) '
     'file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) '
     'max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) '
     'oom_kill=$(cg_field "$2" memory.events oom_kill)"'
 )
 
 
+def _memory_report_run() -> str:
+    return _step("Report the job's memory use")["run"]
+
+
+def _mem_stat_snippet(run: str) -> str:
+    # The body of the single-quoted MEM_STAT block; the YAML block scalar strips the step's indentation, so both
+    # the opening line and the line that is only the closing quote start at column 0.
+    match = re.search(r"MEM_STAT='\n(?P<body>.*?)\n'$", run, re.DOTALL | re.MULTILINE)
+    assert match, "the MEM_STAT snippet must stay a single-quoted POSIX sh block"
+    return match.group("body")
+
+
 def test_the_memory_report_prints_a_memory_stat_breakdown_for_both_cgroups() -> None:
     step = _step("Report the job's memory use")
     assert step["if"] == "${{ always() }}"
-    run = step["run"]
+    run = _memory_report_run()
     # One memory.stat line per cgroup: the job's own cgroup and the database container's.
-    assert 'sh -c "$MEM_STAT" sh job /sys/fs/cgroup' in run
-    assert 'docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup' in run
+    assert 'sh -c "$MEM_STAT" sh job /sys/fs/cgroup | tee -a "$GITHUB_STEP_SUMMARY" || true' in run
+    assert 'docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup | tee -a "$GITHUB_STEP_SUMMARY" || true' in run
     assert MEMORY_STAT_LINE in run  # the exact fields, in order, numbers only
-    # Every lookup degrades to n/a, and the container calls are guarded so the step cannot fail the job.
+    # Every lookup degrades to n/a, and every report call (both breakdown lines included) is guarded.
     assert "value=n/a" in run
-    assert run.count("|| true") >= 2
+    assert run.count("|| true") >= 4
     # The breakdown reaches the job summary just like the existing report lines.
     assert run.count('tee -a "$GITHUB_STEP_SUMMARY"') >= 4
+
+
+def test_the_memory_stat_snippet_prints_the_documented_line(tmp_path: Path) -> None:
+    (tmp_path / "memory.stat").write_text(
+        "anon 111\nfile 222\nshmem 333\nfile_mapped 444\nfile_dirty 555\nfile_writeback 666\n")
+    (tmp_path / "memory.events").write_text("high 1\nmax 2\noom 3\noom_kill 4\n")
+    result = subprocess.run(
+        ["sh", "-c", _mem_stat_snippet(_memory_report_run()), "sh", "database container", str(tmp_path)],
+        capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert re.fullmatch(
+        r"database container memory\.stat: anon=111 file=222 shmem=333 file_mapped=444 "
+        r"file_dirty=555 file_writeback=666 events: high=1 max=2 oom=3 oom_kill=4",
+        result.stdout.strip())
+
+
+def test_the_memory_stat_snippet_degrades_to_n_a_when_a_file_is_missing(tmp_path: Path) -> None:
+    result = subprocess.run(
+        ["sh", "-c", _mem_stat_snippet(_memory_report_run()), "sh", "job", str(tmp_path)],
+        capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    line = result.stdout.strip()
+    assert "anon=n/a" in line and "file_mapped=n/a" in line and line.endswith("oom_kill=n/a")
 
 
 def _validator(env: dict[str, str]) -> subprocess.CompletedProcess:
