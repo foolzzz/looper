@@ -1461,44 +1461,61 @@ async def project_settings_view(project_id: str) -> dict[str, Any]:
     }
 
 
-async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType]) -> None:
+async def check_task_manager_choice(profile_id: str, *, operator: bool, pool: Any = None) -> None:
+    """Refuse a profile the task Manager's role layer may not select, as the task-level and draft selections do.
+
+    A runtime Looper cannot start the task Manager on, or without a shell sandbox while
+    ``task_manager_direct_sandbox`` is required, is refused. Moving the task Manager onto a runtime without a shell
+    sandbox is an operator act: any other caller gets the typed ``operator_only`` refusal (``OpError``, forbidden).
+    """
+    from ..db import profile_registry as db
+    from .profile_registry import AgentProfile
+
+    row = await db.get_profile(profile_id, pool=pool)
+    if row is None:
+        return
+    try:
+        chosen = AgentProfile.from_row(row)
+    except (KeyError, TypeError, ValueError):
+        return
+    from . import task_manager_runtime
+
+    found = task_manager_runtime.problem(chosen.runtime.type)
+    if found is task_manager_runtime.Problem.UNSUPPORTED:
+        raise SettingsError(
+            f"Agent Profile {chosen.name!r} cannot run the task Manager: its runtime cannot host it "
+            '(Claude Code, or the DSH runner with [runtimes] dsh = "runner")',
+            details={"reason": "not_claude_code"})
+    if not operator:
+        task_manager_runtime.check_edit(chosen.name, chosen.runtime.type, operator=False, selecting=True)
+    if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
+        raise SettingsError(
+            f"Agent Profile {chosen.name!r} cannot run the task Manager: its runtime has no shell "
+            f"sandbox and {task_manager_runtime.SETTING} is required",
+            details={"reason": task_manager_runtime.SANDBOX_REQUIRED_REASON,
+                     "setting": task_manager_runtime.SETTING})
+
+
+async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType], *, operator: bool = False,
+                         pool: Any = None) -> None:
     """Refuse a layer's profile that is not registered, or that cannot run one of the layer's ``roles``.
 
-    A task Manager profile whose runtime Looper cannot start it on, or that has no shell sandbox while
-    ``task_manager_direct_sandbox`` is required, is refused here, before it is stored: launch would refuse it
-    later, and ``check_roles`` only sees capabilities, which another runtime can still have.
+    A task Manager profile whose runtime Looper cannot start it on, that has no shell sandbox while
+    ``task_manager_direct_sandbox`` is required, or that a non-``operator`` moves onto a runtime without one, is
+    refused here, before it is stored: launch would refuse it later, and ``check_roles`` only sees capabilities,
+    which another runtime can still have. ``operator`` is false unless the caller says the operator is writing.
+    ``pool`` is the connection to read on (the one holding ``selection_lock``); by default the pool.
     """
-    from .profile_registry import AgentProfile, RegistryError, check_selection
+    from .profile_registry import RegistryError, check_selection
 
     profile_id = values.get("profile_id")
     if not profile_id:
         return
     role_list = list(roles)
     if AgentType.TASK_MANAGER in role_list:
-        from ..db import profile_registry as db
-
-        row = await db.get_profile(profile_id)
-        if row is not None:
-            try:
-                chosen = AgentProfile.from_row(row)
-            except (KeyError, TypeError, ValueError):
-                chosen = None
-            if chosen is not None:
-                from . import task_manager_runtime
-
-                found = task_manager_runtime.problem(chosen.runtime.type)
-                if found is task_manager_runtime.Problem.UNSUPPORTED:
-                    raise SettingsError(
-                        f"Agent Profile {chosen.name!r} cannot run the task Manager: it runs only on Claude Code",
-                        details={"reason": "not_claude_code"})
-                if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
-                    raise SettingsError(
-                        f"Agent Profile {chosen.name!r} cannot run the task Manager: its runtime has no shell "
-                        f"sandbox and {task_manager_runtime.SETTING} is required",
-                        details={"reason": task_manager_runtime.SANDBOX_REQUIRED_REASON,
-                                 "setting": task_manager_runtime.SETTING})
+        await check_task_manager_choice(profile_id, operator=operator, pool=pool)
     try:
-        await check_selection(profile_id, [role.value for role in role_list])
+        await check_selection(profile_id, [role.value for role in role_list], pool=pool)
     except RegistryError as exc:
         raise SettingsError(str(exc)) from None
 
@@ -1556,16 +1573,28 @@ async def _check_system_uses(values: Mapping[str, Any]) -> None:
             details={"reason": "default_cannot_run_uses", "affected_uses": list(affected), "reasons": codes})
 
 
-async def update_role(role: str, data: Any, *,
-                      expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
+async def update_role(role: str, data: Any, *, expected_env: Mapping[str, str | None] | None = None,
+                      operator: bool = False) -> dict[str, Any]:
+    """Set a role's global layer. ``operator`` says the operator is writing (it lets the task Manager's selection
+    move to a runtime without a shell sandbox); every other caller, and a caller that does not say, is not."""
     from ..db import agent_setting_layers
+
+    from contextlib import nullcontext
+
+    from .profile_registry import selection_lock
 
     agent = _role(role)
     values = layer_update(data, Layer.ROLE, agent)
-    await _check_profile(values, [agent])
-    # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
-    before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
-    await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
+    # The task Manager's choice is decided on the profile's runtime and stored under the registry lock a runtime move
+    # of that profile takes, so the two cannot each pass on the state the other is about to change.
+    # Both the decision and the write run on the connection that holds the lock.
+    async with (selection_lock() if agent is AgentType.TASK_MANAGER and values.get("profile_id")
+                else nullcontext()) as locked:
+        await _check_profile(values, [agent], operator=operator, pool=locked)
+        # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
+        before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
+        await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env,
+                                             pool=locked)
     view = await settings_view()
     if agent is AgentType.MANAGER and "profile_id" in values:
         # The default Manager's Agent Profile save: warn, never refuse, when its runtime cannot run the
