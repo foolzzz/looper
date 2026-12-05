@@ -20,7 +20,7 @@ How the agent system works today is described in
 
 ## [2.15.63] - 2026-12-05
 
-Frozen at `b07d744f1e24fa4b4fdb6351402f37024926ea71`: everything merged to main after the v2.15.62 release merge ([#2160](https://github.com/foolzzz/looper/pull/2160)): #2123, #2159, #2127, #2155, #2158, #2161, #2104, #2162, #2092, #2163, #2166, #2167, #2165. Three migrations (2340, 2380 and 2390, additive); no dependency change.
+Frozen at `e3a59b63a54899bbed98a5bc640c53aedc9ce50c`: everything merged to main after the v2.15.62 release merge ([#2160](https://github.com/foolzzz/looper/pull/2160)): #2123, #2159, #2127, #2155, #2158, #2161, #2104, #2162, #2092, #2163, #2166, #2167, #2165, #2171. Three migrations (2340, 2380 and 2390, additive); no dependency change.
 
 ### Changed
 
