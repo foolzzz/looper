@@ -695,7 +695,9 @@ def test_manager_restricted_session_warning_loads_the_default_managers_profile(
 def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every follows-free use is switchable: set writes its role layer, the answer readback carries the refreshed
     row, and clear removes the choice. Derived uses and unknown ids are refused without a database here; the
-    database round-trips live in test_model_uses_set_db.py."""
+    database round-trips live in test_model_uses_set_db.py. The round trip acts as the operator: the stub store has
+    no connection pool, and only the operator skips the task Manager choice precheck that reads the profile table;
+    the non-operator's typed refusal is pinned separately below."""
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -729,7 +731,9 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
         assert len(switchable) == 16
         for use in switchable:
             saved.clear()
-            chosen = await model_use_settings.set_use(use.id, "stub-profile")
+            # The operator path: a non-operator's task Manager choice runs a profile-table precheck this stub store
+            # cannot serve; its typed refusal has its own case below.
+            chosen = await model_use_settings.set_use(use.id, "stub-profile", operator=True)
             assert chosen["status"] == "applied" and chosen["affected_subscriptions"] == 0
             assert chosen["use"]["id"] == use.id and chosen["use"]["profile"]["profile_id"] == "stub-profile"
             assert saved == [(use.role.value, {"profile_id": "stub-profile"})]
@@ -764,6 +768,18 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
             await model_use_settings.set_use("not-a-use", "stub-profile")
         assert unknown.value.code is ErrorCode.NOT_FOUND
         assert unknown.value.details == {"reason": "unknown_use"}
+
+        # A non-operator choosing the task Manager's profile is refused before any write. The stub store has no pool,
+        # so the choice check stands in for the real one with the same typed operator_only refusal it raises.
+        monkeypatch.setattr(agent_settings, "check_task_manager_choice", AsyncMock(side_effect=OpError(
+            ErrorCode.FORBIDDEN, "choosing it for the task Manager needs the operator",
+            details={"reason": "operator_only"})))
+        saved.clear()
+        with pytest.raises(OpError) as refused:
+            await model_use_settings.set_use("task_manager", "stub-profile")  # operator=False is the default
+        assert refused.value.code is ErrorCode.FORBIDDEN
+        assert refused.value.details == {"reason": "operator_only"}
+        assert saved == []
 
     asyncio.run(check())
 
