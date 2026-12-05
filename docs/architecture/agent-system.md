@@ -3947,8 +3947,11 @@ cost. The task cap and "raise the cap and continue" sum the recorded costs, so
 they use the same basis. `GET /api/tasks/:id` counts the runs of each basis
 (`equivalent_runs`: a runtime's own login, `provider_price_runs`: an API key provider).
 
-**Unknown prices.** `run_usage.CostStatus` is the shared `known` / `unknown` state for model prices,
-usage, cap accounting, consults and cost metrics. The Claude Code alias table follows actual reported model ids
+**Unknown prices.** `run_usage.CostStatus` is the shared coverage state for model prices,
+usage, cap accounting, consults and cost metrics: `known` and `unknown` keep their meaning, and the cost guard
+adds `estimated` (token-priced read-side for an interrupted or failed record) and `subscription_unpriced`
+(a subscription run without a per-token price, counted outside dollars). The Claude Code alias table follows
+actual reported model ids
 (`model` and `modelUsage`), including `haiku` → `claude-haiku-5-5`. Haiku 5.5 has no authoritative token-rate
 source in this repository, so it stays unknown; the Haiku 4.5 price is not reused. Known model rates retain their
 existing sources in `runtimes/pricing.py`; provider/protocol catalog overrides still take precedence.
@@ -6751,8 +6754,18 @@ use the same role/currency's last 30 days' P95, at least $0.50 ($0.05 for proces
 No samples uses the floor with `estimate_source=floor_no_samples`. OAuth subscription equivalents and real spend
 use separate counters. Startup and each new scheduler day rebuild history, P95 and running reservations; the
 scheduler, subscriptions and guard share `Scheduler.day_start`, with the existing server-local default.
-A completed record replaces its reservation with actual cost. Unknown costs remain unknown; these estimates are
-admission accounting, not a provider billing guarantee.
+A completed record replaces its reservation with its reported cost. A finished record whose runtime never reported
+a cost is classified read-side into one of four coverage states instead of one undifferentiated unknown flag:
+`known` (a reported cost, or a run that ended before any model call — no model and no tokens — which counts zero
+dollars and leaves the scope's status untouched); `estimated` (recorded tokens priced from the run's frozen price
+snapshot, its provider catalog first and then the built-in table; the estimated dollars count toward the scope's
+caps and nothing is written back to the record); `subscription_unpriced` (a subscription/OAuth run whose runtime
+has no per-token price, counted by runs and never in dollars — its limits are the admission reservation and
+usage-window holds, not dollar caps); and `unknown` (a genuine price gap on a priced account, whose scope's cap
+cannot be verified). A scope's status is the worst of its records, ordered known < estimated < subscription_unpriced
+< unknown, and each scope also carries the typed run counts and its `unpriced_models`. A price gap is fixed by
+setting the model's price in the provider's model catalog, after which the next rebuild prices the records from
+that catalog. These estimates are admission accounting, not a provider billing guarantee.
 
 Observe adds only internal `metadata.reservation` and `metadata.cost_guard` and server log records. It records
 would-admit/ask/deny outcomes, but never enforces, asks, sends, changes retries, adds a soft cap or changes a

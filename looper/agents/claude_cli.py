@@ -2750,11 +2750,19 @@ class ClaudeRunRecorder:
             await asyncio.sleep(_CLOSE_RETRY_SEC)
             await llm_records.finish_record(self._record_id, **fields)
         from . import cost_guard
+        from .runtimes import AuthKind
+        from .run_usage import Usage
 
+        settled_usage = Usage(input_tokens=fields.get("input_tokens"), output_tokens=fields.get("output_tokens"),
+                              cache_read_tokens=fields.get("cache_read_tokens"),
+                              cache_creation_tokens=fields.get("cache_creation_tokens"))
         await cost_guard.finish(self._record_id, cost_usd=fields.get("cost_usd"),
                                 cost_source=fields.get("cost_source"),
                                 model=self._model_reported or fields.get("model"),
-                                unknown_models=(fields.get("metadata") or {}).get("unknown_price_models", ()))
+                                unknown_models=(fields.get("metadata") or {}).get("unknown_price_models", ()),
+                                usage=settled_usage,
+                                price=self._launch.price if self._launch is not None else None,
+                                subscription=self._provider().auth is AuthKind.OAUTH)
 
     def _closed_write(self, write: asyncio.Task[None]) -> None:
         _closing.discard(write)
