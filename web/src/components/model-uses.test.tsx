@@ -354,13 +354,6 @@ describe("Settings → 模型使用", () => {
         code: "cross_runtime_fallback",
       },
     }));
-    data.uses.push(makeUse({
-      id: "planner",
-      role: "planner",
-      group: "task_execution",
-      layer: "role",
-      fallback: { chain: [], cross_runtime: false, code: null },
-    }));
     vi.mocked(fetchModelUses).mockResolvedValue(data);
     const container = await renderComponent(<ModelUsesSection />);
 
@@ -368,6 +361,7 @@ describe("Settings → 模型使用", () => {
     expect(reviewer.textContent).toContain("失败时回落");
     expect(reviewer.textContent).toContain("claude-code/opus（claude-code）");
     expect(reviewer.textContent).toContain("cross_runtime_fallback");
+    // A use with no fallback shows no chain.
     const planner = container.querySelector('[data-model-use-id="planner"]')!;
     expect(planner.querySelector('[data-fallback-chain="planner"]')).toBeNull();
   });
