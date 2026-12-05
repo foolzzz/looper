@@ -18,6 +18,7 @@ import pytest
 
 from looper.agents import chat_settings, proactive_delivery as delivery, reminders
 from looper.agents.channels.base import PostOutcome, PostReceipt
+from looper.agents.ops.client_policy import MESSAGE
 from looper.agents.managers_api import ManagerDefinition, ManagerTools, TaskPolicy, TaskScope
 from looper.agents.ops import Turn
 from looper.agents.ops import reminders as ops_reminders
@@ -177,9 +178,11 @@ def test_only_the_default_manager_has_them_only_while_on_and_only_in_the_users_o
             for name, arguments in ((ops_reminders.CREATE, {"text": "看 PR", "in_minutes": 5}),
                                     (ops_reminders.LIST, {}), (ops_reminders.CANCEL, {"id": 1})):
                 answer = await _call(ops, turn, name, arguments)
-                assert answer["status"] == "error" and answer["error"] == {
-                    "code": "forbidden",
-                    "message": f"{name} runs only in the user's own direct chat or on the dashboard"}
+                # an API client's write is refused by the client policy before the tool's own turn rule; a read
+                # (the list) reaches the tool's rule
+                message = (MESSAGE if turn.client_id and name != ops_reminders.LIST else
+                           f"{name} runs only in the user's own direct chat or on the dashboard")
+                assert answer["status"] == "error" and answer["error"] == {"code": "forbidden", "message": message}
         scenario = ManagerDefinition(
             id="manager-desk", name="Desk", description="", system_prompt="p", profile_id=None,
             tools=ManagerTools.ALL, task_scope=TaskScope.ALL, task_policy=TaskPolicy.FREE, enabled=True,

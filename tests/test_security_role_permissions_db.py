@@ -85,7 +85,8 @@ def test_outbound_role_writes_require_operator_on_every_api_path(tmp_path, monke
                                "WHERE id='rt-claude-code'")
             status, body = await post(server, WRITES[2][0], WRITES[2][1], TOKEN)
             assert status == 400, body
-            status, body = await post(server, "roles.update", {"role": "worker", "fields": {"timeout_seconds": 42}})
+            status, body = await post(server, "roles.update", {"role": "worker", "fields": {"timeout_seconds": 42}},
+                                      TOKEN)
             assert status == 200 and body["result"]["timeout_seconds"] == 42
     run_db(run, monkeypatch, timeout=40)
 

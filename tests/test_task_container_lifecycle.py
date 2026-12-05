@@ -8,58 +8,61 @@ import pytest
 
 from looper.agents import task_containers as tc
 from tests.test_task_containers import (  # noqa: F401  (fixtures)
-    FakeDocker, STEP_WORKTREE, WORKTREE, clock, make_steward, notes, registry, stored, switch_on, view)
+    FakeDocker, STEP_WORKTREE, WORKTREE, clock, make_steward, no_project_override, notes, registry, stored,
+    switch_on, view)
 
 S, E, A = tc.State, tc.Event, tc.Action
 STRONG, WEAK, NONE = tc.Ownership.STRONG, tc.Ownership.WEAK, tc.Ownership.NONE
-CONFIG = tc.Config(enabled=True, stop_after_hours=24, remove_after_days=None)
+CONFIG = tc.Config(enabled=True, stop_after_hours=24, remove_after_days=0)  # cleanup disabled
 REMOVING = tc.Config(enabled=True, stop_after_hours=24, remove_after_days=7)
 
 
-@pytest.mark.parametrize("state, event, age_hours, config, action, to", [
+@pytest.mark.parametrize("state, event, age_hours, config, terminal, action, to", [
     # a running task's container is registered when first seen
-    (None, E.SEEN, 0, CONFIG, A.REGISTER, S.RUNNING),
-    (S.RUNNING, E.SEEN, 0, CONFIG, A.NOTHING, None),
-    (S.PAUSED, E.SEEN, 0, CONFIG, A.NOTHING, None),
+    (None, E.SEEN, 0, CONFIG, False, A.REGISTER, S.RUNNING),
+    (S.RUNNING, E.SEEN, 0, CONFIG, False, A.NOTHING, None),
+    (S.PAUSED, E.SEEN, 0, CONFIG, False, A.NOTHING, None),
     # stop pauses; a stop that was not confirmed is retried; stopping a paused one changes nothing
-    (None, E.STOP, 0, CONFIG, A.PAUSE, S.PAUSED),
-    (S.RUNNING, E.STOP, 0, CONFIG, A.PAUSE, S.PAUSED),
-    (S.PAUSING, E.STOP, 0, CONFIG, A.PAUSE, S.PAUSED),
-    (S.PAUSING, E.TICK, 0, CONFIG, A.PAUSE, S.PAUSED),
-    (S.PAUSED, E.STOP, 0, CONFIG, A.NOTHING, None),
-    (S.STOPPED, E.STOP, 0, CONFIG, A.NOTHING, None),
+    (None, E.STOP, 0, CONFIG, False, A.PAUSE, S.PAUSED),
+    (S.RUNNING, E.STOP, 0, CONFIG, False, A.PAUSE, S.PAUSED),
+    (S.PAUSING, E.STOP, 0, CONFIG, False, A.PAUSE, S.PAUSED),
+    (S.PAUSING, E.TICK, 0, CONFIG, False, A.PAUSE, S.PAUSED),
+    (S.PAUSED, E.STOP, 0, CONFIG, False, A.NOTHING, None),
+    (S.STOPPED, E.STOP, 0, CONFIG, False, A.NOTHING, None),
     # restart unpauses; a stopped container is not brought back
-    (S.PAUSED, E.RESTART, 0, CONFIG, A.UNPAUSE, S.RUNNING),
-    (S.PAUSING, E.RESTART, 0, CONFIG, A.UNPAUSE, S.RUNNING),
-    (S.RUNNING, E.RESTART, 0, CONFIG, A.NOTHING, None),
-    (S.STOPPED, E.RESTART, 0, CONFIG, A.NOTHING, None),
+    (S.PAUSED, E.RESTART, 0, CONFIG, False, A.UNPAUSE, S.RUNNING),
+    (S.PAUSING, E.RESTART, 0, CONFIG, False, A.UNPAUSE, S.RUNNING),
+    (S.RUNNING, E.RESTART, 0, CONFIG, False, A.NOTHING, None),
+    (S.STOPPED, E.RESTART, 0, CONFIG, False, A.NOTHING, None),
     # one that stays paused is stopped after the grace period, not before
-    (S.PAUSED, E.TICK, 23.9, CONFIG, A.NOTHING, None),
-    (S.PAUSED, E.TICK, 24, CONFIG, A.STOP, S.STOPPED),
-    (S.PAUSED, E.TICK, 5, tc.Config(enabled=True, stop_after_hours=4), A.STOP, S.STOPPED),
-    (S.RUNNING, E.TICK, 1000, CONFIG, A.NOTHING, None),
+    (S.PAUSED, E.TICK, 23.9, CONFIG, False, A.NOTHING, None),
+    (S.PAUSED, E.TICK, 24, CONFIG, False, A.STOP, S.STOPPED),
+    (S.PAUSED, E.TICK, 5, tc.Config(enabled=True, stop_after_hours=4), False, A.STOP, S.STOPPED),
+    (S.RUNNING, E.TICK, 1000, CONFIG, False, A.NOTHING, None),
     # a task that ended for good: stopped at once, from every live state
-    (None, E.ENDED, 0, CONFIG, A.STOP, S.STOPPED),
-    (S.RUNNING, E.ENDED, 0, CONFIG, A.STOP, S.STOPPED),
-    (S.PAUSING, E.ENDED, 0, CONFIG, A.STOP, S.STOPPED),
-    (S.PAUSED, E.ENDED, 0, CONFIG, A.STOP, S.STOPPED),
-    (S.STOPPED, E.ENDED, 0, CONFIG, A.NOTHING, None),
-    # a deleted task: stopped at once; removed only when the operator turned removal on
-    (None, E.DELETED, 0, CONFIG, A.STOP, S.STOPPED),
-    (S.RUNNING, E.DELETED, 0, CONFIG, A.STOP, S.STOPPED),
-    (S.PAUSED, E.DELETED, 0, CONFIG, A.STOP, S.STOPPED),
-    (S.STOPPED, E.DELETED, 0, CONFIG, A.NOTHING, None),
-    (S.STOPPED, E.DELETED, 0, REMOVING, A.REMOVE, S.REMOVED),
-    # removal is off by default, and after its own grace period when on
-    (S.STOPPED, E.TICK, 24 * 365, CONFIG, A.NOTHING, None),
-    (S.STOPPED, E.TICK, 24 * 7 - 1, REMOVING, A.NOTHING, None),
-    (S.STOPPED, E.TICK, 24 * 7, REMOVING, A.REMOVE, S.REMOVED),
-    (S.PAUSED, E.TICK, 24 * 30, REMOVING, A.STOP, S.STOPPED),  # a paused one is stopped first, never removed
-    (S.REMOVED, E.TICK, 24 * 30, REMOVING, A.NOTHING, None),
-    (S.REMOVED, E.DELETED, 0, REMOVING, A.NOTHING, None),
+    (None, E.ENDED, 0, CONFIG, False, A.STOP, S.STOPPED),
+    (S.RUNNING, E.ENDED, 0, CONFIG, False, A.STOP, S.STOPPED),
+    (S.PAUSING, E.ENDED, 0, CONFIG, False, A.STOP, S.STOPPED),
+    (S.PAUSED, E.ENDED, 0, CONFIG, False, A.STOP, S.STOPPED),
+    (S.STOPPED, E.ENDED, 0, CONFIG, False, A.NOTHING, None),
+    # a deleted task: stopped at once; removed only when cleanup is on
+    (None, E.DELETED, 0, CONFIG, False, A.STOP, S.STOPPED),
+    (S.RUNNING, E.DELETED, 0, CONFIG, False, A.STOP, S.STOPPED),
+    (S.PAUSED, E.DELETED, 0, CONFIG, False, A.STOP, S.STOPPED),
+    (S.STOPPED, E.DELETED, 0, CONFIG, False, A.NOTHING, None),
+    (S.STOPPED, E.DELETED, 0, REMOVING, False, A.REMOVE, S.REMOVED),
+    # cleanup disabled, or the task still open: a stopped container is never removed on a tick
+    (S.STOPPED, E.TICK, 24 * 365, CONFIG, True, A.NOTHING, None),
+    (S.STOPPED, E.TICK, 24 * 365, REMOVING, False, A.NOTHING, None),
+    # a terminal task's stopped container: the age boundary, not before
+    (S.STOPPED, E.TICK, 24 * 7 - 1, REMOVING, True, A.NOTHING, None),
+    (S.STOPPED, E.TICK, 24 * 7, REMOVING, True, A.REMOVE, S.REMOVED),
+    (S.PAUSED, E.TICK, 24 * 30, REMOVING, True, A.STOP, S.STOPPED),  # a paused one is stopped first, never removed
+    (S.REMOVED, E.TICK, 24 * 30, REMOVING, True, A.NOTHING, None),
+    (S.REMOVED, E.DELETED, 0, REMOVING, False, A.NOTHING, None),
 ])
-def test_transition_table(state, event, age_hours, config, action, to):
-    step = tc.plan(state, STRONG, event, age_hours=age_hours, config=config)
+def test_transition_table(state, event, age_hours, config, terminal, action, to):
+    step = tc.plan(state, STRONG, event, age_hours=age_hours, config=config, task_terminal=terminal)
     assert (step.action, step.to) == (action, to)
 
 
@@ -67,7 +70,8 @@ def test_transition_table(state, event, age_hours, config, action, to):
 @pytest.mark.parametrize("state", [None, *tc.State])
 @pytest.mark.parametrize("event", list(tc.Event))
 def test_only_a_strongly_owned_container_is_ever_acted_on(ownership, state, event):
-    assert tc.plan(state, ownership, event, age_hours=10 ** 6, config=REMOVING).action is A.NOTHING
+    assert tc.plan(state, ownership, event, age_hours=10 ** 6, config=REMOVING,
+                   task_terminal=True).action is A.NOTHING
 
 
 def test_weak_never_stopped_or_removed(stored, notes, registry, clock, monkeypatch):
@@ -103,14 +107,14 @@ def test_remove_never_passes_volume_flag(stored, notes, registry, clock, monkeyp
     assert docker.containers == {} and registry.states() == {"id-mine": "removed", "id-step": "removed"}
 
 
-def test_removal_is_off_unless_the_operator_sets_it(stored, notes, registry, clock, monkeypatch):
-    switch_on(stored)
+def test_removal_is_disabled_by_remove_after_days_zero(stored, notes, registry, clock, monkeypatch):
+    switch_on(stored, remove_after_days=0)
     docker = FakeDocker([view("mine")])
     steward = make_steward(docker, clock, monkeypatch, status="completed")
     asyncio.run(steward.handle(tc.Event.ENDED, "task-1"))
     clock.later(days=400)
     asyncio.run(steward.handle(tc.Event.TICK, "task-1"))
-    assert docker.verbs() == ["ps", "stop", "ps"] and docker.containers["id-mine"].state == "exited"
+    assert "rm" not in docker.verbs() and docker.containers["id-mine"].state == "exited"
 
 
 def test_a_running_container_is_never_removed(stored, notes, registry, clock, monkeypatch):
@@ -161,7 +165,8 @@ def test_a_restart_does_not_bring_back_a_stopped_container(stored, notes, regist
 
 def test_a_sweep_reads_each_tasks_real_state(stored, notes, registry, clock, monkeypatch):
     """A tick or a start-up sweep: the grace period runs on, a task that ended while the server was down has its
-    containers stopped, a task that is running again has them released, a deleted task's are stopped."""
+    containers stopped, a task that is running again has them released, a deleted task's are removed (cleanup on
+    by default; a deleted task has no grace period)."""
     switch_on(stored)
     states = {"stopped-task": "stopped", "ended-task": "completed", "running-task": "running", "deleted-task": None}
     docker = FakeDocker([view(t, directory=f"/work/task-worktrees/{t}") for t in states])
@@ -178,10 +183,30 @@ def test_a_sweep_reads_each_tasks_real_state(stored, notes, registry, clock, mon
     assert registry.states("stopped-task") == {"id-stopped-task": "paused"}  # still inside its grace period
     assert registry.states("ended-task") == {"id-ended-task": "stopped"}
     assert registry.states("running-task") == {"id-running-task": "running"}
-    assert docker.containers["id-deleted-task"].state == "exited" and registry.states("deleted-task") == {}
+    # The deleted task has no grace period: its paused container is stopped and removed at once, never with -v.
+    assert "id-deleted-task" not in docker.containers and registry.states("deleted-task") == {}
+    assert ["rm", "id-deleted-task"] in docker.calls
+    assert not any(flag in call for call in docker.calls for flag in ("-v", "--volumes", "-f", "--force"))
     clock.later(hours=25)
     asyncio.run(steward.handle(tc.Event.TICK, None))
     assert registry.states("stopped-task") == {"id-stopped-task": "stopped"}
+
+
+def test_a_deleted_task_keeps_its_container_when_cleanup_is_disabled(stored, notes, registry, clock, monkeypatch):
+    switch_on(stored, remove_after_days=0)
+    states = {"deleted-task": None}
+    docker = FakeDocker([view("deleted-task", directory="/work/task-worktrees/deleted-task")])
+    steward = tc.Steward(runtime_root="/work", runner=docker, clock=clock)
+
+    async def read_roots(task_id):
+        return tc.roots_for(task_id, "/work"), states[task_id]
+
+    monkeypatch.setattr(steward, "_roots", read_roots)
+    asyncio.run(registry.register("deleted-task", "id-deleted-task", ownership="strong", state="paused"))
+    docker.containers["id-deleted-task"] = view("deleted-task", state="paused",
+                                                directory="/work/task-worktrees/deleted-task")
+    asyncio.run(steward.handle(tc.Event.TICK, None))
+    assert "rm" not in docker.verbs() and docker.containers["id-deleted-task"].state == "exited"
 
 
 def test_a_container_that_disappeared_leaves_the_registry(stored, notes, registry, clock, monkeypatch):
@@ -212,18 +237,17 @@ def test_polling_registers_the_containers_of_running_tasks_only(stored, notes, r
     monkeypatch.setattr(tc, "_active_task_ids", active)
     asyncio.run(steward.handle(tc.Event.SEEN, None))
     assert registry.states("task-1") == {"id-a": "running"} and registry.states("task-2") == {}
-    assert docker.mutations() == []
+    # Only the running task's newly registered container is capped, once; the stopped task is never touched.
+    expected = 16 * 1024 ** 3 - 2 * 1024 ** 3 - 1024 ** 3
+    assert [c for c in docker.calls if c[0] == "update"] == [
+        ["update", "--memory", str(expected), "--memory-swap", str(expected), "id-a"]]
+    assert registry.rows[("task-1", "id-a")]["limit_outcome"] == "applied"
+    asyncio.run(steward.handle(tc.Event.SEEN, None))  # a second look applies nothing again
+    assert len([c for c in docker.calls if c[0] == "update"]) == 1
 
 
-def test_the_limit_hook_runs_once_per_new_container_and_is_off_by_default(stored, notes, registry, clock,
-                                                                          monkeypatch):
+def test_a_new_container_is_capped_once_through_the_update_seam(stored, notes, registry, clock, monkeypatch):
     switch_on(stored)
-    seen = []
-
-    async def hook(container):
-        seen.append(container.id)
-        return "applied"
-
     docker = FakeDocker([view("a", directory="/work/task-worktrees/task-1")])
     states = {"task-1": "running"}
     steward = tc.Steward(runtime_root="/work", runner=docker, clock=clock)
@@ -236,14 +260,35 @@ def test_the_limit_hook_runs_once_per_new_container_and_is_off_by_default(stored
 
     monkeypatch.setattr(steward, "_roots", read_roots)
     monkeypatch.setattr(tc, "_active_task_ids", active)
-    assert tc.limit_hook is None
     asyncio.run(steward.handle(tc.Event.SEEN, None))
-    assert seen == [] and registry.rows[("task-1", "id-a")]["limit_outcome"] is None
-    monkeypatch.setattr(tc, "limit_hook", hook)
-    asyncio.run(registry.forget("task-1"))
+    expected = 16 * 1024 ** 3 - 2 * 1024 ** 3 - 1024 ** 3  # total minus the DB reserve and headroom
+    assert [c for c in docker.calls if c[0] == "update"] == [
+        ["update", "--memory", str(expected), "--memory-swap", str(expected), "id-a"]]
+    assert docker.memory_limits == {"id-a": expected}
+    assert registry.rows[("task-1", "id-a")]["limit_outcome"] == "applied"
+    assert any("memory cap" in n["summary"] for n in notes)
+    asyncio.run(steward.handle(tc.Event.SEEN, None))  # already registered: the seam does not run again
+    assert len([c for c in docker.calls if c[0] == "update"]) == 1
+
+
+def test_an_unreadable_total_sets_no_cap_and_records_the_typed_warning(stored, notes, registry, clock, monkeypatch):
+    switch_on(stored)
+    docker = FakeDocker([view("a", directory="/work/task-worktrees/task-1")], mem_total=None)
+    states = {"task-1": "running"}
+    steward = tc.Steward(runtime_root="/work", runner=docker, clock=clock)
+
+    async def read_roots(task_id):
+        return tc.roots_for(task_id, "/work"), states[task_id]
+
+    async def active():
+        return ["task-1"]
+
+    monkeypatch.setattr(steward, "_roots", read_roots)
+    monkeypatch.setattr(tc, "_active_task_ids", active)
     asyncio.run(steward.handle(tc.Event.SEEN, None))
-    asyncio.run(steward.handle(tc.Event.SEEN, None))
-    assert seen == ["id-a"] and registry.rows[("task-1", "id-a")]["limit_outcome"] == "applied"
+    assert [c for c in docker.calls if c[0] == "update"] == []
+    assert registry.rows[("task-1", "id-a")]["limit_outcome"] == "unknown-total"
+    assert any("without a memory cap" in n["summary"] and "could not be read" in n["summary"] for n in notes)
 
 
 def test_the_loop_polls_when_idle_and_handles_queued_events_in_order(monkeypatch):
@@ -369,12 +414,12 @@ def test_an_active_task_takes_only_its_restart_rows_on_a_tick(stored, notes, reg
 def test_the_docker_command_shapes_are_pinned(stored, notes, registry, clock, monkeypatch):
     switch_on(stored, remove_after_days=1)
     docker = FakeDocker([view("a")])
-    steward = make_steward(docker, clock, monkeypatch, status="stopped")
+    steward = make_steward(docker, clock, monkeypatch, status="completed")  # a terminal task: cleanup can remove
     asyncio.run(steward.handle(E.STOP, "task-1"))
     clock.later(hours=25)
-    asyncio.run(steward.handle(E.TICK, None))  # paused 25 h: stop
+    asyncio.run(steward.handle(E.TICK, "task-1"))  # paused 25 h: stop
     clock.later(days=2)
-    asyncio.run(steward.handle(E.TICK, None))  # stopped 2 days: rm
+    asyncio.run(steward.handle(E.TICK, "task-1"))  # stopped 2 days on an ended task: rm
     steward = make_steward(docker, clock, monkeypatch, status="running", roots=tc.roots_for("task-1", "/work"))
     ps = docker.calls[0]
     assert ps[:4] == ["ps", "-a", "--no-trunc", "--filter"] and ps[4] == "label=com.docker.compose.project"

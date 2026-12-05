@@ -34,7 +34,10 @@ def test_failed_quota_probe_retains_message_until_recovery_or_stop(monkeypatch, 
             await c.transition(PROVIDER, admission.QuotaFailure(datetime.now(timezone.utc) + timedelta(hours=1), None))
             settled = []
             original = chat.bus.settle_handled
-            monkeypatch.setattr(chat.bus, "settle_handled", lambda e: (settled.append(e.message_id), original(e)))
+            async def settle(e):
+                settled.append(e.message_id)
+                await original(e)
+            monkeypatch.setattr(chat.bus, "settle_handled", settle)
             await chat.bus.start()
             await chat.manager.start(chat.bus)
             user = _message("Answer after the reset.")

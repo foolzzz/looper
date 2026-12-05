@@ -16,6 +16,7 @@ from looper.agents.bus import MessageBus
 from looper.agents.channels import chat_routing as routing
 from looper.agents.channels.registry import ChannelRegistry
 from looper.agents.channels.telegram import TelegramChannelAdapter
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.agents.serve import seed_channel_configs
@@ -267,72 +268,43 @@ def test_http_rebind_racing_policy_cannot_publish_stale_routing(tmp_path, monkey
     _run(run, monkeypatch)
 
 
+def _refused(status, answer):
+    assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+    assert "confirmation_id" not in answer
+
+
 @pytest.mark.parametrize("state", ["binding", "policy"])
-def test_pending_client_deletion_rechecks_operator_routing_before_confirmation(tmp_path, monkeypatch, state):
+def test_client_deletion_is_refused_before_and_after_operator_routing(tmp_path, monkeypatch, state):
     async def run(pool):
         async with _api(tmp_path, pool) as (call, _, _):
-            status, pending = await call("channel_configs.delete", {"channel_id": BOT}, client=True)
-            assert status == 202, pending
+            _refused(*await call("channel_configs.delete", {"channel_id": BOT}, client=True))
             operation, body = (("manager_chat_bindings.put", _binding()) if state == "binding" else
                               ("channel_chats.set_policy", {"channel_id": BOT, "bound_chats_only": True}))
             assert (await call(operation, body))[0] == 200
-            status, answer = await call("confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 403 and answer["error"]["code"] == "forbidden", answer
+            _refused(*await call("channel_configs.delete", {"channel_id": BOT}, client=True))
             assert await channel_configs.get_config(BOT) is not None
-            assert (await call("channel_configs.delete", {"channel_id": BOT}, client=True))[0] == 403
     _run(run, monkeypatch)
 
 
-def test_client_delete_without_routing_keeps_confirmation_behavior(tmp_path, monkeypatch):
+def test_client_delete_without_routing_is_refused_and_keeps_the_channel(tmp_path, monkeypatch):
     async def run(pool):
         async with _api(tmp_path, pool) as (call, registry, _):
-            status, pending = await call("channel_configs.delete", {"channel_id": BOT}, client=True)
-            assert status == 202, pending
-            status, answer = await call("confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            assert status == 200 and answer["result"] == {"deleted": BOT, "restart": True}, answer
-            assert await channel_configs.get_config(BOT) is None
-            assert registry._routing[BOT].bindings == {} and registry._routing[BOT].bot_manager_id == "manager"
+            before = registry._routing[BOT]
+            _refused(*await call("channel_configs.delete", {"channel_id": BOT}, client=True))
+            assert await channel_configs.get_config(BOT) is not None
+            assert registry._routing[BOT] == before
     _run(run, monkeypatch)
 
 
-@pytest.mark.parametrize("binding_first", [True, False])
-def test_guarded_client_delete_and_operator_binding_serialize_in_both_lock_orders(tmp_path, monkeypatch, binding_first):
+def test_client_delete_is_refused_and_operator_binding_still_applies(tmp_path, monkeypatch):
     async def run(pool):
         async with _api(tmp_path, pool) as (call, registry, _):
-            status, pending = await call("channel_configs.delete", {"channel_id": BOT}, client=True)
-            assert status == 202
-            entered, release = asyncio.Event(), asyncio.Event()
-            if binding_first:
-                original = chat_bindings.put_binding
-                async def barrier(*args, **kwargs):
-                    value = await original(*args, **kwargs)
-                    entered.set()
-                    await release.wait()
-                    return value
-                monkeypatch.setattr(chat_bindings, "put_binding", barrier)
-            else:
-                original = asyncpg.transaction.Transaction.commit
-                async def barrier(transaction):
-                    monkeypatch.setattr(asyncpg.transaction.Transaction, "commit", original)
-                    entered.set()
-                    await release.wait()
-                    await original(transaction)
-                monkeypatch.setattr(asyncpg.transaction.Transaction, "commit", barrier)
-            waiting = _watch_contention(registry, monkeypatch)
-            async def bind():
-                return await call("manager_chat_bindings.put", _binding())
-            async def delete():
-                return await call("confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
-            first = asyncio.create_task(bind() if binding_first else delete())
-            await entered.wait()
-            second = asyncio.create_task(delete() if binding_first else bind())
-            await waiting.wait()
-            assert not second.done() and registry.mutation_lock(BOT).locked()
-            release.set()
-            first_answer, second_answer = await asyncio.gather(first, second)
-            assert [first_answer[0], second_answer[0]] == ([200, 403] if binding_first else [200, 404])
-            assert (await channel_configs.get_config(BOT) is not None) is binding_first
-            assert registry._routing[BOT].bindings == ({"7": TARGET} if binding_first else {})
+            _refused(*await call("channel_configs.delete", {"channel_id": BOT}, client=True))
+            status, answer = await call("manager_chat_bindings.put", _binding())
+            assert status == 200, answer
+            _refused(*await call("channel_configs.delete", {"channel_id": BOT}, client=True))
+            assert await channel_configs.get_config(BOT) is not None
+            assert registry._routing[BOT].bindings == {"7": TARGET}
     _run(run, monkeypatch)
 
 
