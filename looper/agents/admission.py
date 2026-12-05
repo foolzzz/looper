@@ -339,10 +339,11 @@ class Controller:
         # Counted as it is sent, after the scheduler pass that found the pause has deferred its firings.
         waiting = sum(w.provider_id == provider_id and w.lane is Lane.BACKGROUND for w in self.waiters)
         try:
-            await asyncio.wait_for(_pause_alert(
-                provider_id, paused=paused, window=episode.pause.window,
-                utilization=episode.pause.utilization, resets_at=episode.pause.resets_at,
-                started=episode.started, deferred=len(episode.deferred), waiting=waiting), 30)
+            async with asyncio.timeout(30):
+                await _pause_alert(
+                    provider_id, paused=paused, window=episode.pause.window,
+                    utilization=episode.pause.utilization, resets_at=episode.pause.resets_at,
+                    started=episode.started, deferred=len(episode.deferred), waiting=waiting)
         except Exception:
             logger.exception("Could not send background pause alert")
 
