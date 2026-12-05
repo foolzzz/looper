@@ -27,7 +27,6 @@ from pathlib import Path
 
 ALLOWED_HEADINGS = ("Added", "Changed", "Fixed", "Removed", "Internal")
 UNRELEASED_HEADER = "## [Unreleased]"
-VERSION_HEADER_RE = re.compile(r"^## \[")
 HEADING_RE = re.compile(r"^### (.+?)\s*$")
 VERSION_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
