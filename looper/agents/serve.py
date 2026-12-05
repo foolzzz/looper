@@ -898,6 +898,8 @@ async def _wait_for_database(
 
     Returns True once it answers, False when ``stop_event`` fires first (a shutdown during the outage).
     The wait is interruptible on every retry boundary, so stopping the service never blocks for a full backoff.
+    A failure that is not a typed unreachable error (a mid-episode configuration change) raises the same fatal
+    pre-lease check error a cold start produces, instead of retrying a condition that cannot recover by itself.
     """
     attempt = 0
     while True:
@@ -912,7 +914,11 @@ async def _wait_for_database(
         exc = await self_check.database_connection_error(dsn)
         if exc is None:
             return True
-        state.record_failure(type(exc).__name__)
+        if not self_check.is_unreachable_database_error(exc):
+            raise StartupCheckFailed(
+                self_check.format_checks([self_check.database_failure_check(dsn, exc)]))
+        state.record_failure(
+            type(exc).__name__, cause=self_check.redacted_database_cause(exc))
 
 
 def _local_url(host: str, port: int) -> str:
@@ -1056,10 +1062,16 @@ async def _run_agent_system_watched(
     with startup.measure("database_check"):
         database_check = await self_check.check_database(dsn)
     if database_check.status != self_check.OK:
+        # Only a typed unreachable database may enter the degraded retry state. A configuration error (wrong
+        # credentials, missing database, malformed DSN) cannot recover by retrying, so it keeps the old fatal
+        # exit with the identical redacted message; a FAIL check carrying no exception fails closed the same way.
+        if not self_check.is_unreachable_database_error(database_check.error):
+            raise StartupCheckFailed(self_check.format_checks([database_check]))
         # The database is not reachable: stay up in a typed degraded state instead of exiting and letting a
         # service manager restart us into the same failure. The listener answers liveness; nothing database-backed
         # starts (no lease, no pool) until the database answers again, then the normal start-up runs unchanged.
-        degraded_state = DatabaseDegraded.begin()
+        degraded_state = DatabaseDegraded.begin(
+            cause=self_check.redacted_database_cause(database_check.error))
         degraded_stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         # Install the shutdown handlers before the listener accepts: a signal that lands the moment the port

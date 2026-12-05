@@ -34,12 +34,13 @@ import logging
 import re
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -93,6 +94,9 @@ class Check:
     status: CheckStatus
     detail: str
     fix: str = ""
+    # The exception behind a failed database probe, for the start-up failure classification. It is not part of
+    # the serialized self-check (see ``to_dict``): never let an exception object reach the status API.
+    error: BaseException | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         # Sanitize before either direct display or serialization (including refreshed checks).
@@ -101,7 +105,8 @@ class Check:
             object.__setattr__(self, "fix", redact_diagnostic(self.fix))
 
     def to_dict(self) -> dict[str, str]:
-        return asdict(self)
+        return {"id": self.id, "label": self.label, "status": self.status,
+                "detail": self.detail, "fix": self.fix}
 
 
 def mask_dsn(dsn: str) -> str:
@@ -127,6 +132,89 @@ def _without_password(text: str, dsn: str) -> str:
     return text.replace(password, "***") if password else text
 
 
+class DatabaseStartError(RuntimeError):
+    """Typed base for the two ways a start-up database probe can fail.
+
+    The distinction decides whether ``looper serve`` stays up in the degraded retry state or exits as it always
+    did: an unreachable server may answer again, while a wrong DSN, credential or database name cannot fix
+    itself by retrying.
+    """
+
+
+class DatabaseUnreachable(DatabaseStartError):
+    """The server cannot be reached right now (connection refused, timeout, DNS failure, starting up)."""
+
+
+class DatabaseMisconfigured(DatabaseStartError):
+    """The DSN, credentials or target database are wrong (bad DSN, authentication failure, unknown database)."""
+
+
+# Transport-level failures that mean the server itself is not reachable. Every one is an ``OSError``; the plain
+# ``OSError`` fallback stays a configuration error so an unknown failure keeps the old exit instead of degrading.
+_UNREACHABLE_OS_ERRORS: tuple[type[OSError], ...] = (
+    ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.gaierror,
+)
+
+
+def classify_database_error(exc: BaseException) -> type[DatabaseStartError]:
+    """Which typed start-up failure ``exc`` is, by exception class only — never by matching message text.
+
+    Unreachable: transport/DNS/timeout errors, the PostgreSQL connection-exception family (SQLSTATE 08xxx), and
+    the transient operator-intervention states (server shutting down, crashed or still starting up). Everything
+    else — authentication and catalog errors, invalid DSNs and any unknown exception — is a configuration error.
+    """
+    import asyncpg
+
+    if isinstance(exc, _UNREACHABLE_OS_ERRORS):
+        return DatabaseUnreachable
+    if isinstance(exc, (asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError,
+                        asyncpg.AdminShutdownError, asyncpg.CrashShutdownError)):
+        return DatabaseUnreachable
+    return DatabaseMisconfigured
+
+
+def is_unreachable_database_error(exc: BaseException | None) -> bool:
+    """Whether ``exc`` is a typed unreachable failure that justifies the degraded state."""
+    return exc is not None and classify_database_error(exc) is DatabaseUnreachable
+
+
+# Fixed, type-derived phrases: the degraded log never echoes ``str(exc)``, which can carry a host, port or DSN.
+def redacted_database_cause(exc: BaseException) -> str:
+    """The exception class with a connection-detail-free phrase; no password, host, port or URL can appear."""
+    import asyncpg
+
+    if isinstance(exc, asyncpg.CannotConnectNowError):
+        phrase = "the database server is starting up"
+    elif isinstance(exc, (asyncpg.AdminShutdownError, asyncpg.CrashShutdownError)):
+        phrase = "the database server is shutting down"
+    elif isinstance(exc, asyncpg.PostgresConnectionError):
+        sqlstate = getattr(exc, "sqlstate", None)
+        phrase = f"server connection failure (SQLSTATE {sqlstate})" if sqlstate else "server connection failure"
+    elif isinstance(exc, TimeoutError):
+        phrase = "connection timed out"
+    elif isinstance(exc, ConnectionRefusedError):
+        phrase = "connection refused"
+    elif isinstance(exc, ConnectionResetError):
+        phrase = "connection reset by peer"
+    elif isinstance(exc, ConnectionAbortedError):
+        phrase = "connection aborted"
+    elif isinstance(exc, socket.gaierror):
+        phrase = "host name resolution failed"
+    elif isinstance(exc, OSError):
+        phrase = "network connection failed"
+    else:
+        phrase = "connection failed"
+    return f"{type(exc).__name__}: {phrase}"
+
+
+def database_failure_check(dsn: str, exc: BaseException) -> Check:
+    """The FAIL check for a probe exception, carrying the exception so callers can classify it. The detail is the
+    same redacted text a cold failed start prints, so a configuration error exits with the identical message."""
+    reason = _without_password(f"{type(exc).__name__}: {exc}".strip(), dsn)
+    return Check("database", "PostgreSQL", FAIL,
+                 f"cannot connect to {mask_dsn(dsn)} ({reason})", DATABASE_FIX, error=exc)
+
+
 async def database_connection_error(dsn: str) -> BaseException | None:
     """The exception from opening a connection to ``dsn``, or None when it answers."""
     import asyncpg
@@ -140,13 +228,11 @@ async def database_connection_error(dsn: str) -> BaseException | None:
 
 
 async def check_database(dsn: str) -> Check:
-    """Can Looper open a connection to ``dsn``?"""
-    shown = mask_dsn(dsn)
+    """Can Looper open a connection to ``dsn``? A FAIL check carries the typed exception in ``error``."""
     exc = await database_connection_error(dsn)
     if exc is not None:
-        reason = _without_password(f"{type(exc).__name__}: {exc}".strip(), dsn)
-        return Check("database", "PostgreSQL", FAIL, f"cannot connect to {shown} ({reason})", DATABASE_FIX)
-    return Check("database", "PostgreSQL", OK, shown)
+        return database_failure_check(dsn, exc)
+    return Check("database", "PostgreSQL", OK, mask_dsn(dsn))
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess[str] | None:

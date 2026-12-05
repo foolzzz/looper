@@ -46,20 +46,29 @@ class DatabaseDegraded:
 
     @classmethod
     def begin(cls, *, now: datetime | None = None,
-              clock: Callable[[], float] = time.monotonic) -> "DatabaseDegraded":
+              clock: Callable[[], float] = time.monotonic,
+              cause: str = "") -> "DatabaseDegraded":
         started = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         state = cls(since=started, clock=clock)
         state._started_monotonic = clock()
         logger.warning("degraded: database unreachable since %s; %s", started.isoformat(), HINT)
+        if cause:
+            # The original failure once, redacted: exception class and a phrase with no password, host or URL.
+            logger.warning("degraded: first connection failure: %s", cause)
         return state
 
-    def record_failure(self, error_class: str, *, now_monotonic: float | None = None) -> None:
-        """Count one failed retry; log a summary line at most once per ten minutes, never per retry."""
+    def record_failure(self, error_class: str, *, cause: str = "",
+                       now_monotonic: float | None = None) -> None:
+        """Count one failed retry; log once when the error class changes, plus a summary line at most once per ten
+        minutes, never one line per retry. ``cause`` is the redacted phrase from ``self_check``."""
+        previous_class = self.last_error_class
         self.attempts += 1
         self.last_error_class = error_class
         moment = self.clock() if now_monotonic is None else now_monotonic
         if self._started_monotonic is None:
             self._started_monotonic = moment
+        if previous_class and previous_class != error_class:
+            logger.warning("degraded: database failure changed to %s", cause or error_class)
         if self._last_summary_at is None:
             self._last_summary_at = moment
             return
