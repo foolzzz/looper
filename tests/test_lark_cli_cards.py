@@ -401,7 +401,7 @@ async def _settle() -> None:
 
 
 def _texts(transport: _Cli) -> list[str]:
-    return [json.dumps(card) for _, card in transport.patches]
+    return [json.dumps(card, ensure_ascii=False) for _, card in transport.patches]
 
 
 @pytest.mark.parametrize("stop_after", [0.0, 0.8])
@@ -499,7 +499,7 @@ def test_a_late_result_beating_the_working_patch_is_not_overwritten(
     original = transport.update_card
 
     async def delayed(message_id: str, card: dict[str, Any]) -> None:
-        if "⏳" in json.dumps(card):
+        if "⏳" in json.dumps(card, ensure_ascii=False):
             await gate.wait()  # the working patch is slow to go out
         await original(message_id, card)
 
