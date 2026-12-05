@@ -116,6 +116,55 @@ def test_client_control_of_a_task_it_did_not_create_is_refused_and_its_own_task_
     run_db(run, monkeypatch, timeout=20)
 
 
+def test_a_clients_confirmation_is_bound_to_its_client_and_session_and_is_single_use(tmp_path, monkeypatch):
+    async def run(pool):
+        await _task(pool, "executing")
+        first, token = await api_clients.create("first", pool=pool)
+        _, other_token = await api_clients.create("other", pool=pool)
+        await pool.execute("UPDATE tasks SET client_id = $1 WHERE id = 'task-a'", first["id"])
+        path, body = "/api/v1/ops/task_control/cancel", {"task_id": "task-a"}
+        async with _controls(tmp_path) as (_, bus, post):
+            async def still_executing_and_quiet():
+                assert (await tasks.get_task("task-a", pool=pool))["status"] == "executing"
+                assert _messages(bus) == []
+
+            status, asked = await post(path, body, token=token, session="one")
+            assert status == 202 and asked["status"] == "needs_confirmation", asked
+            await still_executing_and_quiet()
+            # Asking again in the same client and session replaces the first confirmation.
+            status, again = await post(path, body, token=token, session="one")
+            assert status == 202 and again["confirmation_id"] != asked["confirmation_id"], again
+            await still_executing_and_quiet()
+            status, answer = await post("/api/v1/confirm", {"confirmation_id": asked["confirmation_id"]},
+                                        token=token, session="one")
+            assert status == 404 and answer["error"]["code"] == "not_found", answer
+            await still_executing_and_quiet()
+
+            # Neither another session of the same client, another client, nor the operator can confirm it.
+            for headers in ({"token": token, "session": "two"}, {"token": other_token, "session": "one"},
+                            {"token": TOKEN, "session": "one"}):
+                status, answer = await post("/api/v1/confirm",
+                                            {"confirmation_id": again["confirmation_id"]}, **headers)
+                assert status == 404 and answer["error"]["code"] == "not_found", (headers, answer)
+                await still_executing_and_quiet()
+
+            # The asking client in the asking session runs it once: one cancel message, then the confirmation is spent.
+            status, answer = await post("/api/v1/confirm", {"confirmation_id": again["confirmation_id"]},
+                                        token=token, session="one")
+            assert status == 200 and answer["status"] == "ok" and answer["result"]["cancelled"] is True, answer
+            assert [(e.message_type, e.payload) for e in _messages(bus)] == [
+                (MessageType.TASK_CANCEL, {"task_id": "task-a"})]
+            # The message waits for the TaskRouter here, so the database row is still executing.
+            assert (await tasks.get_task("task-a", pool=pool))["status"] == "executing"
+            status, answer = await post("/api/v1/confirm", {"confirmation_id": again["confirmation_id"]},
+                                        token=token, session="one")
+            assert status == 404 and answer["error"]["code"] == "not_found", answer
+            assert _messages(bus) == []
+            rows = await pool.fetch("SELECT status FROM manager_actions WHERE client_id = $1", first["id"])
+            assert [row["status"] for row in rows].count("ok") == 1
+    run_db(run, monkeypatch, timeout=20)
+
+
 def test_title_is_idempotent_and_requirement_versions_are_written_once(tmp_path, monkeypatch):
     async def run(pool):
         await _task(pool, "executing")
