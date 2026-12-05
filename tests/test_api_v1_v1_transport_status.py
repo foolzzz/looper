@@ -8,13 +8,14 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
 from looper import loopercli
 from looper.agents import api_v1, operator_auth
 from looper.agents.http_server import _json_response
+from looper.agents.ops import client_policy
 from looper.agents.ops.clients import ClientOps
 from looper.db import api_clients, manager_actions, projects, tasks
 from tests.test_api_v1_auth import CLIENT, CLIENT_TOKEN, TOKEN, _bearer, _send, _send_raw, _serving
@@ -206,6 +207,10 @@ def domain(monkeypatch, tmp_path):
     results = {name: schema for registered in api_v1.domains() for name, schema in registered.RESULTS.items()}
     module = SimpleNamespace(OPERATIONS=(op,), RESULTS=results, run=run, impact=impact)
     monkeypatch.setattr(api_v1, "domains", lambda: (module,))
+    # The synthetic write is listed as one the client policy lets a client make (any arguments), so a client's call
+    # of it reaches the confirmation step; an operation outside the table is refused for a client before it.
+    monkeypatch.setattr(client_policy, "POLICY", MappingProxyType(
+        {**client_policy.POLICY, op.operation_id: client_policy._allow("a synthetic write", None)}))
     monkeypatch.setattr(manager_actions, "record", record)
     return SimpleNamespace(module=module, op=op, audit=audit, callbacks=callbacks, output=output)
 

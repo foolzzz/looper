@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from looper.agents import api_v1, managers_api
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.db import api_clients, managers as db_managers, projects, tasks
 from tests.db_support import DSN, run_db
@@ -80,25 +81,27 @@ def test_list_includes_runtime_pending_error_and_spend(tmp_path, monkeypatch, fi
     ("manager_templates.put", {"manager_id": "manager-review", "key": "pr", **_template(name="Changed")}),
     ("manager_templates.delete", {"manager_id": "manager-review", "key": "pr"}),
 ])
-def test_client_definition_writes_wait_for_explicit_confirmation(tmp_path, monkeypatch, operation, body):
+def test_client_definition_writes_are_refused_and_the_operator_deletes(tmp_path, monkeypatch, operation, body):
     async def run(pool):
         await managers_api.create_manager(_body("review", enabled=False))
         await managers_api.put_template("manager-review", "pr", _template())
         before = await managers_api.managers_view()
         async with _api(tmp_path, pool) as call:
-            status, asked = await call(operation, body, client=True)
-            assert status == 202 and asked["status"] == "needs_confirmation" and asked["impact"]
+            # Refused for a client: nothing is pending, nothing changes.
+            status, answer = await call(operation, body, client=True)
+            assert status == 403 and answer["error"]["code"] == "forbidden", answer
+            assert answer["error"]["message"] == CLIENT_REFUSAL and "confirmation_id" not in answer
+            assert (await call("confirm", {"confirmation_id": "c-none"}, client=True))[0] == 404
             assert await managers_api.managers_view() == before
-            status, answer = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
-            assert status == 200, answer
-            api_v1.validate_arguments(api_v1.find("POST", "/api/v1/" + operation.replace(".", "/")).result,
-                                      answer["result"])
-            assert await managers_api.managers_view() != before
+            if operation.endswith(".delete"):
+                status, answer = await call(operation, body)
+                assert status == 200, answer
+                assert await managers_api.managers_view() != before
     run_db(run, monkeypatch, timeout=30)
 
 
 @pytest.mark.parametrize("reference", ["project", "profile", "role_template"])
-def test_pending_template_does_not_write_and_confirm_rechecks_references(tmp_path, monkeypatch, reference):
+def test_template_put_refuses_a_client_and_the_operator_still_checks_references(tmp_path, monkeypatch, reference):
     async def run(pool):
         await _profiles(pool)
         project = await projects.create_project(name="Example")
@@ -110,9 +113,8 @@ def test_pending_template_does_not_write_and_confirm_rechecks_references(tmp_pat
             project_id=project["id"], profiles={"reviewer": profile}, role_templates=["security"])}
         before = await managers_api.managers_view()
         async with _api(tmp_path, pool) as call:
-            status, asked = await call("manager_templates.put", body, client=True)
-            assert status == 202 and asked["status"] == "needs_confirmation"
-            assert "manager-review" in asked["impact"] and "pr" in asked["impact"]
+            status, refused = await call("manager_templates.put", body, client=True)
+            assert status == 403 and refused["error"]["code"] == "forbidden"
             assert await managers_api.managers_view() == before
             if reference == "project":
                 await pool.execute("DELETE FROM projects WHERE id = $1", project["id"])
@@ -120,7 +122,8 @@ def test_pending_template_does_not_write_and_confirm_rechecks_references(tmp_pat
                 await pool.execute("DELETE FROM agent_profiles WHERE id = $1", profile)
             else:
                 await pool.execute("DELETE FROM project_role_templates WHERE project_id = $1", project["id"])
-            status, answer = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
+            # The operator's save still checks that what the template names exists.
+            status, answer = await call("manager_templates.put", body)
             assert status == 400 and answer["error"]["code"] == "invalid"
             assert await managers_api.managers_view() == before
     run_db(run, monkeypatch, timeout=30)

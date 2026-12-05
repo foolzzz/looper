@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from looper.agents.ops.client_policy import MESSAGE
 from looper.db import projects, schedules as db_schedules
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_schedule_reads_db import _api
@@ -377,13 +378,17 @@ def test_kind_update_is_idempotent_and_changes_are_refused(tmp_path, monkeypatch
             assert status == 200, created
             original = created["schedule"]
             sid = original["schedule_id"]
-            for client in (True, False):
-                status, result = await call("update", {"schedule_id": sid, "fields": {"kind": kind}}, client=client)
-                assert status == 200 and result["schedule"] == original, result
-                status, result = await call("update", {"schedule_id": sid,
-                    "fields": {"kind": other, "name": "Rejected"}}, client=client)
-                assert status == 400, result
-                assert result["error"]["message"] == "a schedule's kind cannot change; create a new schedule"
+            # A client's schedule update waits for the operator (the client policy), whatever it carries.
+            for fields in ({"kind": kind}, {"kind": other, "name": "Rejected"}):
+                status, result = await call("update", {"schedule_id": sid, "fields": fields}, client=True)
+                assert status == 403 and result["error"]["code"] == "forbidden", result
+                assert result["error"]["message"] == MESSAGE
+            status, result = await call("update", {"schedule_id": sid, "fields": {"kind": kind}}, client=False)
+            assert status == 200 and result["schedule"] == original, result
+            status, result = await call("update", {"schedule_id": sid,
+                "fields": {"kind": other, "name": "Rejected"}}, client=False)
+            assert status == 400, result
+            assert result["error"]["message"] == "a schedule's kind cannot change; create a new schedule"
             status, result = await call("update", {"schedule_id": sid,
                 "fields": {"kind": kind, "name": "Renamed"}}, client=False)
             assert status == 200 and result["schedule"]["name"] == "Renamed", result
