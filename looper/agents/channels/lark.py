@@ -42,7 +42,7 @@ from ..ops.leads import for_group
 from .. import chat_settings
 from ..supervisor import RECANCEL_SEC, cancel_and_wait
 from .allowlist import SenderAllowlist
-from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_delivered
+from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
@@ -1881,9 +1881,9 @@ class LarkChannelAdapter(ChannelAdapter):
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
                 receipt = await self.deliver(envelope)
                 self.record_envelope_delivery(envelope, receipt)
-                # Settle before the bookkeeping awaits below: a stop landing here must not leave the sent
-                # message undelivered, or a restart would send it a second time.
-                await settle_delivered(self._bus, envelope)
+                # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
+                # landing in them must not leave the sent message undelivered, or a restart would send it again.
+                settle_sent(self._bus, envelope)
                 if envelope.metadata.get("proactive"):
                     route = envelope.metadata.get("reply_route")
                     route = route if isinstance(route, dict) else {}

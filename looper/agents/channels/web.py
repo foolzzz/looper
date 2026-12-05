@@ -28,7 +28,7 @@ from ..message import (
     MessageType,
     channel_address,
 )
-from .base import ChannelAdapter, DeliveryReceipt, settle_delivered
+from .base import ChannelAdapter, DeliveryReceipt, settle_sent
 from .proactive import record_delivery, store_envelope_body
 
 logger = logging.getLogger(__name__)
@@ -329,8 +329,8 @@ class WebChannelAdapter(ChannelAdapter):
                 if not self._running:
                     break
                 await self.deliver(envelope)
-                # A stop landing here must not cancel the journal mark: the write finishes before the task ends.
-                await settle_delivered(self._bus, envelope)
+                # Settled with no await since the hand-off returned: a stop cannot land before the mark.
+                settle_sent(self._bus, envelope)
         except asyncio.CancelledError:
             pass
 
