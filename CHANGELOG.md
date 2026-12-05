@@ -18,6 +18,20 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.61] - 2026-12-05
+
+Frozen at `0dbd491d75dbe40926cdc25e44020c2ebf3b4543`: everything merged to main after the v2.15.60 cut `a5ad0bd1f` except the v2.15.60 release merge ([#2142](https://github.com/foolzzz/looper/pull/2142)): #2140, #2132, #2120, #2112, #2148, #2144, #2150, #2115, #2145, #2131, #2138. No migration and no dependency change.
+
+### Added
+
+- **Card buttons on the lark-cli channel** ([#2144](https://github.com/foolzzz/looper/pull/2144)): with `cards.actions.enabled` on, the lark-cli channel sends cards with buttons, updates them with the result of a press and reads presses from a second lark-cli consumer. Default off; nothing changes until enabled.
+- **The number of daily message backups kept is configurable** ([#2145](https://github.com/foolzzz/looper/pull/2145)): `[backup] messages_keep` in the ops file, 1 to 60, default 7 (unchanged). An existing backup directory with group or other permissions is tightened to 0700 before the next backup.
+- **Usage-limit pauses and refusals are visible** ([#2138](https://github.com/foolzzz/looper/pull/2138)): with `engine.admission.enabled` on, one alert when an account's background lane pauses and one when it resumes, held firings stay due with a typed `usage_hold`, and a synthetic refusal freezes the account until its reset; `engine.limit_signals.enabled` also records the rejected window. Both default off; nothing changes until enabled.
+
+### Internal
+
+- **CI pool and evals** ([#2140](https://github.com/foolzzz/looper/pull/2140), [#2148](https://github.com/foolzzz/looper/pull/2148), [#2150](https://github.com/foolzzz/looper/pull/2150), [#2112](https://github.com/foolzzz/looper/pull/2112), [#2115](https://github.com/foolzzz/looper/pull/2115), [#2131](https://github.com/foolzzz/looper/pull/2131)): pool-job workarounds removed, a pod reserved for the summary job, a memory breakdown in the CI report, and eval expectations and the `worker_interrupted` grader corrected. No product behaviour.
+
 ### Changed
 
 - **Sign-in is separate from the operator token, and credentials are accepted from this machine only** ([#2120](https://github.com/foolzzz/looper/pull/2120)). Every item below has a way to undo or adjust it:
@@ -26,6 +40,7 @@ How the agent system works today is described in
   - An API client token (`lpc_`) can no longer export or import the configuration (including the export file the Manager tool writes) or run `system.check`. Use the operator token: `loopercli config ...` and `loopercli doctor` now need `--operator-token-file <file>`.
   - A server on a non-loopback address now refuses requests whose Host is not an IP address, `localhost`, the host of `public_url`, or a name listed in the new `allowed_hosts` of the `[server]` section of the ops file (file only, for example `allowed_hosts = ["mac.local"]`); the refusal names the setting. A loopback server now also accepts the host of `public_url` and the names in `allowed_hosts`. To undo, list the name you use in `allowed_hosts`.
   - Failed password sign-ins are limited per source and the counts survive a restart (`login-limits` in the runtime root): five failures lock that source for 60 seconds, doubling up to 900. There is no longer one global lock, so one source's failures never lock another source or the owner signing in on this machine; many failures within ten minutes only log a warning and show as `sign-in attempts` in the startup self-check. A forwarding header never chooses the source: requests that arrive through a proxy on this machine share one count, or, if the proxy appends `X-Forwarded-For` and you set `trusted_proxy = true` in the `[server]` section of the ops file, count per client address. If the owner is locked out, sign in at this machine with "looper dashboard", or delete `login-limits` and restart.
+- **An API client chat with a scenario Manager runs in the client's own session with that Manager** ([#2132](https://github.com/foolzzz/looper/pull/2132)): the Manager's persona and task scope stay in the turn, the tools are the Manager's own tools that the API client allowlist names, and a client turn never confirms a pending operation (a high-risk call is refused; only the operator can authorize it). The operator's own chats and a client's chat with the default Manager are unchanged.
 
 ## [2.15.60] - 2026-12-04
 
