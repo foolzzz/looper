@@ -147,6 +147,15 @@ and the node's available memory. Read the database's peak from `memory.peak`: it
 peak is about `memory.peak` minus 1 GiB of process memory. The size at the end is after the tests' cleanup, far below
 the peak; do not read headroom from it. The 5-second sampler used for the table below has been removed.
 
+The same step also prints one `memory.stat` line per cgroup (the job and the database container) with `anon`, `file`,
+`shmem`, `file_dirty`, `file_writeback` and the `memory.events` counters `high`, `max`, `oom` and `oom_kill` (`n/a`
+when a file is missing). `memory.peak` alone cannot attribute the bytes: it counts reclaimable page cache (`file`) and
+tmpfs pages (`shmem`) together with process memory, so a container can sit at its peak with `oom_kill` 0. Read `anon`
+for what the database's processes actually hold, and add `shmem` on top for the tmpfs data. In `memory.events`,
+`max` > 0 with `oom_kill` 0 means the cgroup reached its limit and the kernel reclaimed memory without killing a
+process; a non-zero `oom_kill` is the hard failure. Every read falls back to `n/a` and the step stays `if: always()`,
+so the report never fails the job.
+
 Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run, pool shards 2, 3 and 4 of 4). A
 later full run in foolzzz/looper#2139 peaked higher (data directory up to 9.6 GB, database `memory.peak` up to
 10.7 GB); size by those numbers:
