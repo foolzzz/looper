@@ -11,6 +11,7 @@ import pytest
 
 from looper.agents import agent_settings, config_transfer as transfer, dsh_plugin_switch, projects, profile_registry
 from looper.agents.engine_options import EngineOptions
+from looper.agents.ops import client_policy
 from looper.agents.profile_registry import RegistryError
 from looper.agents.v1_domains import dsh_plugins as plugin_domain
 from looper.db import agent_setting_layers, connection, migrations, profile_registry as db
@@ -350,10 +351,13 @@ def test_an_api_client_cannot_write_engine_options_but_the_operator_can(tmp_path
             assert status == 403, answer
             assert await pool.fetchval("SELECT engine_options FROM agent_profiles WHERE id = $1", pid) == before
             assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE name = 'Client made'") == 0
-            # a read-modify-write body that sends the stored value back unchanged is accepted, and writes nothing
+            # a read-modify-write body that sends the stored value back unchanged is refused too: a profile change
+            # waits for the operator, whatever it carries
             status, answer = await call("profiles.update", {"profile_id": pid, "fields": {
                 "engine_options": json.loads(before), "web_search": False}}, client=True)
-            assert status != 403, answer
+            assert (status, answer["error"]["code"], answer["error"]["message"]) == (
+                403, "forbidden", client_policy.MESSAGE), answer
+            assert await pool.fetchval("SELECT engine_options FROM agent_profiles WHERE id = $1", pid) == before
             # the operator writes as today
             status, answer = await call("profiles.update", {"profile_id": pid, "fields": {
                 "engine_options": {"dsh_plugins": [entry(id="two", name="@synthetic/two")]}}})
