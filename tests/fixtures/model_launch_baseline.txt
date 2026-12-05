@@ -59,6 +59,7 @@ looper/agents/tiers/manager.py	ManagerAgent._load_agent_settings	0	load_agent_se
 looper/agents/tiers/manager.py	ManagerAgent.settings_profile_name	0	load_agent_settings	manager
 looper/agents/tiers/manager.py	ManagerAgent.session_view	0	load_agent_settings	manager
 looper/agents/tiers/manager.py	ManagerAgent.select_session_profile	0	load_agent_settings	manager
+looper/agents/tiers/manager.py	ManagerAgent.select_operator_profile	0	load_agent_settings	manager
 looper/agents/tiers/planner.py	PlannerAgent._exchange_once.limits	0	load_agent_settings	gate,planner
 looper/agents/tiers/planner.py	PlannerAgent._load_agent_settings	0	load_agent_settings	gate,planner
 looper/agents/tiers/planner_budget.py	_launch	0	load_agent_settings	planner,reviewer,worker
