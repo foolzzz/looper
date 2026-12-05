@@ -316,7 +316,7 @@ class LarkChannelAdapter(ChannelAdapter):
         self._collector_task: asyncio.Task[Any] | None = None
         self._catchup_task: asyncio.Task[Any] | None = None
         self._catchup_retry_task: asyncio.Task[Any] | None = None
-        self._catchup_status: dict[str, Any] = {"pending": 0, "dropped": 0, "windows": [], "unhandled": []}
+        self._catchup_status: dict[str, Any] = {"pending": 0, "dropped": 0, "windows": []}
         self._heartbeat_task: asyncio.Task[Any] | None = None
         self._bot_poll_task: asyncio.Task[Any] | None = None
         self._bot_poll_logged_at: float | None = None
@@ -901,11 +901,12 @@ class LarkChannelAdapter(ChannelAdapter):
             windows = [window for window in self._catchup_status["windows"]
                        if window["state"] != "dropped"
                        or window["recorded_at"] >= time() - DELIVERY_WINDOW.total_seconds()]
-            unhandled = [record for record in self._catchup_status["unhandled"]
+            unhandled = [record for record in self._catchup_status.get("unhandled", [])
                          if record["recorded_at"] >= time() - DELIVERY_WINDOW.total_seconds()]
             info["catchup"] = {"pending": self._catchup_status["pending"],
-                               "dropped": sum(w["state"] == "dropped" for w in windows) + len(unhandled),
-                               "windows": windows, "unhandled": unhandled}
+                               "dropped": sum(w["state"] == "dropped" for w in windows)
+                                          + sum(not record["window_keys"] for record in unhandled),
+                               "windows": windows, **({"unhandled": unhandled} if unhandled else {})}
         if self._transport.kind is LarkTransportKind.CLI:
             info["lark_cli_available"] = self._transport.available()
         else:
@@ -1099,8 +1100,8 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _catch_up(self, boundary: float | None) -> None:
         stats = dict(chats_scanned=0, messages_found=0, handled=0, duplicates=0, too_old=0, failures=0,
                      threads_scanned=0, thread_failures=0, thread_roots_capped=0)
-        pass_started = time()
-        expired = boundary is not None and pass_started - boundary > _CATCHUP_MAX_AGE
+        pass_started = await self._inbox.begin_pass() if self._inbox is not None else time()
+        expired = boundary is not None and time() - boundary > _CATCHUP_MAX_AGE
         unhandled: dict[str, dict[str, float]] = {}
         discovering = False
         waiting_for_consumer = False

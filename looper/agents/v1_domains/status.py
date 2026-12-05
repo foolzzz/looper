@@ -23,7 +23,7 @@ _CATCHUP_WINDOW = _object({
     "chat_id": _STR, "start": {"type": "number"}, "end": {"type": "number"},
     "state": {"type": "string", "enum": ["pending", "dropped"]}, "attempts": _INT,
     "reason": {"enum": [None, *(reason.value for reason in CatchupDropReason)]},
-    "recorded_at": {"type": "number"}, "thread_id": _STR, "note": _STR,
+    "recorded_at": {"type": "number"}, "thread_id": _STR, "note": _STR, "record_id": _STR,
 }, ["chat_id", "start", "end", "state", "attempts", "reason"])
 _CATCHUP_RECORD = _object({
     "record_id": _STR, "pass_id": _STR, "chat_id": _STR, "chat_name": _STR,

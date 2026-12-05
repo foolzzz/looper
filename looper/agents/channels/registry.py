@@ -76,6 +76,8 @@ class ChannelRegistry:
         checks = []
         for channel in self.list_channels():
             for window in channel.get("catchup", {}).get("windows", []):
+                if window.get("record_id"):
+                    continue  # reported through its record below
                 state, chat, start = window["state"], window["chat_id"], window["start"]
                 times = [datetime.fromtimestamp(window[key], timezone.utc).isoformat() for key in ("start", "end")]
                 checks.append({

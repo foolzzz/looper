@@ -232,17 +232,17 @@ class LarkInbox(SQLiteInbox):
             self._db.execute("DELETE FROM catchup_unhandled_seen WHERE at < ?", (cutoff,))
         records = [self._record(row) for row in self._db.execute(f"SELECT {_RECORD_COLUMNS} FROM catchup_unhandled "
                                                                   "ORDER BY oldest, record_id")]
-        covered = {key for record in records for key in record["window_keys"]}
+        covered = {key: record["record_id"] for record in records for key in record["window_keys"]}
         pending = len(windows)
         windows.extend({"chat_id": chat, "start": start, "end": end, "attempts": attempts,
                         "state": CatchupState.DROPPED.value, "reason": reason, "recorded_at": recorded_at,
-                        **({"thread_id": thread_id} if thread_id else {}), **({"note": note} if note else {})}
+                        **({"thread_id": thread_id} if thread_id else {}), **({"note": note} if note else {}),
+                        # A window a record reports is listed in the self-check through that record.
+                        **({"record_id": covered[key]} if (key := window_key(chat, thread_id, start, end, reason)) in covered else {})}
                        for chat, start, end, attempts, reason, recorded_at, thread_id, note in self._db.execute(
-                           "SELECT chat_id, start, end, attempts, reason, recorded_at, thread_id, note FROM catchup_dropped ORDER BY start, end, chat_id")
-                       # A window a record already reports is shown through that record.
-                       if window_key(chat, thread_id, start, end, reason) not in covered)
-        return {"pending": pending, "dropped": len(windows) - pending + len(records), "windows": windows,
-                "unhandled": records}
+                           "SELECT chat_id, start, end, attempts, reason, recorded_at, thread_id, note FROM catchup_dropped ORDER BY start, end, chat_id"))
+        dropped = len(windows) - pending + sum(not record["window_keys"] for record in records)
+        return {"pending": pending, "dropped": dropped, "windows": windows, **({"unhandled": records} if records else {})}
 
     @staticmethod
     def _record(row: tuple[Any, ...]) -> dict[str, Any]:
@@ -251,6 +251,11 @@ class LarkInbox(SQLiteInbox):
         return {"record_id": record_id, "pass_id": pass_id, "chat_id": chat_id, "chat_name": chat_name,
                 "message_count": count, "oldest": oldest, "newest": newest, "reason": reason, "detail": detail,
                 "window_keys": json.loads(keys), "recorded_at": recorded_at, "notified_at": notified_at}
+
+    @serialized
+    def begin_pass(self) -> float:
+        """The store's own clock at the start of a pass: the records compare it with their drop times."""
+        return time()
 
     @serialized
     def record_unhandled(self, pass_id: str, pass_started: float, messages: dict[str, dict[str, float]],
