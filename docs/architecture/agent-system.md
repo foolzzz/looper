@@ -760,6 +760,10 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   follow-up, produce the fixed failure notice with the turn's existing blocks. Off, replies, prompts,
   command lines, record writes and channel calls retain their existing behavior. Dashboard controls and
   turn metrics await their respective UI and metrics work.
+- **Host admission** (`host_admission.py`, `engine.host_admission.mode`, default off): the operator-only v1
+  operations `host_admission.get`, `host_admission.update` and `host_admission.release` read the mode and
+  waiters, switch between `off`/`observe`/`enforce`, or release one waiting run. They are not chat settings and
+  change no model-visible content; see [Host admission for heavy work](#host-admission-for-heavy-work).
 - **Session budget** (`session_budget.py`, `tiers/manager_budget.py`, `manager.turn_budget_usd`, default off;
   assistant-layer RFC section 5.4): after handing a user or completion turn's reply to its channel, the Manager
   keeps that session's lock while it records the final main-loop context and turn cost and applies `decide`.
@@ -4338,6 +4342,47 @@ start, and they reach the provider's rate limits, the machine's processes and
 memory, and the spend at once. The knobs that bound it: a schedule's
 `max_parallel_runs` and `task_limits`, the role defaults in Settings → Roles,
 and a task's own limits.
+
+### Host admission for heavy work
+
+`engine.host_admission.mode` (`off` by default; operator-only
+`host_admission.get/update/release`, never part of chat settings) adds a
+host-level gate in front of the account slot. It only wraps heavy process
+starts — Worker and Reviewer runs, acceptance checks and wait-command checks —
+and never a Manager or Planner turn, a consult, the processor or the routing
+loop, so decisions and message draining continue while the machine cannot
+start another heavy process. The verdict is a pure function of the host's
+one-minute load per CPU, available-memory ratio, the control-plane fence and
+the number of heavy runs already admitted, evaluated per lane with separate
+background and user-task thresholds and a lower resume threshold (hysteresis).
+At most one heavy run is admitted per 15 s check interval.
+
+In `observe` mode every entry reads the signals once, counts and logs what
+enforce mode would hold, and starts immediately: nothing is ever delayed. In
+`enforce` mode eligible runs queue in memory, oldest and highest-priority lane
+first. Background and scheduled work stops waiting after 30 minutes and fails
+with the typed transient cause `host_overload`, handled by the existing failure
+flow; a user task is never failed automatically — after 10 minutes it appears
+in the operator's "needs you" summary (`host_holds`) and keeps waiting until an
+operator releases it with `host_admission.release`. A run waiting here is
+excluded from a service drain, and a stop while waiting cancels it immediately
+without leaving state behind. The gate holds no durable state, so a server
+restart starts with an empty queue.
+
+The host signals describe the machine that runs the service. When heavy work
+shares a container VM with the service's database, the VM can run out of memory
+while the host looks fine, and the default signals cannot see it. An optional,
+default-off source covers that blind spot: set the environment variable
+`LOOPER_HOST_ADMISSION_VM_CONTAINER` to the name of a running container on the
+same VM and the gate reads `MemAvailable` and `SwapFree` from inside it
+(`docker exec <name> cat /proc/meminfo`, 5 s timeout) in a background refresher: one read in flight, refreshed every 30 s, and the start path only looks at the cached value (missing or older than 60 s counts as unknown, so the first starts after boot see no reading). Low
+available memory (hold below 10%, resume above 15%; background 15%/20%) or
+nearly exhausted swap (hold below 5%, resume above 10%; background 10%/15%)
+holds with reason `vm_memory`. A failed or timed-out read is "unknown" and
+never holds, delays or fails a start by itself; in `observe` mode the
+reading is only counted and logged. Without the variable nothing is read.
+Observe mode does not register running owners, so the concurrency-limit
+reason is not counted there; calibrate that limit in `enforce` only.
 
 ### Project lessons: bounded hints with frozen task snapshots
 

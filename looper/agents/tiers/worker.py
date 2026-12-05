@@ -58,7 +58,7 @@ from ..supervisor import RECANCEL_SEC, cancel_tasks
 from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings, load_agent_settings, load_task_limit
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
-from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, vault
+from .. import admission, attempts, cost_guard, cost_dispatch, failures, host_admission, outbound_hook, proc_tree, reported_files, vault
 from .. import git_jail, git_safe, ref_links
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
@@ -755,6 +755,14 @@ class ConsumeStart(StrEnum):
 
 class _QuotaWaitExpired(RuntimeError):
     pass
+
+
+class _HostWaitExpired(RuntimeError):
+    """A background run's bounded host-admission wait ended; carries the typed host reason."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"the host stayed overloaded ({reason})")
+        self.reason = reason
 
 
 @dataclass
@@ -2711,13 +2719,22 @@ class WorkerPool:
                         lane = admission.Lane.RECOVERY
                 if admission.enabled():
                     self._admission_waiting.add(ctx.worker_id)
-                async with self._account_slot(ctx, lane):
-                    self._admission_waiting.discard(ctx.worker_id)
-                    if admission.enabled():
-                        ctx.started_at = datetime.now(timezone.utc)
-                        if isinstance(ctx.handle, KeptRun):
-                            ctx.handle.manifest["started_at"] = ctx.started_at.isoformat()
-                    result = await self._execute_once(ctx, fallbacks)
+                async with self._host_slot(ctx, lane):
+                    async with self._account_slot(ctx, lane):
+                        self._admission_waiting.discard(ctx.worker_id)
+                        if admission.enabled():
+                            ctx.started_at = datetime.now(timezone.utc)
+                            if isinstance(ctx.handle, KeptRun):
+                                ctx.handle.manifest["started_at"] = ctx.started_at.isoformat()
+                        result = await self._execute_once(ctx, fallbacks)
+            except _HostWaitExpired as exc:
+                if ctx.handle is not None:
+                    await ctx.handle.end()
+                result = await self._control_failure(
+                    _verify_failed(str(exc)) if is_verify else _work_failed(str(exc)),
+                    failures.Failure(failures.FailureCause.HOST_OVERLOAD),
+                    provider_id=ctx.launch.profile.provider.id)
+                break
             except _QuotaWaitExpired as exc:
                 if ctx.handle is not None:
                     await ctx.handle.end()
@@ -2787,6 +2804,41 @@ class WorkerPool:
         if signal := self._engine_runs.get(envelope.target.agent_id):
             result = {**result, "engine_run": signal}
         return {**result, "fallback": fallbacks} if fallbacks else result
+
+    @contextlib.asynccontextmanager
+    async def _host_slot(self, ctx: RunContext, lane):
+        """Host-level admission, taken before the account slot. Off mode is byte-identical (the gate yields at once).
+
+        A background run that exhausts its bounded wait fails with the typed host_overload reason; a user task is
+        never failed and asks for the operator instead. A stop while waiting cancels this context immediately.
+        """
+        if not host_admission.enabled():
+            yield
+            return
+        self._admission_waiting.add(ctx.worker_id)
+
+        async def on_wait(text: str) -> None:
+            await self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text,
+                                 category=db_activity.ActivityCategory.PROGRESS)
+
+        async def on_attention(reason) -> None:
+            await self._activity(
+                ctx.parent_task_id, ctx.worker_id, "phase",
+                f"Host still overloaded ({reason.value}) after 10 minutes; the run keeps waiting. "
+                "An operator can release it with host_admission.release.",
+                category=db_activity.ActivityCategory.PROGRESS)
+
+        try:
+            async with host_admission.slot(
+                    ctx.worker_id, lane,
+                    on_wait=on_wait, on_attention=on_attention,
+                    draining=lambda: self._drain is not None and self._drain.draining,
+                    context={"task_id": ctx.parent_task_id}):
+                yield
+        except host_admission.HostAdmissionExpired as exc:
+            raise _HostWaitExpired(exc.reason.value) from exc
+        finally:
+            self._admission_waiting.discard(ctx.worker_id)
 
     @contextlib.asynccontextmanager
     async def _account_slot(self, ctx: RunContext, lane):
