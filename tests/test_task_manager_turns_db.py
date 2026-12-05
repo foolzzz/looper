@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import inspect
 import subprocess
-import time
 from pathlib import Path
 from dataclasses import replace
 from unittest.mock import AsyncMock
@@ -15,7 +14,8 @@ from looper.agents.message import channel_address
 from looper.agents.tiers import task_manager as tm
 from looper.db import agent_sessions, llm_records, tasks
 from tests.db_support import run_db, until
-from tests.task_manager_support import NativeTaskManager, Sink, submit_and_wait
+from tests.task_manager_support import (NativeTaskManager, Sink, resume_dies_before_its_first_readback_write,
+                                        submit_and_wait)
 
 
 async def stop(pool, task_id, message_id):
@@ -276,17 +276,7 @@ def test_resume_failure_prefixes_fenced_history_once(monkeypatch, tmp_path, nati
 def test_resume_that_dies_before_the_readback_is_written_falls_back_to_a_fresh_session(monkeypatch, tmp_path, native):
     """The resumed process is gone but not yet reaped when the readback writes to it: its stdin fails first, and the
     turn must still take the fresh-session path instead of being refused as an unavailable readback."""
-    from looper.agents import claude_cli
-    real_control, killed = claude_cli.ResidentClaude.control, []
-
-    async def control(self, request, **kwargs):
-        if "--resume" in self.command and not killed:
-            killed.append(self.pid)
-            self._process.kill()
-            time.sleep(0.3)  # blocks the loop: the process is dead, but the loop has not seen the exit yet
-        return await real_control(self, request, **kwargs)
-
-    monkeypatch.setattr(claude_cli.ResidentClaude, "control", control)
+    killed = resume_dies_before_its_first_readback_write(monkeypatch)
 
     async def check(db):
         task_id, _, _ = await native.create(db)

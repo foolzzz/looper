@@ -11,7 +11,8 @@ from looper.agents import chat_scope_alerts, operator_identity, task_manager_saf
 from looper.agents.tiers import task_manager as tm
 from looper.db import agent_sessions
 from tests.db_support import DSN, run_db, until
-from tests.task_manager_support import NativeTaskManager, Sink, submit_and_wait
+from tests.task_manager_support import (NativeTaskManager, Sink, resume_dies_before_its_first_readback_write,
+                                        submit_and_wait)
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 VERSION = safety.VERIFIED_CLI_VERSION
@@ -227,6 +228,32 @@ def test_the_fresh_process_after_a_failed_resume_is_read_back_too(monkeypatch, t
             assert len(native.records("launch")) == 3  # first, the resume that exited, the fresh one
             assert [row["text"] for row in native.records("input")] == ["one"]  # nothing was sent to the fresh process
             assert safety.refusal_counts[("launch_setting_mismatch", "launch", VERSION)] == 1
+            assert not pool.agent(task_id).resident.started and len(alerts) == 1
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch, timeout=40)
+
+
+def test_a_resume_that_died_unreaped_still_reads_the_fresh_process_back(monkeypatch, tmp_path, native, alerts):
+    """The resumed process is dead but not yet reaped when the readback writes to it: the fresh process that replaces
+    it is read back, and its wider setting is what refuses the turn (not an unavailable readback of the dead one)."""
+    killed = resume_dies_before_its_first_readback_write(monkeypatch)
+
+    async def check(db):
+        task_id, _, _ = await native.create(db)
+        pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 2)
+        try:
+            await submit_and_wait(pool, task_id, "one", message_id="one")
+            await pool.close(task_id)
+            override(native, WIDER)
+            sink = Sink()
+            await pool.submit(task_id, "two", message_id="two", sink=sink)
+            await sink.done()
+            assert killed
+            assert sink.finals[-1][1] == "refused" and "sandbox.excludedCommands" in sink.finals[-1][0]
+            assert [row["text"] for row in native.records("input")] == ["one"]
+            assert safety.refusal_counts[("launch_setting_mismatch", "launch", VERSION)] == 1
+            assert ("readback_unavailable", "resume", VERSION) not in safety.refusal_counts
             assert not pool.agent(task_id).resident.started and len(alerts) == 1
         finally:
             await pool.shutdown()
