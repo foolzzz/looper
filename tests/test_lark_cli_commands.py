@@ -423,7 +423,6 @@ def test_a_consumer_that_stops_is_started_again_after_a_pause(tmp_path: Path, la
 
     async def main() -> None:
         adapter = _adapter(tmp_path)
-        adapter._transport.inner.cards_enabled = None  # this test is about the message consumer alone
         adapter._bus = MessageBus(runtime_root=tmp_path)
         adapter._running = True
 

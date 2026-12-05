@@ -5,6 +5,7 @@ it uses a stub."""
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from pathlib import Path
 from typing import Any
@@ -101,35 +102,150 @@ async def _drain(transport: CliTransport, *, seconds: float, until: Any = None) 
     return seen
 
 
-def test_second_consumer_runs_only_while_the_switch_is_on_and_is_restarted(
-        lark_cli_stand_in: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LARK_EVAL_FOLLOW", "1")  # the message consumer stays up, as the real one does
-    monkeypatch.setattr(CliTransport, "CARD_POLL_SECONDS", 0.05)
-    monkeypatch.setattr(CliTransport, "CARD_RESTART_SECONDS", 0.05)
+def _adapter(tmp_path: Path) -> LarkChannelAdapter:
+    return LarkChannelAdapter(runtime_root=tmp_path, channel_type="lark",
+                              allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})),
+                              bot_open_id="ou_bot0000001")
+
+
+def test_press_consumer_runs_only_while_the_switch_is_on_and_is_restarted(
+        lark_cli_stand_in: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(LarkChannelAdapter, "_CARD_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(LarkChannelAdapter, "_CARD_RESTART_SECONDS", 0.05)
+    monkeypatch.setattr(LarkChannelAdapter, "_CARD_RESTART_CAP", 0.2)
     _world(lark_cli_stand_in, card_events=[_press("evA"), _press("evB", json.dumps({"looper": "tok:no"}))])
+    state = {"on": False}
+    pressed: list[dict[str, Any]] = []
+
+    async def enabled() -> bool:
+        return state["on"]
+
+    monkeypatch.setattr(card_actions, "enabled", enabled)
 
     async def main() -> None:
-        off = CliTransport()  # no switch wired: the message stream alone, as before cards
-        await _drain(off, seconds=1.5)
-        assert _consumers(lark_cli_stand_in, "card.action.trigger") == 0
-        for enabled in (False, True):
-            transport = CliTransport()
+        adapter = _adapter(tmp_path)
 
-            async def switch(on: bool = enabled) -> bool:
-                return on
+        async def record(event: dict[str, Any]) -> None:
+            pressed.append(event)
 
-            transport.cards_enabled = switch
-            events = await _drain(
-                transport, seconds=15.0 if enabled else 2.0,
-                until=lambda: enabled and _consumers(lark_cli_stand_in, "card.action.trigger") >= 2)
-            started = _consumers(lark_cli_stand_in, "card.action.trigger")
-            presses = [e for e in events if e.get("type") == "card.action.trigger"]
-            if not enabled:
-                assert started == 0 and presses == []
-            else:
-                # The stand-in's consumer ends after one delivery and is started again: its repeats are dropped.
-                assert started >= 2
-                assert [e["event_id"] for e in presses] == ["evA", "evB"]
+        adapter._card_press = record  # type: ignore[method-assign]
+        task = asyncio.create_task(adapter._card_supervisor())
+        await asyncio.sleep(1.0)
+        assert _consumers(lark_cli_stand_in, "card.action.trigger") == 0 and pressed == []  # switch off
+        state["on"] = True
+        for _ in range(150):
+            await asyncio.sleep(0.1)
+            if _consumers(lark_cli_stand_in, "card.action.trigger") >= 2 and len(pressed) >= 2:
+                break
+        # The stand-in's consumer ends after one delivery and is started again: its repeats are dropped.
+        assert _consumers(lark_cli_stand_in, "card.action.trigger") >= 2
+        assert [e["event_id"] for e in pressed] == ["evA", "evB"]
+        state["on"] = False
+        await asyncio.sleep(1.0)
+        started = _consumers(lark_cli_stand_in, "card.action.trigger")
+        await asyncio.sleep(0.5)
+        assert _consumers(lark_cli_stand_in, "card.action.trigger") == started  # stopped with the switch
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(main())
+
+
+def test_a_press_consumer_that_cannot_start_backs_off_and_its_failure_is_logged(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(LarkChannelAdapter, "_CARD_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(LarkChannelAdapter, "_CARD_RESTART_SECONDS", 0.05)
+    monkeypatch.setattr(LarkChannelAdapter, "_CARD_RESTART_CAP", 0.4)
+    starts: list[float] = []
+
+    async def on() -> bool:
+        return True
+
+    monkeypatch.setattr(card_actions, "enabled", on)
+
+    async def main() -> None:
+        adapter = _adapter(tmp_path)
+
+        async def broken() -> None:
+            starts.append(asyncio.get_running_loop().time())
+            raise FileNotFoundError("lark-cli")
+
+        adapter._consume_cards = broken  # type: ignore[method-assign]
+        task = asyncio.create_task(adapter._card_supervisor())
+        await asyncio.sleep(1.5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(main())
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert len(starts) >= 3 and gaps[1] > gaps[0] * 1.5 and max(gaps) < 1.0  # doubling, capped
+    assert "the press consumer failed" in caplog.text
+
+
+def test_presses_are_taken_at_most_a_few_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(LarkChannelAdapter, "_CARD_PRESSES", 2)
+    pulled: list[int] = []
+    running = {"now": 0, "most": 0}
+    release = asyncio.Event()
+
+    async def main() -> None:
+        adapter = _adapter(tmp_path)
+
+        async def card_events() -> Any:
+            for number in range(10):
+                pulled.append(number)
+                yield {"type": "card.action.trigger", "event_id": str(number)}
+
+        async def slow(event: dict[str, Any]) -> None:
+            running["now"] += 1
+            running["most"] = max(running["most"], running["now"])
+            await release.wait()
+            running["now"] -= 1
+
+        adapter._transport.inner.card_events = card_events  # type: ignore[attr-defined,method-assign]
+        adapter._card_press = slow  # type: ignore[method-assign]
+        task = asyncio.create_task(adapter._consume_cards())
+        await asyncio.sleep(0.3)
+        assert running["most"] == 2 and len(pulled) <= 3  # the rest wait in the pipe, not in memory
+        release.set()
+        await asyncio.wait_for(task, 5)
+        assert len(pulled) == 10 and running["most"] == 2
+
+    asyncio.run(main())
+
+
+def test_with_the_switch_off_the_message_stream_is_the_plain_stream(
+        lark_cli_stand_in: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pre-PR behaviour, pinned: no wrapper or queue on the message stream, no switch read while it runs, no press
+    subscription, and a consumer that is slow holds back the reader (nothing is read ahead)."""
+    reads = {"settings": 0, "lines": 0}
+
+    async def enabled() -> bool:
+        reads["settings"] += 1
+        return False
+
+    monkeypatch.setattr(card_actions, "enabled", enabled)
+    assert not hasattr(CliTransport, "cards_enabled") and not hasattr(CliTransport(), "cards_enabled")
+    assert inspect.isasyncgenfunction(CliTransport.events) and "Queue" not in inspect.getsource(CliTransport.events)
+
+    async def main() -> None:
+        events = await _drain(CliTransport(), seconds=1.5)
+        assert [e["message_id"] for e in events] == ["om_9", "om_10", "om_11", "om_12", "om_13"]
+        assert reads["settings"] == 0 and _consumers(lark_cli_stand_in, "card.action.trigger") == 0
+
+        async def lines(reader: Any, limit: int) -> Any:
+            for number in range(50):
+                reads["lines"] += 1
+                yield json.dumps({"type": "im.message.receive_v1", "message_id": f"om_{number}"}).encode()
+
+        monkeypatch.setattr("looper.agents.channels.lark_transport._bounded_lines", lines)
+        stream = CliTransport().events()
+        for _ in range(2):
+            await stream.__anext__()
+            await asyncio.sleep(0.2)  # a slow consumer
+        assert reads["lines"] <= 3  # before the PR: 2; a pre-read queue read all 50
+        await stream.aclose()
+        assert reads["settings"] == 0
 
     asyncio.run(main())
 
@@ -242,11 +358,192 @@ def test_a_press_patches_the_card_and_a_non_operator_press_changes_nothing(
     asyncio.run(main())
 
 
-def test_the_lark_channel_wires_the_switch_to_its_transport_and_a_stub_without_cards_stays_without(
-        tmp_path: Path) -> None:
-    adapter = LarkChannelAdapter(runtime_root=tmp_path, channel_type="lark",
-                                 allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})),
-                                 bot_open_id="ou_bot0000001")
-    assert adapter._transport.inner.cards_enabled is card_actions.enabled
+def test_the_lark_channel_has_card_writes_and_buttons_but_no_switch_on_its_transport(tmp_path: Path) -> None:
+    adapter = _adapter(tmp_path)
+    assert not hasattr(adapter._transport.inner, "cards_enabled")
     assert adapter._cards is not None  # the CLI transport has card writes
     assert "lark" in card_actions.BUTTON_CHANNELS and card_actions.has_buttons(adapter.channel_id)
+
+
+# --- Who may change the card on the lark-cli channel: only a press that passed every check ---
+
+_EVENT = {"type": "card.action.trigger", "operator_id": OPEN_ID, "chat_id": "oc_dm", "message_id": "om_1",
+          "value": "tok:yes"}
+_SENT = card_actions.Card("pick", (card_actions.Button("Yes", "tok:yes"),))
+
+
+def _real_press(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, check: Any, handler: Any
+                ) -> tuple[LarkChannelAdapter, _Cli]:
+    """An adapter whose press runs the real ``respond``/``press`` with ``check`` (the card checks) and ``handler``
+    (the action), the answer window shortened so the tests run fast: checks by 0.2 s, answer by 0.4 s."""
+    async def on() -> bool:
+        return True
+
+    async def sent(value: str, channel_id: str) -> card_actions.Card:
+        return _SENT
+
+    monkeypatch.setattr(card_actions, "enabled", on)
+    monkeypatch.setattr(card_actions, "pressed_card", sent)
+    monkeypatch.setattr(card_actions, "_authorize", check)
+    monkeypatch.setattr(card_actions, "AUTHORIZE_SECONDS", 0.2)
+    monkeypatch.setattr(card_actions, "ANSWER_SECONDS", 0.4)
+    transport = _Cli()
+    adapter = LarkChannelAdapter(runtime_root=tmp_path, channel_type="lark", transport=transport,  # type: ignore[arg-type]
+                                 allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})),
+                                 bot_open_id="ou_bot0000001")
+    return adapter, transport
+
+
+async def _settle() -> None:
+    """Wait for everything a press left running (its late answer and card update)."""
+    while card_actions._kept:
+        await asyncio.gather(*tuple(card_actions._kept), return_exceptions=True)
+
+
+def _texts(transport: _Cli) -> list[str]:
+    return [json.dumps(card) for _, card in transport.patches]
+
+
+@pytest.mark.parametrize("stop_after", [0.0, 0.8])
+def test_a_refused_press_never_changes_the_card_even_when_its_check_stops_slowly(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_after: float) -> None:
+    async def refusing(event: Any) -> Any:
+        try:
+            await asyncio.sleep(10)  # the check is slow: it is cancelled at its deadline
+        except asyncio.CancelledError:
+            await asyncio.sleep(stop_after)  # and stops slowly, past the answer's deadline
+            raise
+        return card_actions.Answer(card_actions.NOT_ALLOWED["confirmation"], "error")
+
+    async def never(*args: Any) -> Any:
+        raise AssertionError("a refused press reached its action")
+
+    adapter, transport = _real_press(tmp_path, monkeypatch, check=refusing, handler=never)
+
+    async def main() -> None:
+        await adapter._card_action(dict(_EVENT))
+        await _settle()
+        assert transport.patches == []  # zero card updates
+
+    asyncio.run(main())
+
+
+def test_a_check_that_refuses_in_time_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def refusing(event: Any) -> Any:
+        return card_actions.Answer(card_actions.NOT_ALLOWED["confirmation"], "error")
+
+    adapter, transport = _real_press(tmp_path, monkeypatch, check=refusing, handler=None)
+
+    async def main() -> None:
+        await adapter._card_action(dict(_EVENT))
+        await _settle()
+        assert transport.patches == []
+
+    asyncio.run(main())
+
+
+def test_a_cancelled_press_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def hanging(event: Any) -> Any:
+        await asyncio.sleep(30)
+
+    adapter, transport = _real_press(tmp_path, monkeypatch, check=hanging, handler=None)
+
+    async def main() -> None:
+        task = asyncio.create_task(adapter._card_action(dict(_EVENT)))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await _settle()
+        assert transport.patches == []
+
+    asyncio.run(main())
+
+
+def _passing(handler: Any) -> Any:
+    async def check(event: Any) -> Any:
+        return handler, {}, "yes"
+
+    return check
+
+
+def test_an_authorised_slow_press_shows_working_then_its_result_and_the_result_is_never_overwritten(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    done = card_actions.Card("done")
+
+    async def slow(row: Any, event: Any, choice: str) -> card_actions.Answer:
+        await asyncio.sleep(0.6)  # past the answer's deadline
+        return card_actions.Answer("ok", "success", card=done)
+
+    adapter, transport = _real_press(tmp_path, monkeypatch, check=_passing(slow), handler=slow)
+
+    async def main() -> None:
+        await adapter._card_action(dict(_EVENT))
+        await _settle()
+        texts = _texts(transport)
+        assert len(texts) == 2 and "⏳" in texts[0] and "done" in texts[1] and "⏳" not in texts[1]
+
+    asyncio.run(main())
+
+
+def test_a_late_result_beating_the_working_patch_is_not_overwritten(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The settled flag: the press's result is patched while the ``working`` patch waits for the lock."""
+    done = card_actions.Card("done")
+
+    async def slow(row: Any, event: Any, choice: str) -> card_actions.Answer:
+        await asyncio.sleep(0.55)
+        return card_actions.Answer("ok", "success", card=done)
+
+    adapter, transport = _real_press(tmp_path, monkeypatch, check=_passing(slow), handler=slow)
+    gate = asyncio.Event()
+    original = transport.update_card
+
+    async def delayed(message_id: str, card: dict[str, Any]) -> None:
+        if "⏳" in json.dumps(card):
+            await gate.wait()  # the working patch is slow to go out
+        await original(message_id, card)
+
+    transport.update_card = delayed  # type: ignore[method-assign]
+
+    async def main() -> None:
+        task = asyncio.create_task(adapter._card_action(dict(_EVENT)))
+        await asyncio.sleep(0.8)
+        gate.set()
+        await task
+        await _settle()
+        texts = _texts(transport)
+        assert "done" in texts[-1] and "⏳" not in texts[-1]
+
+    asyncio.run(main())
+
+
+def test_an_authorised_press_that_ends_without_a_card_puts_the_card_back(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def slow(row: Any, event: Any, choice: str) -> card_actions.Answer:
+        await asyncio.sleep(0.6)
+        return card_actions.Answer(card_actions.HANDLED)  # no card
+
+    adapter, transport = _real_press(tmp_path, monkeypatch, check=_passing(slow), handler=slow)
+
+    async def main() -> None:
+        await adapter._card_action(dict(_EVENT))
+        await _settle()
+        texts = _texts(transport)
+        assert len(texts) == 2 and "⏳" in texts[0]
+        assert "⏳" not in texts[1] and "pick" in texts[1] and "Yes" in texts[1]  # as it was sent, with its button
+
+    asyncio.run(main())
+
+
+def test_a_fast_press_with_no_card_never_touches_the_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def quick(row: Any, event: Any, choice: str) -> card_actions.Answer:
+        return card_actions.Answer(card_actions.HANDLED)
+
+    adapter, transport = _real_press(tmp_path, monkeypatch, check=_passing(quick), handler=quick)
+
+    async def main() -> None:
+        await adapter._card_action(dict(_EVENT))
+        await _settle()
+        assert transport.patches == []
+
+    asyncio.run(main())
