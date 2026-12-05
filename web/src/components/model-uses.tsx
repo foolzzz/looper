@@ -342,7 +342,11 @@ function ModelUseEditor({
         <select
           id={selectId}
           data-profile-select={use.id}
-          className={cn(SELECT, "h-8 w-auto min-w-48 max-w-full text-xs pointer-coarse:h-11 pointer-coarse:text-base")}
+          className={cn(
+            SELECT,
+            "h-8 w-auto min-w-48 max-w-full text-xs pointer-coarse:h-11 pointer-coarse:text-base",
+            "disabled:cursor-not-allowed disabled:opacity-50",
+          )}
           value={currentProfileId}
           disabled={disabled}
           onChange={(event) => {
@@ -379,6 +383,15 @@ function ModelUseEditor({
         )}
         {busy && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" aria-hidden="true" />}
       </div>
+
+      {use.id.startsWith("processor.") && (
+        <p
+          data-processor-shared-note={use.id}
+          className="text-[11px] text-muted-foreground"
+        >
+          四个 processor 使用点共用同一角色层：在此切换或重置会同时改变全部四行。
+        </p>
+      )}
 
       {pending && (
         <div
@@ -760,7 +773,9 @@ export function ModelUsesSection() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
-  // A 403 operator_only answer means the viewer is an API client: list stays readable, every write control locks.
+  // The list says whether its caller holds the operator identity: a non-operator viewer locks on load.
+  const [operator, setOperator] = useState<boolean | null>(null);
+  // A 403 operator_only answer on a write locks the controls as well, e.g. when the identity changed after load.
   const [forbidden, setForbidden] = useState(false);
 
   const reload = useCallback(() => {
@@ -775,6 +790,7 @@ export function ModelUsesSection() {
       .then((result) => {
         if (controller.signal.aborted) return;
         setUses(result.uses);
+        setOperator(result.operator);
         setError("");
       })
       .catch((reason: unknown) => {
@@ -819,6 +835,8 @@ export function ModelUsesSection() {
   const groups = groupUses(items);
   const attentionCount = items.filter((item) => item.problem !== null || isUnconfigured(item)).length;
   const operatorOnlyUse = items.find((item) => item.side_effects.includes("OPERATOR_ONLY"));
+  // The list's operator flag locks on load; a write-time 403 keeps the same locked state as a fallback.
+  const locked = operator === false || forbidden;
 
   return (
     <div className="max-w-5xl space-y-5">
@@ -849,7 +867,7 @@ export function ModelUsesSection() {
         </div>
       )}
 
-      {forbidden && (
+      {locked && (
         <div
           role="alert"
           data-forbidden-notice="true"
@@ -860,7 +878,7 @@ export function ModelUsesSection() {
       )}
       {operatorOnlyUse && (
         <p data-operator-only-notice={operatorOnlyUse.id} className="rounded-lg border border-border bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground">
-          「{USE_COPY[operatorOnlyUse.id]?.title ?? operatorOnlyUse.id}」（<code className="font-mono">{operatorOnlyUse.id}</code>）仅操作者可修改；其他身份访问时该行控件停用并返回 operator_only。
+          「{USE_COPY[operatorOnlyUse.id]?.title ?? operatorOnlyUse.id}」（<code className="font-mono">{operatorOnlyUse.id}</code>）仅操作者可修改；非操作者访问时本页全部写入控件停用，对该行的写入还会返回 operator_only。
         </p>
       )}
 
@@ -885,7 +903,7 @@ export function ModelUsesSection() {
                   <ModelUseRow
                     key={item.id}
                     use={item}
-                    locked={forbidden}
+                    locked={locked}
                     onChanged={reload}
                     onForbidden={() => setForbidden(true)}
                   />
