@@ -666,6 +666,7 @@ def test_a_stop_arriving_as_a_send_finishes_ends_and_records_it_once(
             assert outbound.done()
             sends = [call for call in _calls(lark_cli_stand_in) if "+messages-send" in call]
             assert len(sends) == 1 and "--idempotency-key" not in sends[0]
+            await bus.journal.run_exclusive(lambda: None)  # the queued delivered mark lands first
             delivered_log = tmp_path / ".local" / "agent-bus" / "delivered.txt"
             delivered = delivered_log.read_text().splitlines() if delivered_log.exists() else []
             assert recorded == [True]

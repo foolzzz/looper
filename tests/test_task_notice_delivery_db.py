@@ -120,10 +120,10 @@ def test_outbound_metrics_share_the_notice_decision(tmp_path, monkeypatch, chann
         adapter, sender, notice, queued, status = await prepare(pool, tmp_path, monkeypatch, channel=channel)
         sender.return_value = DeliveryReceipt(channel, True, external_id="synthetic-receipt")
 
-        async def subscribe(channel_id):
+        async def subscribe(channel_id, settle=True):
             yield queued
 
-        adapter._bus = SimpleNamespace(subscribe=subscribe, runtime_root=tmp_path)
+        adapter._bus = SimpleNamespace(subscribe=subscribe, settle_soon=lambda ids: None, runtime_root=tmp_path)
         adapter._running = True
         await adapter._outbound_loop()
         await asyncio.gather(*turn_metrics._pending)
