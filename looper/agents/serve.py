@@ -1060,13 +1060,15 @@ async def _run_agent_system_watched(
         # service manager restart us into the same failure. The listener answers liveness; nothing database-backed
         # starts (no lease, no pool) until the database answers again, then the normal start-up runs unchanged.
         degraded_state = DatabaseDegraded.begin()
+        degraded_stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        # Install the shutdown handlers before the listener accepts: a signal that lands the moment the port
+        # is open must start a graceful shutdown, not hit the default disposition and kill the process.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop_signal_handler(degraded_stop))
         http_server = await _start_degraded_listener(
             ops=ops, host=host, port=port, runtime_root=runtime_root,
             operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
-        degraded_stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop_signal_handler(degraded_stop))
         try:
             database_came_back = await _wait_for_database(dsn, degraded_state, degraded_stop)
             if not database_came_back:
