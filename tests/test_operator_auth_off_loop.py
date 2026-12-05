@@ -103,8 +103,8 @@ def test_sign_in_checks_never_read_files_on_the_loop_thread(tmp_path: Path, monk
             assert "dashboard" in (await asyncio.to_thread(_get, f"{base}/login", cookie))[2]
             # The v1 gate, the status flag and the evidence route ask the same two questions.
             headers = {"cookie": cookie["Cookie"], "host": f"127.0.0.1:{server._port}"}
-            assert await server._is_operator(headers) and await server._has_session(headers)
-            assert await server._client_principal(headers, "127.0.0.1") is not None
+            assert await server._is_operator(headers, local=True) and await server._has_session(headers)
+            assert await server._client_principal(headers, local=True) is not None
 
             # A cookie nobody issued falls through to the password record; the login page reads it as well.
             stale = {"Cookie": f"{cookie_name}=not-a-session"}

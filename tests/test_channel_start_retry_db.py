@@ -55,7 +55,8 @@ def test_channel_start_recovers_or_reports_failure(monkeypatch, tmp_path, caplog
         monkeypatch.setattr(LarkChannelAdapter, "start", start)
         registry = ChannelRegistry(MessageBus(runtime_root=tmp_path))
         monkeypatch.setattr(registry, "_retry_wait", wait, raising=False)
-        server = SimpleNamespace(_channels=registry, _self_checks=[], _worker_pool=None)
+        server = SimpleNamespace(_channels=registry, _self_checks=[], _worker_pool=None,
+                             _login_limiter=SimpleNamespace(recent_failures=lambda: 0))
         principal = SimpleNamespace(kind="operator")
 
         async def view():
