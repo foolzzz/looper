@@ -54,7 +54,7 @@ from .channels.registry import ChannelRegistry
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
-from . import admission, db_backup, host_admission, keeper, output_gate, overload_recovery, self_check
+from . import admission, db_backup, host_admission, keeper, output_gate, overload_recovery, self_check, task_containers
 from .kept_run import DetachKind, KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
@@ -1274,6 +1274,9 @@ async def _run_agent_system_watched(
             # It notes the user gates that have waited for the user for their project's reminder interval; the courier
             # posts what the gates' discussions say to the chats their tasks came from.
             gate_reminders = GateReminders()
+            container_steward = task_containers.Steward(runtime_root=runtime_root)
+            task_containers.install(container_steward)  # stop, restart, end and delete only queue events for it
+            container_steward.start()
             gate_courier = GateCourier(registry.post, dashboard_url=dashboard_url, post_card=registry.post_card)
             from . import memory_lessons
             await memory_lessons.load()
@@ -1506,6 +1509,7 @@ async def _run_agent_system_watched(
             await failure_service.restore()
             if expiry is not None and not delayed:
                 expiry()
+            await task_containers.sweep()  # a stop the last server never saw, tasks deleted meanwhile, grace periods
         except BaseException:
             await http_server.stop()
             raise
@@ -1616,6 +1620,8 @@ async def _run_agent_system_watched(
             await morning_brief_service.stop()
             await ledger_reconciler.stop()
             await gate_courier.stop()
+            task_containers.install(None)
+            await container_steward.stop()
             await scheduler.stop()
             await http_server.stop()
             await fleet.stop()

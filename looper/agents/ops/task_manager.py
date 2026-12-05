@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import git_safe
-from ...db import tasks
+from ...db import activity, tasks
 from .. import outbound_hook, projects, task_conversations_settings
 from ..message import task_manager_address
 from ..untrusted import Source, fence
@@ -37,8 +37,8 @@ async def _status(call: Any) -> dict[str, Any]:
     if result.get("latest_progress") is not None:
         result["latest_progress"] = fence(str(result["latest_progress"]), source=Source.JOURNAL)
     from ...db.connection import get_pool
-    recent = await get_pool().fetch("SELECT summary FROM activity WHERE task_id=$1 ORDER BY seq DESC LIMIT 20",
-                                    call.task_id)
+    recent = await get_pool().fetch("SELECT summary FROM activity WHERE task_id=$1 AND kind <> $2 "
+                                    "ORDER BY seq DESC LIMIT 20", call.task_id, activity.CONTAINERS_KIND)
     result["activity"] = [{"summary": fence(row["summary"], source=Source.JOURNAL)} for row in recent]
     result["interaction_mode"] = tasks.interaction_mode(task["status"]).value
     result["workspace"] = await _workspace(task)

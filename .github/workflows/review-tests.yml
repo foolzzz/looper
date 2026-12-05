@@ -36,17 +36,20 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        # Same image as the pool shards (python-tests.yml): Docker Hub's mirror unless POOL_POSTGRES_IMAGE overrides it.
-        image: ${{ vars.POOL_POSTGRES_IMAGE || 'mirror.gcr.io/library/postgres:16' }}
+        # Same image as the pool shards (python-tests.yml): through the pool's cache unless POOL_POSTGRES_IMAGE overrides it.
+        image: ${{ vars.POOL_POSTGRES_IMAGE || 'postgres:16' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
+        # The same memory limit as a pool shard's database: the pod's Docker container (15 GiB) holds the database and
+        # the Docker daemon, so a runaway review database fails in its own cgroup first. Its data stays on disk.
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+          --memory 13g --memory-swap 13g
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       REVIEW_REF: ${{ inputs.ref }}
@@ -56,11 +59,6 @@ jobs:
       # Under any other path a child process started without LD_LIBRARY_PATH (the judge script, keepers) exits 127.
       AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
     steps:
-      - name: Use the hosted tool cache path on the self-hosted pool
-        run: |
-          sudo mkdir -p /opt/hostedtoolcache
-          sudo chown "$(id -u):$(id -g)" /opt/hostedtoolcache
-
       - name: Validate the inputs
         # Inputs reach the shell only through the environment above, never through script text.
         run: |
@@ -125,11 +123,9 @@ jobs:
       - name: Install uv
         run: python -m pip install uv
 
-      - name: Install PostgreSQL clients matching the service
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes postgresql-client-16
-          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Put the PostgreSQL 16 clients on PATH
+        # The pool's runner image has postgresql-client-16; newer clients can emit settings the 16 server rejects.
+        run: echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
 
       - name: Build the dashboard
         run: scripts/stage-dashboard.sh
@@ -162,8 +158,27 @@ jobs:
           PG_ID: ${{ job.services.postgres.id }}
         run: |
           read_cg() { cat "/sys/fs/cgroup/$1" 2>/dev/null || echo n/a; }
+          # One memory.stat line per cgroup. The snippet is POSIX sh so the same text runs on the host and inside the
+          # database container; every lookup falls back to n/a and the container call is guarded, so the step cannot fail.
+          MEM_STAT='
+          cg_field() {
+            if [ -r "$1/$2" ]; then
+              value=$(grep -h "^$3 " "$1/$2" 2>/dev/null | head -n1 | cut -d" " -f2 || true)
+              [ -n "$value" ] || value=n/a
+            else
+              value=n/a
+            fi
+            printf "%s" "$value"
+          }
+          memory_stat_line() {
+            echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) oom_kill=$(cg_field "$2" memory.events oom_kill)"
+          }
+          memory_stat_line "$1" "$2"
+          '
           echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak)" | tee -a "$GITHUB_STEP_SUMMARY"
           docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a)"' | tee -a "$GITHUB_STEP_SUMMARY" || true
+          sh -c "$MEM_STAT" sh job /sys/fs/cgroup | tee -a "$GITHUB_STEP_SUMMARY"
+          docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup | tee -a "$GITHUB_STEP_SUMMARY" || true
 
       - name: Judge the result
         # expect=pass: pytest must exit 0. expect=fail: pytest must exit non-zero AND the junit file must show at

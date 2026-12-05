@@ -11,6 +11,12 @@ import asyncpg
 from .connection import get_pool
 
 
+# Written by Looper for the operator about containers it paused or stopped; no model-facing view includes them.
+CONTAINERS_KIND = "containers"
+# The kinds the task Manager's brief leaves out (its ``task_status`` tool leaves out only ``CONTAINERS_KIND``).
+BRIEF_EXCLUDED_KINDS = ("sandbox_denial", CONTAINERS_KIND)
+
+
 class ActivityCategory(StrEnum):
     """What an activity row means to the operator, set by the code that writes it, never read back from ``kind``.
 
@@ -102,7 +108,7 @@ async def list_worker_activity(
         SELECT seq, task_id, worker, kind, summary, metadata,
                input_tokens, output_tokens, created_at
         FROM activity
-        WHERE task_id = $1 AND worker = $2
+        WHERE task_id = $1 AND worker = $2 AND kind <> 'containers'
         ORDER BY seq DESC
         LIMIT $3
         """,

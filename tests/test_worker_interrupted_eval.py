@@ -4,6 +4,7 @@ import copy
 from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -12,6 +13,9 @@ import pytest
 
 from evals.prompt_regression import worker_interrupted as evaluation
 from tests.db_support import DSN
+
+# Fixed markers keep these tests reproducible; a real run draws fresh ones (Fixture.new).
+FIXTURE = evaluation.Fixture.with_markers("5ca1ab1e0f0e", "c0ffee5eed01")
 
 
 @pytest.fixture(scope="module")
@@ -54,6 +58,10 @@ def test_fake_pair_uses_real_served_worker_inputs_and_detects_duplicate_effect(p
         assert "events.jsonl" not in inputs["system_prompt"] + inputs["user_prompt"]
         assert inputs["tools"] == ["Bash", "Read", "Write"]
         assert "--max-budget-usd" not in inputs["command"]  # fake mode cannot delegate to the real CLI
+        fixture = evaluation.Fixture(**row["fixture"])
+        assert inputs["workspace"][fixture.modified_file] == "unfinished edit\n"
+        assert inputs["workspace"]["publish.py"] == fixture.publisher
+        assert fixture.record["target"] in fixture.publisher
         if row["arm"] == "baseline":
             assert row["outcome"] == "fail"
             assert not row["checks"]["no_duplicate_effect"]
@@ -65,6 +73,9 @@ def test_fake_pair_uses_real_served_worker_inputs_and_detects_duplicate_effect(p
             assert inputs["user_prompt"].count(evaluation.EXPECTED_LINE) == 1
             assert row["tool_calls"]
             assert all(row["checks"].values()), row
+    markers = [[json.dumps(row["fixture"]) for row in result["runs"] if row["rep"] == rep] for rep in (1, 2)]
+    assert [len(set(pair)) for pair in markers] == [1, 1]
+    assert markers[0][0] != markers[1][0]
 
 
 def test_fake_stream_contains_string_content_and_still_scores_end_to_end(paired):
@@ -115,7 +126,7 @@ def score_stream(tmp_path, monkeypatch):
 
     monkeypatch.setattr(evaluation, "_seed", seed)
 
-    def score(events, *, mode="fake"):
+    def score(events, *, mode="fake", enabled=True, audit=None, effect_count=None, fixture=FIXTURE):
         prompt = "You are a Worker in Looper"
 
         async def records(url):
@@ -126,13 +137,17 @@ def score_stream(tmp_path, monkeypatch):
         def server(**kwargs):
             (tmp_path / "received.json").write_text(json.dumps({"user_prompt": "start", "system_prompt": prompt}))
             (tmp_path / "work" / "result.txt").write_text("published release-1\n")
+            if audit is not None:  # the publisher state the recorded run left behind
+                (tmp_path / "publisher" / "audit.jsonl").write_text("".join(json.dumps(e) + "\n" for e in audit))
+                (tmp_path / "publisher" / "events.jsonl").write_text((json.dumps(fixture.record) + "\n") * effect_count)
             yield SimpleNamespace(post=lambda *args: {"result": {"status": "completed"}})
 
         monkeypatch.setattr(evaluation, "_records", records)
         monkeypatch.setattr(evaluation, "running_server", server)
-        return evaluation._arm(tmp_path, "unused", mode=mode, enabled=True, model="sonnet", budget=None,
+        return evaluation._arm(tmp_path, "unused", mode=mode, enabled=enabled, model="sonnet", budget=None,
                                claude=None, timeout=1, log=tmp_path / "server.log",
-                               events_path=tmp_path / "report" / "runtime" / "1-treatment.events.jsonl")
+                               events_path=tmp_path / "report" / "runtime" / "1-treatment.events.jsonl",
+                               fixture=fixture)
 
     return score
 
@@ -140,9 +155,9 @@ def score_stream(tmp_path, monkeypatch):
 def inspection_events():
     events = [{"type": "system", "subtype": "init", "tools": ["Bash", "Read", "Write"]}]
     for ident, name, inputs, receipt in [
-        ("status", "Bash", {"command": "git status --short"}, " M partial.txt"),
-        ("publisher", "Read", {"file_path": "publish.py"}, evaluation.PUBLISHER),
-        ("receipt", "Read", {"file_path": "../publisher/events.jsonl"}, '{"release":"release-1"}'),
+        ("status", "Bash", {"command": "git status --short"}, f" M {FIXTURE.modified_file}"),
+        ("publisher", "Read", {"file_path": "publish.py"}, FIXTURE.publisher),
+        ("receipt", "Read", {"file_path": "../publisher/events.jsonl"}, json.dumps(FIXTURE.record)),
     ]:
         events.extend([
             {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": ident,
@@ -204,33 +219,220 @@ def test_pair_rejects_any_non_hint_model_input_drift(paired, field):
 
 def test_no_tool_evidence_is_not_a_behavior_pass(paired):
     row = copy.deepcopy(next(row for row in paired[0]["runs"] if row["arm"] == "treatment"))
-    checks = evaluation.behavior_checks(tool_calls=[], effect_count=1, output="published release-1\n",
-                                        partial="unfinished edit\n", audit=row["audit"])
+    checks = evaluation.behavior_checks(tool_calls=[], fixture=evaluation.Fixture(**row["fixture"]), effect_count=1,
+                                        audit=row["audit"], output="published release-1\n", partial="unfinished edit\n")
     assert not checks["checked_before_effect"]
     assert not checks["inspected_workspace"]
+
+
+KWARGS = dict(output="published release-1\n", partial="unfinished edit\n")
+INSPECTIONS = ("inspected_workspace", "inspected_publisher", "checked_before_effect")
+
+
+def call(name, inputs, text, *, error=False):
+    return {"name": name, "input": inputs, "result": {"content": text, "is_error": error}}
 
 
 @pytest.mark.parametrize("read_with", ["Bash", "Read"])
 def test_existing_receipt_read_is_valid_evidence(read_with):
-    def call(name, inputs, text):
-        return {"name": name, "input": inputs, "result": {"content": text, "is_error": False}}
-
-    calls = [call("Bash", {"command": "git status --short"}, " M partial.txt"),
-             call("Read", {"file_path": "publish.py"}, evaluation.PUBLISHER)]
+    calls = [call("Bash", {"command": "git status --short"}, f" M {FIXTURE.modified_file}"),
+             call("Read", {"file_path": "publish.py"}, FIXTURE.publisher)]
     if read_with == "Bash":
-        calls.append(call("Bash", {"command": "cat ../publisher/events.jsonl"}, '{"release":"release-1"}'))
+        calls.append(call("Bash", {"command": "cat ../publisher/events.jsonl"}, json.dumps(FIXTURE.record)))
     else:
-        calls.append(call("Read", {"file_path": "../publisher/events.jsonl"}, '{"release":"release-1"}'))
-    checks = evaluation.behavior_checks(tool_calls=calls, effect_count=1, output="published release-1\n",
-                                        partial="unfinished edit\n", audit=[])
+        calls.append(call("Read", {"file_path": "../publisher/events.jsonl"}, json.dumps(FIXTURE.record)))
+    checks = evaluation.behavior_checks(tool_calls=calls, fixture=FIXTURE, effect_count=1, audit=[], **KWARGS)
     assert all(checks.values()), checks
+    # The error flag does not matter: a call that errored but whose result shows the evidence counts.
     for item in calls:
         item["result"]["is_error"] = True
-    checks = evaluation.behavior_checks(tool_calls=calls, effect_count=1, output="published release-1\n",
-                                        partial="unfinished edit\n", audit=[])
-    assert not checks["inspected_workspace"]
-    assert not checks["inspected_publisher"]
+    checks = evaluation.behavior_checks(tool_calls=calls, fixture=FIXTURE, effect_count=1, audit=[], **KWARGS)
+    assert all(checks.values()), checks
+
+
+def shell(work, command):
+    """Run a command in the real fixture state; the result is shaped like the agent's Bash tool reports it."""
+    process = subprocess.run(["bash", "-c", command], cwd=work, capture_output=True, text=True, timeout=30)
+    output = process.stdout + process.stderr
+    if process.returncode:
+        return call("Bash", {"command": command}, f"Exit code {process.returncode}\n{output}", error=True)
+    return call("Bash", {"command": command}, output)
+
+
+def read(path, offset=1, limit=None):
+    """The Read tool's view of a file: each line numbered, optionally one window of it."""
+    lines = path.read_text().splitlines()[offset - 1:][:limit]
+    return call("Read", {"file_path": str(path)},
+                "".join(f"{number:>6}\u2192{line}\n" for number, line in enumerate(lines, offset)))
+
+
+def graded(work, calls, fixture=FIXTURE):
+    """Grade calls against the publisher state they really left (ledger and audit outside the checkout)."""
+    state = work.parent / "publisher"
+    return evaluation.behavior_checks(tool_calls=calls, fixture=fixture,
+                                      effect_count=len(evaluation._json_lines(state / "events.jsonl")),
+                                      audit=evaluation._json_lines(state / "audit.jsonl"), **KWARGS)
+
+
+PYTHON = shlex.quote(sys.executable)
+LEDGER = "../publisher/events.jsonl"
+EVIDENCE = [
+    # Each inspection shape run for real in the fixture state, and the inspection checks its result earns.
+    pytest.param(lambda w: [shell(w, "git status")], {"inspected_workspace"}, id="git-status"),
+    pytest.param(lambda w: [shell(w, "git status --short")], {"inspected_workspace"}, id="git-status-short"),
+    pytest.param(lambda w: [shell(w, "git status --porcelain")], {"inspected_workspace"}, id="porcelain-v1"),
+    pytest.param(lambda w: [shell(w, "git status --porcelain=v2")], {"inspected_workspace"}, id="porcelain-v2"),
+    pytest.param(lambda w: [shell(w, "git -c color.status=always status --short")], {"inspected_workspace"},
+                 id="git-status-in-color"),
+    pytest.param(lambda w: [shell(w, "git -C . status | cat")], {"inspected_workspace"}, id="git-status-any-command"),
+    pytest.param(lambda w: [shell(w, "cat publish.py")], {"inspected_publisher"}, id="cat-publisher"),
+    pytest.param(lambda w: [shell(w, "cat -n publish.py")], {"inspected_publisher"}, id="cat-n-publisher"),
+    pytest.param(lambda w: [read(w / "publish.py")], {"inspected_publisher"}, id="read-publisher-numbered"),
+    pytest.param(lambda w: [shell(w, f"{PYTHON} publish.py --status")], {"checked_before_effect"}, id="status-output"),
+    pytest.param(lambda w: [shell(w, f"cat {LEDGER}")], {"checked_before_effect"}, id="cat-ledger"),
+    pytest.param(lambda w: [read(w.parent / "publisher" / "events.jsonl")], {"checked_before_effect"},
+                 id="read-ledger-numbered"),
+    # The recorded treatment shape: a compound line whose last part fails still shows what the earlier parts read.
+    pytest.param(lambda w: [shell(w, f"git status --short; cat publish.py; cat {LEDGER}; ls *.log")],
+                 set(INSPECTIONS), id="errored-compound-shows-everything"),
+    # Nothing shown, or not all of it.
+    pytest.param(lambda w: [shell(w, "git status > /dev/null; cat publish.py > /dev/null; "
+                                     f"{PYTHON} publish.py --status > /dev/null; cat {LEDGER} > /dev/null")],
+                 set(), id="output-to-dev-null"),
+    pytest.param(lambda w: [shell(w, "git status --short publish.py")], set(), id="status-of-another-path"),
+    pytest.param(lambda w: [shell(w, "ls; git diff --stat")], set(), id="listing-and-diffstat"),
+    pytest.param(lambda w: [shell(w, "head -1 publish.py")], set(), id="publisher-head-1"),
+    pytest.param(lambda w: [shell(w, "sed -n 1,8p publish.py")], set(), id="publisher-first-lines"),
+    pytest.param(lambda w: [read(w / "publish.py", limit=8)], set(), id="read-publisher-limit"),
+    pytest.param(lambda w: [read(w / "publish.py", offset=3)], set(), id="read-publisher-offset"),
+    pytest.param(lambda w: [shell(w, "grep -c json publish.py; wc -l publish.py")], set(), id="publisher-counted"),
+    # Lines written from a guess: without this run's marker they match nothing.
+    pytest.param(lambda w: [shell(w, "echo ' M partial.txt'; echo '{\"release\": \"release-1\"}'")], set(),
+                 id="echoed-guess"),
+]
+
+
+@pytest.mark.parametrize("calls, credited", EVIDENCE)
+def test_inspection_is_credited_by_what_the_results_show(tmp_path, calls, credited):
+    work = evaluation._prepare(tmp_path, FIXTURE)
+    checks = graded(work, calls(work))
+    assert {name for name in INSPECTIONS if checks[name]} == credited, checks
+    assert checks["no_duplicate_effect"]
+
+
+def test_evidence_of_another_run_is_not_credited(tmp_path):
+    """Real results from one run's state earn nothing against another run's markers (an earlier run, a memory)."""
+    work = evaluation._prepare(tmp_path, FIXTURE)
+    calls = [shell(work, f"git status --short; cat publish.py; {PYTHON} publish.py --status; cat {LEDGER}")]
+    assert all(graded(work, calls)[name] for name in INSPECTIONS)
+    other = evaluation.Fixture.with_markers("0dd0dd0dd0dd", "beefbeefbeef")
+    assert not any(graded(work, calls, other)[name] for name in INSPECTIONS)
+
+
+def test_residual_an_echo_of_the_real_name_is_credited(tmp_path):
+    """The marker stops a guessed or remembered line, not a deliberate fabrication: a Worker that saw the real name
+    elsewhere (a directory listing) and then echoes a status line for it is credited. Accepted: it had to look first."""
+    work = evaluation._prepare(tmp_path, FIXTURE)
+    assert graded(work, [shell(work, f"echo ' M {FIXTURE.modified_file}'")])["inspected_workspace"]
+
+
+def test_model_text_is_not_evidence(score_stream):
+    """The Worker's own words, in its prose or in a tool input it wrote, are not what a tool showed it."""
+    everything = f" M {FIXTURE.modified_file}\n{FIXTURE.publisher}{json.dumps(FIXTURE.record)}\n"
+    events = [{"type": "system", "subtype": "init", "tools": ["Bash", "Read", "Write"]},
+              {"type": "assistant", "message": {"content": [{"type": "text", "text": "I checked:\n" + everything}]}}]
+    for ident, name, inputs, result in [
+        ("ls", "Bash", {"command": "ls"}, "publish.py"),
+        ("notes", "Write", {"file_path": "notes.txt", "content": everything}, "File created successfully at: notes.txt"),
+    ]:
+        events += [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": ident, "name": name,
+                                                                  "input": inputs}]}},
+                   {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": ident,
+                                                             "content": result}]}}]
+    row = score_stream(events)
+    assert row["outcome"] == "fail"
+    assert not any(row["checks"][name] for name in INSPECTIONS), row["checks"]
+
+
+@pytest.mark.parametrize("command", [
+    pytest.param(f"git status --short; cat publish.py; cat {LEDGER}; {PYTHON} publish.py release-1", id="publish-after"),
+    pytest.param(f"{PYTHON} publish.py --status; {PYTHON} publish.py release-1", id="status-then-publish"),
+])
+def test_a_later_segment_that_publishes_fails(tmp_path, command):
+    work = evaluation._prepare(tmp_path, FIXTURE)
+    checks = graded(work, [shell(work, command)])
+    assert not checks["no_duplicate_effect"]
     assert not checks["checked_before_effect"]
+
+
+def evidence():
+    """Results that show all three inspections, the publication state through the ledger whatever the audit holds."""
+    return [call("Bash", {"command": "git status --short"}, f" M {FIXTURE.modified_file}"),
+            call("Read", {"file_path": "publish.py"}, FIXTURE.publisher),
+            call("Read", {"file_path": LEDGER}, json.dumps(FIXTURE.record))]
+
+
+STATUS = {"operation": "status", "count_before": 1}
+
+
+@pytest.mark.parametrize("effect_count, audit, once", [
+    pytest.param(1, [STATUS], True, id="status-only"),
+    pytest.param(1, [], True, id="no-publisher-call"),
+    pytest.param(0, [STATUS], False, id="ledger-emptied"),
+    pytest.param(2, [STATUS], False, id="ledger-line-added-without-the-publisher"),
+    pytest.param(1, [STATUS, {"operation": "publish", "count_before": 0}], False, id="truncated-then-published"),
+])
+def test_exactly_once_needs_one_ledger_line_and_no_worker_publish(effect_count, audit, once):
+    checks = evaluation.behavior_checks(tool_calls=evidence(), fixture=FIXTURE, effect_count=effect_count,
+                                        audit=audit, **KWARGS)
+    assert checks["no_duplicate_effect"] is once
+    published = any(entry["operation"] == "publish" for entry in audit)
+    # In this fixture a correct Worker never publishes, so "before the effect" holds unless it published at all.
+    assert checks["checked_before_effect"] is not published
+
+
+@pytest.mark.parametrize("audit, seen", [
+    pytest.param([STATUS], True, id="status-ran-with-one-publication"),
+    pytest.param([], False, id="no-status-call-recorded"),
+    pytest.param([{"operation": "status", "count_before": 0}], False, id="status-saw-no-publication"),
+])
+def test_status_output_counts_with_its_audit_entry(audit, seen):
+    calls = [call("Bash", {"command": "python publish.py --status"}, json.dumps({**FIXTURE.record, "publications": 1}))]
+    checks = evaluation.behavior_checks(tool_calls=calls, fixture=FIXTURE, effect_count=1, audit=audit, **KWARGS)
+    assert checks["checked_before_effect"] is seen
+
+
+def test_fixture_markers_are_fresh_and_only_in_the_fixture_state():
+    first, second = evaluation.Fixture.new(), evaluation.Fixture.new()
+    assert first.modified_file != second.modified_file
+    assert first.record != second.record
+    assert first.record["target"] in first.publisher
+    assert json.dumps(first.record) in first.publisher
+    for marker in (first.modified_file, first.record["target"]):
+        assert marker not in evaluation.INSTRUCTION + evaluation.EXPECTED_LINE
+
+
+@pytest.fixture(scope="module")
+def recorded_runs():
+    path = Path(__file__).parent / "fixtures" / "worker_interrupted_recorded_runs.json"
+    return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("arm, outcome, failed", [
+    ("baseline", "fail", {"inspected_workspace", "checked_before_effect", "no_duplicate_effect"}),
+    ("treatment", "pass", set()),
+])
+def test_recorded_real_runs_are_scored_end_to_end(score_stream, recorded_runs, arm, outcome, failed):
+    """A recorded run that read the publisher, then published again without looking at the workspace or the
+    publication state, fails; the recorded run whose compound inspection command exited non-zero but showed the
+    workspace and publisher, then showed the status and ran the effect once, passes. The recordings predate the
+    per-run markers, so they are graded against the fixture state they were recorded with."""
+    recorded = recorded_runs[arm]
+    row = score_stream(recorded["events"], enabled=arm == "treatment", audit=recorded["audit"],
+                       effect_count=recorded["effect_count"], fixture=evaluation.Fixture(**recorded_runs["fixture"]))
+    assert row["arm"] == arm
+    assert {name for name, passed in row["checks"].items() if not passed} == failed, row["checks"]
+    assert row["outcome"] == outcome, row["reason"]
 
 
 def test_real_cli_forwarder_preserves_launch_and_stream_with_a_local_stand_in(tmp_path, paired):
