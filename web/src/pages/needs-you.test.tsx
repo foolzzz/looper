@@ -91,6 +91,24 @@ describe("Needs you page", () => {
     expect(section.textContent).not.toContain("\u200b");
   });
 
+  it("shows the enabled-limit item with the skipped Managers and no acknowledge action", async () => {
+    vi.mocked(fetchAttention).mockResolvedValue({ read_at: "2026-11-20T08:00:00Z", total: 1, sections: [
+      { kind: "manager_limit", state: "ok", count: 1, error: null, items: [
+        { key: "manager_limit:skipped", title: "达到启用上限的管家没有运行",
+          context: "manager-a、manager-b", since: null, href: "#settings/managers", ref: null,
+          facts: { limit: 2, skipped: ["manager-a", "manager-b"] } }] },
+    ] });
+    await render();
+    const section = host.querySelector('section[aria-label="达到启用上限的管家没有运行"]')!;
+    expect(section.textContent).toContain("manager-a、manager-b");
+    expect(section.textContent).toContain("已达上限 2");
+    expect(section.textContent).toContain("在管家设置里停用一个管家");
+    expect(section.querySelector('a[href="#settings/managers"]')).not.toBeNull();
+    // It waits for an operator decision, so it offers no acknowledge or bulk action.
+    expect(section.textContent).not.toContain("知道了");
+    expect(Array.from(section.querySelectorAll("button")).length).toBe(0);
+  });
+
   it("lists a changed-refs report with its task and refs, and marks it handled", async () => {
     vi.mocked(fetchAttention).mockResolvedValue({ read_at: "2026-11-20T08:00:00Z", total: 1, sections: [
       { kind: "task_manager_refs", state: "ok", count: 1, error: null, items: [

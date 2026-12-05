@@ -30,6 +30,7 @@ const TITLES: Record<AttentionKind, string> = {
   cost: "花费等你决定",
   vault_commits: "知识库提交受阻",
   task_manager_refs: "任务管家改了别的分支或标签",
+  manager_limit: "达到启用上限的管家没有运行",
 };
 
 const ALERTS: Record<string, string> = {
@@ -114,6 +115,8 @@ function details(kind: AttentionKind, item: AttentionItem): { line: string; badg
           Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).join("、")), badges: [] };
       return { line: parts(context, `${count(facts.count)} 个分支或标签被改`,
         Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).slice(0, 5).join("、")), badges: [] };
+    case "manager_limit":
+      return { line: parts(context, `已达上限 ${count(facts.limit)}`), badges: [] };
   }
 }
 

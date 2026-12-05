@@ -197,6 +197,22 @@ describe("Work attention sections", () => {
     expect(host.textContent).toContain("Write the report");
   });
 
+  it("shows the enabled-limit item with its cap and a link to the Managers settings", async () => {
+    vi.mocked(fetchAttention).mockResolvedValue(summary([
+      section({ kind: "manager_limit", state: "ok", count: 1, items: [item({
+        key: "manager_limit:skipped", title: "达到启用上限的管家没有运行",
+        context: "manager-a、manager-b", href: "#settings/managers",
+        facts: { limit: 2, skipped: ["manager-a", "manager-b"] },
+      })] }),
+    ], 1));
+    await render();
+    const node = host.querySelector('section[aria-label="达到启用上限的管家没有运行"]');
+    expect(node?.textContent).toContain("manager-a、manager-b");
+    expect(node?.textContent).toContain("已达上限 2");
+    // A non-task href is kept verbatim rather than rewritten into the Work route.
+    expect(node?.querySelector('a[href="#settings/managers"]')).not.toBeNull();
+  });
+
   it("keeps the last readable sections when a later read fails", async () => {
     vi.useFakeTimers();
     vi.mocked(fetchAttention).mockResolvedValueOnce(summary([
