@@ -168,9 +168,8 @@ REFUSED_SAMPLES = [
      Never.SCHEDULE_CURSOR),
     ("concurrency", lambda project: {"max_workers": 2}, Never.CONCURRENCY),
     ("providers.register", lambda project: {"name": "synthetic", "base_url": "http://127.0.0.1:9"}, Never.PROVIDER),
-    # the configuration export and import and the system check are operator-only operations: an API client gets
-    # "operator identity is required" before this table is asked (tests/test_api_v1_cli_ops.py); the tool remains
-    ("config_export", lambda project: {}, Never.CONFIGURATION_EXPORT),
+    # the configuration export and import and the system check, over /api/v1, are operator-only operations: an API
+    # client gets "operator identity is required" before this table is asked (tests/test_api_v1_cli_ops.py)
     # a requestable change carrying a never-for-clients field, in the real nested shape: refused whole
     ("profiles.update", lambda project: {"profile_id": "agent-sonnet", "fields": {"custom_prompt": "c",
                                                                                   "model_id": "m"}},
