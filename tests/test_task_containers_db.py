@@ -133,7 +133,7 @@ def test_an_ending_task_has_its_containers_stopped(monkeypatch, tmp_path):
 @pytest.mark.parametrize("removal", [False, True], ids=["removal off", "removal on"])
 def test_delete_task_stops_and_removes_strong_oneoff(monkeypatch, tmp_path, removal):
     async def run(pool):
-        settings = {task_containers.REMOVE_AFTER_KEY: "7"} if removal else {}
+        settings = {task_containers.REMOVE_AFTER_KEY: "0" if not removal else "7"}
         router, docker, ended, steward, tree = await _setup(pool, tmp_path, monkeypatch, registered=False,
                                                             status="stopped", switch=True, **settings)
         docker.containers["id-mine"] = view("mine", state="paused", directory=str(tree))
@@ -167,7 +167,10 @@ def test_startup_sweep_reconciles(monkeypatch, tmp_path):
         await task_containers.sweep()
         await asyncio.wait_for(steward.drain(), 10)
         assert docker.containers["id-mine"].state == "exited"
-        assert docker.containers["id-gone"].state == "exited"
+        # The gone task has no grace period: with cleanup on by default its container is removed, never with -v.
+        assert "id-gone" not in docker.containers
+        assert ["rm", "id-gone"] in docker.calls
+        assert not any(flag in call for call in docker.calls for flag in ("-v", "--volumes", "-f", "--force"))
         assert [r["state"] for r in await registry.list_for_task("task-c", pool=pool)] == ["stopped"]
         assert await registry.list_for_task("task-gone", pool=pool) == []
 
