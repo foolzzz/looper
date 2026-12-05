@@ -537,12 +537,23 @@ def _ensure_private_backup_dir(backup_dir: Path) -> None:
     """Make sure ``backup_dir`` exists and is owner-only (0700) before a dump is written into it.
 
     A newly created directory gets 0700 straight away; an existing one whose group/other bits are set is
-    tightened, once, with a warning naming the old and new modes.
+    tightened, once, with a warning naming the old and new modes. A backup directory that is itself a
+    symbolic link is never chmod'ed: following it could tighten a directory outside the runtime root, so
+    the link and its target are left untouched, one warning names the path, and the dump still proceeds
+    (each dump file is written owner-only, so its contents stay private even in a wider directory).
     """
-    if not backup_dir.exists():
+    try:
+        link_stat = os.lstat(backup_dir)
+    except FileNotFoundError:
         backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         return
-    mode = stat.S_IMODE(backup_dir.stat().st_mode)
+    if stat.S_ISLNK(link_stat.st_mode):
+        logger.warning(
+            "backup directory %s is a symbolic link to %s; leaving its permissions untouched instead of "
+            "following the link to chmod a directory outside the runtime root",
+            backup_dir, os.readlink(backup_dir))
+        return
+    mode = stat.S_IMODE(link_stat.st_mode)
     if mode & 0o077:
         backup_dir.chmod(0o700)
         logger.warning("backup directory %s had mode %04o; tightened it to 0700 before writing a backup",

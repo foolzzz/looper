@@ -628,3 +628,47 @@ def test_an_owner_only_backup_directory_stays_0700_without_a_log(
 
     assert stat.S_IMODE(backups.stat().st_mode) == 0o700
     assert [record for record in caplog.records if "0700" in record.getMessage()] == []
+
+
+def test_a_symlinked_backup_directory_keeps_the_target_mode_warns_and_still_gets_the_dump(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A backups path that is itself a symlink is never chmod'ed: the target outside the runtime root keeps
+    0755, one warning names the link, and the dump is still written through it as an owner-only file."""
+    _install(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    target.chmod(0o755)
+    backups = tmp_path / "backups"
+    backups.symlink_to(target)
+    caplog.set_level(logging.WARNING, logger="looper.agents.db_backup")
+
+    path, _ = db_backup.back_up_messages(db_backup.find_dumper(16), DSN, backups, now=NOW)
+
+    assert backups.is_symlink()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    assert path.parent.resolve() == target.resolve()
+    assert path.stat().st_mode & 0o777 == 0o600
+    link_warnings = [record for record in caplog.records if "symbolic link" in record.getMessage()]
+    assert len(link_warnings) == 1 and str(backups) in link_warnings[0].getMessage()
+    assert [record for record in caplog.records if "0700" in record.getMessage()] == []
+
+
+def test_ensure_private_backup_dir_tightens_a_real_wide_directory(tmp_path: Path) -> None:
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    backups.chmod(0o755)
+
+    db_backup._ensure_private_backup_dir(backups)
+
+    assert stat.S_IMODE(backups.stat().st_mode) == 0o700
+
+
+def test_ensure_private_backup_dir_creates_a_missing_directory_owner_only(tmp_path: Path) -> None:
+    backups = tmp_path / "backups"
+
+    db_backup._ensure_private_backup_dir(backups)
+
+    assert backups.is_dir() and not backups.is_symlink()
+    assert stat.S_IMODE(backups.stat().st_mode) == 0o700
