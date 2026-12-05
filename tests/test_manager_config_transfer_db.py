@@ -774,3 +774,22 @@ def test_project_scope_import_can_leave_scope_and_clear_ids(monkeypatch: pytest.
         assert (await managers.get_manager("manager-review", pool=pool))["scope_project_ids"] == []
 
     run_db(test, monkeypatch, timeout=20)
+
+
+def test_import_refuses_to_enable_more_managers_than_the_setting_allows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import manager_limit_settings
+
+    async def test(pool: Any) -> None:
+        # A fresh schema already holds the enabled default Manager; the cap of two leaves only one more slot.
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2)",
+                           manager_limit_settings.KEY, "2")
+        document = _document(
+            _manager("manager-alpha", name="A", enabled=True),
+            _manager("manager-bravo", name="B", enabled=True))
+        with pytest.raises(transfer.ConfigFileError, match="at most 2 Managers may be enabled"):
+            await _run(pool, document)
+        # The whole graph is validated before any write, so neither Manager was stored.
+        assert await managers.get_manager("manager-alpha", pool=pool) is None
+        assert await managers.get_manager("manager-bravo", pool=pool) is None
+
+    run_db(test, monkeypatch, timeout=20)
