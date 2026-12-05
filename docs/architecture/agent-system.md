@@ -2957,7 +2957,7 @@ Manager tools.
   declares `RuntimeAdapter.result_shapes`, the role's `ROLE_RESULT_SHAPES` entry
   is among them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and
   the processor). DSH declares every shape, so every role whose launch has no
-  tool is served; a stored DSH runtime without `no_tools` is still refused. The
+  tool is served (`tests/test_dsh_serves_every_no_tool_role.py` reads `ROLE_CAPABILITIES`, so a new tool-less role fails there until DSH declares its result shape); a stored DSH runtime without `no_tools` is still refused. The
   roles it served before keep working, except the task Manager, which only the runner path serves (see "The task Manager on the DSH runner"); on the CLI path DSH does not declare its result shape and a DSH profile is refused for it. The processor runs on DSH only when a DSH profile is chosen for it
   (its role layer, its role in a project, or its schedule): a DSH profile it
   merely inherits from the shared or the project default is refused with the
