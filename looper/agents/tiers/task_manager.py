@@ -37,6 +37,16 @@ from ..untrusted import Source, fence
 logger = logging.getLogger(__name__)
 
 
+async def brief_activity(task_id: str, *, pool=None) -> list[Any]:
+    """The newest 20 activity summaries for a task Manager's brief, newest first. Denial and container records are
+    for the operator: the model's brief is unchanged by them."""
+    from ...db.connection import get_pool
+
+    return await (pool or get_pool()).fetch(
+        "SELECT summary FROM activity WHERE task_id=$1 AND kind <> ALL($2::text[]) ORDER BY seq DESC LIMIT 20",
+        task_id, list(activity.BRIEF_EXCLUDED_KINDS))
+
+
 class TaskManagerEvent(str, Enum):
     QUEUED = "queued"
     SESSION_FRESH = "session_fresh"
@@ -202,6 +212,7 @@ class _ResumeFailed(Exception):
     pass
 
 
+RESUME_EXIT_GRACE_SEC = 2.0  # how long a resume whose stdin closed may take to be seen as exited
 _DIGEST_FILE = 1 << 20  # a file larger than this is never hashed
 _DIGEST_BUDGET = 8 << 20  # total bytes one decision may hash
 
@@ -475,10 +486,7 @@ class TaskManagerAgent:
             # Recorded before any process of the session starts: from here on Looper's git there stays confined.
             await git_confinement.record_direct(reopened.work_dir, project["id"], self.task_id)
         # Query newest summaries directly, so a long-lived task never gets its oldest activity as its brief.
-        from ...db.connection import get_pool
-        # Denial records are for the operator: the model's brief is unchanged by them.
-        recent = await get_pool().fetch("SELECT summary FROM activity WHERE task_id=$1 AND kind <> 'sandbox_denial' "
-                                        "ORDER BY seq DESC LIMIT 20", self.task_id)
+        recent = await brief_activity(self.task_id)
         # Direct mode reads the project's instruction files every turn; the orchestrated prompt stays as it was.
         loaded, skipped = task_manager_project_instructions.read(reopened.work_dir) if direct else ([], [])
         self.instructions_skipped = tuple(skipped)
@@ -602,7 +610,7 @@ class TaskManagerAgent:
             readback = await task_manager_readback.read(self.resident, phase)
             mismatches = task_manager_readback.compare(readback, expected)
         except task_manager_readback.ReadbackUnavailable as exc:
-            if phase == "resume" and not self.resident.running:
+            if phase == "resume" and await self.resident.gone(RESUME_EXIT_GRACE_SEC):
                 return  # a resume that exited at once is the turn's own ``_ResumeFailed`` (a fresh session follows)
             mismatches = [task_manager_readback.Mismatch(task_manager_safety.Reason.READBACK_UNAVAILABLE, exc.item,
                                                          None, None, task_manager_readback.Source.UNKNOWN)]

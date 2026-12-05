@@ -50,10 +50,16 @@ async def worker_started(attempt_id: int, record_id: int, profile_id: str | None
 
 
 async def previous_worker_run(attempt_id: int, task_id: str, step_id: str, *, pool: Database | None = None) -> dict | None:
-    """The attempt's latest Worker, before a new run replaces its pointer; never a Reviewer or an older attempt."""
+    """The step's latest Worker before a new run replaces the attempt's pointer; never a Reviewer, another step or task.
+
+    The attempt's own Worker comes first; an attempt that has none yet (a restart opens a new run and attempt) falls
+    back to the latest Worker of the same step's earlier attempts."""
     row = await (pool or get_pool()).fetchrow(
-        "SELECT r.status,r.error,r.metadata FROM step_attempts a JOIN llm_records r ON r.id=a.worker_record_id "
-        "WHERE a.id=$1 AND a.task_id=$2 AND a.step_id=$3 AND r.attempt_id=a.id", attempt_id, task_id, step_id)
+        "SELECT r.status,r.error,r.metadata FROM step_attempts a JOIN llm_records r "
+        "ON r.id=a.worker_record_id AND r.attempt_id=a.id "
+        "WHERE a.task_id=$2 AND a.step_id=$3 AND a.id<=$1 "
+        "AND EXISTS (SELECT 1 FROM step_attempts c WHERE c.id=$1 AND c.task_id=$2 AND c.step_id=$3) "
+        "ORDER BY a.id DESC LIMIT 1", attempt_id, task_id, step_id)
     if row is None:
         return None
     result = dict(row)

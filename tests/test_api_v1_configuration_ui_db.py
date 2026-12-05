@@ -14,6 +14,8 @@ from tests.test_api_v1_auth import CLIENT, CLIENT_TOKEN, _bearer, _send, _servin
 from tests.test_config_v3_import_db import v3
 from tests.test_operator_auth import TOKEN
 
+CLIENT_REFUSAL = "operator identity is required"  # the configuration is the operator's alone
+
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 OTHER = "lpc_" + "d" * 43
 
@@ -52,7 +54,7 @@ def test_failed_apply_rolls_back_and_keeps_the_staged_upload(tmp_path, monkeypat
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("owner", [CLIENT_TOKEN, TOKEN])
+@pytest.mark.parametrize("owner", [TOKEN])  # an API client reaches no configuration import
 def test_streamed_import_owner_confirmation_and_scheduler_reload(tmp_path, monkeypatch, clients, owner):
     monkeypatch.setattr(api_clients, "find", AsyncMock(side_effect=lambda token, **kw: (
         CLIENT if token == CLIENT_TOKEN else {**CLIENT, "id": "client-other"} if token == OTHER else None)))
@@ -64,6 +66,15 @@ def test_streamed_import_owner_confirmation_and_scheduler_reload(tmp_path, monke
             server._client_ops = ClientOps(SimpleNamespace())
             document = {"format": "looper-config/v4", "projects": [{"name": "Transferred"}],
                         "settings": {"scheduler": {"min_interval_seconds": 73}}}
+            if owner == CLIENT_TOKEN:
+                # A client cannot stage an upload: nothing is stored and nothing waits for a confirmation.
+                status, refused = await request(server, owner, "config/import_upload", document)
+                assert status == 403 and refused["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, refused
+                assert "confirmation_id" not in refused
+                assert not list((tmp_path / config_imports.DIRNAME).glob("*.json"))
+                assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Transferred'") == 0
+                assert scheduler_settings.min_interval_seconds(gated=False) == 300
+                return
             status, uploaded = await request(server, owner, "config/import_upload", document)
             assert status == 200 and not uploaded["result"]["plan"]["applied"]
             api_v1.validate_arguments(api_v1.find("POST", "/api/v1/config/import_upload").result, uploaded["result"])
@@ -71,18 +82,12 @@ def test_streamed_import_owner_confirmation_and_scheduler_reload(tmp_path, monke
             path = tmp_path / config_imports.DIRNAME / f"{import_id}.json"
             assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Transferred'") == 0
             assert scheduler_settings.min_interval_seconds(gated=False) == 300
-            for other in (OTHER, TOKEN if owner == CLIENT_TOKEN else CLIENT_TOKEN):
+            for other in (OTHER, CLIENT_TOKEN):
                 for action in ("config/import_apply", "config/import_cancel"):
                     status, refused = await request(server, other, action, {"import_id": import_id})
-                    assert status == 404 and refused["error"]["code"] == "not_found"
+                    assert status == 403 and refused["error"]["code"] == "forbidden"
                     assert path.exists()
             status, applied = await request(server, owner, "config/import_apply", {"import_id": import_id})
-            if owner == CLIENT_TOKEN:
-                assert status == 202 and applied["status"] == "needs_confirmation" and applied["impact"]
-                assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Transferred'") == 0
-                assert scheduler_settings.min_interval_seconds(gated=False) == 300
-                status, applied = await request(server, owner, "confirm", {
-                    "confirmation_id": applied["confirmation_id"]})
             assert status == 200 and applied["result"]["plan"]["applied"]
             assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Transferred'") == 1
             assert scheduler_settings.min_interval_seconds(gated=False) == 73

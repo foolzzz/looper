@@ -38,6 +38,7 @@ from real_runtime_root_guard_plugin import (  # noqa: E402,F401
 from fake_claude import fake_claude  # noqa: E402
 from lark_cli_stand_in import lark_cli_stand_in  # noqa: E402,F401 (a fixture for every test)
 import worker_database  # noqa: E402
+from tests.time_scale_support import time_scale  # noqa: E402,F401 (kept importable from conftest)
 
 
 _TEST_SHARD = pytest.StashKey[tuple[int, int]]()
@@ -459,6 +460,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
+    from tests import schema_template
+
+    schema_template.discard_reused()
     worker_database.finish()
 
 
@@ -807,6 +811,26 @@ async def _created_project(
 ) -> dict:
     return {"id": "proj-000000000000", "name": name, "description": description, "work_dir": work_dir,
             "background": background}
+
+
+@pytest.fixture(autouse=True)
+def _fallback_switch_without_a_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A launch test with no database pool has unreadable settings, and an unreadable cross-runtime fallback
+    switch counts as refuse (a security switch fails closed), which would stop every such launch. Those tests
+    are about something else, so the switch reads as its default (no row, allow) while no pool exists. A test
+    with a pool reads the real row; a test of the fail-closed read replaces ``get_settings`` itself."""
+    from looper.agents import fallback_policy
+    from looper.db.connection import PoolNotInitializedError
+
+    real = fallback_policy.system_settings.get_settings
+
+    async def get_settings(keys, pool=None):
+        try:
+            return await real(keys, pool=pool)
+        except PoolNotInitializedError:
+            return {}
+
+    monkeypatch.setattr(fallback_policy.system_settings, "get_settings", get_settings)
 
 
 @pytest.fixture(autouse=True)

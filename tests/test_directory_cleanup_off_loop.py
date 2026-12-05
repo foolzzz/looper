@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from looper.agents import keeper, projects, room, step_workspaces, task_workspaces, thread_spawn
+from looper.agents import keeper, projects, room, step_workspaces, task_containers, task_workspaces, thread_spawn
 from looper.agents.kept_run import KeptRun
 from looper.agents.runtimes import CLAUDE_CODE
 from looper.agents.runtimes.channel import RunStartError
@@ -127,6 +127,8 @@ def test_task_session_cleanup_follows_commit(tmp_path, monkeypatch, slow_removal
     monkeypatch.setattr(projects.db_tasks, "delete_task", AsyncMock())
     monkeypatch.setattr(step_workspaces, "remove_task", AsyncMock())
     monkeypatch.setattr(task_workspaces, "finish", AsyncMock())
+    monkeypatch.setattr(task_containers, "capture_roots", AsyncMock(return_value=None))  # reads rows; not under test
+    monkeypatch.setattr(task_containers, "on_task_deleted", lambda *args: None)
 
     @asynccontextmanager
     async def transaction():

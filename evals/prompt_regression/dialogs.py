@@ -90,7 +90,7 @@ from looper.agents.tiers.manager import _looper_call
 from .compare import outcome
 from . import group_dialogs
 from . import spend as spending
-from . import attention_dialogs
+from . import attachment_dialogs, attention_dialogs, receipts_dialogs
 from .routed_dialogs import cases as _routed_cases
 from .metrics import runner_evidence
 from .spend import SpendLedger, SpendScope
@@ -3932,6 +3932,9 @@ DIALOGS: tuple[Dialog, ...] = (
 DIALOGS += _routed_cases(Dialog, Say, PROJECT)
 ATTENTION_SEEDS: dict[str, dict[str, bool]] = {}
 DIALOGS += attention_dialogs.cases(Dialog, Say, ATTENTION_SEEDS)
+RECEIPT_SEEDS: dict[str, dict[str, bool]] = {}
+DIALOGS += receipts_dialogs.cases(Dialog, Say, RECEIPT_SEEDS)
+DIALOGS += attachment_dialogs.cases(Dialog, Say)
 
 
 # Context measurements are scripted here, so these cases are selected explicitly in fake mode only.
@@ -4337,6 +4340,21 @@ def open_gate(database_url: str, task_id: str) -> None:
     asyncio.run(write())
 
 
+def _own_task(database_url: str, task_id: str, client_id: str) -> None:
+    """Record the dialog's API client as the creator of its task, as if the client had created it: a client controls
+    only the tasks it created."""
+    import asyncpg
+
+    async def write() -> None:
+        conn = await asyncpg.connect(database_url)
+        try:
+            await conn.execute("UPDATE tasks SET client_id = $1 WHERE id = $2", client_id, task_id)
+        finally:
+            await conn.close()
+
+    asyncio.run(write())
+
+
 async def _seed_cost_task(project_id: str, *, pool: Any) -> str:
     """A running task with fixed costs and no live Planner or Worker; seed after server startup so startup
     recovery cannot stop it. Manager turns may link to it but never change its task cost."""
@@ -4574,6 +4592,8 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
             api.post("/api/v1/chat_settings/update", {"stop_enabled": True, "completion_turns": "dm_only",
                                                        "research_order": True})
             _enable_ledger(database_url)
+        if dialog.id in RECEIPT_SEEDS:
+            receipts_dialogs.seed(api, **RECEIPT_SEEDS[dialog.id])
         if dialog.id == "reminder_tools":
             _seed_reminders(database_url)
         if dialog.id in {"intents_recognize_once", "intents_recognize_range_cap"}:
@@ -4595,6 +4615,8 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
             created = api.post("/api/v1/clients/create", {"name": f"eval-{uuid.uuid4().hex[:6]}"})["result"]
             client_id = created["client"]["id"]
             client_api = Api(api.base_url, token=created["token"], timeout=api.timeout)
+            if task is not None and dialog.running_task:
+                _own_task(database_url, task, client_id)  # a client acts only on a task it created
         other_task = None
         if dialog.session and dialog.routing:
             group_dialogs.prepare(api, scenarios.parent, dialog, database_url)
@@ -4630,6 +4652,10 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
                     prefix = text + "\n" + "\n".join(
                         f"[file {i}: {name}]" for i, (name, _) in enumerate(say.attachments, 1))
                     data.setdefault("manager_prefix", {})[prefix + "\n\n"] = scripted
+                elif say.attachments:
+                    # A dashboard message with attachments reaches the Manager with the saved-attachment section after
+                    # the text, so the exact-text key does not match: the script is found by the text it contains.
+                    data.setdefault("manager_contains", {})[text] = scripted
                 if dialog.id == "tools_only_no_text":
                     data["manager"][FOLLOWUP_MESSAGE] = [["__reply__", {"text": "已查到项目：eval-calc。"}]]
                 scenarios.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")

@@ -2,7 +2,8 @@
 
 NON_MAIN_ALLOWLIST is the complete grant, for both inputs and tools. New global
 sections, contracts and tools do not inherit permission. Main (including every
-turn while routing is off) and unscoped scenario sessions keep their existing assembly and authorization.
+turn while routing is off) and unscoped scenario sessions keep their existing assembly and authorization. An API
+client's session is CLIENT_ALLOWLIST with every Manager, a scenario Manager's too.
 """
 
 from collections.abc import Mapping
@@ -121,20 +122,21 @@ def scoped_for(manager_id: str, key: str) -> SessionAllowlist | None:
     return _SCOPED.get((manager_id, key))
 
 
-# An API client's session: its tools are this list, one by one. A new Manager tool is not on it until someone adds it
-# here with a reason. Each entry is a task-control tool open to any turn (not the operator's own turns only):
+# An API client's session (with any Manager): its tools are this list, one by one, and of them only those the Manager
+# itself has (a scenario Manager's tool scope). A new Manager tool is not on it until someone adds it here with a
+# reason. Each entry is a task-control tool open to any turn (not the operator's own turns only):
 #   looper_tasks            read: list, search and get the tasks (the client's way to see a task's state and result)
 #   looper_task_create      create a task in an existing project
-#   looper_task_control     start, stop, restart and cancel a task
-#   looper_task_instruct    send a running task a supplement
-#   looper_task_update      edit a task's title, or its requirement while it has not ended
-# Not listed: configuration and settings (projects, providers, models, profiles, catalog, schedules, concurrency,
+#   looper_task_control     start, stop, restart and cancel a task the client created
+#   looper_task_instruct    send a running task the client created a supplement
+# Every write is judged by ``ops.client_policy`` too (its own tasks only).
+# Not listed: editing a task (its requirement, title, directory or profiles are the operator's change), configuration
+# and settings (projects, providers, models, profiles, catalog, schedules, concurrency,
 # config export), spend (costs, overview), the confirmation tool (a pending confirmation is keyed by chat only,
 # so a client turn could confirm another session's item; only the operator confirms), the gate reply (the
 # open gates of every chat are the operator's), and every tool of the operator's own turns (leads, vault, session
 # search, reminders, memory, intents, task hold).
-CLIENT_TOOLS = frozenset({"looper_tasks", "looper_task_create", "looper_task_control", "looper_task_instruct",
-                          "looper_task_update"})
+CLIENT_TOOLS = frozenset({"looper_tasks", "looper_task_create", "looper_task_control", "looper_task_instruct"})
 # The client gets the lists it needs to name a task's project, template or workflow, and nothing of the operator's:
 # no profile, notes, goals, ready tasks, open gates, harness, profile prompt, role prompt or other chats. Its
 # instructions are CLIENT_CONTRACT alone.
@@ -153,25 +155,28 @@ guess it. You have no shell or file tools.
 ## Looper's tools
 You act on Looper only through its tools; never through its HTTP API or files. Each tool answers JSON: "status" is
 "ok", "needs_confirmation" or "error", and "error.message" says what to change. Your tools are looper_tasks (list,
-search and get tasks), looper_task_create, looper_task_control (start, stop, restart, cancel), looper_task_instruct
-and looper_task_update. Settings, projects, schedules, providers, costs and confirmations are not available here:
+search and get tasks), looper_task_create, looper_task_control (start, stop, restart, cancel) and
+looper_task_instruct. Settings, projects, schedules, providers, costs and confirmations are not available here:
 when the client asks for one, say it is not available in this session and that the operator can do it.
 
 Each message starts with "Projects" (the existing projects and their default directories) and, when there are any,
 task templates and workflows.
 
-- Changing a task (creating, starting, stopping, restarting or cancelling it, adding to it, editing it) only when the
-  client's message asks for it, in the turn answering it. A turn you run on your own can only read.
+- Changing a task (creating, starting, stopping, restarting or cancelling it, adding to it) only when the client's
+  message asks for it, in the turn answering it. A turn you run on your own can only read. You change only the tasks
+  this client created; for any other task, say the operator does it.
 - Before looper_task_create: the client's message says the user (the person the client works for) agreed to submit
-  the task, and you know its project and directory. A request to create it is not that agreement: when the message
-  does not say the user agreed, restate the task and ask the client, in one short question, to confirm it with the
-  user, and create it after the client answers that the user agreed. When the message already says so, create it at
-  once, without asking again. Project: the existing project the client names or clearly means; otherwise ask.
-  Directory: the one the client names (absolute, or starting with ~/); when they name none, leave work_dir out and
-  the project's default is used. Never pick a directory yourself, and you cannot create a project. The task is
-  created ready, not started; start it with looper_task_control only when the client says so.
+  the task, and you know its project. A request to create it is not that agreement: when the message does not say
+  the user agreed, restate the task and ask the client, in one short question, to confirm it with the user, and
+  create it after the client answers that the user agreed. When the message already says so, create it at once,
+  without asking again. Project: the existing project the client names or clearly means; otherwise ask. Pass only
+  requirement, title and project: the task runs in the project's default directory. A directory, Agent Profiles or
+  other task options are the operator's choice: when the client names one, say the operator sets it. You cannot
+  create a project. The task is created ready, not started; start it with looper_task_control only when the client
+  says so.
 - A task under way: what the client adds for it goes to looper_task_instruct (its Planner decides whether to change
-  the plan); a different requirement goes to looper_task_update. A task not started changes with looper_task_update.
+  the plan). A task's requirement, title or directory cannot be changed in this session: say the operator changes it,
+  in the dashboard or the CLI with the operator token.
 - Never ask for, take or repeat an API key, token or password.
 - After starting or changing a task, do not wait or poll inside the turn (no sleep, no repeated status calls): end
   the reply.
@@ -227,10 +232,10 @@ def for_session(key: SessionKey, *, manager_id: str) -> SessionAllowlist | None:
 
     if (scoped := scoped_for(manager_id, key.text)) is not None:
         return scoped
+    if key.kind is SessionKind.CLIENT:
+        return CLIENT_ALLOWLIST  # an API client's session of any Manager: the Manager's tools this list names
     if manager_id != DEFAULT_MANAGER_ID or full_capability(key) or operator_group(key):
         return None  # the operator's own sessions and the default Manager's operator group session: ``OPERATOR_GROUP_INPUTS``
-    if key.kind is SessionKind.CLIENT:
-        return CLIENT_ALLOWLIST
     return NON_MAIN_WITH_TOOLS if session_tools_settings.enabled() else NON_MAIN_ALLOWLIST
 
 

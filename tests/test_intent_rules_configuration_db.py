@@ -30,7 +30,7 @@ async def create_rule(pool):
 
 
 @pytest.mark.parametrize("fields", documents())
-@pytest.mark.parametrize("client", [False, True], ids=["operator", "client"])
+@pytest.mark.parametrize("client", [False], ids=["operator"])  # an API client reaches no configuration import
 def test_rule_keys_cannot_be_staged_via_generic_import(monkeypatch, tmp_path, fields, client):
     async def check(pool):
         document = {"format": config_transfer.FORMAT, **fields}
@@ -47,7 +47,7 @@ def test_rule_keys_cannot_be_staged_via_generic_import(monkeypatch, tmp_path, fi
     run_db(check, monkeypatch)
 
 
-@pytest.mark.parametrize("client", [False, True], ids=["operator", "client"])
+@pytest.mark.parametrize("client", [False], ids=["operator"])
 @pytest.mark.parametrize("fields", documents()[:-1])
 def test_staged_generic_import_rechecks_rule_keys_at_execution(monkeypatch, tmp_path, fields, client):
     async def check(pool):
@@ -107,7 +107,7 @@ def test_export_excludes_configured_rules_and_enabled_switch(monkeypatch, tmp_pa
         assert len(before["rules"]) == 1
         assert before["settings"]["enabled"] is True
         async with v1_api(tmp_path, pool) as call:
-            for client in (False, True):
+            for client in (False,):
                 status, exported = await call("config.export", {}, client=client)
                 assert status == 200, exported
                 document = exported["result"]["document"]

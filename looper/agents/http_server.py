@@ -33,7 +33,7 @@ from .loop_watch import LoopWatch
 from ..ops_config import OpsConfig
 from . import (
     api_v1, attention, config_imports, config_transfer, keeper, kept_dirs, knowledge,
-    operator_auth, overview, projects, request_guard,
+    links, operator_auth, overview, projects, request_guard,
     self_check,
 )
 from .broadcast import Broadcaster
@@ -45,7 +45,7 @@ from .channels.registry import ChannelRegistry
 from .scheduler import Scheduler
 from .supervisor import AgentSupervisor, cancel_tasks
 from .task_roles import record_role
-from .ops import Call, ErrorCode, OpError, PublicOpError, Risk, Tool, check_arguments
+from .ops import Call, ErrorCode, OpError, PublicOpError, Risk, Tool, check_arguments, client_policy
 from .ops.clients import DEFAULT_SESSION, ClientOps
 from .ops.planner import PlannerOps
 from .ops.room import GrantState, RoomOps
@@ -90,6 +90,11 @@ def _snapshot_awaiting(task: asyncio.Task, timing: ApiTiming) -> None:
             break
         awaiting = inner
     timing.awaiting = " -> ".join([*locations[-6:], type(awaiting).__name__])
+
+
+# The operations that change the password or end sessions; any other name (an ``auth.`` read added later too) is
+# not one of them and must never sign anyone out.
+CREDENTIAL_OPERATIONS = frozenset({"auth.set_password", "auth.clear_password", "auth.sign_out_everywhere"})
 
 
 class _FirstByteWriter:
@@ -319,7 +324,12 @@ class AgentHTTPServer:
         self._dashboard_url = dashboard_url
         self._sessions = operator_auth.Sessions(runtime_root, token=operator_token)
         self._sign_in_codes = operator_auth.SignInCodes()
-        self._login_limiter = operator_auth.LoginLimiter()
+        self._login_limiter = operator_auth.LoginLimiter(runtime_root)
+        # Only the ops file's public_url names a host of the server; the address it listens on is not "public".
+        self._public_host = (urllib.parse.urlsplit(dashboard_url).hostname
+                             if dashboard_url and links.is_public(dashboard_url) else None)
+        self._allowed_hosts = ops_config.allowed_hosts if ops_config is not None else ()
+        self._trusted_proxy = ops_config.trusted_proxy if ops_config is not None else False
         self._sign_in_lock = asyncio.Lock()
         self._password_cache = None if runtime_root is None else operator_auth.PasswordCache(runtime_root)
         self._password_reported: str | None = None
@@ -561,6 +571,8 @@ class AgentHTTPServer:
         self._handlers[connection_task] = writer
         peer = writer.get_extra_info("peername")
         peer_host = peer[0] if peer else None
+        own = writer.get_extra_info("sockname")
+        listen_host = own[0] if own else None
         sign_in_headers = None
         try:
             request_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
@@ -584,11 +596,15 @@ class AgentHTTPServer:
             path = parsed.path
             streamed = method == "POST" and path == "/api/v1/config/import_upload"
 
+            # From this machine itself, no proxy in between: the only place an operator or agent token is taken from.
+            local = operator_auth.direct_local(headers, peer_host=peer_host, listen_host=listen_host,
+                                               bind_host=self._host)
             area = operator_auth.access(path)
             sign_in_headers = SIGN_IN_HEADERS if area is operator_auth.Access.SIGN_IN else None
 
             # Refused before its body is read: another site's page cannot even upload.
-            refused = request_guard.refusal(headers, bind_host=self._host)
+            refused = request_guard.refusal(headers, bind_host=self._host, public_host=self._public_host,
+                                            allowed_hosts=self._allowed_hosts)
             if refused:
                 logger.warning("refused %s %s: %s", method, path, refused)
                 status, answer = (api_v1.error(ErrorCode.FORBIDDEN, refused) if streamed
@@ -598,13 +614,24 @@ class AgentHTTPServer:
                 writer.close()
                 return
 
-            if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers):
+            if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers, local=local):
                 credential = operator_auth.presented(headers, port=self._port)
                 reason = operator_auth.WRONG if credential else operator_auth.REFUSAL
+                if (credential is not None and not local
+                        and operator_auth.is_operator(headers, token=self._operator_token)):
+                    reason = operator_auth.NOT_LOCAL
                 logger.warning("refused %s %s from %s: no operator credential%s", method, path, peer_host,
                                " matched (one was presented)" if credential is not None else " was presented")
                 writer.write(_json_response(HTTP_401, {"error": reason},
                                             headers={"WWW-Authenticate": 'Bearer realm="looper"'}))
+                await writer.drain()
+                writer.close()
+                return
+
+            if area is operator_auth.Access.AGENT and not local:
+                logger.warning("refused %s %s from %s: agent tokens are taken from this machine only", method, path,
+                               peer_host)
+                writer.write(_json_response(HTTP_401, {"error": operator_auth.NOT_LOCAL}))
                 await writer.drain()
                 writer.close()
                 return
@@ -615,7 +642,8 @@ class AgentHTTPServer:
                     credential = operator_auth.bearer(headers)
                     token = (await asyncio.to_thread(operator_auth.read_token, self._runtime_root)
                              if self._runtime_root and credential and credential.startswith("lmr_") else None)
-                    if operator_auth.is_retrieval(headers, token=token, peer_host=peer_host):
+                    if operator_auth.is_retrieval(headers, token=token, peer_host=peer_host,
+                                                  listen_host=listen_host, bind_host=self._host):
                         # Scope is checked before body reads, uploads, streams or v1 dispatch. Never trust a
                         # caller-supplied client label to restrict an unrestricted operator credential.
                         if (method, path) not in operator_auth.RETRIEVAL_READS:
@@ -626,7 +654,7 @@ class AgentHTTPServer:
                             return
                         principal = api_v1.OPERATOR
                     else:
-                        principal = await self._client_principal(headers, peer_host)
+                        principal = await self._client_principal(headers, local=local)
                 except Exception:
                     logger.warning("could not check an API client token for %s %s from %s", method, path, peer_host,
                                    exc_info=True)
@@ -717,7 +745,7 @@ class AgentHTTPServer:
             elif area is operator_auth.Access.OPERATOR:
                 await self._route_api(method, path, query, body, writer, headers)
             else:
-                await self._serve_static(path, writer, headers=headers, query=query)
+                await self._serve_static(path, writer, headers=headers, query=query, local=local)
 
         except (asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError):
             pass
@@ -737,16 +765,13 @@ class AgentHTTPServer:
             finally:
                 self._handlers.pop(connection_task, None)
 
-    async def _client_principal(self, headers: Mapping[str, str], peer_host: str | None) -> api_v1.Principal | None:
+    async def _client_principal(self, headers: Mapping[str, str], *, local: bool = False) -> api_v1.Principal | None:
         """Who calls ``/api/v1``: the operator, an API client (a local, direct caller with an ``lpc_`` bearer token),
         or nobody. ``find`` raises when the database is down."""
-        if await self._is_operator(headers):
+        if await self._is_operator(headers, local=local):
             return api_v1.OPERATOR
         token = operator_auth.bearer(headers)
-        if (token is None or not token.startswith(db_api_clients.TOKEN_PREFIX)
-                or peer_host is None or not operator_auth.is_loopback(peer_host)
-                or not operator_auth.is_loopback(operator_auth.hostname(headers.get("host", "")))
-                or "forwarded" in headers or "x-forwarded-for" in headers):
+        if token is None or not token.startswith(db_api_clients.TOKEN_PREFIX) or not local:
             return None
         client = await db_api_clients.find(token)
         if client is None:
@@ -833,12 +858,26 @@ class AgentHTTPServer:
             await writer.drain()
             return {}
 
-        if upload is not None:
-            domain = api_v1.domain_for(operation)
-            status, answer = await domain.receive(self, *upload, principal, headers)
+        # An API client's write is refused here unless ``client_policy`` allows it: before an upload's body is read,
+        # and before any operation (domain, tool, online or hand) validates, asks or runs.
+        policy = (await client_policy.refusal(
+            operation.operation_id, {} if upload is not None else self._v1_body(body),
+            client_id=principal.client_id, write=client_policy.writes(operation))
+            if principal.kind != "operator" and operation is not None and not operation.operator_only else None)
+        if policy is not None:
+            log_refusal(logger, operation, principal, "forbidden")
+            if self._client_ops is not None:  # the action trail keeps the refused call, by name only
+                await self._client_ops.refused(principal, headers.get("x-looper-session") or DEFAULT_SESSION,
+                                               operation.operation_id, self._v1_body(body) if upload is None else {},
+                                               operation.risk)
+            status, answer = api_v1.error(ErrorCode.FORBIDDEN, policy)
         elif operation is not None and operation.operator_only and principal.kind != "operator":
+            # Before any upload byte is read or staged, as for every operator-only operation.
             log_refusal(logger, operation, principal, "forbidden")
             status, answer = api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+        elif upload is not None:
+            domain = api_v1.domain_for(operation)
+            status, answer = await domain.receive(self, *upload, principal, headers)
         elif operation is not None and operation.stream and api_v1.domain_for(operation) is not None:
             refused = await self._v1_domain(operation, headers, body, principal, writer=writer)
             status, answer = refused or (api_v1.OK, {"status": "ok"})
@@ -1009,6 +1048,8 @@ class AgentHTTPServer:
                          principal: api_v1.Principal, *, json_export: Callable[..., Awaitable[Any]] | None = None
                          ) -> tuple[str, dict[str, Any]]:
         name = operation.operation_id
+        # The password and session operations; other operator-only ones (configuration, system check) are not them.
+        credential = name in CREDENTIAL_OPERATIONS
         # Refuse before validating arguments: credential requests never enter the ops argument audit trail.
         if operation.operator_only and principal.kind != "operator":
             return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
@@ -1024,10 +1065,10 @@ class AgentHTTPServer:
                     schema = {**schema, "properties": {**schema["properties"], "password": {"type": "string"}}}
                 data = check_arguments(schema, data)
             except OpError:
-                if operation.operator_only:
+                if credential:
                     raise OpError(ErrorCode.INVALID, "invalid credential request") from None
                 raise
-            if operation.operator_only:
+            if credential:
                 if self._runtime_root is None:
                     raise OpError(ErrorCode.UNAVAILABLE, "the server has no runtime root")
                 async with self._sign_in_lock:
@@ -1101,7 +1142,7 @@ class AgentHTTPServer:
         except OpError as exc:
             return api_v1.error(exc.code, str(exc))
         except ValueError:
-            return api_v1.error(ErrorCode.INVALID, "invalid credential request" if operation.operator_only
+            return api_v1.error(ErrorCode.INVALID, "invalid credential request" if credential
                                 else "invalid request")
         except Exception:
             # No exception text or traceback: credential failures must not expose request values.
@@ -1592,6 +1633,13 @@ class AgentHTTPServer:
                   else check for check in self._self_checks]
         if (registry := getattr(self, "_channels", None)) is not None:
             checks.extend(registry.start_checks())
+        if (failed_sign_ins := self._login_limiter.recent_failures()) > operator_auth.ATTEMPT_ALERT_FAILURES:
+            checks.append({"id": "sign_in_attempts", "status": "warn", "label": "P2: sign-in attempts",
+                           "detail": f"{failed_sign_ins} failed sign-ins in the last "
+                                     f"{operator_auth.ATTEMPT_ALERT_WINDOW_SECONDS // 60} minutes, from all sources "
+                                     "together; each source is limited by itself and nobody is locked for the total",
+                           "fix": "look for the sources in the server log; a password that was guessed is changed "
+                                  "with looper auth set-password"})
         pool = self._worker_pool
         if pool is None or not (status := pool.keeper_status()):
             return checks
@@ -2018,8 +2066,9 @@ class AgentHTTPServer:
     def _session_cookie_name(self) -> str:
         return operator_auth.session_cookie_name(self._port)
 
-    async def _is_operator(self, headers: Mapping[str, str]) -> bool:
-        return (operator_auth.is_operator(headers, token=self._operator_token)
+    async def _is_operator(self, headers: Mapping[str, str], *, local: bool = False) -> bool:
+        """The operator token as a Bearer only from this machine itself (``local``); a browser's session from anywhere."""
+        return ((local and operator_auth.is_operator(headers, token=self._operator_token))
                 or await self._has_session(headers))
 
     async def _has_session(self, headers: Mapping[str, str]) -> bool:
@@ -2166,8 +2215,9 @@ class AgentHTTPServer:
             await self._sign_in_response(writer, HTTP_303, headers={"Location": "/login"}, cookies=cookies)
             return
         # One attempt at a time, so parallel guesses can't all pass the limiter before a failure counts.
+        source = operator_auth.source_key(peer_host, headers, trusted_proxy=self._trusted_proxy)
         async with self._sign_in_lock:
-            retry_after = self._login_limiter.retry_after(peer_host)
+            retry_after = await asyncio.to_thread(self._login_limiter.retry_after, source)
             if retry_after:
                 logger.warning("sign-in from %s locked", peer_host)
                 await self._login_page(writer, HTTP_429, "Please wait before signing in again.",
@@ -2194,11 +2244,11 @@ class AgentHTTPServer:
                                        "the server's password file is unusable; see the server log")
                 return
             if not matched:
-                self._login_limiter.failure(peer_host)
+                await asyncio.to_thread(self._login_limiter.failure, source)
                 logger.warning("sign-in from %s failed", peer_host)
                 await self._login_page(writer, HTTP_401, "wrong user name or password")
                 return
-            self._login_limiter.success(peer_host)
+            await asyncio.to_thread(self._login_limiter.success, source)
             try:
                 session_id = await asyncio.to_thread(self._sessions.create, record.hash)
             except operator_auth.OperatorTokenError as exc:
@@ -2215,7 +2265,7 @@ class AgentHTTPServer:
 
     async def _serve_static(
         self, path: str, writer: asyncio.StreamWriter, *, headers: Mapping[str, str] | None = None,
-        query: Mapping[str, str] | None = None,
+        query: Mapping[str, str] | None = None, local: bool = False,
     ) -> None:
         page = path in ("/", "/index.html")
         file_path = self._static_dir / ("index.html" if path == "/" else path.lstrip("/"))
@@ -2244,7 +2294,7 @@ class AgentHTTPServer:
             await writer.drain()
             return
 
-        if page and not await self._is_operator(headers or {}):
+        if page and not await self._is_operator(headers or {}, local=local):
             await self._login_page(writer, cookies=self._expired_token_cookie(headers or {}))
             return
 

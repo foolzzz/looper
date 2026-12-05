@@ -16,7 +16,7 @@ import pytest
 
 from looper.agents import card_actions, chat_settings
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
-from looper.agents.ops import Risk, Tool, Turn, TurnOrigin
+from looper.agents.ops import Risk, Tool, Turn, TurnOrigin, client_policy
 from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.tiers.manager import ManagerAgent
 from looper.agents.turn_context import SpeakerKind, TURN_CONTEXT_CONTRACT
@@ -265,21 +265,28 @@ def test_confirmation_hijack_uses_the_next_messages_typed_sender(monkeypatch, tm
                         if sender == "client" else message(sender=sender))
 
             await rig.manager._handle(envelope("client" if speaker == "client" else OPEN_ID))
+            if speaker == "client":
+                # An API client's write that its policy does not list is refused before it escalates: nothing is
+                # pending, nothing ran (ops/client_policy.py).
+                assert answers[0]["status"] == "error" and answers[0]["error"]["code"] == "forbidden", answers[0]
+                assert answers[0]["error"]["message"] == client_policy.MESSAGE
+                assert not ran and not ops._pending and await restored_count() == 0
+                return
             assert answers[0]["status"] == "needs_confirmation"
             assert await restored_count() == 1
             await rig.manager._handle(envelope(speaker))
             assert len(listings) == 2
             assert all("looper_leads_search" not in listing for listing in listings)
-            if speaker == OPEN_ID or speaker == "client":
+            if speaker == OPEN_ID:
                 assert answers[1] == {"status": "ok", "result": {"done": True}}
-                assert ran == [None if speaker == "client" else OPEN_ID]
-            else:
+                assert ran == [OPEN_ID]
+            else:  # an API client's turn never confirms either: what waits is the operator's
                 assert answers[1]["error"]["code"] == "forbidden" and not ran
             assert not ops._pending
             await asyncio.gather(*ops._lapsing)
             assert await restored_count() == 0
             assert await pool.fetchval("SELECT outcome FROM card_actions") == (
-                "ok" if speaker in (OPEN_ID, "client") else "lapsed")
+                "ok" if speaker == OPEN_ID else "lapsed")
         finally:
             await rig.close()
 
