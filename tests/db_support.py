@@ -19,6 +19,8 @@ from typing import Any
 
 import pytest
 
+from tests.time_scale_support import time_scale
+
 DSN = os.environ.get("LOOPER_TEST_DATABASE_URL")
 # Switches whose missing row is on. Tests that pin another feature's catalog store explicit false.
 MESSAGE_SWITCHES_DEFAULT_ON = ("leads.enabled", "intents.enabled", "intents.on_request.enabled")
@@ -268,7 +270,7 @@ def run_db(
                     await setup(pool)
                 await test(pool)
 
-            await _bounded(exercise(), timeout, phase="test body")
+            await _bounded(exercise(), None if timeout is None else timeout * time_scale(), phase="test body")
         finally:
             if entered:
                 await _bounded(schema.__aexit__(None, None, None), SCHEMA_PHASE_TIMEOUT, phase="schema teardown")
