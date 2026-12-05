@@ -153,6 +153,21 @@ def test_the_task_manager_role_default_is_set_and_cleared_through_the_same_opera
     run_db(check, monkeypatch)
 
 
+def test_the_list_answer_reports_whether_the_caller_is_the_operator(monkeypatch) -> None:
+    """A non-operator viewer gets the same read-only list plus operator=false, so the UI locks on load."""
+    async def check(pool) -> None:
+        operator_view = await _call("model_uses.list", {})
+        assert operator_view["operator"] is True
+        client_view = await _call("model_uses.list", {}, _CLIENT)
+        assert client_view["operator"] is False
+        # The flag is the only difference: an API client still reads every registry row.
+        assert [row["id"] for row in client_view["uses"]] == [use.id for use in REGISTRY]
+        assert client_view["uses"] == operator_view["uses"]
+        assert api_v1.validate_arguments(_OP["model_uses.list"].result, client_view) == client_view
+
+    run_db(check, monkeypatch)
+
+
 def test_outbound_check_needs_the_operator_and_the_other_uses_do_not(monkeypatch) -> None:
     assert {use.id for use in REGISTRY if SideEffect.OPERATOR_ONLY in use.side_effects} == {"outbound_check"}
 
