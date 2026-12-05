@@ -8224,8 +8224,9 @@ collector task or metadata is created and no user CLI runs. Existing sources run
   preview lists the limits: pushed outputs, processor run outputs, older upgrade
   backups (count and earliest date), and the external lark-chat archive/collector
   files remain. Schema-change backups now exclude `source_events` rows. When
-  enabled, daily message backups keep the newest 7 copies and older copies age
-  out through rotation; when disabled, no new message backup is created.
+  enabled, daily message backups keep only the newest copies, up to the
+  `messages_keep` number (7 by default), and older copies age out through
+  rotation; when disabled, no new message backup is created.
   Upgrade backups are inventoried without returning their paths.
 - **Import report** (`looper msgflow import [--per-file]`): per file, messages
   read, distinct ids, new, already stored or repeated, skipped, skipped by deletion,
@@ -8249,10 +8250,19 @@ collector task or metadata is created and no user CLI runs. Existing sources run
 - **Backups:** a schema-change `pg_dump` keeps the `source_events` schema and
   leaves out its rows. `[backup] messages = "daily"` (off unless the ops file
   says so; no environment variable) writes `looper-<database>-<stamp>.messages.dump`
-  in the same `backups/` directory at most once a day and keeps the newest 7.
-  That suffix cannot match a schema-change dump (`looper-<database>-<stamp>.dump`),
-  so each rotation deletes only its own files. Stopping the service terminates
-  the daily `pg_dump`, kills it if it is still running, and reaps it.
+  in the same `backups/` directory at most once a day and keeps the newest
+  `[backup] messages_keep` copies (an integer from 1 to 60, default 7; file
+  only). Each copy is a `pg_dump` of `source_events`, so the disk cost grows
+  with the message history: up to `messages_keep` times the size of one daily
+  dump. That suffix cannot match a schema-change dump
+  (`looper-<database>-<stamp>.dump`), so each rotation deletes only its own
+  files. To purge, lower `messages_keep` and let the next daily run rotate the
+  excess out, or delete old `*.messages.dump` files from `backups/` directly;
+  schema-change `*.dump` files are the migration recovery point and are rotated
+  by their own retention. The backups directory is owner-only: when it already
+  exists with group or other permissions, Looper tightens it to mode 0700
+  before writing and logs that once. Stopping the service terminates the daily
+  `pg_dump`, kills it if it is still running, and reaps it.
 - **Collection** (`message_collect.py`, migration `message_collection`, order
   1950) is opt-in. Its own default ten-minute cron has a persistent fire slot
   and generation, independent of the bridge rule. Each source runs in a background
@@ -10706,9 +10716,11 @@ another file. The keys are `[database] url`, `[server]` `host`, `port`,
 `public_url`, `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
 `pg_dump`, `command` (an argv array; `{dbname}` and `{user}` are filled
 in), `verify_command` (an argv array that lists the dump read on stdin like
-`pg_restore --list`) and `messages` (`"off"` by default, omitted from the file;
-`"daily"` dumps `source_events` once a day into the same backups directory and
-keeps 7 copies; file only), `[operator_notes] root` (an absolute path),
+`pg_restore --list`), `messages` (`"off"` by default, omitted from the file;
+`"daily"` dumps `source_events` once a day into the same backups directory;
+file only) and `messages_keep` (an integer from 1 to 60, default 7, how many
+daily message backups rotation keeps; omitted from the file at the default;
+file only), `[operator_notes] root` (an absolute path),
 `[projects] root` (an absolute parent directory for new projects; file only,
 unset by default), `[manager] work_dir` (an absolute base directory for the
 Managers' own work directories; file only, unset by default; see

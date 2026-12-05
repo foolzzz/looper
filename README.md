@@ -279,15 +279,29 @@ messages = "daily"
 ```
 
 `looper serve` then writes `looper-<database>-<UTC stamp>.messages.dump` in the
-same `backups/` directory, at most once a day, and keeps the newest 7. The name
-ends in `.messages.dump`, which a schema-change dump
+same `backups/` directory, at most once a day, and keeps the newest
+`messages_keep` copies (an integer from 1 to 60, default 7):
+
+```toml
+[backup]
+messages = "daily"
+messages_keep = 30
+```
+
+Each copy is a `pg_dump` of `source_events`, so the disk cost grows with the
+message history: up to `messages_keep` times the size of one daily dump. To
+purge, lower `messages_keep` and let the next daily run rotate the excess out,
+or delete old `*.messages.dump` files from `backups/` directly. The name ends
+in `.messages.dump`, which a schema-change dump
 (`looper-<database>-<UTC stamp>.dump`) cannot match, so rotating one database
 cannot delete the other's files. Rotation deletes only those message backups.
 Schema-change dumps, other databases and any other name stay. Omit `messages`,
 or set `"off"`, and serve does not take this backup and does not delete one.
 A failed attempt is not retried until a day later, or at the next start when
 the newest copy is already a day old. Restore a message backup into a database
-that already has the source's chats.
+that already has the source's chats. The backups directory is owner-only; an
+existing directory with group or other permissions is tightened to 0700
+before a backup is written.
 
 Without a usable `pg_dump`, or when the backup fails, serve exits before it
 changes anything. A bridge upgrade refuses `looper serve --skip-backup`. A
