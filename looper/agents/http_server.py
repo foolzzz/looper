@@ -373,8 +373,9 @@ class AgentHTTPServer:
 
     @property
     def listening(self) -> bool:
-        """Whether ``start`` already opened the listener (the degraded start does, before the database answers)."""
-        return self._server is not None
+        """Whether ``start`` opened a listener that still accepts connections (the degraded start does, before the
+        database answers). A listener closed by ``close_listener`` does not count: ``start`` opens a new one."""
+        return self._server is not None and self._server.is_serving()
 
     def attach_services(self, *, drain: DrainState, web_adapter: WebChannelAdapter, task_router: TaskRouter,
                         supervisor: AgentSupervisor, worker_pool: WorkerPool | None = None,
@@ -415,7 +416,7 @@ class AgentHTTPServer:
     async def start(self) -> None:
         # A degraded start already opened this listener and ran the preparation below; recovery reuses the same
         # server, so a second start is a no-op rather than binding the port twice.
-        if self._server is not None:
+        if self.listening:
             return
         from .. import components
 
