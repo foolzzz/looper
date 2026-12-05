@@ -54,6 +54,7 @@ def _unreleased_with_entries() -> str:
 
 FRAGMENT_ADDED = "### Added\n\n- **New thing** ([#1](https://example.test/1)): details.\n"
 FRAGMENT_FIXED = "### Fixed\n\n- **Fragment fix**: more details.\n"
+NONE_FRAGMENT = "### Internal\n\nnone\n"
 
 
 # Each happy case is byte-compared with an expected file written next to the fake repository.
@@ -120,6 +121,91 @@ def test_fragments_are_consumed_and_the_readme_survives(tmp_path: Path) -> None:
     assert not (root / "changes" / "aaa.md").exists()
     assert (root / "changes" / "README.md").exists()
     assert result.deleted_fragments == (root / "changes" / "aaa.md",)
+
+
+def test_none_fragments_are_consumed_without_rendering(tmp_path: Path) -> None:
+    fragments = {
+        "aaa.md": FRAGMENT_ADDED,
+        "none-refactor.md": NONE_FRAGMENT,
+        "plain-name-marker.md": "### Internal\n\nnone\n",
+        "bullet-marker.md": "### Internal\n\n- none\n",
+    }
+    root = _make_repo(tmp_path, _empty_unreleased(), fragments)
+    expected = (
+        CHANGELOG_HEADER
+        + "## [Unreleased]\n\n"
+        + "## [2.16.0] - 2026-12-06\n\n"
+        + "### Added\n\n"
+        + "- **New thing** ([#1](https://example.test/1)): details.\n\n"
+        + OLD_SECTION
+    )
+    expected_path = tmp_path / "expected.md"
+    expected_path.write_text(expected, encoding="utf-8")
+
+    result = assembler.assemble(root, "2.16.0", "2026-12-06")
+
+    assert result.changed is True
+    assert (root / "CHANGELOG.md").read_bytes() == expected_path.read_bytes()
+    text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "### Internal" not in text and "none" not in text
+    for name in fragments:
+        assert not (root / "changes" / name).exists()
+    assert (root / "changes" / "README.md").exists()
+
+
+def test_only_none_fragments_leave_the_changelog_byte_identical(tmp_path: Path) -> None:
+    root = _make_repo(
+        tmp_path,
+        _empty_unreleased(),
+        {"none-a.md": NONE_FRAGMENT, "none-b.md": "### Internal\n\n- none\n"},
+    )
+    before = (root / "CHANGELOG.md").read_bytes()
+
+    result = assembler.assemble(root, "2.16.0", "2026-12-06")
+
+    assert result.changed is True
+    assert (root / "CHANGELOG.md").read_bytes() == before
+    assert not (root / "changes" / "none-a.md").exists()
+    assert not (root / "changes" / "none-b.md").exists()
+
+    rerun = assembler.assemble(root, "2.16.0", "2026-12-06")
+    assert rerun.changed is False and rerun.deleted_fragments == ()
+    assert (root / "CHANGELOG.md").read_bytes() == before
+
+
+def test_a_fragment_with_a_marker_beside_another_entry_is_rendered(tmp_path: Path) -> None:
+    fragment = "### Internal\n\n- none\n\n- **Real entry**: details.\n"
+    root = _make_repo(tmp_path, _empty_unreleased(), {"mix.md": fragment})
+    assembler.assemble(root, "2.16.0", "2026-12-06")
+    section = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("## [2.15.61]")[0]
+    assert "### Internal\n\n- none\n\n- **Real entry**: details.\n" in section
+    assert not (root / "changes" / "mix.md").exists()
+
+
+def test_a_none_fragment_does_not_drop_real_entries_under_the_same_heading(tmp_path: Path) -> None:
+    changelog = (
+        CHANGELOG_HEADER
+        + "## [Unreleased]\n\n"
+        + "### Internal\n\n- **Real internal work**: details.\n\n"
+        + OLD_SECTION
+    )
+    root = _make_repo(tmp_path, changelog, {"none-refactor.md": NONE_FRAGMENT})
+    expected = (
+        CHANGELOG_HEADER
+        + "## [Unreleased]\n\n"
+        + "## [2.16.0] - 2026-12-06\n\n"
+        + "### Internal\n\n"
+        + "- **Real internal work**: details.\n\n"
+        + OLD_SECTION
+    )
+    expected_path = tmp_path / "expected.md"
+    expected_path.write_text(expected, encoding="utf-8")
+
+    result = assembler.assemble(root, "2.16.0", "2026-12-06")
+
+    assert result.changed is True
+    assert (root / "CHANGELOG.md").read_bytes() == expected_path.read_bytes()
+    assert not (root / "changes" / "none-refactor.md").exists()
 
 
 def test_fragment_order_is_deterministic_by_file_name(tmp_path: Path) -> None:

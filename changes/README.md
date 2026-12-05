@@ -45,7 +45,9 @@ none
 
 The file name must start with `none-`, the heading must be `Internal` and the
 entry text must be `none`. Alternatively, the `skip-changelog` label on the
-pull request waives the requirement.
+pull request waives the requirement. A none fragment is consumed and deleted at
+release time like any other fragment, but it never appears in `CHANGELOG.md`;
+a sub-heading whose fragments are all none is not generated.
 
 ## What the check covers
 

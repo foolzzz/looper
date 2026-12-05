@@ -22,8 +22,10 @@ so every release carries one, built from its tag. Users upgrade by running
      entries still listed under `[Unreleased]` (direct edits remain accepted
      during the transition) into the new `## [X.Y.Z] - YYYY-MM-DD` section in
      sub-heading order, leaves an empty `[Unreleased]` and deletes the
-     consumed fragment files. With no fragments and an empty `[Unreleased]`
-     it changes nothing, so it is safe to run again.
+     consumed fragment files. A `none-` fragment (or a fragment whose only
+     text is `none`) is deleted without appearing in the section. With no
+     fragments and an empty `[Unreleased]` it changes nothing, so it is safe
+     to run again.
    - Commit the exact release body as `docs/releases/vX.Y.Z.md` and its
      surfaces as `docs/releases/vX.Y.Z.surfaces`, one per line. An empty
      file declares that the release adds none.

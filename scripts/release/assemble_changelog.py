@@ -10,6 +10,11 @@ editing ``CHANGELOG.md``. At release time this script:
   2. leaves an empty ``## [Unreleased]`` behind;
   3. deletes the consumed fragment files.
 
+A ``none-`` fragment, or any fragment whose only text is the marker ``none``,
+marks a change with no user-visible effect: it is consumed and deleted like the
+others but never rendered, and a sub-heading left with only such fragments is
+not generated.
+
 Fragment order inside a sub-heading is deterministic (file name). With no
 fragment and an empty Unreleased section the script changes nothing, so a
 second run is a no-op. The standard library only: release tooling must run
@@ -26,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ALLOWED_HEADINGS = ("Added", "Changed", "Fixed", "Removed", "Internal")
+NONE_MARKER = "none"
 UNRELEASED_HEADER = "## [Unreleased]"
 HEADING_RE = re.compile(r"^### (.+?)\s*$")
 VERSION_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
@@ -151,6 +157,16 @@ def load_fragments(changes_dir: Path) -> tuple[tuple[Path, Block], ...]:
     return tuple(fragments)
 
 
+def is_none_fragment(block: Block) -> bool:
+    """A fragment whose only entry is the marker ``none`` renders nothing."""
+    if len(block.entries) != 1:
+        return False
+    entry = block.entries[0]
+    if entry.startswith("- "):
+        entry = entry[2:]
+    return entry.strip() == NONE_MARKER
+
+
 def _merge(unreleased: tuple[Block, ...], fragments: tuple[tuple[Path, Block], ...]) -> tuple[Block, ...]:
     headings: list[str] = []
     grouped: dict[str, list[str]] = {}
@@ -187,14 +203,20 @@ def assemble(root: Path, version: str, date: str) -> AssemblyResult:
     before, unreleased_body, after = _split_at_unreleased(text)
     unreleased = _parse_blocks(unreleased_body, "CHANGELOG.md")
     fragments = load_fragments(root / "changes")
+    none_fragments = tuple(item for item in fragments if is_none_fragment(item[1]))
+    rendered_fragments = tuple(item for item in fragments if not is_none_fragment(item[1]))
 
-    if not fragments and not any(block.entries for block in unreleased):
+    if not rendered_fragments and not any(block.entries for block in unreleased):
+        # Nothing goes into the release section; none fragments are still consumed.
+        if none_fragments:
+            for path, _block in none_fragments:
+                path.unlink()
+            return AssemblyResult(
+                changed=True, deleted_fragments=tuple(path for path, _ in none_fragments)
+            )
         return AssemblyResult(changed=False, deleted_fragments=())
 
-    blocks = _merge(unreleased, fragments)
-    if not blocks:
-        return AssemblyResult(changed=False, deleted_fragments=())
-
+    blocks = _merge(unreleased, rendered_fragments)
     section = _render_section(version, date, blocks)
     new_text = before + "\n" + section + "\n" + after
     changelog_path.write_text(new_text, encoding="utf-8")
