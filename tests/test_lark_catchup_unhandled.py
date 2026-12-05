@@ -192,3 +192,20 @@ def test_acknowledged_record_stops_failing_in_the_self_check(tmp_path: Path, mon
     assert asyncio.run(settle([]))[0]["status"] == "fail"
     assert asyncio.run(settle([ack]))[0]["status"] == "ok"
     assert asyncio.run(settle([{**ack, "fingerprint": {"detail": "older text"}}]))[0]["status"] == "fail"
+
+
+def test_status_schema_accepts_records_and_their_windows() -> None:
+    from looper.agents import api_v1
+    from looper.agents.v1_domains import status
+
+    record = {"record_id": "r1", "pass_id": "p1", "chat_id": CHAT, "chat_name": "Synthetic Group", "message_count": None,
+              "oldest": 1.0, "newest": 2.0, "reason": "boundary_expired", "detail": "boundary_expired",
+              "window_keys": ["|||"], "recorded_at": 3.0, "notified_at": None}
+    window = {"chat_id": "", "start": 1.0, "end": 2.0, "state": "dropped", "attempts": 0,
+              "reason": "boundary_expired", "recorded_at": 3.0, "record_id": "r1"}
+    channel = {"channel_id": "channel-lark", "channel_type": "lark", "channel": "lark", "healthy": True,
+               "catchup": {"pending": 0, "dropped": 1, "windows": [window], "unhandled": [record]}}
+    schema = status._CHANNELS["additionalProperties"]
+    api_v1.validate_arguments(schema, channel)
+    with pytest.raises(Exception):
+        api_v1.validate_arguments(schema, {**channel, "catchup": {**channel["catchup"], "unhandled": [{**record, "reason": "other"}]}})

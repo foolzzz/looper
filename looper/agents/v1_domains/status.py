@@ -37,7 +37,8 @@ _CHANNELS["additionalProperties"] = _object({
     "channel_id": _STR, "channel_type": _STR, "channel": _STR, "healthy": _BOOL,
     "active_conversations": _INT, "lark_cli_available": _BOOL, "transport": _STR,
     "catchup": _object({"pending": _INT, "dropped": _INT, "windows": _array(_CATCHUP_WINDOW),
-                        "unhandled": _array(_CATCHUP_RECORD)}),
+                        "unhandled": _array(_CATCHUP_RECORD)},
+                        ["pending", "dropped", "windows"]),
 }, ["channel_id", "channel_type", "channel", "healthy", "catchup"])
 _STATUS = _object({
     "startup_steps": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
