@@ -14,6 +14,7 @@ from looper.db import provider_admission
 from tests.api_manager_support import USAGE, WEB, _manager, _message
 from tests.db_support import DSN, run_db, until
 from tests.fake_model_api import ResponseScript, text_events
+from tests.runtime_model_helpers import builtin_launch
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 PROVIDER = "prov-api-test"
@@ -26,7 +27,7 @@ def test_probe_quota_evidence_upgrades_an_untyped_admission_report_once(monkeypa
 
     async def run():
         recorder = claude_cli.ClaudeRunRecorder(agent_id="manager", task_id=None,
-            command=[], cwd="/workspace", input_text="Keep this question.")
+            command=[], cwd="/workspace", input_text="Keep this question.", launch=builtin_launch())
         quota = failures.Failure(failures.FailureCause.RATE_LIMIT)
         await recorder.report_admission(None)
         await recorder.report_admission(quota)
@@ -44,7 +45,7 @@ def test_cancelled_quota_admission_report_can_be_retried(monkeypatch):
 
     async def run():
         recorder = claude_cli.ClaudeRunRecorder(agent_id="manager", task_id=None,
-            command=[], cwd="/workspace", input_text="Keep this question.")
+            command=[], cwd="/workspace", input_text="Keep this question.", launch=builtin_launch())
         quota = failures.Failure(failures.FailureCause.RATE_LIMIT)
         with pytest.raises(asyncio.CancelledError):
             await recorder.report_admission(quota)

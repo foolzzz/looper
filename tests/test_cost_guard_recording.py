@@ -17,6 +17,7 @@ import pytest
 from looper.agents import cost_guard
 from looper.agents.claude_cli import ClaudeRunRecorder
 from looper.db import llm_records
+from tests.runtime_model_helpers import builtin_launch
 
 
 @pytest.mark.parametrize("kind", ["manager", "planner", "worker", "reviewer", "processor", "leads_check",
@@ -37,12 +38,13 @@ def test_each_model_turn_reserves_before_its_record_opens(monkeypatch, kind):
     monkeypatch.setattr(cost_guard, "before_run", reserve)
     monkeypatch.setattr(cost_guard, "bind", bound)
     monkeypatch.setattr(llm_records, "start_record", opened)
+    launch = builtin_launch()
     recorder = ClaudeRunRecorder(agent_id=f"{kind}-synthetic", task_id="task-synthetic", command=["claude"],
                                  cwd="/synthetic", input_text="hello", run_kind=kind,
-                                 schedule_id="schedule-synthetic")
+                                 schedule_id="schedule-synthetic", launch=launch)
     asyncio.run(recorder.start())
     assert [event[0] for event in events] == ["reserve", "record"]
-    assert events[0][1] == {"launch": None, "run_kind": kind, "task_id": "task-synthetic",
+    assert events[0][1] == {"launch": launch, "run_kind": kind, "task_id": "task-synthetic",
                             "schedule_id": "schedule-synthetic"}
     assert events[1][1]["metadata"]["reservation"] == reservation.metadata()["reservation"]
     bound.assert_awaited_once_with(reservation, 42)
@@ -55,13 +57,17 @@ def test_off_keeps_the_original_stored_fields(monkeypatch):
     monkeypatch.setattr(cost_guard, "bind", bound)
     opened = AsyncMock(return_value=42)
     monkeypatch.setattr(llm_records, "start_record", opened)
+    launch = builtin_launch()
     recorder = ClaudeRunRecorder(agent_id="worker-synthetic", task_id="task-synthetic", command=["claude"],
-                                 cwd="/synthetic", input_text="hello")
+                                 cwd="/synthetic", input_text="hello", launch=launch)
     asyncio.run(recorder.start())
-    # This is the complete original start_record payload for a recorder without a Launch.
-    assert opened.await_args.kwargs == {
-        "agent_id": "worker-synthetic", "task_id": "task-synthetic", "session_id": None, "input_text": "hello",
-        "run_kind": None, "parent_record_id": None, "metadata": {"command": ["claude"], "cwd": "/synthetic"}}
+    # With cost guard off, the run stores its launch snapshot and the original fields, with no reservation.
+    kwargs = opened.await_args.kwargs
+    assert kwargs["agent_id"] == "worker-synthetic" and kwargs["task_id"] == "task-synthetic"
+    assert kwargs["input_text"] == "hello" and kwargs["session_id"] is None
+    metadata = kwargs["metadata"]
+    assert metadata["command"] == ["claude"] and metadata["cwd"] == "/synthetic"
+    assert metadata["profile"] == launch.record()["profile"] and "reservation" not in metadata
     bound.assert_not_awaited()
     recorder._untrack()
 
@@ -132,7 +138,7 @@ def test_failed_reservation_persistence_never_runs_an_outbound_classifier(monkey
     monkeypatch.setattr(cost_guard, "abandon", abandoned)
     monkeypatch.setattr(cost_guard, "bind", bound)
     recorder = ClaudeRunRecorder(agent_id=f"{kind}-synthetic", task_id=None, command=["claude"], cwd="/synthetic",
-                                 input_text="hello", run_kind=kind)
+                                 input_text="hello", run_kind=kind, launch=builtin_launch())
     if kind == "outbound_check":
         with pytest.raises(RuntimeError, match="reservation"):
             asyncio.run(recorder.start())
@@ -149,7 +155,8 @@ def test_outbound_reservation_error_is_outside_observability_error_handler(monke
     opened = AsyncMock()
     monkeypatch.setattr(llm_records, "start_record", opened)
     recorder = ClaudeRunRecorder(agent_id="outbound_check-synthetic", task_id=None, command=["claude"],
-                                 cwd="/synthetic", input_text="hello", run_kind="outbound_check")
+                                 cwd="/synthetic", input_text="hello", run_kind="outbound_check",
+                                 launch=builtin_launch())
     with pytest.raises(RuntimeError, match="reservation"):
         asyncio.run(recorder.start())
     opened.assert_not_awaited()
@@ -167,7 +174,7 @@ def test_finished_record_replaces_reservation_only_after_its_cost_is_saved(monke
     monkeypatch.setattr(llm_records, "finish_record", saved)
     monkeypatch.setattr(cost_guard, "finish", settled)
     recorder = ClaudeRunRecorder(agent_id="worker-synthetic", task_id=None, command=["claude"], cwd="/synthetic",
-                                 input_text="hello")
+                                 input_text="hello", launch=builtin_launch())
     recorder._record_id = 42
     asyncio.run(recorder._write_end({"status": "completed", "cost_usd": 0.25, "cost_source": "runtime"}))
     assert [event[0] for event in events] == ["record", "settle"]
@@ -311,8 +318,8 @@ def test_runtime_bill_survives_an_unknown_subagent_estimate(
 
 
 def test_unpriced_subscription_event_settles_outside_dollars(monkeypatch):
-    # A recorder without a launch uses the built-in Claude Code OAuth login: an unpriced auxiliary model on a
-    # subscription run is typed subscription_unpriced, never a dollar gap that hides the scope's headroom.
+    # The built-in Claude Code OAuth login: an unpriced auxiliary model on a subscription run is typed
+    # subscription_unpriced, never a dollar gap that hides the scope's headroom.
     guard = cost_guard.Guard(cost_guard.settings.Config(mode=cost_guard.settings.Mode.OBSERVE))
     guard.day = guard.day_start(guard.clock())
     monkeypatch.setattr(cost_guard, '_guard', guard)
@@ -322,7 +329,7 @@ def test_unpriced_subscription_event_settles_outside_dollars(monkeypatch):
     guard.bind(reservation, 42)
     monkeypatch.setattr(llm_records, 'finish_record', AsyncMock())
     recorder = ClaudeRunRecorder(agent_id='worker-test', task_id=None, command=['claude'],
-                                 cwd='/synthetic', input_text='test')
+                                 cwd='/synthetic', input_text='test', launch=builtin_launch())
     recorder._record_id = 42
     asyncio.run(recorder._write_end({'status': 'completed', 'cost_usd': None, 'cost_source': 'provider_price',
                                      'model': 'sonnet', 'metadata': {

@@ -2035,7 +2035,7 @@ class ClaudeRunRecorder:
         step_id: str | None = None,
         pid: int | None = None,
         system_prompt: SystemPrompt | None = None,
-        launch: Launch | None = None,
+        launch: Launch,
         autonomous: bool = False,
         whole_process: bool = False,
         pid_of: Callable[[], int | None] | None = None,
@@ -2399,16 +2399,18 @@ class ClaudeRunRecorder:
             live_runs.untrack(self._live)
 
     def _runtime(self) -> RuntimeAdapter:
-        """The runtime the recorded run went through (Claude Code for a record without a launch)."""
-        from .runtimes import CLAUDE_CODE
-
-        return self._launch.runtime if self._launch is not None else CLAUDE_CODE
+        """The runtime the recorded run went through. A recorder always knows its launch: without one the
+        runtime would be guessed as Claude Code even when another runtime produced the run, so that silent
+        default is refused instead."""
+        if self._launch is None:
+            raise RuntimeError("ClaudeRunRecorder requires the Launch it records; no launch was given")
+        return self._launch.runtime
 
     def _provider(self) -> ProviderSpec:
-        """The provider the recorded run's agent used (Claude Code's own login without a launch)."""
-        from .profile_registry import BUILTIN_PROVIDER
-
-        return self._launch.profile.provider if self._launch is not None else BUILTIN_PROVIDER
+        """The provider the recorded run's agent used, from its launch."""
+        if self._launch is None:
+            raise RuntimeError("ClaudeRunRecorder requires the Launch it records; no launch was given")
+        return self._launch.profile.provider
 
     async def _after_run(self) -> None:
         """Tell the operator what the run left wrong in its runtime's own state, as a warning in the log and an
