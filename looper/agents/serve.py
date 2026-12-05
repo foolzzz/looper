@@ -1076,6 +1076,12 @@ async def _run_agent_system_watched(
         except BaseException:
             await http_server.stop()
             raise
+        finally:
+            # These handlers shadow the process defaults and point at an event nobody awaits once the episode
+            # ends; remove them so a signal during the remaining start-up behaves like a healthy start's (the
+            # default disposition until the normal shutdown handlers install after the agents start).
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(sig)
         # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
         with startup.measure("database_check"):
             database_check = await self_check.check_database(dsn)
