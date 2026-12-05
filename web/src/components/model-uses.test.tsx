@@ -44,6 +44,7 @@ function makeUse(overrides: Partial<ModelUseItem> & Pick<ModelUseItem, "id" | "r
     },
     layer: "builtin",
     problem: null,
+    notes: [],
     compatible_profiles: [
       { profile_id: "builtin-claude-code-opus", name: "claude-code/opus", compatible: true, reasons: [] },
     ],
@@ -352,6 +353,18 @@ describe("Settings → 模型使用", () => {
       expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ block: "center" });
       expect(window.location.hash).toBe(beforeHash);
     }
+  });
+
+  it("shows a use's notes (a small max_turns that is also a request limit) and nothing for a use without", async () => {
+    const note = "max_turns is 30 for the planner role: on DSH it limits the model requests of one turn to 30.";
+    vi.mocked(fetchModelUses).mockResolvedValue({ operator: true, uses: [
+      makeUse({ id: "planner", role: "planner", group: "task_execution", notes: [note] }),
+      makeUse({ id: "worker", role: "worker", group: "task_execution" }),
+    ] });
+    const container = await renderComponent(<ModelUsesSection />);
+    const notes = container.querySelectorAll("[data-use-notes]");
+    expect(notes).toHaveLength(1);
+    expect(notes[0].textContent).toContain(note);
   });
 
   it("groups all use points by group in stable order", async () => {

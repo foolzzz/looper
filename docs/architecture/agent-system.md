@@ -1693,6 +1693,10 @@ directly. It is not an isolation boundary.
   plans it anew, deleting its steps, its plan, its Planner's session and its
   step worktrees and branches first; `at_cap` continues a task that failed at
   its spend cap once the cap is raised (`POST /api/tasks/:id/continue`). A
+  task its Planner stopped at the model-request limit (`stopped`, `fail_kind`
+  `planner_request_cap`, below) is continued by the same `continue`: the
+  router hands the kind to the Planner, which continues planning in its kept
+  session instead of planning anew. A
   ready task started this way is simply planned. A new Planner drops whatever
   an earlier Planner of the task left unread on the bus (a stop's cancel that
   came during its turn would otherwise end it at once)
@@ -3135,7 +3139,11 @@ Manager tools.
   cleanup phases, with a command hash rather than command text. These changes
   affect only operators who select the opt-in DSH runtime; dashboard, channels
   and CLI continue to show the paired tool result through their existing paths.
-  An unset run request limit becomes 1,000 requests.
+  A run's request limit is its role's `max_turns` when set, else 10,000 requests; a resident session's
+  turn has the same limit, read when the turn starts. A [PLAN] turn that ends at it is continued up to
+  three times in the same session; if the planning is still at the limit, the Planner stops the task
+  (`stopped`, `fail_kind` `planner_request_cap`, one progress notice) instead of failing it, and a
+  restart (`continue`) continues the planning with new continuations.
   Spend and request caps are checked before every model request, including
   compaction, with no provider retry. Per-request token buckets use the saved
   model's effective prices (`cost_source=provider_price`); these reservations
@@ -11901,7 +11909,9 @@ Agent behavior is configured via the `role_configs` table (Settings → Roles); 
 and so are the [concurrency limits](#concurrency-limits):
 
 - **system_prompt**: The role prompt: what this kind of agent is responsible for
-- **max_turns**: Maximum conversation turns (0 = unlimited)
+- **max_turns**: On Claude Code, the agent turns of one run (`--max-turns`; 0 = unlimited). On the DSH,
+  Pi and API runtimes, the model requests of one turn or one-shot run (0 = the default 10,000; at most
+  100,000)
 - **timeout_seconds**: Execution timeout. For workers it limits one Claude
   run's total time (default 86400, 0 = no limit). Workers read
   `timeout_seconds` and `max_turns` for every run, so an edit applies to the

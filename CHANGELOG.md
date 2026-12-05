@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Changed
+
+- **The model-request limit of a resident turn now follows the role's `max_turns`, and its default rises from 30 to 10000** ([#2104](https://github.com/foolzzz/looper/pull/2104)): on DSH, Pi and API runtimes a Manager or Planner turn used to stop at 30 model requests (one-shot runs at 1000). An installation that never set `max_turns` changes too: its limit becomes 10000. An installation that set `max_turns` for Claude Code now gets the same value as the request limit on these runtimes and may reach it at once. A planning turn at the limit is continued up to 3 more times; if planning is still at the limit, the task is stopped with `planner_request_cap` instead of failed, and Start (or `task_control.restart`, mode `continue`) continues it. Set a role's Max Turns in Settings → Roles to choose another limit.
+
 ## [2.15.62] - 2026-12-05
 
 Frozen at `1b85a9e708fd31714fdf7535e3c86ec0d85d07d7`: everything merged to main after the v2.15.61 release merge ([#2154](https://github.com/foolzzz/looper/pull/2154)): #2124, #2133, #2086, #2147, #2156, #2157, #2114, #2015, #2134, #2149, #2096, #2153, #2151, #2143, #2102, #2111. Two migrations (2410 and 2420, each adds a nullable column); no dependency change.

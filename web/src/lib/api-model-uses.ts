@@ -77,6 +77,8 @@ export interface ModelUseItem {
   profile: ModelUseProfile | null;
   layer: ModelUseGlobalLayer | null;
   problem: string | null;
+  /** What to know about this use that does not stop it: a small `max_turns` that is also a request limit. */
+  notes: string[];
   /** null for a use whose launch has no fallback. */
   fallback?: ModelUseFallback | null;
   compatible_profiles: ModelUseCompatibleProfile[];
