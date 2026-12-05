@@ -599,11 +599,34 @@ jobs:
       - name: Install uv
         run: python -m pip install uv
       - name: Run the shard partition tests
-        run: uv run --extra test python -m pytest -q -n 4 --dist worksteal tests/test_ci_shards.py
+        run: uv run --extra test python -m pytest -q -n 4 --dist worksteal -m "not real_collection" tests/test_ci_shards.py
+
+  real-collection-shards:
+    # The real-tree shard check runs 14 full collect-only subprocesses one after another (about eight and a half
+    # minutes on a pool runner; hosted runners are slower), which no longer fits the shard-partition job's budget.
+    # The limit matches shard-partition's and leaves room for a hosted runner up to ~1.7x slower than the pool. It runs
+    # hosted and in parallel with the other checks; collection only, so the job needs no PostgreSQL service or
+    # staged dashboard.
+    name: Real collection shard check
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        run: python -m pip install uv
+      - name: Check collection-time shards against the post-collection assignment
+        run: uv run --extra test python -m pytest -q -s tests/test_ci_shards.py::test_collection_time_assignment_matches_post_collection_on_real_tree
 
   agent-system-result:
     name: Agent system tests
-    needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]
+    needs: [changes, route, agent-system, shard-partition, real-collection-shards, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]
     if: always()
     # On the pool only when every shard ran there AND they all succeeded (the pool is then known to be alive, and the
     # check is not stuck behind a lost pool's queue even though this job runs after a cancel or a failure); hosted
@@ -620,6 +643,7 @@ jobs:
           DASHBOARD_RESULT: ${{ needs.dashboard.result }}
           WHEEL_RESULT: ${{ needs.wheel-smoke.result }}
           PARTITION_RESULT: ${{ needs.shard-partition.result }}
+          REAL_COLLECTION_RESULT: ${{ needs.real-collection-shards.result }}
           CHANGELOG_RESULT: ${{ needs.changelog-fragment.result }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
@@ -627,7 +651,7 @@ jobs:
           test "$SHARDS_RESULT" = success
           test "$CHANGELOG_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
-          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT"; do
+          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT" "$REAL_COLLECTION_RESULT"; do
             case "$result" in
               success|skipped) ;;
               *) echo "Enabled check did not succeed: $result"; exit 1 ;;
