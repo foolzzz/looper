@@ -6884,6 +6884,58 @@ pause duration in seconds (bounded by each pause deadline); those counters
 are independent of the task metric window and project filters. With the
 switch off, ordinary failure and retry behavior is unchanged.
 
+### Containers a task leaves behind
+
+`task_container_guard.get/update` is an independent operator-only switch
+(`enabled`, default false) with two grace periods: `stop_after_hours` (default
+24) and `remove_after_days` (default unset: nothing is ever removed). An update
+changes only the fields it carries; null restores a default. A Worker's
+container runs in Docker's own machine, outside the agent process tree, so
+ending the agent does not stop it.
+
+Ownership is read only from what Docker records. A container is strong when it
+is a one-off compose container whose working directory is the task's worktree,
+one of its step worktrees (`<runtime>/task-worktrees/<task>` and
+`<runtime>/worktrees/<task>`, plus the path recorded for the task) or inside
+them, compared by whole path components with symlinks resolved. Any other
+container in those directories or in the task's work directory is weak: it is
+listed in the task's activity and never touched. Only strong containers are
+ever paused, stopped or removed.
+
+Each strong container has one row in `task_containers` (state `running`,
+`pausing`, `paused`, `stopped`, `removed`; `paused_at` and `stopped_at` start a
+grace period only when the state really changes). The `ContainerSteward`
+(`task_containers.py`) is its only writer and the only caller of Docker's
+mutating verbs. `TaskRouter` stop, restart and end (`_task_ended`), and
+`projects.delete_task`, only put an event on the steward's bounded queue and
+return; a full queue turns into a sweep, never a wait. One event has a 20 s
+deadline. The transitions are the table `plan()`:
+
+| event | effect on a strong container |
+|---|---|
+| stop | running → `pausing` → `paused` (`docker pause`) |
+| restart | paused → running (`docker unpause`); a stopped one stays stopped |
+| ended (completed, failed, cancelled) | `docker stop -t 10`, any live state |
+| still paused after `stop_after_hours` | `docker stop -t 10` |
+| deleted | stopped at once; removed at once when removal is on |
+| stopped for `remove_after_days` | `docker rm` (never `-v` or `-f`), only when set |
+
+While the switch is on and a task runs, a 30 s poll registers its containers;
+the hourly housekeeping pass and the start-up sweep (after `carry_on_tasks`)
+read every task's real state (a stop the last server never saw, a task deleted
+meanwhile, a task that runs again) and carry the registry to it. When Docker
+cannot be read nothing is done and a stop, restart or end leaves one note.
+With the switch off no entry makes a Docker call; a restart still unpauses
+what an earlier stop paused. `task_containers.limit_hook` (default `None`) is
+called once for a newly registered container; nothing sets it yet. Docker is
+read from the service's own environment only: containers behind another
+Docker context are neither paused nor stopped. `end()` is unchanged.
+
+The steward's activity rows use `kind="containers"` and `worker="looper"`.
+They are kept out of the task Manager's brief and `task_status` tool and out of
+`list_worker_activity` (the Planner's SUPERVISE view), so the model-visible
+text is the same with the switch on or off.
+
 ### Translated models (local gateway)
 
 Claude Code can run an `openai-chat` model through Looper's local gateway.
@@ -8176,8 +8228,9 @@ collector task or metadata is created and no user CLI runs. Existing sources run
   preview lists the limits: pushed outputs, processor run outputs, older upgrade
   backups (count and earliest date), and the external lark-chat archive/collector
   files remain. Schema-change backups now exclude `source_events` rows. When
-  enabled, daily message backups keep the newest 7 copies and older copies age
-  out through rotation; when disabled, no new message backup is created.
+  enabled, daily message backups keep only the newest copies, up to the
+  `messages_keep` number (7 by default), and older copies age out through
+  rotation; when disabled, no new message backup is created.
   Upgrade backups are inventoried without returning their paths.
 - **Import report** (`looper msgflow import [--per-file]`): per file, messages
   read, distinct ids, new, already stored or repeated, skipped, skipped by deletion,
@@ -8201,10 +8254,19 @@ collector task or metadata is created and no user CLI runs. Existing sources run
 - **Backups:** a schema-change `pg_dump` keeps the `source_events` schema and
   leaves out its rows. `[backup] messages = "daily"` (off unless the ops file
   says so; no environment variable) writes `looper-<database>-<stamp>.messages.dump`
-  in the same `backups/` directory at most once a day and keeps the newest 7.
-  That suffix cannot match a schema-change dump (`looper-<database>-<stamp>.dump`),
-  so each rotation deletes only its own files. Stopping the service terminates
-  the daily `pg_dump`, kills it if it is still running, and reaps it.
+  in the same `backups/` directory at most once a day and keeps the newest
+  `[backup] messages_keep` copies (an integer from 1 to 60, default 7; file
+  only). Each copy is a `pg_dump` of `source_events`, so the disk cost grows
+  with the message history: up to `messages_keep` times the size of one daily
+  dump. That suffix cannot match a schema-change dump
+  (`looper-<database>-<stamp>.dump`), so each rotation deletes only its own
+  files. To purge, lower `messages_keep` and let the next daily run rotate the
+  excess out, or delete old `*.messages.dump` files from `backups/` directly;
+  schema-change `*.dump` files are the migration recovery point and are rotated
+  by their own retention. The backups directory is owner-only: when it already
+  exists with group or other permissions, Looper tightens it to mode 0700
+  before writing and logs that once. Stopping the service terminates the daily
+  `pg_dump`, kills it if it is still running, and reaps it.
 - **Collection** (`message_collect.py`, migration `message_collection`, order
   1950) is opt-in. Its own default ten-minute cron has a persistent fire slot
   and generation, independent of the bridge rule. Each source runs in a background
@@ -9323,9 +9385,34 @@ when the channel has one.
 
 - **Where.** The bot-token Lark channel (`lark_bot`: card JSON 2.0, its
   presses as `card.action.trigger` events on its long connection, answered in
-  the frame's acknowledgement within 2.8 s) and Telegram (an inline keyboard,
-  callback queries). The lark-cli channel and the web chat show the text and
-  are answered by typing.
+  the frame's acknowledgement within 2.8 s), the lark-cli channel (`lark`, below)
+  and Telegram (an inline keyboard, callback queries). The web chat shows the
+  text and is answered by typing.
+- **On the lark-cli channel** cards are sent, replied and updated through
+  lark-cli as the bot (`im +messages-send` / `+messages-reply` with
+  `--msg-type interactive`, `im messages patch`), each through the outbound
+  gateway like a text write (`GatedLarkTransport`, `CardWrites`). While the
+  switch is on the channel adapter runs a second lark-cli consumer for
+  `card.action.trigger` as a task of its own beside the message consumer
+  (lark-cli subscribes to one event per process): the adapter's own supervisor
+  reads the switch every 10 s, stops the consumer when it goes off and starts it
+  again after it died (the pause doubles up to 5 min; the failure is logged), and
+  hands each press, at most 8 at a time, to `_card_action`; the transport maps a
+  press line, dropping a repeated `event_id` and any press whose `action_value`
+  carries no `looper` value. The message stream (`CliTransport.events`) is the
+  plain generator it always was: no queue, no pre-read, no switch read. With the
+  switch off there is no second process and no card. lark-cli acknowledges the callback itself, with no toast
+  or card in its answer, so the checks and the claim are those of `lark_bot`
+  but the answer is a card update: the card is patched to its result, or to a
+  "working" card first when the action outlasts the 2.5 s answer window, and
+  only when the press itself reported that every check passed
+  (`card_actions.press`'s `authorized` event, never inferred from timing); a
+  press that is refused, cannot be checked in time or is cancelled changes
+  nothing, its refusal text can only be logged, and an action that ends without
+  a card puts the card back as it was sent. A result over the platform's 30 KB
+  limit is cut to fit. Operator setup: the app's Callback
+  Configuration must have `card.action.trigger` enabled over the long
+  connection (no URL); lark-cli starts without it and then receives no press, silently: after enabling it, check with one real press.
 - **The table** (`card_actions`; migration `card_actions`): one row per card,
   keyed by the opaque token that is all a button carries (`<token>:<choice>`),
   with its `kind` (`confirmation`, `gate`, `intent`, `ledger`), `subject`, the `digest` of the
@@ -10655,12 +10742,14 @@ files and historical rows stay.
 Deployment settings are the ops file, `<runtime root>/ops/server.toml`
 (`looper/ops_config.py`). `--config` on `looper serve`, `doctor`, `config init-ops` and `service install` names
 another file. The keys are `[database] url`, `[server]` `host`, `port`,
-`public_url`, `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
+`public_url`, `allowed_hosts` (file only; more Host names that may reach a non-loopback bind), `trusted_proxy` (file only, default false; true when a reverse proxy on this machine appends `X-Forwarded-For`, so sign-in limits count its clients), `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
 `pg_dump`, `command` (an argv array; `{dbname}` and `{user}` are filled
 in), `verify_command` (an argv array that lists the dump read on stdin like
-`pg_restore --list`) and `messages` (`"off"` by default, omitted from the file;
-`"daily"` dumps `source_events` once a day into the same backups directory and
-keeps 7 copies; file only), `[operator_notes] root` (an absolute path),
+`pg_restore --list`), `messages` (`"off"` by default, omitted from the file;
+`"daily"` dumps `source_events` once a day into the same backups directory;
+file only) and `messages_keep` (an integer from 1 to 60, default 7, how many
+daily message backups rotation keeps; omitted from the file at the default;
+file only), `[operator_notes] root` (an absolute path),
 `[projects] root` (an absolute parent directory for new projects; file only,
 unset by default), `[manager] work_dir` (an absolute base directory for the
 Managers' own work directories; file only, unset by default; see
@@ -10716,7 +10805,11 @@ that answers `held=True` on the open lock connection confirms the lock whatever
 loop lag the watchdog measured: the lock is session-scoped, so it outlives a
 stalled client and ends only when the database ends the backend or the
 connection drops. `held=False`, a closed lock connection or a connection error
-is proof of loss and takes the terminal exit path at once. A health query that
+is proof of loss and takes the terminal exit path at once, while the lock is
+confirmed. Once it is unconfirmed (below), only `held=False` is: the client
+closes the lock connection itself when it cannot send the cancel request for a
+query that timed out, so a closed or failing lock connection then leaves the
+decision to the fresh-connection read. A health query that
 only times out (5 seconds) makes ownership uncertain, a typed degraded state:
 new agent spawns are refused, pooled database transactions are read-only on
 every checkout and every live pooled connection is ended when the state begins
@@ -10741,10 +10834,27 @@ marks the run's handle not clean, and `detach` on it returns busy. The
 lease is rechecked every second with a 15-second query timeout. The recheck
 deadline is 30 seconds plus the loop/process stall time measured since the
 uncertainty began, capped at 120 seconds. At the deadline a fresh connection
-asks who holds the lock: this server's own backend means it stays degraded and
-asks again every 30 seconds; another backend, nobody, or no answer within 30
-seconds takes the terminal exit path. A positive reply on the lock connection
-at any time restores spawns and writes. Degraded for 10 minutes
+asks who holds the lock, and the answer is typed (`HolderRead`): this server's
+own backend (`OURS`) means it stays degraded and asks again every 30 seconds;
+another backend (`OTHER`) or no backend (`NONE`) is a positive read that the
+lock is no longer this server's and takes the terminal exit path. A check that
+gets no answer (`UNKNOWN`: no reply within 30 seconds, a connection or query
+error) says nothing about the holder: the server stays degraded and asks again
+no sooner than 5 seconds later, doubling up to 30 seconds, while the lock
+connection keeps being rechecked in between. Degraded for 10 minutes
+(`UNKNOWN_ALERT_SECONDS`) with the latest check unanswered, it logs an ERROR,
+again every 10 minutes, and still does not exit. Meanwhile a second server
+cannot start: the session lock stays with this server's backend until the
+database ends that backend. If the database ends it and another server takes the
+lock, this server is still degraded (no writes, no spawns) and exits at its next
+answered fresh check. What counts as proof is an allow-list: a lock read of false, a lock connection
+that is closed or fails at the transport level while the lock is still confirmed,
+and a fresh connection's positive read of another holder or none. Everything else
+on the lock connection (a timeout, a statement cancelled by the server's statement
+timeout, any other error) is unknown and is decided by a fresh-connection read.
+A health task that ends with an error is a defect, not a reading, and fails
+closed. A positive reply on the lock connection at any time
+restores spawns and writes. Degraded for 10 minutes
 (`DEGRADED_RESTART_SECONDS`) while the fresh connection still shows this server
 as the holder, the server restarts the planned way while the lock is still its
 own: it detaches the clean kept runs and explorers, leaves the recording proxy
@@ -10752,8 +10862,8 @@ for handover, fences its pool, releases the lock and exits 75, leaving a
 `degraded_restart` exit record that the next start treats like an unconfirmed
 exit (below).
 
-An exit on an unconfirmed lock (another backend, nobody, or no answer; never
-proof of loss) first detaches the clean kept runs with this server's epoch,
+An exit on an unconfirmed lock (a fresh connection read another backend or none;
+never proof of loss) first detaches the clean kept runs with this server's epoch,
 before it fences the rest: output was paused for the whole degraded state, so a
 clean handle's consumed offset is exact (a handle with a dropped write is not
 clean and is not detached; a consumer held at a write that was under way when

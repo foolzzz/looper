@@ -118,10 +118,10 @@ jobs:
       matrix: ${{ fromJSON(needs.route.outputs.matrix || '{"include":[{"shard":1,"total":8,"runner":"ubuntu-24.04"},{"shard":2,"total":8,"runner":"ubuntu-24.04"},{"shard":3,"total":8,"runner":"ubuntu-24.04"},{"shard":4,"total":8,"runner":"ubuntu-24.04"},{"shard":5,"total":8,"runner":"ubuntu-24.04"},{"shard":6,"total":8,"runner":"ubuntu-24.04"},{"shard":7,"total":8,"runner":"ubuntu-24.04"},{"shard":8,"total":8,"runner":"ubuntu-24.04"}]}') }}
     services:
       postgres:
-        # The pool's pods pull every image anew, and anonymous Docker Hub pulls are rate limited per address (429
-        # before any test ran). The pool pulls the same official image through Google's Docker Hub mirror; the
-        # repository variable POOL_POSTGRES_IMAGE overrides it (set it to postgres:16 to go back to Docker Hub).
-        image: ${{ matrix.runner == 'phy-looper' && (vars.POOL_POSTGRES_IMAGE || 'mirror.gcr.io/library/postgres:16') || 'postgres:16' }}
+        # The pool's Docker daemons pull Docker Hub images through a pull-through cache in the pool's cluster
+        # (docs/ci-runner-pool.md), so a pod no longer pulls from the internet. The repository variable
+        # POOL_POSTGRES_IMAGE overrides the pool's image (mirror.gcr.io/library/postgres:16 skips the cache).
+        image: ${{ matrix.runner == 'phy-looper' && vars.POOL_POSTGRES_IMAGE || 'postgres:16' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -131,7 +131,7 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g' || '' }}
+          ${{ matrix.runner == 'phy-looper' && (matrix.shard == 4 && '--memory 13g --memory-swap 13g' || '--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g') || '' }}
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
@@ -141,14 +141,6 @@ jobs:
       # Under any other path a child process started without LD_LIBRARY_PATH (keepers, the MCP server) exits 127.
       AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
     steps:
-      - name: Prepare the self-hosted pool's job environment
-        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
-        run: |
-          sudo mkdir -p /opt/hostedtoolcache
-          sudo chown "$(id -u):$(id -g)" /opt/hostedtoolcache
-          # The pool image sets no locale; hosted runners do. Tests that compare the child environment need one.
-          echo "LANG=C.UTF-8" >> "$GITHUB_ENV"
-
       - name: Record the job deadline
         if: needs.changes.outputs.docs_only != 'true'
         # Setup time counts against the job limit, so the test step is interrupted relative to the job start.
@@ -162,8 +154,10 @@ jobs:
         env:
           PG_ID: ${{ job.services.postgres.id }}
           RUNNER_LABEL: ${{ matrix.runner }}
+          # Shard 4 of the pool keeps its database on the node's disk: its data outgrew the 10 GB tmpfs.
+          POOL_DISK_SHARD: ${{ matrix.runner == 'phy-looper' && matrix.shard == 4 }}
         run: |
-          if [ "$RUNNER_LABEL" = phy-looper ]; then
+          if [ "$RUNNER_LABEL" = phy-looper ] && [ "$POOL_DISK_SHARD" != true ]; then
             # Pool only. The database's data directory is a tmpfs (see the service options): the pool's shared disk was
             # the bottleneck when several pods wrote to it. A restart empties a tmpfs, so the settings go into an init
             # script that lives in the container's own filesystem and appends them to postgresql.conf whenever the
@@ -178,6 +172,12 @@ jobs:
           else
             # Concurrent schema creation/drop locks every table and index until commit.
             docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
+            if [ "$RUNNER_LABEL" = phy-looper ]; then
+              # The data directory survives the restart, so the pool settings are set in the running cluster.
+              for setting in "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '1GB'" "shared_buffers = '512MB'" "max_connections = 400"; do
+                docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ${setting/ = / TO }"
+              done
+            fi
           fi
           docker restart "$PG_ID"
           # Wait on TCP: while a new cluster is initialized only a temporary server answers, and only on the socket.
@@ -239,13 +239,15 @@ jobs:
 
       - name: Install PostgreSQL clients matching the service
         if: needs.changes.outputs.docs_only != 'true'
-        # Newer pg_restore can emit settings unsupported by the PostgreSQL 16 server. The pool image has no make,
-        # which two eval tests need; hosted images have it.
+        # Newer pg_restore can emit settings unsupported by the PostgreSQL 16 server. The pool's runner image has
+        # postgresql-client-16 and make already (docs/ci-runner-pool.md); hosted images need the client.
         env:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes postgresql-client-16 $([ "$RUNNER_LABEL" = phy-looper ] && echo make)
+          if [ "$RUNNER_LABEL" != phy-looper ]; then
+            sudo apt-get update
+            sudo apt-get install --yes postgresql-client-16
+          fi
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
           /usr/lib/postgresql/16/bin/pg_dump --version
           /usr/lib/postgresql/16/bin/pg_restore --version
@@ -271,15 +273,6 @@ jobs:
         env:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: echo "PYTEST_WORKERS=$(python scripts/ci/phy_route.py workers)" >> "$GITHUB_ENV"
-
-      - name: Sample the database's tmpfs use
-        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
-        env:
-          PG_ID: ${{ job.services.postgres.id }}
-        run: |
-          # A sample every 5 s until the database container is gone; the report step prints the maximum. An empty
-          # tracking id keeps the runner from killing the sampler when this step ends.
-          RUNNER_TRACKING_ID="" setsid nohup bash -c 'while docker exec "$PG_ID" true 2>/dev/null; do docker exec "$PG_ID" df -m /var/lib/postgresql/data 2>/dev/null | awk "NR==2{print \$3}" >> "$RUNNER_TEMP/tmpfs-used.log"; sleep 5; done' </dev/null >/dev/null 2>&1 &
 
       - name: Run the tests
         id: tests
@@ -329,16 +322,35 @@ jobs:
           python scripts/ci/flaky_rerun.py record --first agent-shard-junit.xml --second agent-shard-rerun-junit.xml --rerun-rc "$rerun_rc" --out-dir flaky --run-id "$GITHUB_RUN_ID" --shard "$SHARD" --run-url "$RUN_URL"
 
       - name: Report the pool shard's memory use
-        # Numbers only. The database's tmpfs is charged to the database container's memory cgroup, not to the job's.
+        # Numbers only. The database's tmpfs is charged to the database container's memory cgroup (inside the pod's
+        # Docker container), not to the job's; that cgroup's memory.peak includes the tmpfs.
         if: always() && needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
         env:
           PG_ID: ${{ job.services.postgres.id }}
         run: |
           read_cg() { cat "/sys/fs/cgroup/$1" 2>/dev/null || echo n/a; }
+          # One memory.stat line per cgroup. The snippet is POSIX sh so the same text runs on the host and inside the
+          # database container; every lookup falls back to n/a and the container call is guarded, so the step cannot fail.
+          MEM_STAT='
+          cg_field() {
+            if [ -r "$1/$2" ]; then
+              value=$(grep -h "^$3 " "$1/$2" 2>/dev/null | head -n1 | cut -d" " -f2 || true)
+              [ -n "$value" ] || value=n/a
+            else
+              value=n/a
+            fi
+            printf "%s" "$value"
+          }
+          memory_stat_line() {
+            echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) oom_kill=$(cg_field "$2" memory.events oom_kill)"
+          }
+          memory_stat_line "$1" "$2"
+          '
           echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak) oom_kill=$(grep -h '^oom_kill ' /sys/fs/cgroup/memory.events 2>/dev/null | cut -d' ' -f2)"
           docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) oom_kill=$(grep -h "^oom_kill " /sys/fs/cgroup/memory.events 2>/dev/null | cut -d" " -f2)"' || true
-          docker exec "$PG_ID" df -m /var/lib/postgresql/data | awk 'NR==2{print "database tmpfs: size_mb=" $2 " used_mb=" $3}' || true
-          sort -n "$RUNNER_TEMP/tmpfs-used.log" 2>/dev/null | tail -1 | awk '{print "database tmpfs: peak used_mb=" $1}'
+          sh -c "$MEM_STAT" sh job /sys/fs/cgroup
+          docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup || true
+          docker exec "$PG_ID" du -sm /var/lib/postgresql/data | awk '{print "database data dir at the end: " $1 " MB"}' || true
           echo "docker memory limit of the database container: $(docker inspect -f '{{.HostConfig.Memory}}' "$PG_ID") bytes (0 = none)"
           grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
 
