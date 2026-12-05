@@ -14,6 +14,7 @@ from looper.agents.action_levels import ActionLevel
 from looper.agents.project_execution import ProjectExecution
 from looper.agents.projects import project_view
 from looper.agents.v1_domains.ladder_settings import OPERATIONS
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.db import migrations, projects, tasks
 from looper.db.migrations import ladder as migration
 from looper.db.projects import EXECUTION_COLUMNS
@@ -102,7 +103,10 @@ def test_the_switch_cannot_be_smuggled_through_the_agent_writable_project_patch(
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call("project_admin.update", {
                 "project_id": project["id"], "fields": {"ladder": "on"}}, client=True)
-            assert status == 400, answer
+            # The client policy refuses operator-only project changes with 403 before schema
+            # validation; the ladder fields stay out of the agent-writable patch below.
+            assert status == 403 and answer["error"]["code"] == "forbidden", answer
+            assert answer["error"]["message"] == CLIENT_REFUSAL
         patch = api_v1.document()["components"]["schemas"]["ProjectPatch"]
         for field in ("ladder", "ladder_strong_profile", "ladder_repeat"):
             assert field not in patch["properties"]
