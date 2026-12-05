@@ -51,7 +51,8 @@ def problem(runtime_type: str) -> Problem | None:
 OPERATOR_ONLY_REASON = "operator_only"
 
 
-def edit_refusal(profile_name: str, runtime_type: str, *, operator: bool) -> tuple[str, str] | None:
+def edit_refusal(profile_name: str, runtime_type: str, *, operator: bool,
+                 selecting: bool = False) -> tuple[str, str] | None:
     """Why an edit may not move a profile the task Manager uses onto ``runtime_type``: ``(reason, message)``, or None.
 
     Losing the shell sandbox takes an operator act: any other caller (a Manager tool, an API client, a client's
@@ -63,6 +64,10 @@ def edit_refusal(profile_name: str, runtime_type: str, *, operator: bool) -> tup
     if adapter is not None and adapter.shell_sandbox:
         return None
     if not operator:
+        if selecting:
+            return OPERATOR_ONLY_REASON, (
+                f"Agent Profile {profile_name!r} runs on a runtime without a shell sandbox: choosing it for the "
+                "task Manager needs the operator (the dashboard or the operator credential)")
         return OPERATOR_ONLY_REASON, (
             f"Agent Profile {profile_name!r} is selected for the task Manager: moving it to a runtime without a "
             "shell sandbox needs the operator (the dashboard or the operator credential)")
@@ -71,11 +76,11 @@ def edit_refusal(profile_name: str, runtime_type: str, *, operator: bool) -> tup
     return None
 
 
-def check_edit(profile_name: str, runtime_type: str, *, operator: bool) -> None:
+def check_edit(profile_name: str, runtime_type: str, *, operator: bool, selecting: bool = False) -> None:
     """``edit_refusal`` as the typed refusal of a profile edit (``OpError``: forbidden or invalid)."""
     from .ops import ErrorCode, OpError
 
-    found = edit_refusal(profile_name, runtime_type, operator=operator)
+    found = edit_refusal(profile_name, runtime_type, operator=operator, selecting=selecting)
     if found is None:
         return
     reason, message = found

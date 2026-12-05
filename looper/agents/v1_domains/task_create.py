@@ -1,5 +1,7 @@
 """Full dashboard task creation through the shared task core; no Manager Tool changes."""
 
+from contextlib import nullcontext
+
 from ...db import agent_setting_layers, tasks, workflows as db_workflows
 from .. import projects, workflows, task_conversations_settings, task_manager_settings
 from .task_direct import PROFILE_VIEW
@@ -7,6 +9,7 @@ from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..ops import ErrorCode, OpError
 from ..ops.config import answered
+from ..profile_registry import selection_lock
 from ..project_execution import (ADVISOR_BUDGETS, ADVISOR_COUNTS, FIELDS, ROOM_LIMITS, SUBAGENT_FIELDS,
                                  SUBAGENT_BUDGETS, SUBAGENT_COUNTS, ProjectExecution, format_usd)
 
@@ -221,10 +224,12 @@ async def run(server, operation, arguments, principal, headers):
         if not task_conversations_settings.enabled():
             raise OpError(ErrorCode.CONFLICT, "work mode is off (tasks.conversations.enabled)")
         profile_id = arguments.get("task_manager_profile_id")
-        await task_manager_settings.validate_task_manager_profile(profile_id)
-        result = await answered(projects.create_task_core(
-            arguments, draft=True, profiles={"task_manager": profile_id} if profile_id else {},
-            task_fields={"manager_id": "manager", "client_id": principal.client_id}))
+        # Decided and stored under the registry lock a runtime move of the profile takes (see ``selection_lock``).
+        async with selection_lock() if profile_id else nullcontext():
+            await task_manager_settings.validate_task_manager_profile(profile_id)
+            result = await answered(projects.create_task_core(
+                arguments, draft=True, profiles={"task_manager": profile_id} if profile_id else {},
+                task_fields={"manager_id": "manager", "client_id": principal.client_id}))
         view = await task_manager_settings.task_manager_profile_get(await tasks.get_task(result["task_id"]))
         return {**{key: result[key] for key in ("task_id", "status", "created_at", "project_id", "workspace")},
                 "task_manager_profile": view}

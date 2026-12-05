@@ -50,7 +50,8 @@ import logging
 import math
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import MISSING, dataclass, field, fields, replace
 from types import MappingProxyType
 from typing import Any
@@ -925,6 +926,23 @@ async def check_plugin_room(profile_id: str | None, room_on: bool, *, pool: Any 
         engine_options.check_room(EngineOptions.stored(row.get("engine_options")), str(row["name"]), True)
     except PluginRefusal as exc:
         raise _plugin_refusal(exc) from None
+
+
+@asynccontextmanager
+async def selection_lock() -> AsyncIterator[None]:
+    """Hold the registry lock that profile edits and configuration imports take, until the block ends.
+
+    A write that selects a profile for the task Manager decides on the profile's runtime and then stores the choice;
+    an edit decides on the roles that select the profile and then moves its runtime. Run in one block under this lock,
+    either the edit commits first (the selection sees the new runtime) or the selection commits first (the edit sees
+    the role), so both decisions are made on the other's committed state. Nothing awaited inside needs the
+    connection that holds the lock; it is released when the block ends, after the choice is stored.
+    """
+    from ..db.connection import transaction
+
+    async with transaction() as conn:
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('looper.profile_fallbacks'))")
+        yield
 
 
 async def _selected_roles(profile_id: str, conn: Any = None, *, role_definitions: bool = False) -> list[str]:

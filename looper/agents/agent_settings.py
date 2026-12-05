@@ -1483,7 +1483,7 @@ async def check_task_manager_choice(profile_id: str, *, operator: bool) -> None:
             '(Claude Code, or the DSH runner with [runtimes] dsh = "runner")',
             details={"reason": "not_claude_code"})
     if not operator:
-        task_manager_runtime.check_edit(chosen.name, chosen.runtime.type, operator=False)
+        task_manager_runtime.check_edit(chosen.name, chosen.runtime.type, operator=False, selecting=True)
     if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
         raise SettingsError(
             f"Agent Profile {chosen.name!r} cannot run the task Manager: its runtime has no shell "
@@ -1573,12 +1573,19 @@ async def update_role(role: str, data: Any, *, expected_env: Mapping[str, str | 
     move to a runtime without a shell sandbox); every other caller, and a caller that does not say, is not."""
     from ..db import agent_setting_layers
 
+    from contextlib import nullcontext
+
+    from .profile_registry import selection_lock
+
     agent = _role(role)
     values = layer_update(data, Layer.ROLE, agent)
-    await _check_profile(values, [agent], operator=operator)
-    # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
-    before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
-    await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
+    # The task Manager's choice is decided on the profile's runtime and stored under the registry lock a runtime move
+    # of that profile takes, so the two cannot each pass on the state the other is about to change.
+    async with selection_lock() if agent is AgentType.TASK_MANAGER and values.get("profile_id") else nullcontext():
+        await _check_profile(values, [agent], operator=operator)
+        # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
+        before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
+        await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
     view = await settings_view()
     if agent is AgentType.MANAGER and "profile_id" in values:
         # The default Manager's Agent Profile save: warn, never refuse, when its runtime cannot run the

@@ -16,7 +16,7 @@ from ..db.connection import get_pool
 from .agent_settings import AgentSettings, AgentType, Layer, index_layers, load_agent_settings, resolve
 from . import task_manager_runtime
 from .ops import ErrorCode, OpError
-from .profile_registry import AgentProfile, RegistryError, builtin_profile, check_selection
+from .profile_registry import AgentProfile, RegistryError, builtin_profile, check_selection, selection_lock
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +134,9 @@ async def set_task_manager_profile(task_id: str, profile_id: str | None, *,
 
     pool = current_pool()
     async with AsyncExitStack() as stack:
+        # The registry lock a runtime move of the profile takes: the decision below and the write after it are made
+        # under it, and it is released with the write's commit, before the idle resident is stopped.
+        decided = await stack.enter_async_context(AsyncExitStack())
         try:
             if pool is not None:
                 # Share the admission gate: validation and persistence may yield.
@@ -141,6 +144,7 @@ async def set_task_manager_profile(task_id: str, profile_id: str | None, *,
                 if pool.in_turn(task_id):
                     raise OpError(ErrorCode.TASK_MANAGER_BUSY,
                                   "the task Manager is working in this task: stop its turn first")
+            await decided.enter_async_context(selection_lock())
             await validate_task_manager_profile(profile_id)
         except OpError as exc:
             # unavailable is not a conversation reason. The typed refusal is still the answer.
@@ -171,6 +175,7 @@ async def set_task_manager_profile(task_id: str, profile_id: str | None, *,
                 body = {"kind": TaskManagerEvent.MODEL_SWITCHED.value,
                         "from_profile_id": previous, "to_profile_id": selected}
                 await _save_event(task_id, body, connection=conn)
+        await decided.aclose()
         if changed and pool is not None and (agent := pool.agents.get(task_id)) is not None:
             # Idle only: no driver needs joining, and admission stays excluded until stop finishes.
             await agent.resident.stop(kill=True)
