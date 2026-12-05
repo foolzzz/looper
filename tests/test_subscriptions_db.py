@@ -840,6 +840,42 @@ def test_a_subscription_reads_back_with_its_stream_its_runs_and_the_confirmation
     scenario(check, monkeypatch, tmp_path)
 
 
+def test_the_confirmation_text_names_the_daily_push_limit_and_the_managed_hooks_line(monkeypatch, tmp_path):
+    """The operator's schedule view renders the subscription confirmation: the per-day push cap (the rule's fires for
+    per-run delivery, 1 for the daily policy) and the managed-hooks line only when the machine has managed hooks."""
+
+    class Hooks:
+        source = "/Library/managed.json"
+        events = ("UserPromptSubmit",)
+
+        def view(self):
+            return {"source": self.source, "events": list(self.events), "readable": True}
+
+    async def check(env, poster, fake):
+        # An hourly rule under per-run delivery can fire 24 times a day; without managed hooks the hooks line is absent.
+        monkeypatch.setattr(processor, "_managed_hooks", lambda settings: None)
+        sid = await started(env, enable=False, cron="5 * * * *")
+        lines = (await env.ok("POST", "/api/v1/schedule_admin/get", {"schedule_id": sid}))[
+            "schedule"]["subscription"]["confirmation"].splitlines()
+        assert "- 每天最多推送：24 次（没有新消息或没有内容时不推送）" in lines
+        assert not any(line.startswith("- 本机有企业管理的 hooks") for line in lines)
+
+        # The daily delivery policy caps the pushes at one whatever the rule's fires are.
+        daily = await started(env, enable=False, cron="5 * * * *",
+                              subscription={"delivery_policy": "daily"})
+        lines = (await env.ok("POST", "/api/v1/schedule_admin/get", {"schedule_id": daily}))[
+            "schedule"]["subscription"]["confirmation"].splitlines()
+        assert "- 每天最多推送：1 次（没有新消息或没有内容时不推送）" in lines
+
+        # With enterprise-managed hooks the confirmation names them and the events they see.
+        monkeypatch.setattr(processor, "_managed_hooks", lambda settings: Hooks())
+        lines = (await env.ok("POST", "/api/v1/schedule_admin/get", {"schedule_id": sid}))[
+            "schedule"]["subscription"]["confirmation"].splitlines()
+        assert "- 本机有企业管理的 hooks，会看到处理的消息（UserPromptSubmit）" in lines
+
+    scenario(check, monkeypatch, tmp_path)
+
+
 def test_a_subscription_creates_no_task_and_needs_no_template_for_a_templates_only_owner(monkeypatch, tmp_path):
     async def check(env, poster, fake):
         await env.pool.execute("UPDATE managers SET task_policy = 'templates_only' WHERE id = 'manager'")
