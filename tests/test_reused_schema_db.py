@@ -94,6 +94,30 @@ def test_a_test_that_changes_the_schema_does_not_change_the_next_one():
     run_db(after)
 
 
+@pytest.mark.parametrize("ddl", [
+    "ALTER TABLE projects RENAME TO projects_renamed",
+    "ALTER TABLE projects RENAME COLUMN name TO name_renamed",
+    "ALTER TABLE projects RENAME CONSTRAINT projects_pkey TO projects_pkey_renamed",
+    "ALTER INDEX projects_pkey RENAME TO projects_pkey_renamed",
+    "ALTER TABLE projects ALTER COLUMN name DROP NOT NULL",
+    "ALTER TABLE projects ALTER COLUMN name SET DEFAULT 'x'",
+], ids=["table", "column", "constraint", "index", "not-null", "default"])
+def test_a_rename_or_a_changed_column_makes_the_next_test_get_a_rebuilt_schema(ddl):
+    """DDL that keeps every object's oid (a rename, a default) still counts as a change of the structure."""
+    seen = {}
+
+    async def alter(pool):
+        seen["schema"] = await _schema(pool)
+        await pool.execute(ddl)
+
+    async def after(pool):
+        assert await _schema(pool) != seen["schema"], "a schema a test altered was handed out again"
+        assert await pool.fetchval("SELECT to_regclass('projects')") is not None
+
+    run_db(alter)
+    run_db(after)
+
+
 ZERO = {"text": "''", "character varying": "''", "integer": "0", "bigint": "0", "smallint": "0", "boolean": "false",
         "double precision": "0", "numeric": "0", "real": "0", "jsonb": "'{}'", "json": "'{}'", "uuid": "gen_random_uuid()",
         "bytea": "''::bytea", "interval": "'0'", "date": "now()", "ARRAY": "'{}'",

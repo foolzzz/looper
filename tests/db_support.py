@@ -240,7 +240,7 @@ def run_db(
         pytest.skip("LOOPER_TEST_DATABASE_URL is not set")
     from looper.db import connection
 
-    reuse = not (migrate or fresh or before)
+    reuse = not (migrate or fresh or before) and _template_enabled()
 
     async def _main() -> None:
         schema = reused_schema(max_size=max_size) if reuse else fresh_schema(max_size=max_size)
