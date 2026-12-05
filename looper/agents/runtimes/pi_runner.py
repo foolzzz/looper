@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from ... import child_env
 from ..agent_settings import AgentType
+from ..turn_request_cap import DEFAULT_REQUEST_CAP, MAX_TURNS_LIMIT
 from ..system_prompt_mode import SystemPromptMode
 from . import ADAPTERS, PromptBlock, RoomPush, RuntimeUnsupported, instructions, runtime_prompt_text
 from .pi import (
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _RESIDENT_ROLES = (AgentType.MANAGER, AgentType.PLANNER)
 _ROLES = (*_RESIDENT_ROLES, AgentType.WORKER, AgentType.REVIEWER)
-RUN_MAX_REQUESTS = 1000
+RUN_MAX_REQUESTS = DEFAULT_REQUEST_CAP
 RUN_TOOL_TIMEOUT_SEC = 86400
 _NO_CLI = ('the Pi runner hosts this run; there is no Pi CLI command under [runtimes] pi = "runner"')
 _PROVIDER_ENV = ("the Pi runner cannot apply a provider's environment variables; clear them or use "
@@ -55,6 +56,7 @@ def _prompt_text(looper_prompt: str, launch: Launch, *, cwd: str | Path | None =
 class PiRunnerRuntime(PiRuntime):
     room_push = RoomPush.RUNNER
     hosts_runs = True
+    caps_turn_requests = True
     platform_tools_in_process = True
     can_interrupt = True
     isolation_id = "pi-runner/v1"
@@ -119,7 +121,8 @@ class PiRunnerRuntime(PiRuntime):
             raise RuntimeUnsupported("the Pi runner supports Manager and Planner resident sessions only")
         self._check_executable(executable)
         self.environment(launch)
-        return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd)).to_argv()
+        return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd),
+                                max_requests=MAX_TURNS_LIMIT).to_argv()
 
     def run_command(self, executable: str, **kwargs) -> list[str]:
         raise RuntimeUnsupported(_NO_CLI)
