@@ -365,7 +365,7 @@ async def create_manager(data: Mapping[str, Any]) -> dict[str, Any]:
             if scope is TaskScope.PROJECTS:
                 await _lock_scope_projects(ids, conn=conn)
             await db_managers.lock_managers(conn)
-            limit = await manager_limit_settings.get_limit()
+            limit = await manager_limit_settings.get_limit(conn)
             if values["enabled"] and await db_managers.count_enabled(conn=conn) >= limit:
                 raise _too_many(limit)
             await db_managers.insert_manager({"id": manager_id, **values}, conn=conn)
@@ -449,7 +449,7 @@ async def update_manager(manager_id: str, data: Mapping[str, Any], *,
             values = dict(checked)
             scope, ids = final_scope(current, values)
             if values.get("enabled") is True and not current["enabled"]:
-                limit = await manager_limit_settings.get_limit()
+                limit = await manager_limit_settings.get_limit(conn)
                 if await db_managers.count_enabled(conn=conn) >= limit:
                     raise _too_many(limit)
             if await db_managers.update_manager(manager_id, values, conn=conn,

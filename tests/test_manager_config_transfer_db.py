@@ -793,3 +793,20 @@ def test_import_refuses_to_enable_more_managers_than_the_setting_allows(monkeypa
         assert await managers.get_manager("manager-bravo", pool=pool) is None
 
     run_db(test, monkeypatch, timeout=20)
+
+
+def test_import_reads_the_limit_on_the_callers_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import manager_limit_settings
+
+    async def test(pool: Any) -> None:
+        # The import holds the pool's only connection; its limit read must join that connection instead of
+        # waiting for a second one.
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2)",
+                           manager_limit_settings.KEY, "3")
+        document = _document(_manager("manager-alpha", name="A", enabled=True),
+                             _manager("manager-bravo", name="B", enabled=True))
+        await _run(pool, document)
+        assert await managers.get_manager("manager-alpha", pool=pool) is not None
+        assert await managers.get_manager("manager-bravo", pool=pool) is not None
+
+    run_db(test, monkeypatch, max_size=1, timeout=20)

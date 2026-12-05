@@ -564,3 +564,18 @@ def test_emptied_project_scope_allows_unrelated_edits(monkeypatch):
             await managers_api.update_manager("manager-desk", {"task_scope": "projects"})
 
     run_db(test, monkeypatch, timeout=30)
+
+
+def test_limit_checks_reuse_the_callers_transaction_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        # A one-connection pool proves the limit read joins the request's own transaction instead of
+        # waiting for a second connection the held transaction can never free.
+        await _profiles(pool)
+        status, answer = await _create("solo")
+        assert status == 200, answer
+        assert (await _create("idle", enabled=False))[0] == 200
+        status, answer = await _call("managers.update",
+                                     {"manager_id": "manager-idle", "fields": {"enabled": True}})
+        assert status == 200, answer
+
+    run_db(test, monkeypatch, max_size=1, timeout=20)

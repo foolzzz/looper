@@ -70,6 +70,25 @@ def test_values_outside_the_typed_range_are_refused_without_writing(settings, va
     asyncio.run(check())
 
 
+def test_get_limit_reads_through_the_given_connection(settings, monkeypatch):
+    calls = []
+
+    async def read(keys, *, pool=None):
+        calls.append((keys, pool))
+        return {}
+
+    monkeypatch.setattr(manager_limit_settings.system_settings, "get_settings", read)
+
+    async def check():
+        connection = object()
+        assert await manager_limit_settings.get_limit(connection) == 8
+        assert calls == [([manager_limit_settings.KEY], connection)]
+        # Without a connection the read keeps the pool's own connection selection.
+        assert await manager_limit_settings.get_limit() == 8
+        assert calls[-1] == ([manager_limit_settings.KEY], None)
+    asyncio.run(check())
+
+
 def test_a_corrupt_stored_row_falls_back_to_the_default(settings):
     async def check():
         settings[0][manager_limit_settings.KEY] = "garbage"

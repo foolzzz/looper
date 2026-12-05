@@ -2625,7 +2625,7 @@ class _Importer:
                       for identity, row in self.target.managers.items() if row["deleted_at"] is None)
         enabled += sum(bool(v.get("enabled", True)) for identity, v in checked.items()
                        if identity not in self.target.managers)
-        limit = await manager_limit_settings.get_limit()
+        limit = await manager_limit_settings.get_limit(self.conn)
         if enabled > limit:
             raise ConfigFileError(f"at most {limit} Managers may be enabled; disable one first")
         # Disables precede enables so the maximum is respected throughout, too.

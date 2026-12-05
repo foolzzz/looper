@@ -41,10 +41,17 @@ def _parse(raw: str | None) -> int | None:
     return value
 
 
-async def get_limit() -> int:
-    """The cap every Manager limit check reads. A missing or unreadable row is the built-in default, never an error."""
+async def get_limit(conn: Any = None) -> int:
+    """The cap every Manager limit check reads. A missing or unreadable row is the built-in default, never an error.
+
+    A check already inside a transaction passes its connection so the read joins that transaction instead of
+    taking another connection from the pool.
+    """
     try:
-        raw = (await system_settings.get_settings([KEY])).get(KEY)
+        if conn is None:
+            raw = (await system_settings.get_settings([KEY])).get(KEY)
+        else:
+            raw = (await system_settings.get_settings([KEY], pool=conn)).get(KEY)
     except Exception:
         logger.exception("could not read the Manager limit setting; using the built-in %d", DEFAULT_LIMIT)
         return DEFAULT_LIMIT
