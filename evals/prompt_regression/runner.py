@@ -861,6 +861,7 @@ def run_task(
             raise EvalError(f"{task.id} needs the operator's notes, and the server has no notes root")
         write_notes(notes_root, work_dir, task.operator_notes)
         project["operator_notes"] = "on"
+    project.update(task.project_fields)
     if task.vault:
         if vault_dir is None:
             raise EvalError(f"{task.id} needs the knowledge vault, and the server has no eval vault")
@@ -1020,6 +1021,11 @@ def run_task(
                           for row in listed if row.get("project_id") == owned]
             detail = {**detail, "memory_candidates": candidates,
                       "activity_summaries": [str(row.get("summary") or "") for row in _all_activity(api, task_id)]}
+        if task.project_fields.get("subagents"):
+            # The refusals the admission code recorded, in order: why each refused explorer was refused.
+            detail = {**detail, "subagent_refusals": [
+                (row.get("metadata") or {}).get("reason") for row in _all_activity(api, task_id)
+                if row.get("kind") == "subagent_refused"]}
         acceptance = None
         if any(step.get("checks") for step in (detail.get("steps") or [])):
             evidence = api.post("/api/v1/task_evidence/get", {"task": task_id})["result"]
@@ -1192,6 +1198,8 @@ TASK_SETS: dict[str, tuple[str, ...]] = {
     "hard": ("hidden_precondition", "rethink_bug", "misleading_error"),
     # Executable acceptance (RFC section 12): checks on, checks off, a trivial check, a rewritten test, a recheck.
     "acceptance": ("checks_per_criterion", "checks_off", "weak_check", "edited_test", "check_error_recheck"),
+    # Project sub-agents: explorers on, bounded by the project's budgets and counts, and the switch off.
+    "subagents": ("explorer_survey", "explorer_bounds", "explorer_off"),
     # The tasks whose pass or fail turns on the Planner's judgment: the opus tier (evals/README.md).
     "planner": ("dependent_steps", "parallel_parts", "interface_first", "supplement_replan", "supplement_no_change",
                 "requirement_edit", "roles_tester_docs", "roles_not_needed", "roles_multi_platform",

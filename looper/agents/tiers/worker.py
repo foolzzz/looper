@@ -667,11 +667,13 @@ class ProcessRun:
                 self._acp_policy = await prepare_policy(config.command, cwd=self._cwd,
                     inspect_roots=(*self._launch.read_dirs, *config.inspect_roots), config_dir=config.config_dir,
                     runtime_root=self._runtime_root, vault=vault_config.path if vault_config else None)
-                self.launch_record = {"acp_write_policy": self._acp_policy.record}
+                # Under obs-srv there is no vault directory to protect: say so in the record, not an empty set.
+                self.launch_record = {"acp_write_policy": {**self._acp_policy.record,
+                                                           **vault.local_protection_note(vault_config)}}
                 command = self._acp_policy.wrap()
                 environment = self._acp_policy.environment(inherited)
             except PolicyError as exc:
-                self.launch_record = {"acp_write_policy": exc.record}
+                self.launch_record = {"acp_write_policy": {**exc.record, **vault.local_protection_note(vault_config)}}
                 raise
             except (ValueError, RuntimeUnsupported) as exc:
                 self.launch_record = {"acp_write_policy": {"reason": "settings_refused", "detail": str(exc)}}
