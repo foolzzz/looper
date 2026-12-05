@@ -996,6 +996,12 @@ class _NoWorkspace(Exception):
     """A step that needs a worktree could not get one; the message says why."""
 
 
+def _fallback_changes(result: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The profile fallbacks a worker or reviewer result reports, and its refused one (typed code) if any."""
+    refused = result.get("fallback_refused")
+    return [*(result.get("fallback") or []), *([{"refused": refused}] if refused else [])]
+
+
 class PlannerAgent:
     """Per-task Planner: one instance and one resident Claude per task."""
 
@@ -3255,7 +3261,7 @@ class PlannerAgent:
         if "engine_run" in result and await self._handle_engine_result(plan, step, envelope, review=False):
             return
 
-        await self._record_profile_fallbacks(plan, step.role or "worker", result.get("fallback") or [], step)
+        await self._record_profile_fallbacks(plan, step.role or "worker", _fallback_changes(result), step)
         if step.checks and (self._execution.acceptance_checks is not AcceptanceChecksMode.OFF
                             or (step.result or {}).get("acceptance")):
             from ..acceptance_context import worker_result
@@ -3429,7 +3435,7 @@ class PlannerAgent:
     async def _review_done(self, plan: TaskPlan, seat: PlanStep, result: dict[str, Any], *, ran: bool = True) -> None:
         from .review_panel import blocking, merged
         self._adopted_runs.discard(seat.reviewer_id)
-        await self._record_profile_fallbacks(plan, seat.role or "reviewer", result.get("fallback") or [], seat)
+        await self._record_profile_fallbacks(plan, seat.role or "reviewer", _fallback_changes(result), seat)
         seat.result, seat.status = result, "verified"
         if blocked := result.get("prompt_blocked"):
             await self._save(plan, seat)
@@ -5372,6 +5378,18 @@ class PlannerAgent:
             library = await self._ops.library_with_server(library, self._runtime_root, self._token)
             self._token_files.add(library.mcp_config)
         agent_settings = await self._load_agent_settings(plan)
+        if agent_settings.error is not None:
+            # The first turn's layers could not be read: it would start the built-in default, not a chosen profile.
+            try:
+                unreadable_event = await fallback_policy.unreadable_settings("planner", agent_settings)
+            except fallback_policy.UnreadableSettingsRefused as exc:
+                logger.warning("planner %s: %s", self.agent_id, exc)
+                await self._activity(fallback_policy.REFUSED_EVENT_KIND, str(exc)[:500], metadata=exc.metadata,
+                                     category=db_activity.ActivityCategory.PROGRESS)
+                raise PlannerTurnError(f"{agent_settings.error} [{exc.code}]",
+                                       failure=failures.Failure(failures.FailureCause.PROFILE)) from None
+            await self._activity("phase", "Agent settings unreadable; starting the built-in default",
+                                 metadata=unreadable_event, category=db_activity.ActivityCategory.PROGRESS)
         visited = {agent_settings.profile.id}
         changes = []
         refused: fallback_policy.CrossRuntimeFallbackRefused | None = None

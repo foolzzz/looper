@@ -11,6 +11,10 @@ then sees the run's data. This module keeps the operator's switch for that and t
 - ``chain`` / ``describe`` name the fallback chain of a profile with each step's runtime and provider, and flag a
   chain that crosses with the typed code ``cross_runtime_fallback``.
 - ``event`` is the typed record written when a fallback fires or is refused.
+- ``unreadable_settings`` covers the launches whose settings cannot be read: they would start the built-in
+  default (Claude Code with the service's own login) instead of any profile the operator chose. Under ``refuse``
+  (also when the switch itself cannot be read) such a launch fails with ``unreadable_settings_refused``; under
+  ``allow`` it starts as before and the typed record says so.
 
 A step "crosses" when the runtime type (``AgentProfile.runtime.type``: claude-code, codex, dsh, ...) OR the
 provider (``AgentProfile.provider.id``, the identity a kept run's adoption compares) changes: two profiles of one
@@ -35,6 +39,8 @@ CROSS_RUNTIME = "cross_runtime_fallback"
 REFUSED = "cross_runtime_fallback_refused"
 EVENT_KIND = "profile_fallback"
 REFUSED_EVENT_KIND = "profile_fallback_refused"
+UNREADABLE = "settings_unreadable"
+UNREADABLE_REFUSED = "unreadable_settings_refused"
 # The model uses whose launch walks a profile's fallback (``agent_settings.fallback_settings``).
 FALLBACK_USES = frozenset({"planner", "worker", "reviewer", "gate"})
 
@@ -60,6 +66,22 @@ class CrossRuntimeFallbackRefused(RuntimeError):
             f"{from_profile['provider']}) to {to_profile['name']!r} ({to_profile['runtime']}, "
             f"{to_profile['provider']}) would change the runtime or the provider, and "
             f"{KEY} is {Mode.REFUSE.value}")
+
+
+class UnreadableSettingsRefused(RuntimeError):
+    """The settings layer cannot be read, so the launch would start the built-in default, and the switch says
+    ``refuse``."""
+
+    code = UNREADABLE_REFUSED
+
+    def __init__(self, use: str, to_profile: Mapping[str, str], metadata: Mapping[str, Any]) -> None:
+        self.use = use
+        self.to_profile = dict(to_profile)
+        self.metadata = dict(metadata)
+        super().__init__(
+            f"{UNREADABLE_REFUSED}: the settings for the {use} cannot be read, so the launch would start the "
+            f"built-in default ({to_profile['runtime']}, {to_profile['provider']}) instead of a chosen profile, "
+            f"and {KEY} is {Mode.REFUSE.value}")
 
 
 async def load(*, pool=None) -> Mode:
@@ -130,6 +152,20 @@ def event(use: str, source: Any, target: Any, reason: str) -> dict[str, Any]:
     """The metadata of a typed fallback record; ``source`` and ``target`` are profiles."""
     return {"event": EVENT_KIND, "use": use, "from": step(source), "to": step(target), "reason": reason,
             "cross_runtime": crosses(source, target)}
+
+
+async def unreadable_settings(use: str, settings: Any, *, pool=None) -> dict[str, Any]:
+    """The typed record of a launch that starts the built-in default because its settings cannot be read
+    (``settings`` is what ``load_agent_settings`` returned with ``error`` set). Raises ``UnreadableSettingsRefused``
+    (carrying the same record, kind ``profile_fallback_refused`` and a ``code``) under ``refuse``; under ``allow``
+    returns the record for the caller to write and the launch goes on."""
+    target = step(settings.profile)
+    metadata = {"event": EVENT_KIND, "use": use, "from": None, "to": target, "reason": UNREADABLE,
+                "cross_runtime": None}
+    if await load(pool=pool) is Mode.REFUSE:
+        raise UnreadableSettingsRefused(use, target, {**metadata, "event": REFUSED_EVENT_KIND,
+                                                      "code": UNREADABLE_REFUSED})
+    return metadata
 
 
 def use_for(role: str) -> str:

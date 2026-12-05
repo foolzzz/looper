@@ -318,6 +318,20 @@ def _verify_failed(finding: str) -> dict[str, Any]:
     return {"passed": False, "findings": [finding], "summary": finding}
 
 
+def _with_refusal_code(result: dict[str, Any], code: str) -> dict[str, Any]:
+    """``result`` of a run that ended on its own failure because a fallback was refused: the typed code joins the
+    failure text (error, summary, first finding), so the run-end record says why no fallback started."""
+    note = f" [{code}]"
+    changed = dict(result)
+    for key in ("error", "summary"):
+        if isinstance(changed.get(key), str) and note not in changed[key]:
+            changed[key] += note
+    findings = changed.get("findings")
+    if isinstance(findings, list) and findings and isinstance(findings[0], str) and note not in findings[0]:
+        changed["findings"] = [findings[0] + note, *findings[1:]]
+    return changed
+
+
 def _severity_verdict(verdict: dict[str, Any]) -> dict[str, Any]:
     if "passed" not in verdict:
         verdict = {**verdict, **_verify_failed(str(verdict.get("error") or "Reviewer run failed"))}
@@ -2394,6 +2408,23 @@ class WorkerPool:
                 return replace(settings, profile_error=problem)
             return settings
 
+        if agent_settings.error:
+            # The layers could not be read: this run would start the built-in default, not a chosen profile.
+            use = fallback_policy.use_for(agent.value)
+            try:
+                unreadable = await fallback_policy.unreadable_settings(use, agent_settings)
+            except fallback_policy.UnreadableSettingsRefused as exc:
+                self._fallback_refused[worker_id] = exc.code
+                logger.warning("worker %s: %s", worker_id, exc)
+                if parent_task_id:
+                    await self._activity(parent_task_id, worker_id, fallback_policy.REFUSED_EVENT_KIND, str(exc)[:500],
+                                         metadata=exc.metadata, category=db_activity.ActivityCategory.PROGRESS)
+                agent_settings = replace(agent_settings, profile_error=agent_settings.error)
+            else:
+                if parent_task_id:
+                    await self._activity(parent_task_id, worker_id, "phase",
+                                         "Agent settings unreadable; starting the built-in default",
+                                         metadata=unreadable, category=db_activity.ActivityCategory.PROGRESS)
         agent_settings = await plugins_checked(agent_settings)
         fallbacks = fallbacks if fallbacks is not None else []
         while agent_settings.profile_error and agent_settings.profile.runtime.type != "acp":
@@ -2770,11 +2801,14 @@ class WorkerPool:
                 result = _verify_failed(str(exc)) if is_verify else _work_failed(str(exc))
                 break
             if settings is None:
-                self._fallback_refused.pop(ctx.worker_id, None)  # the run keeps its own failure; the event is recorded
+                refused_code = self._fallback_refused.pop(ctx.worker_id, None)  # the event is recorded too
                 if timeout is not None:
                     if not fallbacks:
                         raise timeout
                     result = _verify_failed(str(timeout)) if is_verify else _work_failed(str(timeout))
+                if refused_code:
+                    # The run keeps its failure, plus why it ended; the Planner records the refusal from the result.
+                    result = {**_with_refusal_code(result, refused_code), "fallback_refused": refused_code}
                 break
             if isinstance(ctx.handle, KeptRun):
                 await asyncio.to_thread(ctx.handle.release)

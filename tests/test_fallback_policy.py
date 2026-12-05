@@ -244,6 +244,9 @@ def test_a_refused_fallback_never_launches_the_other_runtime_and_is_recorded(run
     result, records = run_primary("claude-code")
     assert result["status"] == "failed"
     assert len(records) == 1  # the backup was never started
+    # The run-end text carries the typed code, and the result reports the refusal for the Planner's journal.
+    assert result["error"].endswith("[cross_runtime_fallback_refused]")
+    assert result["fallback_refused"] == "cross_runtime_fallback_refused"
     (event,) = _events(agent_db)
     assert event["kind"] == "profile_fallback_refused"
     assert event["metadata"]["code"] == "cross_runtime_fallback_refused"
@@ -269,8 +272,9 @@ def test_a_refused_fallback_at_a_profile_error_fails_with_the_typed_code(run_pri
 
 # --- the planner records it -------------------------------------------------------------------------------
 
-def _planner_turn(agent_db, monkeypatch, tmp_path, fallback):
-    """One planner turn whose profile errors; ``fallback`` is what ``fallback_settings`` does. Stops at the launch."""
+def _planner_turn(agent_db, monkeypatch, tmp_path, fallback, *, original=None):
+    """One planner turn whose profile errors; ``fallback`` is what ``fallback_settings`` does. Stops at the launch.
+    ``original`` replaces the settings the turn loads."""
     from looper.agents.profile_registry import builtin_resolved_profile
     from looper.agents.tiers import planner
 
@@ -279,8 +283,9 @@ def _planner_turn(agent_db, monkeypatch, tmp_path, fallback):
     async def run():
         agent = planner.PlannerAgent(task_id="fallback", runtime_root=tmp_path)
         agent._plan = planner.TaskPlan("plan", "goal", "Inspect", str(tmp_path))
-        original = AgentSettings(profile=replace(builtin_resolved_profile(), id="primary"), profile_error="unavailable")
-        monkeypatch.setattr(agent, "_load_agent_settings", AsyncMock(return_value=original))
+        loaded = original or AgentSettings(profile=replace(builtin_resolved_profile(), id="primary"),
+                                           profile_error="unavailable")
+        monkeypatch.setattr(agent, "_load_agent_settings", AsyncMock(return_value=loaded))
         monkeypatch.setattr(planner, "fallback_settings", fallback)
 
         async def attach(launch, **kwargs):
@@ -325,3 +330,96 @@ def test_a_refused_planner_fallback_fails_with_the_typed_code_and_launches_nothi
     (event,) = [call.kwargs for call in agent_db.insert_activity.await_args_list
                 if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback_refused"]
     assert event["metadata"]["use"] == "planner" and event["metadata"]["to"]["runtime"] == "codex"
+
+
+def test_a_planner_journals_the_refusal_a_worker_result_reports():
+    from looper.agents.tiers.planner import _fallback_changes
+
+    assert _fallback_changes({}) == []
+    assert _fallback_changes({"fallback": [{"from": "a", "to": "b"}]}) == [{"from": "a", "to": "b"}]
+    assert _fallback_changes({"fallback_refused": "cross_runtime_fallback_refused"}) == [
+        {"refused": "cross_runtime_fallback_refused"}]
+
+
+# --- unreadable settings: the built-in default is not a profile the operator chose ---------------------------
+
+_UNREADABLE = "cannot read the agent settings (ConnectionError)"
+
+
+def _unreadable(runtime="claude-code"):
+    base = _worker_settings(runtime, "/nonexistent")
+    return replace(base, error=_UNREADABLE, profile_error=None)
+
+
+def _worker_turn(agent_db, monkeypatch, tmp_path, settings):
+    from test_agent_planner_worker import _step_envelope
+
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=settings))
+    pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=tmp_path / "runtime")
+    result = asyncio.run(pool._execute(_step_envelope(tmp_path / "work", verify=False), is_verify=False))
+    return pool, result
+
+
+@pytest.mark.parametrize(("stored", "error"), [("refuse", None), ("junk", None), (None, ConnectionError("down"))],
+                         ids=["refuse", "invalid-value", "switch-unreadable"])
+def test_refuse_stops_a_worker_launch_whose_settings_cannot_be_read(agent_db, monkeypatch, tmp_path, stored, error):
+    _stored(monkeypatch, stored, error=error)
+    pool, result = _worker_turn(agent_db, monkeypatch, tmp_path, _unreadable())
+    assert result["status"] == "failed"
+    assert result["error"] == f"{_UNREADABLE} [unreadable_settings_refused]"
+    agent_db.start_record.assert_not_called()  # nothing was started
+    (event,) = _events(agent_db)
+    assert event["kind"] == "profile_fallback_refused"
+    assert event["metadata"]["code"] == "unreadable_settings_refused" and event["metadata"]["use"] == "worker"
+    assert event["metadata"]["from"] is None and event["metadata"]["reason"] == "settings_unreadable"
+    assert json.dumps(pool._fallback_refused) == "{}"
+
+
+@pytest.mark.parametrize("stored", [None, "allow"])
+def test_allow_keeps_launching_the_built_in_default_and_writes_the_typed_event(agent_db, monkeypatch, tmp_path, stored):
+    _stored(monkeypatch, stored)
+    _pool, result = _worker_turn(agent_db, monkeypatch, tmp_path, _unreadable())
+    assert "unreadable_settings_refused" not in json.dumps(result)
+    (event,) = _events(agent_db)
+    assert event["kind"] == "phase" and event["metadata"]["event"] == "profile_fallback"
+    assert event["metadata"]["reason"] == "settings_unreadable" and event["metadata"]["cross_runtime"] is None
+    assert event["metadata"]["use"] == "worker"
+
+
+def test_the_reviewer_takes_the_same_gate(agent_db, monkeypatch, tmp_path):
+    from test_agent_planner_worker import _step_envelope
+
+    _stored(monkeypatch, "refuse")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=_unreadable()))
+    pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=tmp_path / "runtime")
+    result = asyncio.run(pool._execute(_step_envelope(tmp_path / "work", verify=True), is_verify=True))
+    assert result["passed"] is False and "[unreadable_settings_refused]" in result["summary"]
+    (event,) = _events(agent_db)
+    assert event["metadata"]["use"] == "reviewer" and event["metadata"]["code"] == "unreadable_settings_refused"
+
+
+def test_refuse_stops_the_first_planner_turn_whose_settings_cannot_be_read(agent_db, monkeypatch, tmp_path):
+    from looper.agents.profile_registry import builtin_resolved_profile
+    from looper.agents.tiers import planner
+
+    _stored(monkeypatch, "refuse")
+    broken = AgentSettings(profile=builtin_resolved_profile(), error=_UNREADABLE)
+    agent, error, attached = _planner_turn(agent_db, monkeypatch, tmp_path, AsyncMock(), original=broken)
+    assert isinstance(error, planner.PlannerTurnError)
+    assert str(error) == f"{_UNREADABLE} [unreadable_settings_refused]"
+    assert attached == []
+    (event,) = [call.kwargs for call in agent_db.insert_activity.await_args_list
+                if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback_refused"]
+    assert event["metadata"]["use"] == "planner" and event["metadata"]["code"] == "unreadable_settings_refused"
+
+
+def test_allow_lets_the_first_planner_turn_start_the_built_in_default_and_writes_the_event(agent_db, monkeypatch, tmp_path):
+    from looper.agents.profile_registry import builtin_resolved_profile
+
+    _stored(monkeypatch, None)
+    broken = AgentSettings(profile=builtin_resolved_profile(), error=_UNREADABLE)
+    agent, error, attached = _planner_turn(agent_db, monkeypatch, tmp_path, AsyncMock(), original=broken)
+    assert "launch reached" in str(error) and len(attached) == 1
+    (event,) = [call.kwargs["metadata"] for call in agent_db.insert_activity.await_args_list
+                if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback"]
+    assert event["use"] == "planner" and event["reason"] == "settings_unreadable"
