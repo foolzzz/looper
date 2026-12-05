@@ -51,6 +51,10 @@ async def get_limit(conn: Any = None) -> int:
         if conn is None:
             raw = (await system_settings.get_settings([KEY])).get(KEY)
         else:
+            # A preview on a database not migrated yet has no system_settings table; querying it inside the
+            # caller's transaction would abort that transaction, so answer the built-in default instead.
+            if not await conn.fetchval("SELECT to_regclass('system_settings') IS NOT NULL"):
+                return DEFAULT_LIMIT
             raw = (await system_settings.get_settings([KEY], pool=conn)).get(KEY)
     except Exception:
         logger.exception("could not read the Manager limit setting; using the built-in %d", DEFAULT_LIMIT)

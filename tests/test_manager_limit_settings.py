@@ -79,13 +79,28 @@ def test_get_limit_reads_through_the_given_connection(settings, monkeypatch):
 
     monkeypatch.setattr(manager_limit_settings.system_settings, "get_settings", read)
 
+    class Connection:
+        def __init__(self, table_present):
+            self.table_present = table_present
+            self.guard_calls = 0
+
+        async def fetchval(self, statement):
+            assert statement == "SELECT to_regclass('system_settings') IS NOT NULL"
+            self.guard_calls += 1
+            return self.table_present
+
     async def check():
-        connection = object()
+        connection = Connection(True)
         assert await manager_limit_settings.get_limit(connection) == 8
         assert calls == [([manager_limit_settings.KEY], connection)]
+        assert connection.guard_calls == 1
         # Without a connection the read keeps the pool's own connection selection.
         assert await manager_limit_settings.get_limit() == 8
         assert calls[-1] == ([manager_limit_settings.KEY], None)
+        # An unmigrated database answers the built-in default without touching system_settings.
+        unmigrated = Connection(False)
+        assert await manager_limit_settings.get_limit(unmigrated) == 8
+        assert unmigrated.guard_calls == 1 and len(calls) == 2
     asyncio.run(check())
 
 
