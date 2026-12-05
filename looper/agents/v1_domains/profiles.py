@@ -20,7 +20,8 @@ PROFILE_PATCH = {**_object(_FIELDS, [], closed=True), "minProperties": 1,
                  "anyOf": [{"required": [name]} for name in _FIELDS]}
 FALLBACK_NOTICES = _array(_object({
     "kind": {"const": CROSS_RUNTIME}, "profile_id": _STR, "chain": _array(_object(
-        {"profile_id": _STR, "name": _STR, "runtime": _STR}, closed=True)), "message": _STR}, closed=True))
+        {"profile_id": _STR, "name": _STR, "runtime": _STR, "provider_id": _STR, "provider": _STR},
+        closed=True)), "message": _STR}, closed=True))
 PROFILE_RESULT = _object({"profile": AGENT_PROFILE, "warnings": _array(_STR),
                           "task_manager_warnings": _array(SETTING_WARNING),
                           "fallback_notices": FALLBACK_NOTICES}, ["profile", "warnings"], closed=True)
