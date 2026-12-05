@@ -1564,3 +1564,36 @@ def test_quiet_deferral_survives_a_released_first_claim(monkeypatch):
         assert len(channel.posts) == 1 and "11-23 07:00" in channel.posts[0]["text"]
         assert await pool.fetchval("SELECT count(*) FROM morning_brief_consumed") == 1
     run_with_channel_configs(test, monkeypatch)
+
+
+def test_the_brief_in_rules_mode_lists_the_intents_still_pending_after_the_newest_were_acknowledged(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """25 pending intents, the newest 20 acknowledged: the brief lists the 5 that are still pending (with their
+    count), not the intersection of the newest 20 in the store with them."""
+    from unittest.mock import AsyncMock
+
+    from looper.agents import attention_acks, intents
+    from tests import leads_support as leads, subscription_support as stream
+
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ('attention.enabled', 'true'), "
+                           "('intents.enabled', 'true'), ('intents.rules.enabled', 'true')")
+        await stream.source(pool)
+        event = await stream.add(pool, "Synthetic request", sent_at=datetime.now(timezone.utc))
+        monkeypatch.setattr(intents, "_final", AsyncMock())
+        for n in range(25):
+            await leads.intent(pool, [event], title=f"Pending request {n:02d}")
+        newest = [item["key"] for item in next(
+            s for s in (await attention.collect())["sections"] if s["kind"] == "intents")["items"]]
+        assert len(newest) == attention.SHOWN
+        await attention_acks.acknowledge(keys=newest, via="web", operator="operator")
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        (post,) = channel.posts
+        listed = [n for n in range(25) if f"Pending request {n:02d}" in post["text"]]
+        assert listed == [0, 1, 2, 3, 4], post["text"]
+        assert "没有需要你处理的事" not in post["text"]
+
+    run_with_channel_configs(test, monkeypatch)

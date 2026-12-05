@@ -15,13 +15,14 @@ import pytest
 
 from fake_claude import fake_claude
 from looper import loopercli
-from looper.agents import (chat_settings, claude_cli, manager_shell_sandbox, server_address,
+from looper.agents import (chat_settings, claude_cli, manager_shell_sandbox, server_address, vault,
                            task_manager_readback as rb, task_manager_sandbox as sandbox)
 from looper.agents.agent_settings import AgentSettings, AgentType, Launch
 from looper.agents.bus import MessageBus
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.runtimes import CLAUDE_CODE
+from looper.agents.session_routing import MAIN_KEY, SessionKey, SessionKind
 from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
 from tests.manager_shell_sandbox_support import bodies
 from tests.test_manager_reply import WEB, _ask, _result, _tool_use
@@ -54,7 +55,7 @@ def _launch(**fields) -> Launch:
 
 def test_the_switch_is_off_by_default():
     assert chat_settings.manager_shell_sandbox_view() == {"enabled": False, "allowed_domains": ["*"]}
-    assert not manager_shell_sandbox.applies("manager", main_session=True)
+    assert not manager_shell_sandbox.applies("manager", key=MAIN_KEY)
 
 
 def test_default_manager_command_matches_main(monkeypatch, agent_db):
@@ -359,7 +360,7 @@ def test_every_refusal_carries_its_own_typed_reason(tmp_path, monkeypatch):
     reasons = manager_shell_sandbox.RefusalReason
     assert {reason.value for reason in reasons} == {
         "sandbox_unavailable", "launch_not_built", "settings_mismatch", "readback_unanswered",
-        "runtime_unsupported", "work_dir_not_isolated"}
+        "runtime_unsupported", "work_dir_not_isolated", "vault_setting_unreadable"}
     for reason in reasons:
         refused = manager_shell_sandbox.SandboxRefused(reason, "synthetic")
         assert refused.reason is reason
@@ -374,6 +375,10 @@ def test_every_refusal_carries_its_own_typed_reason(tmp_path, monkeypatch):
         return asyncio.run(manager_shell_sandbox.attach(
             launch, runtime_root=tmp_path / "runtime", work_dir=tmp_path / "work", config_file=None))
 
+    async def no_vault():
+        return vault.SandboxDenials()
+
+    monkeypatch.setattr(vault, "sandbox_denials", no_vault)
     monkeypatch.setattr(sandbox, "SUPPORTED_PLATFORM", "no-such-platform")
     with pytest.raises(manager_shell_sandbox.SandboxRefused) as unavailable:
         attach()
@@ -454,9 +459,9 @@ def test_only_the_operator_reaches_the_switch_and_chat_settings_do_not_carry_it(
 
 def test_it_covers_only_the_default_managers_own_session():
     chat_settings.set_manager_shell_sandbox(True)
-    assert manager_shell_sandbox.applies("manager", main_session=True)
-    assert not manager_shell_sandbox.applies("manager", main_session=False)
-    assert not manager_shell_sandbox.applies("another-manager", main_session=True)
+    assert manager_shell_sandbox.applies("manager", key=MAIN_KEY)
+    assert not manager_shell_sandbox.applies("manager", key=SessionKey(SessionKind.GROUP, "channel-lark", "synthetic-group"))
+    assert not manager_shell_sandbox.applies("another-manager", key=MAIN_KEY)
 
 
 def test_another_runtime_is_refused_not_run_unsandboxed():
@@ -473,7 +478,7 @@ def test_a_process_without_a_sandbox_is_stale_once_the_switch_is_on(tmp_path):
     from types import SimpleNamespace
     from looper.agents.managers_api import DEFAULT_MANAGER_ID
 
-    manager, session = SimpleNamespace(agent_id=DEFAULT_MANAGER_ID), SimpleNamespace(key="main")
+    manager, session = SimpleNamespace(agent_id=DEFAULT_MANAGER_ID), SimpleNamespace(key="main", route=MAIN_KEY)
     plain = _launch()
     assert not manager_shell_sandbox.stale_process(manager, plain, session)
     chat_settings.set_manager_shell_sandbox(True)
@@ -906,3 +911,193 @@ def test_nothing_else_in_the_isolated_work_directory_is_denied(tmp_path):
     git = {entry for entry in inside if entry.startswith(f"{real}/.git/")}
     assert inside - allowed - git == set(), inside - allowed - git
     assert f"{real}/README.md" not in write_deny and real not in write_deny
+
+
+# --- the knowledge-vault client's credentials and the vault server's address ---
+
+
+def _denied_reads(box: sandbox.ShellSandbox) -> set[str]:
+    return set(box.read_deny)
+
+
+def test_the_vault_client_directory_is_denied_for_reading_in_both_spellings(tmp_path):
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    real = os.path.realpath
+    plain = _box(tmp_path)
+    assert real(home / ".config/obs-cli") in _denied_reads(plain)
+    moved = _box(tmp_path, environments=({"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)},))
+    assert real(xdg / "obs-cli") in _denied_reads(moved) and real(home / ".config/obs-cli") in _denied_reads(moved)
+    # A file inside it (the key) is under a denied directory, and the settings carry both Read rules.
+    assert f"Read(/{real(home / '.config/obs-cli')}/**)" in plain.deny_rules
+    # Cursor's XDG form too.
+    assert real(xdg / "cursor") in _denied_reads(moved) and real(home / ".config/cursor") in _denied_reads(plain)
+    # Not the whole configuration directory.
+    assert real(home / ".config") not in _denied_reads(plain)
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("http://127.0.0.1:8080", {f"{name}:8080" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("http://localhost:9191/base", {f"{name}:9191" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("http://[::1]:8080", {f"{name}:8080" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("http://0.0.0.0:8080", {f"{name}:8080" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("http://localhost", {f"{name}:80" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("https://vault.example.com", {"vault.example.com:443"}),
+    ("http://192.0.2.7:7000", {"192.0.2.7:7000"}),
+    ("http://[2001:db8::1]:7000", {"[2001:db8::1]:7000"}),
+])
+def test_the_vault_servers_address_is_denied_under_every_spelling(url, expected):
+    assert set(sandbox.vault_denied_domains(url)) == expected
+
+
+@pytest.mark.parametrize("url", [None, "", "not a url", "http://", "http://127.0.0.1:notaport", "ftp://host"])
+def test_no_or_unusable_vault_address_denies_nothing(url):
+    assert sandbox.vault_denied_domains(url) == ()
+
+
+def test_the_vault_address_joins_the_denied_domains_and_nothing_changes_without_one(tmp_path):
+    without = _box(tmp_path)
+    assert without.denied_domains == sandbox.service_denied_domains("127.0.0.1", PORT)
+    # Unset or other than obs-srv: another local service on the conventional port stays reachable.
+    assert not any(entry.endswith(":8080") for entry in without.denied_domains)
+    with_vault = _box(tmp_path, vault_url="http://127.0.0.1:8080")
+    assert set(without.denied_domains) < set(with_vault.denied_domains)
+    assert {f"{name}:8080" for name in sandbox.SERVICE_HOST_SPELLINGS} <= set(with_vault.denied_domains)
+    assert set(with_vault.settings()["sandbox"]["network"]["deniedDomains"]) == set(with_vault.denied_domains)
+    # The admin address is read back the same way from the settings the sandbox is given.
+    with_admin = _box(tmp_path, vault_url="http://127.0.0.1:8080", vault_admin_url="http://127.0.0.1:19090")
+    read_back = set(with_admin.settings()["sandbox"]["network"]["deniedDomains"])
+    assert {f"{name}:19090" for name in sandbox.SERVICE_HOST_SPELLINGS} <= read_back
+
+
+def _stored(monkeypatch, value) -> None:
+    """The knowledge vault setting as stored (a JSON text, or None for none)."""
+    async def get_settings(keys):
+        return {} if value is None else {vault.SETTING_KEY: value}
+
+    monkeypatch.setattr(vault.system_settings, "get_settings", get_settings)
+
+
+def _obs(**changes) -> str:
+    return json.dumps({"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:18080",
+                       "obs_srv_token_file": "/synthetic/token", **changes})
+
+
+@pytest.mark.parametrize("stored, expected", [
+    (None, vault.SandboxDenials()),
+    (json.dumps({"path": "/synthetic/vault"}), vault.SandboxDenials()),
+    (_obs(), vault.SandboxDenials("http://127.0.0.1:18080", None, "/synthetic/token")),
+    (_obs(obs_srv_admin_url="http://127.0.0.1:19090/"),
+     vault.SandboxDenials("http://127.0.0.1:18080", "http://127.0.0.1:19090", "/synthetic/token")),
+    # Raw values: a token file that is not readable now (the full check would fail) is still named.
+    (_obs(obs_srv_token="stored-token", obs_srv_token_file=""),
+     vault.SandboxDenials("http://127.0.0.1:18080", None, None)),
+])
+def test_the_vault_denials_come_from_the_raw_stored_setting(monkeypatch, stored, expected):
+    _stored(monkeypatch, stored)
+    assert asyncio.run(vault.sandbox_denials()) == expected
+
+
+@pytest.mark.parametrize("stored", ["{not json", "[1]", _obs(obs_srv_url=""), _obs(obs_srv_url="ftp://host"),
+                                    _obs(obs_srv_admin_url="not a url"), _obs(obs_srv_token_file="a\0b")])
+def test_an_unreadable_vault_setting_is_an_error_not_no_denial(monkeypatch, stored):
+    _stored(monkeypatch, stored)
+    with pytest.raises(ValueError):
+        asyncio.run(vault.sandbox_denials())
+
+
+def test_the_admin_address_is_a_checked_setting(monkeypatch):
+    base = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:18080", "obs_srv_token": "tok",
+            "obs_srv_scope": "whole_vault"}
+    assert vault.check_config({**base, "obs_srv_admin_url": "http://127.0.0.1:19090/"}).admin_url == "http://127.0.0.1:19090"
+    assert vault.check_config({**base, "obs_srv_admin_url": ""}).admin_url is None
+    with pytest.raises(ValueError, match="obs_srv_admin_url"):
+        vault.check_config({**base, "obs_srv_admin_url": "nope"})
+    with pytest.raises(ValueError, match="unknown knowledge vault key"):
+        vault.check_config({"path": "/synthetic/vault", "obs_srv_admin_url": "http://127.0.0.1:19090"})
+
+
+def test_the_admin_address_and_the_token_file_are_denied(tmp_path):
+    token = tmp_path / "elsewhere" / "vault.token"
+    link = tmp_path / "link.token"
+    token.parent.mkdir()
+    token.write_text("synthetic")
+    link.symlink_to(token)
+    box = _box(tmp_path, vault_url="http://127.0.0.1:18080", vault_admin_url="http://127.0.0.1:19090",
+               vault_token_file=str(link))
+    assert {f"{name}:19090" for name in sandbox.SERVICE_HOST_SPELLINGS} <= set(box.denied_domains)
+    assert {f"{name}:18080" for name in sandbox.SERVICE_HOST_SPELLINGS} <= set(box.denied_domains)
+    assert os.path.realpath(token) in box.read_deny and str(link) in box.read_deny
+    assert f"Read(/{os.path.realpath(token)})" in box.deny_rules
+    plain = _box(tmp_path)
+    assert os.path.realpath(token) not in plain.read_deny and not any(d.endswith(":19090") for d in plain.denied_domains)
+
+
+def test_the_container_engine_sockets_are_denied_and_unix_sockets_stay_unallowed(tmp_path):
+    home, real = tmp_path / "home", os.path.realpath
+    (home / ".docker" / "run").mkdir(parents=True)
+    (home / ".docker" / "run" / "docker.sock").write_text("")
+    box = _box(tmp_path)
+    for path in (home / ".docker" / "run" / "docker.sock", "/var/run/docker.sock", "/run/docker.sock"):
+        assert real(path) in box.read_deny
+        assert f"Read(/{real(path)})" in box.deny_rules
+    network = sandbox.settings_content(tmp_path / "work", write_deny=(), read_deny=box.read_deny)["sandbox"]["network"]
+    assert network["allowUnixSockets"] == [] and network["allowAllUnixSockets"] is False
+
+
+@pytest.mark.parametrize("name, variable, suffix", [
+    (".cursor", "CURSOR_CONFIG_DIR", ""), (".gemini", "GEMINI_CLI_HOME", ".gemini"), (".omp", "PI_CODING_AGENT_DIR", "")])
+def test_other_agent_clis_homes_are_denied_for_reading(tmp_path, name, variable, suffix):
+    home, moved = tmp_path / "home", tmp_path / "moved"
+    real = os.path.realpath
+    assert real(home / name) in _denied_reads(_box(tmp_path))
+    box = _box(tmp_path, environments=({"HOME": str(home), variable: str(moved)},))
+    assert real(moved / suffix) in _denied_reads(box) and real(home / name) in _denied_reads(box)
+    assert f"Read(/{real(home / name)}/**)" in box.deny_rules
+    entries = sandbox.read_deny_entries({"HOME": str(home)}, tmp_path / "runtime")
+    assert {entry.path: entry.deny_class for entry in entries}[home / name] is sandbox.DenyClass.AGENT_STATE
+
+
+@pytest.mark.parametrize("config, denied", [
+    (vault.SandboxDenials("http://127.0.0.1:18080", "http://127.0.0.1:19090", "/synthetic/token"), True),
+    (vault.SandboxDenials(), False),
+])
+def test_attach_denies_the_configured_vault_server_only_for_the_obs_srv_backend(
+        tmp_path, monkeypatch, on_macos, config, denied):
+    work, runtime = tmp_path / "work", tmp_path / "runtime"
+    work.mkdir(), runtime.mkdir()
+    seen: list = []
+
+    async def loaded():
+        return config
+
+    def build(launch, runtime_root, work_dir, config_file, denials):
+        seen.append(denials)
+        return _box(tmp_path, vault_url=denials.url, vault_admin_url=denials.admin_url,
+                    vault_token_file=denials.token_file)
+
+    monkeypatch.setattr(vault, "sandbox_denials", loaded)
+    monkeypatch.setattr(manager_shell_sandbox, "_build", build)
+    box = asyncio.run(manager_shell_sandbox.attach(_launch(), runtime_root=runtime, work_dir=work, config_file=None)
+                      ).shell_sandbox
+    assert seen == [config]
+    assert ("127.0.0.1:18080" in box.denied_domains) is denied and ("127.0.0.1:19090" in box.denied_domains) is denied
+    assert ("/synthetic/token" in box.read_deny) is denied
+
+
+@pytest.mark.parametrize("failure", [ValueError("not json"), OSError("db down")])
+def test_a_vault_setting_that_cannot_be_read_stops_the_shell_from_starting(tmp_path, monkeypatch, on_macos, failure):
+    work, runtime = tmp_path / "work", tmp_path / "runtime"
+    work.mkdir(), runtime.mkdir()
+
+    async def broken():
+        raise failure
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("a sandbox was built without the vault denial")
+
+    monkeypatch.setattr(vault, "sandbox_denials", broken)
+    monkeypatch.setattr(manager_shell_sandbox, "_build", never)
+    with pytest.raises(manager_shell_sandbox.SandboxRefused) as refused:
+        asyncio.run(manager_shell_sandbox.attach(_launch(), runtime_root=runtime, work_dir=work, config_file=None))
+    assert refused.value.reason is manager_shell_sandbox.RefusalReason.VAULT_SETTING_UNREADABLE
+    assert "vault_setting_unreadable" in refused.value.error

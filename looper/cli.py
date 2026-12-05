@@ -45,6 +45,7 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("serve", None): CommandScope.REFUSE,
     ("doctor", None): CommandScope.REFUSE,
     ("auth", "set-password"): CommandScope.REFUSE,
+    ("auth", "show-password"): CommandScope.REFUSE,
     ("auth", "clear-password"): CommandScope.REFUSE,
     ("auth", "sign-out-everywhere"): CommandScope.REFUSE,
     ("dashboard", None): CommandScope.REFUSE,
@@ -152,12 +153,17 @@ def build_parser() -> argparse.ArgumentParser:
     auth_commands = auth.add_subparsers(dest="auth_command", required=True)
     set_password = auth_commands.add_parser("set-password", allow_abbrev=False,
                                            help="Set the browser sign-in password (prompted without echo).")
-    set_password.add_argument("--user", default="admin", help="User name (default admin).")
+    set_password.add_argument("--user", default=None, help="User name (default admin; with --generate, random).")
+    set_password.add_argument("--generate", action="store_true",
+                              help="Make a random password (and user name) and show it once, instead of prompting.")
+    show_password = auth_commands.add_parser(
+        "show-password", allow_abbrev=False,
+        help="Show the generated sign-in again, until the password is changed.")
     clear_password = auth_commands.add_parser("clear-password", allow_abbrev=False,
                                              help="Remove the browser sign-in password.")
     sign_out = auth_commands.add_parser("sign-out-everywhere", allow_abbrev=False,
                                         help="Sign every browser out.")
-    for command in (set_password, clear_password, sign_out):
+    for command in (set_password, show_password, clear_password, sign_out):
         command.add_argument("--runtime-root", help="Override the default ~/.looper state directory.")
     dashboard = commands.add_parser(
         "dashboard", allow_abbrev=False, help="Open the dashboard in this machine's browser, signed in.",
@@ -511,6 +517,9 @@ def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     upgrade.add_argument("--backup-before-stop", action="store_true",
                          help="Take a verified migration backup before draining (default off). Writes after its "
                               "snapshot are absent; reuse expires after 15 minutes. Registry upgrades still back up at startup.")
+    upgrade.add_argument("--skip-ops-check", action="store_true",
+                         help="Do not check the service's ops file with the target's own reader before draining "
+                              "(default off). Use only when the target is too old to offer that check.")
     upgrade.add_argument("--to", metavar="REF_OR_WHEEL", help="Target Git ref (default origin/main) or wheel path.")
     upgrade.add_argument("--start-timeout", "--timeout", dest="timeout", type=float, default=300.0,
                          metavar="SECONDS", help="Seconds to wait for the restarted service to answer (default 300).")
@@ -556,7 +565,19 @@ def main(argv: list[str] | None = None) -> int:
         if warning:
             print(f"warning: {warning}", file=sys.stderr)
         if args.auth_command == "set-password":
-            return auth_commands.set_password(root, args.user)
+            if args.generate:
+                if os.environ.get(child_env.AGENT_RUN_ENV):
+                    print("error: looper auth set-password --generate is the operator's own; run it in your own "
+                          "terminal", file=sys.stderr)
+                    return 4
+                return auth_commands.generate_password(root, args.user)
+            return auth_commands.set_password(root, args.user or "admin")
+        if args.auth_command == "show-password":
+            if os.environ.get(child_env.AGENT_RUN_ENV):
+                print("error: looper auth show-password is the operator's own; run it in your own terminal",
+                      file=sys.stderr)
+                return 4
+            return auth_commands.show_password(root)
         return (auth_commands.clear_password(root) if args.auth_command == "clear-password"
                 else auth_commands.sign_out_everywhere(root))
     if args.command == "dashboard":
@@ -686,7 +707,8 @@ def _service(args: argparse.Namespace) -> int:
             print(service.upgrade(host, label=args.label, to=args.to, dry_run=args.dry_run,
                                   timeout=args.timeout, drain_timeout=args.drain_timeout,
                                   turns_timeout=args.turns_timeout, no_force=args.no_force,
-                                  preflight_wait=args.preflight_wait, backup_before_stop=args.backup_before_stop))
+                                  preflight_wait=args.preflight_wait, backup_before_stop=args.backup_before_stop,
+                                  skip_ops_check=args.skip_ops_check))
         elif args.service_command == "restart":
             print(service.restart(host, label=args.label, timeout=args.timeout, drain=args.drain,
                                   drain_timeout=args.drain_timeout, no_force=args.no_force))

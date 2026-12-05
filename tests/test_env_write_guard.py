@@ -35,6 +35,8 @@ CALL_SITES = {
     ("agents/v1_domains/global_settings.py", "run", "agent_settings.update_system"): _guarded("impact", "run"),
     ("agents/v1_domains/global_settings.py", "run", "agent_settings.update_role"): _guarded("impact", "run"),
     ("agents/v1_domains/project_settings.py", "run", "agent_settings.update_project"): _guarded("impact", "run"),
+    # Writes ``{"profile_id": ...}`` alone (spied in test_model_uses_set_db): no env, endpoints or plugins to guard.
+    ("agents/model_use_settings.py", "_write", "agent_settings.update_role"): ("profile_only", "_write"),
     ("agents/v1_domains/providers.py", "run", "profile_registry.create_provider"):
         ("operator_only", "provider_accounts."),
     ("agents/v1_domains/providers.py", "run", "profile_registry.update_provider"):
@@ -64,9 +66,10 @@ SQL = re.compile(r"(INSERT\s+INTO|UPDATE)\s+(agent_setting_layers|llm_providers|
 API_CASES = frozenset({
     "agent_settings.update_system", "agent_settings.update_role", "project_agent_settings.update",
     "project_agent_settings.update_role", "settings.set", "providers.register", "providers.update",
-    "config.import_preview", "config.import_upload", "config.import_apply",
 })
-API_OPERATOR_ONLY = frozenset({"provider_accounts.create", "provider_accounts.update"})
+# A client token is refused before any of these runs (tests/test_client_secret_scope.py).
+API_OPERATOR_ONLY = frozenset({"provider_accounts.create", "provider_accounts.update",
+                               "config.import_preview", "config.import_upload", "config.import_apply"})
 API_OTHER = {
     # The tool's other actions share its schema and write neither.
     **{f"settings.{action}": "writes no layer env" for action in (

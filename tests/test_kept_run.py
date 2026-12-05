@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from looper.agents import keeper, proc_tree
+from looper.agents import keeper, proc_tree, thread_spawn
 from looper.agents.kept_run import DetachKind, KeeperLost, KeptRun, KeptRunState, KeptStdin, KeptStream
 from looper.agents.keeper.client import KeeperClient, KeeperGone
 from looper.agents.keeper.protocol import ErrorCode, KeeperError
@@ -1171,7 +1171,7 @@ def test_a_spawn_fence_refuses_to_launch_a_keeper(tmp_path, monkeypatch):
                          runtime_root=tmp_path, epoch=1, on_stale=lambda reason: None)
         monkeypatch.setattr(proc_tree, '_spawns_fenced', True)
         spawn = AsyncMock(side_effect=AssertionError('fenced keeper started'))
-        monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+        monkeypatch.setattr(thread_spawn, 'start', spawn)
         with pytest.raises(RunStartError, match='fenced'):
             await handle.launch()
         spawn.assert_not_awaited()
@@ -1187,7 +1187,7 @@ def test_fencing_during_connection_sends_no_later_requests(tmp_path, monkeypatch
                          session_dir=None, label='connection fence', run_dir=tmp_path / 'run',
                          runtime_root=tmp_path, epoch=1, on_stale=lambda reason: None)
         process = SimpleNamespace(returncode=None)
-        monkeypatch.setattr(asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
+        monkeypatch.setattr(thread_spawn, 'start', AsyncMock(return_value=process))
 
         async def fenced(*args, **kwargs):
             handle.fence()

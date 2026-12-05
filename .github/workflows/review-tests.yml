@@ -1,0 +1,224 @@
+name: Review tests
+
+# Lets a reviewer run the tests they owe for a branch of THIS repository on the
+# self-hosted runner pool instead of a laptop. Dispatch only; read-only token, no secrets, no pull requests.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch of this repository to test (forks and other refs are refused)"
+        type: string
+        required: true
+      pytest_args:
+        description: "pytest selection, e.g. tests/test_x.py -k name (required)"
+        type: string
+        required: true
+      expect:
+        description: "pass: the selected tests must pass. fail: they must fail with at least one test failure (for a mutation branch)"
+        type: choice
+        options:
+          - pass
+          - fail
+        required: false
+        default: pass
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-tests-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    name: Review tests
+    runs-on: phy-looper
+    timeout-minutes: 45
+    services:
+      postgres:
+        # Same image as the pool shards (python-tests.yml): through the pool's cache unless POOL_POSTGRES_IMAGE overrides it.
+        image: ${{ vars.POOL_POSTGRES_IMAGE || 'postgres:16' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        # The same memory limit as a pool shard's database: the pod's Docker container (15 GiB) holds the database and
+        # the Docker daemon, so a runaway review database fails in its own cgroup first. Its data stays on disk.
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+          --memory 13g --memory-swap 13g
+    env:
+      LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      REVIEW_REF: ${{ inputs.ref }}
+      REVIEW_PYTEST_ARGS: ${{ inputs.pytest_args }}
+      REVIEW_EXPECT: ${{ inputs.expect }}
+      # setup-python's Linux builds find libpython only under /opt/hostedtoolcache, the hosted runners' own tool cache.
+      # Under any other path a child process started without LD_LIBRARY_PATH (the judge script, keepers) exits 127.
+      AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
+    steps:
+      - name: Validate the inputs
+        # Inputs reach the shell only through the environment above, never through script text.
+        run: |
+          [[ "$REVIEW_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$REVIEW_REF" != *..* ]] || { echo "refused: ref is not a plain branch name"; exit 1; }
+          [[ -n "$REVIEW_PYTEST_ARGS" && "$REVIEW_PYTEST_ARGS" =~ ^[][A-Za-z0-9_./:=,@\ -]+$ ]] || { echo "refused: pytest_args must be non-empty and use only plain characters"; exit 1; }
+          [[ "$REVIEW_EXPECT" == pass || "$REVIEW_EXPECT" == fail ]] || { echo "refused: expect must be pass or fail"; exit 1; }
+          # expect=fail is for throwaway mutation branches only; it must never be recorded for a real branch.
+          [[ "$REVIEW_EXPECT" == pass || "$REVIEW_REF" == review/* ]] || { echo "refused: expect=fail is accepted only for branches under review/"; exit 1; }
+          # The ref must be a branch of this repository (anonymous read; the repository is public).
+          git ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${REVIEW_REF}" > /dev/null \
+            || { echo "refused: ${REVIEW_REF} is not a branch of this repository"; exit 1; }
+
+      - name: Increase PostgreSQL lock capacity
+        run: |
+          # Concurrent schema creation/drop locks every table and index until commit.
+          docker exec "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
+          docker restart "${{ job.services.postgres.id }}"
+          for attempt in {1..30}; do
+            if docker exec "${{ job.services.postgres.id }}" pg_isready -U postgres -d postgres; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: refs/heads/${{ inputs.ref }}
+          persist-credentials: false
+          # Bridge tests execute the pinned release from source history.
+          fetch-depth: 0
+
+      - name: Fetch the required database bridge source
+        run: |
+          git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
+          test "$(git rev-parse v2.13.165^{commit})" = f2935092d44c4707d92d4b60c32a334a934d4db9
+          git cat-file -e f2935092d44c4707d92d4b60c32a334a934d4db9:looper/db/schema.sql
+
+      - name: Record what was checked out
+        # Lets a reviewer match the verdict to a branch, a commit and the inputs of this exact run.
+        run: |
+          {
+            echo "### Review tests"
+            echo "- ref: \`${REVIEW_REF}\`"
+            echo "- commit: \`$(git rev-parse HEAD)\`"
+            echo "- pytest_args: \`${REVIEW_PYTEST_ARGS}\`"
+            echo "- expect: \`${REVIEW_EXPECT}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Check that Python starts without LD_LIBRARY_PATH
+        run: env -u LD_LIBRARY_PATH python -c 'import sys; print(sys.version)'
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install uv
+        run: python -m pip install uv
+
+      - name: Put the PostgreSQL 16 clients on PATH
+        # The pool's runner image has postgresql-client-16; newer clients can emit settings the 16 server rejects.
+        run: echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+
+      - name: Build the dashboard
+        run: scripts/stage-dashboard.sh
+
+      - name: Allow unprivileged user namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || test ! -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+
+      - name: Pick the pytest worker count
+        # The pod reports every CPU of its node; its real limit is the cgroup quota.
+        run: |
+          read -r quota period < /sys/fs/cgroup/cpu.max || true
+          workers=auto
+          if [[ "${quota:-max}" =~ ^[0-9]+$ && "${period:-}" =~ ^[0-9]+$ ]]; then workers=$(( quota / period )); fi
+          echo "PYTEST_WORKERS=${workers}" >> "$GITHUB_ENV"
+
+      - name: Run the selected tests
+        # Always succeeds on its own; the next step judges the outcome against `expect`.
+        run: |
+          read -r -a args <<< "$REVIEW_PYTEST_ARGS"
+          set +e
+          uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" -rs --junitxml=review-junit.xml -o junit_family=xunit1 "${args[@]}" 2>&1 | tee review.log
+          rc=${PIPESTATUS[0]}
+          echo "REVIEW_RC=${rc}" >> "$GITHUB_ENV"
+
+      - name: Report the job's memory use
+        # Numbers only: what a review pod and its database container used, so the pool's node budget can count them.
+        if: ${{ always() }}
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          read_cg() { cat "/sys/fs/cgroup/$1" 2>/dev/null || echo n/a; }
+          # One memory.stat line per cgroup. The snippet is POSIX sh so the same text runs on the host and inside the
+          # database container; every lookup falls back to n/a and the container call is guarded, so the step cannot fail.
+          MEM_STAT='
+          cg_field() {
+            if [ -r "$1/$2" ]; then
+              value=$(grep -h "^$3 " "$1/$2" 2>/dev/null | head -n1 | cut -d" " -f2 || true)
+              [ -n "$value" ] || value=n/a
+            else
+              value=n/a
+            fi
+            printf "%s" "$value"
+          }
+          memory_stat_line() {
+            echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) oom_kill=$(cg_field "$2" memory.events oom_kill)"
+          }
+          memory_stat_line "$1" "$2"
+          '
+          echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak)" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a)"' | tee -a "$GITHUB_STEP_SUMMARY" || true
+          sh -c "$MEM_STAT" sh job /sys/fs/cgroup | tee -a "$GITHUB_STEP_SUMMARY"
+          docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Judge the result
+        # expect=pass: pytest must exit 0. expect=fail: pytest must exit non-zero AND the junit file must show at
+        # least one test failure and no errors, so a collection error or a missing file is not a caught mutation.
+        if: ${{ always() }}
+        run: |
+          set -o pipefail
+          echo "pytest exit code: ${REVIEW_RC:-missing} (expect: ${REVIEW_EXPECT})" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "${REVIEW_RC:-}" =~ ^[0-9]+$ ]] || { echo "the test run did not finish"; exit 1; }
+          if [[ "$REVIEW_EXPECT" == pass ]]; then
+            test "$REVIEW_RC" -eq 0 || { echo "the selected tests failed"; exit 1; }
+            exit 0
+          fi
+          test "$REVIEW_RC" -ne 0 || { echo "the mutation survived: the selected tests still pass"; exit 1; }
+          python - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys
+          import xml.etree.ElementTree as ET
+
+          try:
+              root = ET.parse("review-junit.xml").getroot()
+          except (OSError, ET.ParseError) as exc:
+              sys.exit(f"not a caught mutation: no readable junit file ({exc})")
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          failures = sum(int(s.get("failures", 0)) for s in suites)
+          errors = sum(int(s.get("errors", 0)) for s in suites)
+          print(f"junit: {failures} failures, {errors} errors")
+          if errors:
+              sys.exit("not a caught mutation: the run has errors (collection or fixture), not test failures")
+          if failures < 1:
+              sys.exit("not a caught mutation: the junit file shows no test failure")
+          print("the mutation was caught")
+          PY
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-tests
+          path: |
+            review-*.xml
+            review-*.log
+          retention-days: 7
+          if-no-files-found: ignore

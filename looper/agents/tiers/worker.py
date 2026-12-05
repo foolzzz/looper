@@ -64,7 +64,7 @@ from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
 from .. import memory_lesson_injection as lesson_injection
 from ..memory_model import format_id
-from .. import keeper, kept_dirs
+from .. import keeper, kept_dirs, output_gate
 from .. import research, worker_interruption
 from ..keeper.client import KeeperGone
 from ..keeper.protocol import ErrorCode, KeeperError
@@ -1364,7 +1364,12 @@ class WorkerPool:
             if isinstance(wp.handle, KeptRun):
                 wp.handle.fence()
 
-    async def detach_kept(self, *, epoch: int, timeout: float = 3.0) -> dict[DetachKind, list[str]]:
+    async def detach_kept(self, *, epoch: int, timeout: float = 3.0,
+                          guarded: bool = False) -> dict[DetachKind, list[str]]:
+        """Hand every clean kept run to the next controller (``KeptRun.detach``); the others are left to the caller.
+        ``guarded``: the control plane is giving up its lock without a planned stop (a lock it can no longer confirm,
+        or a restart out of a long degraded state): records are written only under ``KeptRun.detach``'s guard, and
+        launches still starting are not waited for (the exit's own deadline bounds the whole step)."""
         self._detaching_kept = True
         starting = []
         for wid, wp in list(self._active.items()):
@@ -1378,7 +1383,10 @@ class WorkerPool:
             elif wp.handle.state is KeptRunState.STARTING:
                 # No launch has begun: cancellation leaves the persisted step for re-dispatch.
                 self._tasks[wid].cancel()
-        if starting:
+        if guarded:
+            for waiting in starting:
+                waiting.cancel()  # only the wait: the launch goes on, and the next start ends the run it made
+        elif starting:
             # Launch and channel.start have their own timeouts. Never cancel a launch that may
             # already have spawned its child just because the detach transport budget expired.
             await asyncio.gather(*starting)
@@ -1396,8 +1404,8 @@ class WorkerPool:
                 if isinstance(wp.handle, KeptRun) and wp.handle.state is KeptRunState.ATTACHED
                 and wid in self._tasks]
 
-        detaching = [asyncio.create_task(handle.detach(epoch=epoch, timeout=timeout)) if recorder is not None
-                     else None for _, handle, _, recorder in runs]
+        detaching = [asyncio.create_task(handle.detach(epoch=epoch, timeout=timeout, guarded=guarded))
+                     if recorder is not None else None for _, handle, _, recorder in runs]
         active = [task for task in detaching if task is not None]
         if active:
             _, pending = await asyncio.wait(active, timeout=remaining())
@@ -1956,10 +1964,14 @@ class WorkerPool:
         if state.receipts_closed or through <= state.confirmed or state.confirm is None:
             return
         state.confirmed = through
+        confirm = state.confirm
         try:
-            await state.confirm(through)
+            # Held while the control plane cannot confirm its lock and run again if that began during the write
+            # (output_gate.durable): marking messages read through ``through`` again is harmless.
+            await output_gate.durable(lambda: confirm(through))
         except Exception:
             logger.warning("worker %s failed to confirm room delivery through %d", worker_id, through, exc_info=True)
+            self._mark_dirty(worker_id)
 
     @contextlib.asynccontextmanager
     async def slot_for(self, wp: WorkerProcess) -> AsyncIterator[None]:
@@ -2220,6 +2232,7 @@ class WorkerPool:
     @contextlib.asynccontextmanager
     async def _record_run(self, worker_id: str, recorder: ClaudeRunRecorder) -> AsyncIterator[None]:
         self._recorders[worker_id] = recorder
+        recorder.on_persist_failure = lambda: self._mark_dirty(worker_id)
         try:
             from .. import network_pause
             if recorder.task_id:
@@ -3802,16 +3815,24 @@ class WorkerPool:
         category=db_activity.ActivityCategory.PROGRESS)
         return None
 
-    @staticmethod
-    async def _activity(task_id: str, worker_id: str, kind: str, summary: str, *,
+    def _mark_dirty(self, worker_id: str) -> None:
+        """A write for this run was dropped: its handle must not be detached with an offset past what is stored."""
+        wp = self._active.get(worker_id)
+        if wp is not None and isinstance(wp.handle, KeptRun):
+            wp.handle.mark_dirty()
+
+    async def _activity(self, task_id: str, worker_id: str, kind: str, summary: str, *,
                         metadata: dict[str, Any] | None = None,
                         category: db_activity.ActivityCategory) -> None:
         try:
-            await db_activity.insert_activity(task_id=task_id, worker=worker_id, kind=kind, category=category,
-                                              summary=summary,
-                                              **({"metadata": metadata} if metadata is not None else {}))
+            # Held and run again like the run's transcript (output_gate.durable). An insert whose connection was
+            # ended after it committed is stored twice: a repeated activity line, never a missing one.
+            await output_gate.durable(lambda: db_activity.insert_activity(
+                task_id=task_id, worker=worker_id, kind=kind, category=category, summary=summary,
+                **({"metadata": metadata} if metadata is not None else {})))
         except Exception:
             logger.debug("failed to insert %s activity", kind, exc_info=True)
+            self._mark_dirty(worker_id)
 
     def active_count(self) -> int:
         return len(self._active)

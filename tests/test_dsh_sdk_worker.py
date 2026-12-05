@@ -18,7 +18,7 @@ from looper import ops_config
 from looper.agents import proc_tree
 from looper.agents.agent_settings import Access, AgentType, Launch
 from looper.agents.runtimes import RuntimeUnsupported, dsh, dsh_runner
-from looper.agents.runtimes.channel import RunStartError
+from looper.agents.runtimes.channel import DeliveryResult, RunStartError
 from looper.agents.runtimes.dsh_sdk import (
     LeaseLost,
     RoleRefused,
@@ -27,6 +27,7 @@ from looper.agents.runtimes.dsh_sdk import (
     set_capability,
 )
 from looper.agents.runtimes.dsh_sdk import manager as sdk_manager
+from looper.agents.runtimes.dsh_sdk import process as sdk_process
 from looper.agents.runtimes.dsh_sdk import worker as sdk_worker
 from looper.agents.runtimes.dsh_sdk.runtime import real_role_allowed
 from tests.test_dsh_runtime import _run_launch
@@ -414,11 +415,29 @@ def test_a_launch_the_sdk_path_cannot_serve_is_refused_before_any_process(setup)
     for fields in ({"tools": object()}, {"session_dir": s.tmp / "seat"}, {"fork": object()}):
         with pytest.raises(RuntimeUnsupported, match="sdk_worker_refused: agent_room"):
             s.run(launch, **fields)
-    # A read-only run has no composition (its tool set can write): refused by the composition, typed.
-    read_only = Launch(launch.settings, launch.library, role=AgentType.WORKER, access=Access.READ_ONLY)
-    with pytest.raises(RuntimeUnsupported, match="sdk_worker_refused"):
-        s.run(read_only)
     assert not s.manager.session_dir.exists() or not list(s.manager.session_dir.iterdir())
+
+
+def _read_only(launch):
+    return Launch(launch.settings, launch.library, role=AgentType.WORKER, access=Access.READ_ONLY)
+
+
+def test_a_read_only_worker_is_composed_with_the_read_tools_only(setup):
+    s = setup("worker", "--tools", "glob,grep,read")
+    handle = s.run(_read_only(s.launch("worker")))
+    assert handle._composition.tools == ("glob", "grep", "read")
+    guard = next(e for row in handle._composition.patch for e in row.get("insert", [])
+                 if e["id"] == "looper-dsh-guard")
+    assert guard["config"]["readOnly"] is True and guard["config"]["allow"] == ["glob", "grep", "read"]
+    final = result_of(asyncio.run(_finish(handle)))
+    assert final["subtype"] == "success"
+
+
+def test_a_read_only_worker_whose_process_shows_the_shell_is_stopped(setup):
+    """The process, not the plan, decides what the model sees: a read-only run that is shown bash is ended."""
+    s = setup()  # the fake process advertises the writer tool set
+    final = result_of(asyncio.run(_finish(s.run(_read_only(s.launch("worker"))))))
+    assert final["is_error"] is True and any("plugin_inactive" in e for e in final["errors"])
 
 
 def test_a_clean_run_leaves_no_session_directory(setup):
@@ -515,3 +534,260 @@ def test_the_runs_request_limit_is_handed_to_the_in_process_guard(setup, limit):
     guard = next(item for row in handle._composition.patch for item in row.get("insert", [])
                  if item["id"] == "looper-dsh-guard")
     assert guard["config"]["maxRequests"] == limit
+
+
+# --- steering -------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def steering():
+    from looper.agents.runtimes.dsh_sdk import steer
+
+    service = steer.enable()
+    service.listen("http://127.0.0.1:8765")
+    yield service
+    steer.disable()
+
+
+def _user_message(session_id: str, message_id: str, kind: str = "looper-steer") -> dict:
+    return {"jsonrpc": "2.0", "method": "session.event", "params": {"sessionId": session_id, "event": {
+        "type": "user/message", "seq": 40, "time": 0, "data": {"id": message_id, "role": "user",
+                                                                "content": [{"type": "text", "text": "x"}],
+                                                                "source": {"kind": kind}}}}}
+
+
+async def _open_turn(handle):
+    """Start the held turn and read up to its first tool result: the turn is open and the process is serving."""
+    await handle.launch()
+    await handle.channel.start(TASK)
+    seen = []
+    async for event in handle.channel.events():
+        seen.append(event)
+        if event["type"] == "user":
+            return seen
+    raise AssertionError("the turn did not open")
+
+
+def test_without_a_steer_service_a_message_during_the_turn_is_refused_as_before(setup):
+    s = setup("worker_hold")
+
+    async def main():
+        handle = s.run()
+        await _open_turn(handle)
+        try:
+            return await handle.channel.send("hello")
+        finally:
+            await handle.end()
+
+    assert asyncio.run(main()) is DeliveryResult.REJECTED
+
+
+def test_the_patch_gets_a_steer_plugin_only_when_the_service_is_listening(setup, steering):
+    s = setup()
+    handle = s.run()
+    entry = next(e for row in handle._composition.patch for e in row.get("insert", []) if e["id"] == "looper-dsh-steer")
+    assert entry["config"]["url"] == "http://127.0.0.1:8765" and entry["config"]["token"].startswith("lst_")
+    asyncio.run(handle.end())
+    steering.url = None
+    assert "looper-dsh-steer" not in [e["id"] for row in s.run()._composition.patch for e in row.get("insert", [])]
+
+
+def test_a_message_during_the_turn_is_queued_and_counts_as_delivered_only_when_the_process_shows_it(setup, steering):
+    s = setup("worker_hold")
+
+    async def main():
+        handle = s.run()
+        await _open_turn(handle)
+        box = handle._mailbox
+        assert await handle.channel.send("change course", uuid="msg-1") is DeliveryResult.ACCEPTED
+        assert box.pull() == [{"id": "msg-1", "text": "change course"}]  # what the plugin would fetch
+        assert handle.dropped_input() == []
+        # A user/message with another source, or another id, is not the confirmation.
+        for frame in (_user_message(handle._session_id, "msg-1", kind="user"),
+                      _user_message(handle._session_id, "someone-else")):
+            handle._on_note(frame)
+        assert box.state("msg-1").value == "pulled"
+        handle._on_note(_user_message(handle._session_id, "msg-1"))
+        handle._on_note(_user_message(handle._session_id, "msg-1"))  # a repeat confirms nothing more
+        await handle.end()
+        return [event async for event in handle.channel.events()]
+
+    events = asyncio.run(main())
+    receipts = [e for e in events if e["type"] == "system" and e["subtype"] in ("steer_applied", "steer_dropped")]
+    assert [(e["subtype"], e["runner"]["message_id"]) for e in receipts] == [("steer_applied", "msg-1")]
+
+
+def test_a_message_the_turn_never_took_in_is_dropped_and_returned_to_the_planner(setup, steering):
+    s = setup("worker_hold")
+
+    async def main():
+        handle = s.run()
+        await _open_turn(handle)
+        assert await handle.channel.send("never seen", uuid="msg-2") is DeliveryResult.ACCEPTED
+        assert await handle.channel.send("reminder", uuid="looper-reminder-1") is DeliveryResult.ACCEPTED
+        await handle.end()
+        return handle, [event async for event in handle.channel.events()]
+
+    handle, events = asyncio.run(main())
+    drops = {e["runner"]["message_id"]: e["runner"]["reason"] for e in events
+             if e["type"] == "system" and e["subtype"] == "steer_dropped"}
+    assert drops == {"msg-2": "turn_ended", "looper-reminder-1": "turn_ended"}
+    assert handle.dropped_input() == ["never seen"]  # a reminder is not Planner input
+
+
+def test_a_message_the_plugin_hands_back_is_dropped_at_once(setup, steering):
+    s = setup("worker_hold")
+
+    async def main():
+        handle = s.run()
+        await _open_turn(handle)
+        await handle.channel.send("late", uuid="msg-3")
+        status, answer = steering.handle("POST", "/api/agent/v1/steer/return", f"Bearer {handle._mailbox.token}",
+                                         b'{"ids": ["msg-3"]}')
+        await asyncio.sleep(0.1)
+        await handle.end()
+        return handle, status, answer, [event async for event in handle.channel.events()]
+
+    handle, status, answer, events = asyncio.run(main())
+    assert (status, answer) == (200, {"returned": ["msg-3"]})
+    drops = [e for e in events if e["type"] == "system" and e["subtype"] == "steer_dropped"]
+    assert [(e["runner"]["message_id"], e["runner"]["reason"]) for e in drops] == [("msg-3", "no_turn_running")]
+    assert handle.dropped_input() == ["late"]
+
+
+def test_a_message_before_the_turn_or_after_the_run_ended_is_refused(setup, steering):
+    s = setup()
+
+    async def main():
+        handle = s.run()
+        await handle.launch()
+        early = await handle.channel.send("before the turn")
+        await handle.channel.start(TASK)
+        async for _ in handle.channel.events():
+            pass
+        late = await handle.channel.send("after the turn")
+        await handle.wait()
+        return early, late
+
+    assert asyncio.run(main()) == (DeliveryResult.REJECTED, DeliveryResult.REJECTED)
+
+
+def test_the_token_stops_working_when_the_run_ends(setup, steering):
+    s = setup("worker_hold")
+
+    async def main():
+        handle = s.run()
+        await _open_turn(handle)
+        token = handle._mailbox.token
+        assert steering.handle("GET", "/api/agent/v1/steer", f"Bearer {token}", b"")[0] == 200
+        await handle.end()
+        return steering.handle("GET", "/api/agent/v1/steer", f"Bearer {token}", b"")[0]
+
+    assert asyncio.run(main()) == 401
+
+
+def test_a_failed_composition_does_not_leave_a_live_token(setup, steering, monkeypatch):
+    s = setup()
+    monkeypatch.setattr(sdk_worker, "compose", lambda **kw: (_ for _ in ()).throw(
+        sdk_worker.CompositionRefused("synthetic")))
+    with pytest.raises(RuntimeUnsupported):
+        s.run()
+    assert steering._mailboxes == {}
+
+
+def test_any_failure_before_the_run_exists_leaves_no_live_token(setup, steering, monkeypatch):
+    s = setup()
+    monkeypatch.setattr(sdk_worker, "compose", lambda **kw: (_ for _ in ()).throw(OSError("synthetic")))
+    with pytest.raises(OSError):
+        s.run()
+    assert steering._mailboxes == {}
+
+
+def test_a_message_gets_one_dropped_receipt_however_often_it_is_reported(setup, steering):
+    s = setup()
+    handle = s.run()
+    events: list[dict] = []
+    handle._sent["m1"] = "late"
+    handle._steer_drop("m1", "no_turn_running", emit=events.append)
+    handle._steer_drop("m1", "turn_ended", emit=events.append)
+    assert [e["runner"]["reason"] for e in events] == ["no_turn_running"] and handle.dropped_input() == ["late"]
+    asyncio.run(handle.end())
+
+
+# -- the Worker's wiring to the admission gateway ---------------------------------------------------------------------
+
+
+def _launched(s, monkeypatch=None):
+    """A run launched on the fake process, with the fake's report of what it was given."""
+    report = s.tmp / "gateway-report.json"
+    s.argv.extend(["--report", str(report)])
+    handle = s.run()
+    asyncio.run(handle.launch())
+    return handle, json.loads(report.read_text())
+
+
+def test_the_workers_process_gets_the_gateway_and_a_token_over_the_channel_and_never_the_key(setup):
+    from looper.agents.runtimes.dsh_sdk_composition import GATEWAY_FD_ENV, KEY_ENV
+
+    s = setup("worker")
+    handle, report = _launched(s)
+    grant = handle._grant
+    try:
+        assert grant is not None
+        provider_key = "test-dsh-key"  # the key tests/test_dsh_runtime.py gives the launch's provider
+        # Nothing in the process's environment names or holds the key; the token is on the channel only.
+        assert KEY_ENV not in report["env"]
+        assert provider_key not in json.dumps(report["env"])
+        assert report["has_api_key"] is False
+        assert GATEWAY_FD_ENV in report["env"]
+        assert report["gateway_token"] == grant.token
+        assert grant.token not in json.dumps(report["env"])
+        # The composition points the provider at this run's gateway session, with no key of its own.
+        assert handle._composition.gateway is True
+        assert provider_key not in json.dumps(handle._composition.patch)
+        assert grant.base_url.startswith("http://127.0.0.1:") and grant.base_url.endswith("/" + handle._session_id)
+        assert grant.api_key == provider_key
+    finally:
+        asyncio.run(handle.end())
+
+
+def test_the_end_of_a_run_revokes_its_grant_and_the_gateway_then_refuses_its_token(setup):
+    import httpx
+
+    s = setup("worker")
+    handle = s.run()
+    grant = handle._grant
+    asyncio.run(_finish(handle))
+    assert grant.revoked is True
+    response = httpx.post(grant.base_url + "/v1/messages", content=b"{}", headers={"x-api-key": grant.token},
+                          timeout=10, trust_env=False)
+    assert response.status_code in (401, 403, 409), response.status_code  # refused, and never forwarded
+    assert response.status_code != 200
+
+
+def test_the_gateway_admits_a_request_only_while_looper_has_a_turn_open_on_the_session(setup):
+    s = setup("worker")
+    assert s.manager.turn_open("w-unknown") is False
+    handle = s.run()
+    grant = handle._grant
+    assert grant.turn_open() is False  # registered, nothing launched yet
+    asyncio.run(handle.launch())
+    try:
+        assert handle._process.state is sdk_process.ProcessState.READY
+        assert grant.turn_open() is False  # up and idle: no turn Looper opened
+    finally:
+        asyncio.run(handle.end())
+    assert grant.turn_open() is False  # the session is gone
+
+
+def test_a_turn_in_progress_is_what_the_grant_reports_as_open(setup, monkeypatch):
+    s = setup("worker")
+    handle = s.run()
+    asyncio.run(handle.launch())
+    try:
+        monkeypatch.setattr(handle._process, "_state", sdk_process.ProcessState.RUNNING)
+        assert handle._grant.turn_open() is True
+        assert s.manager.turn_open(handle._session_id) is True
+    finally:
+        monkeypatch.undo()
+        asyncio.run(handle.end())

@@ -2,7 +2,8 @@
 
 Import this module from a test file; do not copy these into it, or import them from another test file. A test
 module imports it after ``conftest`` has pointed ``LOOPER_TEST_DATABASE_URL`` at the xdist worker's database, so
-``DSN`` is the worker's.
+``DSN`` is the worker's. ``run_db`` gives a test a copy of a schema the migrations built once per worker
+(``tests/schema_template.py``); a test about the migration itself passes ``migrate=True``.
 """
 
 from __future__ import annotations
@@ -19,6 +20,51 @@ from typing import Any
 import pytest
 
 DSN = os.environ.get("LOOPER_TEST_DATABASE_URL")
+# Switches whose missing row is on. Tests that pin another feature's catalog store explicit false.
+MESSAGE_SWITCHES_DEFAULT_ON = ("leads.enabled", "intents.enabled", "intents.on_request.enabled")
+
+
+async def explicit_message_switches_off(pool: Any) -> None:
+    """Store ``false`` for the message switches that are on when the row is absent."""
+    await pool.execute(
+        "INSERT INTO system_settings (key, value) VALUES "
+        "('leads.enabled', 'false'), ('intents.enabled', 'false'), "
+        "('intents.on_request.enabled', 'false') "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+
+
+async def usable_message_source(pool: Any, source_id: str = "src_gate") -> None:
+    """A message source that ingests, without any subscription: recognition does not appear with it alone."""
+    await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) VALUES ($1, 'lark_user', 'Gate', "
+                       "'collect') ON CONFLICT (id) DO UPDATE SET ingest_mode = 'collect'", source_id)
+
+
+async def recognition_ready(pool: Any, source_id: str = "src_gate", schedule_id: str = "sched_gate") -> None:
+    """A confirmed intents subscription on a message source that ingests: the recognition contract and tool appear in
+    a Manager's turn only with one (``message_parts.recognition_state``)."""
+    from looper.agents import subscriptions
+    from looper.db import subscriptions as db_subs
+
+    await usable_message_source(pool, source_id)
+    await pool.execute("INSERT INTO projects (id, name) VALUES ('p_gate', 'Gate project') ON CONFLICT (id) DO NOTHING")
+    await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, kind, run_budget_usd, "
+                       "run_timeout_mode, run_timeout_seconds) VALUES ($1, 'p_gate', 'Gate intents', '*/10 * * * *', "
+                       "'UTC', 'Synthetic', 'subscription', 0.3, 'seconds', 20) ON CONFLICT (id) DO NOTHING", schedule_id)
+    if not await pool.fetchval("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE schedule_id = $1)", schedule_id):
+        await db_subs.create(pool, schedule_id, subscriptions.preset("intents", source_id=source_id,
+                                                                     zone_name="UTC")["subscription"])
+    await pool.execute("UPDATE subscriptions SET target_confirmed_at = now() WHERE schedule_id = $1", schedule_id)
+
+
+async def stored_lead(pool: Any, source_id: str = "src_lead") -> None:
+    """One stored lead on a source that does not ingest: the leads search appears in a Manager's turn with it, and
+    recognition (which needs an ingesting source) does not."""
+    await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) VALUES ($1, 'lark_user', 'Lead', "
+                       "'off') ON CONFLICT (id) DO NOTHING", source_id)
+    await pool.execute(
+        "INSERT INTO message_leads (source_id, kind, summary, confidence, valid_until, first_sent_at, last_sent_at) "
+        "VALUES ($1, 'fact', 'Synthetic lead', 'high', now() + interval '30 days', now(), now())", source_id)
+
 # Schema DDL and DROP SCHEMA get this budget of their own. The caller's ``timeout`` stays on the test body, so a
 # migration that stalls under load is not reported as a slow test, and a slow test still fails at its own deadline.
 SCHEMA_PHASE_TIMEOUT = 30.0
@@ -131,12 +177,29 @@ async def _bounded(awaitable: Awaitable[Any], timeout: float | None, *, phase: s
     raise TimeoutError(f"{phase} exceeded {timeout:g}s")
 
 
+async def _copy_template(pool: Any) -> bool:
+    """Fill the new schema from the worker's template. False when this run must use the migrations."""
+    from looper.db import connection
+    from tests import schema_template
+
+    ensure = connection.ensure_schema
+    if (os.environ.get("LOOPER_TEST_SCHEMA_TEMPLATE") == "0" or getattr(ensure, "__module__", None) != connection.__name__
+            or not asyncio.iscoroutinefunction(ensure)):
+        return False
+    return await schema_template.populate(pool, DSN)
+
+
 def run_db(
     test: Callable[[Any], Awaitable[None]], monkeypatch: pytest.MonkeyPatch | None = None, *,
     before: str | Callable[[Any], Awaitable[None]] | None = None, setup: Callable[[Any], Awaitable[None]] | None = None,
-    timeout: float | None = None, max_size: int = 3,
+    timeout: float | None = None, max_size: int = 3, migrate: bool = False,
 ) -> None:
     """Run ``test(pool)`` on a new, migrated schema. With ``monkeypatch`` the pool is also the server's pool.
+
+    The schema is a copy of one the migrations built once for this worker (``tests/schema_template.py``). ``migrate``
+    runs ``ensure_schema`` into the new schema instead, for a test that is about the migration itself; so does a
+    ``before`` (the migration then meets a database that already has tables), a replaced ``ensure_schema``, and
+    ``LOOPER_TEST_SCHEMA_TEMPLATE=0``.
 
     ``before`` (SQL, or a coroutine function of the pool) runs ahead of the migration, ``setup(pool)`` after it and
     ahead of the test. ``timeout`` bounds ``setup`` and the test body only. Opening the schema, ``before``, and
@@ -159,7 +222,8 @@ def run_db(
                 await before(pool)
             elif before:
                 await pool.execute(before)
-            await connection.ensure_schema(pool)
+            if migrate or before or not await _copy_template(pool):
+                await connection.ensure_schema(pool)
             return pool
 
         try:

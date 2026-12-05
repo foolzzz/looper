@@ -331,7 +331,7 @@ def test_only_a_direct_local_request_uses_a_sign_in_link(tmp_path: Path, kind: s
             # Neither can such a request ask for one.
             status, _, body = await _send(server, "POST /api/sign_in_link",
                                           {"Authorization": f"Bearer {TOKEN}", **headers}, peer=peer)
-            assert status == 403 and "code=" not in body
+            assert status == 401 and "code=" not in body  # not from this machine: not even the token is taken
             # The refusal did not use the link up.
             assert "set-cookie" in (await _send(server, f"GET {path}"))[1]
 
@@ -494,8 +494,11 @@ class MemoryWriter:
 
     peer = "127.0.0.1"
 
+    # The address the connection arrived on: this machine's, whoever the peer is.
+    sock = "127.0.0.1"
+
     def get_extra_info(self, name: str) -> tuple[str, int]:
-        return (self.peer, 12345)
+        return (self.sock if name == "sockname" else self.peer, 12345)
 
     def close(self) -> None:
         pass
@@ -953,15 +956,13 @@ def test_limiter_doubles_caps_resets_and_slides() -> None:
     limiter.success("peer")
     limiter.failure("peer")
     assert limiter.retry_after("peer") == 0
+    # Sources do not lock each other: there is no global lock, however many fail.
     limiter = operator_auth.LoginLimiter(clock=lambda: now[0])
-    for i in range(30):
+    for i in range(40):
         limiter.failure(str(i))
         now[0] += 1
-    assert limiter.retry_after("fresh") == 0
-    limiter.failure("30")
-    assert limiter.retry_after("fresh") == 570
-    now[0] += 570
-    assert limiter.retry_after("fresh") == 0
+    assert limiter.retry_after("fresh") == 0 and limiter.retry_after("0") == 0
+    assert limiter.recent_failures() == 40
 
 
 def _policies(headers: dict[str, str]) -> None:
@@ -993,7 +994,7 @@ def test_login_page(tmp_path: Path, transport: str, path: str, password_set: boo
             assert "<title>Looper</title>" in body and "<script" not in body
             if password_set:
                 assert '<form method="post" action="/login">' in body
-                assert 'name="username" value="admin"' in body
+                assert 'name="username" autocomplete="username" required' in body and 'value="admin"' not in body
                 assert 'type="password" autocomplete="current-password"' in body
             else:
                 assert "<form" not in body and "No password is set." in body
@@ -1194,9 +1195,9 @@ def test_login_limiter_prevents_scrypt_and_resets(tmp_path: Path, transport: str
                 assert status == 429 and headers["retry-after"] == "60"
                 assert "wait" in body and len(calls) == 5
                 _policies(headers)
-            # The lock is per TCP peer: a forwarding header names no other client.
-            assert (await _password_login(server, **{"X-Forwarded-For": "10.0.0.9"}))[0] == 429
-            assert len(server._login_limiter._failures) == 5
+            # A forwarding header from a loopback peer (a proxy on this machine) names the client: its own count.
+            assert (await _password_login(server, **{"X-Forwarded-For": "10.0.0.9"}))[0] == 303
+            assert server._login_limiter.recent_failures() == 5
             now[0] += 60
             assert (await _password_login(server))[0] == 303
             for _ in range(4):
@@ -1228,13 +1229,13 @@ def test_parallel_attempts_cannot_pass_the_limiter_together(tmp_path: Path, tran
 def test_password_cache_reloads_on_change_and_refuses_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
     calls: list[Path] = []
-    real = operator_auth.load_password
+    real = operator_auth._parse_password
 
-    def load(root: Path) -> operator_auth.PasswordRecord | None:
-        calls.append(root)
-        return real(root)
+    def parse(data: bytes | None, path: Path) -> operator_auth.PasswordRecord | None:
+        calls.append(path)
+        return real(data, path)
 
-    monkeypatch.setattr(operator_auth, "load_password", load)
+    monkeypatch.setattr(operator_auth, "_parse_password", parse)
     server = AgentHTTPServer(runtime_root=tmp_path, web_adapter=SimpleNamespace(),
                              task_router=SimpleNamespace(), supervisor=SimpleNamespace())
     record = server._password_record()
@@ -1245,12 +1246,11 @@ def test_password_cache_reloads_on_change_and_refuses_symlink(tmp_path: Path, mo
     path.chmod(0o644)
     with pytest.raises(operator_auth.OperatorTokenError):
         server._password_record()
-    assert len(calls) == 3
     with pytest.raises(operator_auth.OperatorTokenError):
         server._password_record()
-    assert len(calls) == 3
+    assert len(calls) == 2
     path.chmod(0o600)
-    assert server._password_record() and len(calls) == 4
+    assert server._password_record() and len(calls) == 3
     target = tmp_path / "target"
     path.rename(target)
     path.symlink_to(target)
@@ -1269,23 +1269,15 @@ def test_login_page_escapes_error(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-def test_global_limiter_refuses_fresh_client_before_scrypt(tmp_path: Path, transport: str,
-                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+def test_many_failed_clients_do_not_lock_a_fresh_one(tmp_path: Path, transport: str) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
-
-    def unexpected(*args: object, **kwargs: object) -> bytes:
-        pytest.fail("a globally locked client must not derive a password hash")
-
-    monkeypatch.setattr(operator_auth.hashlib, "scrypt", unexpected)
 
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
             server._login_limiter = operator_auth.LoginLimiter(clock=lambda: 1.0)
             for i in range(31):
                 server._login_limiter.failure(f"10.0.0.{i}")
-            status, headers, body = await _password_login(server)
-            assert status == 429 and headers["retry-after"] == "600" and "wait" in body
-            assert len(server._login_limiter._failures) == 31
+            assert (await _password_login(server))[0] == 303
     asyncio.run(run())
 
 
@@ -1454,7 +1446,7 @@ def test_sessions_survive_a_restart(tmp_path: Path, transport: str) -> None:
 
 
 @pytest.mark.parametrize("change", ["sign-out", "expiry", "api-set", "api-clear", "api-everywhere", "cli-set",
-                                    "cli-clear", "cli-everywhere", "token"])
+                                    "cli-clear", "cli-everywhere", "session-key", "token"])
 def test_an_ended_session_stays_ended_after_a_restart(tmp_path: Path, transport: str, change: str) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
 
@@ -1487,15 +1479,18 @@ def test_an_ended_session_stays_ended_after_a_restart(tmp_path: Path, transport:
                 assert auth_commands.clear_password(tmp_path) == 0
             elif change == "cli-everywhere":
                 assert cli.main(["auth", "sign-out-everywhere", "--runtime-root", str(tmp_path)]) == 0
+            elif change == "session-key":
+                (tmp_path / operator_auth.SESSION_KEY_FILE).unlink()  # a running server keeps the key it read
             else:
                 token = "rotated_" + "c" * 32
-            if change != "token":
+            if change not in ("token", "session-key"):
                 # The running server sees it at once.
                 assert await _statuses(server, sessions) == [401, 401]
         async with _login_server(tmp_path, transport, token) as server:
             if change == "expiry":
                 server._sessions = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: now[0])
-            assert await _statuses(server, sessions) == [401, 401]
+            # A new operator token does not end browser sessions: they have their own key.
+            assert await _statuses(server, sessions) == ([404, 404] if change == "token" else [401, 401])
 
     asyncio.run(run())
 
@@ -1519,7 +1514,7 @@ def test_the_session_store_holds_digests_only(tmp_path: Path) -> None:
     path = tmp_path / operator_auth.SESSIONS_FILE
     text = path.read_text()
     for secret in (link, password, TOKEN, "h" * 32, (b"h" * 32).hex(),
-                   hashlib.sha256(TOKEN.encode()).hexdigest()):
+                   hashlib.sha256(TOKEN.encode()).hexdigest(), operator_auth.ensure_session_key(tmp_path).hex()):
         assert secret not in text
     stored = json.loads(text)
     assert stored["version"] == 1
@@ -1528,7 +1523,7 @@ def test_the_session_store_holds_digests_only(tmp_path: Path) -> None:
     assert all(item["created"] == 1000 and item["expires"] == 1000 + operator_auth.SESSION_TTL_SECONDS
                and re.fullmatch(r"[0-9a-f]{64}", item["digest"]) for item in stored["sessions"])
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert sorted(p.name for p in tmp_path.iterdir()) == [operator_auth.SESSIONS_FILE]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [operator_auth.SESSIONS_FILE, operator_auth.SESSION_KEY_FILE]
 
 
 def _break_store(path: Path, damage: str) -> None:

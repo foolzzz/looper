@@ -61,7 +61,13 @@ const ROLE_LABELS: Record<string, string> = {
   leads_check: "Leads check",
   memory_retro: "Memory retro",
   outbound_check: "对外动作审查",
+  task_manager: "Task Manager",
 };
+
+/** Whether a registered profile cannot run ``role``. The task Manager is not a capability role: only Claude Code can. */
+export function profileCannotRun(profile: { roles: readonly string[]; runtime_type: string }, role: string): boolean {
+  return role === "task_manager" ? profile.runtime_type !== "claude-code" : !profile.roles.includes(role);
+}
 
 export function roleLabel(role: string): string {
   return ROLE_LABELS[role] ?? role;

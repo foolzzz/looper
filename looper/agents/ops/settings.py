@@ -36,7 +36,7 @@ from typing import Any
 from ...db import agent_sessions as db_agent_sessions, system_settings
 from ...db import agent_setting_layers as db_layers, profile_registry as db_profiles, role_configs as db_roles
 from ...db import projects as db_projects
-from .. import agent_settings, projects, schedules, scheduler_settings, vault, wait_service, waits
+from .. import agent_settings, processor_provider_notice, projects, schedules, scheduler_settings, vault, wait_service, waits
 from ..advice_lint import mask_secrets
 from ..log_redaction import redact
 from ..agent_settings import (
@@ -386,7 +386,7 @@ async def _confirming(call: Call) -> str | None:
         return await _wait_confirming(call)
     if call.arguments["action"] == "knowledge_vault":
         await _vault_operator(call)
-        values = _vault_values(call)
+        values = await _vault_values(call)
         try:
             config = None if values == {"path": None} else vault.check_config(await vault.with_stored_token(values))
         except ValueError as exc:
@@ -398,10 +398,16 @@ async def _confirming(call: Call) -> str | None:
         after = {"path": (str(config.path) if config.path else f"obs-srv {config.obs_url}") if config else None,
                  "writable": list(config.writable) if config else [],
                  "rules_file": config.rules_file if config else None}
+        before_obs = before.get("backend") == vault.OBS_SRV
+        before_place = before["path"] or (f"obs-srv {before.get('obs_srv_url')}" if before_obs and before.get("obs_srv_url") else None)
+        after_obs = bool(config and config.backend == vault.OBS_SRV)
         manager_read = bool(config and config.manager_read)
         return "\n".join([
             "要修改知识库设置吗？",
-            f"- 目录：{before['path'] or '未配置'} → {after['path'] or '未配置'}",
+            f"- 目录：{before_place or '未配置'} → {after['path'] or '未配置'}",
+            *([f"- 根目录：{_root_words(before.get('obs_srv_root'), before_obs)} → "
+               f"{_root_words(config.root if config else None, after_obs)}"] if before_obs or after_obs else []),
+            *(["- 范围：整个知识库（含个人区域）"] if config and config.whole_vault else []),
             f"- 可写目录：{before_folders} → {', '.join(after['writable']) or '无'}",
             f"- 规则文件：{before['rules_file'] or '无'} → {after['rules_file'] or '无'}",
             *([f"- 画像文件：{before.get('profile_source', vault.DEFAULT_PROFILE_SOURCE)} → "
@@ -412,6 +418,7 @@ async def _confirming(call: Call) -> str | None:
             *([f"- 管家在你自己的聊天里读笔记：{'是' if before.get('manager_read') else '否'} → "
                f"{'是' if manager_read else '否'}"] if manager_read or before.get("manager_read") else []),
             "开着知识库的项目里，任务的 agent 可以读这个目录里的全部笔记，并直接写入可写目录（每次写入是一次 git 提交）。",
+            *(["Looper 将能读取整个知识库，包括个人区域。"] if config and config.whole_vault else []),
             *(["默认管家可以在控制台和你本人的私聊里搜索、读取这些笔记（只读），群聊里没有这个工具。"] if manager_read else []),
         ])
     if call.arguments["action"] != "set":
@@ -622,15 +629,39 @@ def _values(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return dict(values)
 
 
-def _vault_values(call: Call) -> dict[str, Any]:
+def _root_words(root: Any, obs_srv: bool) -> str:
+    return (root or "无（整个知识库）") if obs_srv else "无"
+
+
+def _root_value(raw: Any) -> Any:
+    """A requested obs_srv_root as the setting would keep it: None for unset, the trimmed folder otherwise."""
+    if raw is None or raw == "":
+        return None
+    return raw.strip().rstrip("/") if isinstance(raw, str) else raw
+
+
+async def _vault_values(call: Call) -> dict[str, Any]:
     values = call.arguments.get("knowledge_vault")
     if not isinstance(values, Mapping) or not values:
         raise OpError(ErrorCode.INVALID, "knowledge_vault: give a nonempty settings object ({\"path\": null} clears it)")
+    if not _direct(call.turn):
+        await _vault_connection_guard(values)  # before any field is read or merged
     if values.get("obs_srv_token") and call.turn.channel != API_CHANNEL:
         # A conversation's arguments reach the transcript: the token is set in the dashboard, or by a token file.
         raise OpError(ErrorCode.INVALID, "obs_srv_token cannot be set from a conversation: use obs_srv_token_file, "
                                          "or set the token in the dashboard's knowledge vault settings")
     return dict(values)
+
+
+async def _vault_connection_guard(values: Mapping[str, Any]) -> None:
+    """With obs-srv stored, or a request that would turn it on, the whole knowledge-vault update (or clear) is
+    refused for a model-driven or client-app call before any field is merged: the connection decides which notes the
+    stored key reads and where it is sent, and a partial update would have to be compared field by field."""
+    stored = await vault.stored_connection()
+    if stored is not None or values.get("backend") == vault.OBS_SRV:
+        raise OpError(ErrorCode.FORBIDDEN, "with the obs-srv backend the knowledge vault settings cannot be changed "
+                                           "from a conversation or by a client app: change the knowledge vault from "
+                                           "the console or with the operator token")
 
 
 async def _vault_operator(call: Call) -> None:
@@ -727,7 +758,9 @@ async def _set(call: Call) -> dict[str, Any]:
     if "timeout_seconds" in values:
         changes.append({"setting": "timeout_seconds", "before": timeout_before, "after": await _timeout(place)})
     answer = {"layer": place.name, "changes": changes,
-              "effective": {role.value: _effective(view["roles"][role.value]["effective"]) for role in place.roles}}
+              "effective": {role.value: _effective(view["roles"][role.value]["effective"]) for role in place.roles},
+              **processor_provider_notice.carried(view)}
+    call.turn.blocks.extend(processor_provider_notice.fact_lines(answer))
     if place.layer is Layer.ROLE and place.role is AgentType.MANAGER and place.project_id is None:
         if (session := await _manager_session(profiles, call.manager_id)) is not None:
             answer["manager_session"] = session
@@ -847,7 +880,7 @@ async def _settings(call: Call) -> dict[str, Any]:
         return await _wait_set(call)
     if action == "knowledge_vault":
         await _vault_operator(call)
-        return {"knowledge_vault": await answered(vault.update_settings(_vault_values(call)))}
+        return {"knowledge_vault": await answered(vault.update_settings(await _vault_values(call)))}
     return await _set(call)
 
 

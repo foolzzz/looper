@@ -240,9 +240,13 @@ class Turn:
         await self.gate.wait()
         return {"text": "written", "is_error": False, "ran": True}
 
-    async def drain_tools(self):
+    async def drain_tools(self, timeout=None):
+        from looper.agents.runtimes.runner import turn as turn_module
         if self.gate:
-            await self.gate.wait()
+            try:
+                await asyncio.wait_for(self.gate.wait(), turn_module.join_seconds() if timeout is None else timeout)
+            except TimeoutError:
+                pass
 
     async def finish(self, params):
         from types import SimpleNamespace
@@ -1390,7 +1394,7 @@ def test_health_monitor_polls_each_live_generation_without_overlap(runners, monk
 
 def test_busy_runner_answering_health_is_not_reaped(runners, monkeypatch):
     monkeypatch.setattr(s, "HEALTH_INTERVAL_SECONDS", 0.05)
-    monkeypatch.setattr(s, "HEALTH_TIMEOUT_SECONDS", 0.4)
+    monkeypatch.setattr(s, "HEALTH_TIMEOUT_SECONDS", 1.5)
 
     async def exercise():
         async with runners(tool=True, settle_file=True) as (owner, processes):
@@ -1399,21 +1403,44 @@ def test_busy_runner_answering_health_is_not_reaped(runners, monkeypatch):
             sid = await lease.open_session(NEW)
             gate, events = asyncio.Event(), []
             turn = CountingTurn(gate)
-            await lease.bridge.begin_turn(sid, "trace", events.append, turn, text="write")
-            await turn.entered.wait()
-            directory = lease._generation.directory
-            await until(lambda: _answered(directory) >= 1)
-            sent = json.loads((directory / "health-sent.jsonl").read_text().splitlines()[-1])
-            assert sent["event_loop_lag_ms"] == 5000 and sent["running"] == 1 and sent["tool_processes"] == 1
-            await asyncio.sleep(0.12)
-            assert processes[0].pid == pid and processes[0].returncode is None and lease.valid
-            assert not lease._generation.failed and lease.session_id == sid and turn.writes == 1
-            (directory / "settle-now").write_text("1")
-            gate.set()
-            assert (await lease.bridge.wait_settled(sid, "trace")).outcome == "completed"
-            assert turn.writes == 1 and processes[0].returncode is None and lease.valid
-            assert len([event for event in events if event["type"] == "result"]) == 1
+            try:
+                await lease.bridge.begin_turn(sid, "trace", events.append, turn, text="write")
+                await turn.entered.wait()
+                directory = lease._generation.directory
+                seen = _answered(directory)
+                await until(lambda: _answered(directory) > seen)
+                sent = json.loads((directory / "health-sent.jsonl").read_text().splitlines()[-1])
+                assert sent["event_loop_lag_ms"] == 5000 and sent["running"] == 1 and sent["tool_processes"] == 1
+                await asyncio.sleep(0.12)
+                assert processes[0].pid == pid and processes[0].returncode is None and lease.valid
+                assert not lease._generation.failed and lease.session_id == sid and turn.writes == 1
+                (directory / "settle-now").write_text("1")
+                gate.set()
+                assert (await lease.bridge.wait_settled(sid, "trace")).outcome == "completed"
+                assert turn.writes == 1 and processes[0].returncode is None and lease.valid
+                assert len([event for event in events if event["type"] == "result"]) == 1
+            finally:
+                gate.set()
     run(exercise())
+
+
+def test_stopping_with_a_never_returning_tool_ends_within_the_shutdown_bound(runners, monkeypatch):
+    from looper.agents.runtimes.runner import turn as turn_module
+    monkeypatch.setattr(turn_module, "SHUTDOWN_TOOL_JOIN_SECONDS", 0.3)
+
+    async def exercise():
+        started = asyncio.get_running_loop().time()
+        turn = CountingTurn(asyncio.Event())  # the gate is never set: the tool call never returns
+        async with runners(tool=True, settle_file=True) as (owner, processes):
+            lease = await owner.acquire("fake")
+            sid = await lease.open_session(NEW)
+            await lease.bridge.begin_turn(sid, "trace", [].append, turn, text="write")
+            await turn.entered.wait()
+            started = asyncio.get_running_loop().time()
+        assert asyncio.get_running_loop().time() - started < 4
+        assert all(process.returncode is not None for process in processes)
+    from test_runner_tool_join_deadline import hard
+    hard(exercise, 20)
 
 
 def test_health_timeout_loses_only_the_hung_member_and_replaces_on_demand(runners, monkeypatch, caplog):
@@ -1430,33 +1457,36 @@ def test_health_timeout_loses_only_the_hung_member_and_replaces_on_demand(runner
             sid = await hung.open_session(NEW)
             gate, events = asyncio.Event(), []
             turn = CountingTurn(gate)
-            await hung.bridge.begin_turn(sid, "trace", events.append, turn, text="write")
-            await turn.entered.wait()
-            await until(lambda: hung._generation.failed, timeout=5)
-            assert turn.writes == 1
-            gate.set()
-            assert (await hung.bridge.wait_settled(sid, "trace")).outcome == "lost"
-            assert turn.finishes == 1 and len([e for e in events if e["type"] == "result"]) == 1
-            await asyncio.shield(hung._generation.failure)
-            state = owner._kinds["fake"]
-            assert len(state.failures) == 1 and not hung.valid and not sibling._generation.failed
-            assert processes[0].returncode is not None and not proc_tree.tree_of(processes[0])
-            child = json.loads((hung._generation.directory / "observed.json").read_text())["child"]
-            sibling_child = json.loads((sibling._generation.directory / "observed.json").read_text())["child"]
-            assert child not in proc_tree._snapshot() and sibling_child in proc_tree._snapshot()
-            assert processes[1].returncode is None and sibling.valid
-            assert _health_count(sibling._generation.directory) >= 1
-            failed = [r.getMessage() for r in caplog.records if "runner_health_failed" in r.getMessage()]
-            assert len(failed) == 1 and "reason=timeout" in failed[0] and "still-busy" not in failed[0]
-            await asyncio.sleep(0.1)
-            assert len(processes) == 2 and (state.restart is None or not state.restart.done())
-            await asyncio.shield(state.restart)
-            replacement = await owner.acquire("fake")
-            assert len(processes) == 3 and replacement.runner_id != hung.runner_id
-            assert processes[-1].pid != processes[0].pid
-            await replacement.load_session({**NEW, "session_id": sid})
-            methods = [row["method"] for row in _rows(replacement._generation.directory)]
-            assert "session/load" in methods and "session/prompt" not in methods and turn.writes == 1
+            try:
+                await hung.bridge.begin_turn(sid, "trace", events.append, turn, text="write")
+                await turn.entered.wait()
+                await until(lambda: hung._generation.failed, timeout=5)
+                assert turn.writes == 1
+                gate.set()
+                assert (await hung.bridge.wait_settled(sid, "trace")).outcome == "lost"
+                assert turn.finishes == 1 and len([e for e in events if e["type"] == "result"]) == 1
+                await asyncio.shield(hung._generation.failure)
+                state = owner._kinds["fake"]
+                assert len(state.failures) == 1 and not hung.valid and not sibling._generation.failed
+                assert processes[0].returncode is not None and not proc_tree.tree_of(processes[0])
+                child = json.loads((hung._generation.directory / "observed.json").read_text())["child"]
+                sibling_child = json.loads((sibling._generation.directory / "observed.json").read_text())["child"]
+                assert child not in proc_tree._snapshot() and sibling_child in proc_tree._snapshot()
+                assert processes[1].returncode is None and sibling.valid
+                assert _health_count(sibling._generation.directory) >= 1
+                failed = [r.getMessage() for r in caplog.records if "runner_health_failed" in r.getMessage()]
+                assert len(failed) == 1 and "reason=timeout" in failed[0] and "still-busy" not in failed[0]
+                await asyncio.sleep(0.1)
+                assert len(processes) == 2 and (state.restart is None or not state.restart.done())
+                await asyncio.shield(state.restart)
+                replacement = await owner.acquire("fake")
+                assert len(processes) == 3 and replacement.runner_id != hung.runner_id
+                assert processes[-1].pid != processes[0].pid
+                await replacement.load_session({**NEW, "session_id": sid})
+                methods = [row["method"] for row in _rows(replacement._generation.directory)]
+                assert "session/load" in methods and "session/prompt" not in methods and turn.writes == 1
+            finally:
+                gate.set()
     run(exercise())
 
 

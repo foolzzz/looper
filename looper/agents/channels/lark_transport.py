@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -19,6 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from urllib.parse import quote
 from uuid import uuid4
 
 from .. import chat_settings
@@ -28,10 +30,53 @@ from .lark_content import ResourceRef
 logger = logging.getLogger(__name__)
 _CONSUMER_STDERR_LINES = 5
 _CONSUMER_STOP_GRACE_SEC = 5.0
+# Card-press event ids remembered to drop a redelivered press.
+_CARD_EVENTS_KEPT = 1024
 # A message read's first try; the rest of its time goes to the second. Measured through lark-cli: a single read
 # takes 4–5 s (about 1.5 s of it lark-cli's own start and sign-in, the rest the platform's), the batch read of
 # the same message about 3 s; on a long merged forward the platform sometimes gives up after about 5 s.
 READ_FIRST_SECONDS = 7.0
+# One event is one JSON line on lark-cli's stdout. ASSUMPTION: no official figure for the open platform's event or
+# message body size was found (a text message is documented at roughly 150 KB, a rich post or card at roughly
+# 30 KB); JSON escaping can inflate that several times, so the default cap is 4 MiB. A longer line is never
+# buffered whole and never stops the stream: the transport reports it (``OVERSIZED_EVENT``, with the ids read from
+# the line's first bytes) and the channel fetches that message by id. asyncio's own default (64 KiB) is too small:
+# a pasted long text overran it and the resulting ValueError ended the whole consumer. The channel's
+# ``max_event_bytes`` setting changes the cap within these bounds.
+DEFAULT_MAX_EVENT_BYTES = 4 * 1024 * 1024
+MIN_MAX_EVENT_BYTES = 64 * 1024
+MAX_MAX_EVENT_BYTES = 64 * 1024 * 1024
+MAX_EVENT_LINE_BYTES = DEFAULT_MAX_EVENT_BYTES
+OVERSIZED_EVENT = "looper.oversized_event"
+_OVERSIZED_HEAD_BYTES = 4096
+_FIELD = r'"%s"\s*:\s*"([A-Za-z0-9_.\-]{1,128})"'
+_MESSAGE_ID = re.compile((_FIELD % "message_id").encode())
+_CHAT_ID = re.compile((_FIELD % "chat_id").encode())
+_CHAT_TYPE = re.compile((_FIELD % "chat_type").encode())
+_SENDER_ID = re.compile((_FIELD % "sender_id").encode())
+
+
+def event_line_cap(value: Any) -> int:
+    """The configured ``max_event_bytes`` when it is an integer within bounds; otherwise the default, with one
+    warning (a bad value never stops the channel)."""
+    if value is None:
+        return DEFAULT_MAX_EVENT_BYTES
+    if (isinstance(value, int) and not isinstance(value, bool)
+            and MIN_MAX_EVENT_BYTES <= value <= MAX_MAX_EVENT_BYTES):
+        return value
+    logger.warning("ignoring max_event_bytes=%r (an integer from %s to %s); using %s", value,
+                   MIN_MAX_EVENT_BYTES, MAX_MAX_EVENT_BYTES, DEFAULT_MAX_EVENT_BYTES)
+    return DEFAULT_MAX_EVENT_BYTES
+
+
+def _oversized_event(over: "_Oversized", limit: int) -> dict[str, Any]:
+    """What is known about a skipped line, from its bounded prefix only; a field cut by the prefix is unknown."""
+    def field(pattern: re.Pattern[bytes]) -> str:
+        found = pattern.search(over.head)
+        return found.group(1).decode("ascii") if found else ""
+
+    return {"type": OVERSIZED_EVENT, "message_id": field(_MESSAGE_ID), "chat_id": field(_CHAT_ID),
+            "chat_type": field(_CHAT_TYPE), "sender_id": field(_SENDER_ID), "size": over.size, "limit": limit}
 
 
 class LarkTransportKind(str, Enum):
@@ -58,7 +103,9 @@ class LarkTransport(Protocol):
 
 # All protocol writes require explicit wrappers. Forward only reviewed reads/receive state, so a newly added
 # transport write cannot silently bypass the gateway even before it is added to the protocol.
-LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'react'})
+# The card writes of a transport that has cards (``CliTransport``, ``BotTransport``), gated like the text writes.
+LARK_CARD_WRITE_METHODS: frozenset[str] = frozenset({'send_card', 'reply_card', 'update_card'})
+LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'react'}) | LARK_CARD_WRITE_METHODS
 _LARK_READ_ATTRIBUTES = frozenset({'download', 'events', 'names', 'available', 'consumer_started',
                                  'get_message', 'list_messages', 'list_threads', 'list_thread_messages',
                                  'chat_mode'})  # card authorization checks whether the source chat is direct
@@ -199,6 +246,43 @@ class _OffLoopProcess:
         self._pipes.clear()
 
 
+@dataclass(frozen=True)
+class _Oversized:
+    """A line over the bound: its size and its first bytes (enough to name the message)."""
+    size: int
+    head: bytes
+
+
+async def _bounded_lines(reader: asyncio.StreamReader, limit: int) -> AsyncIterator[bytes | _Oversized]:
+    """Yield each newline-terminated line of ``reader``; a line longer than ``limit`` bytes is dropped while it
+    streams in (never held whole) and reported as one ``_Oversized``. The last line may lack its newline."""
+    line = bytearray()
+    skipped = 0
+    head = b""
+    while chunk := await reader.read(65536):
+        while chunk:
+            end = chunk.find(b"\n")
+            piece, chunk = (chunk, b"") if end < 0 else (chunk[:end], chunk[end + 1:])
+            if skipped:
+                skipped += len(piece)
+            else:
+                line += piece
+                if len(line) > limit:
+                    skipped, head = len(line), bytes(line[:_OVERSIZED_HEAD_BYTES])
+                    line.clear()
+            if end >= 0:
+                if skipped:
+                    yield _Oversized(skipped, head)
+                    skipped = 0
+                else:
+                    yield bytes(line)
+                    line.clear()
+    if skipped:
+        yield _Oversized(skipped, head)
+    elif line:
+        yield bytes(line)
+
+
 async def _spawn_consumer(argv: list[str], env: Mapping[str, str]) -> _OffLoopProcess:
     """Start ``lark-cli event consume`` off the loop thread (see ``lark_cli._spawn``)."""
     popen = await lark_cli._spawn(
@@ -242,11 +326,13 @@ class CliTransport:
 
     kind = LarkTransportKind.CLI
 
-    def __init__(self, profile: str = "") -> None:
+    def __init__(self, profile: str = "", *, max_event_bytes: int = DEFAULT_MAX_EVENT_BYTES) -> None:
         self._profile = profile
+        self._max_event_bytes = max_event_bytes
         self.consumer_started = asyncio.Event()
         self._history_chat_types: dict[str, str] = {}
         self.on_thread_activity: Callable[[str, str], Awaitable[None]] | None = None
+        self._card_events_seen: dict[str, None] = {}
 
     async def _history_chat_type(self, chat_id: str) -> str:
         # History omits chat mode. Never infer p2p from a missing mention: that would admit group chatter.
@@ -417,6 +503,43 @@ class CliTransport:
     async def react(self, message_id: str) -> None:
         await lark_cli.run(lark_cli.reaction_command(message_id, profile=self._profile))
 
+    async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None, user_id: str | None = None,
+                        idempotency_key: str | None = None) -> tuple[str | None, str | None]:
+        """Send an interactive card as the bot: the message it became and its chat."""
+        try:
+            argv = lark_cli.send_card_command(card, chat_id=chat_id, user_id=user_id, profile=self._profile,
+                                              idempotency_key=idempotency_key)
+        except ValueError as exc:
+            raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
+        return self._sent_card(await lark_cli.run_json(argv, keep_result=True))
+
+    async def reply_card(self, message_id: str, card: dict[str, Any], *, idempotency_key: str | None = None,
+                         reply_in_thread: bool = False) -> tuple[str | None, str | None]:
+        try:
+            argv = lark_cli.reply_card_command(message_id, card, profile=self._profile,
+                                               idempotency_key=idempotency_key, reply_in_thread=reply_in_thread)
+        except ValueError as exc:
+            raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
+        return self._sent_card(await lark_cli.run_json(argv, keep_result=True))
+
+    @staticmethod
+    def _sent_card(answer: dict[str, Any]) -> tuple[str | None, str | None]:
+        data = answer.get("data") if isinstance(answer.get("data"), dict) else answer
+        chat = data.get("chat_id") if isinstance(data, dict) else None
+        return lark_cli.sent_message_id(answer), str(chat) if chat else None
+
+    async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        """Replace a card the bot sent (everyone in the chat sees the new one)."""
+        await lark_cli.run(lark_cli.update_card_command(message_id, card, profile=self._profile))
+
+    async def chat_mode(self, chat_id: str) -> str | None:
+        """A chat's mode as the platform says it (``p2p``, ``group``, ``topic``)."""
+        info = await lark_cli.run_json([
+            *lark_cli._base(self._profile), "api", "GET", f"/open-apis/im/v1/chats/{quote(chat_id, safe='')}",
+            "--as", "bot"])
+        data = info.get("data")
+        return data.get("chat_mode") if isinstance(data, dict) else None
+
     async def download(self, message_id: str, ref: ResourceRef, part: Path, *, max_bytes: int) -> None:
         answer = await lark_cli.run_json(lark_cli.resource_command(
             message_id, ref.key, ref.kind.value, part.name, profile=self._profile), timeout=30, cwd=part.parent)
@@ -441,6 +564,68 @@ class CliTransport:
     async def aclose(self) -> None:
         self._history_chat_types.clear()
 
+    def _card_press(self, line: str) -> dict[str, Any] | None:
+        """One press as the adapter's ``_card_action`` takes it, or None for a line that is not a press of one of
+        our buttons (not JSON, no ``looper`` value in ``action_value``) or one seen before (by ``event_id``)."""
+        try:
+            raw = json.loads(line)
+            action = raw.get("action_value")
+            value = (json.loads(action) if isinstance(action, str) else action).get("looper")
+        except (ValueError, AttributeError):
+            logger.debug("skipping a card event that is not a press of our buttons")
+            return None
+        if not isinstance(value, str) or not value:
+            return None
+        event_id = raw.get("event_id")
+        if isinstance(event_id, str) and event_id:
+            if event_id in self._card_events_seen:
+                return None
+            self._card_events_seen[event_id] = None
+            while len(self._card_events_seen) > _CARD_EVENTS_KEPT:
+                del self._card_events_seen[next(iter(self._card_events_seen))]
+        return {"type": lark_cli.CARD_EVENT, "event_id": event_id if isinstance(event_id, str) else "",
+                "operator_id": str(raw.get("operator_id") or ""), "chat_id": str(raw.get("chat_id") or ""),
+                "message_id": str(raw.get("message_id") or ""), "value": value}
+
+    async def card_events(self) -> AsyncIterator[dict[str, Any]]:
+        """The presses one card consumer reports, until it ends; the process is stopped whenever this ends."""
+        process = await _spawn_consumer(lark_cli.card_consume_command(self._profile), lark_cli.environment())
+        assert process.stdout is not None and process.stderr is not None
+        stderr_tail: deque[str] = deque(maxlen=_CONSUMER_STDERR_LINES)
+
+        async def _read_stderr() -> None:
+            assert process.stderr is not None
+            async for raw in process.stderr:
+                text = raw.decode("utf-8", errors="replace").strip()
+                if text:
+                    stderr_tail.append(text[:300])
+
+        stderr_task = asyncio.create_task(_read_stderr())
+        stopped = False
+        try:
+            async for raw_line in _bounded_lines(process.stdout, self._max_event_bytes):
+                if isinstance(raw_line, _Oversized):
+                    continue  # a press is small; a line over the cap is not one
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line and (press := self._card_press(line)) is not None:
+                    yield press
+        except (asyncio.CancelledError, GeneratorExit):
+            stopped = True
+            raise
+        finally:
+            await _stop_consumer(process)
+            close_pipes = getattr(process, "close_pipes", None)
+            if close_pipes is not None:
+                close_pipes()
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            if not stopped and stderr_tail:
+                logger.warning("lark card consumer stopped (exit %s); its last output: %s",
+                               process.returncode, " | ".join(stderr_tail))
+
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         """Keep stdin open until cancellation, then let lark-cli end its subscription."""
         self.consumer_started.clear()
@@ -460,8 +645,12 @@ class CliTransport:
         stderr_task = asyncio.create_task(_read_stderr())
         stopped = False
         try:
-            async for raw_line in process.stdout:
+            async for raw_line in _bounded_lines(process.stdout, self._max_event_bytes):
                 read_at = datetime.now(timezone.utc).isoformat() if chat_settings.metrics_enabled() else None
+                if isinstance(raw_line, _Oversized):
+                    # Handed to the channel, which fetches the message by id (or tells the sender); never silent.
+                    yield _oversized_event(raw_line, self._max_event_bytes)
+                    continue
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
@@ -596,6 +785,23 @@ class GatedLarkTransport:
     async def aclose(self) -> None:
         await self.gateway.stop()
         await self.inner.aclose()
+
+    async def send_card(self, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        if not self._enabled():
+            return await self.inner.send_card(card, **kwargs)
+        return await self.gateway.write("send", lambda: self.inner.send_card(card, **kwargs),
+                                        keyed=kwargs.get("idempotency_key") is not None)
+
+    async def reply_card(self, message_id: str, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        if not self._enabled():
+            return await self.inner.reply_card(message_id, card, **kwargs)
+        return await self.gateway.write("reply", lambda: self.inner.reply_card(message_id, card, **kwargs),
+                                        keyed=kwargs.get("idempotency_key") is not None)
+
+    async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        if not self._enabled():
+            return await self.inner.update_card(message_id, card)
+        await self.gateway.edit(message_id, lambda: self.inner.update_card(message_id, card))
 
     async def react(self, message_id: str) -> None:
         if not self._enabled():

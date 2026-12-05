@@ -1,4 +1,7 @@
-"""Absent settings leave lead access off and add nothing to agents' tools or composed prompts."""
+"""An explicit ``leads.enabled`` of false leaves lead access off. A missing row leaves it on.
+
+Static catalogs still omit the leads tool: it is added only when a Manager loads the switch.
+"""
 
 import asyncio
 
@@ -30,7 +33,36 @@ def test_default_agents_have_no_lead_tools_or_prompt_additions(monkeypatch, tmp_
 
 
 @pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
-def test_no_setting_means_cli_disabled_and_api_conflict(monkeypatch, tmp_path, capsys):
+def test_no_setting_means_leads_are_on(monkeypatch, tmp_path, capsys):
+    from looper.db import connection
+
+    monkeypatch.delenv("LOOPER_AGENT_RUN", raising=False)
+
+    async def check():
+        async with fresh_schema() as pool:
+            await connection.ensure_schema(pool)
+            schema = await pool.fetchval("SELECT current_schema()")
+            from urllib.parse import quote
+            url = DSN + ("&" if "?" in DSN else "?") + "search_path=" + quote(schema)
+            assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key = 'leads.enabled'") == 0
+            config = tmp_path / "server.toml"
+            config.write_text(f'[database]\nurl = "{url}"\n')
+            config.chmod(0o600)
+            args = ["leads", "search", "--config", str(config), "--runtime-root", str(tmp_path / "runtime")]
+            assert await asyncio.to_thread(cli.main, args) != 3
+            assert "消息线索没有启用" not in capsys.readouterr().err
+            monkeypatch.setattr(connection, "_pool", pool)
+            async with v1_api(tmp_path / "api", pool) as call:
+                status, answer = await call("leads.settings_get")
+                assert status == 200 and answer["result"]["enabled"] is True
+                status, answer = await call("leads.search")
+                assert not (status == 409 and answer.get("error", {}).get("message") == "message leads are not enabled")
+
+    asyncio.run(check())
+
+
+@pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+def test_explicit_off_is_the_old_disabled_cli_and_api(monkeypatch, tmp_path, capsys):
     from urllib.parse import quote
     from looper.db import connection
 
@@ -39,6 +71,7 @@ def test_no_setting_means_cli_disabled_and_api_conflict(monkeypatch, tmp_path, c
     async def check():
         async with fresh_schema() as pool:
             await connection.ensure_schema(pool)
+            await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'false')")
             schema = await pool.fetchval("SELECT current_schema()")
             url = DSN + ("&" if "?" in DSN else "?") + "search_path=" + quote(schema)
             config = tmp_path / "server.toml"

@@ -81,6 +81,8 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     "looper_memory_propose": INSIDE,  # stores only a seed row in Looper's own database
     "looper_leads_search": INSIDE,  # reads message leads stored by Looper, including full-text search
     "looper_intents_recognize": OPERATOR,
+    # A row in Looper's own reminder table (or an intent's own state); no source changes, nothing leaves Looper.
+    "looper_attention_ack": INSIDE, "looper_attention_undo": INSIDE,
     "looper_session_search": INSIDE,  # reads earlier conversations stored by Looper
     "looper_reminder_list": INSIDE,
     # Reminder writes affect delivery only to the operator's own direct chat.

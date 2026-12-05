@@ -10,6 +10,8 @@
     port = 8767
     public_url = "https://looper.example.com"   # the dashboard's address in chat links
     log_level = "info"                          # debug, info, warning or error
+    # loop_stack_seconds = 1.0                  # an event-loop block this long logs the loop thread's stack
+    # loop_count_seconds = 0.25                 # a block this long is counted; one summary line a minute
 
     [runtimes]
     # Pi and DSH profiles default to their SDK runners. Set "cli" to opt out.
@@ -54,8 +56,10 @@ import os
 import re
 import shlex
 import stat
+import sys
 import tempfile
 import tomllib
+import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -64,6 +68,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .agents.channels import lark_cli
+from .agents.loop_watch import MAX_STACK_SECONDS, MIN_COUNT_SECONDS, LoopWatchConfig
 from .paths import home_runtime_root
 
 FILE = Path("ops") / "server.toml"
@@ -73,6 +78,8 @@ _LEGACY_PREFIX = ("LOOPER_", "LOOPX_")
 LOG_LEVELS = ("debug", "info", "warning", "error")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8767
+MIN_LOOP_SECONDS = MIN_COUNT_SECONDS
+MAX_LOOP_SECONDS = MAX_STACK_SECONDS
 
 
 class OpsConfigError(ValueError):
@@ -123,13 +130,20 @@ class OpsConfig:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     public_url: str = ""
+    allowed_hosts: tuple[str, ...] = ()  # names besides IP addresses, localhost and public_url that may reach a non-loopback bind
+    trusted_proxy: bool = False  # a reverse proxy on this machine sets X-Forwarded-For itself: count its client addresses
     log_level: str = "info"
+    loop_stack_seconds: float = LoopWatchConfig.stack_seconds
+    loop_count_seconds: float = LoopWatchConfig.count_seconds
     pg_dump: str = ""
     backup_command: tuple[str, ...] = ()
     backup_verify_command: tuple[str, ...] = ()
     message_backups: str = "off"  # "daily" dumps source_events once a day; omitted from the file until then
+    # How many daily message backups are kept; db_backup.MESSAGE_KEEP is the same default. Omitted until not 7.
+    messages_keep: int = 7
     operator_notes_root: str = ""
     projects_root: str = ""
+    manager_work_dir: str = ""  # base directory of the Managers' own work directories; "" keeps the process cwd
     pi_runtime: str = "runner"
     dsh_runtime: str = "runner"
     dsh_sdk_worker: str = "off"  # "on": with dsh = "sdk", Worker steps run on the sdk entry (experimental)
@@ -182,10 +196,38 @@ def _public_url(value: Any, where: str) -> str:
     return value.rstrip("/")
 
 
+def _host_names(value: Any, where: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        raise OpsConfigError(f"{where} must be an array of host names, such as [\"mac.local\"]")
+    names = []
+    for name in value:
+        name = name.strip().lower().rstrip(".")
+        if not re.fullmatch(r"[a-z0-9]([a-z0-9._-]*[a-z0-9])?", name) or ".." in name:
+            raise OpsConfigError(f"{where} holds {name!r}, which is not a host name without a port or scheme")
+        names.append(name)
+    return tuple(dict.fromkeys(names))
+
+
+def _true_or_false(value: Any, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise OpsConfigError(f"{where} must be true or false")
+    return value
+
+
 def _log_level(value: Any, where: str) -> str:
     if value not in LOG_LEVELS:
         raise OpsConfigError(f"{where} must be one of {', '.join(LOG_LEVELS)}")
     return value
+
+
+def _loop_seconds(value: Any, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OpsConfigError(f"{where} must be a number of seconds")
+    try:
+        LoopWatchConfig(stack_seconds=value, count_seconds=value)  # the range of one threshold; the pair is checked later
+    except ValueError:
+        raise OpsConfigError(f"{where} must be from {MIN_LOOP_SECONDS} to {MAX_LOOP_SECONDS} seconds") from None
+    return float(value)
 
 
 def _runtime_choice(value: Any, where: str) -> str:
@@ -243,6 +285,12 @@ def _message_backups(value: Any, where: str) -> str:
     return value
 
 
+def _messages_keep(value: Any, where: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 60:
+        raise OpsConfigError(f"{where} must be an integer from 1 to 60")
+    return value
+
+
 def _command(value: Any, where: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not value or not all(isinstance(word, str) and word for word in value):
         raise OpsConfigError(f"{where} must be a non-empty array of non-empty strings, the program first")
@@ -294,6 +342,7 @@ SETTINGS = (
     _Setting("dsh_sdk_worker", "runtimes", "dsh_sdk_worker", _off_or_on),
     _Setting("keeper_mode", "agent_host", "keeper", _keeper_mode),
     _Setting("projects_root", "projects", "root", _absolute_path),
+    _Setting("manager_work_dir", "manager", "work_dir", _absolute_path),
     _Setting("probe_notify_channel", "probe", "notify_channel", _probe_channel),
     _Setting("probe_notify_chat", "probe", "notify_chat", _probe_chat),
     _Setting("probe_after_minutes", "probe", "after_minutes", _probe_after_minutes),
@@ -302,12 +351,17 @@ SETTINGS = (
     _Setting("host", "server", "host", _text, flag="host"),
     _Setting("port", "server", "port", _port, flag="port"),
     _Setting("public_url", "server", "public_url", _public_url, variable="LOOPER_PUBLIC_URL"),
+    _Setting("allowed_hosts", "server", "allowed_hosts", _host_names),
+    _Setting("trusted_proxy", "server", "trusted_proxy", _true_or_false),
     _Setting("log_level", "server", "log_level", _log_level, flag="log_level"),
+    _Setting("loop_stack_seconds", "server", "loop_stack_seconds", _loop_seconds),
+    _Setting("loop_count_seconds", "server", "loop_count_seconds", _loop_seconds),
     _Setting("pg_dump", "backup", "pg_dump", _text, variable="LOOPER_PG_DUMP"),
     _Setting("backup_command", "backup", "command", _command, variable="LOOPER_BACKUP_CMD", from_variable=_split),
     _Setting("backup_verify_command", "backup", "verify_command", _command, variable="LOOPER_BACKUP_VERIFY_CMD",
              legacy_prefix=False, from_variable=_split),
     _Setting("message_backups", "backup", "messages", _message_backups),
+    _Setting("messages_keep", "backup", "messages_keep", _messages_keep),
     _Setting("operator_notes_root", "operator_notes", "root", _absolute_path, variable="LOOPER_OPERATOR_NOTES_ROOT",
              legacy_prefix=False, from_variable=lambda value, where: os.path.expanduser(value.strip())),
 )
@@ -351,6 +405,39 @@ def config_path(flag: str | Path | None, root: Path) -> Path:
 
 def read_file(path: Path, *, required: bool = False) -> dict[str, Any]:
     """The settings ``path`` holds, by ``OpsConfig`` field, checked; {} when there is no file and none is required."""
+    values = _read_file(path, required=required)
+    _refuse_for_older_upgrade_check(path, values)
+    return values
+
+
+def _refuse_for_older_upgrade_check(path: Path, values: dict[str, Any]) -> None:
+    """Make an upgrade driven by v2.15.56/57 refuse, before it stops anything, an exposed install with no password.
+
+    Those releases' ``looper service upgrade`` imports this module in a private ``-I`` child, calls ``read_file`` on
+    the service's ops file from the top level of a ``-c`` script and aborts on ``OpsConfigError``; they know nothing
+    of passwords. Only that script is recognised: its top level defines ``done`` and ``sources``, holds this very
+    path as ``ops_file`` and has no ``runtime_root`` (newer scripts do the exposure check themselves). Every other
+    caller (``looper serve``, ``auth``, ``service status``/``stop``, tests) is unaffected, so the refusal never
+    blocks the fix: ``looper auth set-password`` does not read the ops file this way.
+    """
+    caller = sys._getframe(2).f_globals  # read_file's caller
+    if (caller.get("__name__") != "__main__" or not callable(caller.get("done"))
+            or not isinstance(caller.get("sources"), str) or Path(caller.get("ops_file") or "") != path
+            or "runtime_root" in caller):
+        return
+    from .agents import exposure
+
+    if not (path.parent.name == "ops" and path.name == "server.toml"):
+        return  # a --config outside <root>/ops: the unit's runtime root is unknown here, so the release notes cover it
+    verdict = exposure.preflight(types.SimpleNamespace(host=values.get("host", DEFAULT_HOST),
+                                                       public_url=values.get("public_url", ""),
+                                                       runtime_root=path.parent.parent),
+                                 set_password_command=exposure.OLDER_CLI_SET_PASSWORD_COMMAND)
+    if verdict.kind is exposure.Kind.REFUSE:
+        raise OpsConfigError(verdict.message)
+
+
+def _read_file(path: Path, *, required: bool = False) -> dict[str, Any]:
     try:
         found = os.lstat(path)
     except FileNotFoundError:
@@ -398,6 +485,12 @@ def read_file(path: Path, *, required: bool = False) -> dict[str, Any]:
                 raise OpsConfigError(f"{path}: unknown key {section}.{key}; [{section}] takes "
                                      f"{', '.join(settings)}")
             values[setting.name] = setting.check(value, f"{setting.dotted} in {path}")
+    if "loop_stack_seconds" in values or "loop_count_seconds" in values:
+        try:
+            LoopWatchConfig(values.get("loop_stack_seconds", LoopWatchConfig.stack_seconds),
+                            values.get("loop_count_seconds", LoopWatchConfig.count_seconds))
+        except ValueError:
+            raise OpsConfigError(f"{path}: server.loop_count_seconds must not exceed server.loop_stack_seconds") from None
     if ("probe_notify_channel" in values) != ("probe_notify_chat" in values):
         raise OpsConfigError(f"{path}: probe.notify_channel and probe.notify_chat must be configured together")
     return values
@@ -526,7 +619,15 @@ def render(config: OpsConfig) -> str:
         f"port = {config.port}" if config.port != DEFAULT_PORT else f"# port = {DEFAULT_PORT}",
         f"public_url = {_toml_string(config.public_url)}" if config.public_url
         else '# public_url = "https://looper.example.com"',
+        (f"allowed_hosts = [{', '.join(_toml_string(name) for name in config.allowed_hosts)}]" if config.allowed_hosts
+         else '# allowed_hosts = ["mac.local"]  # more names that may reach a non-loopback host (file only)'),
+        "trusted_proxy = true" if config.trusted_proxy
+        else "# trusted_proxy = true  # a reverse proxy on this machine appends X-Forwarded-For: sign-in limits count its clients (file only)",
         f"log_level = {_toml_string(config.log_level)}" if config.log_level != "info" else '# log_level = "info"',
+        (f"loop_stack_seconds = {config.loop_stack_seconds}"
+         if config.loop_stack_seconds != LoopWatchConfig.stack_seconds else "# loop_stack_seconds = 1.0"),
+        (f"loop_count_seconds = {config.loop_count_seconds}"
+         if config.loop_count_seconds != LoopWatchConfig.count_seconds else "# loop_count_seconds = 0.25"),
         "",
         '# Pi and DSH profiles default to their SDK runners. Set "cli" to opt out. '
         'The setting is read once at startup; restart required.',
@@ -546,11 +647,13 @@ def render(config: OpsConfig) -> str:
          if config.backup_verify_command
          else '# verify_command = ["docker", "exec", "-i", "<container>", "pg_restore", "--list"]'),
         *(['messages = "daily"'] if config.message_backups == "daily" else []),
+        *([f"messages_keep = {config.messages_keep}"] if config.messages_keep != 7 else []),
         "",
         "[operator_notes]",
         f"root = {_toml_string(config.operator_notes_root)}" if config.operator_notes_root
         else '# root = "/absolute/path/to/claude/projects"',
         *(["", "[projects]", f"root = {_toml_string(config.projects_root)}"] if config.projects_root else []),
+        *(["", "[manager]", f"work_dir = {_toml_string(config.manager_work_dir)}"] if config.manager_work_dir else []),
         "",
         "# Check the service every minute and alert through Lark after a sustained failure.",
         "[probe]" if probe_configured else "# [probe]",

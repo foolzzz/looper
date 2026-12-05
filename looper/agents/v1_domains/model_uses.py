@@ -1,11 +1,18 @@
-"""Read the model-use registry. Level is inside: the call reads Looper's own profiles and setting layers only."""
+"""Read the model-use registry and set or clear a use's global profile.
+
+Level is inside for all three: the calls read and write Looper's own profiles and setting layers only."""
 
 from __future__ import annotations
 
 from ..action_levels import ActionLevel
 from ..agent_settings import Layer
+from ..ops import ErrorCode, OpError
 from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _STR, _array, _object
+from ..acp_guards import refuse_client_selection
+from ..model_use_settings import APPLIED, NEEDS_ACKNOWLEDGEMENT, clear_use, operator_only, set_use
+from ..task_manager_runtime import NO_SANDBOX_NOTICE_REASON
 from ..model_uses import REGISTRY, Follows, Group, Incompatibility, Requirement, SideEffect, list_uses
+from .global_settings import PROVIDER_NOTICES
 from .registry import ENGINE_OPTIONS_VIEW
 
 _SUMMARY = "List every place Looper calls a model, the Agent Profile that applies, and why."
@@ -41,6 +48,11 @@ _PROFILE = _object({
     "engine_options": ENGINE_OPTIONS_VIEW,
 }, ["profile_id", "name", "runtime", "model", "effort"], closed=True)
 _PROFILE_OR_NULL = {**_PROFILE, "type": ["object", "null"]}
+_SETTING_WARNING = _object({
+    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
+                                          NO_SANDBOX_NOTICE_REASON]},
+    "message": _STR, "fixes": _array(_STR),
+}, closed=True)
 _REASON = {
     "type": "string",
     "enum": [item.value for item in Incompatibility],
@@ -70,7 +82,40 @@ _USE = _object({
     "problem": _PROBLEM,
     "compatible_profiles": _array(_COMPATIBLE),
     "overrides": _OVERRIDES,
-}, closed=True)
+    "warnings": _array(_SETTING_WARNING),
+}, ["id", "role", "group", "purpose", "layers", "requires", "follows", "side_effects", "no_default", "profile",
+    "layer", "problem", "compatible_profiles", "overrides"], closed=True)
+
+_SET_SUMMARY = "Set the global Agent Profile of one model use, refusing a profile that cannot run it."
+_SET_DESCRIPTION = (
+    _SET_SUMMARY
+    + " It writes the use's role layer, the same write as agent_settings.update_role."
+    + " A use that follows another (manager.background, manager.handoff, consult, gate) has no setting of its own."
+    + " The processor's four uses share one role layer: a profile has to run all of them."
+    + " Refusals are typed in details.reason: unknown_use, follows_other_use, unknown_profile,"
+    + " incompatible_profile (details.reasons are the typed incompatibilities)."
+    + " outbound_check needs the operator."
+    + " A change that would invalidate confirmed subscriptions answers status needs_acknowledgement with"
+    + " affected_subscriptions and writes nothing until acknowledge_invalidation is true."
+    + " Runs already started keep the profile they started with."
+)
+_CLEAR_SUMMARY = "Clear the global Agent Profile of one model use so it inherits again or uses its built-in one."
+_CLEAR_DESCRIPTION = (
+    _CLEAR_SUMMARY
+    + " It removes the use's role-layer choice; a use with no built-in profile (memory_retro) will not run until"
+    + " one is chosen again. The refusals, the operator requirement of outbound_check and the acknowledgement of"
+    + " invalidated subscriptions are those of model_uses.set."
+)
+_USE_ID = {**_STR, "description": "A use id from model_uses.list."}
+_ACK = {**_BOOL, "description": "true to accept that confirmed subscriptions must be confirmed again."}
+_WRITE_RESULT = _object({
+    "use_id": _STR,
+    "status": {"type": "string", "enum": [APPLIED, NEEDS_ACKNOWLEDGEMENT]},
+    "affected_subscriptions": _INT,
+    "use": _USE,
+    **PROVIDER_NOTICES,
+    "warnings": _array(_SETTING_WARNING),
+}, ["use_id", "status", "affected_subscriptions", "use"], closed=True)
 
 RESULTS: dict = {}
 OPERATIONS = (
@@ -79,8 +124,39 @@ OPERATIONS = (
         _object({}, closed=True), _object({"uses": _array(_USE)}, closed=True),
         risk="read", level=ActionLevel.INSIDE,
     ),
+    Operation(
+        "model_uses.set", "POST", "/api/v1/model_uses/set", _SET_SUMMARY, _SET_DESCRIPTION,
+        _object({"use_id": _USE_ID, "profile_id": {**_STR, "description": "The id of a registered Agent Profile."},
+                 "acknowledge_invalidation": _ACK}, ["use_id", "profile_id"], closed=True),
+        _WRITE_RESULT, risk="write", level=ActionLevel.INSIDE,
+    ),
+    Operation(
+        "model_uses.clear", "POST", "/api/v1/model_uses/clear", _CLEAR_SUMMARY, _CLEAR_DESCRIPTION,
+        _object({"use_id": _USE_ID, "acknowledge_invalidation": _ACK}, ["use_id"], closed=True),
+        _WRITE_RESULT, risk="write", level=ActionLevel.INSIDE,
+    ),
 )
 
 
+def _require_operator(operation, arguments, principal) -> None:
+    if (operation.operation_id != "model_uses.list" and operator_only(arguments["use_id"])
+            and principal.kind != "operator"):
+        raise OpError(ErrorCode.FORBIDDEN, f"{arguments['use_id']} settings require operator identity",
+                      details={"reason": "operator_only"})
+
+
+async def impact(server, operation, arguments, principal, headers):
+    _require_operator(operation, arguments, principal)
+    return None
+
+
 async def run(server, operation, arguments, principal, headers):
-    return await list_uses()
+    if operation.operation_id == "model_uses.list":
+        return await list_uses()
+    _require_operator(operation, arguments, principal)
+    if operation.operation_id == "model_uses.set":
+        await refuse_client_selection(principal, operation.operation_id, profile_id=arguments["profile_id"])
+        return await set_use(arguments["use_id"], arguments["profile_id"], principal=principal.key,
+                             acknowledge=arguments.get("acknowledge_invalidation", False))
+    return await clear_use(arguments["use_id"], principal=principal.key,
+                           acknowledge=arguments.get("acknowledge_invalidation", False))
