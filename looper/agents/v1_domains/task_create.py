@@ -1,6 +1,6 @@
 """Full dashboard task creation through the shared task core; no Manager Tool changes."""
 
-from contextlib import nullcontext
+import logging
 
 from ...db import agent_setting_layers, tasks, workflows as db_workflows
 from .. import projects, workflows, task_conversations_settings, task_manager_settings
@@ -12,6 +12,8 @@ from ..ops.config import answered
 from ..profile_registry import selection_lock
 from ..project_execution import (ADVISOR_BUDGETS, ADVISOR_COUNTS, FIELDS, ROOM_LIMITS, SUBAGENT_FIELDS,
                                  SUBAGENT_BUDGETS, SUBAGENT_COUNTS, ProjectExecution, format_usd)
+
+logger = logging.getLogger(__name__)
 
 WORKSPACE_MODE = {"type": "string", "enum": ["in_place", "worktree"]}
 WORKSPACE_WARNING = _object({
@@ -224,12 +226,28 @@ async def run(server, operation, arguments, principal, headers):
         if not task_conversations_settings.enabled():
             raise OpError(ErrorCode.CONFLICT, "work mode is off (tasks.conversations.enabled)")
         profile_id = arguments.get("task_manager_profile_id")
-        # Decided and stored under the registry lock a runtime move of the profile takes (see ``selection_lock``).
-        async with selection_lock() if profile_id else nullcontext():
+        if profile_id:
+            # An early refusal, before anything is created; the decision that counts is made again under the lock.
             await task_manager_settings.validate_task_manager_profile(profile_id)
-            result = await answered(projects.create_task_core(
-                arguments, draft=True, profiles={"task_manager": profile_id} if profile_id else {},
-                task_fields={"manager_id": "manager", "client_id": principal.client_id}))
+        result = await answered(projects.create_task_core(
+            arguments, draft=True, task_fields={"manager_id": "manager", "client_id": principal.client_id}))
+        if profile_id:
+            try:
+                # Only the re-read and the write run under the registry lock a runtime move of the profile takes
+                # (see ``selection_lock``), on the connection that holds it: the draft's creation (a workspace, a
+                # project row) must not hold it, and a second pool connection must not be waited for while holding it.
+                async with selection_lock() as locked:
+                    await task_manager_settings.validate_task_manager_profile(profile_id, pool=locked)
+                    await agent_setting_layers.set_task_layer(
+                        result["task_id"], profiles={"task_manager": profile_id}, pool=locked)
+            except Exception:
+                # The profile stopped being fit between the early check and the lock: no draft is left behind.
+                try:
+                    await answered(server._delete_task(result["task_id"]))
+                except Exception:
+                    logger.warning("task %s: could not remove the draft whose profile choice was refused",
+                                   result["task_id"], exc_info=True)
+                raise
         view = await task_manager_settings.task_manager_profile_get(await tasks.get_task(result["task_id"]))
         return {**{key: result[key] for key in ("task_id", "status", "created_at", "project_id", "workspace")},
                 "task_manager_profile": view}

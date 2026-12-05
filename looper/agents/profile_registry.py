@@ -929,20 +929,23 @@ async def check_plugin_room(profile_id: str | None, room_on: bool, *, pool: Any 
 
 
 @asynccontextmanager
-async def selection_lock() -> AsyncIterator[None]:
+async def selection_lock() -> AsyncIterator[Any]:
     """Hold the registry lock that profile edits and configuration imports take, until the block ends.
 
     A write that selects a profile for the task Manager decides on the profile's runtime and then stores the choice;
     an edit decides on the roles that select the profile and then moves its runtime. Run in one block under this lock,
     either the edit commits first (the selection sees the new runtime) or the selection commits first (the edit sees
-    the role), so both decisions are made on the other's committed state. Nothing awaited inside needs the
-    connection that holds the lock; it is released when the block ends, after the choice is stored.
+    the role), so both decisions are made on the other's committed state.
+
+    The block yields the connection that holds the lock, in its transaction: every read and write inside it runs on
+    that connection (``pool=conn``) and commits when the block ends. A block that borrowed a second pool connection
+    while holding the lock could never get one once enough requests waiting for the lock hold the rest of the pool.
     """
     from ..db.connection import transaction
 
     async with transaction() as conn:
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('looper.profile_fallbacks'))")
-        yield
+        yield conn
 
 
 async def _selected_roles(profile_id: str, conn: Any = None, *, role_definitions: bool = False) -> list[str]:
