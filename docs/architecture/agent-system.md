@@ -8254,8 +8254,9 @@ collector task or metadata is created and no user CLI runs. Existing sources run
   preview lists the limits: pushed outputs, processor run outputs, older upgrade
   backups (count and earliest date), and the external lark-chat archive/collector
   files remain. Schema-change backups now exclude `source_events` rows. When
-  enabled, daily message backups keep the newest 7 copies and older copies age
-  out through rotation; when disabled, no new message backup is created.
+  enabled, daily message backups keep only the newest copies, up to the
+  `messages_keep` number (7 by default), and older copies age out through
+  rotation; when disabled, no new message backup is created.
   Upgrade backups are inventoried without returning their paths.
 - **Import report** (`looper msgflow import [--per-file]`): per file, messages
   read, distinct ids, new, already stored or repeated, skipped, skipped by deletion,
@@ -8279,10 +8280,19 @@ collector task or metadata is created and no user CLI runs. Existing sources run
 - **Backups:** a schema-change `pg_dump` keeps the `source_events` schema and
   leaves out its rows. `[backup] messages = "daily"` (off unless the ops file
   says so; no environment variable) writes `looper-<database>-<stamp>.messages.dump`
-  in the same `backups/` directory at most once a day and keeps the newest 7.
-  That suffix cannot match a schema-change dump (`looper-<database>-<stamp>.dump`),
-  so each rotation deletes only its own files. Stopping the service terminates
-  the daily `pg_dump`, kills it if it is still running, and reaps it.
+  in the same `backups/` directory at most once a day and keeps the newest
+  `[backup] messages_keep` copies (an integer from 1 to 60, default 7; file
+  only). Each copy is a `pg_dump` of `source_events`, so the disk cost grows
+  with the message history: up to `messages_keep` times the size of one daily
+  dump. That suffix cannot match a schema-change dump
+  (`looper-<database>-<stamp>.dump`), so each rotation deletes only its own
+  files. To purge, lower `messages_keep` and let the next daily run rotate the
+  excess out, or delete old `*.messages.dump` files from `backups/` directly;
+  schema-change `*.dump` files are the migration recovery point and are rotated
+  by their own retention. The backups directory is owner-only: when it already
+  exists with group or other permissions, Looper tightens it to mode 0700
+  before writing and logs that once. Stopping the service terminates the daily
+  `pg_dump`, kills it if it is still running, and reaps it.
 - **Collection** (`message_collect.py`, migration `message_collection`, order
   1950) is opt-in. Its own default ten-minute cron has a persistent fire slot
   and generation, independent of the bridge rule. Each source runs in a background
@@ -9401,9 +9411,34 @@ when the channel has one.
 
 - **Where.** The bot-token Lark channel (`lark_bot`: card JSON 2.0, its
   presses as `card.action.trigger` events on its long connection, answered in
-  the frame's acknowledgement within 2.8 s) and Telegram (an inline keyboard,
-  callback queries). The lark-cli channel and the web chat show the text and
-  are answered by typing.
+  the frame's acknowledgement within 2.8 s), the lark-cli channel (`lark`, below)
+  and Telegram (an inline keyboard, callback queries). The web chat shows the
+  text and is answered by typing.
+- **On the lark-cli channel** cards are sent, replied and updated through
+  lark-cli as the bot (`im +messages-send` / `+messages-reply` with
+  `--msg-type interactive`, `im messages patch`), each through the outbound
+  gateway like a text write (`GatedLarkTransport`, `CardWrites`). While the
+  switch is on the channel adapter runs a second lark-cli consumer for
+  `card.action.trigger` as a task of its own beside the message consumer
+  (lark-cli subscribes to one event per process): the adapter's own supervisor
+  reads the switch every 10 s, stops the consumer when it goes off and starts it
+  again after it died (the pause doubles up to 5 min; the failure is logged), and
+  hands each press, at most 8 at a time, to `_card_action`; the transport maps a
+  press line, dropping a repeated `event_id` and any press whose `action_value`
+  carries no `looper` value. The message stream (`CliTransport.events`) is the
+  plain generator it always was: no queue, no pre-read, no switch read. With the
+  switch off there is no second process and no card. lark-cli acknowledges the callback itself, with no toast
+  or card in its answer, so the checks and the claim are those of `lark_bot`
+  but the answer is a card update: the card is patched to its result, or to a
+  "working" card first when the action outlasts the 2.5 s answer window, and
+  only when the press itself reported that every check passed
+  (`card_actions.press`'s `authorized` event, never inferred from timing); a
+  press that is refused, cannot be checked in time or is cancelled changes
+  nothing, its refusal text can only be logged, and an action that ends without
+  a card puts the card back as it was sent. A result over the platform's 30 KB
+  limit is cut to fit. Operator setup: the app's Callback
+  Configuration must have `card.action.trigger` enabled over the long
+  connection (no URL); lark-cli starts without it and then receives no press, silently: after enabling it, check with one real press.
 - **The table** (`card_actions`; migration `card_actions`): one row per card,
   keyed by the opaque token that is all a button carries (`<token>:<choice>`),
   with its `kind` (`confirmation`, `gate`, `intent`, `ledger`), `subject`, the `digest` of the
@@ -10736,9 +10771,11 @@ another file. The keys are `[database] url`, `[server]` `host`, `port`,
 `public_url`, `allowed_hosts` (file only; more Host names that may reach a non-loopback bind), `trusted_proxy` (file only, default false; true when a reverse proxy on this machine appends `X-Forwarded-For`, so sign-in limits count its clients), `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
 `pg_dump`, `command` (an argv array; `{dbname}` and `{user}` are filled
 in), `verify_command` (an argv array that lists the dump read on stdin like
-`pg_restore --list`) and `messages` (`"off"` by default, omitted from the file;
-`"daily"` dumps `source_events` once a day into the same backups directory and
-keeps 7 copies; file only), `[operator_notes] root` (an absolute path),
+`pg_restore --list`), `messages` (`"off"` by default, omitted from the file;
+`"daily"` dumps `source_events` once a day into the same backups directory;
+file only) and `messages_keep` (an integer from 1 to 60, default 7, how many
+daily message backups rotation keeps; omitted from the file at the default;
+file only), `[operator_notes] root` (an absolute path),
 `[projects] root` (an absolute parent directory for new projects; file only,
 unset by default), `[manager] work_dir` (an absolute base directory for the
 Managers' own work directories; file only, unset by default; see
