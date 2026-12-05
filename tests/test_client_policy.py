@@ -241,6 +241,14 @@ def test_an_own_task_write_runs_only_on_a_task_this_client_created(stored, opera
     *(("task_create", {"requirement": "r", "project": "Example", name: value}, True)
       for name, value in (("start", True), ("workflow", "w"), ("base", "main"), ("workspace_mode", "worktree"),
                           ("goal_id", "g"))),
+    # start=false is the default for a client-created task: accepted as a no-op, but only the typed boolean False
+    ("task_create", {"requirement": "r", "title": "t", "project": "Example", "start": False}, False),
+    ("task_create", {"requirement": "r", "project": "Example", "start": False}, False),
+    ("task_create", {"requirement": "r", "project": "Example", "start": "false"}, True),  # no string matching
+    ("task_create", {"requirement": "r", "project": "Example", "start": 0}, True),  # 0 is not the boolean False
+    ("task_create", {"requirement": "r", "project": "Example", "start": None}, True),
+    # the no-op does not loosen any other field
+    ("task_create", {"requirement": "r", "project": "Example", "start": False, "work_dir": "/w"}, True),
     ("tasks.create", {"requirement": "r", "project_id": "p1"}, False),
     ("tasks.create", {"requirement": "r", "project_id": "p2"}, True),
     ("tasks.create", {"requirement": "r"}, True),
@@ -255,3 +263,19 @@ def test_an_own_task_write_runs_only_on_a_task_this_client_created(stored, opera
 ])
 def test_an_allowlisted_write_carries_only_its_own_arguments(stored, operation_id, arguments, refused):
     assert _refusal(operation_id, arguments) == (MESSAGE if refused else None)
+
+
+def test_task_creation_normalizes_start_false_but_keeps_start_true_refused(stored):
+    # A client-created task is never started, so start=false is the same as omitting start: both pass and the
+    # task stays ready. start=true stays refused today (only an operator's own direct turn creates and starts in
+    # one call); any non-boolean value is refused too, and the caller's arguments are never mutated.
+    base = {"requirement": "r", "title": "t", "project": "Example"}
+    assert _refusal("task_create", dict(base)) is None
+    with_start_false = {**base, "start": False}
+    assert _refusal("task_create", with_start_false) is None
+    assert with_start_false["start"] is False  # normalization must not rewrite the caller's body
+    assert _refusal("task_create", {**base, "start": True}) == MESSAGE
+    for value in ("false", 0, 1, None):
+        assert _refusal("task_create", {**base, "start": value}) == MESSAGE, value
+    # an unrelated field alongside the no-op is still refused
+    assert _refusal("task_create", {**base, "start": False, "work_dir": "/w"}) == MESSAGE
