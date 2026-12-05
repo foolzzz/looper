@@ -167,6 +167,44 @@ def test_at_the_default_cap_a_reserved_run_sends_the_next_run_whole_to_hosted() 
     assert _runners(matrix) == [PHY] * route.PER_RUN and {e["total"] for e in matrix["include"]} == {route.PER_RUN}
 
 
+def _done_pool_shards(conclusion: str = "success", runner: str = PHY) -> list[dict]:
+    return [_shard("completed", runner, conclusion, minutes_ago=20, ran_minutes=15) for _ in range(route.PER_RUN)]
+
+
+def _review_job(status: str = "in_progress") -> dict:
+    return {"name": "Review tests", "status": status, "labels": [PHY], "created_at": _iso(10), "started_at": _iso(9.9)}
+
+
+def test_a_summary_job_due_on_the_pool_holds_one_slot_until_it_exists() -> None:
+    # The summary job is created only after the hosted prerequisites finish; until then the run reserves one pod.
+    routed = _route_job("completed", finished_minutes_ago=25)
+    waiting = {7: [routed] + _done_pool_shards()}
+    assert route.pool_state(Pool([], runs=waiting), "o/r", NOW)[:2] == (0, 1)
+    # With two review pods in flight the cap of 6 has 6 - 2 - 1 = 3 left: the next run goes hosted, whole.
+    reviews = {8: [_review_job(), _review_job()]}
+    matrix, reason = _decide(fetch=Pool([], runs={**waiting, **reviews}))
+    assert _runners(matrix) == [HOSTED] * 8 and "reserved 1" in reason
+    assert _runners(_decide(fetch=Pool([], runs=reviews))[0]) == [PHY] * route.PER_RUN  # control: no waiting summary
+    # Once created and queued, the summary job counts as in flight through its label, not twice.
+    summary = {"name": route.SUMMARY_JOB, "status": "queued", "labels": [PHY], "created_at": _iso(1), "started_at": _iso(1)}
+    assert route.pool_state(Pool([], runs={7: [routed, *_done_pool_shards(), summary]}), "o/r", NOW)[:2] == (1, 0)
+
+
+def test_no_summary_slot_when_the_summary_job_will_not_run_on_the_pool() -> None:
+    routed = _route_job("completed", finished_minutes_ago=25)
+    for jobs in (_done_pool_shards(conclusion="failure"), _done_pool_shards(runner=HOSTED),
+                 _done_pool_shards()[:-1] + [_shard("in_progress", minutes_ago=20)]):
+        assert route.pool_state(Pool([], runs={7: [routed] + jobs}), "o/r", NOW)[1] == 0
+    # The run that is routing never reserves against itself, and a finished run reserves nothing.
+    assert route.pool_state(Pool([], runs={7: [routed] + _done_pool_shards()}), "o/r", NOW, own_run="7")[1] == 0
+
+    def finished(path: str) -> dict:
+        if path.endswith("/jobs?per_page=100&filter=latest"):
+            return {"jobs": [routed] + _done_pool_shards()}
+        return {"workflow_runs": [{"id": 7, "status": "completed"}]}
+    assert route.pool_state(finished, "o/r", NOW)[1] == 0
+
+
 def test_reservations_end_when_shards_exist_or_after_the_reserve_window() -> None:
     # The arithmetic below is written for a cap of 8 (two runs of four), passed explicitly; the default is 6.
     routed = _route_job("completed", finished_minutes_ago=1)
