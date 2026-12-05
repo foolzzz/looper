@@ -52,7 +52,7 @@ def test_failed_apply_rolls_back_and_keeps_the_staged_upload(tmp_path, monkeypat
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("owner", [CLIENT_TOKEN, TOKEN])
+@pytest.mark.parametrize("owner", [TOKEN])  # an API client reaches no configuration import
 def test_streamed_import_owner_confirmation_and_scheduler_reload(tmp_path, monkeypatch, clients, owner):
     monkeypatch.setattr(api_clients, "find", AsyncMock(side_effect=lambda token, **kw: (
         CLIENT if token == CLIENT_TOKEN else {**CLIENT, "id": "client-other"} if token == OTHER else None)))
@@ -71,10 +71,10 @@ def test_streamed_import_owner_confirmation_and_scheduler_reload(tmp_path, monke
             path = tmp_path / config_imports.DIRNAME / f"{import_id}.json"
             assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Transferred'") == 0
             assert scheduler_settings.min_interval_seconds(gated=False) == 300
-            for other in (OTHER, TOKEN if owner == CLIENT_TOKEN else CLIENT_TOKEN):
+            for other in (OTHER, CLIENT_TOKEN):
                 for action in ("config/import_apply", "config/import_cancel"):
                     status, refused = await request(server, other, action, {"import_id": import_id})
-                    assert status == 404 and refused["error"]["code"] == "not_found"
+                    assert status == 403 and refused["error"]["code"] == "forbidden"
                     assert path.exists()
             status, applied = await request(server, owner, "config/import_apply", {"import_id": import_id})
             if owner == CLIENT_TOKEN:

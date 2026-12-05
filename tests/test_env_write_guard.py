@@ -66,9 +66,10 @@ SQL = re.compile(r"(INSERT\s+INTO|UPDATE)\s+(agent_setting_layers|llm_providers|
 API_CASES = frozenset({
     "agent_settings.update_system", "agent_settings.update_role", "project_agent_settings.update",
     "project_agent_settings.update_role", "settings.set", "providers.register", "providers.update",
-    "config.import_preview", "config.import_upload", "config.import_apply",
 })
-API_OPERATOR_ONLY = frozenset({"provider_accounts.create", "provider_accounts.update"})
+# A client token is refused before any of these runs (tests/test_client_secret_scope.py).
+API_OPERATOR_ONLY = frozenset({"provider_accounts.create", "provider_accounts.update",
+                               "config.import_preview", "config.import_upload", "config.import_apply"})
 API_OTHER = {
     # The tool's other actions share its schema and write neither.
     **{f"settings.{action}": "writes no layer env" for action in (

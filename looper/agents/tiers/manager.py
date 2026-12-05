@@ -225,6 +225,16 @@ def scope_contract(definition: ManagerDefinition, *, has_templates: bool = False
     return "\n".join(text for _, text in parts)
 
 
+def client_scope_contract(definition: ManagerDefinition, *, has_templates: bool = False) -> str:
+    """A scenario Manager's task scope (and, with templates, how to use them) in a session with an API client: its
+    tools are the client contract's, so the tool scope is not restated."""
+    parts = [SCOPE_HEADING, SCOPE_TASKS[definition.task_scope]]
+    if has_templates:
+        only = TEMPLATES_ONLY_SENTENCE if definition.task_policy is TaskPolicy.TEMPLATES_ONLY else ""
+        parts.append("\n" + TEMPLATES_CONTRACT.format(only=only))
+    return "\n".join(parts)
+
+
 def default_definition() -> ManagerDefinition:
     return ManagerDefinition(id=DEFAULT_MANAGER_ID, name="Manager", description="", system_prompt=None,
                              profile_id=None, tools=ManagerTools.ALL, task_scope=TaskScope.ALL,
@@ -2140,8 +2150,7 @@ class ManagerAgent:
         if agent_settings.profile_error:  # answered as an error; never another profile
             raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
         scope = self._session_now().scope
-        restricted = (scope.mode is LaunchMode.PLATFORM_TOOLS if scope is not None
-                      else self.agent_id == DEFAULT_MANAGER_ID and not session_routing.full_capability(self._session_now().route))
+        restricted = self._launches_restricted()
         if not restricted:
             await token.step("templates", self._read_templates())
         library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
@@ -2933,6 +2942,17 @@ class ManagerAgent:
             raise RuntimeError(settings.error or settings.profile_error)
         return {"run_cap": settings.max_budget_usd, "task_cap": None, "task_spent": 0}
 
+    def _launches_restricted(self) -> bool:
+        """Whether the turn's process launches with Looper's platform tools only (no built-in tools, empty library,
+        no catalog servers): a scoped session by its scope's mode; otherwise the default Manager's non-operator
+        sessions, and an API client's session of any Manager (the client allowlist is its policy)."""
+        session = self._session_now()
+        if session.scope is not None:
+            return session.scope.mode is LaunchMode.PLATFORM_TOOLS
+        if session_visibility.for_session(session.route, manager_id=self.agent_id) is session_visibility.CLIENT_ALLOWLIST:
+            return True
+        return self.agent_id == DEFAULT_MANAGER_ID and not session_routing.full_capability(session.route)
+
     def _research_sources(self, tools: list[dict[str, Any]], launch: Launch) -> ResearchSources | None:
         """Where a turn with ``tools`` and ``launch`` may look things up (Settings → Chat, research order): the
         default Manager's only, from its own tools, library and runtime; None when the setting is off."""
@@ -2943,6 +2963,16 @@ class ManagerAgent:
     def _composed_prompt(self, agent_settings: AgentSettings) -> SystemPrompt:
         """The Manager's harness, its role prompt, then how to use Looper's tools (no project, no task)."""
         policy = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)
+        if policy is session_visibility.CLIENT_ALLOWLIST and self.agent_id != DEFAULT_MANAGER_ID:
+            # A scenario Manager's session with an API client: its persona (the definition's system prompt) and its
+            # task scope stay; its tools are those of the client's contract that it has, and no operator layer.
+            contract = session_visibility.CLIENT_CONTRACT + "\n" + client_scope_contract(
+                self._definition, has_templates=self._has_templates)
+            return build_system_prompt(
+                harness=Harness("", Layer.BUILTIN), role_id=self.agent_id, role=self._system_prompt, recommended=False,
+                contract_name="CLIENT_SESSION_CONTRACT+SCOPE_CONTRACT" + (
+                    "+STABLE_CONTEXT_CONTRACT" if self._stable_context else ""),
+                contract=contract + ("\n" + state_view.STABLE_CONTEXT_CONTRACT if self._stable_context else ""))
         if policy is session_visibility.CLIENT_ALLOWLIST:
             # An API client's session: its own contract and nothing of the operator's layers (harness, profile
             # prompt, role prompt) or of the optional contracts (leads, vault, memory, recognition, research order,

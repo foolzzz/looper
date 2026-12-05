@@ -49,7 +49,7 @@ from ..message import (
     manager_address,
     planner_address,
 )
-from .. import acceptance_result
+from .. import acceptance_result, task_containers
 from ..task_notice import Notice, NotifyTarget, ends_task, notice_text, notify_channel
 from .planner import PlannerAgent, closing_note
 
@@ -942,6 +942,7 @@ class TaskRouter:
                 return claimed
             task, ended, fail_kind = claimed
             self._tasks[task_id] = task
+            task_containers.on_task_restarted(task_id)  # queued for the container steward; never waits for Docker
 
             # The Planner plans the request, unless it carries on with the plan (``restart``) of a task that ran before
             # and ended as ``ended`` says.
@@ -1039,6 +1040,8 @@ class TaskRouter:
 
     async def _task_ended(self, task_id: str, status: str) -> None:
         from .. import cost_guard
+
+        task_containers.on_task_ended(task_id, status)  # queued for the container steward; never waits for Docker
 
         await self._stop_step("release_queued", task_id, cost_guard.release_queued(task_id))
         if self._on_task_end is None:
