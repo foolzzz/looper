@@ -144,3 +144,30 @@ def test_a_server_without_a_degraded_state_routes_normally(tmp_path) -> None:
             await server.stop()
 
     asyncio.run(run())
+
+
+def test_recovery_registers_the_channels_catch_up_checks(tmp_path) -> None:
+    """A degraded start has no channels yet; after recovery, a dropped Lark catch-up window is a Needs-you item
+    exactly as after a normal start."""
+    from looper.agents import attention
+
+    dropped = {"id": "lark_catchup:lark:oc_chat::1:dropped:stale", "label": "Lark catch-up dropped",
+               "status": "fail", "detail": "oc_chat: window; dropped", "fix": "Check the chat."}
+
+    async def run() -> None:
+        server = await _server(tmp_path, degraded=DatabaseDegraded(
+            since=datetime(2030, 1, 1, tzinfo=timezone.utc)))
+        try:
+            assert await attention._catchup_items() == []
+            server.attach_services(
+                drain=SimpleNamespace(), web_adapter=SimpleNamespace(), task_router=SimpleNamespace(),
+                supervisor=SimpleNamespace(), channels=SimpleNamespace(catchup_checks=lambda: [dropped]))
+            items = await attention._catchup_items()
+            assert [item["key"] for item in items] == [dropped["id"]]
+            assert items[0]["facts"]["state"] == "dropped"
+        finally:
+            await server.stop()
+        # The stopped server clears its own registration.
+        assert await attention._catchup_items() == []
+
+    asyncio.run(run())

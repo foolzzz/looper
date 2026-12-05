@@ -411,6 +411,11 @@ class AgentHTTPServer:
         self._ops_config = ops_config
         self._channels = channels
         self._startup_steps = startup_steps
+        if self.listening:
+            # The degraded start registered the status checks before any channel existed, so the Lark catch-up
+            # windows a recovery's channels report (dropped ones are a Needs-you item) are registered here.
+            attention.use_status_checks(self._checks_now, owner=self._checks_now,
+                                        catchup=getattr(channels, "catchup_checks", None))
         self._degraded = None
 
     async def start(self) -> None:
