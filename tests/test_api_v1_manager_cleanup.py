@@ -444,7 +444,7 @@ def test_queued_outbound_reply_blocks_cleanup_until_settled(tmp_path, channel):
             assert bus.pending_count(TARGET) == 0
             assert bus.pending_count(reply.target.agent_id) == 1
             assert fleet.cleanup_blockers(TARGET)
-            bus.settle(reply.message_id)
+            await bus.settle(reply.message_id)
             assert not fleet.cleanup_blockers(TARGET)
         finally:
             await bus.shutdown()
@@ -468,7 +468,7 @@ def test_inflight_outbound_reply_blocks_cleanup_after_channel_dequeues_it(tmp_pa
             assert bus.pending_count(TARGET) == 0
             assert reply in bus.journal.undelivered()
             assert fleet.cleanup_blockers(TARGET)
-            bus.settle(reply.message_id)
+            await bus.settle(reply.message_id)
             assert not fleet.cleanup_blockers(TARGET)
         finally:
             await subscriber.aclose()

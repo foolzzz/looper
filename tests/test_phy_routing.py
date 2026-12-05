@@ -6,6 +6,7 @@ import datetime as dt
 import importlib.util
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -467,30 +468,29 @@ def step_env(job: dict, name: str) -> dict:
     return next(step for step in job["steps"] if step.get("name") == name)["env"]
 
 
-def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init_script() -> None:
+def test_every_pool_shard_puts_the_database_on_tmpfs_with_its_settings_in_an_init_script() -> None:
     job = _workflow()["jobs"]["agent-system"]
     options = job["services"]["postgres"]["options"]
     cap = "--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g"
-    disk_cap = "--memory 13g --memory-swap 13g"
-    # The tmpfs option and the memory limit are one matrix expression: only a pool shard gets them. The tmpfs is
-    # smaller than the memory limit, so a full tmpfs ends as ENOSPC in the database, never as a kernel OOM kill.
-    # Pool shard 4 keeps the memory limit but its data directory is on disk: its data outgrew the tmpfs.
-    assert f"${{{{ matrix.runner == 'phy-looper' && (matrix.shard == 4 && '{disk_cap}' || '{cap}') || '' }}}}" in options
-    assert options.count("tmpfs") == 1 and options.count("--memory ") == 2  # one tmpfs; the limit in both branches
+    # The tmpfs option and the memory limit are one matrix expression: every pool shard gets the identical options,
+    # and no hosted shard gets them. The tmpfs is smaller than the memory limit, so a full tmpfs ends as ENOSPC in
+    # the database, never as a kernel OOM kill. No per-shard disk exception remains.
+    assert f"${{{{ matrix.runner == 'phy-looper' && '{cap}' || '' }}}}" in options
+    assert options.count("tmpfs") == 1 and options.count("--memory ") == 1
     assert int(re.search(r"size=(\d+)g", cap).group(1)) < int(re.search(r"--memory (\d+)g", cap).group(1))
+    assert "POOL_DISK_SHARD" not in yaml.safe_dump(job)
     script = next(step for step in job["steps"] if step.get("name") == "Increase PostgreSQL lock capacity")["run"]
-    guard = script.index('if [ "$RUNNER_LABEL" = phy-looper ] && [ "$POOL_DISK_SHARD" != true ]; then')
-    assert step_env(job, "Increase PostgreSQL lock capacity")["POOL_DISK_SHARD"] == "${{ matrix.runner == 'phy-looper' && matrix.shard == 4 }}"
+    assert "POOL_DISK_SHARD" not in script and "df -hT" not in script
+    guard = script.index('if [ "$RUNNER_LABEL" = phy-looper ]; then')
     other = script.index("\nelse\n", guard)
     for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'", "max_connections = 400"):
         assert script[guard:other].count(setting) == 1 and guard < script.index(setting) < other, setting
     assert guard < script.index('"max_locks_per_transaction = 1024"') < other  # in the init script, not only ALTER SYSTEM
     assert "docker-entrypoint-initdb.d" in script[guard:other] and "ALTER SYSTEM" not in script[guard:other]
-    # Hosted keeps the old way; pool shard 4 (data on disk, survives the restart) sets the pool settings with ALTER SYSTEM.
+    # Hosted keeps the old ALTER SYSTEM way; the pool branch no longer carries any ALTER SYSTEM setting.
     assert other < script.index("ALTER SYSTEM SET max_locks_per_transaction = 1024")
-    disk = script[other:script.index("docker restart")]
-    for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'", "shared_buffers = '512MB'", "max_connections = 400"):
-        assert disk.count(f'"{setting}"') == 1, setting
+    hosted = script[other:script.index("docker restart")]
+    assert "docker-entrypoint-initdb.d" not in hosted
     # The restart empties the tmpfs, so the wait is over TCP for the final server, then the setting is asserted.
     assert script.index("docker-entrypoint-initdb.d") < script.index("docker restart") < script.index("-h 127.0.0.1")
     assert "SHOW max_locks_per_transaction" in script and '" = 1024' in script
@@ -498,25 +498,63 @@ def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init
 
 MEMORY_STAT_LINE = (
     'echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) '
-    'shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) '
+    'shmem=$(cg_field "$2" memory.stat shmem) file_mapped=$(cg_field "$2" memory.stat file_mapped) '
+    'file_dirty=$(cg_field "$2" memory.stat file_dirty) '
     'file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) '
     'max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) '
     'oom_kill=$(cg_field "$2" memory.events oom_kill)"'
 )
 
 
-def test_the_memory_report_prints_a_memory_stat_breakdown_for_both_cgroups() -> None:
+def _memory_report_run() -> str:
     job = _workflow()["jobs"]["agent-system"]
     step = next(step for step in job["steps"] if step.get("name") == "Report the pool shard's memory use")
-    assert "always()" in step["if"]  # the report runs after a failure too
-    run = step["run"]
+    return step["run"]
+
+
+def _mem_stat_snippet(run: str) -> str:
+    # The body of the single-quoted MEM_STAT string; the YAML block scalar strips the step's indentation, so both
+    # the opening line and the line that is only the closing quote start at column 0.
+    match = re.search(r"MEM_STAT='\n(?P<body>.*?)\n'$", run, re.DOTALL | re.MULTILINE)
+    assert match, "the MEM_STAT snippet must stay a single-quoted POSIX sh block"
+    return match.group("body")
+
+
+def test_the_memory_report_prints_a_memory_stat_breakdown_for_both_cgroups() -> None:
+    run = _memory_report_run()
     # One memory.stat line per cgroup: the job's own cgroup and the database container's.
-    assert 'sh -c "$MEM_STAT" sh job /sys/fs/cgroup' in run
-    assert 'docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup' in run
+    assert 'sh -c "$MEM_STAT" sh job /sys/fs/cgroup || true' in run
+    assert 'docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup || true' in run
     assert MEMORY_STAT_LINE in run  # the exact fields, in order, numbers only
-    # Every lookup degrades to n/a, and the container calls are guarded so the step cannot fail the job.
+    # Every lookup degrades to n/a, and every report call (both breakdown lines included) is guarded.
     assert "value=n/a" in run
-    assert run.count("|| true") >= 2
+    assert run.count("|| true") >= 4
+    # The disk exception's data-directory reporting is gone with the exception itself.
+    assert "du -sm" not in run and "data dir" not in run
+
+
+def test_the_memory_stat_snippet_prints_the_documented_line(tmp_path: Path) -> None:
+    (tmp_path / "memory.stat").write_text(
+        "anon 111\nfile 222\nshmem 333\nfile_mapped 444\nfile_dirty 555\nfile_writeback 666\n")
+    (tmp_path / "memory.events").write_text("high 1\nmax 2\noom 3\noom_kill 4\n")
+    result = subprocess.run(
+        ["sh", "-c", _mem_stat_snippet(_memory_report_run()), "sh", "database container", str(tmp_path)],
+        capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert re.fullmatch(
+        r"database container memory\.stat: anon=111 file=222 shmem=333 file_mapped=444 "
+        r"file_dirty=555 file_writeback=666 events: high=1 max=2 oom=3 oom_kill=4",
+        result.stdout.strip())
+
+
+def test_the_memory_stat_snippet_degrades_to_n_a_when_a_file_is_missing(tmp_path: Path) -> None:
+    result = subprocess.run(
+        ["sh", "-c", _mem_stat_snippet(_memory_report_run()), "sh", "job", str(tmp_path)],
+        capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == (
+        "job memory.stat: anon=n/a file=n/a shmem=n/a file_mapped=n/a file_dirty=n/a file_writeback=n/a "
+        "events: high=n/a max=n/a oom=n/a oom_kill=n/a")
 
 
 def test_only_hosted_shards_install_the_postgresql_client_and_every_shard_puts_it_on_path() -> None:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "looper"
-version = "2.15.60"
+version = "2.15.62"
 description = "A self-hosted three-tier multi-agent system that runs Claude Code on your tasks, with a real-time web dashboard."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -63,6 +63,7 @@ testpaths = ["tests"]
 markers = [
     "installed: requires an installed runtime CLI or browser; run by the nightly workflow",
     "provenance: clones an old revision to prove where a pinned fixture came from (slow; select with -m provenance)",
+    "real_collection: collects the whole test tree in subprocesses several times (slow); the shard partition job deselects it and a dedicated hosted job runs it",
 ]
 
 [tool.coverage.run]

@@ -54,10 +54,11 @@ from .channels.registry import ChannelRegistry
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
-from . import admission, db_backup, keeper, output_gate, overload_recovery, self_check, task_containers
+from . import admission, db_backup, host_admission, keeper, output_gate, overload_recovery, self_check, task_containers
 from .kept_run import DetachKind, KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
+from .degraded import DatabaseDegraded, backoff_delay
 from .drain import DrainPhase, DrainScope, DrainState
 from .wait_service import WaitService
 from .ledger_reconciler import LedgerReconciler
@@ -863,6 +864,63 @@ async def stop_advisory_checks(task: asyncio.Task[Any] | None) -> None:
     await cancel_tasks([task], raise_errors=True)
 
 
+async def _start_degraded_listener(
+    *, ops: OpsConfig, host: str, port: int, runtime_root: Path,
+    operator_token: str, dashboard_url: str, state: DatabaseDegraded,
+) -> AgentHTTPServer:
+    """Open the HTTP listener in degraded mode while the database is still unreachable.
+
+    Only file-based dependencies exist yet, so the database-backed collaborators are stubs that never get a
+    request: ``DatabaseDegraded`` refuses every database-backed API before they are touched.
+    """
+    from types import SimpleNamespace
+
+    server = AgentHTTPServer(
+        host=host,
+        port=port,
+        web_adapter=SimpleNamespace(),
+        task_router=SimpleNamespace(),
+        supervisor=SimpleNamespace(),
+        runtime_root=runtime_root,
+        operator_token=operator_token,
+        dashboard_url=dashboard_url,
+        ops_config=ops,
+        degraded=state,
+    )
+    await server.start()
+    return server
+
+
+async def _wait_for_database(
+    dsn: str, state: DatabaseDegraded, stop_event: asyncio.Event,
+) -> bool:
+    """Retry the unreachable database with capped exponential backoff.
+
+    Returns True once it answers, False when ``stop_event`` fires first (a shutdown during the outage).
+    The wait is interruptible on every retry boundary, so stopping the service never blocks for a full backoff.
+    A failure that is not a typed unreachable error (a mid-episode configuration change) raises the same fatal
+    pre-lease check error a cold start produces, instead of retrying a condition that cannot recover by itself.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            async with asyncio.timeout(backoff_delay(attempt)):
+                await stop_event.wait()
+        except TimeoutError:
+            pass
+        else:
+            return False
+        exc = await self_check.database_connection_error(dsn)
+        if exc is None:
+            return True
+        if not self_check.is_unreachable_database_error(exc):
+            raise StartupCheckFailed(
+                self_check.format_checks([self_check.database_failure_check(dsn, exc)]))
+        state.record_failure(
+            type(exc).__name__, cause=self_check.redacted_database_cause(exc))
+
+
 def _local_url(host: str, port: int) -> str:
     """This server's address for a client on the same machine: loopback when it listens on every address."""
     if host in ("", "0.0.0.0"):
@@ -999,10 +1057,50 @@ async def _run_agent_system_watched(
             raise StartupCheckFailed(str(exc)) from None
 
     dsn = ops.database_url
+    # Set inside the degraded branch to the already-listening server, which the full start-up then reuses.
+    http_server: AgentHTTPServer | None = None
     with startup.measure("database_check"):
         database_check = await self_check.check_database(dsn)
     if database_check.status != self_check.OK:
-        raise StartupCheckFailed(self_check.format_checks([database_check]))
+        # Only a typed unreachable database may enter the degraded retry state. A configuration error (wrong
+        # credentials, missing database, malformed DSN) cannot recover by retrying, so it keeps the old fatal
+        # exit with the identical redacted message; a FAIL check carrying no exception fails closed the same way.
+        if not self_check.is_unreachable_database_error(database_check.error):
+            raise StartupCheckFailed(self_check.format_checks([database_check]))
+        # The database is not reachable: stay up in a typed degraded state instead of exiting and letting a
+        # service manager restart us into the same failure. The listener answers liveness; nothing database-backed
+        # starts (no lease, no pool) until the database answers again, then the normal start-up runs unchanged.
+        degraded_state = DatabaseDegraded.begin(
+            cause=self_check.redacted_database_cause(database_check.error))
+        degraded_stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        # Install the shutdown handlers before the listener accepts: a signal that lands the moment the port
+        # is open must start a graceful shutdown, not hit the default disposition and kill the process.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop_signal_handler(degraded_stop))
+        http_server = await _start_degraded_listener(
+            ops=ops, host=host, port=port, runtime_root=runtime_root,
+            operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
+        try:
+            database_came_back = await _wait_for_database(dsn, degraded_state, degraded_stop)
+            if not database_came_back:
+                await http_server.stop()
+                return
+            degraded_state.recovered()
+        except BaseException:
+            await http_server.stop()
+            raise
+        finally:
+            # These handlers shadow the process defaults and point at an event nobody awaits once the episode
+            # ends; remove them so a signal during the remaining start-up behaves like a healthy start's (the
+            # default disposition until the normal shutdown handlers install after the agents start).
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(sig)
+        # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
+        with startup.measure("database_check"):
+            database_check = await self_check.check_database(dsn)
+        if database_check.status != self_check.OK:
+            raise StartupCheckFailed(self_check.format_checks([database_check]))
     fence = Fence(exit_now=exit_now, runtime_root=runtime_root)
     # Kept until the interrupted tasks are scheduled: a start that fails first leaves it for the next one.
     overload_exit = overload_recovery.read(runtime_root, consume=False)
@@ -1012,7 +1110,6 @@ async def _run_agent_system_watched(
     lease = None
     advisory_checks: asyncio.Task[None] | None = None
     delayed_carry_on: list[asyncio.Task[None]] = []
-    http_server: AgentHTTPServer | None = None
     control = None
     recognition_service: intent_recognition.IntentRecognitions | None = None
     memory_writer: MemoryWriteService | None = None
@@ -1066,6 +1163,7 @@ async def _run_agent_system_watched(
                 await git_confinement.load_profile_denies(runtime_root, ops.path)
                 await git_confinement.report_unconfined()
                 await admission.initialize()
+                await host_admission.initialize()
                 await persona.load()
                 from .channels import down_alert_settings
                 await down_alert_settings.load()
@@ -1424,33 +1522,58 @@ async def _run_agent_system_watched(
 
             # --- HTTP Server ---
 
-            http_server = AgentHTTPServer(
-                drain=drain,
-                host=host,
-                port=port,
-                web_adapter=web_adapter,
-                task_router=task_router,
-                supervisor=supervisor,
-                worker_pool=worker_pool,
-                manager=manager,
-                broadcaster=broadcaster,
-                runtime_root=runtime_root,
-                operator_token=operator_token,
-                dashboard_url=dashboard_url,
-                self_checks=checks,
-                claude_bin=claude_bin,
-                scheduler=scheduler,
-                manager_ops=manager_ops,
-                managers=fleet,
-                planner_ops=planner_ops,
-                task_manager_ops=task_manager_ops,
-                room_ops=room_ops,
-                client_ops=client_ops,
-                ops_config=ops,
-                channels=registry,
-                startup_steps=startup.steps,
-                loop_watch=loop_watch,
-            )
+            if http_server is None:
+                http_server = AgentHTTPServer(
+                    drain=drain,
+                    host=host,
+                    port=port,
+                    web_adapter=web_adapter,
+                    task_router=task_router,
+                    supervisor=supervisor,
+                    worker_pool=worker_pool,
+                    manager=manager,
+                    broadcaster=broadcaster,
+                    runtime_root=runtime_root,
+                    operator_token=operator_token,
+                    dashboard_url=dashboard_url,
+                    self_checks=checks,
+                    claude_bin=claude_bin,
+                    scheduler=scheduler,
+                    manager_ops=manager_ops,
+                    managers=fleet,
+                    planner_ops=planner_ops,
+                    task_manager_ops=task_manager_ops,
+                    room_ops=room_ops,
+                    client_ops=client_ops,
+                    ops_config=ops,
+                    channels=registry,
+                    startup_steps=startup.steps,
+                    loop_watch=loop_watch,
+                )
+            else:
+                # The degraded start already opened this listener: hand it the fully started services on the
+                # same port and clear the degraded provider, so the running process needs no restart or rebind.
+                http_server.attach_services(
+                    drain=drain,
+                    web_adapter=web_adapter,
+                    task_router=task_router,
+                    supervisor=supervisor,
+                    worker_pool=worker_pool,
+                    manager=manager,
+                    broadcaster=broadcaster,
+                    self_checks=checks,
+                    claude_bin=claude_bin,
+                    scheduler=scheduler,
+                    manager_ops=manager_ops,
+                    managers=fleet,
+                    planner_ops=planner_ops,
+                    task_manager_ops=task_manager_ops,
+                    room_ops=room_ops,
+                    client_ops=client_ops,
+                    ops_config=ops,
+                    channels=registry,
+                    startup_steps=startup.steps,
+                )
             from .runtimes.dsh_sdk import steer as sdk_steer
             sdk_steer.listen_for_bind(host, _local_url(host, port))  # the sdk Worker path's steer plugins pull from here
             from . import intent_rule_engine
@@ -1461,6 +1584,7 @@ async def _run_agent_system_watched(
             http_server._source_service = source_service
             http_server._memory_drafter = memory_drafter
         fence.http_server = http_server
+        # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
         with startup.measure("http"):
             await http_server.start()
         logger.info("startup steps: %s", startup.finish())

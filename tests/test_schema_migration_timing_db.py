@@ -167,6 +167,7 @@ _APPLY_RESULT_MIGRATIONS = (
     "chat_message_entry_kind",
     "manager_session_client_kind",
     "manager_session_operator_kind",
+    "planner_request_cap",
 )
 
 
@@ -299,6 +300,7 @@ _CONVERTED_MIGRATIONS = (
     "morning_briefs",
     "network_pauses",
     "outbound_reviews",
+    "planner_request_cap",
     "platform_subagents",
     "proactive_bodies",
     "proactive_deliveries",

@@ -215,8 +215,10 @@ def test_client_task_tool_applies_workflow_selection(tmp_path, monkeypatch, sele
             if selection is not None:
                 body["workflow"] = selection
             status, answer = await call("/api/v1/ops/task_create", body, client=True)
-            if selection == "missing":
-                assert status == 400 and answer["error"]["code"] == "invalid", answer
+            if selection is not None:
+                # A workflow is the operator's choice: the client policy refuses a client's task creation naming one
+                # (the task_create tool also lists no workflow field), whether or not it exists.
+                assert status == 403 and answer["error"]["code"] == "forbidden", answer
                 assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
                 return
             assert status == 200, answer
@@ -342,6 +344,12 @@ def test_client_confirmation_shows_effective_workflow_controls(tmp_path, monkeyp
             choice = ({"project": {"name": "New", "work_dir": str(tmp_path), **settings}, "workflow": "reviewed"}
                       if new_project else {"project_id": project["id"]})
             status, answer = await call("tasks.create", {"requirement": "Build", **choice}, client=True)
+            if new_project:
+                # A new project and its settings are the operator's: refused by the client policy, nothing created.
+                assert status == 403 and answer["error"]["code"] == "forbidden", answer
+                assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
+                assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'New'") == 0
+                return
             assert status == 202, answer
             impact = answer["impact"]
             assert "- 工作流：Reviewed（reviewed）" in impact

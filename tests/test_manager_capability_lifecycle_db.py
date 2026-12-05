@@ -197,6 +197,9 @@ def test_public_delete_preserves_turn_and_admitted_task_creation(tmp_path, monke
                 await until(lambda: bool(ops._turn is None) and not ops.executing)
                 assert await pool.fetchval('SELECT count(*) FROM tasks WHERE manager_id=$1', agent.agent_id) == 1
             await until(lambda: agent._handling is None)
+            # The handled message's mark runs on the file-IO pool after _handling clears: let it land before the
+            # strict undelivered read instead of racing the pool thread.
+            await bus.wait_for_delivered()
             replies = [e for e in bus.get_queue('channel-web')._queue if e.message_type == MessageType.AGENT_REPLY]
             assert len(replies) == 1
             assert settlements.count(request.message_id) == 1

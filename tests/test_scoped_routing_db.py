@@ -149,9 +149,9 @@ def test_unknown_sender_kind_completion_settles_batch(monkeypatch: Any, tmp_path
             settled: list[str] = []
             settle = rig.bus.settle_handled
 
-            def record(message: Any) -> None:
+            async def record(message: Any) -> None:
                 settled.append(message.message_id)
-                settle(message)
+                await settle(message)
 
             monkeypatch.setattr(rig.bus, "settle_handled", record)
             rig.manager._router.dispatch_completion(envelope, rows, batch, None, key=key)
@@ -218,9 +218,9 @@ def test_running_and_queued_messages_move_safely(queued: bool, monkeypatch: Any,
         old.claude.hold = True
         settled: list[str] = []
         settle = rig.bus.settle_handled
-        def record(message: Any) -> None:
+        async def record(message: Any) -> None:
             settled.append(message.message_id)
-            settle(message)
+            await settle(message)
         monkeypatch.setattr(rig.bus, "settle_handled", record)
         await rig.start()
         try:
@@ -337,9 +337,9 @@ def test_read_failure_retries_and_never_falls_back(monkeypatch: Any, tmp_path: P
         monkeypatch.setattr(completion_events, "RETRY_SECONDS", .01)
         settled: list[str] = []
         settle = rig.bus.settle_handled
-        def record(message: Any) -> None:
+        async def record(message: Any) -> None:
             settled.append(message.message_id)
-            settle(message)
+            await settle(message)
         monkeypatch.setattr(rig.bus, "settle_handled", record)
         await rig.start()
         try:

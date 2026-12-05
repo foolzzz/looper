@@ -95,6 +95,11 @@ _SIDE_EFFECTS = {
 _BY_ID = {use.id: use for use in REGISTRY}
 
 
+def _list_result(uses: list[dict], *, operator: bool = True) -> dict:
+    """The model_uses.list result shape: the domain always adds the caller's operator flag."""
+    return {"uses": uses, "operator": operator, "cross_runtime_fallback": "allow"}
+
+
 def _identity(use_id: str) -> tuple:
     settings = resolve(_BY_ID[use_id].role, {})
     profile = settings.profile
@@ -280,8 +285,10 @@ def test_the_list_shape_matches_the_operation_schema() -> None:
     assert operation.operator_only is False
     assert 0 < len(operation.summary) <= 120 and operation.description.startswith(operation.summary)
     catalog = ((_legacy("claude-code").id, "claude-code/opus", _legacy("claude-code")),)
-    body = {"uses": [assemble_use(use, _settings(), catalog, ()) for use in REGISTRY]}
+    body = _list_result([assemble_use(use, _settings(), catalog, ()) for use in REGISTRY])
     assert api_v1.validate_arguments(operation.result, body) == body
+    assert api_v1.validate_arguments(
+        operation.result, _list_result(body["uses"], operator=False))["operator"] is False
     assert api_v1.validate_arguments(operation.request, {}) == {}
     broken = _legacy("codex")
     refused = assemble_use(_BY_ID["processor.subscription"], _settings(),
@@ -424,12 +431,22 @@ def test_a_disabled_provider_is_incompatible_and_not_runnable() -> None:
     assert Incompatibility.PROVIDER_DISABLED.value in view["compatible_profiles"][0]["reasons"]
 
 
-def test_model_uses_list_is_a_generated_command() -> None:
+def test_model_uses_list_set_and_clear_are_generated_commands() -> None:
     document = api_v1.document()
     names = {(head, tail) for head, tail, *_rest in generated_operations(document)}
-    assert ("model-uses", "list") in names
+    assert {("model-uses", "list"), ("model-uses", "set"), ("model-uses", "clear")} <= names
     args = build_parser(document).parse_args(["model-uses", "list"])
     assert (args._generated.method, args._generated.path) == ("POST", "/api/v1/model_uses/list")
+    set_args = build_parser(document).parse_args(
+        ["model-uses", "set", "--use-id", "worker", "--profile-id", "stub-profile",
+         "--acknowledge-invalidation"])
+    assert (set_args._generated.method, set_args._generated.path) == ("POST", "/api/v1/model_uses/set")
+    assert set_args.use_id == "worker" and set_args.profile_id == "stub-profile"
+    assert set_args.acknowledge_invalidation is True
+    clear_args = build_parser(document).parse_args(["model-uses", "clear", "--use-id", "worker"])
+    assert (clear_args._generated.method, clear_args._generated.path) == (
+        "POST", "/api/v1/model_uses/clear")
+    assert clear_args.use_id == "worker" and not hasattr(clear_args, "profile_id")
 
 
 def test_the_cli_prints_the_uses(capsys: pytest.CaptureFixture[str]) -> None:
@@ -564,7 +581,7 @@ def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_prese
         }],
     }
     assert "never-leaked" not in str(view)
-    assert api_v1.validate_arguments(operation.result, {"uses": [view]}) == {"uses": [view]}
+    assert api_v1.validate_arguments(operation.result, _list_result([view])) == _list_result([view])
 
     unreadable = ResolvedAgentProfile(
         "prof-dsh-bad", "dsh/worker-bad",
@@ -579,7 +596,7 @@ def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_prese
     }
     assert "raw-damaged-detail" not in str(bad_view)
     assert "secret-value" not in str(bad_view)
-    assert api_v1.validate_arguments(operation.result, {"uses": [bad_view]}) == {"uses": [bad_view]}
+    assert api_v1.validate_arguments(operation.result, _list_result([bad_view])) == _list_result([bad_view])
 
 
 def test_platform_tools_is_a_typed_requirement_and_reason_but_never_a_static_requirement() -> None:
@@ -633,7 +650,7 @@ def test_the_marked_manager_row_validates_against_the_operation_schema(monkeypat
     monkeypatch.setattr(session_routing, "_routing_enabled", True)
     operation = model_uses_api.OPERATIONS[0]
     view = assemble_use(_BY_ID["manager"], _installed(_legacy("codex"), AgentType.MANAGER), (), ())
-    assert api_v1.validate_arguments(operation.result, {"uses": [view]}) == {"uses": [view]}
+    assert api_v1.validate_arguments(operation.result, _list_result([view])) == _list_result([view])
 
 
 def test_the_restricted_session_warning_is_typed_and_never_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -673,3 +690,155 @@ def test_manager_restricted_session_warning_loads_the_default_managers_profile(
         assert warning["reason"] == Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value
 
     asyncio.run(check())
+
+
+def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every follows-free use is switchable: set writes its role layer, the answer readback carries the refreshed
+    row, and clear removes the choice. Derived uses and unknown ids are refused without a database here; the
+    database round-trips live in test_model_uses_set_db.py. The round trip acts as the operator: the stub store has
+    no connection pool, and only the operator skips the task Manager choice precheck that reads the profile table;
+    the non-operator's typed refusal is pinned separately below."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from looper.agents import agent_settings, model_use_settings, model_uses
+    from looper.agents.ops import ErrorCode, OpError
+
+    stub_profile = SimpleNamespace(id="stub-profile", runtime=SimpleNamespace(type="claude-code"))
+    monkeypatch.setattr(model_use_settings, "_check_compatible", AsyncMock(return_value=stub_profile))
+    monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
+    monkeypatch.setattr(model_use_settings, "_role_profile_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(model_uses, "manager_restricted_session_warning", AsyncMock(return_value=None))
+
+    saved: list[tuple[str, dict]] = []
+
+    async def fake_update_role(role, data, **kwargs):
+        saved.append((role, data))
+        return {}
+
+    monkeypatch.setattr(agent_settings, "update_role", fake_update_role)
+
+    async def fake_list_uses():
+        return {"uses": [
+            {"id": use.id, "layer": "role", "profile": {"profile_id": "stub-profile"}}
+            for use in REGISTRY if use.follows is None]}
+
+    monkeypatch.setattr(model_use_settings, "list_uses", AsyncMock(side_effect=fake_list_uses))
+
+    async def check() -> None:
+        switchable = [use for use in REGISTRY if use.follows is None]
+        assert len(switchable) == 16
+        for use in switchable:
+            saved.clear()
+            # The operator path: a non-operator's task Manager choice runs a profile-table precheck this stub store
+            # cannot serve; its typed refusal has its own case below.
+            chosen = await model_use_settings.set_use(use.id, "stub-profile", operator=True)
+            assert chosen["status"] == "applied" and chosen["affected_subscriptions"] == 0
+            assert chosen["use"]["id"] == use.id and chosen["use"]["profile"]["profile_id"] == "stub-profile"
+            assert saved == [(use.role.value, {"profile_id": "stub-profile"})]
+            cleared = await model_use_settings.clear_use(use.id)
+            assert cleared["status"] == "applied" and cleared["use"]["id"] == use.id
+            assert saved[-1] == (use.role.value, {"profile_id": None})
+
+        # A change that invalidates confirmed subscriptions writes nothing until acknowledged. Only the
+        # processor uses and the leads check bind confirmations; a plain role such as worker never asks.
+        monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=2))
+        saved.clear()
+        waiting = await model_use_settings.set_use("processor.subscription", "stub-profile")
+        assert waiting["status"] == "needs_acknowledgement" and waiting["affected_subscriptions"] == 2
+        assert saved == []
+        acknowledged = await model_use_settings.set_use(
+            "processor.subscription", "stub-profile", acknowledge=True)
+        assert acknowledged["status"] == "applied" and saved == [
+            ("processor", {"profile_id": "stub-profile"})]
+        monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
+
+        derived = [use for use in REGISTRY if use.follows is not None]
+        assert {use.id for use in derived} == {"manager.background", "manager.handoff", "consult", "gate"}
+        for use in derived:
+            for write in (lambda: model_use_settings.set_use(use.id, "stub-profile"),
+                          lambda: model_use_settings.clear_use(use.id)):
+                with pytest.raises(OpError) as caught:
+                    await write()
+                assert caught.value.code is ErrorCode.INVALID
+                assert caught.value.details == {"reason": "follows_other_use"}
+
+        with pytest.raises(OpError) as unknown:
+            await model_use_settings.set_use("not-a-use", "stub-profile")
+        assert unknown.value.code is ErrorCode.NOT_FOUND
+        assert unknown.value.details == {"reason": "unknown_use"}
+
+        # A non-operator choosing the task Manager's profile is refused before any write. The stub store has no pool,
+        # so the choice check stands in for the real one with the same typed operator_only refusal it raises.
+        monkeypatch.setattr(agent_settings, "check_task_manager_choice", AsyncMock(side_effect=OpError(
+            ErrorCode.FORBIDDEN, "choosing it for the task Manager needs the operator",
+            details={"reason": "operator_only"})))
+        saved.clear()
+        with pytest.raises(OpError) as refused:
+            await model_use_settings.set_use("task_manager", "stub-profile")  # operator=False is the default
+        assert refused.value.code is ErrorCode.FORBIDDEN
+        assert refused.value.details == {"reason": "operator_only"}
+        assert saved == []
+
+    asyncio.run(check())
+
+
+def test_every_use_is_either_derived_or_reports_typed_incompatibility() -> None:
+    """No use may lack both a follows target and a typed reason an unusable profile cannot run it."""
+    unknown_runtime = LegacyAgentProfile(
+        "p", "missing/m", RuntimeSpec("rt-x", "x", "not-a-runtime", "", frozenset()),
+        LegacyProviderSpec("prov", "prov", AuthKind.API_KEY, frozenset()), "m")
+    for use in REGISTRY:
+        if use.follows is not None:
+            assert isinstance(use.follows, Follows)
+            continue
+        reasons = incompatibilities(use, unknown_runtime)
+        assert reasons, use.id
+        assert all(isinstance(reason, Incompatibility) for reason in reasons), use.id
+
+
+def test_the_real_registry_partitions_into_switchable_and_derived_uses() -> None:
+    """Every follows-free use is reachable through the set/clear entry points; every derived use is refused."""
+    from looper.agents import model_use_settings
+    from looper.agents.ops import OpError
+
+    switchable = tuple(use for use in REGISTRY if use.follows is None)
+    derived = tuple(use for use in REGISTRY if use.follows is not None)
+    assert switchable and derived and len(switchable) + len(derived) == len(REGISTRY)
+    for use in switchable:
+        assert model_use_settings._settable(use.id) is use
+    for use in derived:
+        with pytest.raises(OpError) as caught:
+            model_use_settings._settable(use.id)
+        assert caught.value.details == {"reason": "follows_other_use"}
+
+
+def test_the_generated_web_fixture_matches_the_real_registry() -> None:
+    """The web structural test's snapshot is generated from REGISTRY; a registry change fails until regenerated."""
+    import importlib.util
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts" / "generate_model_uses_web_fixture.py"
+    spec = importlib.util.spec_from_file_location("model_uses_fixture_generator", script)
+    generator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generator)
+    fixture = root / "web/src/components/model-uses.registry.generated.ts"
+    rendered = generator.render_fixture()
+    assert fixture.read_text(encoding="utf-8") == rendered
+    switchable = [use for use in REGISTRY if use.follows is None]
+    # Every switchable id is pinned with its role/group and a null follows target, one line each.
+    for use in switchable:
+        line = (f'{{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", '
+                f"follows: null }},")
+        assert line in rendered
+    assert rendered.count("follows: null") == len(switchable)
+    # Every derived use keeps its typed follows target.
+    for use in REGISTRY:
+        if use.follows is not None:
+            line = (f'{{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", '
+                    f'follows: "{use.follows.value}" }},')
+            assert line in rendered
+    # The snapshot carries one line per registry row in registry order.
+    assert rendered.count("{ id: ") == len(REGISTRY)

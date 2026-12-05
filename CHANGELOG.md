@@ -18,14 +18,57 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.62] - 2026-12-05
+
+Frozen at `1b85a9e708fd31714fdf7535e3c86ec0d85d07d7`: everything merged to main after the v2.15.61 release merge ([#2154](https://github.com/foolzzz/looper/pull/2154)): #2124, #2133, #2086, #2147, #2156, #2157, #2114, #2015, #2134, #2149, #2096, #2153, #2151, #2143, #2102, #2111. Two migrations (2410 and 2420, each adds a nullable column); no dependency change.
+
 ### Changed
 
+- **API clients read and control only their own tasks** ([#2124](https://github.com/foolzzz/looper/pull/2124)): every other change an API client token made is refused with 403 `forbidden` ("This change needs the operator: use the dashboard, or the CLI with the operator token."); eight kinds (configuration export and import, the system check, provider endpoints and environment, gateway aliases, model routing, commands and environment variables, concurrency, discarding a workspace, schedule cursor) are never open to a client. `loopercli task-create --no-start` from a client is refused; drop `--no-start`.
+- **A configuration export without secrets keeps environment variable names only** ([#2133](https://github.com/foolzzz/looper/pull/2133)); importing it keeps the stored values.
+
+### Added
+
+- **Operator session operations** ([#2086](https://github.com/foolzzz/looper/pull/2086)): create, rename, archive and restore named dashboard sessions of the default Manager (operator only).
+- **Profile fallbacks are visible, and a switch can refuse a cross-runtime fallback** ([#2147](https://github.com/foolzzz/looper/pull/2147)): `model_uses.cross_runtime_fallback`, `allow` by default.
+- **Task container memory cap and removal after 7 days** ([#2149](https://github.com/foolzzz/looper/pull/2149)): only with the task container guard on (default off); migrations 2410 and 2420.
+- **One operator notice after a Lark catch-up that dropped messages** ([#2156](https://github.com/foolzzz/looper/pull/2156)).
+- **`looper service status` says when the database's Docker is not running** ([#2157](https://github.com/foolzzz/looper/pull/2157)).
+- **Needs-you: a read-only list tool, and every acknowledge or reject confirms** ([#2114](https://github.com/foolzzz/looper/pull/2114)): with `attention.manager_ack.enabled` on, default off.
+
+### Fixed
+
+- **obs-srv vault peripheral behaviours** ([#2015](https://github.com/foolzzz/looper/pull/2015)), **the interruption hint after an operator stop and restart** ([#2134](https://github.com/foolzzz/looper/pull/2134), `worker.interrupted_hint.enabled`, default off), **delivery marks off the event loop** ([#2096](https://github.com/foolzzz/looper/pull/2096)), **a resume that died before the readback** ([#2151](https://github.com/foolzzz/looper/pull/2151)) and **the subscription recorder's unparsable streams** ([#2153](https://github.com/foolzzz/looper/pull/2153)).
+
+### Internal
+
+- **Tests, CI and evals** ([#2143](https://github.com/foolzzz/looper/pull/2143), [#2102](https://github.com/foolzzz/looper/pull/2102), [#2111](https://github.com/foolzzz/looper/pull/2111)): shared test schema, scaled speed bounds, new eval cases. No product behaviour.
+
+## [2.15.61] - 2026-12-05
+
+Frozen at `0dbd491d75dbe40926cdc25e44020c2ebf3b4543`: everything merged to main after the v2.15.60 cut `a5ad0bd1f` except the v2.15.60 release merge ([#2142](https://github.com/foolzzz/looper/pull/2142)): #2140, #2132, #2120, #2112, #2148, #2144, #2150, #2115, #2145, #2131, #2138. No migration and no dependency change.
+
+### Added
+
+- **Card buttons on the lark-cli channel** ([#2144](https://github.com/foolzzz/looper/pull/2144)): with `cards.actions.enabled` on, the lark-cli channel sends cards with buttons, updates them with the result of a press and reads presses from a second lark-cli consumer. Default off; nothing changes until enabled.
+- **The number of daily message backups kept is configurable** ([#2145](https://github.com/foolzzz/looper/pull/2145)): `[backup] messages_keep` in the ops file, 1 to 60, default 7 (unchanged). An existing backup directory with group or other permissions is tightened to 0700 before the next backup.
+- **Usage-limit pauses and refusals are visible** ([#2138](https://github.com/foolzzz/looper/pull/2138)): with `engine.admission.enabled` on, one alert when an account's background lane pauses and one when it resumes, held firings stay due with a typed `usage_hold`, and a synthetic refusal freezes the account until its reset; `engine.limit_signals.enabled` also records the rejected window. Both default off; nothing changes until enabled.
+
+### Internal
+
+- **CI pool and evals** ([#2140](https://github.com/foolzzz/looper/pull/2140), [#2148](https://github.com/foolzzz/looper/pull/2148), [#2150](https://github.com/foolzzz/looper/pull/2150), [#2112](https://github.com/foolzzz/looper/pull/2112), [#2115](https://github.com/foolzzz/looper/pull/2115), [#2131](https://github.com/foolzzz/looper/pull/2131)): pool-job workarounds removed, a pod reserved for the summary job, a memory breakdown in the CI report, and eval expectations and the `worker_interrupted` grader corrected. No product behaviour.
+
+### Changed
+
+- API clients can read and work on their own tasks; every other change needs the operator, in the dashboard or the CLI with the operator token. A client may create a task in an existing project from its requirement and title (the task runs in the project's default directory; a directory, Agent Profiles, a workflow or other task options are the operator's choice), add to it, start, stop, restart or cancel it and answer its user gates — only for tasks that client created; a task created before, or by the operator, is not its own — and probe a runtime or reset a schedule's Planner session. It can no longer change projects, Agent Profiles, role and harness prompts, settings, skills and installs, Managers and their templates, project knowledge, schedules, providers and models, other tasks or a task's requirement and configuration. A request-and-confirm flow for clients follows for some of these changes; configuration export and import, the system check, provider endpoints and environment, gateway aliases, model routing, commands and environment variables, concurrency, discarding a workspace and moving a schedule's cursor stay the operator's alone, and a client's call that carries any of them is refused whole with a message that names which.
+- **A configuration export without secrets no longer contains env values (provider, settings layers, MCP, command schedules); it keeps the names.** Each value is the secret placeholder; "include secrets" writes them as before. Importing such a file keeps the values already stored; a variable the file has no stored value for is left out and listed under the secrets still to fill in.
 - **Sign-in is separate from the operator token, and credentials are accepted from this machine only** ([#2120](https://github.com/foolzzz/looper/pull/2120)). Every item below has a way to undo or adjust it:
   - Browser sessions are now signed with their own key (`session-key` in the runtime root), no longer with the operator token. After the upgrade every browser signs in once (a new password sign-in or "looper dashboard"). From then on, changing the operator token no longer signs browsers out. To sign everyone out later, delete `session-key` and restart.
   - The operator token (as a Bearer token), agent tokens, `lmr_` and `lpc_` tokens are accepted only on a direct connection from this machine: the caller is on loopback or on the address the server itself listens on, the Host names this machine, and the request carries no reverse-proxy header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `Via`). A request from another machine, or one that passed through a reverse proxy, now gets 401 with these credentials. Browsers keep working through a proxy with their password session. Looper's own agents, keeper, runners and schedules run on this machine and are unchanged. To manage a remote server, sign in to its dashboard, or run `loopercli` on the server itself; there is no switch that accepts these tokens from other machines.
   - An API client token (`lpc_`) can no longer export or import the configuration (including the export file the Manager tool writes) or run `system.check`. Use the operator token: `loopercli config ...` and `loopercli doctor` now need `--operator-token-file <file>`.
   - A server on a non-loopback address now refuses requests whose Host is not an IP address, `localhost`, the host of `public_url`, or a name listed in the new `allowed_hosts` of the `[server]` section of the ops file (file only, for example `allowed_hosts = ["mac.local"]`); the refusal names the setting. A loopback server now also accepts the host of `public_url` and the names in `allowed_hosts`. To undo, list the name you use in `allowed_hosts`.
   - Failed password sign-ins are limited per source and the counts survive a restart (`login-limits` in the runtime root): five failures lock that source for 60 seconds, doubling up to 900. There is no longer one global lock, so one source's failures never lock another source or the owner signing in on this machine; many failures within ten minutes only log a warning and show as `sign-in attempts` in the startup self-check. A forwarding header never chooses the source: requests that arrive through a proxy on this machine share one count, or, if the proxy appends `X-Forwarded-For` and you set `trusted_proxy = true` in the `[server]` section of the ops file, count per client address. If the owner is locked out, sign in at this machine with "looper dashboard", or delete `login-limits` and restart.
+- **An API client chat with a scenario Manager runs in the client's own session with that Manager** ([#2132](https://github.com/foolzzz/looper/pull/2132)): the Manager's persona and task scope stay in the turn, the tools are the Manager's own tools that the API client allowlist names, and a client turn never confirms a pending operation (a high-risk call is refused; only the operator can authorize it). The operator's own chats and a client's chat with the default Manager are unchanged.
 
 ## [2.15.60] - 2026-12-04
 

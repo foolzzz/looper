@@ -142,6 +142,11 @@ def raw_lease(tmp_path: Path, key="key"):
         state_dir=owner, native_state_dir=directory / "native", runner_root=root)
 
 
+def bare(result):
+    """A session result without its startup report (the report has its own tests)."""
+    return {key: value for key, value in result.items() if key != "report"}
+
+
 def session_params(lease, **overrides):
     return {"session_key": lease.session_key, "role": "manager", "cwd": str(lease.directory),
         "home": str(lease.home), "state_dir": str(lease.state_dir), "add_dirs": [], "env": {},

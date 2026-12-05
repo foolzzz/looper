@@ -298,7 +298,7 @@ def test_disabled_delivery_never_reads_execution_tables(monkeypatch):
         assert (await attention._deliveries(None))[1] == 0
         assert await morning_briefs.digests(pool, channel_id='channel-lark', chat=DM, until=NOW,
                                             dates=[NOW.date()]) == []
-    run_db(check, monkeypatch)
+    run_db(check, monkeypatch, fresh=True)  # renames its tables
 
 
 @pytest.mark.parametrize('channel_id', ['channel-lark', 'channel-lark-2'])

@@ -19,11 +19,14 @@ LINE = ("This step was interrupted before (restart not adopted); the workspace m
         "(pushes, comments, messages) without checking whether they already happened.")
 
 
-@pytest.mark.parametrize("case", ["interrupted", "first", "failure", "new_attempt", "reviewer", "off", "invalid", "unset",
-                                 "read_error"])
+@pytest.mark.parametrize("case", ["interrupted", "network", "first", "failure", "failure_other_reason", "new_attempt",
+                                 "reviewer", "off", "invalid", "unset", "read_error"])
 def test_interruption_hint_is_scoped_to_the_previous_worker_run(tmp_path, monkeypatch, agent_db, caplog, case):
     previous = None if case in ("first", "new_attempt") else {
-        "status": "failed" if case == "failure" else "interrupted", "error": "not_adopted", "metadata": {}}
+        "status": "failed" if case in ("failure", "network", "failure_other_reason") else "interrupted",
+        "error": "not_adopted",
+        "metadata": {"interruption_reason": "network failure"} if case == "network"
+        else {"interruption_reason": "run stopped"} if case == "failure_other_reason" else {}}
     lookup = AsyncMock(return_value=previous)
     monkeypatch.setattr(step_attempts, "previous_worker_run", lookup, raising=False)
     agent_db.get_settings.return_value = {KEY: {"off": "false", "invalid": "yes"}.get(case, "true")}
@@ -60,10 +63,11 @@ def test_interruption_hint_is_scoped_to_the_previous_worker_run(tmp_path, monkey
             assert ctx.system_prompt == baseline.system_prompt
             assert ctx.command == baseline.command
             assert ctx.launch.binding_sha256 == baseline.launch.binding_sha256
-            if case == "interrupted":
-                assert ctx.prompt.splitlines()[1] == LINE
-                assert ctx.prompt.count(LINE) == 1
-                assert ctx.prompt.replace("\n" + LINE, "", 1) == baseline.prompt
+            if case in ("interrupted", "network"):
+                line = LINE if case == "interrupted" else LINE.replace("restart not adopted", "network failure")
+                assert ctx.prompt.splitlines()[1] == line
+                assert ctx.prompt.count(line) == 1
+                assert ctx.prompt.replace("\n" + line, "", 1) == baseline.prompt
             else:
                 assert ctx.prompt == baseline.prompt
             if case != "reviewer":
@@ -95,28 +99,51 @@ def test_interruption_reason_is_typed_and_never_copies_error_text(error, metadat
     assert actual.value == reason
 
 
-def test_previous_worker_run_uses_only_the_same_attempt(tmp_path, monkeypatch):
+def test_previous_worker_run_is_bounded_to_the_step(tmp_path, monkeypatch):
     from looper.db import llm_records
     from tests.db_support import run_db
+
+    async def worker(db, attempt, agent, status=None, run_no=1):
+        record = await llm_records.start_record(agent_id=agent, task_id="task", pool=db)
+        await step_attempts.worker_started(attempt, record, None, pool=db)
+        if status == "interrupted":
+            await llm_records.end_record_interrupted(record, "not_adopted", pool=db)
+        elif status:
+            await llm_records.finish_record(record, status=status, pool=db)
+        return record
 
     async def scenario(db):
         await db.execute("INSERT INTO projects(id,name,work_dir) VALUES ('project','test',$1)", str(tmp_path))
         await db.execute("INSERT INTO tasks(id,requirement,project_id) VALUES ('task','test','project')")
-        await db.execute("INSERT INTO task_steps(id,task_id,step_index,instruction) VALUES ('step','task',0,'test')")
+        await db.execute("INSERT INTO task_steps(id,task_id,step_index,instruction) VALUES "
+                         "('step','task',0,'test'),('other','task',1,'test')")
         first = await step_attempts.open_attempt("task", "step", "step", 1, "first", pool=db)
-        record = await llm_records.start_record(agent_id="worker-old", task_id="task", pool=db)
-        await step_attempts.worker_started(first, record, None, pool=db)
-        await llm_records.end_record_interrupted(record, "not_adopted", pool=db)
+        await worker(db, first, "worker-old", "interrupted")
         previous = await step_attempts.previous_worker_run(first, "task", "step", pool=db)
         assert previous["status"] == "interrupted" and previous["error"] == "not_adopted"
-        second = await step_attempts.open_attempt("task", "step", "step", 1, "retry", pool=db)
-        assert await step_attempts.previous_worker_run(second, "task", "step", pool=db) is None
-        assert await step_attempts.previous_worker_run(first, "other-task", "step", pool=db) is None
-        assert await step_attempts.previous_worker_run(first, "task", "other-step", pool=db) is None
-        later = await llm_records.start_record(agent_id="worker-new", task_id="task", pool=db)
-        await step_attempts.worker_started(first, later, None, pool=db)
-        await llm_records.finish_record(later, status="failed", pool=db)
-        assert (await step_attempts.previous_worker_run(first, "task", "step", pool=db))["status"] == "failed"
+        # A restart opens a new run and attempt: the step's last Worker record is still found.
+        second = await step_attempts.open_attempt("task", "step", "step", 2, "restart", pool=db)
+        found = await step_attempts.previous_worker_run(second, "task", "step", pool=db)
+        assert found is not None and found["status"] == "interrupted"
+        # Never another task or step, and never an attempt id that does not belong to the step.
+        assert await step_attempts.previous_worker_run(second, "other-task", "step", pool=db) is None
+        assert await step_attempts.previous_worker_run(second, "task", "other", pool=db) is None
+        other = await step_attempts.open_attempt("task", "other", "other", 2, "restart", pool=db)
+        assert await step_attempts.previous_worker_run(other, "task", "other", pool=db) is None
+        assert await step_attempts.previous_worker_run(other, "task", "step", pool=db) is None
+        # A Reviewer's record linked to an attempt is never a Worker record.
+        reviewer = await llm_records.start_record(agent_id="reviewer-1", task_id="task", pool=db)
+        await step_attempts.link_record(second, reviewer, pool=db)
+        found = await step_attempts.previous_worker_run(second, "task", "step", pool=db)
+        assert found is not None and found["status"] == "interrupted"
+        # The most recent Worker record wins: a later one that completed means no interruption to report.
+        await worker(db, second, "worker-new", "completed")
+        third = await step_attempts.open_attempt("task", "step", "step", 3, "restart", pool=db)
+        assert (await step_attempts.previous_worker_run(third, "task", "step", pool=db))["status"] == "completed"
+        assert (await step_attempts.previous_worker_run(second, "task", "step", pool=db))["status"] == "completed"
+        # The attempt's own pointer is read before a new run replaces it.
+        later = await worker(db, first, "worker-later", "failed")
+        assert later and (await step_attempts.previous_worker_run(first, "task", "step", pool=db))["status"] == "failed"
 
     run_db(scenario, monkeypatch)
 
@@ -190,5 +217,47 @@ def test_cancelled_worker_records_only_a_typed_reason(tmp_path, monkeypatch, age
                        if "interruption_reason" in call.args[1]]
             assert reasons == ([] if expected is None else [expected])
             assert agent_db.finish_record.await_args.kwargs["status"] == "interrupted"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("hint,network,expected", [(True, True, ["network failure"]), (False, True, []),
+                                                   (True, False, [])])
+def test_network_cut_off_run_is_typed_only_with_the_hint_on(tmp_path, monkeypatch, agent_db, hint, network, expected):
+    """A run cut off by a model API connection failure is typed for the re-dispatch; nothing else is written."""
+    from looper.agents import network_pause, network_pause_settings
+
+    agent_db.get_settings.return_value = {KEY: str(hint).lower()}
+    monkeypatch.setattr(network_pause_settings, "load", AsyncMock(return_value=SimpleNamespace(enabled=True)))
+    monkeypatch.setattr(network_pause, "existing", AsyncMock(return_value=False))
+    annotated = []
+
+    class Recorder:
+        task_id = "t1"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        def network_unavailable(self):
+            return network
+
+        def network_endpoint(self):
+            return None
+
+        def execution_signal(self):
+            return None
+
+        async def annotate(self, metadata):
+            annotated.append(metadata)
+
+    async def scenario():
+        async with _pool(tmp_path, monkeypatch, ScriptedRun(_events())) as (pool, _, _):
+            async with pool._record_run("w1", Recorder()):
+                pass
+            assert pool._engine_runs.get("w1", {}).get("network_unavailable") is not None if network else True
+            assert [m["interruption_reason"] for m in annotated] == expected
 
     asyncio.run(scenario())

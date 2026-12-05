@@ -43,7 +43,19 @@ within each shard lets idle workers take queued cases from busy workers. New
 files use their item count times the median seconds per item of the collected,
 recorded files. CI uploads each shard's JUnit report (including setup and
 teardown) for seven days, even when tests fail.
-After a completed run, refresh the committed weights with an authenticated `gh`:
+
+Shard selection happens at collection time. When pytest runs under xdist, the
+controller process collects the whole tree once (without the shard variables
+applying to that planning collection), computes each node id's shard with the
+same weights as above, and hands the plan to every worker through
+`pytest_configure_node`. A worker then uses `pytest_ignore_collect` to skip
+files its shard never owns before they are imported, so each worker imports
+only its own shard's test files instead of all ~1500; a file split across
+shards is still imported and its foreign tests are deselected. The assignment
+of every test is identical to collecting everything and deselecting
+afterwards; a non-xdist run (or a worker without a plan) keeps that older
+path. After a completed run, refresh the committed weights with an
+authenticated `gh`:
 
 ```bash
 python scripts/refresh_shard_durations.py RUN_ID
