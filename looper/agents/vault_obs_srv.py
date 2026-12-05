@@ -7,6 +7,7 @@ calls to ``/v1/search``, ``/v1/read`` and ``/v1/apply``. Writes are never retrie
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import unicodedata
 from pathlib import Path, PurePosixPath
@@ -32,6 +33,26 @@ def check_url(raw: Any, name: str = "obs_srv_url") -> str:
     if parts.query or parts.fragment:
         raise ValueError(f"{name} must have no query or fragment")
     return raw.strip().rstrip("/")
+
+
+def is_loopback_url(url: str | None) -> bool:
+    """Whether ``url`` names this machine by itself (``localhost`` or a loopback address), judged by its host text
+    alone: no name lookup. Anything else, a LAN name or a container host alias included, is a remote service."""
+    try:
+        host = urlsplit(url or "").hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
 
 
 def _token_problem(token: str) -> str | None:
