@@ -359,7 +359,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
             *([*consult_args(), "--disable-slash-commands"] if launch.explore else
               consult_args() if launch.consult else
               read_only_args(launch.library, cwd=cwd if cwd is not None else Path.cwd(),
-                             add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs))
+                             add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), web=not launch.no_web)
               if launch.read_only else
               SHELL_PERMISSION_ARGS if launch.shell_sandbox is not None else permission_args()),
             *peer_args(launch.agent_teams),
@@ -413,7 +413,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
         from the final launch environment: a backend switch it keeps on (Bedrock, Vertex, Foundry and the others of
         ``TRANSLATED_BACKEND_ENV``, from the settings or inherited) takes it away, and so does a compatible or
         translated endpoint."""
-        if launch.explore:
+        if launch.no_web:
             return False
         try:
             environment = self.environment(launch)

@@ -21,7 +21,8 @@ from .. import (task_manager_alerts, task_manager_runtime, task_manager_denials,
                 task_manager_network, task_manager_project_instructions, task_manager_readback, task_manager_refs,
                 task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
 from .. import git_confinement, git_jail, task_workspaces
-from ..agent_settings import Access, Launch
+from ..agent_settings import Access, AgentType, Launch
+from .. import research
 from ..claude_cli import ClaudeRunRecorder, ResidentClaude
 from ..library import EMPTY_LIBRARY
 from ..project_execution import ProjectExecution
@@ -409,8 +410,9 @@ class TaskManagerAgent:
             reopened = await task_workspaces.reopen(task, runtime_root=self.pool.runtime_root, links=links, note=note)
         except task_workspaces.TaskWorkspaceError as exc:
             raise Refused(RefuseReason.WORKSPACE, str(exc)) from exc
+        # A research task's Manager never writes: it is always the orchestrated one, with research access.
         direct = (tasks.interaction_mode(task["status"]) is tasks.InteractionMode.DIRECT
-                  and reopened.mode is task_workspaces.ReopenMode.WRITE)
+                  and reopened.mode is task_workspaces.ReopenMode.WRITE and not research.is_research(task))
         self.mode = "direct" if direct else "orchestrated"
         phase: Literal["launch", "resume"] = "resume" if self.session_id else "launch"
         if direct and (unsupported := await asyncio.to_thread(task_manager_sandbox.platform_problem)) is not None:
@@ -445,7 +447,8 @@ class TaskManagerAgent:
                 if hook is None:
                     raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE, "The outbound review hook is unavailable.")
             run = Launch(settings=settings, library=library, role=None,
-                         access=Access.FULL if direct else Access.READ_ONLY, tool_hook=hook)
+                         access=(Access.FULL if direct else research.task_access(task, AgentType.TASK_MANAGER)
+                                 or Access.READ_ONLY), tool_hook=hook)
             if direct:
                 allowed = task_conversations_settings.manager_mcp()
                 try:

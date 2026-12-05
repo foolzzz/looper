@@ -432,7 +432,7 @@ async def for_project(project: Mapping | None) -> VaultConfig | None:
 async def for_task(task_id: str) -> tuple[VaultConfig | None, str]:
     task = await db_tasks.get_task(task_id)
     project = await db_projects.get_project(task["project_id"]) if task and task.get("project_id") else None
-    if not ProjectExecution.from_row(project).vault_on:
+    if not ProjectExecution.for_task(project, task).vault_on:
         return None, "this task's project has the knowledge vault off"
     config, problem = await load_any()
     return config, "" if config else problem or "the knowledge vault is not configured"

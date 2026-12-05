@@ -203,7 +203,7 @@ def _task(row: Mapping[str, Any]) -> dict[str, Any]:
     task.pop("initiator", None)
     if "config" in task:
         task["config"] = _read_config(task["config"])
-    for field in ("template", "workflow", "process_record"):
+    for field in ("template", "workflow", "process_record", "research"):
         if isinstance(task.get(field), str):
             task[field] = json.loads(task[field])
     if isinstance(task.get("origin_reply_route"), str):
@@ -242,6 +242,7 @@ async def create_task(
     origin_thread: str | None = None,
     origin_reply_route: Mapping[str, str] | None = None,
     client_id: str | None = None,
+    research: Mapping[str, Any] | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any]:
     """Insert a task; ``schedule_id`` names the schedule that fired it, ``budget_usd`` its own spend cap.
@@ -257,8 +258,13 @@ async def create_task(
     ``origin_thread`` is the web chat thread it was asked in (None for a task from anywhere else), ``client_id``
     the API client it came through (None for none).
     ``origin_reply_route`` keeps the original chat and Lark message for progress after a channel restart.
+    ``research`` is a research task's marker (``agents.research.marker``), stored with the row and never changed
+    after (a trigger refuses it); its ``budget_usd`` is the task's own spend cap, so a research task is never
+    created without one, and it always runs ``in_place``.
     """
     pool = pool or get_pool()
+    if research is not None:
+        budget_usd, workspace_mode = research["budget_usd"], "in_place"  # it reads the checkout, in place
     now = datetime.now(timezone.utc)
     config_json = _config_json(config)
     # Real paths are what tasks.select compares. The stored text stays as the caller wrote it.
@@ -266,6 +272,7 @@ async def create_task(
     origin_column = ", origin_session" if origin_session is not None else ""
     origin_value = ", $28" if origin_session is not None else ""
     real_values = "$29, $30" if origin_session is not None else "$28, $29"
+    research_param = "$31" if origin_session is not None else "$30"
     await pool.execute(
         f"""
         INSERT INTO tasks (id, requirement, goal_id, work_dir, project_id,
@@ -273,9 +280,9 @@ async def create_task(
                            created_at, updated_at, schedule_id, budget_usd, chat_kind, chat_mention,
                            workspace_dir, workspace_mode, workspace_base, manager_id, template, origin_thread,
                            client_id, origin_reply_route, workflow, chat_group{origin_column},
-                           work_dir_real, workspace_dir_real)
+                           work_dir_real, workspace_dir_real, research)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14, $15, $16, $17, $18, $19, $20,
-                $21, $22::jsonb, $23, $24, $25::jsonb, $26::jsonb, $27{origin_value}, {real_values})
+                $21, $22::jsonb, $23, $24, $25::jsonb, $26::jsonb, $27{origin_value}, {real_values}, {research_param}::jsonb)
         ON CONFLICT (id) DO NOTHING
         """,
         task_id, requirement, goal_id, work_dir, project_id,
@@ -286,7 +293,7 @@ async def create_task(
         json.dumps(dict(origin_reply_route)) if origin_reply_route is not None else None,
         json.dumps(dict(workflow)) if workflow is not None else None, chat_group,
         *([origin_session] if origin_session is not None else []),
-        real_work, real_space,
+        real_work, real_space, json.dumps(dict(research)) if research is not None else None,
     )
     return {"task_id": task_id, "created_at": now.isoformat()}
 

@@ -385,6 +385,7 @@ WRITE_TOOLS = ("Edit", "Write", "NotebookEdit")
 # A consult has only these built-in reading tools, with no shell.
 CONSULT_TOOLS = ("Read", "Glob", "Grep")
 READ_ONLY_ALLOWED = ("Skill", "WebFetch", "WebSearch")
+WEB_TOOLS = ("WebFetch", "WebSearch")
 # How much of a refused call's input its record keeps.
 DENIAL_INPUT_CHARS = 200
 
@@ -396,7 +397,8 @@ def mcp_rule(server: str) -> str:
     return "mcp__" + re.sub(r"[^A-Za-z0-9_-]", "_", server)
 
 
-def read_only_args(library: AgentLibrary, *, cwd: str | os.PathLike[str], add_dirs: tuple[str, ...] = ()) -> list[str]:
+def read_only_args(library: AgentLibrary, *, cwd: str | os.PathLike[str], add_dirs: tuple[str, ...] = (),
+                   web: bool = True) -> list[str]:
     """The flags of a run that must not change files (a Planner's, ``Launch.read_only``), in place of
     ``permission_args``: Claude Code's default permission mode, pinned and with no one to answer its prompts
     (``READ_ONLY_MODE``), so that in ``--print`` mode it refuses every tool call it would ask about; without the
@@ -425,8 +427,11 @@ def read_only_args(library: AgentLibrary, *, cwd: str | os.PathLike[str], add_di
                           *(root for path in add_dirs for root in (Path(path).resolve(), Path(path).absolute()))))
     paths = [re.sub(r"([\\*?\[\]{}()])", r"\\\1", root.as_posix().rstrip("/")) for root in roots]
     reads = [f"{tool}(/{path}/**)" for path in paths for tool in CONSULT_TOOLS]
-    return [*READ_ONLY_MODE, "--disallowedTools", ",".join(("Bash", *WRITE_TOOLS, "EnterWorktree")),
-            "--allowedTools", ",".join((*reads, *READ_ONLY_ALLOWED, *servers))]
+    # A run without web (a research Planner's) has neither web tool, allowed or not.
+    allowed = READ_ONLY_ALLOWED if web else tuple(tool for tool in READ_ONLY_ALLOWED if tool not in WEB_TOOLS)
+    return [*READ_ONLY_MODE, "--disallowedTools",
+            ",".join(("Bash", *WRITE_TOOLS, "EnterWorktree", *(() if web else WEB_TOOLS))),
+            "--allowedTools", ",".join((*reads, *allowed, *servers))]
 
 
 # The tools that reach the operator's other Claude Code sessions on this machine: ListAgents lists them (with a

@@ -344,3 +344,29 @@ def test_a_direct_launch_warns_about_a_provider_credential_without_logging_it(mo
     assert bool(warned) is with_key and secret not in caplog.text
     if with_key:
         assert "ANTHROPIC_API_KEY" in warned[0]
+
+
+def test_a_research_task_s_manager_is_always_the_read_only_session_without_web(monkeypatch, tmp_path, setup_manager):
+    """A draft task would get the direct (writing) session; a research task never does, and its session has no web tool."""
+    from looper.agents import research
+
+    async def check(db):
+        executable, _ = setup_manager
+        directory = tmp_path / "r1"
+        directory.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(directory)], check=True, capture_output=True)
+        project = await projects.create_project(name="Project r1", work_dir=str(directory), pool=db)
+        marker = research.marker(source_kind="intent", source_id="I-0001", budget_usd=3, created_via="test")
+        await tasks.create_task(task_id="r1", requirement="Look", project_id=project["id"], status="draft",
+                                work_dir=str(directory), workspace_dir=str(directory), research=marker, pool=db)
+        pool = tm.TaskManagerPool(tmp_path / "runtime", executable, max_resident=lambda: 1)
+        try:
+            agent = pool.agent("r1")
+            await agent.prepare()
+            command = agent.resident.command
+            assert agent.mode == "orchestrated"
+            assert "WebFetch" not in command[command.index("--allowedTools") + 1]
+            assert "WebFetch" in command[command.index("--disallowedTools") + 1]
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch)

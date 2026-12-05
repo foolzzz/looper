@@ -473,7 +473,7 @@ async def _activity(task_id: str, summary: str) -> None:
 async def _execution(task: Mapping[str, Any]) -> ProjectExecution:
     """The execution settings of ``task``'s project, read now."""
     project = await db_projects.get_project(task["project_id"]) if task.get("project_id") else None
-    return ProjectExecution.from_row(project)
+    return ProjectExecution.for_task(project, task)
 
 
 async def _roles_on(task_id: str) -> bool:
