@@ -13,8 +13,9 @@ Scoped Managers use a machine-wide cap counting all Managers' processes and rese
 non-main session makes room with its session id kept for resumption, starts wait when none is idle, main never
 waits or gets evicted, and scoped non-main residents are reclaimed after the configured idle timeout.
 
-An API client's messages go to the session of that client (``session_routing.client_key``) whether routing is on or
-off, count toward the same cap, and with routing off stop with their worker once their queue is empty.
+An API client's messages go to the session of that client (``session_routing.client_key``) with this Manager, the
+default one or a scenario Manager, whether routing is on or off; they count toward the same cap, and with routing off
+stop with their worker once their queue is empty.
 
 Switched off, new messages go to main again: main's worker keeps the messages it holds in order, the other workers
 finish theirs, and their processes stop once idle (``sweep``).
@@ -259,12 +260,12 @@ class SessionRouter:
             self._finish_scope_attempt(episode)
 
     def _client_session(self, envelope: MessageEnvelope) -> ManagerSession | None:
-        """The default Manager's session of the API client ``envelope`` came through; None for any other message
-        (the client is named by the web adapter from a verified token only: ``manager._message_client``)."""
-        from ..managers_api import DEFAULT_MANAGER_ID
+        """This Manager's session of the API client ``envelope`` came through, the default Manager's or a scenario
+        Manager's (never its main session); None for any other message (the client is named by the web adapter from
+        a verified token only: ``manager._message_client``)."""
         from .manager import _message_client, _message_origin
 
-        if self._agent.agent_id != DEFAULT_MANAGER_ID or _message_origin(envelope)["channel"] != "web":
+        if _message_origin(envelope)["channel"] != "web":
             return None
         client_id, _name = _message_client(envelope)
         return None if client_id is None else self.session(session_routing.client_key(client_id))
@@ -637,8 +638,9 @@ class SessionRouter:
         client_id, _ = _message_client(envelope)
         from ..managers_api import DEFAULT_MANAGER_ID
 
-        if self._agent.agent_id != DEFAULT_MANAGER_ID and not origin["group"]:
-            return session_routing.MAIN_KEY
+        if self._agent.agent_id != DEFAULT_MANAGER_ID and not origin["group"] \
+                and not (client_id and origin["channel"] == "web"):
+            return session_routing.MAIN_KEY  # an API client's message is its own session (``session_key_for``)
         if session_routing.scoped(self._agent.agent_id) and origin["group"]:
             return await self._scoped_key(envelope)
         if session_routing.operator_group_sessions(self._agent.agent_id) and origin["group"] \

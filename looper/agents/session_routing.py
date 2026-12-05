@@ -138,7 +138,7 @@ def parse_key_text(text: str) -> SessionKey:
 
 
 def client_key(client_id: str) -> SessionKey:
-    """The default Manager's session of the API client ``client_id``."""
+    """A Manager's session of the API client ``client_id`` (each Manager keeps its own sessions)."""
     return SessionKey(SessionKind.CLIENT, CLIENT_CHANNEL, client_id)
 
 

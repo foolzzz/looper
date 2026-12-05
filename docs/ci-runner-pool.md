@@ -54,7 +54,9 @@ not an access boundary (see "Who can run code on the pool").
   therefore not serialized; each route job instead counts the other runs' route jobs that are still queued or running,
   or finished less than 10 minutes ago without shard jobs yet, as `PER_RUN` reserved pods (`RESERVE_MIN`; a run that
   decided hosted reserves too, which is conservative). Shard jobs only exist after the route job and the `changes` job
-  have finished, which is why the reservation is needed. Bound: two `auto` route jobs that run at the same instant see each other (both are queued or running), so
+  have finished, which is why the reservation is needed. A run whose shards all ran on the pool and succeeded, and
+  whose summary job does not exist yet (it waits for the hosted prerequisites), reserves 1 pod for that job; once
+  created and queued, the job counts in `in_flight` instead. Bound: two `auto` route jobs that run at the same instant see each other (both are queued or running), so
   `auto` runs never commit more than `POD_CAP` pods. What can exceed it: a dispatch with `runner=phy` (it skips the
   rule), review-test pods (counted while they are queued or running, but they start independently of any route
   decision), a run whose `changes` job takes longer than 10 minutes (it stops reserving), and the listing lag of the
@@ -147,6 +149,15 @@ and the node's available memory. Read the database's peak from `memory.peak`: it
 peak is about `memory.peak` minus 1 GiB of process memory. The size at the end is after the tests' cleanup, far below
 the peak; do not read headroom from it. The 5-second sampler used for the table below has been removed.
 
+The same step also prints one `memory.stat` line per cgroup (the job and the database container) with `anon`, `file`,
+`shmem`, `file_dirty`, `file_writeback` and the `memory.events` counters `high`, `max`, `oom` and `oom_kill` (`n/a`
+when a file is missing). `memory.peak` alone cannot attribute the bytes: it counts reclaimable page cache (`file`) and
+tmpfs pages (`shmem`) together with process memory, so a container can sit at its peak with `oom_kill` 0. Read `anon`
+for what the database's processes actually hold, and add `shmem` on top for the tmpfs data. In `memory.events`,
+`max` > 0 with `oom_kill` 0 means the cgroup reached its limit and the kernel reclaimed memory without killing a
+process; a non-zero `oom_kill` is the hard failure. Every read falls back to `n/a` and the step stays `if: always()`,
+so the report never fails the job.
+
 Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run, pool shards 2, 3 and 4 of 4). A
 later full run in foolzzz/looper#2139 peaked higher (data directory up to 9.6 GB, database `memory.peak` up to
 10.7 GB); size by those numbers:
@@ -197,10 +208,12 @@ later full run in foolzzz/looper#2139 peaked higher (data directory up to 9.6 GB
   (8 pods) were measured with at least 54 GB available at the lowest point.
 - `review-tests` pods are counted in `PHY_POD_CAP` (they are `phy-looper` jobs), but a dispatch of that workflow is
   never refused, so they can add pods on top of the cap. Measured on one run (185 tests from four files, 29 s): the job
-  cgroup peak was 4.6 GB and the database container's peak 1.5 GB (its database is on the disk, not a tmpfs, and it
-  has no memory limit), about 6 GB against about 21 GB for a pull-request shard. The figure depends on the selected
+  cgroup peak was 4.6 GB and the database container's peak 1.5 GB (its database is on the disk, not a tmpfs; it now
+  has the shards' 13 GiB memory limit), about 6 GB against about 21 GB for a pull-request shard. A 40-minute review run
+  read 10.9 GB as the database container cgroup's `memory.peak` (its data on disk; how much of that was reclaimable
+  page cache was not measured). The figure depends on the selected
   tests; a long DB-heavy selection was not measured. Under the cap of 6, one pool run (4 pods) leaves room for 2 review
-  pods. A third review run at the same time, or an explicit `runner=phy` dispatch, waits for a pod, and a pool job
+  pods, and for 1 between its last shard and its summary job, which holds a reserved pod then. A third review run at the same time, or an explicit `runner=phy` dispatch, waits for a pod, and a pool job
   that waits more than 5 minutes makes the route send later runs hosted. So keep at most two review runs going while
   a pull-request run is on the pool. A review pod requests the same 22 GiB as a shard although it used about 6 GB.
 - If the **node** runs out of memory (other workloads share it) the kernel's OOM killer picks a process by its score;

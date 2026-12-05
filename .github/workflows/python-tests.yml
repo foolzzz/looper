@@ -332,8 +332,27 @@ jobs:
           PG_ID: ${{ job.services.postgres.id }}
         run: |
           read_cg() { cat "/sys/fs/cgroup/$1" 2>/dev/null || echo n/a; }
+          # One memory.stat line per cgroup. The snippet is POSIX sh so the same text runs on the host and inside the
+          # database container; every lookup falls back to n/a and the container call is guarded, so the step cannot fail.
+          MEM_STAT='
+          cg_field() {
+            if [ -r "$1/$2" ]; then
+              value=$(grep -h "^$3 " "$1/$2" 2>/dev/null | head -n1 | cut -d" " -f2 || true)
+              [ -n "$value" ] || value=n/a
+            else
+              value=n/a
+            fi
+            printf "%s" "$value"
+          }
+          memory_stat_line() {
+            echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) oom_kill=$(cg_field "$2" memory.events oom_kill)"
+          }
+          memory_stat_line "$1" "$2"
+          '
           echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak) oom_kill=$(grep -h '^oom_kill ' /sys/fs/cgroup/memory.events 2>/dev/null | cut -d' ' -f2)"
           docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) oom_kill=$(grep -h "^oom_kill " /sys/fs/cgroup/memory.events 2>/dev/null | cut -d" " -f2)"' || true
+          sh -c "$MEM_STAT" sh job /sys/fs/cgroup
+          docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup || true
           docker exec "$PG_ID" du -sm /var/lib/postgresql/data | awk '{print "database data dir at the end: " $1 " MB"}' || true
           echo "docker memory limit of the database container: $(docker inspect -f '{{.HostConfig.Memory}}' "$PG_ID") bytes (0 = none)"
           grep -E '^(MemTotal|MemAvailable):' /proc/meminfo

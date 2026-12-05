@@ -603,10 +603,12 @@ def _clients(args: argparse.Namespace, ctx: Context) -> int:
 
 
 def _doctor_arguments(parser: Parser) -> None:
-    pass
+    _operator_arguments(parser)  # the self checks read the server's settings: an API client may not run them
 
 
 def _doctor(args: argparse.Namespace, ctx: Context) -> int:
+    if not ctx.operator:
+        _use_operator(args, ctx)
     op = _online_operation(ctx, "system.check")
     status, answer = ctx.api().call(op.method, op.path, {})
     code = finish(status, answer, ctx.as_json, ctx.session)
@@ -635,6 +637,9 @@ def _config_arguments(parser: Parser) -> Any:
 
 
 def _config(args: argparse.Namespace, ctx: Context) -> int:
+    # Export and import carry the whole configuration (secrets included): the operator's, not an API client's.
+    if not ctx.operator:
+        _use_operator(args, ctx)
     if args.config_command == "export":
         name = "config.export"
         body = {"include_projects": args.include_projects, "include_secrets": args.include_secrets}
