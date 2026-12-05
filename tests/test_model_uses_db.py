@@ -37,7 +37,8 @@ def _shown(profile: dict) -> tuple:
 
 def test_with_no_setting_rows_each_use_is_todays_builtin_profile(monkeypatch) -> None:
     async def check(pool) -> None:
-        body = await list_uses()
+        # The domain operation adds the caller's operator flag on top of the read-only list body.
+        body = {**await list_uses(), "operator": True}
         assert validate_arguments(OPERATIONS[0].result, body) == body
         assert [row["id"] for row in body["uses"]] == [use.id for use in REGISTRY]
         by_id = {row["id"]: row for row in body["uses"]}
