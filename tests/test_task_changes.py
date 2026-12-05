@@ -57,10 +57,6 @@ class TestDelivery:
         async def scenario(h: Harness) -> None:
             await h.start()
             await h.until(lambda: h.held)
-            # Wait for the planning event's whole handling, including its tail change delivery: a supplement
-            # stored before that tail can be taken into a CHAT turn ahead of s1's decision. Stored only once the
-            # event is fully done, it is guaranteed to reach the turn after the decision (the worker is still held).
-            await h.until(lambda: not h.planner._handling_message)
             await _change(h, agent_db, nudge=False)
             await h.release(WORK_OK)
             await h.finished()
