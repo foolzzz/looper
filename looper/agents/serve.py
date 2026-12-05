@@ -54,7 +54,7 @@ from .channels.registry import ChannelRegistry
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
-from . import admission, db_backup, keeper, output_gate, overload_recovery, self_check, task_containers
+from . import admission, db_backup, host_admission, keeper, output_gate, overload_recovery, self_check, task_containers
 from .kept_run import DetachKind, KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
@@ -1163,6 +1163,7 @@ async def _run_agent_system_watched(
                 await git_confinement.load_profile_denies(runtime_root, ops.path)
                 await git_confinement.report_unconfined()
                 await admission.initialize()
+                await host_admission.initialize()
                 await persona.load()
                 from .channels import down_alert_settings
                 await down_alert_settings.load()

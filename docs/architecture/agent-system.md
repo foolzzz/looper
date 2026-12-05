@@ -761,6 +761,10 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   follow-up, produce the fixed failure notice with the turn's existing blocks. Off, replies, prompts,
   command lines, record writes and channel calls retain their existing behavior. Dashboard controls and
   turn metrics await their respective UI and metrics work.
+- **Host admission** (`host_admission.py`, `engine.host_admission.mode`, default off): the operator-only v1
+  operations `host_admission.get`, `host_admission.update` and `host_admission.release` read the mode and
+  waiters, switch between `off`/`observe`/`enforce`, or release one waiting run. They are not chat settings and
+  change no model-visible content; see [Host admission for heavy work](#host-admission-for-heavy-work).
 - **Session budget** (`session_budget.py`, `tiers/manager_budget.py`, `manager.turn_budget_usd`, default off;
   assistant-layer RFC section 5.4): after handing a user or completion turn's reply to its channel, the Manager
   keeps that session's lock while it records the final main-loop context and turn cost and applies `decide`.
@@ -3947,8 +3951,11 @@ cost. The task cap and "raise the cap and continue" sum the recorded costs, so
 they use the same basis. `GET /api/tasks/:id` counts the runs of each basis
 (`equivalent_runs`: a runtime's own login, `provider_price_runs`: an API key provider).
 
-**Unknown prices.** `run_usage.CostStatus` is the shared `known` / `unknown` state for model prices,
-usage, cap accounting, consults and cost metrics. The Claude Code alias table follows actual reported model ids
+**Unknown prices.** `run_usage.CostStatus` is the shared coverage state for model prices,
+usage, cap accounting, consults and cost metrics: `known` and `unknown` keep their meaning, and the cost guard
+adds `estimated` (token-priced read-side for an interrupted or failed record) and `subscription_unpriced`
+(a subscription run without a per-token price, counted outside dollars). The Claude Code alias table follows
+actual reported model ids
 (`model` and `modelUsage`), including `haiku` → `claude-haiku-5-5`. Haiku 5.5 has no authoritative token-rate
 source in this repository, so it stays unknown; the Haiku 4.5 price is not reused. Known model rates retain their
 existing sources in `runtimes/pricing.py`; provider/protocol catalog overrides still take precedence.
@@ -4355,6 +4362,47 @@ start, and they reach the provider's rate limits, the machine's processes and
 memory, and the spend at once. The knobs that bound it: a schedule's
 `max_parallel_runs` and `task_limits`, the role defaults in Settings → Roles,
 and a task's own limits.
+
+### Host admission for heavy work
+
+`engine.host_admission.mode` (`off` by default; operator-only
+`host_admission.get/update/release`, never part of chat settings) adds a
+host-level gate in front of the account slot. It only wraps heavy process
+starts — Worker and Reviewer runs, acceptance checks and wait-command checks —
+and never a Manager or Planner turn, a consult, the processor or the routing
+loop, so decisions and message draining continue while the machine cannot
+start another heavy process. The verdict is a pure function of the host's
+one-minute load per CPU, available-memory ratio, the control-plane fence and
+the number of heavy runs already admitted, evaluated per lane with separate
+background and user-task thresholds and a lower resume threshold (hysteresis).
+At most one heavy run is admitted per 15 s check interval.
+
+In `observe` mode every entry reads the signals once, counts and logs what
+enforce mode would hold, and starts immediately: nothing is ever delayed. In
+`enforce` mode eligible runs queue in memory, oldest and highest-priority lane
+first. Background and scheduled work stops waiting after 30 minutes and fails
+with the typed transient cause `host_overload`, handled by the existing failure
+flow; a user task is never failed automatically — after 10 minutes it appears
+in the operator's "needs you" summary (`host_holds`) and keeps waiting until an
+operator releases it with `host_admission.release`. A run waiting here is
+excluded from a service drain, and a stop while waiting cancels it immediately
+without leaving state behind. The gate holds no durable state, so a server
+restart starts with an empty queue.
+
+The host signals describe the machine that runs the service. When heavy work
+shares a container VM with the service's database, the VM can run out of memory
+while the host looks fine, and the default signals cannot see it. An optional,
+default-off source covers that blind spot: set the environment variable
+`LOOPER_HOST_ADMISSION_VM_CONTAINER` to the name of a running container on the
+same VM and the gate reads `MemAvailable` and `SwapFree` from inside it
+(`docker exec <name> cat /proc/meminfo`, 5 s timeout) in a background refresher: one read in flight, refreshed every 30 s, and the start path only looks at the cached value (missing or older than 60 s counts as unknown, so the first starts after boot see no reading). Low
+available memory (hold below 10%, resume above 15%; background 15%/20%) or
+nearly exhausted swap (hold below 5%, resume above 10%; background 10%/15%)
+holds with reason `vm_memory`. A failed or timed-out read is "unknown" and
+never holds, delays or fails a start by itself; in `observe` mode the
+reading is only counted and logged. Without the variable nothing is read.
+Observe mode does not register running owners, so the concurrency-limit
+reason is not counted there; calibrate that limit in `enforce` only.
 
 ### Project lessons: bounded hints with frozen task snapshots
 
@@ -6751,8 +6799,18 @@ use the same role/currency's last 30 days' P95, at least $0.50 ($0.05 for proces
 No samples uses the floor with `estimate_source=floor_no_samples`. OAuth subscription equivalents and real spend
 use separate counters. Startup and each new scheduler day rebuild history, P95 and running reservations; the
 scheduler, subscriptions and guard share `Scheduler.day_start`, with the existing server-local default.
-A completed record replaces its reservation with actual cost. Unknown costs remain unknown; these estimates are
-admission accounting, not a provider billing guarantee.
+A completed record replaces its reservation with its reported cost. A finished record whose runtime never reported
+a cost is classified read-side into one of four coverage states instead of one undifferentiated unknown flag:
+`known` (a reported cost, or a run that ended before any model call — no model and no tokens — which counts zero
+dollars and leaves the scope's status untouched); `estimated` (recorded tokens priced from the run's frozen price
+snapshot, its provider catalog first and then the built-in table; the estimated dollars count toward the scope's
+caps and nothing is written back to the record); `subscription_unpriced` (a subscription/OAuth run whose runtime
+has no per-token price, counted by runs and never in dollars — its limits are the admission reservation and
+usage-window holds, not dollar caps); and `unknown` (a genuine price gap on a priced account, whose scope's cap
+cannot be verified). A scope's status is the worst of its records, ordered known < estimated < subscription_unpriced
+< unknown, and each scope also carries the typed run counts and its `unpriced_models`. A price gap is fixed by
+setting the model's price in the provider's model catalog, after which the next rebuild prices the records from
+that catalog. These estimates are admission accounting, not a provider billing guarantee.
 
 Observe adds only internal `metadata.reservation` and `metadata.cost_guard` and server log records. It records
 would-admit/ask/deny outcomes, but never enforces, asks, sends, changes retries, adds a soft cap or changes a
@@ -9390,7 +9448,7 @@ return) and deletes rows undone, or missing, for 30 days; a source that cannot b
 
 #### The Manager's acknowledgement tools
 
-`looper_attention_ack` (actions `preview`, `acknowledge`, `reject`) and `looper_attention_undo` are the default
+`looper_attention_list` (read-only), `looper_attention_ack` (actions `preview`, `acknowledge`, `reject`) and `looper_attention_undo` are the default
 Manager's, behind their own switch `attention.manager_ack.enabled` (operator only: `attention.manager_ack_get` /
 `attention.manager_ack_update`, default off, and in effect only while `attention.enabled` is on). Off, the tool list
 and the system prompt are byte-identical to before. They are `RestrictedTool(Audience.OPERATOR)` mounted in
@@ -9403,8 +9461,19 @@ same refusal of gates, confirmations, spend holds and failure holds with the ope
 rules), undo through `attention_acks.undo`, and `reject` (intents only) through `attention_acks.reject_intents`, that
 is `intents.reject`. The tool description says the difference in one line: acknowledging stops the reminders and the
 intent stays pending until it expires; rejecting closes it and the same request is not proposed again for 30 days.
-`preview` lists what a kinds filter holds (key, kind, title; at most 20) and changes nothing; the model acts on that
-list with keys or with kinds and `expect_count`.
+`looper_attention_list` is how the model reads the list: per kind the pending count and up to 20 items (id, a one-line
+summary, since when), changing nothing, with the same availability as the other two (the operator's own direct chat
+and console turns; never a group, an API client or another person's chat, pinned by tests). The list
+gives every item its kind's fixed label and its id, never a title: a title (a schedule's name, which an API client or a
+group-level task Manager can change; an intent's text; a reminder's text) can come from someone other than the
+operator, so the list holds no such text and does not mark the turn. A preview of ids shows titles and marks the turn
+as holding outside content (every kind). Every acknowledge or reject that covers at least one item, of any kind and in
+any turn, marked or not, shows the confirmation page: a title can reach the model by a read that marks nothing (a
+schedule tool's own list, an earlier turn), so there is no list-to-act path that skips it, and the page says the titles
+may have been written or changed by others. `preview` needs a non-empty
+`keys` list (ids from the list) and shows what exactly those items are (key, kind, title; at most 20), changes nothing,
+and without ids is refused with an error that names the list tool; the model acts with keys or with kinds and
+`expect_count` (the count the list gave).
 
 A turn that holds outside content (`Call.outside`: leads the turn's search found, a session that found leads,
 another person's message, a session mark that cannot be read) does not run an acknowledge or a reject: the tool
@@ -11044,6 +11113,23 @@ is refused. Installing again replaces the old unit, so a
 database URL that unit carried is gone. The unit stays mode 0600, because it
 can hold API keys.
 
+When the database URL names a loopback host (`localhost`, `127.0.0.1` or
+`::1`) and either the backup command starts with `docker` or a `docker` CLI is
+on PATH, `looper service status` treats the database as Docker-hosted and,
+when the service is not answering or answers with a failing or warning check
+(a degraded service that still exits 0), probes Docker with read-only calls
+only: `docker info` (bounded by a 3 s timeout) says whether the daemon runs,
+then `docker ps` (also bounded by a 3 s timeout) says whether the container
+named by the backup command, or the one publishing the database URL's port,
+is up. If the daemon is down it adds one
+line telling the operator to start Docker Desktop, and if only the container
+is down it names that container; both point at Docker Desktop's "Start Docker
+Desktop when you sign in" setting. The probe never starts Docker or a
+container, and a remote or non-Docker database makes no Docker call and prints
+no extra line. On macOS, `looper service install` adds the same start-at-login
+recommendation once for a Docker-hosted database, without changing any Docker
+setting.
+
 Every process the server starts (an agent's runtime and the MCP servers that
 runtime starts, a schedule gate, a probe, and a git, ps or lark-cli helper)
 starts from an allowlist of the server's environment (`looper/child_env.py`:
@@ -12453,6 +12539,30 @@ implementation supplies it and is retested.
   `DELIVERY_WINDOW` (72 hours) from `recorded_at`; reads filter expired entries
   and inbox status refreshes clean them up. A catch-up gap can be acknowledged like any Needs you item
   ([Needs you: acknowledging items](#needs-you-acknowledging-items)); it shows again when its detail changes or after 24 hours.
+  **What the operator sees.** Each startup or retry pass that did not handle
+  messages writes one typed record per chat to the same inbox
+  (`catchup_unhandled`): chat id, chat name when observed, message count (unknown
+  for a window that was dropped without listing), oldest and newest time, and a
+  reason: `too_old` (older than the recovery start or the age cap),
+  `boundary_expired` (the restart boundary had expired) or `failure` (a window
+  dropped after a listing failure, with the drop reason in `detail`). Only
+  messages addressed to the bot (direct, or a group mention) that no earlier
+  pass handled are counted. Message ids and window keys already recorded are
+  remembered for `DELIVERY_WINDOW`, so replaying the same loss after a restart
+  adds nothing. `system.status.channels.<channel-id>.catchup.unhandled` lists the
+  records (omitted while there are none) and a dropped window a record covers
+  carries its `record_id`; the self-check shows the record instead of that window
+  (`lark_catchup:<channel>:record:<id>`).
+  After the records are written the adapter sends the operator one direct message
+  from the bot (the channel's `operator_sender_id`; never a chat, and nothing is
+  sent while that id is unset or not a user id): the chats by name, the message
+  counts, the time span and a request to forward what is still needed. Records are
+  marked noticed before the send, so a restart or a later pass does not repeat
+  it; a record written while no operator id is set is announced by the first pass
+  after one is set. Acknowledging the record's Needs you item
+  ([Needs you: acknowledging items](#needs-you-acknowledging-items)) turns its
+  self-check row to `ok`, under the same rule that lists the item again (its text
+  changes, or 24 hours pass).
   Thread containers use the same raw history API;
   no message search or search scopes are required. Raw parent/root ids take the
   same gate routing path as live replies.

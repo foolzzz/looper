@@ -1707,7 +1707,7 @@ class AgentHTTPServer:
                   self._check_results.get(check.get("id"), check) if check.get("id") in self_check.CLAUDE_CHECK_IDS
                   else check for check in self._self_checks]
         if (registry := getattr(self, "_channels", None)) is not None:
-            checks.extend(registry.start_checks())
+            checks.extend(await attention.settle_catchup_checks(registry.start_checks()))
         if (failed_sign_ins := self._login_limiter.recent_failures()) > operator_auth.ATTEMPT_ALERT_FAILURES:
             checks.append({"id": "sign_in_attempts", "status": "warn", "label": "P2: sign-in attempts",
                            "detail": f"{failed_sign_ins} failed sign-ins in the last "
