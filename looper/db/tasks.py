@@ -151,11 +151,13 @@ def planner_agent_id(task_id: str) -> str:
 
 
 class FailKind(str, Enum):
-    """Why a failed task failed, when code can tell (``tasks.fail_kind``)."""
+    """Why a failed task failed, when code can tell (``tasks.fail_kind``); also why the Planner stopped one."""
 
     TASK_BUDGET = "task_budget"  # it reached its project's task spend cap (task_budget_usd)
     QUOTA_EXHAUSTED = "quota_exhausted"
     ENVIRONMENT = "environment"
+    # Not a failure: its plan stopped at the Planner's model-request limit (``stopped``); a restart resumes planning.
+    PLANNER_REQUEST_CAP = "planner_request_cap"
 
 
 def _config_json(config: Mapping[str, Any] | None) -> str:

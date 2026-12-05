@@ -138,27 +138,25 @@ it creates no issue or comment.
 
 ### Memory of a pool shard
 
-Stop-gap: pool shard 4's database keeps the 13 GB memory limit but its data directory is on the node's disk, not a
-tmpfs, because that shard's data outgrew the 10 GB tmpfs (out-of-space errors). Its pool settings are applied with
-`ALTER SYSTEM` (the data directory survives the restart). The report step prints the data directory's size at the end.
+Each pool shard's database is a Docker service container with two explicit limits, identical for every shard: its
+data directory is a tmpfs capped at 10 GB (`--tmpfs /var/lib/postgresql/data:size=10g`) and its memory is limited to
+13 GB (`--memory 13g --memory-swap 13g`, no swap). A restart empties the tmpfs, so the pool's durability and vacuum
+settings are written into an init script in `/docker-entrypoint-initdb.d/` rather than applied with `ALTER SYSTEM`.
+The tmpfs cap is below the memory limit on purpose, so a full tmpfs ends as an out-of-space error from the database
+(the tests fail) before the memory limit can be reached by data. A `Report the pool shard's memory use` step prints,
+for every pool shard, the job's cgroup limit and peak, the database container's cgroup peak and limit, and the node's
+available memory. Read the database's peak from `memory.peak`: it includes the tmpfs, so the tmpfs peak is about
+`memory.peak` minus 1 GiB of process memory. The 5-second sampler used for the table below has been removed.
 
-Each pool shard's database is a Docker service container with two explicit limits: its data directory is a tmpfs
-capped at 10 GB (`--tmpfs /var/lib/postgresql/data:size=10g`) and its memory is limited to 13 GB
-(`--memory 13g --memory-swap 13g`, no swap). The tmpfs cap is below the memory limit on purpose, so a full tmpfs
-ends as an out-of-space error from the database (the tests fail) before the memory limit can be reached by data. A `Report the pool shard's memory use` step prints, for every pool shard, the
-job's cgroup limit and peak, the database container's cgroup peak and limit, the data directory's size at the end,
-and the node's available memory. Read the database's peak from `memory.peak`: it includes the tmpfs, so the tmpfs
-peak is about `memory.peak` minus 1 GiB of process memory. The size at the end is after the tests' cleanup, far below
-the peak; do not read headroom from it. The 5-second sampler used for the table below has been removed.
-
-The same step also prints one `memory.stat` line per cgroup (the job and the database container) with `anon`, `file`,
-`shmem`, `file_dirty`, `file_writeback` and the `memory.events` counters `high`, `max`, `oom` and `oom_kill` (`n/a`
-when a file is missing). `memory.peak` alone cannot attribute the bytes: it counts reclaimable page cache (`file`) and
-tmpfs pages (`shmem`) together with process memory, so a container can sit at its peak with `oom_kill` 0. Read `anon`
-for what the database's processes actually hold, and add `shmem` on top for the tmpfs data. In `memory.events`,
-`max` > 0 with `oom_kill` 0 means the cgroup reached its limit and the kernel reclaimed memory without killing a
-process; a non-zero `oom_kill` is the hard failure. Every read falls back to `n/a` and the step stays `if: always()`,
-so the report never fails the job.
+The same step also prints one `memory.stat` line per cgroup (the job and the database container), read once at the
+end of the shard (a point-in-time reading, not the peak — the peak stays on the `memory.peak` line), with `anon`,
+`file`, `shmem`, `file_mapped`, `file_dirty`, `file_writeback` and the `memory.events` counters `high`, `max`, `oom`
+and `oom_kill` (`n/a` when a file is missing). `memory.peak` alone cannot attribute the bytes: it counts reclaimable
+page cache (`file`) and tmpfs pages (`shmem`) together with process memory, so a container can sit at its peak with
+`oom_kill` 0. Read `anon` for what the database's processes actually hold, and add `shmem` on top for the tmpfs data.
+In `memory.events`, `max` > 0 with `oom_kill` 0 means the cgroup reached its limit and the kernel reclaimed memory
+without killing a process; a non-zero `oom_kill` is the hard failure. Every read falls back to `n/a` and every report
+command is guarded with `|| true`, and the step stays `if: always()`, so the report never fails the job.
 
 Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run, pool shards 2, 3 and 4 of 4). A
 later full run in foolzzz/looper#2139 peaked higher (data directory up to 9.6 GB, database `memory.peak` up to

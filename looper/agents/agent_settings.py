@@ -912,6 +912,14 @@ async def fallback_settings(settings: AgentSettings, role: AgentType) -> AgentSe
         from .acp_guards import AcpFallbackError
 
         raise AcpFallbackError("ACP Reviewer pilot cannot enter or leave a Profile fallback")
+    from . import fallback_policy
+
+    # A fallback to another runtime or provider account is another party seeing the run: the operator's switch can refuse it.
+    # Same-runtime, same-provider fallbacks, and every install with no row, never read the switch's value here.
+    if (fallback_policy.crosses(settings.profile, profile)
+            and await fallback_policy.load() is fallback_policy.Mode.REFUSE):
+        raise fallback_policy.CrossRuntimeFallbackRefused(
+            fallback_policy.step(settings.profile), fallback_policy.step(profile))
     return await _check_profile_settings(replace(settings, profile=profile,
                                                  profile_error=None, pricing_catalog=()), role)
 
@@ -1651,6 +1659,13 @@ def role_config_fields(role: str, data: dict[str, Any]) -> dict[str, Any]:
                 f"{name} is an agent setting: set it on the {role}'s role layer "
                 "(agent_settings.update_role: POST /api/v1/agent_settings/update_role)"
             )
+    if "max_turns" in data:
+        from .turn_request_cap import MaxTurnsError, check_max_turns
+
+        try:
+            check_max_turns(data["max_turns"])
+        except MaxTurnsError as exc:
+            raise SettingsError(str(exc)) from None
     from ..db.role_configs import _UPDATABLE_FIELDS
 
     unknown = sorted(set(data) - set(_UPDATABLE_FIELDS))

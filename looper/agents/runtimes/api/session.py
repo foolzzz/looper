@@ -15,6 +15,7 @@ from ....db import api_sessions
 from ... import claude_cli, log_redaction
 from ...ops import OpError
 from ...run_usage import Price, Usage, run_usage
+from ...turn_request_cap import DEFAULT_REQUEST_CAP
 from .. import StopMethod, pricing
 from ..cancel import TurnCancel, TurnCancelled
 from .adapter import Descriptor, KEY_ENV
@@ -89,6 +90,7 @@ class ApiSession:
         self._contexts: dict[str, int | None] = {}
         self._cancel: TurnCancel | None = None
         self._turn_done: asyncio.Event | None = None
+        self._max_requests = DEFAULT_REQUEST_CAP  # replaced before every turn by set_turn_budget
 
     @property
     def started(self) -> bool:
@@ -151,6 +153,10 @@ class ApiSession:
         if self._session:
             self._contexts[self._session] = await api_sessions.context_tokens(self._session)
         self._descriptor = descriptor
+
+    def set_turn_budget(self, *, max_requests: int) -> None:
+        """The most model requests the next turn may make (``turn_request_cap``)."""
+        self._max_requests = max_requests
 
     def set_turn_tools(self, tools: Any) -> None:
         self._tools = tools
@@ -246,12 +252,13 @@ class ApiSession:
                            "tool_use_id": event.call.call_id, "content": event.outcome.text,
                            "is_error": event.outcome.is_error}]}})
 
+        max_requests = self._max_requests  # this turn's, whatever a later turn is given
         if not self._session:
             await api_sessions.create(sid, descriptor.protocol.value)
         try:
             result = await self._loop.run(target=self._target, system_prompt=self._prompt, user_text=text,
                         session_id=sid, transcript=transcript, tools=tools, cancel=cancel, emit=emit,
-                        over_cap=lambda: stop is not None and stop() is not None, max_requests=30)
+                        over_cap=lambda: stop is not None and stop() is not None, max_requests=max_requests)
         finally:
             # An interrupted or failed first request has no conversation to resume.
             if not self._session and await api_sessions.last_turn(sid) is None:
@@ -291,7 +298,7 @@ class ApiSession:
             event.update(subtype="success", is_error=False, result=result.final_text)
         elif result.outcome is Outcome.MAX_REQUESTS:
             event.update(subtype="error_max_turns", is_error=True, errors=[
-                "the turn made 30 model requests, the most a turn may make; it stopped there, and what its tool calls did was not undone"])
+                f"the turn made {max_requests} model requests, the most a turn may make; it stopped there, and what its tool calls did was not undone"])
         elif result.outcome is Outcome.FAILED:
             # The typed error kind and status, for the failure's class (``failures.api``).
             event.update(subtype="error_during_execution", is_error=True, errors=[_error_message(result, model)],

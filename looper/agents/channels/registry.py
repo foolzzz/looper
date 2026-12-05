@@ -76,6 +76,8 @@ class ChannelRegistry:
         checks = []
         for channel in self.list_channels():
             for window in channel.get("catchup", {}).get("windows", []):
+                if window.get("record_id"):
+                    continue  # reported through its record below
                 state, chat, start = window["state"], window["chat_id"], window["start"]
                 times = [datetime.fromtimestamp(window[key], timezone.utc).isoformat() for key in ("start", "end")]
                 checks.append({
@@ -89,6 +91,18 @@ class ChannelRegistry:
                            if window["reason"] == "too_large"
                            else "Check the chat and forward any missed messages to Looper." if state == "dropped"
                            else "Looper will retry this window automatically.",
+                })
+            for record in channel.get("catchup", {}).get("unhandled", []):
+                times = [datetime.fromtimestamp(record[key], timezone.utc).isoformat() for key in ("oldest", "newest")]
+                count = record["message_count"]
+                checks.append({
+                    "id": f"lark_catchup:{channel['channel_id']}:record:{record['record_id']}",
+                    "label": "Lark catch-up dropped",
+                    "status": "fail",
+                    "detail": f"{record['chat_name'] or record['chat_id'] or 'Unknown chat'}: "
+                              f"{'an unknown number of' if count is None else count} messages not handled, "
+                              f"{times[0]} – {times[1]}; {record['reason']}",
+                    "fix": "Forward any you still need to Looper, then acknowledge this item in Needs you.",
                 })
         return checks
 

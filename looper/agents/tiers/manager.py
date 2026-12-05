@@ -94,6 +94,7 @@ from ..reported_files import prompt_name
 from .. import leads_model, message_parts, manager_persona_context, manager_turn_context, operator_profile, research_order, session_switch, untrusted as untrusted_text
 from ..turn_context import TURN_CONTEXT_CONTRACT, render as render_turn_context
 from ..research_order import ResearchSources
+from ..turn_request_cap import load_request_cap
 from ..runtimes import CLAUDE_CODE, ImageInput, InProcessTools, ReportsContext, ResidentSession
 from ..runtimes.api.loop import ToolCall, ToolOutcome, ToolSpec
 from ..runtimes.api.tools import ManagerTurnTools
@@ -1278,11 +1279,11 @@ class ManagerAgent:
                 if isinstance(text, str) and is_stop_command(text):
                     # Finish this stop before registering later messages from the same chat.
                     await self._stop_from_chat(envelope)
-                    bus.settle(envelope.message_id)
+                    await bus.settle(envelope.message_id)
                     continue
                 if isinstance(text, str) and chat_commands.is_status(text) and status_card.enabled():
                     await self._status_from_chat(envelope)
-                    bus.settle(envelope.message_id)
+                    await bus.settle(envelope.message_id)
                     continue
                 self._register_turn(envelope)
             queue.put_nowait(envelope)
@@ -1591,7 +1592,7 @@ class ManagerAgent:
                     await self._drain.wait_serving()
                 session = await self._router.target(envelope)
                 if session is RouteOutcome.ANSWERED:
-                    self._bus.settle_handled(envelope)
+                    await self._bus.settle_handled(envelope)
                     continue
                 if session is RouteOutcome.HELD:
                     continue
@@ -1615,7 +1616,7 @@ class ManagerAgent:
                 if not self._running:
                     break
                 if not self._router.holds_completion(envelope):
-                    self._bus.settle_handled(envelope)
+                    await self._bus.settle_handled(envelope)
         except asyncio.CancelledError:
             pass
 
@@ -2599,15 +2600,16 @@ class ManagerAgent:
             return StopResult.ALREADY_STOPPING
         if not self.can_interrupt and not token.admission_waiting:
             return StopResult.CANNOT_INTERRUPT
-        # Before anything is awaited: the stop is for this turn, never for one that starts meanwhile.
+        # Before anything is awaited: the stop is for this turn, never for one that starts meanwhile. Nothing below
+        # yields until the replies are queued, or the turn would end ahead of the stop's own answer.
         if not token.request_stop(via):
             return StopResult.NOT_RUNNING
-        self._mid_turn.stop(token)
         if token.ops_turn is not None and self.ops is not None:
             # At once, before Claude is stopped: a call it still has under way asks the user nothing and runs nothing.
             self.ops.stop_turn(token.ops_turn)
+        marks = [token.message_id, *self._mid_turn.stop(token)]
         if self._bus is not None:
-            self._bus.settle(token.message_id)  # a restart does not replay a message the user stopped
+            self._bus.settle_soon(marks)  # on the file-IO pool; a restart does not replay a message the user stopped
             if token.envelope is not None:
                 await self._send_status(token.envelope, "Stopping…", phase=True)
         return StopResult.STOPPING
@@ -3112,6 +3114,7 @@ class ManagerAgent:
 
     async def _converse(self, token: TurnToken, prepared: Prepared) -> str:
         """Send the prepared message to the started Claude, follow its events and end the turn's record."""
+        from ..runtimes.api.session import ApiSession
         from ..runtimes.runner.session import RunnerSession
 
         session = prepared.session
@@ -3301,9 +3304,12 @@ class ManagerAgent:
                 if isinstance(self._claude, InProcessTools) and self.ops is not None:
                     self._claude.set_turn_tools(ManagerTurnTools(self.ops, token.binding,
                                                                session_key=self._session_now().key))
+                if isinstance(self._claude, ApiSession):
+                    self._claude.set_turn_budget(max_requests=await load_request_cap("manager"))
                 if isinstance(self._claude, RunnerSession):
                     self._claude.set_turn_budget(provider_id=launch.profile.provider.id, model=launch.model,
-                                                 price=launch.price, limits=self._runner_limits)
+                                                 price=launch.price, limits=self._runner_limits,
+                                                 max_requests=await load_request_cap("manager"))
                 turn_text = self._mid_turn.open(token, prepared, turn_text)
                 try:
                     turn = await self._claude.run_turn(turn_text, on_event, tag=context_envelope,
@@ -3842,6 +3848,7 @@ class ManagerAgent:
     async def _handoff(self, switch: SessionSwitch, process: _Process, cancel: TurnCancel) -> str | None:
         """The handoff the running session writes before ``switch``; None when it writes none in time. A stop
         ends it with ``TurnStopped``: the old session and its process stay, and the next turn switches again."""
+        from ..runtimes.api.session import ApiSession
         from ..runtimes.runner.session import RunnerSession
 
         session = self._session_now()
@@ -3874,10 +3881,13 @@ class ManagerAgent:
                 if isinstance(self._claude, InProcessTools) and (session.session_runtime == "api"
                                                                or isinstance(self._claude, RunnerSession)):
                     self._claude.set_turn_tools(_HandoffTools())
+                if isinstance(self._claude, ApiSession):
+                    self._claude.set_turn_budget(max_requests=await load_request_cap("manager"))
                 if isinstance(self._claude, RunnerSession):
                     launch = process.launch
                     self._claude.set_turn_budget(provider_id=launch.profile.provider.id, model=launch.model,
-                                                 price=launch.price, limits=self._runner_limits)
+                                                 price=launch.price, limits=self._runner_limits,
+                                                 max_requests=await load_request_cap("manager"))
                 options = {"stop": lambda: recorder.cap_stop} if isinstance(self._claude, RunnerSession) else {}
                 async with asyncio.timeout(HANDOFF_TIMEOUT_SEC):
                     if outbound_hook.known_enabled() and process.launch.tool_hook is None:

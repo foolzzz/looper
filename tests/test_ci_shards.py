@@ -484,7 +484,7 @@ def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
-    assert "needs: [changes, route, agent-system, shard-partition, real-collection-shards, bridge-schema-pg18, provenance, dashboard, wheel-smoke]" in result
+    assert "needs: [changes, route, agent-system, shard-partition, real-collection-shards, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]" in result
     assert "if: always()" in result
     assert "SHARDS_RESULT: ${{ needs.agent-system.result }}" in result
     assert 'test "$SHARDS_RESULT" = success' in result
@@ -618,7 +618,9 @@ def test_workflow_docs_filter_uses_actual_changed_paths(
     tmp_path: Path, event: str, change: str, expected: str,
 ) -> None:
     workflow = (ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
-    changes = workflow.split("  changes:\n", 1)[1].split("\n  route:", 1)[0]
+    # Split at the next top-level job instead of naming its successor: another job
+    # (the changelog fragment check) now sits between changes and route.
+    changes = re.split(r"\n  (?=\S)", workflow.split("  changes:\n", 1)[1], maxsplit=1)[0]
     script = textwrap.dedent(changes.split("        run: |\n", 1)[1])
 
     def git(*args: str) -> str:

@@ -62,6 +62,23 @@ jobs:
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
+  changelog-fragment:
+    # Hosted and cheap: a pull request that changes looper/ or web/src/ must add a fragment under changes/.
+    # A separate job keeps a missing-fragment failure from cancelling the test shards' routing inputs.
+    name: Changelog fragment
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check the changelog fragment
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: python3 scripts/ci/check_changelog_fragment.py
+
   route:
     # Always hosted: it must work when the self-hosted pool is down. Fork pull requests, and anything the pool
     # cannot take right now, get hosted runners; see scripts/ci/phy_route.py. The name is read by that script.
@@ -131,7 +148,7 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-          ${{ matrix.runner == 'phy-looper' && (matrix.shard == 4 && '--memory 13g --memory-swap 13g' || '--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g') || '' }}
+          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g' || '' }}
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
@@ -154,10 +171,8 @@ jobs:
         env:
           PG_ID: ${{ job.services.postgres.id }}
           RUNNER_LABEL: ${{ matrix.runner }}
-          # Shard 4 of the pool keeps its database on the node's disk: its data outgrew the 10 GB tmpfs.
-          POOL_DISK_SHARD: ${{ matrix.runner == 'phy-looper' && matrix.shard == 4 }}
         run: |
-          if [ "$RUNNER_LABEL" = phy-looper ] && [ "$POOL_DISK_SHARD" != true ]; then
+          if [ "$RUNNER_LABEL" = phy-looper ]; then
             # Pool only. The database's data directory is a tmpfs (see the service options): the pool's shared disk was
             # the bottleneck when several pods wrote to it. A restart empties a tmpfs, so the settings go into an init
             # script that lives in the container's own filesystem and appends them to postgresql.conf whenever the
@@ -173,14 +188,9 @@ jobs:
             chmod 755 "$RUNNER_TEMP/zz-tune.sh"
             docker cp "$RUNNER_TEMP/zz-tune.sh" "$PG_ID:/docker-entrypoint-initdb.d/zz-tune.sh"
           else
-            # Concurrent schema creation/drop locks every table and index until commit.
+            # Hosted only: concurrent schema creation/drop locks every table and index until commit. Its data
+            # directory survives the restart, so ALTER SYSTEM in the running cluster is enough there.
             docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
-            if [ "$RUNNER_LABEL" = phy-looper ]; then
-              # The data directory survives the restart, so the pool settings are set in the running cluster.
-              for setting in "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '1GB'" "shared_buffers = '512MB'" "max_connections = 400"; do
-                docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ${setting/ = / TO }"
-              done
-            fi
           fi
           docker restart "$PG_ID"
           # Wait on TCP: while a new cluster is initialized only a temporary server answers, and only on the socket.
@@ -191,10 +201,6 @@ jobs:
             sleep 1
           done
           test "$(docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
-          if [ "$RUNNER_LABEL" = phy-looper ]; then
-            docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes','max_wal_size','max_connections')"
-            docker exec "$PG_ID" df -hT /var/lib/postgresql/data | awk 'NR==2{print "pgdata fs=" $2 " size=" $3}'
-          fi
 
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/checkout@v7
@@ -332,8 +338,10 @@ jobs:
           PG_ID: ${{ job.services.postgres.id }}
         run: |
           read_cg() { cat "/sys/fs/cgroup/$1" 2>/dev/null || echo n/a; }
-          # One memory.stat line per cgroup. The snippet is POSIX sh so the same text runs on the host and inside the
-          # database container; every lookup falls back to n/a and the container call is guarded, so the step cannot fail.
+          # One memory.stat line per cgroup, read at the end of the shard: a point-in-time reading, not the peak (the
+          # peak stays on the memory.peak line above). The snippet is POSIX sh so the same text runs on the host and
+          # inside the database container; every lookup falls back to n/a and every call is guarded, so the report
+          # cannot fail the job even when a cgroup file or the database container is gone.
           MEM_STAT='
           cg_field() {
             if [ -r "$1/$2" ]; then
@@ -345,17 +353,16 @@ jobs:
             printf "%s" "$value"
           }
           memory_stat_line() {
-            echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) oom_kill=$(cg_field "$2" memory.events oom_kill)"
+            echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) shmem=$(cg_field "$2" memory.stat shmem) file_mapped=$(cg_field "$2" memory.stat file_mapped) file_dirty=$(cg_field "$2" memory.stat file_dirty) file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) oom_kill=$(cg_field "$2" memory.events oom_kill)"
           }
           memory_stat_line "$1" "$2"
           '
-          echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak) oom_kill=$(grep -h '^oom_kill ' /sys/fs/cgroup/memory.events 2>/dev/null | cut -d' ' -f2)"
+          echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak) oom_kill=$(grep -h '^oom_kill ' /sys/fs/cgroup/memory.events 2>/dev/null | cut -d' ' -f2)" || true
           docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) oom_kill=$(grep -h "^oom_kill " /sys/fs/cgroup/memory.events 2>/dev/null | cut -d" " -f2)"' || true
-          sh -c "$MEM_STAT" sh job /sys/fs/cgroup
+          sh -c "$MEM_STAT" sh job /sys/fs/cgroup || true
           docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup || true
-          docker exec "$PG_ID" du -sm /var/lib/postgresql/data | awk '{print "database data dir at the end: " $1 " MB"}' || true
-          echo "docker memory limit of the database container: $(docker inspect -f '{{.HostConfig.Memory}}' "$PG_ID") bytes (0 = none)"
-          grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+          echo "docker memory limit of the database container: $(docker inspect -f '{{.HostConfig.Memory}}' "$PG_ID") bytes (0 = none)" || true
+          grep -E '^(MemTotal|MemAvailable):' /proc/meminfo || true
 
       - name: Upload shard durations
         if: always() && needs.changes.outputs.docs_only != 'true'
@@ -619,7 +626,7 @@ jobs:
 
   agent-system-result:
     name: Agent system tests
-    needs: [changes, route, agent-system, shard-partition, real-collection-shards, bridge-schema-pg18, provenance, dashboard, wheel-smoke]
+    needs: [changes, route, agent-system, shard-partition, real-collection-shards, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]
     if: always()
     # On the pool only when every shard ran there AND they all succeeded (the pool is then known to be alive, and the
     # check is not stuck behind a lost pool's queue even though this job runs after a cancel or a failure); hosted
@@ -637,10 +644,12 @@ jobs:
           WHEEL_RESULT: ${{ needs.wheel-smoke.result }}
           PARTITION_RESULT: ${{ needs.shard-partition.result }}
           REAL_COLLECTION_RESULT: ${{ needs.real-collection-shards.result }}
+          CHANGELOG_RESULT: ${{ needs.changelog-fragment.result }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
           test "$CHANGES_RESULT" = success
           test "$SHARDS_RESULT" = success
+          test "$CHANGELOG_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
           for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT" "$REAL_COLLECTION_RESULT"; do
             case "$result" in

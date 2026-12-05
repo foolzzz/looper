@@ -416,11 +416,12 @@ async def test_soft_cap_uses_capstop_usage_and_keeps_completed_tool_effects(tmp_
 
 
 @async_test
-async def test_request_limit_stops_at_thirty_and_bounds_upstream_ids(tmp_path):
+async def test_request_limit_stops_at_the_turn_budget_and_bounds_upstream_ids(tmp_path):
     async with FakeModelAPI([ResponseScript(events=[completed([call_item()], usage=TOKENS)])
                              for _ in range(30)]) as api:
         session, _ = await start(tmp_path, api.base_url)
         try:
+            session.set_turn_budget(max_requests=30)
             result, _ = await turn(session)
             assert result.result_event['subtype'] == 'error_max_turns'
             assert result.result_event['errors'] == [
@@ -430,6 +431,38 @@ async def test_request_limit_stops_at_thirty_and_bounds_upstream_ids(tmp_path):
             assert len(result.result_event['api']['upstream_ids']) == 30
         finally:
             await session.stop()
+
+
+@pytest.mark.parametrize('limit', [3, 50])
+@async_test
+async def test_turn_budget_is_the_limit_the_next_turn_is_given(tmp_path, limit):
+    calls = [ResponseScript(events=[completed([call_item()], usage=TOKENS)]) for _ in range(40)]
+    async with FakeModelAPI([*calls, ResponseScript(events=text_events('done', usage=TOKENS))]) as api:
+        session, _ = await start(tmp_path, api.base_url)
+        try:
+            session.set_turn_budget(max_requests=limit)
+            result, _ = await turn(session)
+            if limit == 3:  # only the number changed: the same outcome and wording as at any other limit
+                assert result.result_event['subtype'] == 'error_max_turns'
+                assert result.result_event['errors'] == [
+                    'the turn made 3 model requests, the most a turn may make; it stopped there, '
+                    'and what its tool calls did was not undone']
+                assert len(api.requests) == 3
+            else:  # past the old limit of thirty
+                assert result.result_event['subtype'] == 'success' and len(api.requests) == 41
+        finally:
+            await session.stop()
+
+
+@async_test
+async def test_a_session_given_no_budget_stands_on_the_default_not_thirty(tmp_path):
+    from looper.agents.turn_request_cap import DEFAULT_REQUEST_CAP
+
+    session, _ = await start(tmp_path, 'http://unused.invalid')
+    try:
+        assert session._max_requests == DEFAULT_REQUEST_CAP == 10_000
+    finally:
+        await session.stop()
 
 
 @pytest.mark.parametrize('kind,status,expected', [

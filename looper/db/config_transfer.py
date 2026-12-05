@@ -155,7 +155,8 @@ async def read_projects(conn: asyncpg.Connection) -> list[dict[str, Any]]:
     from .projects import EXECUTION_COLUMNS
 
     rows = await conn.fetch(
-        f"SELECT id, name, description, background, default_workflow, skill_proposals, acceptance_checks, memory_closeout, {', '.join(EXECUTION_COLUMNS)} FROM projects "
+        f"SELECT id, name, description, background, default_workflow, skill_proposals, acceptance_checks, memory_closeout, "
+        f"ladder, ladder_strong_profile, ladder_repeat, {', '.join(EXECUTION_COLUMNS)} FROM projects "
         "ORDER BY lower(name)"
     )
     return [dict(row) for row in rows]

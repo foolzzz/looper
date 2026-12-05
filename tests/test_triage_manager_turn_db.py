@@ -166,7 +166,10 @@ def test_the_user_preempts_a_triage_turn_which_falls_back_and_is_told_once(monke
             await _handed_off(pool)
             settled = []
             original = chat.bus.settle_handled
-            monkeypatch.setattr(chat.bus, "settle_handled", lambda e: (settled.append(e.message_id), original(e)))
+            async def settle(e):
+                settled.append(e.message_id)
+                await original(e)
+            monkeypatch.setattr(chat.bus, "settle_handled", settle)
             await chat.bus.start()
             await chat.manager.start(chat.bus)
             await chat.bus.publish(_wake())
@@ -212,7 +215,10 @@ def test_a_user_message_arriving_while_the_events_load_stops_the_turn_before_any
             await _handed_off(pool)
             settled = []
             original = chat.bus.settle_handled
-            monkeypatch.setattr(chat.bus, "settle_handled", lambda e: (settled.append(e.message_id), original(e)))
+            async def settle(e):
+                settled.append(e.message_id)
+                await original(e)
+            monkeypatch.setattr(chat.bus, "settle_handled", settle)
             await chat.bus.start()
             await chat.manager.start(chat.bus)
             await chat.bus.publish(_wake())

@@ -55,10 +55,11 @@ from typing import TYPE_CHECKING, Any
 
 from ..acp_guards import AcpFallbackError
 from ..supervisor import RECANCEL_SEC, cancel_tasks
+from .. import fallback_policy
 from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings, load_agent_settings, load_task_limit
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
-from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, vault
+from .. import admission, attempts, cost_guard, cost_dispatch, failures, host_admission, outbound_hook, proc_tree, reported_files, vault
 from .. import git_jail, git_safe, ref_links
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
@@ -315,6 +316,20 @@ def _work_failed(error: str, **extra: Any) -> dict[str, Any]:
 
 def _verify_failed(finding: str) -> dict[str, Any]:
     return {"passed": False, "findings": [finding], "summary": finding}
+
+
+def _with_refusal_code(result: dict[str, Any], code: str) -> dict[str, Any]:
+    """``result`` of a run that ended on its own failure because a fallback was refused: the typed code joins the
+    failure text (error, summary, first finding), so the run-end record says why no fallback started."""
+    note = f" [{code}]"
+    changed = dict(result)
+    for key in ("error", "summary"):
+        if isinstance(changed.get(key), str) and note not in changed[key]:
+            changed[key] += note
+    findings = changed.get("findings")
+    if isinstance(findings, list) and findings and isinstance(findings[0], str) and note not in findings[0]:
+        changed["findings"] = [findings[0] + note, *findings[1:]]
+    return changed
 
 
 def _severity_verdict(verdict: dict[str, Any]) -> dict[str, Any]:
@@ -759,6 +774,14 @@ class _QuotaWaitExpired(RuntimeError):
     pass
 
 
+class _HostWaitExpired(RuntimeError):
+    """A background run's bounded host-admission wait ended; carries the typed host reason."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"the host stayed overloaded ({reason})")
+        self.reason = reason
+
+
 @dataclass
 class RunContext:
     worker_id: str
@@ -1189,6 +1212,8 @@ class WorkerPool:
         self._runtime_root = runtime_root
         self._bus: MessageBus | None = None
         self._active: dict[str, WorkerProcess] = {}
+        # worker id -> typed code of a cross-runtime fallback the operator's switch refused (see _fallback_profile)
+        self._fallback_refused: dict[str, str] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         # The runs counted against their task's limit: worker id -> (role, task id).
         self._slots: dict[str, tuple[AgentType, str]] = {}
@@ -2246,6 +2271,11 @@ class WorkerPool:
             from .. import network_pause_settings
             if (await network_pause_settings.load()).enabled and recorder.network_unavailable():
                 self._engine_runs[worker_id] = {'network_unavailable': {'endpoint': recorder.network_endpoint()}}
+                # The cut-off run's tools may have acted already: type it for the re-dispatch's recovery hint.
+                with contextlib.suppress(Exception):
+                    if await worker_interruption.enabled():
+                        await recorder.annotate(
+                            {"interruption_reason": worker_interruption.InterruptionReason.NETWORK_FAILURE.value})
             if await failures.typing_mode() is failures.FailureTyping.ACT:
                 signal = recorder.execution_signal()
                 if signal is not None:
@@ -2352,7 +2382,7 @@ class WorkerPool:
             if type(attempt_id := payload.get("attempt_id")) is int and await worker_interruption.enabled():
                 previous = await db_step_attempts.previous_worker_run(
                     attempt_id, parent_task_id, payload.get("task_id") or "")
-                if previous is not None and previous["status"] == db_llm_records.RecordStatus.INTERRUPTED:
+                if previous is not None and worker_interruption.interrupted(previous):
                     line = worker_interruption.instruction(worker_interruption.reason_for(previous))
                     opening, separator, rest = prompt.partition("\n")
                     prompt = opening + "\n" + line + separator + rest
@@ -2393,6 +2423,23 @@ class WorkerPool:
                 return replace(settings, profile_error=problem)
             return settings
 
+        if agent_settings.error:
+            # The layers could not be read: this run would start the built-in default, not a chosen profile.
+            use = fallback_policy.use_for(agent.value)
+            try:
+                unreadable = await fallback_policy.unreadable_settings(use, agent_settings)
+            except fallback_policy.UnreadableSettingsRefused as exc:
+                self._fallback_refused[worker_id] = exc.code
+                logger.warning("worker %s: %s", worker_id, exc)
+                if parent_task_id:
+                    await self._activity(parent_task_id, worker_id, fallback_policy.REFUSED_EVENT_KIND, str(exc)[:500],
+                                         metadata=exc.metadata, category=db_activity.ActivityCategory.PROGRESS)
+                agent_settings = replace(agent_settings, profile_error=agent_settings.error)
+            else:
+                if parent_task_id:
+                    await self._activity(parent_task_id, worker_id, fallback_policy.EVENT_KIND,
+                                         "Agent settings unreadable; starting the built-in default",
+                                         metadata=unreadable, category=db_activity.ActivityCategory.PROGRESS)
         agent_settings = await plugins_checked(agent_settings)
         fallbacks = fallbacks if fallbacks is not None else []
         while agent_settings.profile_error and agent_settings.profile.runtime.type != "acp":
@@ -2402,11 +2449,12 @@ class WorkerPool:
                 break
             agent_settings = await plugins_checked(next_settings)
         if agent_settings.profile_error and agent_settings.profile.runtime.type != "acp":
-            logger.error("worker %s: %s", worker_id, agent_settings.profile_error)
+            profile_error = agent_settings.profile_error + self._refusal_note(worker_id)
+            logger.error("worker %s: %s", worker_id, profile_error)
             if parent_task_id:
-                await self._activity(parent_task_id, worker_id, "error", agent_settings.profile_error[:500], category=db_activity.ActivityCategory.PROGRESS)
-            result = (_verify_failed(agent_settings.profile_error) if is_verify
-                      else {"status": "failed", "error": agent_settings.profile_error})
+                await self._activity(parent_task_id, worker_id, "error", profile_error[:500], category=db_activity.ActivityCategory.PROGRESS)
+            result = (_verify_failed(profile_error) if is_verify
+                      else {"status": "failed", "error": profile_error})
             return await self._control_failure(result, failures.Failure(failures.FailureCause.PROFILE),
                                                provider_id=agent_settings.resolved_model.provider.id)
         worker_runtime_id = payload.get("worker_runtime_id")
@@ -2651,6 +2699,7 @@ class WorkerPool:
                 await self._end_room_run(worker_id)
                 return await self._prepare(envelope, is_verify=is_verify, started_at=started_at,
                                            agent_settings=next_settings, fallbacks=fallbacks)
+            problem += self._refusal_note(worker_id)
             return _verify_failed(problem) if is_verify else _work_failed(problem)
 
         command = handle.command
@@ -2713,13 +2762,22 @@ class WorkerPool:
                         lane = admission.Lane.RECOVERY
                 if admission.enabled():
                     self._admission_waiting.add(ctx.worker_id)
-                async with self._account_slot(ctx, lane):
-                    self._admission_waiting.discard(ctx.worker_id)
-                    if admission.enabled():
-                        ctx.started_at = datetime.now(timezone.utc)
-                        if isinstance(ctx.handle, KeptRun):
-                            ctx.handle.manifest["started_at"] = ctx.started_at.isoformat()
-                    result = await self._execute_once(ctx, fallbacks)
+                async with self._host_slot(ctx, lane):
+                    async with self._account_slot(ctx, lane):
+                        self._admission_waiting.discard(ctx.worker_id)
+                        if admission.enabled():
+                            ctx.started_at = datetime.now(timezone.utc)
+                            if isinstance(ctx.handle, KeptRun):
+                                ctx.handle.manifest["started_at"] = ctx.started_at.isoformat()
+                        result = await self._execute_once(ctx, fallbacks)
+            except _HostWaitExpired as exc:
+                if ctx.handle is not None:
+                    await ctx.handle.end()
+                result = await self._control_failure(
+                    _verify_failed(str(exc)) if is_verify else _work_failed(str(exc)),
+                    failures.Failure(failures.FailureCause.HOST_OVERLOAD),
+                    provider_id=ctx.launch.profile.provider.id)
+                break
             except _QuotaWaitExpired as exc:
                 if ctx.handle is not None:
                     await ctx.handle.end()
@@ -2767,10 +2825,14 @@ class WorkerPool:
                 result = _verify_failed(str(exc)) if is_verify else _work_failed(str(exc))
                 break
             if settings is None:
+                refused_code = self._fallback_refused.pop(ctx.worker_id, None)  # the event is recorded too
                 if timeout is not None:
                     if not fallbacks:
                         raise timeout
                     result = _verify_failed(str(timeout)) if is_verify else _work_failed(str(timeout))
+                if refused_code:
+                    # The run keeps its failure, plus why it ended; the Planner records the refusal from the result.
+                    result = {**_with_refusal_code(result, refused_code), "fallback_refused": refused_code}
                 break
             if isinstance(ctx.handle, KeptRun):
                 await asyncio.to_thread(ctx.handle.release)
@@ -2789,6 +2851,41 @@ class WorkerPool:
         if signal := self._engine_runs.get(envelope.target.agent_id):
             result = {**result, "engine_run": signal}
         return {**result, "fallback": fallbacks} if fallbacks else result
+
+    @contextlib.asynccontextmanager
+    async def _host_slot(self, ctx: RunContext, lane):
+        """Host-level admission, taken before the account slot. Off mode is byte-identical (the gate yields at once).
+
+        A background run that exhausts its bounded wait fails with the typed host_overload reason; a user task is
+        never failed and asks for the operator instead. A stop while waiting cancels this context immediately.
+        """
+        if not host_admission.enabled():
+            yield
+            return
+        self._admission_waiting.add(ctx.worker_id)
+
+        async def on_wait(text: str) -> None:
+            await self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text,
+                                 category=db_activity.ActivityCategory.PROGRESS)
+
+        async def on_attention(reason) -> None:
+            await self._activity(
+                ctx.parent_task_id, ctx.worker_id, "phase",
+                f"Host still overloaded ({reason.value}) after 10 minutes; the run keeps waiting. "
+                "An operator can release it with host_admission.release.",
+                category=db_activity.ActivityCategory.PROGRESS)
+
+        try:
+            async with host_admission.slot(
+                    ctx.worker_id, lane,
+                    on_wait=on_wait, on_attention=on_attention,
+                    draining=lambda: self._drain is not None and self._drain.draining,
+                    context={"task_id": ctx.parent_task_id}):
+                yield
+        except host_admission.HostAdmissionExpired as exc:
+            raise _HostWaitExpired(exc.reason.value) from exc
+        finally:
+            self._admission_waiting.discard(ctx.worker_id)
 
     @contextlib.asynccontextmanager
     async def _account_slot(self, ctx: RunContext, lane):
@@ -2851,13 +2948,32 @@ class WorkerPool:
         if not target or len(fallbacks) >= 3 or target in {entry["from"] for entry in fallbacks} \
                 or target == settings.profile.id:
             return None
-        next_settings = await fallback_settings(settings, role)
+        use = fallback_policy.use_for(role.value)
+        try:
+            next_settings = await fallback_settings(settings, role)
+        except fallback_policy.CrossRuntimeFallbackRefused as exc:
+            self._fallback_refused[worker_id] = exc.code
+            logger.warning("worker %s: %s", worker_id, exc)
+            if task_id:
+                await self._activity(task_id, worker_id, fallback_policy.REFUSED_EVENT_KIND, str(exc)[:500],
+                                     metadata={"event": fallback_policy.REFUSED_EVENT_KIND, "use": use,
+                                               "from": exc.from_profile, "to": exc.to_profile,
+                                               "reason": reason, "code": exc.code},
+                                     category=db_activity.ActivityCategory.PROGRESS)
+            return None
         if next_settings is not None:
             fallbacks.append({"from": settings.profile.id, "to": next_settings.profile.id, "reason": reason})
             if task_id:
                 await self._activity(task_id, worker_id, "phase",
-                                     f"Agent Profile fallback: {settings.profile.name} → {next_settings.profile.name} ({reason})", category=db_activity.ActivityCategory.PROGRESS)
+                                     f"Agent Profile fallback: {settings.profile.name} → {next_settings.profile.name} ({reason})",
+                                     metadata=fallback_policy.event(use, settings.profile, next_settings.profile, reason),
+                                     category=db_activity.ActivityCategory.PROGRESS)
         return next_settings
+
+    def _refusal_note(self, worker_id: str) -> str:
+        """The typed code of a refused cross-runtime fallback, as text for the run's failure; empty if none."""
+        code = self._fallback_refused.pop(worker_id, None)
+        return f" [{code}]" if code else ""
 
     async def _execute_once(self, ctx: RunContext, fallbacks: list[dict[str, str]]) -> dict[str, Any]:
         worker_id, parent_task_id, work_dir, prompt = ctx.worker_id, ctx.parent_task_id, ctx.work_dir, ctx.prompt

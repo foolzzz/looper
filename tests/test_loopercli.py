@@ -530,6 +530,14 @@ def test_a_string_option_reads_stdin_when_the_file_is_a_dash(cli: Run, looper: F
     assert looper.calls()[0][3] == {"requirement": "from stdin", "title": "T"}
 
 
+@pytest.mark.parametrize(("flag", "started"), [("--no-start", False), ("--start", True)])
+def test_task_create_sends_the_typed_start_boolean(cli: Run, looper: FakeLooper, flag: str, started: bool) -> None:
+    looper.answers.append((200, {"status": "ok", "result": {"task_id": "t-new", "status": "ready"}}))
+    code, _, err = cli("task-create", "--requirement", "Build it", "--title", "T", "--project", "P", flag)
+    assert code == 0, err
+    assert looper.calls()[0][3] == {"requirement": "Build it", "title": "T", "project": "P", "start": started}
+
+
 def test_only_one_option_may_read_stdin(cli: Run, looper: FakeLooper) -> None:
     code, _, err = cli("task-update", "--task-id", "x", "--requirement-file", "-", "--body", "-", stdin="{}")
     assert code == 2 and "stdin" in err
