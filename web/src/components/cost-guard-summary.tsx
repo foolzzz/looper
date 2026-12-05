@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { fetchCostGuard, fetchCostHolds, type CostGuardView, type CostHold } from "@/lib/api-cost-guard";
+import { fetchCostGuard, fetchCostHolds, type CostGuardCounter, type CostGuardView, type CostHold } from "@/lib/api-cost-guard";
 import { startPolling } from "@/lib/polling";
 import { SessionEndedError } from "@/lib/session";
 import { V1Error } from "@/lib/v1";
@@ -15,18 +15,35 @@ function money(value: number): string {
   return `$${Math.abs(value).toFixed(2)}`;
 }
 
+/** The typed coverage note appended to a headroom line; empty for a fully known scope. */
+function coverageNote(counter: CostGuardCounter): string {
+  if (counter.cost_status === "estimated") return `估算 ${counter.estimated_runs} 次`;
+  if (counter.cost_status === "subscription_unpriced") {
+    return `订阅运行不计入 ${counter.subscription_unpriced_runs} 次`;
+  }
+  if (counter.cost_status === "unknown") {
+    const models = Object.keys(counter.unpriced_models ?? {});
+    return models.length ? `缺少价格：${models.join("、")}` : "花费不完整/余量暂不可确定";
+  }
+  return "";
+}
+
 /** Headroom for one global currency. Missing counters stay missing; other scopes are ignored. */
 function currencyLine(view: CostGuardView, currency: "provider_priced_usd" | "equivalent_usd", label: string): string {
   const cap = currency === "provider_priced_usd" ? view.daily_usd : view.daily_equivalent_usd;
   const counter = view.counters.find((row) => row.scope === "global_day" && row.scope_ref === "global" && row.currency === currency);
   if (!counter) return `${label}：暂无守卫计数`;
-  if (counter.cost_status !== "known") return `${label}：花费不完整/余量暂不可确定`;
-  if (cap == null) return `${label}：未设上限`;
+  // Only a genuine price gap hides headroom; estimated dollars already count toward the cap and subscription
+  // runs never enter the dollar total.
+  if (counter.cost_status === "unknown") return `${label}：${coverageNote(counter)}`;
+  const note = coverageNote(counter);
+  const suffix = note ? `（${note}）` : "";
+  if (cap == null) return `${label}：未设上限${suffix}`;
   const remain = cap - counter.spent_usd - counter.reserved_usd;
   const kind = view.mode === "observe" ? "观察余量" : "准入余量";
-  if (remain < 0) return `${label}${kind}：超出 ${money(remain)}`;
-  if (remain === 0) return `${label}${kind}：剩余 $0.00`;
-  return `${label}${kind}：剩余 ${money(remain)}`;
+  if (remain < 0) return `${label}${kind}：超出 ${money(remain)}${suffix}`;
+  if (remain === 0) return `${label}${kind}：剩余 $0.00${suffix}`;
+  return `${label}${kind}：剩余 ${money(remain)}${suffix}`;
 }
 
 function guardLines(view: CostGuardView, stale: boolean): string[] {
