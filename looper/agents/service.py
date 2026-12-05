@@ -62,7 +62,9 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .. import child_env, ops_config
 from ..ops_config import OpsConfig
@@ -106,6 +108,10 @@ _DRAIN_SUMMARY_SECONDS = 60.0
 _BOOTSTRAP_ATTEMPTS = 10
 _COMMAND_TIMEOUT_SECONDS = 30.0
 _UPGRADE_READ_TIMEOUT_SECONDS = 15
+_DOCKER_INFO_TIMEOUT_SECONDS = 3.0  # `docker info` against a stopped Docker Desktop fails fast; never wait longer.
+_DOCKER_PS_TIMEOUT_SECONDS = 3.0  # `docker ps` is read-only and local; a hung daemon must not stall status for 30 s per call.
+_LOCAL_DATABASE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_DOCKER_START_AT_LOGIN = "Start Docker Desktop when you sign in"
 _KILL_MODE_WARNING = ("the unit predates KillMode=process: restarting it ends running command schedules; "
                       "run `looper service install` again")
 
@@ -909,6 +915,131 @@ def _refuse_exposed(ops: OpsConfig | None) -> None:
         raise ServiceError(f"{verdict.message} The installed service was not stopped or changed.")
 
 
+# --- A database that runs in Docker ------------------------------------------------------
+#
+# A Mac whose PostgreSQL runs in a Docker container loses the database when Docker Desktop does
+# not start after a reboot. The service then fails without saying why. These helpers detect that
+# case with read-only Docker CLI calls; they never start Docker or a container.
+
+
+class DockerState(StrEnum):
+    """What a side-effect-free probe found about the Docker that hosts the local database."""
+
+    NOT_APPLICABLE = "not_applicable"  # the database is remote, or nothing says it runs in Docker
+    DOCKER_NOT_RUNNING = "docker_not_running"  # a Docker-hosted database, but `docker info` cannot reach a daemon
+    CONTAINER_NOT_RUNNING = "container_not_running"  # Docker is up, but the database container is not
+    RUNNING = "running"  # the database container shows up in `docker ps`
+
+
+def _docker_container_name(backup_command: Sequence[str]) -> str | None:
+    """The container named by ``docker exec [flags] <container> ...`` in the backup command, else None."""
+    if not backup_command or Path(backup_command[0]).name != "docker":
+        return None
+    words = list(backup_command[1:])
+    if not words or words[0] != "exec":
+        return None
+    return next((word for word in words[1:] if not word.startswith("-")), None)
+
+
+def _docker_database(ops: OpsConfig, path: str) -> tuple[str | None, int | None] | None:
+    """The ``(container name, published port)`` of a Docker-hosted local database, read from config only.
+
+    None when the database is not on a loopback host, or neither the backup command nor a Docker CLI on
+    PATH says it runs in Docker. Never runs Docker.
+    """
+    if not ops.database_url:
+        return None
+    try:
+        parts = urlsplit(ops.database_url)
+    except ValueError:
+        return None
+    if parts.hostname not in _LOCAL_DATABASE_HOSTS:
+        return None
+    name = _docker_container_name(ops.backup_command)
+    if name is None and shutil.which("docker", path=path) is None:
+        return None
+    return name, parts.port
+
+
+def _docker_env(host: Host) -> dict[str, str]:
+    """Only what locating and talking to the daemon needs: PATH, HOME and Docker's own settings; no service secrets."""
+    env = {"PATH": host.environ.get("PATH", "")}
+    for name in ("HOME", *child_env.BACKUP_NAMES):
+        if host.environ.get(name):
+            env[name] = host.environ[name]
+    return env
+
+
+def _docker(host: Host, argv: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str] | None:
+    """Run a read-only Docker CLI call. None when there is no ``docker`` on PATH or it cannot complete in time;
+    a non-zero exit is returned, so the caller can tell a stopped daemon from a missing CLI."""
+    if shutil.which("docker", path=host.environ.get("PATH", "")) is None:
+        return None
+    try:
+        return subprocess.run(["docker", *argv], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              timeout=timeout, env=_docker_env(host))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _docker_ps_names(host: Host, *filters: str) -> list[str]:
+    """The names of the running containers ``docker ps`` lists for the given filters; [] on any failure."""
+    result = _docker(host, ["ps", "--format", "{{.Names}}", *filters], timeout=_DOCKER_PS_TIMEOUT_SECONDS)
+    if result is None or result.returncode != 0:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def _docker_container_running(host: Host, name: str | None, port: int | None) -> bool:
+    # `name=` matches as a substring, so require the exact name; the published-port filter is non-empty on a match.
+    if name is not None and name in _docker_ps_names(host, "--filter", f"name={name}"):
+        return True
+    return port is not None and bool(_docker_ps_names(host, "--filter", f"publish={port}"))
+
+
+def docker_state(host: Host, ops: OpsConfig) -> DockerState:
+    """The state of the Docker that hosts the local database, without starting anything.
+
+    Not applicable for a remote database or one that is not Docker-hosted, so the common case makes no
+    Docker call at all. Otherwise ``docker info`` decides whether the daemon is up (a 3 s timeout at most),
+    and ``docker ps`` whether the named container or the one publishing the database port is running.
+    """
+    target = _docker_database(ops, host.environ.get("PATH", ""))
+    if target is None:
+        return DockerState.NOT_APPLICABLE
+    name, port = target
+    info = _docker(host, ["info"], timeout=_DOCKER_INFO_TIMEOUT_SECONDS)
+    if info is None or info.returncode != 0:
+        return DockerState.DOCKER_NOT_RUNNING
+    if _docker_container_running(host, name, port):
+        return DockerState.RUNNING
+    return DockerState.CONTAINER_NOT_RUNNING
+
+
+def docker_status_line(host: Host, ops: OpsConfig) -> str | None:
+    """The one-line hint ``service status`` adds when the database's Docker is down while the service is down or
+    degraded, else None (including a healthy answer whose database container is running)."""
+    state = docker_state(host, ops)
+    if state is DockerState.NOT_APPLICABLE or state is DockerState.RUNNING:
+        return None
+    if state is DockerState.DOCKER_NOT_RUNNING:
+        return ("the database runs in Docker and Docker is not running — start Docker Desktop "
+                f"(and enable '{_DOCKER_START_AT_LOGIN}')")
+    if (name := _docker_container_name(ops.backup_command)):
+        return (f"the database runs in Docker container {name!r} and it is not running — start it in Docker Desktop "
+                f"(and enable '{_DOCKER_START_AT_LOGIN}')")
+    return ("the database's Docker container is not running — start it in Docker Desktop "
+            f"(and enable '{_DOCKER_START_AT_LOGIN}')")
+
+
+def docker_install_note(host: Host, ops: OpsConfig) -> str | None:
+    """The one-time macOS install recommendation for a Docker-hosted database; None otherwise. Changes no setting."""
+    if host.system != "Darwin" or _docker_database(ops, host.environ.get("PATH", "")) is None:
+        return None
+    return (f"the database runs in Docker: enable Docker Desktop's '{_DOCKER_START_AT_LOGIN}' "
+            "so it is running again after a restart")
+
+
 def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int | None = None,
             extra_env: Sequence[str] = (), timeout: float = DEFAULT_TIMEOUT_SECONDS) -> str:
     """Write the unit for ``ops``, reload it and wait until it serves. Keep an installed unit's explicit port
@@ -959,6 +1090,8 @@ def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int
     lines += [f"  warning    {warning}" for warning in ops.warnings]
     if host.system == "Linux":
         lines.append("  note       to run it without a login session too: loginctl enable-linger $USER")
+    if (docker_note := docker_install_note(host, ops)) is not None:
+        lines.append(f"  note       {docker_note}")
     return "\n".join(lines)
 
 
@@ -1057,6 +1190,9 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
     address = _connect_address(ops.host if ops else "127.0.0.1")
     token = operator_auth.read_token(state.runtime_root) if state.runtime_root is not None else None
     answer = host.get_status(state.port, token, address) if state.port else None
+    # A serving process whose checks fail or warn is degraded: the API still answers (exit 0), but a Docker-hosted
+    # database may be why, so the Docker hint applies to this state too, not only when nothing answers.
+    degraded = False
     if state.port is None:
         lines.append("api        unknown port")
     elif answer is None:
@@ -1069,11 +1205,15 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
         tasks = answer.get("tasks") or {}
         failing = [check.get("label", "?") for check in answer.get("checks") or []
                    if isinstance(check, dict) and check.get("status") in ("fail", "warn")]
+        degraded = bool(failing)
         lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: {answer.get('status', '?')}, "
                      f"{tasks.get('total', '?')} task(s), {tasks.get('running', '?')} running"
                      + (f"; check problems: {', '.join(failing)}" if failing else ""))
     lines.extend(_probe_status(host, label, state.runtime_root))
-    return (0 if state.running and answer is not None else 1), "\n".join(lines)
+    code = 0 if state.running and answer is not None else 1
+    if ops is not None and (code == 1 or degraded) and (docker_line := docker_status_line(host, ops)) is not None:
+        lines.append(f"docker     {docker_line}")
+    return code, "\n".join(lines)
 
 
 def doctor_check(host: Host | None = None, label: str = DEFAULT_LABEL) -> Check:
