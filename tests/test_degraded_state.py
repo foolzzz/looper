@@ -42,14 +42,15 @@ def test_failures_stay_silent_until_the_ten_minute_summary(caplog: pytest.LogCap
     moments = iter([0.0, 1.0, 2.0, 599.0, 600.0, 1199.0, 1200.0])
     state = DatabaseDegraded(since=SINCE, clock=lambda: next(moments))
     with caplog.at_level(logging.WARNING, logger="looper.agents.degraded"):
-        for attempt in range(1, 8):
-            state.record_failure("ConnectError" if attempt % 2 else "TimeoutError")
+        # A stable error class: only the ten-minute summary emits, never a class-change line.
+        for _attempt in range(1, 8):
+            state.record_failure("ConnectError")
     summaries = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     # The first failure arms the throttle without a line; one summary each time another ten minutes pass.
     assert len(summaries) == 2
     assert summaries[0].startswith("degraded: database still unreachable for 600 s after 5 attempt(s)")
     assert summaries[1].startswith("degraded: database still unreachable for 1200 s after 7 attempt(s)")
-    assert state.attempts == 7 and state.last_error_class == "ConnectError"  # attempt 7 is odd
+    assert state.attempts == 7 and state.last_error_class == "ConnectError"
     assert SUMMARY_INTERVAL_SECONDS == 600
 
 

@@ -63,7 +63,9 @@ def test_shutdown_handlers_are_installed_before_the_degraded_listener_accepts(mo
     from looper.ops_config import KeeperMode, OpsConfig
 
     async def run():
-        fail = serve.self_check.Check("database", "PostgreSQL", serve.self_check.FAIL, "unavailable", "fix")
+        fail = serve.self_check.Check(
+            "database", "PostgreSQL", serve.self_check.FAIL, "unavailable", "fix",
+            error=ConnectionRefusedError("synthetic outage"))
         monkeypatch.setattr(serve.self_check, "check_database", AsyncMock(return_value=fail))
         loop = asyncio.get_running_loop()
         registered: set[signal.Signals] = set()
@@ -113,7 +115,9 @@ def test_recovery_reruns_the_database_check_and_then_keeps_the_normal_startup_or
     from looper.ops_config import KeeperMode, OpsConfig
 
     async def run():
-        fail = serve.self_check.Check("database", "PostgreSQL", serve.self_check.FAIL, "unavailable", "fix")
+        fail = serve.self_check.Check(
+            "database", "PostgreSQL", serve.self_check.FAIL, "unavailable", "fix",
+            error=ConnectionRefusedError("synthetic outage"))
         checks = AsyncMock(side_effect=[fail, fail])  # the initial check fails, and so does the recovery re-check
         monkeypatch.setattr(serve.self_check, "check_database", checks)
         acquire = AsyncMock()

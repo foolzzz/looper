@@ -232,7 +232,9 @@ def test_a_failed_database_check_enters_degraded_mode_before_lock_acquisition(mo
 
     async def run():
         monkeypatch.setattr(operator_notes, "_root", str(tmp_path))
-        check = serve.self_check.Check("database", "Database", "fail", "unavailable")
+        check = serve.self_check.Check(
+            "database", "Database", "fail", "unavailable",
+            error=ConnectionRefusedError("synthetic outage"))
         monkeypatch.setattr(serve.self_check, "check_database", AsyncMock(return_value=check))
         acquire = AsyncMock()
         monkeypatch.setattr(serve.ControlPlaneLease, "acquire", acquire)
