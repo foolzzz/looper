@@ -1037,9 +1037,13 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
             if status in db_tasks.ACTIVE_STATUSES:
                 # The pause is durable before the TaskRouter consumes the Planner's status message.
                 phase = "waiting" if network_pause["state"] == network_pauses.State.PAUSED else "waiting_user"
+    from . import admission
+    # A turn of this task that account admission holds for usage now: typed, beside the activity text.
+    usage_hold = admission.task_hold(task_id)
     return {
         **({"holds": failure_holds} if failure_holds is not None else {}),
         **({"network_pause": network_pauses.view(network_pause)} if network_pause is not None else {}),
+        **({"usage_hold": usage_hold.view()} if usage_hold is not None else {}),
         "task_id": raw.get("id", ""),
         "requirement": raw.get("requirement", ""),
         "name": raw.get("name", ""),
