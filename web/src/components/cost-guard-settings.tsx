@@ -18,6 +18,15 @@ const HOLD_REASONS: Record<string, string> = {
   rejected: "账号被拒", high_utilization: "用量过高", quota_failure: "配额失败", quota_cooldown: "配额冷却",
 };
 const modeLabel = (mode: CostGuardView["mode"]) => mode === "off" ? "已关闭" : mode === "enforce" ? "执行中" : "仅观察";
+function coverageLabel(row: CostGuardView["counters"][number]): string {
+  if (row.cost_status === "estimated") return ` · 估算 ${row.estimated_runs} 次`;
+  if (row.cost_status === "subscription_unpriced") return ` · 订阅运行不计入 ${row.subscription_unpriced_runs} 次`;
+  if (row.cost_status === "unknown") {
+    const models = Object.keys(row.unpriced_models ?? {});
+    return models.length ? ` · 缺少价格：${models.join("、")}` : " · 花费未知";
+  }
+  return "";
+}
 function outcomeText(row: CostGuardView["recent"][number]): string {
   if (row.decision === "hold") return row.would_hold_until ? `暂缓到 ${row.would_hold_until}` : "暂缓";
   if (row.decision === "admit" && (row.would_hold_until || row.note)) {
@@ -432,7 +441,7 @@ export function CostGuardSettingsSection() {
           : <div className="max-w-full overflow-x-auto"><table className="w-full text-left text-sm">
             <thead><tr className="border-b border-border text-muted-foreground"><th className="pb-2 pr-4">范围</th><th className="pb-2 pr-4">币种</th><th className="pb-2 pr-4">已花</th><th className="pb-2 pr-4">预留</th><th className="pb-2">上限</th></tr></thead>
             <tbody>{view.counters.map((row) => <tr key={`${row.scope}:${row.scope_ref}:${row.currency}`} className="border-b border-border last:border-0">
-              <td className="py-3 pr-4">{SCOPES[row.scope] ?? row.scope} {row.scope_ref}{row.cost_status === "unknown" ? " · 花费未知" : ""}</td>
+              <td className="py-3 pr-4">{SCOPES[row.scope] ?? row.scope} {row.scope_ref}{coverageLabel(row)}</td>
               <td className="py-3 pr-4">{currency(row.currency)}</td>
               <td className="py-3 pr-4 font-mono">{money(row.spent_usd)}</td><td className="py-3 pr-4 font-mono">{money(row.reserved_usd)}</td><td className="py-3 font-mono">{money(row.limit_usd)}</td>
             </tr>)}</tbody>

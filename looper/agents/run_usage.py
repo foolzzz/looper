@@ -62,10 +62,33 @@ def _dollars(value: Any) -> float | None:
 
 
 class CostStatus(str, Enum):
-    """Shared price/cost coverage state; unknown dollars are never a free run."""
+    """Shared price/cost coverage state; unknown dollars are never a free run.
+
+    KNOWN: the runtime reported a final cost, or every token kind used was priced.
+    ESTIMATED: the runtime never reported a cost and Looper priced the recorded tokens itself.
+    SUBSCRIPTION_UNPRICED: a subscription (OAuth) run whose runtime has no per-token price; its usage is
+    governed by admission and usage windows, never counted in dollars.
+    UNKNOWN: a genuine price gap on a priced account, so the scope's cap cannot be verified.
+    """
 
     KNOWN = "known"
+    ESTIMATED = "estimated"
+    SUBSCRIPTION_UNPRICED = "subscription_unpriced"
     UNKNOWN = "unknown"
+
+
+# Worst coverage wins when a scope's records carry different statuses.
+_STATUS_ORDER = {
+    CostStatus.KNOWN: 0,
+    CostStatus.ESTIMATED: 1,
+    CostStatus.SUBSCRIPTION_UNPRICED: 2,
+    CostStatus.UNKNOWN: 3,
+}
+
+
+def worst_cost_status(*statuses: CostStatus) -> CostStatus:
+    """The least trustworthy status among ``statuses`` (KNOWN < ESTIMATED < SUBSCRIPTION_UNPRICED < UNKNOWN)."""
+    return max(statuses, key=lambda status: _STATUS_ORDER[status])
 
 
 def cost_status(cost: float | None) -> CostStatus:
