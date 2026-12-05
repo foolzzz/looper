@@ -452,9 +452,16 @@ async def _profiles(call: Call) -> dict[str, Any]:
                   **await _profile_parts(registry, arguments)}
         manager_id = call.manager_id if call.scoped else None
         if action == "create":
-            return _profile_answer(await answered(profile_registry.create_profile(fields, manager_id=manager_id)), registry)
-        return _profile_answer(await answered(profile_registry.update_profile(profile["profile_id"], fields,
-                                                                              manager_id=manager_id)), registry)
+            saved = await answered(profile_registry.create_profile(fields, manager_id=manager_id))
+        else:
+            saved = await answered(profile_registry.update_profile(profile["profile_id"], fields,
+                                                                   manager_id=manager_id))
+        answer = _profile_answer(saved, registry)
+        from ..fallback_policy import save_notices
+
+        if notices := await save_notices(saved["profile"]["profile_id"]):
+            answer["fallback_notices"] = notices
+        return answer
     await _unshared(call, profile_registry.delete_profile(profile["profile_id"]), profile)
     return {"deleted": profile["name"]}
 
