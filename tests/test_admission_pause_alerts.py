@@ -246,3 +246,245 @@ def test_pause_and_resume_texts_and_keys(monkeypatch):
                                                "1 个后台运行等待"))
     assert "已恢复" in resume_text and "3 个定时运行延后" in resume_text
     assert "重置时间未知" in open_text
+
+
+def test_a_paused_waiter_carries_a_typed_hold_beside_its_text(controller):
+    c, alert, windows = controller
+    heard: list[str] = []
+
+    async def on_wait(message):
+        heard.append(message)
+
+    async def scenario():
+        held = asyncio.create_task(c.acquire("account", Lane.BACKGROUND, "scheduled-planner", on_wait=on_wait,
+                                             task_id="task-1"))
+        await _settle()
+        assert not held.done() and "background work is paused" in heard[-1]
+        assert admission.task_hold("task-1") == admission.WaitHold("high_utilization", "seven_day", 0.95, RESET, True)
+        assert admission.wait_metadata("scheduled-planner") == {"usage_hold": {
+            "reason": "high_utilization", "until": RESET.isoformat(), "reset_known": True, "window": "seven_day",
+            "utilization": 0.95}}
+        assert admission.task_hold("task-2") is None and admission.wait_metadata("another-owner") is None
+
+        windows.return_value = [_window(utilization=0.10)]
+        await c.wake()
+        await held
+        assert admission.task_hold("task-1") is None and admission.wait_metadata("scheduled-planner") is None
+        await c.release("scheduled-planner")
+        await c.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_paused_waiter_with_an_unknown_reset_says_so(controller):
+    c, alert, windows = controller
+    windows.return_value = [_window(resets_at=None)]
+
+    async def scenario():
+        held = asyncio.create_task(c.acquire("account", Lane.BACKGROUND, "processor", task_id="task-1",
+                                             on_wait=AsyncMock()))
+        await _settle()
+        assert admission.wait_metadata("processor") == {"usage_hold": {
+            "reason": "high_utilization", "until": None, "reset_known": False, "window": "seven_day",
+            "utilization": 0.95}}
+        held.cancel()
+        await asyncio.gather(held, return_exceptions=True)
+        await c.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reset", [RESET, None], ids=["known", "unknown"])
+def test_a_frozen_waiter_carries_a_typed_hold(controller, reset):
+    c, alert, windows = controller
+    windows.return_value = []
+
+    async def scenario():
+        await c.transition("account", admission.QuotaFailure(reset, None))
+        held = asyncio.create_task(c.acquire("account", Lane.USER_TASK, "worker-1", task_id="task-1",
+                                             on_wait=AsyncMock()))
+        await _settle()
+        hold = admission.task_hold("task-1")
+        if reset is not None:
+            assert hold == admission.WaitHold("quota_failure", None, None, RESET, True)
+        else:
+            assert hold == admission.WaitHold("quota_cooldown", None, None, c.states["account"].until, False)
+            assert hold.until is not None and hold.until > NOW
+        held.cancel()
+        await asyncio.gather(held, return_exceptions=True)
+        await c.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_slot_waiter_has_no_typed_hold(controller):
+    c, alert, windows = controller
+    from looper.db import profile_registry
+
+    profile_registry.get_provider.return_value["max_concurrency"] = 1
+    windows.return_value = []
+
+    async def scenario():
+        async with c.slot("account", Lane.BACKGROUND, owner="first"):
+            waiter = asyncio.create_task(c.acquire("account", Lane.BACKGROUND, "second", task_id="task-1",
+                                                   on_wait=AsyncMock()))
+            await _settle()
+            assert not waiter.done()
+            assert admission.task_hold("task-1") is None and admission.wait_metadata("second") is None
+        await waiter
+        await c.release("second")
+        await c.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_frozen_hold_never_shows_a_time_in_the_past(controller):
+    """Admission keeps a freeze 60 s past the reset; in that minute the hold shows the freeze's end."""
+    c, alert, windows = controller
+    windows.return_value = []
+
+    async def scenario():
+        await c.transition("account", admission.QuotaFailure(RESET, None))
+        assert (await c.schedule_hold("account", "schedule-a")).until == RESET
+        c.now = lambda: RESET + timedelta(seconds=30)
+        hold = await c.schedule_hold("account", "schedule-a")
+        assert hold.reason is HoldReason.QUOTA_FAILURE and hold.until == RESET + timedelta(seconds=60)
+        held = asyncio.create_task(c.acquire("account", Lane.BACKGROUND, "worker-1", task_id="task-1",
+                                             on_wait=AsyncMock()))
+        await _settle()
+        assert admission.task_hold("task-1").until == RESET + timedelta(seconds=60)
+        held.cancel()
+        await asyncio.gather(held, return_exceptions=True)
+        await c.stop()
+
+    asyncio.run(scenario())
+
+
+def test_schedule_hold_reads_the_windows_outside_the_admission_lock(controller):
+    c, alert, windows = controller
+    seen: list[bool] = []
+
+    async def read(provider_id):
+        seen.append(c.lock.locked())
+        return [_window()]
+
+    windows.side_effect = read
+
+    async def scenario():
+        assert (await c.schedule_hold("account", "schedule-a")).reason is HoldReason.HIGH_UTILIZATION
+        assert seen == [False]
+        await c.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reset", [RESET, None], ids=["known", "unknown"])
+def test_a_restart_within_the_same_pause_sends_no_second_alert(monkeypatch, reset):
+    """The claim rows outlive a restart; a new controller that finds the same pause makes the same keys."""
+    from types import SimpleNamespace
+
+    from looper.agents import gate_service
+    from looper.db import profile_registry, provider_admission, provider_limits, system_settings
+
+    claimed: set[str] = set()
+
+    async def claim(key, value):
+        if key in claimed:
+            return False
+        claimed.add(key)
+        return True
+
+    sends: list[tuple[str, str]] = []
+
+    async def sender(channel, chat, text, *, group=None, idempotency_key=None):
+        sends.append((idempotency_key, text))
+        return True, None
+
+    monkeypatch.setattr(system_settings, "claim", claim)
+    monkeypatch.setattr(system_settings, "put_settings", AsyncMock())
+    monkeypatch.setattr(gate_service, "dashboard_target", AsyncMock(return_value=SimpleNamespace(
+        channel_id="dashboard", target=SimpleNamespace(id="operator-chat", group=False))))
+    monkeypatch.setattr(admission_notices, "_sender", sender)
+    monkeypatch.setattr(profile_registry, "get_provider", AsyncMock(return_value={
+        "id": "account", "name": "Account", "max_concurrency": None, "vendor_type": "anthropic"}))
+    monkeypatch.setattr(provider_limits, "windows", AsyncMock(return_value=[_window(resets_at=reset)]))
+    monkeypatch.setattr(provider_admission, "read_all", AsyncMock(return_value=[]))
+
+    async def one_life(now):
+        c = admission.Controller(now=lambda: now)
+        c.active = True
+        monkeypatch.setattr(admission, "_controller", c)
+        assert (await c.schedule_hold("account", "schedule-a")).reason is HoldReason.HIGH_UTILIZATION
+        await c.recheck_pauses()
+        for _ in range(50):
+            await asyncio.sleep(0)
+        await c.stop()
+
+    async def scenario():
+        await one_life(NOW)
+        assert len(sends) == 1 and "后台车道暂停" in sends[0][1]
+        await one_life(NOW + timedelta(minutes=10))  # a restart later in the same pause
+        assert len(sends) == 1
+
+    asyncio.run(scenario())
+
+
+def test_a_held_planner_turn_writes_the_typed_hold_beside_its_status_text(controller, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from looper.agents import turn_admission
+    from looper.agents.tiers.planner_protocol import TurnKind
+
+    c, alert, windows = controller
+    monkeypatch.setattr(admission, "slot", c.slot)
+    monkeypatch.setattr(admission, "worker_lane", AsyncMock(return_value=Lane.BACKGROUND))
+    planner = NS(agent_id="planner-task-1", _task_id="task-1", _turn_kind=TurnKind.DECISION,
+                 _admission_recovered=False, _activity=AsyncMock())
+
+    @turn_admission.admitted_planner_exchange
+    async def exchange(agent, text, process, limit, **kwargs):
+        return "answer"
+
+    async def scenario():
+        turn = asyncio.create_task(exchange(planner, "[DECISION]", NS(launch=NS(profile=NS(provider=NS(
+            id="account")))), 10))
+        await _settle()
+        assert not turn.done() and admission.task_hold("task-1") is not None
+        kind, text = planner._activity.await_args.args
+        assert kind == "phase" and "background work is paused" in text
+        assert planner._activity.await_args.kwargs["metadata"] == {"usage_hold": {
+            "reason": "high_utilization", "until": RESET.isoformat(), "reset_known": True, "window": "seven_day",
+            "utilization": 0.95}}
+        windows.return_value = []
+        await c.wake()
+        assert await turn == "answer"
+        await c.stop()
+
+    asyncio.run(scenario())
+
+
+def test_an_unresolvable_schedule_account_is_logged_once_an_hour(monkeypatch, caplog):
+    import logging
+
+    from looper.agents import cost_guard
+
+    resolve = AsyncMock(side_effect=RuntimeError("no profile"))
+    monkeypatch.setattr(cost_guard, "_schedule_launch", resolve)
+    monkeypatch.setattr(cost_guard, "_unresolved_logged", {})
+    clock = [1000.0]
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: clock[0])
+        with caplog.at_level(logging.DEBUG, logger=cost_guard.logger.name):
+            for _ in range(3):  # three scheduler passes
+                assert await cost_guard.schedule_provider({"id": "schedule-a"}) is None
+                clock[0] += 15
+            errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+            assert len(errors) == 1 and errors[0].exc_info is not None
+            assert await cost_guard.schedule_provider({"id": "schedule-b"}) is None  # another schedule: its own log
+            clock[0] += 3600
+            assert await cost_guard.schedule_provider({"id": "schedule-a"}) is None
+            assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 3
+
+    asyncio.run(scenario())

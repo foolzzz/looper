@@ -203,3 +203,150 @@ def test_an_operator_run_now_is_not_held(monkeypatch: pytest.MonkeyPatch, tmp_pa
             usage_windows.clear_cache()
 
     run_scheduled(test, monkeypatch, tmp_path)
+
+
+async def _lift(env: ScheduleEnv, controller, *, name: str = "seven_day") -> None:
+    from looper.db import provider_limits
+
+    await provider_limits.upsert(BUILTIN, name, {
+        "status": "allowed", "utilization": 0.10, "source": "claude_stream", "observed_at": env.clock.now},
+        pool=env.pool)
+    await controller.wake()
+    await _settle()
+
+
+def test_occurrences_held_by_a_pause_fire_once_after_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """No burst: every occurrence the pause covered becomes one firing of the latest, as scheduled."""
+    async def test(env: ScheduleEnv) -> None:
+        from looper.agents import usage_windows
+
+        controller, alert = await _admission(env, monkeypatch)
+        try:
+            sid = (await env.enabled())["schedule_id"]  # every 5 minutes
+            await env.due(sid)
+            resets = env.clock.now + timedelta(minutes=30)
+            await _window(env, utilization=0.95, resets_at=resets)
+            for _ in range(6):  # every occurrence for 30 minutes comes due while held
+                await env.scheduler.tick()
+                await _settle()
+                env.clock.now += timedelta(minutes=5)
+            assert await env.runs(sid) == [] and env.bus.of("task_start") == []
+
+            env.clock.now = resets + timedelta(seconds=1)
+            for _ in range(3):
+                await env.scheduler.tick()
+                await _settle()
+            [run] = await env.runs(sid)
+            latest = resets.replace(second=0, microsecond=0) - timedelta(minutes=resets.minute % 5)
+            assert run["trigger"] == "scheduled" and run["missed"] == 0
+            assert datetime.fromisoformat(run["scheduled_for"]) == latest
+            assert len(set(env.bus.of("task_start"))) == 1
+            assert await env.pool.fetchval("SELECT count(*) FROM tasks") == 1
+            alert.assert_awaited()
+            assert alert.await_args_list[0].kwargs["deferred"] == 1  # one schedule, however many occurrences
+        finally:
+            await controller.stop()
+            usage_windows.clear_cache()
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+@pytest.mark.parametrize("catch_up,restarted,expected", [
+    ("skip", False, ("running", "scheduled")),
+    ("once", False, ("running", "scheduled")),
+    ("skip", True, ("skipped_missed", "scheduled")),
+    ("once", True, ("running", "catch_up")),
+], ids=["skip", "once", "skip-after-restart", "once-after-restart"])
+def test_an_occurrence_that_expires_while_held(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                               catch_up: str, restarted: bool, expected: tuple[str, str]) -> None:
+    """The latest occurrence is more than the 2-minute grace old when the pause ends. The hold's note makes it fire
+    as scheduled whatever the catch-up rule; a restart drops the note, and the schedule's catch-up rule decides."""
+    async def test(env: ScheduleEnv) -> None:
+        from looper.agents import usage_windows
+
+        controller, alert = await _admission(env, monkeypatch)
+        try:
+            sid = (await env.enabled(catch_up=catch_up))["schedule_id"]
+            await env.due(sid)
+            occurrence = env.clock.now - timedelta(seconds=10)
+            resets = occurrence + timedelta(minutes=3)  # the occurrence is 3 min old when the pause ends
+            await _window(env, utilization=0.95, resets_at=resets)
+            await env.scheduler.tick()
+            await _settle()
+            assert await env.runs(sid) == [] and (await _hold(env, sid))["reason"] == "high_utilization"
+
+            if restarted:
+                usage_windows.clear_cache()  # what a restart keeps of a held firing: nothing in memory
+            env.clock.now = resets + timedelta(seconds=1)
+            await env.scheduler.tick()
+            await _settle()
+            [run] = await env.runs(sid)
+            assert (run["status"], run["trigger"]) == expected
+            assert datetime.fromisoformat(run["scheduled_for"]) == occurrence
+            assert len(env.bus.of("task_start")) == (0 if expected[0] == "skipped_missed" else 1)
+        finally:
+            await controller.stop()
+            usage_windows.clear_cache()
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+@pytest.mark.parametrize("reset_known", [True, False], ids=["known-reset", "unknown-reset"])
+def test_a_run_held_by_the_pause_keeps_its_timeout_clock_still(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                               reset_known: bool) -> None:
+    """A run started below the threshold; a later turn of its task waits on the paused lane. While it waits the run's
+    timeout clock stands still, and the task detail carries the typed hold. With an unknown reset the clock runs."""
+    async def test(env: ScheduleEnv) -> None:
+        from looper.agents import usage_windows
+        from looper.agents.lanes import Lane
+
+        controller, alert = await _admission(env, monkeypatch)
+        waiter = None
+        try:
+            sid = (await env.enabled(run_timeout_seconds=600))["schedule_id"]
+            await env.due(sid)
+            await env.scheduler.tick()
+            [task_id] = env.bus.of("task_start")
+            [first] = await env.runs(sid)
+            fired = env.clock.now
+
+            async def status() -> str:  # later firings of the schedule may add runs beside this one
+                return next(r for r in await env.runs(sid) if r["run_id"] == first["run_id"])["status"]
+
+            await _window(env, utilization=0.95, resets_at=fired + timedelta(hours=3) if reset_known else None)
+            waiter = asyncio.create_task(controller.acquire(BUILTIN, Lane.BACKGROUND, f"planner-{task_id}",
+                                                            task_id=task_id))
+            await _settle()
+            assert not waiter.done()
+            detail = await env.ok("POST", "/api/v1/tasks/detail", {"task_id": task_id})
+            assert detail["usage_hold"]["reason"] == "high_utilization"
+            assert detail["usage_hold"]["reset_known"] is reset_known and detail["usage_hold"]["window"] == "seven_day"
+            assert detail["usage_hold"]["utilization"] == 0.95
+
+            env.clock.now = fired + timedelta(minutes=5)
+            await env.scheduler.tick()
+            env.clock.now = fired + timedelta(minutes=20)  # past the 10-minute timeout, 15 of them held
+            await env.scheduler.tick()
+            if not reset_known:
+                assert await status() == "timed_out"
+                return
+            assert await status() == "running"
+
+            await _lift(env, controller)
+            await waiter
+            await controller.release(f"planner-{task_id}")
+            assert "usage_hold" not in await env.ok("POST", "/api/v1/tasks/detail", {"task_id": task_id})
+            env.clock.now = fired + timedelta(minutes=22)
+            await env.scheduler.tick()
+            assert await status() == "running"
+            env.clock.now = fired + timedelta(minutes=27, seconds=1)  # 10 min of the clock: 5 before, 5 after
+            await env.scheduler.tick()
+            assert await status() == "timed_out"
+        finally:
+            if waiter is not None and not waiter.done():
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+            await controller.stop()
+            usage_windows.clear_cache()
+
+    run_scheduled(test, monkeypatch, tmp_path)
