@@ -114,3 +114,33 @@ def test_other_layers_never_carry_the_task_manager_selection(monkeypatch, tmp_pa
             assert change.action == transfer.Action.SKIPPED and "task_manager" in change.reason, change
         assert await db.fetchval(ROLE_LAYER) is None
     run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("value", ["not_required", "required"])
+def test_the_shared_write_path_decides_by_itself(monkeypatch, value) -> None:
+    """The operations refuse earlier; the write both of them end in must not depend on that."""
+    from looper.agents import model_use_settings
+    from looper.agents.model_uses import REGISTRY
+    from looper.agents.ops import ErrorCode, OpError
+
+    async def check(db):
+        _, profile = await _dsh_profile(db)
+        monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", value)
+        # a caller that does not say it is the operator is not
+        with pytest.raises(OpError) as refused:
+            await agent_settings.update_role("task_manager", {"profile_id": profile})
+        assert refused.value.code is ErrorCode.FORBIDDEN and refused.value.details["reason"] == "operator_only"
+        use = next(use for use in REGISTRY if use.id == "task_manager")
+        with pytest.raises(OpError) as refused:
+            await model_use_settings._write(use, await _profile_object(profile), acknowledge=True,
+                                            principal="client", operator=False)
+        assert refused.value.code is ErrorCode.FORBIDDEN and refused.value.details["reason"] == "operator_only"
+        assert await db.fetchval(ROLE_LAYER) is None
+    run_db(check, monkeypatch)
+
+
+async def _profile_object(profile_id: str):
+    from looper.agents.model_uses import _parse_profile
+    from looper.db import profile_registry as db
+
+    return _parse_profile(await db.get_profile(profile_id))
