@@ -459,6 +459,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
+    from tests import schema_template
+
+    schema_template.discard_reused()
     worker_database.finish()
 
 

@@ -6785,7 +6785,7 @@ class PlannerAgent:
             try:
                 self._vault_closed = True
                 self._fence = await untrusted.enabled()
-                line = await self._ask(TurnKind.VAULT, self._vault_message(plan, ended, config, rules), parse_vault)
+                line = await self._ask(TurnKind.VAULT, self._vault_message(plan, ended, config, rules, problem), parse_vault)
             except PlannerTurnError as exc:
                 if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                     return
@@ -6801,7 +6801,8 @@ class PlannerAgent:
             except Exception:
                 logger.warning("planner %s cannot record the vault closeout warning", self.agent_id, exc_info=True)
 
-    def _vault_message(self, plan: TaskPlan, ended: str, config: VaultConfig, rules: str | None) -> str:
+    def _vault_message(self, plan: TaskPlan, ended: str, config: VaultConfig, rules: str | None,
+                       rules_problem: str | None = None) -> str:
         return "\n".join([
             f"[VAULT] The task {ended}. Keep what later work should know in the operator's knowledge vault, "
             "following its rules below: search before you add, read a note before you change it (pass its "
@@ -6810,6 +6811,8 @@ class PlannerAgent:
             "still hold. Do not change any other files.",
             "",
             *([f"The vault's rules ({config.rules_file}):", rules] if config.rules_file and rules is not None else [
+                f"{rules_problem}. Keep notes short, one topic each, and update a note rather than add a "
+                "near-duplicate." if rules_problem else
                 "The vault has no rules file: keep notes short, one topic each, and update a note rather than "
                 "add a near-duplicate."]),
             "",
