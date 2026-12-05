@@ -11041,6 +11041,23 @@ is refused. Installing again replaces the old unit, so a
 database URL that unit carried is gone. The unit stays mode 0600, because it
 can hold API keys.
 
+When the database URL names a loopback host (`localhost`, `127.0.0.1` or
+`::1`) and either the backup command starts with `docker` or a `docker` CLI is
+on PATH, `looper service status` treats the database as Docker-hosted and,
+when the service is not answering or answers with a failing or warning check
+(a degraded service that still exits 0), probes Docker with read-only calls
+only: `docker info` (bounded by a 3 s timeout) says whether the daemon runs,
+then `docker ps` (also bounded by a 3 s timeout) says whether the container
+named by the backup command, or the one publishing the database URL's port,
+is up. If the daemon is down it adds one
+line telling the operator to start Docker Desktop, and if only the container
+is down it names that container; both point at Docker Desktop's "Start Docker
+Desktop when you sign in" setting. The probe never starts Docker or a
+container, and a remote or non-Docker database makes no Docker call and prints
+no extra line. On macOS, `looper service install` adds the same start-at-login
+recommendation once for a Docker-hosted database, without changing any Docker
+setting.
+
 Every process the server starts (an agent's runtime and the MCP servers that
 runtime starts, a schedule gate, a probe, and a git, ps or lark-cli helper)
 starts from an allowlist of the server's environment (`looper/child_env.py`:
