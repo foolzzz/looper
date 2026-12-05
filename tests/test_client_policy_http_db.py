@@ -244,3 +244,26 @@ def test_a_clients_configuration_upload_is_refused_before_its_body_is_read(tmp_p
             assert status == 200 and received == ["operator"], answer
 
     run_db(run, monkeypatch, timeout=60)
+
+
+def test_a_clients_catalog_upload_is_refused_by_the_policy_before_the_catalog_sees_it(tmp_path, monkeypatch):
+    from looper.agents import catalog_sources
+
+    seen = []
+
+    async def upload(data):
+        seen.append(sorted(data))
+        return {"item": {}, "skipped": []}
+
+    monkeypatch.setattr(catalog_sources, "upload", upload)
+    body = {"filename": "SKILL.md", "content_base64": "IyBFeGFtcGxlCg==", "name": "uploaded-example"}
+
+    async def run(pool):
+        async with _api(tmp_path, pool) as (call, _client_id):
+            status, answer = await call("catalog_sources.upload", body, client=True)
+            _refused(status, answer)
+            assert seen == []  # the handler never ran: refused by the policy, not by the handler's own checks
+            status, answer = await call("catalog_sources.upload", body)
+            assert status == 200 and seen == [sorted(body)], (status, answer)
+
+    run_db(run, monkeypatch, timeout=60)
