@@ -88,6 +88,51 @@ def test_cancel_wakes_the_held_worker_slot(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_drain_names_a_non_keepable_run_with_its_step_runtime_and_reason(tmp_path):
+    from looper.agents.agent_settings import AgentType
+
+    drain = DrainState()
+    pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path, drain=drain)
+    dsh = WorkerProcess("dsh-worker", "step-run-1", "plan-1", parent_task_id="task-7",
+                        step="implement-login", role=AgentType.WORKER,
+                        runtime_id="dsh-default", runtime_type="dsh", keepable=False)
+    pool._active[dsh.worker_id] = dsh
+    pool._slots[dsh.worker_id] = (dsh.role, "task-7")
+    expected = {"worker_id": "dsh-worker", "task_id": "task-7", "step": "implement-login",
+                "role": "worker", "since": dsh.since.isoformat(), "keepable": False,
+                "runtime_id": "dsh-default", "runtime_type": "dsh",
+                "wait_reason": "not_keepable"}
+    assert pool.drain_waiting()["runs"] == [expected]
+    status = drain.begin(DrainScope.TURNS)
+    assert status["phase"] == "draining"
+    assert status["waiting"]["runs"] == [expected]
+
+
+def test_drain_marks_only_the_non_keepable_run_as_waiting(tmp_path):
+    from looper.agents.agent_settings import AgentType
+
+    drain = DrainState()
+    pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path, drain=drain)
+    dsh = WorkerProcess("dsh-worker", "step-run-1", "plan-1", parent_task_id="task-7",
+                        step="implement-login", runtime_id="dsh-default", runtime_type="dsh",
+                        keepable=False)
+    kept = WorkerProcess("kept-worker", "step-run-2", "plan-1", parent_task_id="task-7",
+                         step="review", role=AgentType.REVIEWER, runtime_id="claude-default",
+                         runtime_type="claude-code", keepable=True)
+    for process in (dsh, kept):
+        pool._active[process.worker_id] = process
+        pool._slots[process.worker_id] = (process.role, "task-7")
+    status = drain.begin(DrainScope.TURNS)
+    assert status["phase"] == "draining"
+    rows = {row["worker_id"]: row for row in status["waiting"]["runs"]}
+    assert set(rows) == {"dsh-worker", "kept-worker"}
+    assert rows["dsh-worker"]["keepable"] is False
+    assert rows["dsh-worker"]["step"] == "implement-login"
+    assert rows["dsh-worker"]["wait_reason"] == "not_keepable"
+    assert rows["kept-worker"]["keepable"] is True
+    assert rows["kept-worker"]["wait_reason"] is None
+
+
 @pytest.mark.usefixtures("clients")
 @pytest.mark.parametrize("blocked", [False, True])
 def test_lost_drain_polls_resume_held_turns_and_runs_without_releasing_at_deadline(tmp_path, monkeypatch, blocked):
@@ -208,6 +253,33 @@ def test_serving_drain_status_reads_runtime_without_holding_admission(tmp_path):
                 assert answer["result"]["deadline"] is None
                 assert server._drain._poll_timer is None
                 await asyncio.wait_for(server._drain.wait_serving(), 1)
+    asyncio.run(run())
+
+
+@pytest.mark.usefixtures("clients")
+def test_drain_status_names_non_keepable_runs_through_the_closed_schema(tmp_path):
+    from looper.agents.agent_settings import AgentType
+
+    async def run():
+        async with _serving(tmp_path, listen=True) as server:
+            pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path, drain=server._drain)
+            dsh = WorkerProcess("dsh-worker", "step-run-1", "plan-1", parent_task_id="task-7",
+                                step="implement-login", runtime_id="dsh-default", runtime_type="dsh")
+            kept = WorkerProcess("kept-worker", "step-run-2", "plan-1", parent_task_id="task-7",
+                                 step="review", role=AgentType.REVIEWER, runtime_id="claude-default",
+                                 runtime_type="claude-code", keepable=True)
+            for process in (dsh, kept):
+                pool._active[process.worker_id] = process
+                pool._slots[process.worker_id] = (process.role, "task-7")
+            code, _, answer = await _send(server, "POST /api/v1/system/drain_status", _bearer(TOKEN), "{}")
+            assert code == 200
+            result = answer["result"]
+            operation = api_v1.find("POST", "/api/v1/system/drain_status")
+            assert api_v1.validate_arguments(operation.result, result) == result
+            rows = {row["worker_id"]: row for row in result["waiting"]["runs"]}
+            assert rows["dsh-worker"]["step"] == "implement-login"
+            assert rows["dsh-worker"]["wait_reason"] == "not_keepable"
+            assert rows["kept-worker"]["wait_reason"] is None
     asyncio.run(run())
 
 

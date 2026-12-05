@@ -25,6 +25,11 @@ class DrainScope(StrEnum):
     RUNS = "runs"
 
 
+class DrainWaitReason(StrEnum):
+    # The run's runtime cannot hand it to a keeper, so a planned restart must wait for it to finish.
+    NOT_KEEPABLE = "not_keepable"
+
+
 @dataclass(frozen=True)
 class DrainStatus:
     phase: DrainPhase = DrainPhase.SERVING

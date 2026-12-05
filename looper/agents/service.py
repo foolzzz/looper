@@ -69,6 +69,7 @@ from urllib.parse import urlsplit
 from .. import child_env, ops_config
 from ..ops_config import OpsConfig
 from . import degraded, operator_auth
+from .drain import DrainWaitReason
 from .self_check import OK, SKIP, WARN, Check
 
 DEFAULT_LABEL = "com.looper.serve"
@@ -1688,13 +1689,22 @@ def _upgrade_drain_status(host: Host, port: int, token: str, address: str = "127
                 raise
 
 
+def _normalize_waiting_run(row: dict) -> dict:
+    # Older servers report rows without the step or the typed wait reason; the CLI still names the run and why it waits.
+    run = dict(row)
+    run.setdefault("step", "")
+    run.setdefault("wait_reason",
+                   None if row.get("keepable") is True else DrainWaitReason.NOT_KEEPABLE.value)
+    return run
+
+
 def _drain_blockers(status: dict, *, include_keepable: bool = False) -> dict:
     waiting = status.get("waiting", {})
     runs = []
     for row in waiting.get("runs", []):
         if row.get("keepable") is not False:
             continue
-        run = dict(row)
+        run = _normalize_waiting_run(row)
         try:
             since = datetime.fromisoformat(row["since"])
             run["age_seconds"] = round(max(0, (datetime.now(timezone.utc) - since).total_seconds()), 1)
@@ -1705,7 +1715,8 @@ def _drain_blockers(status: dict, *, include_keepable: bool = False) -> dict:
                 **{key: waiting.get(key, []) for key in ("manager_turns", "planner_turns")},
                 **{key: waiting.get(key, 0) for key in ("gates", "waits", "consults", "starting")}}
     if include_keepable:
-        blockers["keepable_runs"] = [row for row in waiting.get("runs", []) if row.get("keepable") is True]
+        blockers["keepable_runs"] = [_normalize_waiting_run(row)
+                                     for row in waiting.get("runs", []) if row.get("keepable") is True]
     return blockers
 
 

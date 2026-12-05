@@ -1,0 +1,3 @@
+### Changed
+
+- **Drain status and upgrade blockers name every non-keepable run and why it waits:** each `system.drain_status` `waiting.runs` row now carries the Planner `step` label and a typed `wait_reason` (`not_keepable`, or `null` for a keepable row) alongside the existing task, role and runtime fields. The `looper service upgrade` refusal text, its periodic drain-waiting line and the report's `blockers.non_keepable_runs` carry the same fields, so an operator can see which task and step a run that cannot be kept across a restart belongs to. Rows from an older server without the new fields are filled in by the CLI.

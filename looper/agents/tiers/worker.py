@@ -97,7 +97,7 @@ from ..message import (
     worker_address,
 )
 from . import journal
-from ..drain import DrainState
+from ..drain import DrainState, DrainWaitReason
 from ..system_prompt import (
     work_contract,
     build_role_prompt,
@@ -126,6 +126,8 @@ DEFAULT_RUN_TIMEOUT_SEC = 86400
 # half second for the pool's WORKER_INPUT_RESULT acknowledgement on the local bus.
 WORKER_INPUT_DELIVERY_TIMEOUT = 4.5
 KEPT_DETACH_BUDGET_SEC = 8.0  # leave time for other shutdown work within the server's deadline
+# Drain status names this typed reason on a run no keeper can hold across a planned restart.
+_NOT_KEEPABLE_WAIT_REASON = DrainWaitReason.NOT_KEEPABLE.value
 
 
 def room_input(launch: Launch, *, is_verify: bool) -> RoomInput:
@@ -2056,12 +2058,17 @@ class WorkerPool:
 
     def drain_waiting(self) -> dict[str, Any]:
         # Keep the slot counted through result publication, not just subprocess completion.
-        return {"runs": [{"worker_id": wp.worker_id, "task_id": wp.parent_task_id or wp.task_id,
-                          "role": wp.role.value, "since": wp.since.isoformat(),
-                          "keepable": wp.keepable and self._ready_to_keep(wid, wp.handle),
-                          "runtime_id": wp.runtime_id, "runtime_type": wp.runtime_type}
-                         for wid, wp in self._active.items()
-                         if wid in self._slots and wid not in self._admission_waiting]}
+        rows = []
+        for wid, wp in self._active.items():
+            if wid not in self._slots or wid in self._admission_waiting:
+                continue
+            keepable = wp.keepable and self._ready_to_keep(wid, wp.handle)
+            rows.append({"worker_id": wp.worker_id, "task_id": wp.parent_task_id or wp.task_id,
+                         "step": wp.step, "role": wp.role.value, "since": wp.since.isoformat(),
+                         "keepable": keepable, "runtime_id": wp.runtime_id, "runtime_type": wp.runtime_type,
+                         # None for a keepable row; otherwise the typed reason the restart waits on this run.
+                         "wait_reason": None if keepable else _NOT_KEEPABLE_WAIT_REASON})
+        return {"runs": rows}
 
     def _ready_to_keep(self, worker_id: str, handle: RunHandle | None) -> bool:
         if isinstance(handle, KeptRun) and handle.state is KeptRunState.STARTING:
