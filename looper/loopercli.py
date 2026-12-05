@@ -618,11 +618,13 @@ def _doctor(args: argparse.Namespace, ctx: Context) -> int:
     return code
 
 
-def _system_arguments(parser: Parser) -> None:
+def _system_arguments(parser: Parser) -> Any:
     commands = parser.add_subparsers(dest="system_command", required=True)
     health = commands.add_parser("health",
         help="Read the server's liveness; a degraded start prints the database outage and the recovery hint")
     health.add_argument("--url", default=DEFAULT_URL, help="the running service's loopback address (default: %(default)s)")
+    # OpenAPI may add subcommands (overview, status, drain, ...) while health keeps its hand-written parser.
+    return commands
 
 
 def _system(args: argparse.Namespace, ctx: Context) -> int:
