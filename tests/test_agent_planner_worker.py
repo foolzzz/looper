@@ -327,6 +327,11 @@ def _worker_row(
 
     get_config = AsyncMock(return_value=row, side_effect=error)
     monkeypatch.setattr(role_configs, "get_config", get_config)
+    # These runs have no database, so their settings are unreadable and the built-in default launches. An
+    # unreadable fallback switch counts as refuse, so they say the operator's switch allows it.
+    from looper.agents import fallback_policy
+
+    monkeypatch.setattr(fallback_policy.system_settings, "get_settings", AsyncMock(return_value={}))
     return get_config
 
 

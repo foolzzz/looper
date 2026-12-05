@@ -114,15 +114,27 @@ async def update(value: Any, *, pool=None) -> Mode:
     return await load(pool=pool)
 
 
+def _provider(profile: Any) -> tuple[str, str] | None:
+    """The provider (id, name) of ``profile``; None for a stored profile whose model binding does not resolve."""
+    try:
+        return profile.provider.id, profile.provider.name
+    except AttributeError:
+        return None
+
+
 def step(profile: Any) -> dict[str, str]:
-    """One profile in a chain: its id, name, runtime type and provider (id and name)."""
+    """One profile in a chain: its id, name, runtime type and provider (id and name; empty when unresolved)."""
+    provider_id, provider = _provider(profile) or ("", "")
     return {"profile_id": profile.id, "name": profile.name, "runtime": profile.runtime.type,
-            "provider_id": profile.provider.id, "provider": profile.provider.name}
+            "provider_id": provider_id, "provider": provider}
 
 
 def crosses(left: Any, right: Any) -> bool:
-    """Whether a launch moving from ``left`` to ``right`` changes the runtime type or the provider."""
-    return left.runtime.type != right.runtime.type or left.provider.id != right.provider.id
+    """Whether a launch moving from ``left`` to ``right`` changes the runtime type or the provider. A profile
+    whose provider cannot be resolved (an invalid model binding) counts as another provider: it fails closed."""
+    left_provider, right_provider = _provider(left), _provider(right)
+    return (left.runtime.type != right.runtime.type or left_provider is None or right_provider is None
+            or left_provider[0] != right_provider[0])
 
 
 def chain(start: Any, profiles: Mapping[str, Any]) -> list[Any]:

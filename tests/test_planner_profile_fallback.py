@@ -223,6 +223,10 @@ def test_invalid_fallback_binding_retains_its_next_target(agent_db, monkeypatch)
            "runtime_name": "Claude Code", "runtime_type": "claude-code", "model_id": "missing-model",
            "fallback_profile_id": "review_b"}
     monkeypatch.setattr(profile_registry, "get_profile", AsyncMock(return_value=row))
+    # The unresolved binding has no provider, so the move counts as a crossing: the switch (allow) lets it through.
+    from looper.agents import fallback_policy
+
+    monkeypatch.setattr(fallback_policy.system_settings, "get_settings", AsyncMock(return_value={}))
     recovered = asyncio.run(fallback_settings(initial, AgentType.WORKER))
     assert recovered.profile.id == "review_a" and recovered.profile_error
     assert recovered.profile.fallback_profile_id == "review_b"

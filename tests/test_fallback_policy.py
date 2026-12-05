@@ -218,6 +218,19 @@ def test_one_runtime_and_one_provider_does_not_cross_even_across_profiles():
     assert fallback_policy.describe(source, {"codex-a": source, "codex-b": target})["cross_runtime"] is False
 
 
+def test_a_profile_with_no_resolvable_provider_counts_as_a_crossing_and_refuse_stops_it(monkeypatch):
+    from looper.agents.profile_registry import AgentProfile
+
+    resolved = _profile("codex-a", "codex", "unbound")
+    unbound = AgentProfile.from_row({"id": "unbound", "name": "unbound", "runtime_id": "rt-codex",
+                                     "runtime_name": "Codex", "runtime_type": "codex", "model_id": "missing-model"})
+    assert fallback_policy.crosses(resolved, unbound) and fallback_policy.crosses(unbound, resolved)
+    assert fallback_policy.step(unbound)["provider_id"] == ""
+    settings = _launch_settings(monkeypatch, resolved, unbound, "refuse")
+    with pytest.raises(CrossRuntimeFallbackRefused):
+        asyncio.run(agent_settings.fallback_settings(settings, AgentType.WORKER))
+
+
 # --- the worker records it --------------------------------------------------------------------------------
 
 def _events(agent_db):
