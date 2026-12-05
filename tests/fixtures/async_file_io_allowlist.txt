@@ -226,7 +226,6 @@ looper/agents/tiers/manager_routing.py	SessionRouter._resolve_scope	.resolve	0	e
 looper/agents/tiers/manager_routing.py	SessionRouter.reconcile	.resolve	0	existing
 looper/agents/tiers/manager_routing.py	SessionRouter.reconcile	.resolve	1	existing
 looper/agents/tiers/manager_routing.py	SessionRouter.reconcile	.resolve	2	existing
-looper/agents/tiers/task_manager.py	_TaskResident.stop	.unlink	0	existing
 looper/agents/tiers/task_manager.py	TaskManagerAgent._prepare.configure	.resolve	0	existing
 looper/agents/tiers/task_manager.py	TaskManagerAgent._verify	.resolve	0	existing
 looper/agents/tiers/worker.py	_git_dir_refusal	.resolve	0	existing

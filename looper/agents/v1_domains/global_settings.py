@@ -211,7 +211,7 @@ async def run(server, operation, arguments, principal, headers):
         return await answered(agent_settings.settings_view())
     if name == "agent_settings.update_system":
         return await answered(agent_settings.update_system(data))
-    result = await answered(agent_settings.update_role(arguments["role"], data))
+    result = await answered(agent_settings.update_role(arguments["role"], data, operator=principal.kind == "operator"))
     if "max_concurrency" in values:
         await server._recheck_concurrency()
     return result
