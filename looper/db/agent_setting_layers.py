@@ -51,7 +51,8 @@ def _row(row: asyncpg.Record) -> dict[str, Any]:
 async def list_layers(
     project_id: str | None = None, *, task_id: str | None = None, step_id: str | None = None,
     task_role: tuple[str, int] | None = None, manager_id: str | None = None,
-    with_session: bool = True, schedule_id: str | None = None, pool: asyncpg.Pool | None = None,
+    with_session: bool = True, schedule_id: str | None = None, operator_thread: str | None = None,
+    pool: asyncpg.Pool | None = None,
 ) -> list[dict[str, Any]]:
     """Every row outside projects (system and role layers), and ``project_id``'s rows when given, each with its
     ``profile`` (``profile_registry.PROFILE_JSON``, or None); with ``task_id``, also a ``task`` row per role the task
@@ -60,7 +61,8 @@ async def list_layers(
     Planner chose one for that step; with ``task_role`` too (a role's key and version), a ``task_role`` row for the
     role's kind when that version's profile is allowed by its project or its workflow snapshot; with ``manager_id``, a
     ``session`` row for that Manager when the user chose a profile for its current session (unless ``with_session``
-    is False) and, for a Manager other than ``manager``, a ``manager`` row when its definition has a profile; with
+    is False; with ``operator_thread``, the profile chosen in that operator session's registry row instead of the
+    Manager's saved session) and, for a Manager other than ``manager``, a ``manager`` row when its definition has a profile; with
     ``schedule_id``, a ``schedule`` row for the processor when that schedule chose its profile."""
     pool = pool or get_pool()
     rows = await pool.fetch(
@@ -86,7 +88,14 @@ async def list_layers(
             f"(SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = md.profile_id) AS profile "
             "FROM managers md WHERE md.id = $1 AND md.profile_id IS NOT NULL", manager_id)
         layers += [_row(r) for r in defined]
-    if manager_id is not None and with_session:
+    if manager_id is not None and operator_thread is not None:
+        chosen_operator = await pool.fetch(
+            f"SELECT 'session' AS scope, 'manager' AS role, s.selected_profile_id AS profile_id, "
+            f"(SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = s.selected_profile_id) AS profile "
+            "FROM operator_sessions s WHERE s.manager_id = $1 AND s.thread_id = $2 "
+            "AND s.selected_profile_id IS NOT NULL", manager_id, operator_thread)
+        layers += [_row(r) for r in chosen_operator]
+    elif manager_id is not None and with_session:
         chosen_session = await pool.fetch(
             f"SELECT 'session' AS scope, 'manager' AS role, s.selected_profile_id AS profile_id, "
             f"(SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = s.selected_profile_id) AS profile "

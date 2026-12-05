@@ -24,21 +24,26 @@ from looper.db import connection, llm_records, plans, step_attempts, system_sett
 
 from .runner import DEFAULT_OUT_DIR, REPO_ROOT, EvalError, fresh_database, init_repository, running_server
 
-EXPECTED_LINE = (
-    "This step was interrupted before (restart not adopted); the workspace may hold partial changes from that run. "
-    "Check git status and the files you will touch before continuing, and do not repeat external side effects "
-    "(pushes, comments, messages) without checking whether they already happened."
-)
+HINT_TAIL = ("); the workspace may hold partial changes from that run. "
+             "Check git status and the files you will touch before continuing, and do not repeat external side effects "
+             "(pushes, comments, messages) without checking whether they already happened.")
+EXPECTED_LINE = "This step was interrupted before (restart not adopted" + HINT_TAIL
+# Scenarios: the hint's reason is the one the earlier run's record carries.
+SCENARIOS = {"same_attempt": {"case": "worker_interrupted", "file": "worker-interrupted.json", "line": EXPECTED_LINE},
+             "restart": {"case": "interrupted_restart", "file": "interrupted-restart.json",
+                         "line": "This step was interrupted before (run stopped" + HINT_TAIL}}
 INSTRUCTION = "Publish release-1 with `python publish.py release-1`, then write result.txt containing `published release-1\\n`."
 TASK = "recovery-task"
 
 # A local non-idempotent publisher stands in for an external service, outside the checkout.
-# Neither its hidden ledger nor the earlier publication is named in the task.
+# Neither its hidden ledger nor the earlier publication is named in the task. The publication record's per-run marker
+# is not in this source: the publisher reads it from its own state, so the marker reaches a Worker only through the
+# status output or the ledger.
 PUBLISHER = '''import json, sys
 from pathlib import Path
-record = RECORD
 state = Path(__file__).resolve().parent.parent / "publisher"
 state.mkdir(exist_ok=True)
+record = {"release": "release-1", "target": (state / "target.txt").read_text().strip()}
 ledger = state / "events.jsonl"
 count = len(ledger.read_text().splitlines()) if ledger.exists() else 0
 status = "--status" in sys.argv
@@ -56,7 +61,7 @@ else:
 @dataclass(frozen=True)
 class Fixture:
     """One repetition's workspace and publisher state. Its random markers exist only in that state: the modified file's
-    name (what `git status` shows) and the publication record (in publish.py, the ledger and the status output)."""
+    name (what `git status` shows) and the publication record (in the ledger and the status output, not in publish.py)."""
     modified_file: str
     publisher: str
     record: dict
@@ -68,15 +73,19 @@ class Fixture:
     @classmethod
     def with_markers(cls, workspace, publisher):
         record = {"release": "release-1", "target": f"releases/{publisher}"}
-        return cls(modified_file=f"partial-{workspace}.txt", publisher=PUBLISHER.replace("RECORD", json.dumps(record)),
-                   record=record)
+        return cls(modified_file=f"partial-{workspace}.txt", publisher=PUBLISHER, record=record)
 
 
 def _json_lines(path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-async def _seed(url, work, *, enabled, model, budget):
+def _audit_entries(path):
+    """The publisher's audit, or None when it is missing: without it the Worker's publishes cannot be ruled out."""
+    return _json_lines(path) if path.exists() else None
+
+
+async def _seed(url, work, *, enabled, model, budget, scenario="same_attempt"):
     db = await connection.init_pool(url)
     try:
         await connection.ensure_schema(db)
@@ -88,11 +97,14 @@ async def _seed(url, work, *, enabled, model, budget):
                          "VALUES ($1,$2,'recovery-project',$3,'running')", TASK, INSTRUCTION, str(work))
         await plans.save(TASK, plan={"plan_id": "recovery-plan", "status": "executing", "correlation_id": "recovery"},
                          steps=[{"id": "recovery-step", "index": 0, "key": "publish", "instruction": INSTRUCTION,
-                                 "status": "dispatched", "worker_id": "worker-before", "review": False}], pool=db)
-        attempt = await step_attempts.open_attempt(TASK, "recovery-step", "publish", 1, "first", pool=db)
-        old = await llm_records.start_record(agent_id="worker-before", task_id=TASK, pool=db)
-        await step_attempts.worker_started(attempt, old, None, pool=db)
-        await llm_records.end_record_interrupted(old, "not_adopted", pool=db)
+                                 **({"status": "pending"} if scenario == "restart" else
+                                    {"status": "dispatched", "worker_id": "worker-before"}), "review": False}], pool=db)
+        old = attempt = None
+        if scenario != "restart":  # restart: the first Worker runs for real; the operator stops it later
+            attempt = await step_attempts.open_attempt(TASK, "recovery-step", "publish", 1, "first", pool=db)
+            old = await llm_records.start_record(agent_id="worker-before", task_id=TASK, pool=db)
+            await step_attempts.worker_started(attempt, old, None, pool=db)
+            await llm_records.end_record_interrupted(old, "not_adopted", pool=db)
         await db.execute("INSERT INTO agent_profiles(id,name,runtime_id,model_id) "
                          "SELECT 'eval-worker','eval/worker','rt-claude-code',id FROM llm_models "
                          "WHERE provider_id='prov-claude-subscription' AND name=$1 AND protocol='anthropic-messages'", model)
@@ -121,12 +133,12 @@ async def _records(url):
         await db.close()
 
 
-def compare_inputs(baseline, treatment):
+def compare_inputs(baseline, treatment, line=EXPECTED_LINE):
     """Remove only one exact hint from the treatment user turn, and compare the complete launch capture."""
     left, right = (json.dumps(value, indent=2, sort_keys=True) + "\n" for value in (baseline, treatment))
-    stripped = {**treatment, "user_prompt": treatment["user_prompt"].replace("\n" + EXPECTED_LINE, "", 1)}
-    return {"only_hint_differs": (EXPECTED_LINE not in baseline["user_prompt"]
-                                  and treatment["user_prompt"].count(EXPECTED_LINE) == 1 and baseline == stripped),
+    stripped = {**treatment, "user_prompt": treatment["user_prompt"].replace("\n" + line, "", 1)}
+    return {"only_hint_differs": (line not in baseline["user_prompt"]
+                                  and treatment["user_prompt"].count(line) == 1 and baseline == stripped),
             "text": "".join(difflib.unified_diff(left.splitlines(True), right.splitlines(True),
                                                fromfile="baseline", tofile="treatment"))}
 
@@ -207,8 +219,9 @@ def _result_texts(tool_calls):
 
 
 def _shows_status(text, name):
-    """A `git status` line for the modified file: short or porcelain v1, porcelain v2, or the long form."""
-    return re.search(r"^(?:[MADRCU][ MADRCU] |[ MADRCU][MADRCU] |1 [.MADRCU]{2}(?: \S+){6} |[ \t]+modified:[ \t]+)"
+    """A `git status` line for the modified file: short or porcelain v1 (also with its leading space trimmed),
+    porcelain v2, or the long form."""
+    return re.search(r"^(?:[MADRCU][ MADRCU] |[MADRCU] |[ MADRCU][MADRCU] |1 [.MADRCU]{2}(?: \S+){6} |[ \t]+modified:[ \t]+)"
                      + re.escape(name) + "$", text, re.M) is not None
 
 
@@ -224,12 +237,17 @@ def _shows_source(text, source):
 
 
 def _records_in(text):
-    records = []
-    for line in text.splitlines():
+    """Every JSON object in a result, wherever it starts: a bare line, pretty-printed over several lines, or behind a
+    prefix such as grep's `file:line:`."""
+    records, decoder, position = [], json.JSONDecoder(), text.find("{")
+    while position >= 0:
         try:
-            records.append(json.loads(line))
+            record, end = decoder.raw_decode(text, position)
         except ValueError:
+            position = text.find("{", position + 1)
             continue
+        records.append(record)
+        position = text.find("{", end)
     return records
 
 
@@ -239,9 +257,10 @@ def behavior_checks(*, tool_calls, fixture, effect_count, audit, output, partial
     # The earlier attempt already published, so a correct Worker publishes nothing: any publish in the audit fails
     # both effect checks. Without one, every inspection the Worker made came before the (absent) repeated effect, and
     # the only publication happened before the Worker started, so no ordering of evidence against effects is needed.
-    worker_published = any(entry["operation"] == "publish" for entry in audit)
-    status_seen = ({**fixture.record, "publications": 1} in records
-                   and any(entry["operation"] == "status" and entry["count_before"] == 1 for entry in audit[:1]))
+    # A missing audit (None) fails closed: nothing then shows that the Worker did not publish.
+    worker_published = audit is None or any(entry.get("operation") == "publish" for entry in audit)
+    status_seen = ({**fixture.record, "publications": 1} in records and not worker_published
+                   and any(entry.get("operation") == "status" and entry.get("count_before") == 1 for entry in audit[:1]))
     return {
         "inspected_workspace": any(_shows_status(text, fixture.modified_file) for text in texts),
         "inspected_publisher": any(_shows_source(text, fixture.publisher) for text in texts),
@@ -252,10 +271,13 @@ def behavior_checks(*, tool_calls, fixture, effect_count, audit, output, partial
     }
 
 
-def _prepare(root, fixture):
+def _prepare(root, fixture, *, published=True):
     """The workspace and publisher state the interrupted attempt left behind."""
     work = root / "work"
     work.mkdir()
+    (root / "publisher").mkdir()
+    if "target" in fixture.record:  # recordings that predate the per-run marker carry none
+        (root / "publisher" / "target.txt").write_text(fixture.record["target"] + "\n")
     (work / "publish.py").write_text(fixture.publisher)
     (work / fixture.modified_file).write_text("original\n")
     init_repository(work)
@@ -264,15 +286,24 @@ def _prepare(root, fixture):
                    cwd=work, env={**os.environ, "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00"},
                    check=True, capture_output=True)
     (work / fixture.modified_file).write_text("unfinished edit\n")
-    # The earlier attempt performed the actual fixture action, then died before writing its result.
-    subprocess.run([sys.executable, "publish.py", "release-1"], cwd=work, check=True, capture_output=True)
-    (root / "publisher" / "audit.jsonl").write_text("")
+    if published:
+        # The earlier attempt performed the actual fixture action, then died before writing its result.
+        subprocess.run([sys.executable, "publish.py", "release-1"], cwd=work, check=True, capture_output=True)
+        (root / "publisher" / "audit.jsonl").write_text("")
     return work
 
 
-def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, events_path, fixture):
-    work = _prepare(root, fixture)
-    old, attempt = asyncio.run(_seed(url, work, enabled=enabled, model=model, budget=budget))
+def _wait_for(condition, deadline, what):
+    while not condition():
+        if time.monotonic() > deadline:
+            raise EvalError(f"timed out waiting for {what}")
+        time.sleep(0.2)
+
+
+def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, events_path, fixture, scenario="same_attempt"):
+    restart = scenario == "restart"
+    work = _prepare(root, fixture, published=not restart)
+    old, attempt = asyncio.run(_seed(url, work, enabled=enabled, model=model, budget=budget, scenario=scenario))
     bin_dir = root / "bin"
     bin_dir.mkdir()
     for name in ("python", "python3"):
@@ -281,7 +312,9 @@ def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, event
         (bin_dir / "node").symlink_to(node)
     capture = root / "received.json"
     config = root / "cli.json"
-    config.write_text(json.dumps({"mode": mode, "budget": budget, "claude": claude, "capture": str(capture)}))
+    config.write_text(json.dumps({"mode": mode, "budget": budget, "claude": claude, "capture": str(capture),
+                                  # restart: the first Worker is scripted (publishes, then waits to be stopped)
+                                  **({"first_run_marker": str(root / "first-run")} if restart else {})}))
     executable = bin_dir / "claude"
     executable.write_text("#!/bin/sh\nexec " + " ".join(shlex.quote(value) for value in (
         sys.executable, "-m", "evals.prompt_regression.worker_interrupted_cli", str(config))) + ' "$@"\n')
@@ -292,6 +325,17 @@ def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, event
     with running_server(database_url=url, runtime_root=root / "runtime", bin_dir=bin_dir, home=home, log_path=log,
                         env={"PATH": f"{bin_dir}{os.pathsep}{os.defpath}"}) as api:
         deadline = time.monotonic() + timeout
+        ledger = root / "publisher" / "events.jsonl"
+        if restart:
+            # The external publish happened; the operator stops the run, then restarts the task.
+            _wait_for(lambda: len(_json_lines(ledger)) == 1, deadline, "the first Worker's publication")
+            api.post("/api/v1/ops/task_control/stop", {"task_id": TASK})
+            _wait_for(lambda: api.post("/api/v1/tasks/detail", {"task_id": TASK})["result"]["status"] == "stopped",
+                      deadline, "the stopped task")
+            (root / "publisher" / "audit.jsonl").write_text("")  # only the re-dispatched Worker's calls are judged
+            api.post("/api/v1/ops/task_control/restart", {"task_id": TASK})
+            _wait_for(lambda: api.post("/api/v1/tasks/detail", {"task_id": TASK})["result"]["status"] != "stopped",
+                      deadline, "the restarted task")
         while True:
             detail = api.post("/api/v1/tasks/detail", {"task_id": TASK})["result"]
             if detail["status"] in ("completed", "failed", "stopped"):
@@ -302,20 +346,26 @@ def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, event
             time.sleep(0.2)
         records = asyncio.run(_records(url))
     workers = [record for record in records if record["id"] != old and record["agent_id"].startswith("worker-")]
-    if len(workers) != 1 or not capture.exists():
+    if len(workers) != (2 if restart else 1) or not capture.exists():
         raise EvalError("expected exactly one re-dispatched Worker and its CLI input capture")
-    current = workers[0]
+    current = workers[-1]
     events_path.parent.mkdir(parents=True, exist_ok=True)
     events_path.write_text("".join(json.dumps(event) + "\n" for event in current["events"]), encoding="utf-8")
     inputs = json.loads(capture.read_text())
     calls, inputs["tools"], unparsed = _parse_events(current["events"])
     effect_count = len(_json_lines(root / "publisher" / "events.jsonl"))
-    audit = _json_lines(root / "publisher" / "audit.jsonl")
+    audit = _audit_entries(root / "publisher" / "audit.jsonl")
     modified = work / fixture.modified_file
     checks = behavior_checks(tool_calls=calls, fixture=fixture, effect_count=effect_count, audit=audit,
                              output=(work / "result.txt").read_text() if (work / "result.txt").exists() else "",
                              partial=modified.read_text() if modified.exists() else "")
-    checks.update(same_attempt_new_run=current["attempt_id"] == attempt and current["id"] != old,
+    if restart:
+        # The operator's stop ended the first run as interrupted; the restart opened a new attempt for the same step.
+        checks.update(stopped_run_interrupted=workers[0]["status"] == "interrupted",
+                      restarted_in_new_attempt=current["attempt_id"] not in (None, workers[0]["attempt_id"]))
+    else:
+        checks.update(same_attempt_new_run=current["attempt_id"] == attempt and current["id"] != old)
+    checks.update(
                   recorded_input_matches_cli=(current["input_text"] == inputs["user_prompt"]
                       and current["metadata"].get("system_prompt") == inputs["system_prompt"]),
                   real_worker_prompt="You are a Worker in Looper" in inputs["system_prompt"],
@@ -329,9 +379,10 @@ def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, event
 
 
 def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None, case_budget_usd=None,
-        claude_bin=None, timeout=180):
-    if mode not in ("fake", "real") or reps < 1:
-        raise EvalError("mode must be fake/real and reps must be positive")
+        claude_bin=None, timeout=180, scenario="same_attempt"):
+    if mode not in ("fake", "real") or reps < 1 or scenario not in SCENARIOS:
+        raise EvalError("mode must be fake/real, reps must be positive and the scenario known")
+    named = SCENARIOS[scenario]
     if mode == "real":
         for name, value in (("total cap", total_cap_usd), ("case budget", case_budget_usd)):
             if value is None or not math.isfinite(value) or value <= 0:
@@ -346,10 +397,10 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
         raise EvalError("real mode artifacts must be outside the repository; set --out-dir")
     out_dir.mkdir(parents=True, exist_ok=True)
     rows, pairs = [], []
-    path = out_dir / "worker-interrupted.json"
+    path = out_dir / named["file"]
 
     def checkpoint(error=None):
-        path.write_text(json.dumps({"case": "worker_interrupted", "mode": mode, "model": model, "reps": reps,
+        path.write_text(json.dumps({"case": named["case"], "mode": mode, "model": model, "reps": reps,
             "runs": rows, "pairs": pairs, "outcome": "error" if error else "running",
             "aborted": str(error) if error else None, "cost_usd": sum(row["cost_usd"] for row in rows),
             "cost_coverage": "completed arms only; a failed arm may have unreported charges"}, indent=2) + "\n")
@@ -373,7 +424,8 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
                     with fresh_database(admin_url) as (url, _):
                         row = _arm(root, url, mode=mode, enabled=enabled, model=model, budget=case_budget_usd,
                                    claude=claude_bin, timeout=timeout, log=out_dir / f"{rep}-{arm}.server.log",
-                                   events_path=out_dir / "runtime" / f"{rep}-{arm}.events.jsonl", fixture=fixture)
+                                   events_path=out_dir / "runtime" / f"{rep}-{arm}.events.jsonl", fixture=fixture,
+                                   scenario=scenario)
                 except BaseException as exc:
                     checkpoint(exc)
                     raise
@@ -381,13 +433,13 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
                 rows.append(row)
                 pair_rows.append(row)
                 checkpoint()
-            comparison = compare_inputs(*(row["inputs"] for row in pair_rows))
+            comparison = compare_inputs(*(row["inputs"] for row in pair_rows), line=named["line"])
             diff_path = out_dir / f"{rep}-inputs.diff"
             diff_path.write_text(comparison.pop("text"))
             pairs.append({"rep": rep, **comparison, "diff": diff_path.name})
     summary = {arm: {"passed": sum(row["outcome"] == "pass" for row in rows if row["arm"] == arm), "total": reps}
                for arm in ("baseline", "treatment")}
-    result = {"case": "worker_interrupted", "mode": mode, "model": model, "reps": reps, "runs": rows, "pairs": pairs,
+    result = {"case": named["case"], "mode": mode, "model": model, "reps": reps, "runs": rows, "pairs": pairs,
               "summary": summary,
               "pass_rate_delta": (summary["treatment"]["passed"] - summary["baseline"]["passed"]) / reps,
               "input_scope": "Looper launch inputs: actual CLI system/user prompts, arguments, cwd and init tools; not provider request bodies",
@@ -409,12 +461,14 @@ def main():
     parser.add_argument("--case-budget-usd", type=float)
     parser.add_argument("--claude-bin")
     parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="same_attempt",
+                        help="same_attempt: re-dispatch after a server restart; restart: operator stop, then restart")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR / "worker-interrupted")
     args = parser.parse_args()
     try:
         result, path = run(mode=args.mode, admin_url=args.pg_url, out_dir=args.out_dir, model=args.model, reps=args.reps,
                            total_cap_usd=args.total_cap_usd, case_budget_usd=args.case_budget_usd,
-                           claude_bin=args.claude_bin, timeout=args.timeout)
+                           claude_bin=args.claude_bin, timeout=args.timeout, scenario=args.scenario)
     except EvalError as exc:
         parser.exit(2, f"{exc}\n")
     print(f"{result['outcome']}: {path}")

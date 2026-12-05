@@ -240,6 +240,7 @@ class _ResumeFailed(Exception):
     pass
 
 
+RESUME_EXIT_GRACE_SEC = 2.0  # how long a resume whose stdin closed may take to be seen as exited
 _DIGEST_FILE = 1 << 20  # a file larger than this is never hashed
 _DIGEST_BUDGET = 8 << 20  # total bytes one decision may hash
 
@@ -742,7 +743,7 @@ class TaskManagerAgent:
             readback = await task_manager_readback.read(self.resident, phase)
             mismatches = task_manager_readback.compare(readback, expected)
         except task_manager_readback.ReadbackUnavailable as exc:
-            if phase == "resume" and not self.resident.running:
+            if phase == "resume" and await self.resident.gone(RESUME_EXIT_GRACE_SEC):
                 return  # a resume that exited at once is the turn's own ``_ResumeFailed`` (a fresh session follows)
             mismatches = [task_manager_readback.Mismatch(task_manager_safety.Reason.READBACK_UNAVAILABLE, exc.item,
                                                          None, None, task_manager_readback.Source.UNKNOWN)]

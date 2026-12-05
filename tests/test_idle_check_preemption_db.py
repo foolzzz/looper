@@ -42,9 +42,9 @@ def test_user_queued_during_check_read_preempts_before_model_turn(monkeypatch, t
             monkeypatch.setattr(idle_check_turn, "_post", post)
             settled = []
             settle = chat.bus.settle_handled
-            def acknowledge(envelope):
+            async def acknowledge(envelope):
                 settled.append(envelope.message_id)
-                settle(envelope)
+                await settle(envelope)
             monkeypatch.setattr(chat.bus, "settle_handled", acknowledge)
             await chat.bus.start()
             await chat.manager.start(chat.bus)

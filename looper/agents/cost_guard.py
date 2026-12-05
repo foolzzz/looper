@@ -642,6 +642,29 @@ async def _schedule_launch(schedule):
     return Launch(settings, role=role), role
 
 
+# Schedules whose account could not be resolved, and when that was last logged with its traceback.
+_UNRESOLVED_LOG_SECONDS = 3600.0
+_unresolved_logged: dict[str, float] = {}
+
+
+async def schedule_provider(schedule):
+    """The account a schedule firing's first turn (its Planner, or a subscription's processor) runs on, or None.
+    Every scheduler pass asks; a schedule that cannot be resolved is logged with its traceback once an hour."""
+    try:
+        launch, _role = await _schedule_launch(schedule)
+        provider_id = launch.profile.provider.id
+    except Exception:
+        schedule_id, now = schedule.get('id'), asyncio.get_running_loop().time()
+        if now - _unresolved_logged.get(schedule_id, -_UNRESOLVED_LOG_SECONDS) >= _UNRESOLVED_LOG_SECONDS:
+            _unresolved_logged[schedule_id] = now
+            logger.exception('could not resolve the account of schedule %s (logged once an hour)', schedule_id)
+        else:
+            logger.debug('could not resolve the account of schedule %s', schedule_id, exc_info=True)
+        return None
+    _unresolved_logged.pop(schedule.get('id'), None)
+    return provider_id if isinstance(provider_id, str) and provider_id else None
+
+
 async def schedule_enforced_hold(schedule):
     """The enforced hold for a schedule firing, without recording an observation.
 

@@ -9,6 +9,7 @@ import pytest
 
 from looper.agents import agent_settings, api_v1
 from looper.agents.bus import MessageBus
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL, Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import llm_records, role_configs
@@ -55,11 +56,12 @@ def test_role_list_get_update_and_recommended_prompt_reset(tmp_path, monkeypatch
             # Each existing role is listed; a role added later may be listed too.
             assert status == 200 and {"manager", "planner", "worker", "reviewer", "explorer"} <= {r["role"] for r in configs}
             status, body = await _post(server, "roles/update", {"role": "worker", "fields": {
-                "system_prompt": "Edited example", "extra_args": {"flag": True}, "metadata": {"origin": "test"}}})
+                "system_prompt": "Edited example", "extra_args": {"flag": True}, "metadata": {"origin": "test"}}},
+                                      operator=True)
             assert status == 200 and _result("roles.update", body)["system_prompt"] == "Edited example"
             status, body = await _post(server, "roles/get", {"role": "worker"})
             assert status == 200 and _result("roles.get", body) == await role_configs.get_config("worker")
-            status, body = await _post(server, "roles/reset_prompt", {"role": "worker"})
+            status, body = await _post(server, "roles/reset_prompt", {"role": "worker"}, operator=True)
             config = _result("roles.reset_prompt", body)
             assert status == 200 and config["system_prompt"] == config["default_prompt"] == "Recommended example"
             assert (await role_configs.get_config("worker"))["system_prompt"] == "Recommended example"
@@ -70,7 +72,7 @@ def test_reset_without_a_recommended_prompt_keeps_the_custom_prompt(tmp_path, mo
     async def run(pool):
         async with _configured(tmp_path) as server:
             await pool.execute("UPDATE role_configs SET default_prompt='', system_prompt='Custom example' WHERE role='worker'")
-            status, body = await _post(server, "roles/reset_prompt", {"role": "worker"})
+            status, body = await _post(server, "roles/reset_prompt", {"role": "worker"}, operator=True)
             assert status == 404 and body["error"]["code"] == "not_found"
             assert (await role_configs.get_config("worker"))["system_prompt"] == "Custom example"
     run_db(run, monkeypatch, timeout=30)
@@ -83,7 +85,7 @@ def test_role_patch_rejects_unknown_readonly_removed_and_moved_fields(tmp_path, 
         async with _configured(tmp_path) as server:
             before = await role_configs.get_config("worker")
             status, body = await _post(server, "roles/update", {"role": "worker", "fields": {
-                "system_prompt": "Must not save", field: "invalid"}})
+                "system_prompt": "Must not save", field: "invalid"}}, operator=True)
             assert status == 400 and body["error"]["code"] == "invalid"
             assert field in body["error"]["message"] and "/api/v1/" in body["error"]["message"]
             assert await role_configs.get_config("worker") == before
@@ -126,7 +128,7 @@ def test_global_layer_precedence_env_replacement_and_nullable_inheritance(tmp_pa
 @pytest.mark.parametrize("path,values", [("update_system", {"harness_prompt": "Shared update"}),
     ("update_role", {"max_concurrency": 2}), ("update_role", {"run_budget_usd": 6}),
     ("update_role", {"run_budget_usd": None})])
-def test_high_client_changes_wait_for_confirmation_and_operator_executes_directly(tmp_path, monkeypatch, clients, path, values):
+def test_high_client_changes_are_refused_and_operator_executes_directly(tmp_path, monkeypatch, clients, path, values):
     async def run(pool):
         await agent_settings.update_system({"run_budget_usd": 10})
         await agent_settings.update_role("worker", {"run_budget_usd": 4})
@@ -135,12 +137,13 @@ def test_high_client_changes_wait_for_confirmation_and_operator_executes_directl
             before = await agent_settings.settings_view()
             data = {"values": values, **({"role": "worker"} if path == "update_role" else {})}
             status, body = await _post(server, f"agent_settings/{path}", data)
-            assert status == 202 and body["status"] == "needs_confirmation" and body["impact"]
+            assert status == 403 and body["error"]["code"] == "forbidden", body
+            assert body["error"]["message"] == (never_message(Never.CONCURRENCY) if "max_concurrency" in values
+                                                else CLIENT_REFUSAL) and "confirmation_id" not in body
             assert await agent_settings.settings_view() == before
             server._worker_pool.recheck.assert_not_awaited()
-            confirmation = {"confirmation_id": body["confirmation_id"]}
-            status, body = await _post(server, "confirm", confirmation)
-            assert status == 200, body
+            status, body = await _post(server, f"agent_settings/{path}", data, operator=True)
+            assert status == 200 and body["status"] == "ok", body
             _result(f"agent_settings.{path}", body)
             if "max_concurrency" in values:
                 server._worker_pool.recheck.assert_awaited_once()
@@ -148,10 +151,6 @@ def test_high_client_changes_wait_for_confirmation_and_operator_executes_directl
                 running.terminate.assert_not_awaited()
                 running.cancel.assert_not_awaited()
                 assert await pool.fetchval("SELECT status FROM llm_records WHERE id=$1", record_id) == "running"
-                assert (await _post(server, "confirm", confirmation))[0] == 404
-                server._worker_pool.recheck.assert_awaited_once()
-            status, body = await _post(server, f"agent_settings/{path}", data, operator=True)
-            assert status == 200 and body["status"] == "ok"
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -159,7 +158,8 @@ def test_lowering_a_role_spend_cap_is_an_ordinary_write(tmp_path, monkeypatch, c
     async def run(pool):
         await agent_settings.update_role("worker", {"run_budget_usd": 5})
         async with _configured(tmp_path) as server:
-            status, body = await _post(server, "agent_settings/update_role", {"role": "worker", "values": {"run_budget_usd": 2}})
+            status, body = await _post(server, "agent_settings/update_role", {"role": "worker", "values": {"run_budget_usd": 2}},
+                                       operator=True)
             assert status == 200 and _result("agent_settings.update_role", body)["roles"]["worker"]["values"]["run_budget_usd"] == 2
     run_db(run, monkeypatch, timeout=30)
 
@@ -167,7 +167,8 @@ def test_lowering_a_role_spend_cap_is_an_ordinary_write(tmp_path, monkeypatch, c
 def test_existing_settings_set_returns_its_actual_typed_result(tmp_path, monkeypatch, clients):
     async def run(pool):
         async with _configured(tmp_path) as server:
-            status, body = await _post(server, "ops/settings/set", {"role": "manager", "values": {"harness_prompt": "Example"}})
+            status, body = await _post(server, "ops/settings/set", {"role": "manager", "values": {"harness_prompt": "Example"}},
+                                       operator=True)
             result = _result("settings.set", body)
             assert status == 200 and result["layer"] == "role manager" and result["changes"][0]["setting"] == "harness_prompt"
             assert result["effective"]["manager"]["harness_prompt"]["source"] == "role"

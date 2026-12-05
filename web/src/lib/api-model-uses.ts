@@ -1,4 +1,4 @@
-import type { SettingWarning } from "@/lib/api";
+import type { ProviderNotice, SettingWarning } from "@/lib/api";
 import { callV1, V1Error } from "@/lib/v1";
 
 export type ModelUseGroup =
@@ -41,6 +41,21 @@ export interface ModelUseCompatibleProfile {
   reasons: string[];
 }
 
+export interface ModelUseFallbackStep {
+  profile_id: string;
+  name: string;
+  runtime: string;
+  provider_id: string;
+  provider: string;
+}
+
+/** The profiles a launch of this use falls back to, in order. code marks a step that changes the runtime or the provider. */
+export interface ModelUseFallback {
+  chain: ModelUseFallbackStep[];
+  cross_runtime: boolean;
+  code: "cross_runtime_fallback" | null;
+}
+
 export interface ModelUseOverrides {
   project: number;
   task: number;
@@ -62,6 +77,8 @@ export interface ModelUseItem {
   profile: ModelUseProfile | null;
   layer: ModelUseGlobalLayer | null;
   problem: string | null;
+  /** null for a use whose launch has no fallback. */
+  fallback?: ModelUseFallback | null;
   compatible_profiles: ModelUseCompatibleProfile[];
   overrides: ModelUseOverrides;
   /** Factual notices about the effective profile, e.g. a task Manager runtime without a shell sandbox. */
@@ -70,6 +87,22 @@ export interface ModelUseItem {
 
 export interface ModelUsesListResult {
   uses: ModelUseItem[];
+  /** Whether a fallback may start another runtime: allow (default) or refuse. */
+  cross_runtime_fallback?: "allow" | "refuse";
+  /** False for a non-operator caller: the list stays readable, but the dashboard locks every write control on load. */
+  operator: boolean;
+}
+
+/** The answer of model_uses.set / model_uses.clear: the write outcome and the refreshed use row. */
+export interface ModelUseWriteResult {
+  use_id: string;
+  status: "applied" | "needs_acknowledgement";
+  affected_subscriptions: number;
+  use: ModelUseItem;
+  /** Processor saves only: subscriptions whose next run moves to another provider. */
+  notices?: ProviderNotice[];
+  notices_omitted?: number;
+  warnings?: SettingWarning[];
 }
 
 /** Read-only list of every model use point, its effective Agent Profile, constraints and override counts. */
@@ -79,4 +112,33 @@ export async function fetchModelUses(signal?: AbortSignal): Promise<ModelUsesLis
     throw new V1Error(202, "unavailable", "The server asked to confirm a read.");
   }
   return result as ModelUsesListResult;
+}
+
+async function writeModelUse<T>(path: string, body: Record<string, unknown>): Promise<T> {
+  const result = await callV1<T>(path, body);
+  if (result && typeof result === "object" && "status" in result && result.status === "needs_confirmation") {
+    throw new V1Error(202, "unavailable", "The server asked to confirm a write.");
+  }
+  return result as T;
+}
+
+/** Choose a use's global Agent Profile. A needs_acknowledgement answer writes nothing until acknowledged. */
+export function setModelUse(
+  useId: string,
+  profileId: string,
+  acknowledge = false,
+): Promise<ModelUseWriteResult> {
+  return writeModelUse("/api/v1/model_uses/set", {
+    use_id: useId,
+    profile_id: profileId,
+    ...(acknowledge ? { acknowledge_invalidation: true } : {}),
+  });
+}
+
+/** Remove a use's role-layer choice so it inherits again, with the same acknowledgement rule as set. */
+export function clearModelUse(useId: string, acknowledge = false): Promise<ModelUseWriteResult> {
+  return writeModelUse("/api/v1/model_uses/clear", {
+    use_id: useId,
+    ...(acknowledge ? { acknowledge_invalidation: true } : {}),
+  });
 }

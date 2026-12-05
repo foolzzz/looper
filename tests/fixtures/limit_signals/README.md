@@ -56,3 +56,20 @@ The stream serializer constructs `type: "rate_limit_event"` with
 path. Whether a particular tool-free processor run receives such an
 event still depends on its responses carrying the quota headers; this
 was not established through a live request.
+
+### The synthetic refusal message
+
+When the provider refuses a call because a window is used up, the shipped
+stream serializer of **Claude Code 2.1.337** (inspected, no account traffic)
+ends the turn with a synthetic `assistant` message: `message.model` is
+`<synthetic>`, `error` is `rate_limit`, and `api_error_params.rate_limit_info`
+carries the refused window (`status` `rejected`, `rateLimitType`, `resetsAt`
+in Unix epoch seconds); `api_error` is `usage_limit_reached` for a plan
+limit. The session transcript stores the same message in camelCase
+(`apiError`, `apiErrorParams`, and a `quotaLimits` summary). A preceding
+`rate_limit_event` is not guaranteed. Looper reads only these typed fields,
+never the message text.
+
+`claude_refusal_transcript.json` is the transcript spelling;
+`../failures/claude_usage_limit_refusal_only.jsonl` is a stream-json run that
+has the refusal and no `rate_limit_event`. Both are synthetic.
