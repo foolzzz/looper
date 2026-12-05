@@ -57,7 +57,7 @@ from .ops import OpError
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "attention.enabled"
-KINDS = ("gates", "confirmations", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs")
+KINDS = ("gates", "confirmations", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs", "host_holds")
 SHOWN = 20
 READ_MAX = attention_acks.READ_MAX  # items read before the acknowledged ones are split off
 DELIVERY_WINDOW = timedelta(hours=72)
@@ -471,15 +471,38 @@ async def _earliest_failure_holds(_: Any) -> dict[str, Any] | None:
     return _oldest(read[0]) if isinstance(read, tuple) else None
 
 
+async def _host_holds(_: Any) -> Read:
+    from . import host_admission
+
+    if not host_admission.enabled():
+        return NotRead.OFF
+    items = []
+    for entry in host_admission.attention_items():
+        task_id = entry.get("task_id")
+        items.append(_item(
+            f"host_hold:{entry['owner']}", "重活等待宿主机恢复",
+            context=task_id or entry["owner"], since=entry["since"],
+            href=f"#tasks/{task_id}" if task_id else None,
+            ref=entry["owner"], reason=entry["reason"],
+            step_id=entry.get("step_id")))
+    return items[:SHOWN], len(items)
+
+
+async def _earliest_host_holds(_: Any) -> dict[str, Any] | None:
+    read = await _host_holds(None)
+    return _oldest(read[0]) if isinstance(read, tuple) else None
+
+
 _READERS = {"gates": _gates, "confirmations": _confirmations, "schedules": _schedules, "logins": _logins,
             "intents": _intents, "ledger": _ledger, "deliveries": _deliveries, "cost": _cost,
             "failure_holds": _failure_holds, "reminders": _reminders, "vault_commits": _vault_commits,
-            "task_manager_refs": _task_manager_refs}
+            "task_manager_refs": _task_manager_refs, "host_holds": _host_holds}
 _EARLIEST = {"gates": _earliest_gates, "confirmations": _earliest_confirmations, "schedules": _earliest_schedules,
              "logins": _earliest_logins, "intents": _earliest_intents, "ledger": _earliest_ledger,
              "deliveries": _earliest_deliveries, "cost": _earliest_cost,
              "failure_holds": _earliest_failure_holds, "reminders": _earliest_reminders,
-             "vault_commits": _earliest_vault_commits, "task_manager_refs": _earliest_task_manager_refs}
+             "vault_commits": _earliest_vault_commits, "task_manager_refs": _earliest_task_manager_refs,
+             "host_holds": _earliest_host_holds}
 
 
 async def _active_acks(kinds: Sequence[str] | None = None) -> list[dict[str, Any]]:
@@ -573,7 +596,7 @@ _TITLES = {"gates": "等你回复的关卡", "confirmations": "等你确认的�
            "logins": "登录失效", "intents": "待处理的意图", "ledger": "账本里等你的事",
            "deliveries": "可能没送到的消息", "cost": "花费等你决定",
            "failure_holds": "运行失败等你处理", "reminders": "未确认送达的提醒", "vault_commits": "知识库提交受阻",
-           "task_manager_refs": "任务管家改了别的分支或标签"}
+           "task_manager_refs": "任务管家改了别的分支或标签", "host_holds": "重活在等宿主机恢复"}
 # A task Manager turn refused for the repository's git directory, by ``RepositoryRefused`` reason.
 _REF_REFUSALS = {"ref_symlink": "任务管家这一轮被拒绝：仓库的 git 目录里有符号链接",
                  "ref_hardlink": "任务管家这一轮被拒绝：仓库的 git 目录里有硬链接文件",
@@ -657,6 +680,10 @@ def _line(kind: str, item: Mapping[str, Any], now: datetime) -> str:
         return f"- 【{context}】{facts['count']} 个分支或标签被改：" + "、".join(_plain(name) for name in facts["refs"][:5])
     if kind == "vault_commits":
         return f"- {context}：{_plain(facts['reason'])}；保留分支 {_plain(facts['branch'])}，工作区 {_plain(facts['worktree'])}"
+    if kind == "host_holds":
+        return (f"- 【{context}】{title}（原因 {_plain(facts['reason'])}"
+                + (f"，已等 {waited}" if waited else "")
+                + "）；可用 host_admission.release 立即放行")
     if kind == "deliveries" and facts["source"] == "catchup":
         return f"- {_DELIVERY_SOURCES['catchup']}：{title}。{_plain(facts['fix'])}"
     if kind == "deliveries" and facts["source"] == "message_stream":

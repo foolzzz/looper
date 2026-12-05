@@ -32,7 +32,8 @@ from typing import Any
 
 from .. import child_env
 from ..db import activity as db_activity, projects as db_projects, tasks as db_tasks, waits as db_waits
-from . import proc_tree, thread_spawn, waits
+from . import host_admission, proc_tree, thread_spawn, waits
+from .lanes import Lane
 from .supervisor import RECANCEL_SEC, cancel_tasks
 from .bus import MessageBus
 from .drain import DrainState
@@ -470,6 +471,23 @@ class WaitService:
             finally:
                 self._active_checks -= 1
 
+    async def _run_under_host_gate(self, task_id: str, step_id: str, check, row: Mapping[str, Any]):
+        """Run one wait check through host admission. Observe mode never delays it; an expired background wait is
+        recorded as an error this tick and retried later, so a wait never advances while the host is overloaded."""
+        task = await db_tasks.get_task(task_id)
+        lane = Lane.BACKGROUND if (task or {}).get("schedule_id") else Lane.USER_TASK
+        owner = f"wait:{task_id}:{step_id}"
+        try:
+            async with host_admission.slot(owner, lane, draining=lambda: self._drain is not None and self._drain.draining,
+                                           context={"task_id": task_id, "step_id": step_id}):
+                if isinstance(check, GithubPrCheck):
+                    return await run_github_pr(check, row["baseline"], gh=self._gh, work_dir=row["work_dir"])
+                return await run_command(check, row["work_dir"],
+                                         project_allows=await _commands_allowed(task_id))
+        except host_admission.HostAdmissionExpired as exc:
+            return _done(CheckResult.ERROR, "",
+                         f"the host stayed overloaded ({exc.reason.value}); the check retries later", _extra())
+
     async def _run_wait(self, row: Mapping[str, Any], clock: Callable[[], datetime]) -> int:
         now = clock()
         step_id, task_id = row["step_id"], row["task_id"]
@@ -477,12 +495,7 @@ class WaitService:
         check = spec.check
         moved = None
         if check is not None and row["next_check_at"] is not None and row["next_check_at"] <= now:
-            if isinstance(check, GithubPrCheck):
-                result, output, error, extra = await run_github_pr(
-                    check, row["baseline"], gh=self._gh, work_dir=row["work_dir"])
-            else:
-                result, output, error, extra = await run_command(
-                    check, row["work_dir"], project_allows=await _commands_allowed(task_id))
+            result, output, error, extra = await self._run_under_host_gate(task_id, step_id, check, row)
             now = clock()
             # Keep the first view as the baseline: a change before due_at must still count afterwards.
             baseline = None
