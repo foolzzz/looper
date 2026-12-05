@@ -12,6 +12,7 @@ import { V1Error } from "@/lib/v1";
 import { installSessionGuard, resetSessionGuard, SessionEndedError } from "@/lib/session";
 
 const sampleResult: ModelUsesListResult = {
+  operator: true,
   uses: [{
     id: "worker",
     role: "worker",
@@ -64,6 +65,17 @@ it("reads model_uses.list through POST /api/v1/model_uses/list with an empty bod
   expect(path).toBe("/api/v1/model_uses/list");
   expect(init?.method).toBe("POST");
   expect(JSON.parse(String(init?.body))).toEqual({});
+});
+
+it("passes the operator flag through so a non-operator view can lock on load", async () => {
+  const fetcher = vi.fn(async () => Response.json({
+    status: "ok",
+    result: { uses: sampleResult.uses, operator: false },
+  }));
+  vi.stubGlobal("fetch", fetcher);
+  const result = await fetchModelUses();
+  expect(result.operator).toBe(false);
+  expect(result.uses).toEqual(sampleResult.uses);
 });
 
 it("refuses a pending confirmation as a completed read", async () => {

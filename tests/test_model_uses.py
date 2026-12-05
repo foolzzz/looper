@@ -95,6 +95,11 @@ _SIDE_EFFECTS = {
 _BY_ID = {use.id: use for use in REGISTRY}
 
 
+def _list_result(uses: list[dict], *, operator: bool = True) -> dict:
+    """The model_uses.list result shape: the domain always adds the caller's operator flag."""
+    return {"uses": uses, "operator": operator, "cross_runtime_fallback": "allow"}
+
+
 def _identity(use_id: str) -> tuple:
     settings = resolve(_BY_ID[use_id].role, {})
     profile = settings.profile
@@ -280,9 +285,10 @@ def test_the_list_shape_matches_the_operation_schema() -> None:
     assert operation.operator_only is False
     assert 0 < len(operation.summary) <= 120 and operation.description.startswith(operation.summary)
     catalog = ((_legacy("claude-code").id, "claude-code/opus", _legacy("claude-code")),)
-    body = {"uses": [assemble_use(use, _settings(), catalog, ()) for use in REGISTRY],
-            "cross_runtime_fallback": "allow"}
+    body = _list_result([assemble_use(use, _settings(), catalog, ()) for use in REGISTRY])
     assert api_v1.validate_arguments(operation.result, body) == body
+    assert api_v1.validate_arguments(
+        operation.result, _list_result(body["uses"], operator=False))["operator"] is False
     assert api_v1.validate_arguments(operation.request, {}) == {}
     broken = _legacy("codex")
     refused = assemble_use(_BY_ID["processor.subscription"], _settings(),
@@ -575,8 +581,7 @@ def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_prese
         }],
     }
     assert "never-leaked" not in str(view)
-    assert api_v1.validate_arguments(operation.result, {"uses": [view], "cross_runtime_fallback": "allow"}) == {
-        "uses": [view], "cross_runtime_fallback": "allow"}
+    assert api_v1.validate_arguments(operation.result, _list_result([view])) == _list_result([view])
 
     unreadable = ResolvedAgentProfile(
         "prof-dsh-bad", "dsh/worker-bad",
@@ -591,8 +596,7 @@ def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_prese
     }
     assert "raw-damaged-detail" not in str(bad_view)
     assert "secret-value" not in str(bad_view)
-    assert api_v1.validate_arguments(operation.result, {"uses": [bad_view], "cross_runtime_fallback": "allow"}) == {
-        "uses": [bad_view], "cross_runtime_fallback": "allow"}
+    assert api_v1.validate_arguments(operation.result, _list_result([bad_view])) == _list_result([bad_view])
 
 
 def test_platform_tools_is_a_typed_requirement_and_reason_but_never_a_static_requirement() -> None:
@@ -646,8 +650,7 @@ def test_the_marked_manager_row_validates_against_the_operation_schema(monkeypat
     monkeypatch.setattr(session_routing, "_routing_enabled", True)
     operation = model_uses_api.OPERATIONS[0]
     view = assemble_use(_BY_ID["manager"], _installed(_legacy("codex"), AgentType.MANAGER), (), ())
-    assert api_v1.validate_arguments(operation.result, {"uses": [view], "cross_runtime_fallback": "allow"}) == {
-        "uses": [view], "cross_runtime_fallback": "allow"}
+    assert api_v1.validate_arguments(operation.result, _list_result([view])) == _list_result([view])
 
 
 def test_the_restricted_session_warning_is_typed_and_never_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -777,3 +780,49 @@ def test_every_use_is_either_derived_or_reports_typed_incompatibility() -> None:
         reasons = incompatibilities(use, unknown_runtime)
         assert reasons, use.id
         assert all(isinstance(reason, Incompatibility) for reason in reasons), use.id
+
+
+def test_the_real_registry_partitions_into_switchable_and_derived_uses() -> None:
+    """Every follows-free use is reachable through the set/clear entry points; every derived use is refused."""
+    from looper.agents import model_use_settings
+    from looper.agents.ops import OpError
+
+    switchable = tuple(use for use in REGISTRY if use.follows is None)
+    derived = tuple(use for use in REGISTRY if use.follows is not None)
+    assert switchable and derived and len(switchable) + len(derived) == len(REGISTRY)
+    for use in switchable:
+        assert model_use_settings._settable(use.id) is use
+    for use in derived:
+        with pytest.raises(OpError) as caught:
+            model_use_settings._settable(use.id)
+        assert caught.value.details == {"reason": "follows_other_use"}
+
+
+def test_the_generated_web_fixture_matches_the_real_registry() -> None:
+    """The web structural test's snapshot is generated from REGISTRY; a registry change fails until regenerated."""
+    import importlib.util
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts" / "generate_model_uses_web_fixture.py"
+    spec = importlib.util.spec_from_file_location("model_uses_fixture_generator", script)
+    generator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generator)
+    fixture = root / "web/src/components/model-uses.registry.generated.ts"
+    rendered = generator.render_fixture()
+    assert fixture.read_text(encoding="utf-8") == rendered
+    switchable = [use for use in REGISTRY if use.follows is None]
+    # Every switchable id is pinned with its role/group and a null follows target, one line each.
+    for use in switchable:
+        line = (f'{{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", '
+                f"follows: null }},")
+        assert line in rendered
+    assert rendered.count("follows: null") == len(switchable)
+    # Every derived use keeps its typed follows target.
+    for use in REGISTRY:
+        if use.follows is not None:
+            line = (f'{{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", '
+                    f'follows: "{use.follows.value}" }},')
+            assert line in rendered
+    # The snapshot carries one line per registry row in registry order.
+    assert rendered.count("{ id: ") == len(REGISTRY)

@@ -87,6 +87,8 @@ export interface ModelUsesListResult {
   uses: ModelUseItem[];
   /** Whether a fallback may start another runtime: allow (default) or refuse. */
   cross_runtime_fallback?: "allow" | "refuse";
+  /** False for a non-operator caller: the list stays readable, but the dashboard locks every write control on load. */
+  operator: boolean;
 }
 
 /** The answer of model_uses.set / model_uses.clear: the write outcome and the refreshed use row. */

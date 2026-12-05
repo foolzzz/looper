@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelUsesSection } from "@/components/model-uses";
+import { MODEL_USE_REGISTRY } from "@/components/model-uses.registry.generated";
 import { SettingsPage } from "@/pages/settings";
 import {
   clearModelUse,
@@ -53,6 +54,7 @@ function makeUse(overrides: Partial<ModelUseItem> & Pick<ModelUseItem, "id" | "r
 
 function sampleList(): ModelUsesListResult {
   return {
+    operator: true,
     uses: [
       makeUse({
         id: "manager",
@@ -189,6 +191,27 @@ function sampleList(): ModelUsesListResult {
   };
 }
 
+/** A list result the operator identity receives: write controls stay enabled on load. */
+function operatorList(uses: ModelUseItem[]): ModelUsesListResult {
+  return { operator: true, uses };
+}
+
+/**
+ * One list row per entry of the generated registry snapshot, so the structural test covers the real
+ * registry: regenerating the fixture after a registry change changes this set and the coverage with it.
+ */
+function registryList(operator = true): ModelUsesListResult {
+  return {
+    operator,
+    uses: MODEL_USE_REGISTRY.map((entry) => makeUse({
+      id: entry.id,
+      role: entry.role,
+      group: entry.group,
+      follows: entry.follows,
+    })),
+  };
+}
+
 let host: HTMLDivElement | null = null;
 let root: ReturnType<typeof createRoot> | null = null;
 
@@ -224,7 +247,7 @@ describe("Settings → 模型使用", () => {
     expect(fetchModelUses).toHaveBeenCalledTimes(1);
     expect(container.querySelector("h1")?.textContent).toBe("模型使用");
 
-    // Every follows-free use gets an editor; the six switchable rows in the fixture each have one selector.
+    // Every follows-free row in this fixture gets an editor; the registry-wide coverage lives below.
     const switchable = sampleList().uses.filter((item) => item.follows === null);
     expect(switchable).toHaveLength(6);
     expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(6);
@@ -242,6 +265,70 @@ describe("Settings → 模型使用", () => {
     expect(container.querySelectorAll("form, input, textarea")).toHaveLength(0);
     // The operator-only row is marked statically for every viewer.
     expect(container.querySelector('[data-operator-only-notice="outbound_check"]')).not.toBeNull();
+  });
+
+  it("renders an editor for every switchable use in the generated registry snapshot", async () => {
+    vi.mocked(fetchModelUses).mockResolvedValue(registryList());
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const switchable = MODEL_USE_REGISTRY.filter((entry) => entry.follows === null);
+    const derived = MODEL_USE_REGISTRY.filter((entry) => entry.follows !== null);
+    expect(MODEL_USE_REGISTRY).toHaveLength(20);
+    expect(switchable).toHaveLength(16);
+    expect(derived).toHaveLength(4);
+
+    // Every registry row is rendered exactly once.
+    expect(container.querySelectorAll("[data-model-use-id]")).toHaveLength(MODEL_USE_REGISTRY.length);
+    for (const entry of MODEL_USE_REGISTRY) {
+      expect(container.querySelector(`[data-model-use-id="${entry.id}"]`)).not.toBeNull();
+    }
+
+    // Every switchable (follows-free) use gets exactly one editor selector.
+    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(switchable.length);
+    for (const entry of switchable) {
+      const row = container.querySelector(`[data-model-use-id="${entry.id}"]`)!;
+      expect(row.querySelector("[data-profile-select]")).not.toBeNull();
+    }
+    // Derived rows offer no write control; they follow another use.
+    for (const entry of derived) {
+      const row = container.querySelector(`[data-model-use-id="${entry.id}"]`)!;
+      expect(row.querySelector("[data-profile-select]")).toBeNull();
+      expect(row.querySelector("[data-reset]")).toBeNull();
+    }
+  });
+
+  it("locks every write control on load when the list says the viewer is not the operator", async () => {
+    vi.mocked(fetchModelUses).mockResolvedValue(registryList(false));
+    const container = await renderComponent(<ModelUsesSection />);
+
+    // The read-only notice is visible before any write attempt.
+    expect(container.querySelector('[data-forbidden-notice="true"]')?.textContent).toContain("不是操作者");
+    const controls = container.querySelectorAll<HTMLSelectElement | HTMLButtonElement>(
+      "[data-profile-select], [data-reset]",
+    );
+    expect(controls.length).toBeGreaterThan(0);
+    for (const control of controls) {
+      expect(control.disabled).toBe(true);
+    }
+    // The list itself stays readable: every registry row is still on the page.
+    expect(container.querySelectorAll("[data-model-use-id]")).toHaveLength(MODEL_USE_REGISTRY.length);
+  });
+
+  it("marks the four processor rows as sharing one role layer", async () => {
+    vi.mocked(fetchModelUses).mockResolvedValue(registryList());
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const processorIds = MODEL_USE_REGISTRY
+      .filter((entry) => entry.id.startsWith("processor."))
+      .map((entry) => entry.id);
+    expect(processorIds).toHaveLength(4);
+    for (const id of processorIds) {
+      const note = container.querySelector(`[data-processor-shared-note="${id}"]`);
+      expect(note?.textContent).toContain("同时改变全部四行");
+    }
+    expect(container.querySelectorAll("[data-processor-shared-note]")).toHaveLength(4);
+    // Non-processor editors carry no such note.
+    expect(container.querySelector('[data-model-use-id="worker"] [data-processor-shared-note]')).toBeNull();
   });
 
   it("links each follows badge to its target row without changing the hash route", async () => {
@@ -395,6 +482,7 @@ describe("Settings → 模型使用", () => {
 
   it("translates all incompatibility reason codes and problem codes", async () => {
     vi.mocked(fetchModelUses).mockResolvedValue({
+      operator: true,
       uses: [
         makeUse({
           id: "task_manager",
@@ -452,6 +540,7 @@ describe("Settings → 模型使用", () => {
 
   it("labels the conditional platform-tools requirement and restricted-session problem code", async () => {
     vi.mocked(fetchModelUses).mockResolvedValue({
+      operator: true,
       uses: [
         makeUse({
           id: "manager",
@@ -517,6 +606,7 @@ describe("Settings → 模型使用", () => {
     host = null;
 
     vi.mocked(fetchModelUses).mockResolvedValue({
+      operator: true,
       uses: [
         makeUse({
           id: "memory_retro",
@@ -537,7 +627,7 @@ describe("Settings → 模型使用", () => {
   it("shows error state and retries fetchModelUses when clicking retry", async () => {
     vi.mocked(fetchModelUses)
       .mockRejectedValueOnce(new Error("Server unavailable"))
-      .mockResolvedValueOnce({ uses: [] });
+      .mockResolvedValueOnce(operatorList([]));
     const container = await renderComponent(<ModelUsesSection />);
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Server unavailable");
 
@@ -577,7 +667,7 @@ describe("Settings → 模型使用", () => {
 
   it("switches a use through model_uses.set and reads the list back", async () => {
     const worker = writeableUse({ id: "worker", role: "worker", group: "task_execution" });
-    vi.mocked(fetchModelUses).mockResolvedValue({ uses: [worker] });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([worker]));
     vi.mocked(setModelUse).mockResolvedValue(writeResult(worker));
     const container = await renderComponent(<ModelUsesSection />);
 
@@ -601,7 +691,7 @@ describe("Settings → 模型使用", () => {
         effort: null,
       },
     });
-    vi.mocked(fetchModelUses).mockResolvedValue({ uses: [processor] });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([processor]));
     const container = await renderComponent(<ModelUsesSection />);
 
     const select = container.querySelector<HTMLSelectElement>('[data-profile-select="processor.subscription"]')!;
@@ -620,7 +710,7 @@ describe("Settings → 模型使用", () => {
       group: "message_processing",
       side_effects: ["INVALIDATES_SUBSCRIPTIONS"],
     });
-    vi.mocked(fetchModelUses).mockResolvedValue({ uses: [processor] });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([processor]));
     vi.mocked(setModelUse)
       .mockResolvedValueOnce(writeResult(processor, {
         status: "needs_acknowledgement",
@@ -651,7 +741,7 @@ describe("Settings → 模型使用", () => {
       group: "message_processing",
       side_effects: ["INVALIDATES_SUBSCRIPTIONS"],
     });
-    vi.mocked(fetchModelUses).mockResolvedValue({ uses: [processor] });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([processor]));
     vi.mocked(setModelUse).mockResolvedValue(writeResult(processor, {
       status: "needs_acknowledgement",
       affected_subscriptions: 1,
@@ -684,7 +774,7 @@ describe("Settings → 模型使用", () => {
         effort: null,
       },
     });
-    vi.mocked(fetchModelUses).mockResolvedValue({ uses: [worker, manager] });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([worker, manager]));
     vi.mocked(clearModelUse).mockResolvedValue(writeResult(worker));
     const container = await renderComponent(<ModelUsesSection />);
 
@@ -705,7 +795,7 @@ describe("Settings → 模型使用", () => {
       group: "message_processing",
       side_effects: ["INVALIDATES_SUBSCRIPTIONS"],
     });
-    vi.mocked(fetchModelUses).mockResolvedValue({ uses: [processor] });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([processor]));
     vi.mocked(clearModelUse)
       .mockResolvedValueOnce(writeResult(processor, {
         status: "needs_acknowledgement",
@@ -733,7 +823,7 @@ describe("Settings → 模型使用", () => {
       group: "review_advice",
       side_effects: ["OPERATOR_ONLY"],
     });
-    vi.mocked(fetchModelUses).mockResolvedValue({ uses: [worker, outbound] });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([worker, outbound]));
     vi.mocked(setModelUse).mockRejectedValue(
       new V1Error(403, "forbidden", "outbound_check settings require operator identity", { reason: "operator_only" }),
     );
@@ -754,7 +844,7 @@ describe("Settings → 模型使用", () => {
 
   it("shows a non-forbidden write error inline without locking the other rows", async () => {
     const worker = writeableUse({ id: "worker", role: "worker", group: "task_execution" });
-    vi.mocked(fetchModelUses).mockResolvedValue({ uses: [worker] });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([worker]));
     vi.mocked(setModelUse).mockRejectedValue(
       new V1Error(400, "invalid", "Agent Profile 'prof-other' cannot run worker", { reason: "incompatible_profile" }),
     );
