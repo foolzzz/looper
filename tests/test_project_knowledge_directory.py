@@ -45,7 +45,7 @@ def test_project_admin_reads_writes_clears_and_returns_400(tmp_path, monkeypatch
     async def load():
         return config, None
 
-    monkeypatch.setattr(vault, "load", load)
+    monkeypatch.setattr(vault, "load_any", load)
 
     async def run(pool):
         project = await projects.create_project(name="Example")
@@ -97,7 +97,7 @@ def test_directory_migration_is_ordered_and_adds_missing_column(monkeypatch):
 def test_setting_requires_configured_vault_but_clearing_does_not(tmp_path, monkeypatch):
     async def load():
         return None, None
-    monkeypatch.setattr(vault, "load", load)
+    monkeypatch.setattr(vault, "load_any", load)
 
     async def run(pool):
         project = await projects.create_project(name="Example", knowledge_dir="notes")

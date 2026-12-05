@@ -38,6 +38,7 @@ from real_runtime_root_guard_plugin import (  # noqa: E402,F401
 from fake_claude import fake_claude  # noqa: E402
 from lark_cli_stand_in import lark_cli_stand_in  # noqa: E402,F401 (a fixture for every test)
 import worker_database  # noqa: E402
+from tests.time_scale_support import time_scale  # noqa: E402,F401 (kept importable from conftest)
 
 
 _TEST_SHARD = pytest.StashKey[tuple[int, int]]()
@@ -459,6 +460,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
+    from tests import schema_template
+
+    schema_template.discard_reused()
     worker_database.finish()
 
 

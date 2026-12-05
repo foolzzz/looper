@@ -55,7 +55,7 @@ def test_notify_format_manager_and_export(tmp_path, monkeypatch):
         assert result["status"] == "ok", result
         sid = result["result"]["schedule"]["schedule_id"]
         row = await schedules.get_schedule(sid)
-        assert config_transfer.schedule_entry(row, {})["notify_format"] == "deliverable"
+        assert config_transfer.schedule_entry(row, {}, include_secrets=False)["notify_format"] == "deliverable"
         (result,) = await chat.say("改为运行报告", ("looper_schedules", {"action": "update", "schedule": sid,
             "fields": {"notify_format": "report"}}))
         assert result["status"] == "ok", result

@@ -39,6 +39,11 @@ agent system started it in:
   of a run's session answers its questions with ``consult_answer``;
   with ``elsewhere`` (``{"branch": "feat", "files": {...}}``), it writes and commits those files in a sibling
   worktree named after its working directory plus ``-feat``, and reports their relative paths;
+- an explorer (its prompt starts "You are a read-only explorer for a Looper task.") fails unless it was launched with
+  ``--tools Read,Glob,Grep``, then reports the script's ``explorer`` (``summary``, ``findings`` of ``claim`` and an evidence
+  ``path`` that must exist in its checkout, ``seconds``) and writes nothing; a script's ``tool_contract``
+  (``{role: {"present": [...], "absent": [...]}}``) and ``prompt_contract`` (``{role: {"contains": [...],
+  "excluded": [...]}}``) fail the Planner's or the Worker's run when its tool listing or system prompt differs;
 - a Reviewer ("The step under review:") passes the step, unless its system
   prompt holds one of the script's ``failing_reviews`` (a review role's
   marker), or the attempt under review is one the script's
@@ -54,6 +59,10 @@ agent system started it in:
   calls, ``<task id>`` is the last task id an answer gave and
   ``<confirmation>`` the confirmation id the note before the message names;
   a call of ``__reply__`` (``{"text": "..."}``) supplies the final reply without a tool call;
+  ``__builtin__`` (``{"name", "input"}``) streams a call of a built-in tool such as Bash without running anything;
+  ``__expect_result__`` (``{"tool", "nth", "contains", "excluded"}``) checks the model-visible result of that tool's nth call
+  and replaces the reply with ``EVAL_RESULT_FAILURE: ...`` on a mismatch; ``__crash__`` ends the process mid-turn; a
+  ``manager_contains`` entry scripts a background turn by a phrase its message holds;
   ``__context__`` (``{"tokens": n}``) reports that turn's request context; ``__recent_task_results__``
   answers with the first task result in the received resume brief, or says that none was supplied;
   a call of ``sleep`` (``{"seconds": n}``), no tool, makes the reply that much
@@ -308,11 +317,95 @@ def _bind_journal_refs(value: Any, message: str) -> Any:
     return value
 
 
+def _check_tools(script: dict[str, Any], role: str, rpc: Any) -> None:
+    """A script's ``tool_contract`` (``{role: {"present": [...], "absent": [...]}}``): the tools the run's MCP server
+    lists for this role. A mismatch fails the run (the case's check then sees an incomplete task)."""
+    contract = (script.get("tool_contract") or {}).get(role)
+    if not contract:
+        return
+    tools = rpc("tools/list", {})["result"]["tools"]
+    listed = {tool["name"] for tool in tools}
+    problems = [f"{name} is not listed" for name in contract.get("present", []) if name not in listed]
+    problems += [f"{name} is listed" for name in contract.get("absent", []) if name in listed]
+    if contract.get("frozen"):
+        problems += _frozen_listing_problems(role, tools)
+    if problems:
+        raise RuntimeError(f"{role} tool listing: " + "; ".join(problems))
+
+
+# The room's inbox and watch tools are worded per run by the room's input mode (pushed runs), whatever the explorer
+# switch says: their bytes are not part of the comparison, their presence and order are.
+_MODE_WORDED = frozenset({"looper_room_inbox", "looper_room_watch"})
+
+
+def _frozen_listing_problems(role: str, tools: list[dict[str, Any]]) -> list[str]:
+    """The listing's bytes against the frozen default-off family (``tests/fixtures/subagents_default_off.json``,
+    ``tools:each`` and ``tools:order``): every listed tool the family froze has its frozen bytes (sha256 of the sorted
+    compact JSON, as ``tests/test_subagents_default_off.py`` hashes it), and the frozen tools come in the frozen order.
+    Tools the family does not freeze (other features') are not judged, and neither are the bytes of ``_MODE_WORDED``."""
+    import hashlib
+
+    frozen = json.loads((Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "subagents_default_off.json")
+                        .read_text(encoding="utf-8"))["surfaces"]
+    order = frozen["tools:order"][role]
+    problems = []
+    for tool in tools:
+        if tool["name"] in frozen["tools:each"] and tool["name"] not in _MODE_WORDED:
+            digest = hashlib.sha256(json.dumps(tool, ensure_ascii=False, sort_keys=True,
+                                               separators=(",", ":")).encode()).hexdigest()
+            if digest != frozen["tools:each"][tool["name"]]:
+                problems.append(f"{tool['name']}'s listing differs from the frozen bytes")
+    seen = [tool["name"] for tool in tools if tool["name"] in order]
+    if seen != [name for name in order if name in seen]:
+        problems.append(f"the frozen tools are listed as {seen}, not in the frozen order")
+    if not seen:
+        problems.append("none of the frozen tools is listed (the comparison would be empty)")
+    return problems
+
+
+def _check_prompt(script: dict[str, Any], role: str, system_prompt: str) -> None:
+    """A script's ``prompt_contract`` (``{role: {"contains": [...], "excluded": [...]}}``) over the system prompt."""
+    contract = (script.get("prompt_contract") or {}).get(role)
+    if not contract:
+        return
+    problems = [f"missing: {text}" for text in contract.get("contains", []) if text not in system_prompt]
+    problems += [f"excluded: {text}" for text in contract.get("excluded", []) if text in system_prompt]
+    if problems:
+        raise RuntimeError(f"{role} system prompt: " + "; ".join(problems))
+
+
+_EXPLORER_MARKER = "You are a read-only explorer for a Looper task."
+EXPLORER_COST = 0.02
+
+
+def _explorer(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
+    """A read-only explorer: checks it was launched with only the reading tools, reads the evidence files its
+    script names (so a missing one fails the run) and ends with the report the script gives, plus the files it
+    read. It writes nothing."""
+    stdin.readline()
+    tools = args[args.index("--tools") + 1] if "--tools" in args else ""
+    if tools != "Read,Glob,Grep":
+        raise RuntimeError(f"explorer launched with tools {tools!r}")
+    spec = script.get("explorer") or {}
+    for finding in spec.get("findings", []):
+        if not os.path.isfile(os.path.join(os.getcwd(), finding["path"])):
+            raise RuntimeError(f"explorer evidence {finding['path']} is not in its checkout")
+    time.sleep(float(spec.get("seconds", 0)))
+    report = {"summary": spec.get("summary", "Read the files."),
+              "findings": [{"claim": item["claim"], "evidence": {"path": item["path"], "lines": [1, 1]}}
+                           for item in spec.get("findings", [])],
+              "open_questions": [], "confidence": "high"}
+    _answer("fake-explorer", "Done.\n" + json.dumps(report, ensure_ascii=False), EXPLORER_COST)
+
+
+
 def _planner(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
     cost = 0.0
     broken = 0
     calls = script.get("planner_calls") or {}
-    rpc = _mcp(args) if calls else None
+    rpc = _mcp(args) if calls or (script.get("tool_contract") or {}).get("planner") else None
+    if rpc is not None:
+        _check_tools(script, "planner", rpc)
     retried: dict[str, int] = {}
     rechecked: dict[str, int] = {}
     while (line := stdin.readline()) is not None:
@@ -398,7 +491,9 @@ def _worker(script: dict[str, Any], system_prompt: str, stdin: _Stdin, args: lis
     step = re.search(r"^Your step: (\S+)$", system_prompt, re.MULTILINE)
     label = step.group(1) if step else ""
     calls = (script.get("room_calls") or {}).get(label) or []
-    rpc = _mcp(args) if calls else None
+    rpc = _mcp(args) if calls or (script.get("tool_contract") or {}).get("worker") else None
+    if rpc is not None:
+        _check_tools(script, "worker", rpc)
     tools = {tool["name"]: tool for tool in rpc("tools/list", {})["result"]["tools"]} if calls else {}
     inbox: list[dict[str, Any]] | None = None
     for name, arguments in calls:
@@ -642,6 +737,13 @@ def _manager(scenarios_path: str, args: list[str], stdin: _Stdin, system_prompt:
                 raise ValueError("ambiguous scripted Manager prefixes")
             calls = matches[0] if matches else []
         if not calls:
+            # A background turn's text (a [TRIAGE] message) is scripted by a phrase it contains.
+            contained = [script for needle, script in (scenarios.get("manager_contains") or {}).items()
+                         if needle in message]
+            if len(contained) > 1:
+                raise ValueError("ambiguous scripted Manager phrases")
+            calls = contained[0] if contained else []
+        if not calls:
             # A code note can sit in front of the user's words. The script is still that message.
             ended = [script for key, script in (scenarios.get("manager") or {}).items()
                      if key and any(candidate.rstrip().endswith(key) for candidate in candidates)]
@@ -667,6 +769,24 @@ def _manager(scenarios_path: str, args: list[str], stdin: _Stdin, system_prompt:
                 ):
                     problems.append("attachments section does not end with the cannot-open line")
                 reply = "EVAL_INPUT_FAILURE: " + "; ".join(problems) if problems else arguments["reply"]
+                continue
+            if name == "__crash__":  # the CLI process dies mid-turn
+                sys.exit(3)
+            if name == "__builtin__":
+                # A built-in tool call (Bash, WebFetch, ...) as the stream shows it. Nothing is executed; the stored
+                # stream event is what an eval judge reads.
+                _emit({"type": "assistant", "session_id": "fake-manager", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": f"toolu_{len(answers)}_builtin", "name": arguments["name"],
+                     "input": arguments.get("input") or {}}]}})
+                continue
+            if name == "__expect_result__":
+                # The model-visible result of the nth call of a tool: text it must and must not hold.
+                seen = [answer for tool, answer in answers if tool == arguments["tool"]]
+                shown = json.dumps(seen[arguments["nth"] - 1], ensure_ascii=False) if len(seen) >= arguments["nth"] else ""
+                problems = [f"missing result text: {text}" for text in arguments.get("contains", []) if text not in shown]
+                problems += [f"excluded result text: {text}" for text in arguments.get("excluded", []) if text in shown]
+                if problems and not (reply or "").startswith("EVAL_RESULT_FAILURE"):
+                    reply = "EVAL_RESULT_FAILURE: " + "; ".join(problems)
                 continue
             if name == "__capture_context__":
                 Path(scenarios_path).with_suffix(".context.txt").write_text(content, encoding="utf-8")
@@ -782,6 +902,8 @@ def main(argv: list[str]) -> int:
             or "You are Looper's chat assistant for this conversation." in system_prompt
             or "You are Looper's task assistant for one API client." in system_prompt):
         _manager(scenarios_path, args, stdin, system_prompt)
+    elif _EXPLORER_MARKER in system_prompt:
+        _explorer(script, args, stdin)
     elif "## Your answer (required; code reads it)" in system_prompt:  # a consult of a run's session
         _consult(script, stdin)
     elif _ADVISOR_MARKER in system_prompt:
@@ -791,8 +913,10 @@ def main(argv: list[str]) -> int:
     elif review:
         _reviewer(script, system_prompt, stdin)
     elif worker:
+        _check_prompt(script, "worker", system_prompt)
         _worker(script, system_prompt, stdin, args)
     else:
+        _check_prompt(script, "planner", system_prompt)
         _planner(script, args, stdin)
     return 0
 
