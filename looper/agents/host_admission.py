@@ -198,7 +198,8 @@ async def _docker_meminfo(container: str) -> str:
         "docker", "exec", container, "cat", "/proc/meminfo",
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
-        stdout, _ = await asyncio.wait_for(process.communicate(), VM_READ_TIMEOUT_SECONDS)
+        async with asyncio.timeout(VM_READ_TIMEOUT_SECONDS):
+            stdout, _ = await process.communicate()
     except BaseException:
         if process.returncode is None:
             process.kill()
