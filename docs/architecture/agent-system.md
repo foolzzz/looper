@@ -1103,14 +1103,13 @@ layer, set through Settings → Roles, as a profile layer only (`agent_settings.
 and read back from `agent_settings.get` and `model_uses.list`. A task profile override
 still takes precedence and does not rewrite that role layer. The role never inherits
 the owning Manager's profile or the shared default's profile. Saving a profile whose
-runtime is not Claude Code is refused at save time: `agent_settings.update_role`
+runtime cannot host the task Manager (every runtime but Claude Code and the DSH runner path) is refused at save time: `agent_settings.update_role`
 answers `invalid` with `details.reason` `not_claude_code`; `model_uses.set` keeps
 `details.reason` `incompatible_profile` and lists `not_claude_code` in `details.reasons`.
-Other runtimes are refused rather than substituted. DSH does not name the task Manager
-among the roles it can run. It has no role configuration row that its launch reads, so `roles.*` (Enabled, prompt, turns, timeout) does not take it. The Manager settings tool's role list is unchanged.
+Other runtimes are refused rather than substituted, with a text that names `[runtimes] dsh = "runner"` as the way to host the task Manager on DSH. The role has no configuration row that the DSH launch reads, so `roles.*` (Enabled, prompt, turns, timeout) does not take it. The Manager settings tool's role list is unchanged.
 
 Which runtime may run the task Manager is decided from what the runtime adapter declares, not from its name
-(`task_manager_runtime.problem`): `task_manager_launch` (Looper can start the session on it; Claude Code only) and
+(`task_manager_runtime.problem`): `task_manager_launch` (Looper can start the session on it; Claude Code and the DSH runner path) and
 `shell_sandbox` (its shell can run in an OS sandbox Looper configures and reads back; Claude Code only). The
 operator-only setting `task_manager_direct_sandbox` (`task_manager_direct_sandbox.get/update`; `required` or
 `not_required`; not stored means `not_required`; action level `machine`) decides whether a runtime without a shell
@@ -1129,10 +1128,26 @@ answering the notice in `task_manager_warnings`. A launch refused for the settin
 `task_manager_launch_refusals_total`, and a task's refused profile switch records the same reason in its
 conversation event. The setting never changes Claude Code's launch: its command line, settings and prompt are identical under
 both values, and `model_uses.list` shows the sandbox requirement only while the setting is `required`. A stored value
-the code does not know, or a failed read, counts as `required`. No runtime other than Claude Code declares
-`task_manager_launch` yet, so an install's task Manager runs as before. The one change an install
-can see: the Manager's tool, an API client or a client's import that moves the task Manager's registered profile onto
-a runtime without a shell sandbox (today any runtime but Claude Code) is refused at save; before, launch refused it.
+the code does not know, or a failed read, counts as `required`. An install that does not set `[runtimes] dsh = "runner"`
+sees no change: the DSH CLI path declares neither `task_manager_launch` nor the result shape, and a profile on it is
+refused for the task Manager as before. On the runner path the DSH runtime declares the launch and no shell sandbox, so
+the rules above apply to it as to any runtime without a sandbox.
+
+**The task Manager on the DSH runner.** A direct session is a resident runner session with the role `task_manager`.
+Its built-in tools are `read`, `glob`, `grep`, `write`, `edit` and `bash`, plus the task tools `task_status` and
+`task_requirement_set` served in-process under the task's own token; a background session has the read tools and
+`task_status` only. The file tools' roots are the task directory alone (no knowledge or linked directory is added), and
+a path resolved outside them is refused. `bash` is not sandboxed: it runs as the user in the operator's checkout, with
+their files, network and local ports. That is a residual risk the notice and the `required` setting exist for, and the
+brief says so. The runner loads no MCP server (a configuration with one is refused), the project's instruction files
+reach the prompt only as the fenced section of the brief, and the direct session's process environment drops the same
+variables as a Claude Code direct session (the SSH agent socket, proxies, and the variables its Agent Profile adds that
+the runtime does not need). Looper refuses to launch while the outbound review is on (the runner has no tool hook) and a
+direct session while `tasks.conversations.manager_mcp` names servers (`mcp_unsupported_on_runtime`). It verifies the runner's
+startup report (the exact tool names and roots) before the first turn and the tool names the runner admits for each
+prompt when the runner accepts it; a mismatch, or an acceptance that names no tools, cancels the turn before any of its
+events is delivered, stops the session and refuses with `runner_setup_mismatch`. That per-turn decision is made at the
+acceptance, as early as the host can know; the runner's own tool guard remains the enforcement.
 
 Direct launches append the fixed task instructions and a bounded, fenced brief.
 They run inside Claude Code's Bash sandbox with the fixed configuration described below, keep the
@@ -2930,7 +2945,7 @@ Manager tools.
   is among them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and
   the processor). DSH declares every shape, so every role whose launch has no
   tool is served; a stored DSH runtime without `no_tools` is still refused. The
-  roles it served before keep working, except the task Manager: it needs a Claude Code sandbox, so DSH does not declare its result shape and a DSH profile is refused for it. The processor runs on DSH only when a DSH profile is chosen for it
+  roles it served before keep working, except the task Manager, which only the runner path serves (see "The task Manager on the DSH runner"); on the CLI path DSH does not declare its result shape and a DSH profile is refused for it. The processor runs on DSH only when a DSH profile is chosen for it
   (its role layer, its role in a project, or its schedule): a DSH profile it
   merely inherits from the shared or the project default is refused with the
   runtime's earlier reason (`agent_settings._inherited_processor_problem`),
