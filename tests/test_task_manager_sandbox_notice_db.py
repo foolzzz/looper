@@ -10,6 +10,7 @@ from looper.agents import agent_settings, api_v1, task_manager_runtime, task_man
 from looper.agents import chat_settings, task_conversations_settings
 from looper.agents.runtimes import adapter
 from looper.agents.tiers import task_manager
+from looper.agents.ops.client_policy import Never, never_message
 from looper.db import agent_setting_layers
 from tests.db_support import run_db, v1_api
 from tests.test_task_manager_profile_db import create
@@ -138,8 +139,9 @@ def _refusal(body) -> tuple[str, str]:
 MOVES = [
     ("manager_tool", "not_required", ("forbidden", "operator_only")),
     ("manager_tool", "required", ("forbidden", "operator_only")),
-    ("api_client", "not_required", ("forbidden", "operator_only")),
-    ("api_client", "required", ("forbidden", "operator_only")),
+    # an API client's move of a profile's model is refused by the client policy (model routing), before the guard
+    ("api_client", "not_required", ("forbidden", None)),
+    ("api_client", "required", ("forbidden", None)),
     ("operator", "required", ("invalid", task_manager_runtime.SANDBOX_REQUIRED_REASON)),
     ("operator", "not_required", None),
 ]
@@ -162,6 +164,8 @@ def test_only_the_operator_moves_the_task_managers_profile_off_the_sandbox(monke
             assert await _runtime(db) == "rt-test-codex"
         else:
             assert status != 200 and _refusal(body) == refused, (status, body)
+            if caller == "api_client":
+                assert body["error"]["message"] == never_message(Never.MODEL_ROUTING), body
             assert await _runtime(db) == "rt-claude-code"
     run_db(check, monkeypatch)
 
@@ -175,12 +179,16 @@ def test_a_tasks_own_choice_is_guarded_like_the_role_default(monkeypatch, tmp_pa
         model_id = await _task_manager_profile(db, task_level=True)
         async with _api(tmp_path, db) as call:
             status, body = await _move(call, caller, model_id)
-        assert status != 200 and _refusal(body) == ("forbidden", "operator_only"), (status, body)
+        # the Manager's tool: the operator-only guard; an API client: the client policy (model routing) first
+        expected = ("forbidden", None) if caller == "api_client" else ("forbidden", "operator_only")
+        assert status != 200 and _refusal(body) == expected, (status, body)
+        if caller == "api_client":
+            assert body["error"]["message"] == never_message(Never.MODEL_ROUTING), body
         assert await _runtime(db) == "rt-claude-code"
     run_db(check, monkeypatch)
 
 
-def test_other_edits_and_unused_profiles_stay_open_to_every_caller(monkeypatch, tmp_path):
+def test_other_edits_and_unused_profiles_stay_open_to_the_operator(monkeypatch, tmp_path):
     from tests.test_api_v1_profiles_db import _api
 
     async def check(db):
@@ -188,13 +196,13 @@ def test_other_edits_and_unused_profiles_stay_open_to_every_caller(monkeypatch, 
         model_id = await _task_manager_profile(db)
         async with _api(tmp_path, db) as call:
             # a rename keeps the runtime: nothing to guard
-            status, body = await call(UPDATE, {"profile_id": TM_PROFILE, "fields": {"name": "Renamed"}}, client=True)
+            status, body = await call(UPDATE, {"profile_id": TM_PROFILE, "fields": {"name": "Renamed"}}, client=False)
             assert status == 200, body
             status, body = await call("agent_profiles.update", {"profile": TM_PROFILE, "name": "Renamed again"})
             assert status == 200 and body["result"]["warnings"] == [], body
             # a profile the task Manager does not use moves freely
             await agent_setting_layers.put_layer("role", "task_manager", None, {"profile_id": None})
-            status, body = await _move(call, "api_client", model_id)
+            status, body = await _move(call, "operator", model_id)
             assert status == 200 and "task_manager_warnings" not in body["result"], body
         assert await _runtime(db) == "rt-test-codex"
     run_db(check, monkeypatch)

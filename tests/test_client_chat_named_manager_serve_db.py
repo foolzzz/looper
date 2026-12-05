@@ -23,6 +23,7 @@ import pytest
 
 from evals.prompt_regression import dialogs, runner
 from looper.agents import session_visibility
+from looper.agents.ops.client_policy import MESSAGE
 from tests.db_support import DSN, fresh_database_without_recording
 from tests.fake_claude import fake_claude
 
@@ -34,8 +35,7 @@ OPERATOR_MARKER, OPERATOR_LATER_MARKER = "MARKER_OPERATOR_WIDE_4c1e", "MARKER_OP
 CLIENT_MARKER, DEFAULT_MARKER = "MARKER_CLIENT_WIDE_a93f", "MARKER_CLIENT_DEFAULT_51be"
 BACKGROUND = "BACKGROUND_ORIGINAL_3f80"
 # The API client's tools, written out: a change to the client allowlist must show up here.
-CLIENT_TOOLS = {"looper_tasks", "looper_task_create", "looper_task_control", "looper_task_instruct",
-                "looper_task_update"}
+CLIENT_TOOLS = {"looper_tasks", "looper_task_create", "looper_task_control", "looper_task_instruct"}
 
 # The Manager's runtime: one process per session, each logging what it was started with and every turn it took.
 STAND_IN = r'''
@@ -221,7 +221,7 @@ def test_a_client_naming_a_manager_gets_its_own_session_with_only_the_client_too
                                           "looper_task_create", "looper_confirm"]
     assert all(_forbidden(c) for c in calls[:3]), calls[:3]
     asked, confirmed = calls[3]["answer"], calls[4]
-    assert _forbidden(calls[3]) and "only the operator can authorize this" in asked["error"]["message"], asked
+    assert _forbidden(calls[3]) and asked["error"]["message"] == MESSAGE, asked  # a new project and a directory wait for the operator
     assert _forbidden(confirmed), confirmed  # nothing waits for the client to confirm
     _, _, retried = _turn_of(entries, "MARKER_CLIENT_CONFIRM_c2")
     assert len(retried) == 1 and _forbidden(retried[0]), retried

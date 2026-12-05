@@ -592,6 +592,22 @@ def request_limit_notes(use: ModelUse, settings: AgentSettings | None, max_turns
             "set 0 for the default of 10000."]
 
 
+def _fallback_view(use: ModelUse, settings: Mapping[AgentType, AgentSettings],
+                   catalog: Sequence[tuple[str, str, AgentProfile | None]]) -> dict[str, Any] | None:
+    """The fallback chain a launch of ``use`` walks, or None for a use whose launch has no fallback.
+
+    The chain starts at the profile the use resolves to and follows ``fallback_profile_id`` the way
+    ``fallback_settings`` does (at most three hops, never back to a profile already in the chain). Each step
+    names its runtime; ``code`` is ``cross_runtime_fallback`` when a step changes the runtime.
+    """
+    from . import fallback_policy
+
+    if use.id not in fallback_policy.FALLBACK_USES:
+        return None
+    profiles = {profile_id: profile for profile_id, _name, profile in catalog if profile is not None}
+    return fallback_policy.describe(settings[use.role].profile, profiles)
+
+
 def assemble_use(
     use: ModelUse, settings: Mapping[AgentType, AgentSettings],
     catalog: Sequence[tuple[str, str, AgentProfile | None]], overrides: Sequence[StoredOverride],
@@ -638,6 +654,7 @@ def assemble_use(
         "layer": layer,
         "problem": problem,
         "notes": request_limit_notes(use, settings.get(use.role), (max_turns or {}).get(use.role)),
+        "fallback": _fallback_view(use, settings, catalog),
         "compatible_profiles": _compatible(use, catalog, present=present),
         "overrides": count_overrides(counted_roles(use), overrides),
         **({"warnings": notices} if notices else {}),
@@ -712,8 +729,11 @@ async def list_uses() -> dict[str, Any]:
     overrides = await _stored_overrides()
     present = await db.api_keys_set()
     max_turns = await _stored_max_turns()
+    from . import fallback_policy
+
     return {"uses": [assemble_use(use, loaded, catalog, overrides, present=present, max_turns=max_turns)
-                     for use in REGISTRY]}
+                     for use in REGISTRY],
+            "cross_runtime_fallback": (await fallback_policy.load()).value}
 
 
 async def _stored_max_turns() -> dict[AgentType, int]:

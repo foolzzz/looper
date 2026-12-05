@@ -267,3 +267,11 @@ async def set_memory_closeout(project_id: str, mode: str | None, *, pool: Any = 
     result = await (pool or get_pool()).execute(
         "UPDATE projects SET memory_closeout = $2, updated_at = now() WHERE id = $1", project_id, mode)
     return result == "UPDATE 1"
+
+
+async def set_task_container_memory_cap(project_id: str, cap: str | None, *, pool: Any = None) -> bool:
+    """Store a project's task-container memory cap override: NULL inherits the computed default, ``'none'``
+    removes the cap, and a digit string is an explicit byte limit."""
+    result = await (pool or get_pool()).execute(
+        "UPDATE projects SET task_container_memory_cap = $2, updated_at = now() WHERE id = $1", project_id, cap)
+    return result == "UPDATE 1"

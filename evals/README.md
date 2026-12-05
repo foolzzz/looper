@@ -355,6 +355,12 @@ uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regressi
   --mode fake --reps 2 --pg-url "$LOOPER_EVAL_DATABASE_URL" --out-dir "$EVAL_OUT/worker-interrupted-fake"
 ```
 
+`--scenario restart` runs the `interrupted_restart` case on the same harness: the
+first Worker is scripted (it publishes once, then waits), the operator stops the
+task through the API after the publication, then restarts it; the re-dispatched
+Worker (new run and attempt) is the one judged, by the same outcome checks, and
+the treatment hint names `run stopped`.
+
 Pending approval, the exact proposed real comparison is Sonnet, two repetitions
 per arm (four Worker runs):
 

@@ -11,16 +11,23 @@ import {
   Puzzle,
   RefreshCw,
 } from "lucide-react";
+import { ProviderNotices } from "@/components/provider-notices";
+import { SELECT } from "@/components/registry-ui";
 import { SettingWarnings } from "@/components/setting-warnings";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader } from "@/components/ui/card";
+import type { ProviderNotice } from "@/lib/api";
 import {
+  clearModelUse,
   fetchModelUses,
+  setModelUse,
   type ModelUseFollows,
+  type ModelUseCompatibleProfile,
   type ModelUseItem,
   type ModelUseOverrides,
 } from "@/lib/api-model-uses";
+import { V1Error } from "@/lib/v1";
 import { settingsHref } from "@/lib/settings-pages";
 import { settingsTargetHash } from "@/lib/settings-target";
 import { cn } from "@/lib/utils";
@@ -70,6 +77,21 @@ const FOLLOWS_LABELS: Record<ModelUseFollows, string> = {
   seat: "执行者 / 评审者座位",
   planner: "规划者 (planner)",
 };
+
+/** The use row a derived use shows, keyed by the row's data-model-use-id. */
+const FOLLOWS_TARGET: Record<ModelUseFollows, string> = {
+  manager: "manager",
+  previous_session: "manager",
+  seat: "worker",
+  planner: "planner",
+};
+
+/** A derived use's badge is an in-page link: scrolling must not change the hash router's route. */
+function jumpToUse(targetId: string) {
+  document
+    .querySelector(`[data-model-use-id="${targetId}"]`)
+    ?.scrollIntoView({ block: "center" });
+}
 
 const REQUIREMENT_LABELS: Record<string, string> = {
   NO_TOOLS: "需无工具模式",
@@ -202,7 +224,230 @@ function SourceLayer({ use, unconfigured }: { use: ModelUseItem; unconfigured: b
   return <span className="text-muted-foreground">未知来源</span>;
 }
 
-function ModelUseRow({ use }: { use: ModelUseItem }) {
+function FollowsLink({ use }: { use: ModelUseItem }) {
+  if (!use.follows) return null;
+  const targetId = FOLLOWS_TARGET[use.follows];
+  return (
+    <button
+      type="button"
+      data-follows-link={targetId}
+      onClick={() => jumpToUse(targetId)}
+      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium text-muted-foreground ring-1 ring-inset ring-border transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+      aria-label={`跟随 ${FOLLOWS_LABELS[use.follows] ?? use.follows}，跳转到该使用点`}
+    >
+      <Link2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+      跟随 {FOLLOWS_LABELS[use.follows] ?? use.follows}
+    </button>
+  );
+}
+
+function reasonText(reason: string): string {
+  return INCOMPATIBILITY_LABELS[reason] ?? reason;
+}
+
+function optionLabel(item: ModelUseCompatibleProfile): string {
+  const name = item.name || item.profile_id || "未命名 Profile";
+  if (item.compatible || item.reasons.length === 0) return name;
+  return `${name}（不可选：${item.reasons.map(reasonText).join("、")}）`;
+}
+
+type PendingWrite =
+  | { kind: "set"; profileId: string; affected: number }
+  | { kind: "clear"; affected: number };
+
+/** The selector and reset of one switchable use, plus the acknowledgement step and readback. */
+function ModelUseEditor({
+  use,
+  locked,
+  onChanged,
+  onForbidden,
+}: {
+  use: ModelUseItem;
+  locked: boolean;
+  onChanged: () => void;
+  onForbidden: () => void;
+}) {
+  const selectId = useId();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState<PendingWrite | null>(null);
+  const [notices, setNotices] = useState<ProviderNotice[] | undefined>(undefined);
+  const [omitted, setOmitted] = useState(0);
+
+  const disabled = locked || busy;
+  const currentProfileId = use.profile?.profile_id ?? "";
+  const hasRoleChoice = use.layer === "role";
+
+  function handleError(reason: unknown) {
+    if (reason instanceof V1Error && reason.status === 403) {
+      onForbidden();
+      setError(reason.message);
+      return;
+    }
+    setError(reason instanceof Error ? reason.message : String(reason));
+  }
+
+  async function applySet(profileId: string, acknowledge = false) {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await setModelUse(use.id, profileId, acknowledge);
+      if (result.status === "needs_acknowledgement") {
+        setPending({ kind: "set", profileId, affected: result.affected_subscriptions });
+        return;
+      }
+      setPending(null);
+      setNotices(result.notices);
+      setOmitted(result.notices_omitted ?? 0);
+      onChanged();
+    } catch (reason) {
+      handleError(reason);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function applyClear(acknowledge = false) {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await clearModelUse(use.id, acknowledge);
+      if (result.status === "needs_acknowledgement") {
+        setPending({ kind: "clear", affected: result.affected_subscriptions });
+        return;
+      }
+      setPending(null);
+      setNotices(result.notices);
+      setOmitted(result.notices_omitted ?? 0);
+      onChanged();
+    } catch (reason) {
+      handleError(reason);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmPending() {
+    if (!pending) return;
+    if (pending.kind === "set") await applySet(pending.profileId, true);
+    else await applyClear(true);
+  }
+
+  return (
+    <div data-model-use-editor={use.id} className="space-y-2 rounded-md border border-border/80 bg-background/50 px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <label htmlFor={selectId} className="text-xs font-medium text-muted-foreground">
+          切换 Agent Profile
+        </label>
+        <select
+          id={selectId}
+          data-profile-select={use.id}
+          className={cn(
+            SELECT,
+            "h-8 w-auto min-w-48 max-w-full text-xs pointer-coarse:h-11 pointer-coarse:text-base",
+            "disabled:cursor-not-allowed disabled:opacity-50",
+          )}
+          value={currentProfileId}
+          disabled={disabled}
+          onChange={(event) => {
+            const profileId = event.target.value;
+            if (profileId) void applySet(profileId);
+          }}
+        >
+          {currentProfileId === "" && (
+            <option value="" disabled>
+              选择兼容的 Agent Profile…
+            </option>
+          )}
+          {use.compatible_profiles.map((item, index) => (
+            <option
+              key={`${item.profile_id || "invalid"}-${index}`}
+              value={item.profile_id}
+              disabled={!item.compatible}
+            >
+              {optionLabel(item)}
+            </option>
+          ))}
+        </select>
+        {hasRoleChoice && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-reset={use.id}
+            disabled={disabled}
+            onClick={() => void applyClear()}
+          >
+            重置为继承
+          </Button>
+        )}
+        {busy && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" aria-hidden="true" />}
+      </div>
+
+      {use.id.startsWith("processor.") && (
+        <p
+          data-processor-shared-note={use.id}
+          className="text-[11px] text-muted-foreground"
+        >
+          四个 processor 使用点共用同一角色层：在此切换或重置会同时改变全部四行。
+        </p>
+      )}
+
+      {pending && (
+        <div
+          data-ack-panel={use.id}
+          role="status"
+          className="flex flex-wrap items-center gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>
+            该修改会使 {pending.affected} 个已确认订阅失效，它们需要重新确认后才会按新 Profile 运行。写入尚未发生，确认后才会保存。
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            data-ack-confirm={use.id}
+            disabled={busy}
+            onClick={() => void confirmPending()}
+          >
+            确认修改
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-ack-cancel={use.id}
+            disabled={busy}
+            onClick={() => setPending(null)}
+          >
+            取消
+          </Button>
+        </div>
+      )}
+
+      {error && (
+        <p role="alert" data-write-error={use.id} className="text-xs text-destructive">
+          {error}
+        </p>
+      )}
+      <ProviderNotices notices={notices} omitted={omitted} />
+    </div>
+  );
+}
+
+function ModelUseRow({
+  use,
+  locked,
+  crossRuntimeMode,
+  onChanged,
+  onForbidden,
+}: {
+  use: ModelUseItem;
+  locked: boolean;
+  crossRuntimeMode: "allow" | "refuse";
+  onChanged: () => void;
+  onForbidden: () => void;
+}) {
   const baseId = useId();
   const [overridesOpen, setOverridesOpen] = useState(false);
   const [compatOpen, setCompatOpen] = useState(false);
@@ -227,12 +472,7 @@ function ModelUseRow({ use }: { use: ModelUseItem }) {
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-foreground">{title}</h3>
             <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">{use.id}</code>
-            {use.follows && (
-              <Badge variant="outline" className="gap-1">
-                <Link2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-                跟随 {FOLLOWS_LABELS[use.follows] ?? use.follows}
-              </Badge>
-            )}
+            {use.follows && <FollowsLink use={use} />}
           </div>
           <p className="text-xs text-muted-foreground">
             {purpose}
@@ -320,6 +560,24 @@ function ModelUseRow({ use }: { use: ModelUseItem }) {
               </div>
             )}
 
+            {use.fallback && use.fallback.chain.length > 0 && (
+              <div data-fallback-chain={use.id} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="text-muted-foreground">失败时回落（开关：{crossRuntimeMode}）：</span>
+                {use.fallback.chain.map((step) => (
+                  <span key={step.profile_id} className="text-foreground">
+                    → {step.name}（{step.runtime} · {step.provider}）
+                  </span>
+                ))}
+                {use.fallback.code && (
+                  <Badge variant="outline" className="border-warning/50 text-warning" title={use.fallback.code}>
+                    {crossRuntimeMode === "refuse"
+                      ? "跨运行时/提供方回落，将被拒绝 (cross_runtime_fallback)"
+                      : "跨运行时/提供方回落 (cross_runtime_fallback)"}
+                  </Badge>
+                )}
+              </div>
+            )}
+
             {unreadableOptions && (
               <p className="flex items-start gap-1.5 text-warning">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -341,6 +599,10 @@ function ModelUseRow({ use }: { use: ModelUseItem }) {
           </div>
         )}
       </div>
+
+      {use.follows === null && (
+        <ModelUseEditor use={use} locked={locked} onChanged={onChanged} onForbidden={onForbidden} />
+      )}
 
       <SettingWarnings warnings={use.warnings ?? []} />
 
@@ -539,12 +801,19 @@ function ModelUseRow({ use }: { use: ModelUseItem }) {
   );
 }
 
-/** Settings → 模型使用 (read-only): lists every model use point grouped by group, reading model_uses.list only. */
+/** Settings → 模型使用: lists every model use point grouped by group and switches the settable ones through
+ * model_uses.set / model_uses.clear, reading model_uses.list back after every write. */
 export function ModelUsesSection() {
   const [uses, setUses] = useState<ModelUseItem[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+  // The list says whether its caller holds the operator identity: a non-operator viewer locks on load.
+  const [operator, setOperator] = useState<boolean | null>(null);
+  // The switch for a fallback that changes the runtime or the provider: absent from an older server (allow).
+  const [fallbackMode, setFallbackMode] = useState<"allow" | "refuse">("allow");
+  // A 403 operator_only answer on a write locks the controls as well, e.g. when the identity changed after load.
+  const [forbidden, setForbidden] = useState(false);
 
   const reload = useCallback(() => {
     setLoading(true);
@@ -558,6 +827,8 @@ export function ModelUsesSection() {
       .then((result) => {
         if (controller.signal.aborted) return;
         setUses(result.uses);
+        setOperator(result.operator);
+        setFallbackMode(result.cross_runtime_fallback ?? "allow");
         setError("");
       })
       .catch((reason: unknown) => {
@@ -601,6 +872,9 @@ export function ModelUsesSection() {
 
   const groups = groupUses(items);
   const attentionCount = items.filter((item) => item.problem !== null || isUnconfigured(item)).length;
+  const operatorOnlyUse = items.find((item) => item.side_effects.includes("OPERATOR_ONLY"));
+  // The list's operator flag locks on load; a write-time 403 keeps the same locked state as a fallback.
+  const locked = operator === false || forbidden;
 
   return (
     <div className="max-w-5xl space-y-5">
@@ -616,7 +890,7 @@ export function ModelUsesSection() {
             )}
           </div>
           <p className="text-muted-foreground">
-            静态检查覆盖 Profile 能力、API Key 是否已存、网关翻译与费用上限要求；不含本机登录状态、CLI 是否安装与角色启用开关。
+            每个非派生使用点可在行内切换兼容的 Agent Profile，派生使用点跟随其目标、不单独配置。静态检查覆盖 Profile 能力、API Key 是否已存、网关翻译与费用上限要求；不含本机登录状态、CLI 是否安装与角色启用开关。
           </p>
         </div>
         <Button type="button" variant="outline" size="sm" onClick={reload} disabled={loading} className="shrink-0 self-start sm:self-center">
@@ -629,6 +903,21 @@ export function ModelUsesSection() {
         <div role="alert" className="rounded-lg border border-destructive/50 bg-destructive/10 px-4 py-3 text-xs text-destructive">
           刷新失败（当前展示上次读取结果）：{error}
         </div>
+      )}
+
+      {locked && (
+        <div
+          role="alert"
+          data-forbidden-notice="true"
+          className="rounded-lg border border-destructive/50 bg-destructive/10 px-4 py-3 text-xs text-destructive"
+        >
+          当前身份不是操作者，模型使用点的切换与重置已停用；列表仍可只读查看。
+        </div>
+      )}
+      {operatorOnlyUse && (
+        <p data-operator-only-notice={operatorOnlyUse.id} className="rounded-lg border border-border bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground">
+          「{USE_COPY[operatorOnlyUse.id]?.title ?? operatorOnlyUse.id}」（<code className="font-mono">{operatorOnlyUse.id}</code>）仅操作者可修改；非操作者访问时本页全部写入控件停用，对该行的写入还会返回 operator_only。
+        </p>
       )}
 
       {groups.map((group) => {
@@ -649,7 +938,14 @@ export function ModelUsesSection() {
               </CardHeader>
               <ul className="divide-y divide-border">
                 {group.uses.map((item) => (
-                  <ModelUseRow key={item.id} use={item} />
+                  <ModelUseRow
+                    key={item.id}
+                    use={item}
+                    locked={locked}
+                    crossRuntimeMode={fallbackMode}
+                    onChanged={reload}
+                    onForbidden={() => setForbidden(true)}
+                  />
                 ))}
               </ul>
             </Card>

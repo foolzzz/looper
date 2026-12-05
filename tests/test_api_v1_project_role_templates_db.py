@@ -9,6 +9,7 @@ import pytest
 
 from looper.agents import api_v1
 from looper.agents.bus import MessageBus
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.message import channel_address
 from looper.agents.tiers.task import TaskRouter
@@ -68,7 +69,14 @@ def test_template_create_replace_and_list_read_exact_content_profile_and_ordered
         body = {**TEMPLATE, "project_id": project["id"], "profile_id": "agent-sonnet",
                 "items": ["item-notes", "item-lint"]}
         async with _api(tmp_path, pool) as call:
-            status, added = await call("role_templates.put", body, client=client)
+            if client:
+                # A client's save is refused: nothing is written.
+                status, refused = await call("role_templates.put", body, client=True)
+                assert status == 403 and refused["error"]["code"] == "forbidden", refused
+                assert refused["error"]["message"] == CLIENT_REFUSAL and "confirmation_id" not in refused
+                assert await role_templates.list_templates(project["id"]) == []
+                return
+            status, added = await call("role_templates.put", body)
             assert status == 200, added
             result = added["result"]
             entry = result["templates"][0]
@@ -81,10 +89,10 @@ def test_template_create_replace_and_list_read_exact_content_profile_and_ordered
             assert {item["id"] for item in result["role_items"]} == set(body["items"])
             assert all(item["description"] == "Useful instructions" for item in result["role_items"])
             assert entry["updated_at"]
-            assert (await call("role_templates.list", {"project_id": project["id"]}, client=client))[1]["result"] == result
+            assert (await call("role_templates.list", {"project_id": project["id"]}))[1]["result"] == result
             replacement = {**body, "kind": "work", "role_prompt": "Implement regression tests.",
                            "description": "Changed", "harness": None, "profile_id": None, "items": []}
-            status, answer = await call("role_templates.put", replacement, client=client)
+            status, answer = await call("role_templates.put", replacement)
             assert status == 200, answer
             entry = answer["result"]["templates"][0]
             assert entry["kind"] == "work" and entry["role_prompt"] == replacement["role_prompt"]
@@ -110,8 +118,7 @@ def test_definition_rule_failure_never_partially_overwrites_template(tmp_path, m
         async with _api(tmp_path, pool) as call:
             assert (await call("role_templates.put", body))[0] == 200
             before = await role_templates.list_templates(project["id"])
-            status, answer = await call("role_templates.put", {**body, "description": "Must not persist", field: value},
-                                        client=True)
+            status, answer = await call("role_templates.put", {**body, "description": "Must not persist", field: value})
             assert status == 400 and answer["error"]["code"] == "invalid", answer
             assert await role_templates.list_templates(project["id"]) == before
     run_db(run, monkeypatch, timeout=30)
@@ -135,7 +142,10 @@ def test_unknown_project_is_not_found(tmp_path, monkeypatch, action):
             body = {**(TEMPLATE if action.endswith("put") else {}), "project_id": "proj-missing"}
             if action.endswith("delete"):
                 body["key"] = "security"
-            status, answer = await call(action, body, client=True)
+            if action.endswith(("put", "delete")):
+                status, answer = await call(action, body, client=True)
+                assert status == 403 and answer["error"]["message"] == CLIENT_REFUSAL, answer
+            status, answer = await call(action, body, client=not action.endswith(("put", "delete")))
             assert status == 404 and answer["error"]["code"] == "not_found", answer
     run_db(run, monkeypatch, timeout=30)
 
@@ -144,7 +154,10 @@ def test_unknown_template_delete_is_not_found_without_confirmation(tmp_path, mon
     async def run(pool):
         project = await _seed(pool)
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("role_templates.delete", {"project_id": project["id"], "key": "missing"}, client=True)
+            body = {"project_id": project["id"], "key": "missing"}
+            status, answer = await call("role_templates.delete", body, client=True)
+            assert status == 403 and "confirmation_id" not in answer, answer
+            status, answer = await call("role_templates.delete", body)
             assert status == 404 and answer["error"]["code"] == "not_found", answer
     run_db(run, monkeypatch, timeout=30)
 
@@ -169,13 +182,13 @@ def test_removed_reference_is_readable_but_cannot_be_saved_again(tmp_path, monke
                 assert entry["profile"] is None
             else:
                 assert entry["items"] == [{"id": "item-notes", "kind": None, "name": None}]
-            status, answer = await call("role_templates.put", {**body, "role_prompt": "Must not persist"}, client=True)
+            status, answer = await call("role_templates.put", {**body, "role_prompt": "Must not persist"})
             assert status == 400 and answer["error"]["code"] == "invalid", answer
             assert await role_templates.list_templates(project["id"]) == before
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("client", [True, False], ids=["confirmed-client", "single-call-operator"])
+@pytest.mark.parametrize("client", [True, False], ids=["after-refused-client", "operator-only"])
 def test_template_replace_and_delete_preserve_already_copied_task_role_versions(tmp_path, monkeypatch, client):
     async def run(pool):
         project = await _seed(pool)
@@ -189,15 +202,14 @@ def test_template_replace_and_delete_preserve_already_copied_task_role_versions(
             before = await task_roles.versions("task-copy")
             assert before[0]["role_prompt"] == body["role_prompt"] and before[0]["items"] == body["items"]
             assert (await call("role_templates.put", {**body, "role_prompt": "Changed source"}))[0] == 200
-            status, answer = await call("role_templates.delete", {"project_id": project["id"], "key": body["key"]}, client=client)
+            delete = {"project_id": project["id"], "key": body["key"]}
             if client:
-                assert status == 202 and answer["status"] == "needs_confirmation", answer
-                assert body["key"] in answer["impact"] and project["id"] in answer["impact"]
-                assert "versions" in answer["impact"] and "copied" in answer["impact"]
+                status, answer = await call("role_templates.delete", delete, client=True)
+                assert status == 403 and answer["error"]["message"] == CLIENT_REFUSAL, answer
+                assert "confirmation_id" not in answer
                 assert await role_templates.get_template(project["id"], body["key"])
-                confirm = {"confirmation_id": answer["confirmation_id"]}
-                assert (await call("confirm", confirm, client=True, session="other"))[0] == 404
-                status, answer = await call("confirm", confirm, client=True)
+                assert await task_roles.versions("task-copy") == before
+            status, answer = await call("role_templates.delete", delete)
             assert status == 200 and answer["result"]["templates"] == [], answer
             assert await role_templates.get_template(project["id"], body["key"]) is None
             assert await task_roles.versions("task-copy") == before

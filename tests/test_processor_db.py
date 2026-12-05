@@ -403,17 +403,20 @@ def test_managed_hooks_are_reported_and_refuse_a_run_only_when_set(monkeypatch: 
     run_db(test, monkeypatch, setup=seed_role_configs)
 
 
-def test_the_managed_hooks_setting_is_changed_through_the_api_with_confirmation(monkeypatch: pytest.MonkeyPatch,
-                                                                               tmp_path: Path) -> None:
+def test_the_managed_hooks_setting_is_changed_through_the_api_by_the_operator_only(monkeypatch: pytest.MonkeyPatch,
+                                                                                  tmp_path: Path) -> None:
     from looper.agents import processor
+    from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
     from tests.db_support import v1_api
 
     async def test(pool: Any) -> None:
         async with v1_api(tmp_path, pool) as call:
-            status, asked = await call("processor_settings.update", {"refuse_with_managed_hooks": False}, client=True)
-            assert status == 202 and "managed hooks" in asked["impact"]
-            status, answer = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
-            assert status == 200 and answer["result"]["refuse_with_managed_hooks"] is False
+            before = await processor.settings_view()
+            status, refused = await call("processor_settings.update", {"refuse_with_managed_hooks": False}, client=True)
+            assert status == 403, refused
+            assert refused == {"status": "error", "error": {"code": "forbidden", "message": CLIENT_REFUSAL}}
+            assert await processor.settings_view() == before
+            assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key = $1", processor.REFUSE_KEY) == 0
             status, answer = await call("processor_settings.update", {"refuse_with_managed_hooks": True})
             assert status == 200 and (await processor.settings_view())["refuse_with_managed_hooks"] is True
             status, answer = await call("processor_settings.update", {"refuse_with_managed_hooks": None})
