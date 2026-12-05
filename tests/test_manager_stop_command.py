@@ -365,6 +365,9 @@ def test_startup_stop_preserves_later_messages(
             assert sum(e.reply_to == stop.message_id for e in replies) == 1
             assert not manager._turns.live()
             settled = {e.message_id for e in (*earlier, stop, later)}
+            # Stop marks are handed to the file-IO pool without awaiting; wait for every queued mark before the
+            # strict undelivered read.
+            await bus.wait_for_delivered()
             assert settled.isdisjoint(e.message_id for e in bus.journal.undelivered())
         finally:
             await manager.stop()
