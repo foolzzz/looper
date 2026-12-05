@@ -27,6 +27,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .drain import DrainState
+from .degraded import HEALTH_PATH as DEGRADED_HEALTH_PATH
+from .degraded import HINT as DEGRADED_HINT
+from .degraded import REASON as DEGRADED_REASON
+from .degraded import DatabaseDegraded
 from ..db import api_clients as db_api_clients
 from ..db.timing import ApiTiming, current_api_timing
 from .loop_watch import LoopWatch
@@ -291,6 +295,7 @@ class AgentHTTPServer:
         drain: DrainState | None = None,
         startup_steps: dict[str, float] | None = None,
         loop_watch: LoopWatch | None = None,
+        degraded: DatabaseDegraded | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clock = clock
@@ -363,8 +368,61 @@ class AgentHTTPServer:
         # One accepted task message per (task_id, message_id). A retry waits for that turn instead of starting another.
         self._task_message_claims: dict[tuple[str, str], _TaskMessageClaim] = {}
         self._task_message_claim_lock = asyncio.Lock()
+        # Set only while serve waits for an unreachable database; None on a normally started server.
+        self._degraded = degraded
+
+    @property
+    def listening(self) -> bool:
+        """Whether ``start`` opened a listener that still accepts connections (the degraded start does, before the
+        database answers). A listener closed by ``close_listener`` does not count: ``start`` opens a new one."""
+        return self._server is not None and self._server.is_serving()
+
+    def attach_services(self, *, drain: DrainState, web_adapter: WebChannelAdapter, task_router: TaskRouter,
+                        supervisor: AgentSupervisor, worker_pool: WorkerPool | None = None,
+                        manager: ManagerAgent | None = None, broadcaster: Broadcaster | None = None,
+                        self_checks: list[dict[str, str]] | None = None, claude_bin: str = "claude",
+                        scheduler: Scheduler | None = None, manager_ops: ManagerOps | None = None,
+                        managers: ManagerFleet | None = None, planner_ops: PlannerOps | None = None,
+                        task_manager_ops: TaskManagerOps | None = None, room_ops: RoomOps | None = None,
+                        client_ops: ClientOps | None = None, ops_config: OpsConfig | None = None,
+                        channels: ChannelRegistry | None = None,
+                        startup_steps: dict[str, float] | None = None) -> None:
+        """Replace the degraded-mode stubs with the fully started services on the already-listening server.
+
+        The listener, sessions and static cache stay untouched, so recovery needs no port rebind or restart;
+        clearing the degraded provider last restores normal routing atomically with the new dependencies.
+        """
+        self._drain = drain
+        self._web_adapter = web_adapter
+        self._task_router = task_router
+        self._worker_pool = worker_pool
+        self._manager = manager
+        self._supervisor = supervisor
+        self._broadcaster = broadcaster or Broadcaster()
+        self._self_checks = self_checks or []
+        self._claude_bin = claude_bin
+        self._scheduler = scheduler
+        self._manager_ops = manager_ops
+        self._client_ops = client_ops
+        self._managers = managers
+        self._planner_ops = planner_ops
+        self._task_manager_ops = task_manager_ops
+        self._room_ops = room_ops
+        self._ops_config = ops_config
+        self._channels = channels
+        self._startup_steps = startup_steps
+        if self.listening:
+            # The degraded start registered the status checks before any channel existed, so the Lark catch-up
+            # windows a recovery's channels report (dropped ones are a Needs-you item) are registered here.
+            attention.use_status_checks(self._checks_now, owner=self._checks_now,
+                                        catchup=getattr(channels, "catchup_checks", None))
+        self._degraded = None
 
     async def start(self) -> None:
+        # A degraded start already opened this listener and ran the preparation below; recovery reuses the same
+        # server, so a second start is a no-op rather than binding the port twice.
+        if self.listening:
+            return
         from .. import components
 
         # Snapshot the loaded installation once, before accepting requests.
@@ -614,6 +672,11 @@ class AgentHTTPServer:
                 writer.close()
                 return
 
+            # While the database is unreachable only liveness and the file-based dashboard paths work;
+            # every database-backed API is refused with one typed 503 before token validation (which needs the database).
+            if await self._handle_degraded(method, path, writer):
+                return
+
             if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers, local=local):
                 credential = operator_auth.presented(headers, port=self._port)
                 reason = operator_auth.WRONG if credential else operator_auth.REFUSAL
@@ -764,6 +827,28 @@ class AgentHTTPServer:
                 pass
             finally:
                 self._handlers.pop(connection_task, None)
+
+    async def _handle_degraded(self, method: str, path: str, writer: asyncio.StreamWriter) -> bool:
+        """Answer what still works without the database. True when this connection has its response already.
+
+        The liveness route stays open without a credential (nothing it returns is private, and probes carry no
+        database-backed session); sign-in and the dashboard pages are file-based and keep flowing through the
+        normal path; every other API gets the same typed 503 instead of reaching a database-backed operation.
+        """
+        if self._degraded is None:
+            return False
+        if method == "POST" and path == DEGRADED_HEALTH_PATH:
+            writer.write(_json_response(HTTP_200, self._degraded.health_body(), headers=V1_HEADERS))
+            await writer.drain()
+            return True
+        if path.startswith("/api/") and path != operator_auth.SIGN_IN_LINK_PATH:
+            status, answer = api_v1.error(
+                ErrorCode.UNAVAILABLE, f"Looper is degraded: {DEGRADED_HINT}",
+                details={"reason": DEGRADED_REASON})
+            writer.write(_json_response(status, answer, headers=V1_HEADERS))
+            await writer.drain()
+            return True
+        return False
 
     async def _client_principal(self, headers: Mapping[str, str], *, local: bool = False) -> api_v1.Principal | None:
         """Who calls ``/api/v1``: the operator, an API client (a local, direct caller with an ``lpc_`` bearer token),
