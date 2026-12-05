@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents import api_v1, config_imports, scheduler_settings
-from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.db import api_clients, config_transfer as db_transfer
 from tests.db_support import DSN, run_db
@@ -15,7 +14,7 @@ from tests.test_api_v1_auth import CLIENT, CLIENT_TOKEN, _bearer, _send, _servin
 from tests.test_config_v3_import_db import v3
 from tests.test_operator_auth import TOKEN
 
-CLIENT_REFUSAL = never_message(Never.CONFIGURATION_IMPORT)  # never an API client's change
+CLIENT_REFUSAL = "operator identity is required"  # the configuration is the operator's alone
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 OTHER = "lpc_" + "d" * 43

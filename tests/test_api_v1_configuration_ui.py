@@ -9,13 +9,10 @@ import pytest
 
 from looper import loopercli
 from looper.agents import api_v1, config_imports, config_transfer
-from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.db import connection
 from tests.test_api_v1_auth import CLIENT_TOKEN, _Writer, _bearer, _send, _send_raw, _serving, clients  # noqa: F401
 from tests.test_operator_auth import TOKEN
-
-CLIENT_REFUSAL = never_message(Never.CONFIGURATION_IMPORT)  # never an API client's change
 
 
 @pytest.mark.parametrize("failure", [None, "before", "after"])
@@ -84,6 +81,31 @@ def test_upload_refusals_are_typed_and_remove_private_files(tmp_path, body, head
     asyncio.run(run())
 
 
+@pytest.mark.usefixtures("clients")
+def test_an_api_clients_configuration_upload_is_refused_before_its_body_is_read(tmp_path):
+    body = b'{"format":"looper-config/v4"}' + b" " * 4000
+
+    async def run():
+        async with _serving(tmp_path) as server:
+            server._client_ops = ClientOps(SimpleNamespace())
+            reader = asyncio.StreamReader()
+            reader.feed_data((f"POST /api/v1/config/import_upload HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                              f"Authorization: Bearer {CLIENT_TOKEN}\r\nContent-Type: application/json\r\n"
+                              f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+            reader.feed_eof()
+            writer = _Writer("127.0.0.1")
+            await server._handle_connection(reader, writer)
+            head, _, payload = writer.data.partition(b"\r\n\r\n")
+            answer = json.loads(payload)
+            # Collected here and asserted in the test body: the refusal itself must not depend on reading it.
+            unread = len(reader._buffer)
+            assert int(head.split()[1]) == 403 and answer["error"] == {
+                "code": "forbidden", "message": "operator identity is required"}, answer
+            assert unread == len(body), "the client's upload body was read"
+            assert not list((tmp_path / config_imports.DIRNAME).glob("*.json"))
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("action", "flags", "body"), [
     ("import-upload", ["--format", "looper-config/v4", "--catalog", '[{"name":"portable"}]'],
      {"format": "looper-config/v4", "catalog": [{"name": "portable"}]}),
@@ -112,7 +134,6 @@ def test_cli_cancels_its_uploaded_import_over_http(tmp_path, monkeypatch, capsys
     async def run():
         async with _serving(tmp_path, listen=True) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            url = f"http://127.0.0.1:{server._port}"
             client = tmp_path / "client.json"
             loopercli.write_client(client, f"http://127.0.0.1:{server._port}", CLIENT_TOKEN)
             token_file = tmp_path / "operator-token"

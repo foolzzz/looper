@@ -12,13 +12,10 @@ import pytest
 
 from looper.agents import api_v1, config_imports, config_transfer
 from looper.agents.ops import OpError
-from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.agents.v1_domains.configuration import CONFIG_DOCUMENT
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_auth import CLIENT_TOKEN, TOKEN, _bearer, _send, _serving, clients  # noqa: F401
-
-CLIENT_REFUSAL = never_message(Never.CONFIGURATION_IMPORT)  # never an API client's change
 
 
 BOT = {"channel_id": "channel-telegram-2", "channel_type": "telegram", "manager_id": "manager",

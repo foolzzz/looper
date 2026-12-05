@@ -39,14 +39,6 @@ def test_config_round_trip_matches_dashboard_and_refuses_client_imports(
             status, _, uploaded = await request("/api/v1/config/import_upload", document)
             assert status == 200
             uploaded = uploaded["result"]
-            # A client's staging and applying are refused before the document is looked at.
-            for path, body in (("import_upload", document), ("import_preview", {"document": document}),
-                               ("import_apply", {"import_id": uploaded["import_id"]})):
-                status, _, refused = await request(f"/api/v1/config/{path}", body, client=True)
-                assert status == 403 and refused["error"] == {
-                    "code": "forbidden", "message": never_message(Never.CONFIGURATION_IMPORT)}, refused
-                assert "confirmation_id" not in refused
-            assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Portable'") == 0
             status, _, preview = await request("/api/v1/config/import_preview", {"document": document})
             assert status == 200 and preview["result"]["plan"] == uploaded["plan"]
             assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Portable'") == 0

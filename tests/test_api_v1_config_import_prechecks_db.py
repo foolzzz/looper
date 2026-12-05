@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents import config_imports, config_transfer, scheduler_settings
-from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.ops.clients import ClientOps
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients  # noqa: F401
@@ -24,8 +23,8 @@ def isolated_scheduler(monkeypatch):
         monkeypatch.setattr(scheduler_settings, name, getattr(scheduler_settings, name))
 
 
-def _refused(status, answer, never=Never.CONFIGURATION_IMPORT):
-    assert status == 403 and answer["error"] == {"code": "forbidden", "message": never_message(never)}, answer
+def _refused(status, answer):  # configuration export and import are operator-only operations
+    assert status == 403 and answer["error"] == {"code": "forbidden", "message": "operator identity is required"}, answer
     assert "confirmation_id" not in answer
 
 
@@ -151,7 +150,7 @@ def test_default_manager_export_preview_apply_round_trip(tmp_path, monkeypatch, 
             server._client_ops = ClientOps(SimpleNamespace())
             status, exported = await request(server, token, "config/export", {})
             if token == CLIENT_TOKEN:  # never an API client's: it exports with the operator's token only
-                _refused(status, exported, Never.CONFIGURATION_EXPORT)
+                _refused(status, exported)
                 status, exported = await request(server, TOKEN, "config/export", {})
             assert status == 200, exported
             document = exported["result"]["document"]

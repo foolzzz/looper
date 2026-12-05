@@ -416,6 +416,50 @@ def test_a_client_session_writes_only_its_own_tasks_and_nothing_off_its_allowlis
     _run(test, mode, tmp_path)
 
 
+def test_a_scenario_managers_client_session_is_judged_by_the_client_policy_too(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The client session of a scenario Manager is a CLIENT-kind session: a write on a task that is not the client's
+    own is refused there before it is validated, asked or registered, as in the default Manager's."""
+    from types import SimpleNamespace
+
+    from looper.agents.ops import client_policy
+    from looper.db import projects, task_changes, tasks
+    from tests.test_scenario_session_routing_db import MANAGER, _scenario
+
+    async def body(pool: Any) -> None:
+        rig = await _scenario(pool, tmp_path, "per_chat")
+        await rig.start()
+        try:
+            project = await projects.create_project(name="calc", work_dir="/w", pool=pool)
+            for task_id, client_id in (("task-own", "client-a"), ("task-other", "client-b"), ("task-operator", None)):
+                await tasks.create_task(task_id=task_id, requirement="build calc", project_id=project["id"],
+                                        work_dir="/w", status="running", client_id=client_id, pool=pool)
+            ops = ManagerOps(Platform(bus=None, task_router=SimpleNamespace(has_planner=lambda task_id: False),
+                                      manager=rig.manager), url="http://127.0.0.1:9/", token="synthetic-token")
+            ops._working_at = ops._clock()
+            rig.manager.ops = ops
+            scope = await ops.current_scope()
+            assert scope.manager_id == MANAGER and "looper_task_instruct" in scope.tools  # a scenario Manager's scope
+            key = _key("client-a")
+            assert session_routing.parse_key_text(key).kind is session_routing.SessionKind.CLIENT
+            answers = [(task_id, await ops.call("looper_task_instruct", {"task_id": task_id, "text": "also do this"},
+                                                 session_key=key))
+                       for task_id in ("task-other", "task-operator", "no-such-task")]
+            for task_id, answer in answers:
+                assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", (task_id, answer)
+                assert answer["error"]["message"] == client_policy.MESSAGE, (task_id, answer)
+            assert not ops._pending
+            for task_id in ("task-other", "task-operator"):
+                assert await task_changes.supplements(task_id, limit=10, pool=pool) == []
+            # Positive control: the policy lets the client's own task through (it is not the allowlist refusing above).
+            assert await ops._client_policy("looper_task_instruct", {"task_id": "task-own", "text": "x"},
+                                            "client-a") is None
+        finally:
+            await rig.close()
+
+    run_db(body, monkeypatch, timeout=90)
+
+
 def test_the_operators_session_list_does_not_show_client_sessions(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
     async def test(rig: _Rig, pool: Any) -> None:
         await _thread(pool, "thread-a", "client-a")
