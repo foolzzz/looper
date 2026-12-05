@@ -570,6 +570,28 @@ def _compatible(use: ModelUse, catalog: Sequence[tuple[str, str, AgentProfile | 
     return rows
 
 
+# A role's max_turns below this, on a runtime that limits model requests with it, is flagged: it was likely set as a
+# Claude Code turn limit and now stops a DSH, Pi or API turn after that few model requests.
+SMALL_MAX_TURNS = 100
+_REQUEST_LIMITED_ROLES = frozenset({AgentType.MANAGER, AgentType.PLANNER, AgentType.WORKER, AgentType.REVIEWER})
+
+
+def request_limit_notes(use: ModelUse, settings: AgentSettings | None, max_turns: int | None) -> list[str]:
+    """What an operator should know about the role's ``max_turns`` on this use's runtime: a small value is also its
+    per-turn model-request limit on a runtime that applies it (``turn_request_cap``). Empty otherwise."""
+    if (settings is None or not max_turns or not 0 < max_turns < SMALL_MAX_TURNS or use.follows is not None
+            or use.role not in _REQUEST_LIMITED_ROLES):
+        return []
+    from .runtimes import ADAPTERS
+
+    adapter = ADAPTERS.get(settings.profile.runtime.type)
+    if adapter is None or not adapter.caps_turn_requests:
+        return []
+    return [f"max_turns is {max_turns} for the {use.role.value} role: on {adapter.label} it limits the model "
+            f"requests of one turn (or one-shot run) to {max_turns}, and a turn that reaches it stops. Raise it, or "
+            "set 0 for the default of 10000."]
+
+
 def _fallback_view(use: ModelUse, settings: Mapping[AgentType, AgentSettings],
                    catalog: Sequence[tuple[str, str, AgentProfile | None]]) -> dict[str, Any] | None:
     """The fallback chain a launch of ``use`` walks, or None for a use whose launch has no fallback.
@@ -589,7 +611,7 @@ def _fallback_view(use: ModelUse, settings: Mapping[AgentType, AgentSettings],
 def assemble_use(
     use: ModelUse, settings: Mapping[AgentType, AgentSettings],
     catalog: Sequence[tuple[str, str, AgentProfile | None]], overrides: Sequence[StoredOverride],
-    *, present: frozenset[str] | None = None,
+    *, present: frozenset[str] | None = None, max_turns: Mapping[AgentType, int] | None = None,
 ) -> dict[str, Any]:
     """One use as ``model_uses.list`` returns it, from settings already loaded.
 
@@ -631,6 +653,7 @@ def assemble_use(
         "profile": profile,
         "layer": layer,
         "problem": problem,
+        "notes": request_limit_notes(use, settings.get(use.role), (max_turns or {}).get(use.role)),
         "fallback": _fallback_view(use, settings, catalog),
         "compatible_profiles": _compatible(use, catalog, present=present),
         "overrides": count_overrides(counted_roles(use), overrides),
@@ -705,7 +728,20 @@ async def list_uses() -> dict[str, Any]:
     catalog = await _catalog()
     overrides = await _stored_overrides()
     present = await db.api_keys_set()
+    max_turns = await _stored_max_turns()
     from . import fallback_policy
 
-    return {"uses": [assemble_use(use, loaded, catalog, overrides, present=present) for use in REGISTRY],
+    return {"uses": [assemble_use(use, loaded, catalog, overrides, present=present, max_turns=max_turns)
+                     for use in REGISTRY],
             "cross_runtime_fallback": (await fallback_policy.load()).value}
+
+
+async def _stored_max_turns() -> dict[AgentType, int]:
+    """Each limited role's stored ``max_turns`` (0: not set); empty when the roles cannot be read."""
+    from ..db import role_configs
+
+    try:
+        return {AgentType(row["role"]): int(row["max_turns"] or 0) for row in await role_configs.list_configs()
+                if row["role"] in {role.value for role in _REQUEST_LIMITED_ROLES}}
+    except Exception:
+        return {}

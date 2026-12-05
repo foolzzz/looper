@@ -156,6 +156,44 @@ def test_a_client_creates_a_task_only_from_its_own_input_in_an_existing_project(
     run_db(run, monkeypatch, timeout=60)
 
 
+def test_a_clients_task_create_accepts_start_false_and_leaves_the_task_ready(tmp_path, monkeypatch):
+    async def run(pool):
+        async with _api(tmp_path, pool) as (call, client_id):
+            await _seed(pool, client_id, tmp_path)
+            existing = await pool.fetchval("SELECT count(*) FROM tasks")
+            # start=false is the default for a client-created task: accepted as a no-op, created and not started
+            status, answer = await call("task_create", {"requirement": "r", "title": "t", "project": "Example",
+                                                        "start": False}, client=True)
+            assert status == 200 and answer["status"] == "ok" and answer["result"]["status"] == "ready", answer
+            ready_with_false = answer["result"]["task_id"]
+            # omitting start behaves identically
+            status, answer = await call("task_create", {"requirement": "r2", "title": "t2", "project": "Example"},
+                                        client=True)
+            assert status == 200 and answer["result"]["status"] == "ready", answer
+            ready_without = answer["result"]["task_id"]
+            rows = await pool.fetch("SELECT id, status, client_id FROM tasks WHERE id = ANY($1)",
+                                    [ready_with_false, ready_without])
+            assert {row["status"] for row in rows} == {tasks.READY}  # persisted ready, never started
+            assert {row["client_id"] for row in rows} == {client_id}
+            # start=true keeps its current behaviour for a client: refused before anything is created
+            _refused(*await call("task_create", {"requirement": "r3", "title": "t3", "project": "Example",
+                                                 "start": True}, client=True))
+            # only the typed boolean False is a no-op
+            _refused(*await call("task_create", {"requirement": "r4", "title": "t4", "project": "Example",
+                                                 "start": "false"}, client=True))
+            # the no-op does not carry an unrelated field through
+            _refused(*await call("task_create", {"requirement": "r5", "title": "t5", "project": "Example",
+                                                 "start": False, "work_dir": str(tmp_path)}, client=True))
+            assert await pool.fetchval("SELECT count(*) FROM tasks") == existing + 2
+            # the operator is unaffected: creating and starting in one call is not the policy's refusal
+            status, answer = await call("task_create", {"requirement": "r6", "title": "t6", "project": "Example",
+                                                        "start": True})
+            assert not (status == 403 and answer.get("error", {}).get("message") == MESSAGE), answer
+            assert status == 200 and answer["result"]["status"] == "started", answer
+
+    run_db(run, monkeypatch, timeout=60)
+
+
 # A sample of each refused class, with the operator's identical request: (operation, body, the refusal).
 REFUSED_SAMPLES = [
     ("project_admin.update", lambda project: {"project_id": project["id"], "fields": {"description": "d"}}, None),

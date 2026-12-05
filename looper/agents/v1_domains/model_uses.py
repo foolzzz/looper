@@ -94,6 +94,7 @@ _USE = _object({
     "profile": _PROFILE_OR_NULL,
     "layer": _GLOBAL_LAYER,
     "problem": _PROBLEM,
+    "notes": _array(_STR),
     "fallback": _FALLBACK,
     "compatible_profiles": _array(_COMPATIBLE),
     "overrides": _OVERRIDES,
@@ -178,6 +179,7 @@ async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "model_uses.set":
         await refuse_client_selection(principal, operation.operation_id, profile_id=arguments["profile_id"])
         return await set_use(arguments["use_id"], arguments["profile_id"], principal=principal.key,
+                             operator=principal.kind == "operator",
                              acknowledge=arguments.get("acknowledge_invalidation", False))
-    return await clear_use(arguments["use_id"], principal=principal.key,
+    return await clear_use(arguments["use_id"], principal=principal.key, operator=principal.kind == "operator",
                            acknowledge=arguments.get("acknowledge_invalidation", False))

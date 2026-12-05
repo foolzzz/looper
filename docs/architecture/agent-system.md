@@ -1108,14 +1108,13 @@ layer, set through Settings → Roles, as a profile layer only (`agent_settings.
 and read back from `agent_settings.get` and `model_uses.list`. A task profile override
 still takes precedence and does not rewrite that role layer. The role never inherits
 the owning Manager's profile or the shared default's profile. Saving a profile whose
-runtime is not Claude Code is refused at save time: `agent_settings.update_role`
+runtime cannot host the task Manager (every runtime but Claude Code and the DSH runner path) is refused at save time: `agent_settings.update_role`
 answers `invalid` with `details.reason` `not_claude_code`; `model_uses.set` keeps
 `details.reason` `incompatible_profile` and lists `not_claude_code` in `details.reasons`.
-Other runtimes are refused rather than substituted. DSH does not name the task Manager
-among the roles it can run. It has no role configuration row that its launch reads, so `roles.*` (Enabled, prompt, turns, timeout) does not take it. The Manager settings tool's role list is unchanged.
+Other runtimes are refused rather than substituted, with a text that names `[runtimes] dsh = "runner"` as the way to host the task Manager on DSH. The role has no configuration row that the DSH launch reads, so `roles.*` (Enabled, prompt, turns, timeout) does not take it. The Manager settings tool's role list is unchanged.
 
 Which runtime may run the task Manager is decided from what the runtime adapter declares, not from its name
-(`task_manager_runtime.problem`): `task_manager_launch` (Looper can start the session on it; Claude Code only) and
+(`task_manager_runtime.problem`): `task_manager_launch` (Looper can start the session on it; Claude Code and the DSH runner path) and
 `shell_sandbox` (its shell can run in an OS sandbox Looper configures and reads back; Claude Code only). The
 operator-only setting `task_manager_direct_sandbox` (`task_manager_direct_sandbox.get/update`; `required` or
 `not_required`; not stored means `not_required`; action level `machine`) decides whether a runtime without a shell
@@ -1134,10 +1133,26 @@ answering the notice in `task_manager_warnings`. A launch refused for the settin
 `task_manager_launch_refusals_total`, and a task's refused profile switch records the same reason in its
 conversation event. The setting never changes Claude Code's launch: its command line, settings and prompt are identical under
 both values, and `model_uses.list` shows the sandbox requirement only while the setting is `required`. A stored value
-the code does not know, or a failed read, counts as `required`. No runtime other than Claude Code declares
-`task_manager_launch` yet, so an install's task Manager runs as before. The one change an install
-can see: the Manager's tool, an API client or a client's import that moves the task Manager's registered profile onto
-a runtime without a shell sandbox (today any runtime but Claude Code) is refused at save; before, launch refused it.
+the code does not know, or a failed read, counts as `required`. An install that does not set `[runtimes] dsh = "runner"`
+sees no change: the DSH CLI path declares neither `task_manager_launch` nor the result shape, and a profile on it is
+refused for the task Manager as before. On the runner path the DSH runtime declares the launch and no shell sandbox, so
+the rules above apply to it as to any runtime without a sandbox.
+
+**The task Manager on the DSH runner.** A direct session is a resident runner session with the role `task_manager`.
+Its built-in tools are `read`, `glob`, `grep`, `write`, `edit` and `bash`, plus the task tools `task_status` and
+`task_requirement_set` served in-process under the task's own token; a background session has the read tools and
+`task_status` only. The file tools' roots are the task directory alone (no knowledge or linked directory is added), and
+a path resolved outside them is refused. `bash` is not sandboxed: it runs as the user in the operator's checkout, with
+their files, network and local ports. That is a residual risk the notice and the `required` setting exist for, and the
+brief says so. The runner loads no MCP server (a configuration with one is refused), the project's instruction files
+reach the prompt only as the fenced section of the brief, and the direct session's process environment drops the same
+variables as a Claude Code direct session (the SSH agent socket, proxies, and the variables its Agent Profile adds that
+the runtime does not need). Looper refuses to launch while the outbound review is on (the runner has no tool hook) and a
+direct session while `tasks.conversations.manager_mcp` names servers (`mcp_unsupported_on_runtime`). It verifies the runner's
+startup report (the exact tool names and roots) before the first turn and the tool names the runner admits for each
+prompt when the runner accepts it; a mismatch, or an acceptance that names no tools, cancels the turn before any of its
+events is delivered, stops the session and refuses with `runner_setup_mismatch`. That per-turn decision is made at the
+acceptance, as early as the host can know; the runner's own tool guard remains the enforcement.
 
 Direct launches append the fixed task instructions and a bounded, fenced brief.
 They run inside Claude Code's Bash sandbox with the fixed configuration described below, keep the
@@ -1697,6 +1712,10 @@ directly. It is not an isolation boundary.
   plans it anew, deleting its steps, its plan, its Planner's session and its
   step worktrees and branches first; `at_cap` continues a task that failed at
   its spend cap once the cap is raised (`POST /api/tasks/:id/continue`). A
+  task its Planner stopped at the model-request limit (`stopped`, `fail_kind`
+  `planner_request_cap`, below) is continued by the same `continue`: the
+  router hands the kind to the Planner, which continues planning in its kept
+  session instead of planning anew. A
   ready task started this way is simply planned. A new Planner drops whatever
   an earlier Planner of the task left unread on the bus (a stop's cancel that
   came during its turn would otherwise end it at once)
@@ -2939,7 +2958,7 @@ Manager tools.
   is among them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and
   the processor). DSH declares every shape, so every role whose launch has no
   tool is served; a stored DSH runtime without `no_tools` is still refused. The
-  roles it served before keep working, except the task Manager: it needs a Claude Code sandbox, so DSH does not declare its result shape and a DSH profile is refused for it. The processor runs on DSH only when a DSH profile is chosen for it
+  roles it served before keep working, except the task Manager, which only the runner path serves (see "The task Manager on the DSH runner"); on the CLI path DSH does not declare its result shape and a DSH profile is refused for it. The processor runs on DSH only when a DSH profile is chosen for it
   (its role layer, its role in a project, or its schedule): a DSH profile it
   merely inherits from the shared or the project default is refused with the
   runtime's earlier reason (`agent_settings._inherited_processor_problem`),
@@ -3139,7 +3158,11 @@ Manager tools.
   cleanup phases, with a command hash rather than command text. These changes
   affect only operators who select the opt-in DSH runtime; dashboard, channels
   and CLI continue to show the paired tool result through their existing paths.
-  An unset run request limit becomes 1,000 requests.
+  A run's request limit is its role's `max_turns` when set, else 10,000 requests; a resident session's
+  turn has the same limit, read when the turn starts. A [PLAN] turn that ends at it is continued up to
+  three times in the same session; if the planning is still at the limit, the Planner stops the task
+  (`stopped`, `fail_kind` `planner_request_cap`, one progress notice) instead of failing it, and a
+  restart (`continue`) continues the planning with new continuations.
   Spend and request caps are checked before every model request, including
   compaction, with no provider retry. Per-request token buckets use the saved
   model's effective prices (`cost_source=provider_price`); these reservations
@@ -7710,7 +7733,11 @@ them. Each entry has one of four classes, its reason and, where it applies, the 
 `ALLOW_OWN` — creating a task in an existing project with a requirement and a title only (a directory, Agent
 Profiles, a workflow, task configuration, a new project or any project field are refused), and a supplement, start,
 stop, restart, start over or cancel, and a user gate's reply or end, each only for a task whose `client_id` is exactly
-the caller's (a task without one, older or the operator's, is not); `ALLOW` — its own conversation (`chat/send`),
+the caller's (a task without one, older or the operator's, is not). A task creation may also carry `start` with the
+typed boolean `false`: a client's task is created ready and can never be started in the creation call, so `start:
+false` is normalized away as a no-op, exactly like not sending the field; `start: true` (only an operator's own
+direct turn creates and starts in one call) and any non-boolean `start` value stay refused, as does every other
+field not listed above; `ALLOW` — its own conversation (`chat/send`),
 its confirmation (`/api/v1/confirm`, which runs only a call the policy let through), `runtimes.probe` and
 `schedule_admin.reset_planner_session` with its schedule id only; `AWAIT_REQUEST` — the operator's change, refused
 today, which the request-and-confirm flow for clients derives from this table (`client_policy.requestable`);
@@ -10813,7 +10840,10 @@ deleted.
 
 ## Data Persistence
 
-PostgreSQL is a hard startup dependency. All data paths:
+PostgreSQL backs every data path. It is still the first startup check, but a
+server whose database cannot be reached no longer exits: `looper serve` stays
+up in a typed degraded state (`looper/agents/degraded.py`) and finishes the
+normal startup once the database answers. All data paths:
 
 | Table | Purpose |
 |---|---|
@@ -11146,6 +11176,41 @@ every file that user can read: the ops file, the operator token, a `.env`,
 the service unit. Isolating that needs a separate OS user or a sandbox, which
 is not done.
 
+### Degraded start with an unreachable database
+
+When the startup database check fails, `looper serve` does not exit and need
+no service-manager restart loop: it opens its HTTP listener at once in a
+typed degraded state and retries the database with exponential backoff
+(1 s, 2 s, 4 s, … capped at 60 s). The wait is interruptible, so a shutdown
+signal during the outage still stops the process promptly. Once a retry
+connects, the same startup steps run in the same order on the already
+listening server — the database pool, schema, lease, agents and channels —
+and the degraded routing is cleared without a port rebind or process
+restart. No lease is acquired and no connection pool is opened while the
+database is unreachable.
+
+While degraded, only file-based and liveness paths work:
+
+- `POST /api/v1/system/health` answers without a credential with the typed
+  body `{"state": "degraded", "reason": "database_unreachable", "since",
+  "attempts", "last_error_class"}` — no URL, host or credential. Every other
+  `/api/` path answers a typed 503 `unavailable` carrying the same reason;
+  the sign-in route and the static dashboard pages keep working, and the
+  dashboard shows a banner it polls from that health body.
+- `looper service status` and `loopercli system health` print the degraded
+  state, how long it has lasted, the retry count and the hint
+  "the database is not reachable — is its container or server running?".
+  Both keep a non-zero exit code while degraded: the process answers, but
+  the service is not healthy.
+- The service log gets one WARNING on each state change (`degraded:
+  database unreachable since …`, and `recovered after …`), plus at most one
+  summary line every ten minutes while retries continue — never one line per
+  retry.
+
+Recovery needs no Looper action: start the database (for example its
+container or server). The retry loop then finishes the startup itself; the
+banner clears on the dashboard's next health poll.
+
 ## Web Dashboard
 
 The Work page is called 工作台 in the Chinese UI, with the bilingual sidebar label
@@ -11169,7 +11234,11 @@ Single-page React app served from `web/dist/` via the built-in HTTP server
 (`looper/agents/http_server.py`). Default port: 8767. An installed wheel has no
 `web/`; it serves the copy staged into the package (`looper/web/dashboard`,
 built by `scripts/stage-dashboard.sh` at release time), and it carries
-`looper/db/schema.sql` the same way.
+`looper/db/schema.sql` the same way. The page still loads during a degraded
+start: a banner polls the unauthenticated health route and shows the
+database outage, the retry count and the recovery hint, clearing itself once
+the server finishes starting (see
+[Degraded start with an unreachable database](#degraded-start-with-an-unreachable-database)).
 
 ### Pages
 
@@ -11423,6 +11492,11 @@ from Settings → API clients, accepted only from a loopback peer with a loopbac
 and a client token is refused on every other `/api/` path; all other
 `/api/` paths, including unknown paths and `OPTIONS`, answer only the operator.
 Only dashboard `OPTIONS` requests return 204 without authentication.
+The one unauthenticated exception is a degraded start: while the database is
+unreachable, `POST /api/v1/system/health` answers with the typed degraded
+body (it carries no private data) and every other `/api/` path gets a typed
+503 `unavailable` with reason `database_unreachable`, before the normal
+credential checks; see [Degraded start with an unreachable database](#degraded-start-with-an-unreachable-database).
 At startup it creates a missing runtime root with mode 0700 and checks that
 the directory is owned by the current user and not writable by group or others
 (an existing 0755 directory is allowed; `looper service install` creates the
@@ -11854,7 +11928,9 @@ the token only to that URL and never follows a redirect.
 - **Commands.** Each operation of `/api/v1/openapi.json` becomes a command at run time, so a new operation needs no
   command-line code; `loopercli --help` lists them. Hand-written are `login`, `confirm`, `chat`, `wait` and `skill`, and
   the aliases `create`, `list`, `status`, `pipeline`, `start`, `stop` and `delete` for the common task operations; stage 2a adds
-  `auth set-password` / `clear-password`, `doctor` and `config export` / `import`. Generated client-management
+  `auth set-password` / `clear-password`, `doctor`, `system health` and `config export` / `import`. `system health`
+  reads the liveness route directly without the OpenAPI document, so it still works while a degraded start answers
+  only liveness: it prints the degraded state, duration, retry count and the database hint, and exits non-zero. Generated client-management
   commands are `loopercli clients list`, `loopercli clients create --name NAME` and
   `loopercli clients revoke --client-id ID`. They require operator authentication via `--url URL` and
   `--operator-token-file PATH` (default stdin), never save that token, and create prints the new client token once.
@@ -11959,7 +12035,9 @@ Agent behavior is configured via the `role_configs` table (Settings → Roles); 
 and so are the [concurrency limits](#concurrency-limits):
 
 - **system_prompt**: The role prompt: what this kind of agent is responsible for
-- **max_turns**: Maximum conversation turns (0 = unlimited)
+- **max_turns**: On Claude Code, the agent turns of one run (`--max-turns`; 0 = unlimited). On the DSH,
+  Pi and API runtimes, the model requests of one turn or one-shot run (0 = the default 10,000; at most
+  100,000)
 - **timeout_seconds**: Execution timeout. For workers it limits one Claude
   run's total time (default 86400, 0 = no limit). Workers read
   `timeout_seconds` and `max_turns` for every run, so an edit applies to the

@@ -425,6 +425,51 @@ def test_draining_an_empty_queue_does_not_yield_the_event_loop(tmp_path: Path) -
     _run(run())
 
 
+def test_wait_for_delivered_returns_after_every_queued_mark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The barrier a strict ``undelivered`` read awaits: a fire-and-forget stop mark and a handled message's mark
+    are both on disk (and in memory) when it returns, even while each write is held on the pool in turn."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        first, second = _user(), _user()
+        bus.journal.append(first)
+        bus.journal.append(second)
+        entered = threading.Event()
+        release = threading.Event()
+        real_many = MessageJournal.mark_delivered_many
+        real_one = MessageJournal.mark_delivered
+
+        def held_many(self: MessageJournal, ids: Any) -> None:
+            entered.set()
+            release.wait(5)
+            real_many(self, ids)
+
+        def held_one(self: MessageJournal, message_id: str) -> None:
+            release.wait(5)
+            real_one(self, message_id)
+
+        monkey = pytest.MonkeyPatch()
+        monkey.setattr(MessageJournal, "mark_delivered_many", held_many)
+        monkey.setattr(MessageJournal, "mark_delivered", held_one)
+        try:
+            bus.settle_soon([first.message_id])  # stop path: not awaited
+            handled = asyncio.ensure_future(bus.settle_handled(second))
+            await asyncio.to_thread(entered.wait, 5)
+            assert [e.message_id for e in bus.journal.undelivered()] == [second.message_id]  # in-memory note only
+            barrier = asyncio.ensure_future(bus.wait_for_delivered())
+            await asyncio.sleep(0.2)
+            assert not barrier.done()  # the held writes have not run yet
+            release.set()
+            await barrier
+            await handled
+        finally:
+            monkey.undo()
+        assert [e.message_id for e in bus.journal.undelivered()] == []
+        assert _delivered_lines(tmp_path) == [first.message_id, second.message_id]
+        await bus.shutdown()
+
+    _run(run())
+
+
 def test_a_queued_mark_lands_on_disk_before_shutdown_returns(tmp_path: Path) -> None:
     """Read back with a fresh journal (a restart without compaction): the mark is on disk, and shutdown waited for a
     write that was held on the pool."""

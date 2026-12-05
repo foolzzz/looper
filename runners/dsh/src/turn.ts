@@ -47,7 +47,7 @@ export function prompt(params: Record<string, any>): object {
   // Start after the acceptance frame; controls can cancel an input still in the inbox.
   record.agent.followup(message);
   setImmediate(() => { void run(record, turn); });
-  return { session_id: record.id, trace_id: turn.trace, accepted: true };
+  return { session_id: record.id, trace_id: turn.trace, accepted: true, tools: [...record.allowed].sort() };
 }
 export function steer(params: Record<string, unknown>): object {
   const record = getSession(params), turn = record.turn;

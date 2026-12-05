@@ -199,13 +199,13 @@ def test_required_refuses_a_sandboxless_runtime_at_every_entry(monkeypatch, sand
         _set(monkeypatch, "required")
         # 1 role layer
         with pytest.raises(agent_settings.SettingsError) as caught:
-            await agent_settings.update_role("task_manager", {"profile_id": codex})
+            await agent_settings.update_role("task_manager", {"profile_id": codex}, operator=True)
         assert caught.value.details == {"reason": REASON, "setting": "task_manager_direct_sandbox"}
         assert await pool.fetchval(
             "SELECT count(*) FROM agent_setting_layers WHERE scope = 'role' AND role = 'task_manager'") == 0
         # 2 model uses
         with pytest.raises(OpError) as refused:
-            await model_use_settings.set_use("task_manager", codex)
+            await model_use_settings.set_use("task_manager", codex, operator=True)
         assert refused.value.details["reason"] == "incompatible_profile"
         assert REASON in refused.value.details["reasons"]
         # 3 the task's own profile
@@ -229,7 +229,7 @@ def test_clearing_a_choice_falls_back_to_a_role_default_the_setting_now_refuses(
     async def check(pool) -> None:
         codex = await _codex_profile(pool)
         task_id = await _task(pool)
-        saved = await agent_settings.update_role("task_manager", {"profile_id": codex})
+        saved = await agent_settings.update_role("task_manager", {"profile_id": codex}, operator=True)
         # the save carries the factual notice
         assert [item["reason"] for item in saved["warnings"]] == [task_manager_runtime.NO_SANDBOX_NOTICE_REASON]
         await settings.validate_task_manager_profile(None)  # not_required: the role default runs
@@ -247,14 +247,14 @@ def test_clearing_a_choice_falls_back_to_a_role_default_the_setting_now_refuses(
 def test_not_required_allows_the_sandboxless_runtime_with_a_notice_at_save_and_in_the_view(monkeypatch, sandboxless_host):
     async def check(pool) -> None:
         codex = await _codex_profile(pool)
-        result = await model_use_settings.set_use("task_manager", codex)
+        result = await model_use_settings.set_use("task_manager", codex, operator=True)
         assert result["status"] == "applied"
         assert [item["reason"] for item in result["warnings"]] == [task_manager_runtime.NO_SANDBOX_NOTICE_REASON]
         row = result["use"]
         assert [item["reason"] for item in row["warnings"]] == [task_manager_runtime.NO_SANDBOX_NOTICE_REASON]
         assert row["requires"] == [] and row["problem"] is None
         # a Claude Code profile carries no notice
-        again = await model_use_settings.set_use("task_manager", "agent-claude-code-opus")
+        again = await model_use_settings.set_use("task_manager", "agent-claude-code-opus", operator=True)
         assert "warnings" not in again and "warnings" not in again["use"]
 
     run_db(check, monkeypatch)
@@ -279,7 +279,7 @@ def test_a_claude_code_profile_is_accepted_under_both_values(monkeypatch, value)
     async def check(pool) -> None:
         _set(monkeypatch, value)
         await settings.validate_task_manager_profile("agent-claude-code-opus")
-        saved = await agent_settings.update_role("task_manager", {"profile_id": "agent-claude-code-opus"})
+        saved = await agent_settings.update_role("task_manager", {"profile_id": "agent-claude-code-opus"}, operator=True)
         assert "warnings" not in saved
 
     run_db(check, monkeypatch)
