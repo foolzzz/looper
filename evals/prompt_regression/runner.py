@@ -553,6 +553,21 @@ def _query_value(database_url: str, sql: str) -> Any:
     return asyncio.run(read())
 
 
+def _own_task(database_url: str, task_id: str, client_id: str) -> None:
+    """Record ``client_id`` as the creator of ``task_id``, as if that client had created it: a client acts only on the
+    tasks it created."""
+    import asyncpg
+
+    async def write() -> None:
+        conn = await asyncpg.connect(database_url, timeout=10, command_timeout=30)
+        try:
+            await conn.execute("UPDATE tasks SET client_id = $1 WHERE id = $2", client_id, task_id)
+        finally:
+            await conn.close()
+
+    asyncio.run(write())
+
+
 def _running_turns(database_url: str) -> int:
     # A dialog's seeded record of a Worker that does not exist never finishes.
     return _query_value(database_url, "SELECT count(*) FROM llm_records WHERE finished_at IS NULL "
@@ -945,6 +960,9 @@ def run_task(
         if task.gate_answers_from_client:
             created = api.post("/api/v1/clients/create", {"name": f"eval-{uuid.uuid4().hex[:8]}"})["result"]
             replier = Api(api.base_url, token=created["token"], timeout=api.timeout)
+            if lesson_database_url is None:
+                raise EvalError("a client's gate answer needs the run's disposable database URL")
+            _own_task(lesson_database_url, task_id, created["client"]["id"])  # a client answers its own task's gate
 
         chat_pending = task.chat is not None
         edit_pending = task.edit_requirement is not None
