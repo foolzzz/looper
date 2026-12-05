@@ -91,6 +91,30 @@ def test_artifact_carries_junit_and_logs() -> None:
     assert "review-*.xml" in upload["with"]["path"] and "review-*.log" in upload["with"]["path"]
 
 
+MEMORY_STAT_LINE = (
+    'echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) '
+    'shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) '
+    'file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) '
+    'max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) '
+    'oom_kill=$(cg_field "$2" memory.events oom_kill)"'
+)
+
+
+def test_the_memory_report_prints_a_memory_stat_breakdown_for_both_cgroups() -> None:
+    step = _step("Report the job's memory use")
+    assert step["if"] == "${{ always() }}"
+    run = step["run"]
+    # One memory.stat line per cgroup: the job's own cgroup and the database container's.
+    assert 'sh -c "$MEM_STAT" sh job /sys/fs/cgroup' in run
+    assert 'docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup' in run
+    assert MEMORY_STAT_LINE in run  # the exact fields, in order, numbers only
+    # Every lookup degrades to n/a, and the container calls are guarded so the step cannot fail the job.
+    assert "value=n/a" in run
+    assert run.count("|| true") >= 2
+    # The breakdown reaches the job summary just like the existing report lines.
+    assert run.count('tee -a "$GITHUB_STEP_SUMMARY"') >= 4
+
+
 def _validator(env: dict[str, str]) -> subprocess.CompletedProcess:
     """Run the validation step's script with the git branch lookup stubbed to succeed or fail."""
     script = _step("Validate the inputs")["run"]
