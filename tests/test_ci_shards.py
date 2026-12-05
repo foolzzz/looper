@@ -484,7 +484,7 @@ def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
-    assert "needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke]" in result
+    assert "needs: [changes, route, agent-system, shard-partition, real-collection-shards, bridge-schema-pg18, provenance, dashboard, wheel-smoke]" in result
     assert "if: always()" in result
     assert "SHARDS_RESULT: ${{ needs.agent-system.result }}" in result
     assert 'test "$SHARDS_RESULT" = success' in result
@@ -514,9 +514,20 @@ def test_partition_tests_run_in_their_own_hosted_job_and_not_on_a_shard() -> Non
     own = jobs["shard-partition"]
     assert own["runs-on"] == "ubuntu-24.04" and own["needs"] == "changes"  # hosted, parallel to the shards
     assert own["if"] == "needs.changes.outputs.docs_only != 'true'"
-    assert any("tests/test_ci_shards.py" in str(step.get("run", "")) for step in own["steps"])
+    partition_run = next(step for step in own["steps"] if "tests/test_ci_shards.py" in str(step.get("run", "")))["run"]
+    # The slow real-collection check is deselected here and runs in its own hosted job.
+    assert '-m "not real_collection"' in partition_run
     assert "shard-partition" in jobs["agent-system-result"]["needs"]  # the required check still covers it
     assert jobs["agent-system-result"]["steps"][0]["env"]["PARTITION_RESULT"] == "${{ needs.shard-partition.result }}"
+    real = jobs["real-collection-shards"]
+    assert real["runs-on"] == "ubuntu-24.04" and real["needs"] == "changes"  # hosted, parallel with the partition job
+    assert real["if"] == "needs.changes.outputs.docs_only != 'true'"
+    real_run = next(step for step in real["steps"]
+                    if step.get("name") == "Check collection-time shards against the post-collection assignment")["run"]
+    assert "test_collection_time_assignment_matches_post_collection_on_real_tree" in real_run
+    assert "real-collection-shards" in jobs["agent-system-result"]["needs"]
+    assert (jobs["agent-system-result"]["steps"][0]["env"]["REAL_COLLECTION_RESULT"]
+            == "${{ needs.real-collection-shards.result }}")
 
 
 def test_shard_hang_names_itself_and_is_interrupted_before_the_job_limit() -> None:
@@ -1162,6 +1173,7 @@ def _post_collection_node_shards(baseline: list[str], total: int) -> dict[str, i
     return node_shard
 
 
+@pytest.mark.real_collection
 @pytest.mark.parametrize("total", [4, 8])  # pool runs split by 4, hosted runs by 8
 def test_collection_time_assignment_matches_post_collection_on_real_tree(
     tmp_path: Path, total: int,

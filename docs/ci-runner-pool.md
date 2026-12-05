@@ -65,7 +65,9 @@ not an access boundary (see "Who can run code on the pool").
 - The CI-shard tests (`tests/test_ci_shards.py`) collect the whole suite several times, about 11 minutes together.
   On a shard they were the critical path (the shard holding them ran about 19 minutes against 13 to 15 for the
   others). The shards now run with `--ignore=tests/test_ci_shards.py` and a hosted job, `Shard partition tests`, runs
-  that file in parallel with them; it is part of the required check "Agent system tests".
+  that file in parallel with them; it is part of the required check "Agent system tests". The real-tree shard check
+  (`real_collection` marker) alone drives 14 full collect-only subprocesses, so that job deselects it and a second
+  hosted job, `Real collection shard check`, runs just that test; both jobs are inputs of the required check.
 - The pool counts as unhealthy, and the whole run goes hosted, when a `phy-looper` job created in the last 30 minutes
   waited more than 5 minutes to start or hit its 35-minute timeout, or when the count query fails. GitHub reports a
   timed-out job as `cancelled`, so a cancelled pool job counts only when it ran for nearly the whole timeout; a shard
