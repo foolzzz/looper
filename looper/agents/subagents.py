@@ -322,11 +322,11 @@ class SpawnService:
                         from ..db import activity
                         await activity.insert_activity(task_id=row["task_id"], worker=child.agent_id,
                             kind="subagent_wait", category=activity.ActivityCategory.PROGRESS, summary=f"Explorer {spawn_id}: {message}",
-                            metadata={"spawn_id": spawn_id}, pool=self.pool)
+                            metadata={"spawn_id": spawn_id, **(admission.wait_metadata(child.agent_id) or {})}, pool=self.pool)
 
                     admission_stack = AsyncExitStack()
                     grant = await admission_stack.enter_async_context(admission.slot(
-                        launch.profile.provider.id, lane, owner=child.agent_id, on_wait=on_wait))
+                        launch.profile.provider.id, lane, owner=child.agent_id, on_wait=on_wait, task_id=row["task_id"]))
             claimed = asyncio.Event()
             launch_ready = asyncio.Event()
             async with agent_spawns.task_lock(row["task_id"], pool=self.pool) as conn:
