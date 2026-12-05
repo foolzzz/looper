@@ -56,7 +56,7 @@ def test_pause_then_stop_the_paused_container_then_remove(tmp_path, monkeypatch)
         return _docker("inspect", "-f", "{{.State.Status}}", cid).stdout.strip()
 
     try:
-        steward = make_steward(tc.docker_runner, clock, monkeypatch, status="stopped",
+        steward = make_steward(tc.docker_runner, clock, monkeypatch, status="completed",
                                roots=tc.roots_for("smoke-task", tmp_path))
         asyncio.run(steward.handle(tc.Event.STOP, "smoke-task"))
         assert state() == "paused"
