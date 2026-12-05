@@ -259,13 +259,11 @@ type PendingWrite =
 function ModelUseEditor({
   use,
   locked,
-  crossRuntimeMode,
   onChanged,
   onForbidden,
 }: {
   use: ModelUseItem;
   locked: boolean;
-  crossRuntimeMode: "allow" | "refuse";
   onChanged: () => void;
   onForbidden: () => void;
 }) {
@@ -440,11 +438,13 @@ function ModelUseEditor({
 function ModelUseRow({
   use,
   locked,
+  crossRuntimeMode,
   onChanged,
   onForbidden,
 }: {
   use: ModelUseItem;
   locked: boolean;
+  crossRuntimeMode: "allow" | "refuse";
   onChanged: () => void;
   onForbidden: () => void;
 }) {
