@@ -471,19 +471,26 @@ class WaitService:
             finally:
                 self._active_checks -= 1
 
+    async def _run_wait_check(self, task_id: str, check, row: Mapping[str, Any]) -> Outcome:
+        if isinstance(check, GithubPrCheck):
+            return await run_github_pr(check, row["baseline"], gh=self._gh, work_dir=row["work_dir"])
+        return await run_command(check, row["work_dir"],
+                                 project_allows=await _commands_allowed(task_id))
+
     async def _run_under_host_gate(self, task_id: str, step_id: str, check, row: Mapping[str, Any]):
         """Run one wait check through host admission. Observe mode never delays it; an expired background wait is
         recorded as an error this tick and retried later, so a wait never advances while the host is overloaded."""
+        # Default off is byte-identical to a server without the gate: no task lookup and no slot, the check runs at
+        # once (a wait check may run in a process without an initialised database pool).
+        if not host_admission.enabled():
+            return await self._run_wait_check(task_id, check, row)
         task = await db_tasks.get_task(task_id)
         lane = Lane.BACKGROUND if (task or {}).get("schedule_id") else Lane.USER_TASK
         owner = f"wait:{task_id}:{step_id}"
         try:
             async with host_admission.slot(owner, lane, draining=lambda: self._drain is not None and self._drain.draining,
                                            context={"task_id": task_id, "step_id": step_id}):
-                if isinstance(check, GithubPrCheck):
-                    return await run_github_pr(check, row["baseline"], gh=self._gh, work_dir=row["work_dir"])
-                return await run_command(check, row["work_dir"],
-                                         project_allows=await _commands_allowed(task_id))
+                return await self._run_wait_check(task_id, check, row)
         except host_admission.HostAdmissionExpired as exc:
             return _done(CheckResult.ERROR, "",
                          f"the host stayed overloaded ({exc.reason.value}); the check retries later", _extra())
