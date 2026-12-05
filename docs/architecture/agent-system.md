@@ -6884,8 +6884,8 @@ switch off, ordinary failure and retry behavior is unchanged.
 
 `task_container_guard.get/update` is an independent operator-only switch
 (`enabled`, default false) with two grace periods: `stop_after_hours` (default
-24) and `remove_after_days` (default unset: nothing is ever removed). An update
-changes only the fields it carries; null restores a default. A Worker's
+24) and `remove_after_days` (default 7; 0 keeps stopped containers forever). An
+update changes only the fields it carries; null restores a default. A Worker's
 container runs in Docker's own machine, outside the agent process tree, so
 ending the agent does not stop it.
 
@@ -6914,7 +6914,7 @@ deadline. The transitions are the table `plan()`:
 | ended (completed, failed, cancelled) | `docker stop -t 10`, any live state |
 | still paused after `stop_after_hours` | `docker stop -t 10` |
 | deleted | stopped at once; removed at once when removal is on |
-| stopped for `remove_after_days` | `docker rm` (never `-v` or `-f`), only when set |
+| stopped for `remove_after_days` | `docker rm` (never `-v` or `-f`); only a task in a terminal state, only when the days are set and its age reached them |
 
 While the switch is on and a task runs, a 30 s poll registers its containers;
 the hourly housekeeping pass and the start-up sweep (after `carry_on_tasks`)
@@ -6922,10 +6922,30 @@ read every task's real state (a stop the last server never saw, a task deleted
 meanwhile, a task that runs again) and carry the registry to it. When Docker
 cannot be read nothing is done and a stop, restart or end leaves one note.
 With the switch off no entry makes a Docker call; a restart still unpauses
-what an earlier stop paused. `task_containers.limit_hook` (default `None`) is
-called once for a newly registered container; nothing sets it yet. Docker is
-read from the service's own environment only: containers behind another
-Docker context are neither paused nor stopped. `end()` is unchanged.
+what an earlier stop paused. Docker is read from the service's own environment
+only: containers behind another Docker context are neither paused nor stopped.
+`end()` is unchanged.
+
+#### Default memory cap
+
+Looper never creates a container itself — the Worker's `docker compose run`
+client does — so the only place a default cap can be applied is right after a
+strong container's first registration, where the steward runs
+`docker update --memory <bytes> <id>` once. The default cap is the Docker
+machine's total memory (`docker info` `MemTotal`) minus a 2 GiB reserve for the
+live database, 1 GiB of headroom, and the memory limits of the other
+long-running (non one-off) containers that have a positive limit
+(`docker inspect` `HostConfig.Memory`), floored at 512 MiB. A container already
+registered is never updated again.
+
+The operator-only `task_container_memory_cap.get/update` gives one project an
+override: an explicit whole number of bytes, the literal `none` to run its
+tasks' containers uncapped, or null to inherit the computed default. An
+override needs no Docker read. When the machine's total memory cannot be read
+no cap is guessed: the container runs uncapped and its `task_containers` row
+records the typed outcome `unknown-total`; `no-cap` marks a deliberate `none`
+override, `failed` an update that did not succeed, and `applied` a successful
+one. Each outcome is surfaced in the task's container activity.
 
 The steward's activity rows use `kind="containers"` and `worker="looper"`.
 They are kept out of the task Manager's brief and `task_status` tool and out of
