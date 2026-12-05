@@ -46,6 +46,9 @@ def test_it_runs_on_the_pool_with_the_same_database_service_as_the_shards() -> N
     job = _doc()["jobs"]["review"]
     assert job["runs-on"] == "phy-looper"
     assert job["services"]["postgres"]["image"] == "${{ vars.POOL_POSTGRES_IMAGE || 'postgres:16' }}"
+    # The shards' database limit, inside the pod's Docker container; no tmpfs, so the data stays on disk.
+    options = job["services"]["postgres"]["options"]
+    assert "--memory 13g --memory-swap 13g" in options and "tmpfs" not in options
     assert job["env"]["LOOPER_TEST_DATABASE_URL"].startswith("postgresql://postgres:postgres@localhost:5432/")
 
 
