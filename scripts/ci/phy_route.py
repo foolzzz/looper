@@ -137,15 +137,16 @@ def int_setting(raw: str | None, default: int, name: str, warnings: list[str], l
 
 def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
                per_run: int = PER_RUN) -> tuple[int, int, float, int]:
-    """(pool jobs queued or running, slots reserved by runs that routed but have no shards yet,
-    longest start wait in minutes within the lookback, pool shards that timed out within the lookback)."""
+    """(pool jobs queued or running, slots reserved by runs that routed but have no shards yet (per_run each) and by
+    runs whose summary job is due on the pool but not created yet (1 each), longest start wait in minutes within the
+    lookback, pool shards that timed out within the lookback)."""
     since = (now - dt.timedelta(minutes=LOOKBACK_MIN)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    runs: dict[int, str] = {}
+    runs: dict[int, str] = {}  # run id -> the run's status ("" when the API gave none)
     for status in ("queued", "in_progress"):
         for run in fetch(f"/repos/{repo}/actions/runs?status={status}&per_page=100")["workflow_runs"]:
-            runs[run["id"]] = run["id"]
+            runs[run["id"]] = run.get("status") or ""
     for run in fetch(f"/repos/{repo}/actions/runs?created=%3E%3D{since}&per_page=100")["workflow_runs"]:
-        runs[run["id"]] = run["id"]
+        runs.setdefault(run["id"], run.get("status") or "")
     if len(runs) > MAX_RUNS:
         raise RuntimeError(f"{len(runs)} active runs; not scanning them all")
     in_flight, reserved, longest, timed_out = 0, 0, 0.0, 0
@@ -153,6 +154,8 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
     for run_id in runs:
         jobs = fetch(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&filter=latest")["jobs"]
         shards_exist = any(str(job.get("name", "")).startswith(SHARD_JOB_PREFIX) for job in jobs)
+        if str(run_id) != str(own_run) and runs[run_id] != "completed" and _summary_due_on_pool(jobs):
+            reserved += 1
         for job in jobs:
             if str(run_id) != str(own_run) and not shards_exist and job.get("name") == ROUTE_JOB:
                 done = _parse(job.get("completed_at"))
@@ -217,6 +220,18 @@ def decide(event: str, head_repo: str, base_repo: str, requested: str, fetch: Fe
 
 def _is_shard(job: dict) -> bool:
     return PHY in job.get("labels", []) and str(job.get("name", "")).startswith(SHARD_JOB_PREFIX + " (")
+
+
+def _summary_due_on_pool(jobs: list[dict]) -> bool:
+    """The run's summary job will run on the pool but does not exist yet: every shard ran on the pool and succeeded
+    (the workflow's condition for a pool summary), and the job that waits for the hosted prerequisites is not created.
+    It is created only after all of them finish, so without this slot a run routed in between could take the last pod
+    and leave the required check queued. Once created and queued, the job counts as in flight through its label."""
+    shards = [job for job in jobs if str(job.get("name", "")).startswith(SHARD_JOB_PREFIX + " (")]
+    if not shards or any(job.get("name") == SUMMARY_JOB for job in jobs):
+        return False
+    return all(PHY in job.get("labels", []) and job.get("status") == "completed" and job.get("conclusion") == "success"
+               for job in shards)
 
 
 def watchdog_verdict(jobs: list[dict], now: dt.datetime, waited_for_shards: float = 0.0) -> tuple[str, str]:

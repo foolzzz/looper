@@ -42,11 +42,14 @@ jobs:
           POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
+        # The same memory limit as a pool shard's database: the pod's Docker container (15 GiB) holds the database and
+        # the Docker daemon, so a runaway review database fails in its own cgroup first. Its data stays on disk.
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+          --memory 13g --memory-swap 13g
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       REVIEW_REF: ${{ inputs.ref }}
