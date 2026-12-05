@@ -6931,12 +6931,27 @@ only: containers behind another Docker context are neither paused nor stopped.
 Looper never creates a container itself — the Worker's `docker compose run`
 client does — so the only place a default cap can be applied is right after a
 strong container's first registration, where the steward runs
-`docker update --memory <bytes> <id>` once. The default cap is the Docker
-machine's total memory (`docker info` `MemTotal`) minus a 2 GiB reserve for the
-live database, 1 GiB of headroom, and the memory limits of the other
-long-running (non one-off) containers that have a positive limit
-(`docker inspect` `HostConfig.Memory`), floored at 512 MiB. A container already
-registered is never updated again.
+`docker update --memory <bytes> --memory-swap <bytes> <id>` once.
+`--memory-swap` is pinned to the same value as `--memory`: Docker otherwise
+defaults the swap limit to twice the memory limit, so the container could keep
+allocating up to two caps through swap and the cap would not mean what it
+says. The default cap is the Docker machine's total memory (`docker info`
+`MemTotal`) minus a 2 GiB reserve for the live database, 1 GiB of headroom,
+and the memory limits of the other long-running (non one-off) containers that
+have a positive limit (`docker inspect` `HostConfig.Memory`), floored at
+512 MiB. A container already registered is never updated again.
+
+Registration is not limited to a container's first seconds — enabling the
+guard, a Looper restart or a container that ran for a long time before being
+registered all cap an already-running container — so before the update the
+steward reads its current memory usage with the read-only
+`docker stats --no-stream` call (served by the daemon from the container's
+cgroup, which works on both a native Linux daemon and Docker Desktop). The
+cap is applied only while usage is below 90 % of it: at or above that line
+the limit could sit below what the workload already uses, which on cgroup v2
+can OOM-kill its processes, so the container keeps running uncapped and the
+row records `skipped-over-usage` with the usage and the planned cap. When the
+usage cannot be read nothing is guessed and the outcome is `unknown-usage`.
 
 The operator-only `task_container_memory_cap.get/update` gives one project an
 override: an explicit whole number of bytes, the literal `none` to run its
@@ -6945,7 +6960,9 @@ override needs no Docker read. When the machine's total memory cannot be read
 no cap is guessed: the container runs uncapped and its `task_containers` row
 records the typed outcome `unknown-total`; `no-cap` marks a deliberate `none`
 override, `failed` an update that did not succeed, and `applied` a successful
-one. Each outcome is surfaced in the task's container activity.
+one. The usage-guard outcomes additionally store the planned cap and the
+usage read in the row's JSONB `limit_detail`. Each outcome is surfaced in the
+task's container activity.
 
 The steward's activity rows use `kind="containers"` and `worker="looper"`.
 They are kept out of the task Manager's brief and `task_status` tool and out of
