@@ -58,13 +58,38 @@ async def record_reply(channel: str, envelope: MessageEnvelope, receipt: Deliver
         logger.warning("could not store a %s answer in %s", channel, record["session_id"], exc_info=True)
 
 
-async def note_cards_undelivered(envelope: MessageEnvelope, count: int) -> None:
-    """Record that ``count`` cards of a delivered answer did not go out, on the same chat row. The count is its own
-    column, never text in the body. A storage failure is logged, never raised."""
+def _missing_mask(indexes: list[int]) -> int:
+    """One bit per missing card index. Indexes past 30 do not fit the integer column and are left out."""
+    mask = 0
+    for index in indexes:
+        if 0 <= index < 31:
+            mask |= 1 << index
+    return mask
+
+
+async def note_cards_undelivered(envelope: MessageEnvelope, indexes: list[int]) -> None:
+    """Record which cards of a delivered answer did not go out, on the same chat row. The column is a bitset, never
+    text in the body. A storage failure is logged, never raised."""
     record: Any = envelope.metadata.get(CHAT_RECORD)
-    if count <= 0 or not isinstance(record, dict) or not record.get("session_id") or not record.get("message_id"):
+    mask = _missing_mask(indexes)
+    if mask <= 0 or not isinstance(record, dict) or not record.get("session_id") or not record.get("message_id"):
         return
     try:
-        await db_chat.set_cards_undelivered(record["session_id"], record["message_id"], count)
+        await db_chat.set_cards_undelivered(record["session_id"], record["message_id"], mask)
     except Exception:
-        logger.warning("could not note %d undelivered cards on %s", count, record.get("session_id"), exc_info=True)
+        logger.warning("could not note undelivered cards on %s", record.get("session_id"), exc_info=True)
+
+
+async def reconcile_delivered_card(follow: dict[str, Any]) -> None:
+    """A replayed card arrived: clear its index on the parent's missing-card bitset. Clearing it again is a no-op.
+    A storage failure is logged, never raised."""
+    record: Any = follow.get("record")
+    index = follow.get("index")
+    if not isinstance(record, dict) or not isinstance(index, int):
+        return
+    if not record.get("session_id") or not record.get("message_id"):
+        return
+    try:
+        await db_chat.clear_delivered_card(record["session_id"], record["message_id"], index)
+    except Exception:
+        logger.warning("could not clear delivered card %s on %s", index, record.get("session_id"), exc_info=True)

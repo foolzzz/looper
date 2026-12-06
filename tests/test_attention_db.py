@@ -243,7 +243,7 @@ def test_an_answer_with_undelivered_cards_is_listed_in_needs_you(monkeypatch):
     async def check(pool):
         await pool.execute(
             "INSERT INTO chat_messages (session_id, message_id, role, content, channel, cards_undelivered) "
-            "VALUES ('sess-synthetic', 'msg-synthetic', 'assistant', 'synthetic reply', 'telegram', 2)")
+            "VALUES ('sess-synthetic', 'msg-synthetic', 'assistant', 'synthetic reply', 'telegram', 3)")
         summary = await attention.collect()
         item = next(row for row in section(summary, "deliveries")["items"] if row["facts"].get("source") == "cards")
         assert item["facts"]["cards_undelivered"] == 2 and isinstance(item["facts"]["cards_undelivered"], int)
@@ -251,6 +251,37 @@ def test_an_answer_with_undelivered_cards_is_listed_in_needs_you(monkeypatch):
         assert item["key"] == "delivery:cards:sess-synthetic:msg-synthetic"
         assert "卡片未送达" in attention.summary_text(summary)
         assert "synthetic reply" not in attention.summary_text(summary)
+
+    run_db(check, monkeypatch, timeout=20)
+
+
+def test_clearing_a_delivered_card_index_is_idempotent_and_drops_the_needs_you_item(monkeypatch):
+    from looper.db import chat as db_chat
+
+    async def check(pool):
+        await pool.execute(
+            "INSERT INTO chat_messages (session_id, message_id, role, content, channel, cards_undelivered) "
+            "VALUES ('sess-synthetic', 'msg-synthetic', 'assistant', 'synthetic reply', 'telegram', 3)")
+        await db_chat.clear_delivered_card("sess-synthetic", "msg-synthetic", 31, pool=pool)
+        await db_chat.clear_delivered_card("sess-synthetic", "msg-synthetic", -1, pool=pool)
+        assert await pool.fetchval(
+            "SELECT cards_undelivered FROM chat_messages WHERE message_id = 'msg-synthetic'") == 3
+        await db_chat.clear_delivered_card("sess-synthetic", "msg-synthetic", 0, pool=pool)
+        assert await pool.fetchval(
+            "SELECT cards_undelivered FROM chat_messages WHERE message_id = 'msg-synthetic'") == 2
+        await db_chat.clear_delivered_card("sess-synthetic", "msg-synthetic", 0, pool=pool)
+        assert await pool.fetchval(
+            "SELECT cards_undelivered FROM chat_messages WHERE message_id = 'msg-synthetic'") == 2
+        summary = await attention.collect()
+        item = next(row for row in section(summary, "deliveries")["items"] if row["facts"].get("source") == "cards")
+        assert item["facts"]["cards_undelivered"] == 1
+        await db_chat.clear_delivered_card("sess-synthetic", "msg-synthetic", 1, pool=pool)
+        assert await pool.fetchval(
+            "SELECT cards_undelivered FROM chat_messages WHERE message_id = 'msg-synthetic'") is None
+        summary = await attention.collect()
+        deliveries = section(summary, "deliveries")
+        assert deliveries is None or not any(
+            row["facts"].get("source") == "cards" for row in deliveries["items"])
 
     run_db(check, monkeypatch, timeout=20)
 

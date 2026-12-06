@@ -71,6 +71,20 @@ class Database:
     async def retry_later(self, id, at, error_class, error):
         self.rows[id].update(state='pending', next_attempt_at=at, error_class=error_class, error=error)
 
+    async def replace_rejected_body(self, id, body):
+        row = self.rows[id]
+        if row['state'] == 'failed' and row.get('error_class') == 'rejected' and row.get('body') != body:
+            row.update(body=body, state='pending', next_attempt_at=datetime.now(timezone.utc),
+                       error_class=None, error=None, first_possible_at=None, claim_token=None)
+        return dict(row)
+
+    async def reopen_rejected(self, id):
+        row = self.rows[id]
+        if row['state'] == 'failed' and row.get('error_class') == 'rejected':
+            row.update(state='pending', next_attempt_at=datetime.now(timezone.utc), attempts=0,
+                       error_class=None, error=None, first_possible_at=None, claim_token=None, terminal_at=None)
+        return dict(row)
+
 
 async def until(predicate):
     async def wait():
@@ -164,6 +178,57 @@ def test_wait_deadline_does_not_cancel_delivery(monkeypatch):
             release.set()
             await until(lambda: db.rows[1]['state'] == 'sent')
             assert db.rows[1]['external_id'] == 'om_sent'
+        finally:
+            await box.stop()
+    asyncio.run(run())
+
+
+def test_a_rejected_card_is_retried_while_sent_and_uncertain_rows_stay_deduped():
+    async def run():
+        db = Database()
+        now = datetime.now(timezone.utc)
+
+        def put(row_id, key, state, error_class=None, external_id=None):
+            db.rows[row_id] = {
+                'id': row_id, 'idempotency_key': key, 'state': state, 'error_class': error_class,
+                'body': {'text': 'card'}, 'chat': 'chat', 'attempts': 3, 'next_attempt_at': now,
+                'external_id': external_id, 'error': 'refused' if state == 'failed' else None,
+                'created_at': now, 'first_possible_at': None, 'kind': 'send', 'channel_id': 'tg',
+            }
+
+        put(1, 'card-key', 'failed', 'rejected')
+        put(2, 'sent-key', 'sent', external_id='om_sent')
+        put(3, 'unsure-key', 'uncertain')
+        put(4, 'once-key', 'failed', 'rejected')
+        put(5, 'transient-key', 'failed', 'transient')
+        calls = []
+
+        class Transport:
+            async def send(self, **kwargs):
+                calls.append(kwargs.get('idempotency_key'))
+                return 'om_card'
+
+        box = outbound.Outbox('tg', Transport(), outbound.Gateway('tg'), db,
+                              protocol=outbound.OutboundProtocol.TELEGRAM)
+        try:
+            retried = await box.send('send', 'chat', {'text': 'card'}, None, 'card-key', 'answer',
+                                     retry_rejected=True)
+            assert retried.success and retried.external_ids == ('om_card',)
+            assert calls == ['card-key']
+            assert db.rows[1]['state'] == 'sent'
+            sent = await box.send('send', 'chat', {'text': 'card'}, None, 'sent-key', 'answer',
+                                  retry_rejected=True)
+            assert sent.success and sent.external_ids == ('om_sent',)
+            unsure = await box.send('send', 'chat', {'text': 'card'}, None, 'unsure-key', 'answer',
+                                    retry_rejected=True)
+            assert not unsure.success and unsure.result == PostOutcome.UNKNOWN
+            refused = await box.send('send', 'chat', {'text': 'card'}, None, 'once-key', 'answer')
+            assert not refused.success and refused.result == PostOutcome.REJECTED
+            transient = await box.send('send', 'chat', {'text': 'card'}, None, 'transient-key', 'answer',
+                                       retry_rejected=True)
+            assert not transient.success and transient.result == PostOutcome.UNKNOWN
+            assert calls == ['card-key']
+            assert db.rows[4]['state'] == 'failed' and db.rows[5]['state'] == 'failed'
         finally:
             await box.stop()
     asyncio.run(run())

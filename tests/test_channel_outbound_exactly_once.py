@@ -17,7 +17,11 @@ answer is sent and then followed up, and the stop lands in a follow-up:
 - ``card-follow-up-suspends``: the send of a card the answer carries, after its text, suspends. A restart sends that
   card once and does not send the answer text again.
 - ``card-send-fails``: the card send fails. A restart sends that card once. On Telegram with the outbound gate, the
-  chat record stays delivered and carries how many cards did not go out.
+  chat record stays delivered and carries which cards did not go out; a replay that delivers one clears that index.
+- ``record-reply-suspends``: the chat-record write after the answer's mark suspends. The missing card was journaled
+  before that write, so a restart sends the card once and does not send the answer text again.
+- An ungated Telegram card is marked when the platform accepts it, before button binding. A stop in that binding does
+  not send the card again.
 
 Restart: a new bus and a new adapter on the same runtime root, after the first bus's graceful shutdown or (``crash``)
 after the first bus's queued journal writes landed, without its shutdown. No sleeps: every wait is on an explicit
@@ -224,9 +228,14 @@ def _network_stand_ins(adapter: Any, kind: str, sends: list[str], sent: asyncio.
 
 
 async def _restart_and_replay(kind: str, tmp_path: Path, bus1: MessageBus, restart: str,
-                              prepare: Callable[[Any, asyncio.Event], None]) -> MessageBus:
+                              prepare: Callable[[Any, asyncio.Event], None], *,
+                              before_cancel: Callable[[], Awaitable[None]] | None = None) -> MessageBus:
     """Restart on the same runtime root, after ``bus1``'s graceful shutdown or (``crash``) after its queued journal
-    writes landed, and let a new adapter replay what is undelivered until it sent once; the new bus is still running."""
+    writes landed, and let a new adapter replay what is undelivered until it sent once; the new bus is still running.
+
+    ``before_cancel`` runs after that send and before the replay loop is cancelled, so a step that follows the send
+    (clearing one missing card) can finish.
+    """
     if restart == "graceful":
         await bus1.shutdown()
     else:
@@ -242,6 +251,8 @@ async def _restart_and_replay(kind: str, tmp_path: Path, bus1: MessageBus, resta
         try:
             async with asyncio.timeout(_BOUND):
                 await resent.wait()
+                if before_cancel is not None:
+                    await before_cancel()
         finally:
             loop_task.cancel()
             await asyncio.wait({loop_task})
@@ -348,13 +359,20 @@ def test_a_failed_card_is_delivered_once_after_a_restart(
         saved.append(kwargs)
 
     noted_done = asyncio.Event()
+    cleared: list[tuple[str, str, int]] = []
+    cleared_done = asyncio.Event()
 
     async def note(session_id: str, message_id: str, count: int, *, pool: Any = None) -> None:
         noted.append((session_id, message_id, count))
         noted_done.set()
 
+    async def clear(session_id: str, message_id: str, index: int, *, pool: Any = None) -> None:
+        cleared.append((session_id, message_id, index))
+        cleared_done.set()
+
     monkeypatch.setattr(chat_history.db_chat, "save_channel_message", save)
     monkeypatch.setattr(chat_history.db_chat, "set_cards_undelivered", note)
+    monkeypatch.setattr(chat_history.db_chat, "clear_delivered_card", clear)
 
     async def main() -> None:
         sends: list[str] = []
@@ -391,15 +409,22 @@ def test_a_failed_card_is_delivered_once_after_a_restart(
             assert noted == []
             assert False not in health
 
+        async def wait_until_cleared() -> None:
+            await cleared_done.wait()
+
         bus2 = await _restart_and_replay(
             kind, tmp_path, bus1, restart,
-            lambda again, resent: _network_stand_ins(again, kind, sends, resent, cards=cards_sent))
+            lambda again, resent: _network_stand_ins(again, kind, sends, resent, cards=cards_sent),
+            before_cancel=wait_until_cleared if kind == "telegram" else None)
         try:
             assert sends == [_ANSWER], f"{kind} sent the answer {len(sends)} times"
             assert cards_sent == [(_CARD["text"], derived_key(adapter.channel_id, f"card:{envelope.message_id}", 0))]
             assert bus2.journal.undelivered() == []
             if kind == "telegram":
                 assert noted == [("sess-synthetic", "msg-synthetic", 1)]
+                assert cleared == [("sess-synthetic", "msg-synthetic", 0)]
+            else:
+                assert cleared == []
         finally:
             await bus2.shutdown()
             if restart == "crash":
@@ -456,13 +481,126 @@ def test_a_stop_between_cards_resends_only_the_one_that_did_not_go_out(
     asyncio.run(main())
 
 
+@pytest.mark.parametrize(("kind", "restart"), [(kind, restart) for kind in ("lark", "telegram")
+                                               for restart in ("graceful", "crash")])
+def test_a_stop_during_the_chat_record_still_replays_the_missing_card(
+        tmp_path: Path, lark_cli_stand_in: Path, monkeypatch: pytest.MonkeyPatch, kind: str, restart: str) -> None:
+    """The card units are journaled with the answer's mark, before the chat-record write. A stop in that write leaves
+    the missing card to send, and does not send the answer text again."""
+    writing = asyncio.Event()
+
+    async def suspending_record_reply(*args: Any, **kwargs: Any) -> None:
+        writing.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(importlib.import_module(f"looper.agents.channels.{kind}"), "record_reply",
+                        suspending_record_reply)
+
+    async def main() -> None:
+        sends: list[str] = []
+        cards_sent: list[tuple[str, str | None]] = []
+        outbound: list[asyncio.Task[None]] = []
+        bus1 = MessageBus(runtime_root=tmp_path)
+        await bus1.start()
+        adapter = _adapter(kind, tmp_path)
+        adapter._bus, adapter._running = bus1, True
+        _network_stand_ins(adapter, kind, sends, asyncio.Event(), cards=cards_sent)
+        chat = "oc_synthetic" if kind == "lark" else "12345"
+        envelope = _cards_envelope(kind, adapter, chat, [_CARD])
+        await bus1.publish(envelope)
+        outbound.append(asyncio.create_task(adapter._outbound_loop()))
+        try:
+            async with asyncio.timeout(_BOUND):
+                await writing.wait()
+        finally:
+            outbound[0].cancel()
+            await asyncio.wait(set(outbound))
+        assert sends == [_ANSWER]
+        assert cards_sent == []
+        assert [item.message_id for item in bus1.journal.undelivered()] == [f"{envelope.message_id}:card:0"]
+
+        bus2 = await _restart_and_replay(
+            kind, tmp_path, bus1, restart,
+            lambda again, resent: _network_stand_ins(again, kind, sends, resent, cards=cards_sent))
+        try:
+            from looper.agents.channels.outbound import derived_key
+            assert sends == [_ANSWER], f"{kind} sent the answer {len(sends)} times"
+            assert cards_sent == [(_CARD["text"], derived_key(adapter.channel_id, f"card:{envelope.message_id}", 0))]
+            assert bus2.journal.undelivered() == []
+        finally:
+            await bus2.shutdown()
+            if restart == "crash":
+                await bus1.shutdown()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("restart", ["graceful", "crash"])
+def test_an_ungated_telegram_card_marked_before_binding_is_not_sent_again(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: str) -> None:
+    """Ungated transport ignores the stored key. The card is marked when the platform accepts it, before binding."""
+    from looper.agents import card_actions, chat_settings
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+    bound = asyncio.Event()
+
+    async def holding_bind(card: Any, message_id: str | None, chat: str | None = None) -> None:
+        bound.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(card_actions, "bind", holding_bind)
+
+    class _Bot:
+        def __init__(self, sent: list[str], done: asyncio.Event | None = None) -> None:
+            self._sent, self._done, self._n = sent, done, 0
+
+        async def send_message(self, **kwargs: Any) -> SimpleNamespace:
+            self._n += 1
+            self._sent.append(str(kwargs.get("text") or ""))
+            if self._done is not None:
+                self._done.set()
+            return SimpleNamespace(message_id=self._n, chat_id=kwargs.get("chat_id"))
+
+    async def main() -> None:
+        sends: list[str] = []
+        bus1 = MessageBus(runtime_root=tmp_path)
+        await bus1.start()
+        adapter = _adapter("telegram", tmp_path)
+        adapter._bus, adapter._running = bus1, True
+        adapter._app = SimpleNamespace(bot=_Bot(sends))
+        envelope = _cards_envelope("telegram", adapter, "12345", [_CARD])
+        await bus1.publish(envelope)
+        outbound = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await bound.wait()
+        finally:
+            outbound.cancel()
+            await asyncio.wait({outbound})
+        assert sends == [_ANSWER, _CARD["text"]]
+
+        bus2 = await _restart_and_replay(
+            "telegram", tmp_path, bus1, restart,
+            lambda again, resent: setattr(again, "_app", SimpleNamespace(bot=_Bot(sends, resent))) or None)
+        try:
+            assert sends == [_ANSWER, _CARD["text"]], f"telegram sent {sends}"
+            assert bus2.journal.undelivered() == []
+        finally:
+            await bus2.shutdown()
+            if restart == "crash":
+                await bus1.shutdown()
+
+    asyncio.run(main())
+
+
 def test_cards_not_delivered_is_a_typed_needs_you_fact() -> None:
     from datetime import datetime, timezone
 
     from looper.agents import attention
 
+    # 3 is bits 0 and 1. The column is a bitset; Needs you shows how many bits are set.
     item = attention._cards_item({"session_id": "sess-synthetic", "message_id": "msg-synthetic",
-                                  "channel": "telegram", "cards_undelivered": 2,
+                                  "channel": "telegram", "cards_undelivered": 3,
                                   "created_at": datetime.now(timezone.utc)})
     assert item["facts"]["source"] == "cards"
     assert item["facts"]["cards_undelivered"] == 2

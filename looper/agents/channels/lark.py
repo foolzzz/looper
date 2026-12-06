@@ -531,11 +531,12 @@ class LarkChannelAdapter(ChannelAdapter):
         elif text:
             receipt = await self._send_message(chat_id, text, **receipt_kwargs)
         # The answer itself is marked before cards and the status line. A failure receipt is marked too: a later
-        # stop must not send that text again. Cards of a text-less answer are the answer, marked after they go out.
+        # stop must not send that text again. Its card units are journaled in that same callback, before the
+        # chat-record write, so a stop in the write cannot drop them. Cards of a text-less answer are the answer,
+        # marked after they go out, and are not split into units.
         if text and on_sent is not None:
+            self._card_units_to_journal = (card_followups.units(envelope, cards, self.channel_id) if cards else [])
             await on_sent(receipt)
-        if cards and on_sent is not None and text:
-            await card_followups.remember(self._bus, card_followups.units(envelope, cards, self.channel_id))
         for index, card in enumerate(cards):
             key = card_followups.card_key(self.channel_id, envelope.message_id, index) if on_sent is not None else None
             sent = await self._answer_card(corr_id, chat_id, card, idempotency_key=key)
@@ -1908,10 +1909,16 @@ class LarkChannelAdapter(ChannelAdapter):
     # --- Outbound: Bus → Lark ---
 
     async def _bookkeep_sent(self, envelope: MessageEnvelope, receipt: DeliveryReceipt) -> None:
-        """Health, the delivered mark, then the chat record. The mark runs before this method awaits."""
+        """Health, the delivered mark, the card units, then the chat record. The mark runs before this method awaits,
+        and the card units are appended before the chat-record write: that write is the next await a stop can land on.
+        """
+        pending = list(getattr(self, "_card_units_to_journal", None) or [])
+        self._card_units_to_journal = []
         self.record_envelope_delivery(envelope, receipt)
         assert self._bus is not None
         settle_sent(self._bus, envelope)
+        if pending:
+            await card_followups.remember(self._bus, pending)
         if envelope.metadata.get("proactive"):
             route = envelope.metadata.get("reply_route")
             route = route if isinstance(route, dict) else {}

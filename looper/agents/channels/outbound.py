@@ -485,7 +485,8 @@ class Outbox:
                            outcome=PostOutcome.REJECTED if row.get('error_class') == ErrorClass.REJECTED
                            else PostOutcome.UNKNOWN)
 
-    async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False):
+    async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False,
+                   retry_rejected: bool = False):
         if WriteKind(kind) not in {WriteKind.SEND, WriteKind.REPLY}:
             raise ValueError('outbox only accepts sends and replies')
         OutboxSource(source)
@@ -517,6 +518,16 @@ class Outbox:
                 row = await self.db.replace_rejected_body(row['id'], body)
             except Exception:
                 logger.warning('outbound rejected body replacement failed; delivery remains unknown', exc_info=True)
+                return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery')
+        # A card replay may try a definitive rejection again. A sent or uncertain row still deduplicates.
+        if retry_rejected and row['state'] == 'failed' and row.get('error_class') == ErrorClass.REJECTED:
+            try:
+                if row.get('body') != body:
+                    row = await self.db.replace_rejected_body(row['id'], body)
+                if row['state'] == 'failed' and row.get('error_class') == ErrorClass.REJECTED:
+                    row = await self.db.reopen_rejected(row['id'])
+            except Exception:
+                logger.warning('outbound rejected card reopen failed; delivery remains unknown', exc_info=True)
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery')
         if row['state'] in {'sent', 'failed', 'uncertain'}:
             return self._receipt(row)

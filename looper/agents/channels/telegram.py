@@ -49,7 +49,7 @@ from .allowlist import SenderAllowlist
 from .. import card_actions, chat_attachments, chat_commands, chat_settings
 from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
 from . import card_followups
-from .chat_history import note_cards_undelivered, record_reply
+from .chat_history import note_cards_undelivered, reconcile_delivered_card, record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, observe_chat, log_route
 from .status_line import Reactions, StatusKind, StatusLines, status_kind
@@ -382,7 +382,8 @@ class TelegramChannelAdapter(ChannelAdapter):
         return PostReceipt(True, external_ids=tuple(sent))
 
     async def post_card(self, target: NotifyTarget, card: Any, *, reply_to: str | None = None,
-                        idempotency_key: str | None = None) -> PostReceipt:
+                        idempotency_key: str | None = None,
+                        on_accepted: Callable[[PostReceipt], None] | None = None) -> PostReceipt:
         """Send ``card`` as one plain-text message with its buttons as an inline keyboard, else like ``post``."""
         if self._app is None:
             return PostReceipt(False, error="the Telegram bot is not started", outcome=PostOutcome.REJECTED)
@@ -398,11 +399,14 @@ class TelegramChannelAdapter(ChannelAdapter):
             markup = card_actions.telegram_markup(card)
             if markup is not None:
                 body['reply_markup'] = markup.to_dict()
-            receipt = await self._channel_outbox.send('send', str(chat), body, None, key, OutboxSource.POST)
+            receipt = await self._channel_outbox.send('send', str(chat), body, None, key, OutboxSource.POST,
+                                                     retry_rejected=True)
             if receipt.result == PostOutcome.REJECTED and markup is not None:
                 body.pop('reply_markup')
                 receipt = await self._channel_outbox.send('send', str(chat), body, None, key, OutboxSource.POST,
                                                          replace_rejected=True)
+            if receipt.success and on_accepted is not None:
+                on_accepted(receipt)
             if receipt.success and receipt.external_ids:
                 await card_actions.bind(card, receipt.external_ids[0], str(chat))
             return receipt
@@ -412,9 +416,14 @@ class TelegramChannelAdapter(ChannelAdapter):
         except Exception as exc:
             logger.warning("telegram: a card post to %s failed: %s", target.id, type(exc).__name__)
             return PostReceipt(False, error=redact(str(exc)), outcome=_post_outcome(exc))
-        # The chat as the platform answered it, like the message id.
+        receipt = PostReceipt(True, external_ids=(str(message.message_id),))
+        # The platform has the card. Mark it before binding: binding awaits, and a stop there must not send the
+        # card again. A crash in the gap after this accept and before the mark can still resend it. Ungated
+        # transport has no idempotency key, so that crash boundary stays.
+        if on_accepted is not None:
+            on_accepted(receipt)
         await card_actions.bind(card, str(message.message_id), str(getattr(message, "chat_id", None) or chat))
-        return PostReceipt(True, external_ids=(str(message.message_id),))
+        return receipt
 
     async def edit_card(self, target: NotifyTarget, external_id: str, card: Any) -> PostReceipt:
         """Update a card's text and keyboard, explicitly clearing the keyboard once it is settled."""
@@ -536,24 +545,30 @@ class TelegramChannelAdapter(ChannelAdapter):
                    else DeliveryReceipt(channel="telegram", success=True))
         text_receipt = receipt
         # The answer itself is marked before cards and the status line, including a failed text send: a later stop
-        # must not send that text again. Cards of a text-less answer are the answer, marked after they go out.
+        # must not send that text again. Its card units are journaled in that same callback, before the
+        # chat-record write. Cards of a text-less answer are the answer, marked after they go out.
         if text and on_sent is not None:
+            self._card_units_to_journal = (card_followups.units(envelope, cards, self.channel_id) if cards else [])
             await on_sent(receipt)
-        if cards and on_sent is not None and text:
-            await card_followups.remember(self._bus, card_followups.units(envelope, cards, self.channel_id))
-        failed = 0
+        missing: list[int] = []
         for i, card in enumerate(cards):
             gated = chat_settings.outbound_enabled()
             # A direct caller (no callback) keeps today's key: set only while the gate is on. The loop also passes
             # it so an ungated send and a later replay share one key; the ungated post ignores the key.
             key = (card_followups.card_key(self.channel_id, envelope.message_id, i)
                    if gated or on_sent is not None else None)
-            sent = await self.post_card(NotifyTarget(TargetKind.CHAT, str(chat_id)), card, idempotency_key=key)
+            unit = card_followups.card_message_id(envelope.message_id, i)
+
+            def accepted(arrived: PostReceipt, unit_id: str = unit) -> None:
+                if arrived.success and on_sent is not None and text and self._bus is not None:
+                    self._bus.settle_soon([unit_id])
+
+            sent = await self.post_card(NotifyTarget(TargetKind.CHAT, str(chat_id)), card, idempotency_key=key,
+                                        on_accepted=accepted)
             if gated and not sent.success:
                 receipt = self._delivery_receipt(sent)
-                failed = len(cards) - i
+                missing = list(range(i, len(cards)))
                 break
-            unit = card_followups.card_message_id(envelope.message_id, i)
             if not sent.success and not gated:
                 fallback = await self._send_answer(chat_id, card.text)  # the user can still answer it by typing
                 if fallback.success and on_sent is not None and text and self._bus is not None:
@@ -564,11 +579,11 @@ class TelegramChannelAdapter(ChannelAdapter):
                 receipt = self._delivery_receipt(sent)
         if not text and on_sent is not None:
             await on_sent(receipt)
-        if failed and on_sent is not None and text and text_receipt.success:
-            # The chat row already says the text was delivered. The same row carries how many cards were not,
+        if missing and on_sent is not None and text and text_receipt.success:
+            # The chat row already says the text was delivered. The same row carries which cards were not,
             # and the health counter still counts the failure.
             self.record_delivery(False)
-            await note_cards_undelivered(envelope, failed)
+            await note_cards_undelivered(envelope, missing)
         if not envelope.payload.get("autonomous"):
             await self._status.finish(corr_id, error=envelope.payload.get("error"))
         return receipt
@@ -578,12 +593,22 @@ class TelegramChannelAdapter(ChannelAdapter):
         """Send the one card a restart still owes. A text fallback that arrives counts as that card having gone out."""
         card = card_actions.Card.from_dict(follow["card"])
         key = follow.get("key") if isinstance(follow.get("key"), str) else None
-        sent = await self.post_card(NotifyTarget(TargetKind.CHAT, str(chat_id)), card, idempotency_key=key)
+
+        def accepted(arrived: PostReceipt) -> None:
+            if arrived.success and on_sent is not None and self._bus is not None:
+                self._bus.settle_soon([envelope.message_id])
+
+        sent = await self.post_card(NotifyTarget(TargetKind.CHAT, str(chat_id)), card, idempotency_key=key,
+                                    on_accepted=accepted)
         if not sent.success and not chat_settings.outbound_enabled():
             fallback = await self._send_answer(chat_id, card.text)
             receipt = fallback if fallback.success else self._delivery_receipt(sent)
+            if fallback.success and on_sent is not None and self._bus is not None:
+                self._bus.settle_soon([envelope.message_id])
         else:
             receipt = self._delivery_receipt(sent)
+        if receipt.success:
+            await reconcile_delivered_card(follow)
         if on_sent is not None:
             await on_sent(receipt)
         return receipt
@@ -980,10 +1005,16 @@ class TelegramChannelAdapter(ChannelAdapter):
     # --- Outbound: Bus → Telegram ---
 
     async def _bookkeep_sent(self, envelope: MessageEnvelope, receipt: DeliveryReceipt) -> None:
-        """Health, the delivered mark, then the chat record. The mark runs before this method awaits."""
+        """Health, the delivered mark, the card units, then the chat record. The mark runs before this method awaits,
+        and the card units are appended before the chat-record write: that write is the next await a stop can land on.
+        """
+        pending = list(getattr(self, "_card_units_to_journal", None) or [])
+        self._card_units_to_journal = []
         self.record_envelope_delivery(envelope, receipt)
         assert self._bus is not None
         settle_sent(self._bus, envelope)
+        if pending:
+            await card_followups.remember(self._bus, pending)
         if envelope.metadata.get("proactive"):
             route = envelope.metadata.get("reply_route")
             route = route if isinstance(route, dict) else {}

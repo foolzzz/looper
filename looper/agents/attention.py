@@ -280,7 +280,7 @@ async def _default_on_items() -> list[dict[str, Any]]:
 
 def _cards_item(row: Mapping[str, Any]) -> dict[str, Any]:
     """One answer whose text was delivered and whose cards were not. The count is a fact, not words in a body."""
-    count = int(row["cards_undelivered"])
+    count = int(row["cards_undelivered"]).bit_count()
     return _item(f"delivery:cards:{row['session_id']}:{row['message_id']}", f"{count} cards not delivered",
                  since=row["created_at"], href="#chat", source="cards", channel=_channel_type(row.get("channel")),
                  cards_undelivered=count,
