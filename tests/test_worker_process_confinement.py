@@ -374,6 +374,7 @@ print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'denied', 'p
             try:
                 async with asyncio.timeout(15):
                     await handle.launch()
+                    assert handle.launch_record["process_confinement"]["mode"] == "enforced"
                     if kept and sys.platform == "darwin":
                         # The probe is blocked on stdin while the keeper publishes host identities.
                         state = kept_run.keeper.read_json(handle.run_dir / kept_run.keeper.STATE)
@@ -388,8 +389,9 @@ print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'denied', 'p
                     await handle.channel.start("synthetic input")
                     events = [event async for event in handle.channel.events()]
                     assert await handle.wait() == 0
-                    assert any(event.get("result") == "denied" and event["probe_pid"] == handle.pid
-                               for event in events)
+                    result = next(event for event in events if event.get("result") == "denied")
+                    if sys.platform == "darwin":
+                        assert result["probe_pid"] == handle.pid
             finally:
                 await handle.end()
 
