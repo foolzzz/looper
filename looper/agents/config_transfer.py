@@ -1256,6 +1256,9 @@ class _Importer:
         self.providers = {name: (row["id"], provider_spec(row)) for name, row in target.providers.items()}
         self.providers.setdefault(builtin.resolved_model.provider.name,
                                   (builtin.resolved_model.provider.id, builtin.resolved_model.provider))
+        self.provider_keys_present: set[str] = {
+            row["id"] for row in target.providers.values() if row.get("api_key")
+        }
         self.endpoints = {(name, e["protocol"]): Endpoint(identity, e["protocol"], e["base_url"],
                                                         e.get("use_runtime_default", False))
                           for name, row in target.providers.items() for e in row["endpoints"]
@@ -1494,6 +1497,10 @@ class _Importer:
 
             spec = replace(spec, id=provider_id)
             self.providers[label] = (provider_id, spec)
+            if spec.api_key:
+                self.provider_keys_present.add(provider_id)
+            else:
+                self.provider_keys_present.discard(provider_id)
             self.endpoints.update({(label, p): replace(e, provider_id=provider_id) for p, e in combined.items()})
             # Refresh models before subsequent profile/model validation.
             for model_key, resolved in list(self.models.items()):
@@ -2259,11 +2266,20 @@ class _Importer:
                         if raw_default in self.blocked_profiles or raw_default not in self.profiles:
                             raise ValueError(f"advisor_default_profile names no Agent Profile: {raw_default!r}")
                         advisor_default_id, advisor_spec = self.profiles[raw_default]
+                        model_key = (
+                            advisor_spec.resolved_model.provider.name,
+                            advisor_spec.resolved_model.model.name,
+                            advisor_spec.resolved_model.model.protocol.value,
+                        )
+                        if model_key in self.models:
+                            from dataclasses import replace
+
+                            advisor_spec = replace(advisor_spec, resolved_model=self.models[model_key])
                         from .advisor_profile import check_advisor_profile_compatibility
                         from .agent_settings import AgentType
                         from .ops import OpError
 
-                        present = frozenset(pid for pid, pspec in self.providers.values() if pspec.api_key)
+                        present = frozenset(self.provider_keys_present)
                         try:
                             check_advisor_profile_compatibility(
                                 AgentType.ADVISOR, raw_default, advisor_spec, present=present,

@@ -998,3 +998,268 @@ def test_plan_save_failure_rolls_back_advisor_finalization_for_recovery(
         assert (row["advisor_profile_state"], row["advisor_profile_code"]) == ("defaulted", "not_chosen")
 
     run_db(test, monkeypatch, setup=_seed)
+
+
+def test_unavailable_default_checkpoint_dispatches_and_ordinary_consult_decides_without_advisor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When the effective advisor default is unavailable, ``open_consult`` raises
+    ``advisor_default_unavailable``.
+    - A real checkpoint control flow (``_dispatch_ready`` -> ``_checkpoints`` -> ``_checkpoint`` ->
+      ``_start_consult``) consumes the refusal, records the named compatibility error, starts no advisor model,
+      and proceeds with normal Worker dispatch.
+    - An ordinary step consult (``_start_consult`` with ``checkpoint=False``) routes to the no-advisor
+      ``[DECISION]`` turn naming the compatibility error and completes the decision without starting any advisor."""
+    from looper.agents import advisor_profile
+    from looper.agents.message import MessageType
+    from looper.agents.tiers.planner import PlannerAgent, PlanStep, TaskPlan, _Consult
+    from looper.agents.tiers.planner_protocol import DecisionContext, ResultKind
+    from looper.db import projects as db_projects, tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, name="DefFailCheckpointProj", advisor="on")
+        task_id = await _make_task(pool, tmp_path, proj["id"])
+        await advisor_profile.finalize_unset_advisor_profile(task_id)
+
+        rt_claude = await pool.fetchval("SELECT id FROM agent_runtimes WHERE type = 'claude-code' LIMIT 1")
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type, enabled) "
+            "VALUES ('prov-cp-bad', 'CpBad', 'api_key', 'custom', false)"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('prov-cp-bad', 'anthropic-messages', 'https://api.example.test')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name) "
+            "VALUES ('model-cp-bad', 'prov-cp-bad', 'anthropic-messages', 'cp-bad-model')"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('agent-cp-bad', 'cp/bad', $1, 'model-cp-bad')", rt_claude,
+        )
+        await pool.execute(
+            "UPDATE projects SET advisor_default_profile_id = 'agent-cp-bad' WHERE id = $1", proj["id"],
+        )
+
+        # 1) Real checkpoint control flow: model reply replaced by a fixed advise/plan_review request.
+        published: list[Any] = []
+
+        async def _record_publish(env: Any) -> None:
+            published.append(env)
+
+        agent = PlannerAgent(task_id=task_id, runtime_root=tmp_path)
+        agent._bus = SimpleNamespace(publish=_record_publish)
+        crit = PlanStep("step-cp-1", 0, "Critical implementation", key="s1", difficulty="critical")
+        opt = PlanStep("step-opt-1", 1, "Ordinary follow-up", key="s2", status="deciding", depends_on=["step-cp-1"])
+        plan = TaskPlan("plan-cp", "goal-cp", "req", str(tmp_path), project_id=proj["id"],
+                        status="executing", steps=[crit, opt])
+        agent._plan = plan
+        await agent._refresh_project(plan)
+        await agent._save(plan, plan_row=True)
+
+        prompts: list[str] = []
+
+        async def _scripted_ask(kind: Any, message: str, parse: Any, **kwargs: Any) -> Any:
+            prompts.append(message)
+            if len(prompts) == 1:
+                body = json.dumps({
+                    "decision": "advise",
+                    "reason": "review critical step plan",
+                    "advice_request": _request("plan_review"),
+                })
+                return parse(f"```json\n{body}\n```")
+            body = json.dumps({
+                "decision": "accept",
+                "reason": "continue without advisor",
+            })
+            return parse(f"```json\n{body}\n```")
+
+        monkeypatch.setattr(agent, "_ask", _scripted_ask)
+
+        await agent._dispatch_ready(plan)
+
+        work_items = [env for env in published if env.message_type is MessageType.WORK_ITEM]
+        assert len(work_items) == 1
+        assert work_items[0].payload["task_id"] == "step-cp-1"
+        assert "advisor_consult" not in work_items[0].payload
+        assert crit.status == "dispatched"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", task_id) == 0
+        assert _seen(tmp_path) == []
+
+        # The named compatibility error is recorded in task activity and visible in task_advisor_view.
+        from looper.db import activity as db_activity
+
+        activities = await db_activity.list_activity(task_id)
+        assert any(
+            row["kind"] == "error" and "provider_disabled" in (row["summary"] or "") and "cp/bad" in (row["summary"] or "")
+            for row in activities
+        ), activities
+        view = await advisor_profile.task_advisor_view(
+            await db_tasks.get_task(task_id), await db_projects.get_project(proj["id"]),
+        )
+        assert view["error"] and "provider_disabled" in view["reasons"]
+
+        # 2) Ordinary decision consult: resumes as a no-advisor decision with the compatibility error shown.
+        opt_ctx = DecisionContext(step=opt.label, result=ResultKind.WORK, succeeded=True, review_required=False,
+                                  retries=0, max_retries=2, advise=True)
+        await agent._start_consult(
+            plan, opt, _request(), None, _Consult.about(opt, opt_ctx, ["Worker finished cleanly"]),
+        )
+        assert len(prompts) == 2
+        assert "unavailable" in prompts[1] and "provider_disabled" in prompts[1] and "cp/bad" in prompts[1]
+        assert "Allowed decisions now:" in prompts[1] and "advise" not in prompts[1].split("Allowed decisions now:")[1]
+        assert opt.status == "verified"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", task_id) == 0
+        assert _seen(tmp_path) == []
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_partial_project_config_import_uses_target_provider_key_presence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A partial project-only config import (omitting ``providers``) seeds provider
+    key-presence from the target database, so a compatible priced API-key profile whose provider already has
+    a key on target previews and applies CHANGED (not SKIPPED/api_key_missing), while a provider genuinely
+    without a key (or whose key is cleared by the import) still reports ``api_key_missing``."""
+    from looper.agents import config_transfer
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, name="PartialImpProj", advisor="on")
+        rt_claude = await pool.fetchval("SELECT id FROM agent_runtimes WHERE type = 'claude-code' LIMIT 1")
+
+        # Priced custom API-key provider WITH a saved key on target.
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type) "
+            "VALUES ('prov-imp-keyed', 'ImpKeyed', 'api_key', 'custom')"
+        )
+        await pool.execute("INSERT INTO llm_provider_secrets (provider_id, api_key) VALUES ('prov-imp-keyed', 'sk-target')")
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('prov-imp-keyed', 'anthropic-messages', 'https://api.example.test')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name, "
+            "input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok, cache_write_usd_per_mtok) "
+            "VALUES ('model-imp-keyed', 'prov-imp-keyed', 'anthropic-messages', 'imp-keyed-model', 3.0, 15.0, 0.3, 3.75)"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('agent-imp-keyed', 'imp/priced-with-key', $1, 'model-imp-keyed')", rt_claude,
+        )
+
+        # Priced custom API-key provider genuinely WITHOUT a key on target.
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type) "
+            "VALUES ('prov-imp-nokey', 'ImpNoKey', 'api_key', 'custom')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('prov-imp-nokey', 'anthropic-messages', 'https://api.example.test')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name, "
+            "input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok, cache_write_usd_per_mtok) "
+            "VALUES ('model-imp-nokey', 'prov-imp-nokey', 'anthropic-messages', 'imp-nokey-model', 3.0, 15.0, 0.3, 3.75)"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('agent-imp-nokey', 'imp/priced-no-key', $1, 'model-imp-nokey')", rt_claude,
+        )
+
+        # Setting the keyed profile through the operator API succeeds; setting the keyless one fails api_key_missing.
+        async with v1_api(tmp_path, pool) as call:
+            st_ok, body_ok = await call("advisor_project_default.update", {
+                "project_id": proj["id"], "profile_id": "imp/priced-with-key",
+            })
+            assert st_ok == 200 and body_ok["result"]["advisor_default_profile_id"] == "agent-imp-keyed"
+            st_no, body_no = await call("advisor_project_default.update", {
+                "project_id": proj["id"], "profile_id": "imp/priced-no-key",
+            })
+            assert st_no == 400 and "api_key_missing" in body_no["error"]["details"]["reasons"]
+
+        # Reset project default so the partial project import is a real change.
+        await pool.execute("UPDATE projects SET advisor_default_profile_id = NULL WHERE id = $1", proj["id"])
+
+        async with pool.acquire() as conn:
+            chunks = [c async for c in config_transfer.export_chunks(conn, include_projects=True, include_secrets=False)]
+        exported = json.loads("".join(chunks))
+        proj_entry = next(p for p in exported["projects"] if p["name"] == "PartialImpProj")
+
+        # 1) Partial project-only import (no providers section): keyed profile previews and applies CHANGED!
+        partial_keyed = {
+            "format": exported["format"],
+            "projects": [{
+                **proj_entry,
+                "execution": {**proj_entry["execution"], "advisor_default_profile": "imp/priced-with-key"},
+            }],
+        }
+        async with pool.acquire() as conn:
+            preview_ok = await config_transfer.run_import(conn, partial_keyed, apply=False)
+            applied_ok = await config_transfer.run_import(conn, partial_keyed, apply=True)
+        prev_changes = [e for e in preview_ok.changes if e.section == "projects" and e.key == "PartialImpProj"]
+        app_changes = [e for e in applied_ok.changes if e.section == "projects" and e.key == "PartialImpProj"]
+        assert prev_changes and prev_changes[0].action is config_transfer.Action.CHANGED, prev_changes
+        assert app_changes and app_changes[0].action is config_transfer.Action.CHANGED, app_changes
+        assert await pool.fetchval("SELECT advisor_default_profile_id FROM projects WHERE id = $1", proj["id"]) == "agent-imp-keyed"
+
+        # 2) Partial project-only import with a provider genuinely without a key still reports api_key_missing!
+        partial_nokey = {
+            "format": exported["format"],
+            "projects": [{
+                **proj_entry,
+                "execution": {**proj_entry["execution"], "advisor_default_profile": "imp/priced-no-key"},
+            }],
+        }
+        async with pool.acquire() as conn:
+            preview_no = await config_transfer.run_import(conn, partial_nokey, apply=False)
+            applied_no = await config_transfer.run_import(conn, partial_nokey, apply=True)
+        prev_skip = [e for e in preview_no.changes if e.section == "projects" and e.key == "PartialImpProj"]
+        app_skip = [e for e in applied_no.changes if e.section == "projects" and e.key == "PartialImpProj"]
+        assert prev_skip and prev_skip[0].action is config_transfer.Action.SKIPPED
+        assert "api_key_missing" in (prev_skip[0].reason or "")
+        assert app_skip and app_skip[0].action is config_transfer.Action.SKIPPED
+        assert "api_key_missing" in (app_skip[0].reason or "")
+        assert await pool.fetchval("SELECT advisor_default_profile_id FROM projects WHERE id = $1", proj["id"]) == "agent-imp-keyed"
+
+        # 3) Provider change inside the same import overrides target key-presence:
+        #    clearing ImpKeyed's key in the same import makes imp/priced-with-key report api_key_missing.
+        await pool.execute("UPDATE projects SET advisor_default_profile_id = NULL WHERE id = $1", proj["id"])
+        clear_key_import = {
+            "format": exported["format"],
+            "providers": [{
+                "name": "ImpKeyed", "vendor_type": "custom", "auth": "api_key",
+                "endpoints": {"anthropic-messages": {"base_url": "https://api.example.test"}},
+                "api_key": None,
+            }],
+            "projects": [{
+                **proj_entry,
+                "execution": {**proj_entry["execution"], "advisor_default_profile": "imp/priced-with-key"},
+            }],
+        }
+        async with pool.acquire() as conn:
+            preview_cleared = await config_transfer.run_import(conn, clear_key_import, apply=False)
+        cleared_skip = [e for e in preview_cleared.changes if e.section == "projects" and e.key == "PartialImpProj"]
+        assert cleared_skip and cleared_skip[0].action is config_transfer.Action.SKIPPED
+        assert "api_key_missing" in (cleared_skip[0].reason or "")
+
+        #    And supplying a key for ImpNoKey in the same import makes imp/priced-no-key compatible (CHANGED).
+        add_key_import = {
+            "format": exported["format"],
+            "providers": [{
+                "name": "ImpNoKey", "vendor_type": "custom", "auth": "api_key",
+                "endpoints": {"anthropic-messages": {"base_url": "https://api.example.test"}},
+                "api_key": "sk-added-by-import",
+            }],
+            "projects": [{
+                **proj_entry,
+                "execution": {**proj_entry["execution"], "advisor_default_profile": "imp/priced-no-key"},
+            }],
+        }
+        async with pool.acquire() as conn:
+            preview_added = await config_transfer.run_import(conn, add_key_import, apply=False)
+        added_changes = [e for e in preview_added.changes if e.section == "projects" and e.key == "PartialImpProj"]
+        assert added_changes and added_changes[0].action is config_transfer.Action.CHANGED, added_changes
+
+    run_db(test, monkeypatch, setup=_seed)

@@ -1785,16 +1785,42 @@ class PlannerAgent:
         """Open a consult about ``step`` (None: the plan) and send its first request in the background: the step
         waits (``consulting``), the others go on."""
         from .. import advisor
+        from ..ops import OpError
 
         spend = await self._advice_budget(step)
         source = advisor.Source.CHECKPOINT if consult.checkpoint else advisor.Source.OPTIONAL
         attempt = 1 if step is None else step.retries + (1 if consult.checkpoint else 2)
         kind = request.get("kind") if isinstance(request, Mapping) and isinstance(request.get("kind"), str) else None
-        consult.spawn_id = await advisor.open_consult(
-            advisor.Brief(self._task_id, step.step_id if step else None, attempt, source, self._last_record_id,
-                          asked=kind, evidence=(await self._evidence(plan, step)).fingerprint(),
-                          attempt_id=await self._attempt(step) if step is not None else None),
-            budget_usd=spend.consult_usd)
+        what = "the plan" if step is None else f"Step {step.label}"
+        try:
+            consult.spawn_id = await advisor.open_consult(
+                advisor.Brief(self._task_id, step.step_id if step else None, attempt, source, self._last_record_id,
+                              asked=kind, evidence=(await self._evidence(plan, step)).fingerprint(),
+                              attempt_id=await self._attempt(step) if step is not None else None),
+                budget_usd=spend.consult_usd)
+        except OpError as exc:
+            reason = (exc.details or {}).get("reason")
+            if reason not in ("advisor_default_unavailable", "advisor_off", "advisor_pending"):
+                raise
+            detail = str(exc)
+            if consult.checkpoint and step is not None:
+                await self._activity(
+                    "error",
+                    (f"The checkpoint of step {step.label} could not open an advisor consult ({detail}); "
+                     "it starts as planned")[:500],
+                    category=db_activity.ActivityCategory.PROGRESS,
+                )
+                return
+            await self._activity(
+                "error",
+                f"{what}: could not open an advisor consult ({detail})"[:500],
+                category=db_activity.ActivityCategory.PROGRESS,
+            )
+            await self._consult_ended(
+                plan, step, consult,
+                advisor.Ended(SpawnState.FAILED, failure="unavailable", detail=detail),
+            )
+            return
         if not consult.material:
             consult.material = self._plan_material(plan) if step is None else self._advice_material(
                 plan, step, consult.report)
@@ -1802,7 +1828,6 @@ class PlannerAgent:
         if step is not None:
             step.status = "consulting"
             await self._save(plan, step)
-        what = "the plan" if step is None else f"Step {step.label}"
         await self._activity("phase", f"{what}: asking the advisor ({source.value}"
                                       + (f", {kind}" if kind else "") + ")", category=db_activity.ActivityCategory.PROGRESS)
         self._resend(plan, consult, request, bindings)
