@@ -263,6 +263,7 @@ def test_the_profile_lets_setuid_ps_leave_the_sandbox(tmp_path):
     assert "/bin/ps" not in bwrap
 
 
+@pytest.mark.darwin_kernel
 def test_a_confined_launch_can_run_ps(tmp_path):
     """Run the process-identity command inside a confined launch. Skip off macOS."""
     if sys.platform != "darwin":
@@ -498,6 +499,7 @@ def test_linux_wrapper_uses_the_verified_absolute_bwrap(tmp_path, monkeypatch):
     assert wrapped[1:4] == ["--dev-bind", "/", "/"]
 
 
+@pytest.mark.darwin_kernel
 def test_generated_policy_positive_and_negative_controls(tmp_path):
     """The generated Seatbelt profile can read the task file and cannot read the runtime root."""
     if sys.platform != "darwin":
@@ -912,6 +914,7 @@ def test_procargs_probe_accepts_only_a_permission_denial(tmp_path, monkeypatch):
     assert "procargs_denied = rc != 0" not in pc._GENERATED_POLICY_PROBE
 
 
+@pytest.mark.darwin_kernel
 def test_confined_profile_runs_process_identity_and_denies_procargs(tmp_path):
     """Looper's own process-identity checks work under the profile. kern.procargs stays denied."""
     if sys.platform != "darwin":
