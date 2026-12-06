@@ -144,6 +144,8 @@ This task's project has the advisor enabled and needs an advisor profile initial
   that list (or null if none fits / none_compatible) and a required "reason". If the requirement or user names a
   compatible profile on the list, choose it; otherwise pick one whose price fits the per-consult budget after the
   judge round. Never invent an id; a user choice cannot be overwritten.
+Saving the plan without choosing a profile turns the advisor off for this task, and advise is refused
+until you or the user pick one. The suggested default is not used unless you choose it.
 """
 
 # How the Planner uses its role tools: after ``TOOLS_GUIDE``, in a project that lets its Planners define roles.
@@ -1093,7 +1095,9 @@ ADVISOR_INIT_TOOLS: tuple[Tool, ...] = (
                     "Call with {} first to inspect compatible profiles, per-million-token prices (null means unknown, "
                     "not free), consult budgets, the judge profile (deducted first; at least $0.10 must remain), and "
                     "the suggested default. Then call with profile_id (from the returned list, or null to decline) and "
-                    "required reason. Cannot overwrite a user-chosen advisor profile or change Planner/Worker/Reviewer.",
+                    "required reason. Saving the plan without choosing a profile turns the advisor off for this task; "
+                    "the suggested default is not used unless you choose it. Cannot overwrite a user-chosen advisor "
+                    "profile or change Planner/Worker/Reviewer.",
         schema={"type": "object", "additionalProperties": False, "properties": {
             "profile_id": {"type": ["string", "null"], "minLength": 1,
                            "description": "A compatible profile's id or name from this tool's list, or null to "

@@ -10394,9 +10394,11 @@ first turn stay as they were (`tests/test_advisor_off.py` hashes them).
     to the Planner and exported/imported in `looper-config/v4`, never altering legacy `NULL` tasks).
   - Each consult snapshots the effective advisor profile on `agent_spawns.profile_id` and any task-overridden
     `advice_check` profile on `agent_spawns.judge_profile_id`, so follow-up rounds keep the profile they started with.
-  - When the Planner saves a plan while still `pending`, `UNSET_POLICY` (`AdvisorUnsetPolicy.DEFAULTED`, a single
-    typed decision point) transitions the task to `defaulted` with typed code (`not_chosen` / `incompatible`) so
-    consults continue via the visible default chain until the maintainer chooses whether to switch to `off`.
+  - When the Planner saves a plan while still `pending`, `UNSET_POLICY` (`AdvisorUnsetPolicy.OFF`) transitions
+    the task to `off` with typed code (`not_chosen` / `incompatible`). Consults are refused (`advisor_off`) until
+    the Planner or the user picks a profile. A row already stored as `defaulted`, including one restored by import,
+    still resolves the visible project → role → built-in chain. Pre-upgrade tasks (`NULL`) and consults already
+    open keep their previous resolution.
 
 - **Two roles with no tools.** `advisor` answers; `advice_check` judges a request before it is sent. Their
   runtime needs `run` and `no_tools` (`ROLE_CAPABILITIES`). Only their role layer (Settings → Roles) chooses their

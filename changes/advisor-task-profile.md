@@ -5,3 +5,7 @@
   - Added `POST /api/v1/tasks/advisor_profile` (and generated CLI), optional `advisor_profile_id` on `tasks.create`, and Task Create / Task Agents UI controls so users can configure or override `advisor` and `advice_check` profiles per task with user choices taking precedence over the Planner.
   - Added operator-only `advisor_project_default.get` / `advisor_project_default.update` (with `looper-config/v4` export/import), per-consult profile snapshotting on `agent_spawns`, and a dedicated **Platform features** (`platform_feature`) group in Settings → Model Uses for `advisor` and `advice_check`.
   - Pre-upgrade tasks (`advisor_profile_state IS NULL`) and projects with `advisor` off keep their existing behavior and byte-identical Planner prompts/contracts unchanged.
+
+### Changed
+
+- New tasks in projects with the advisor on no longer consult the advisor unless the Planner (or the user) picks an advisor profile for the task.

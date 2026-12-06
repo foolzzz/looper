@@ -3,7 +3,7 @@
 Covers design sections 5.1-5.8, 6, 7, and 8.1:
 - Planner tool ``looper_task_advisor_init`` read/write, compatibility filtering, and user-precedence refusal.
 - Consult profile snapshotting on ``agent_spawns`` (advisor + advice_check) vs legacy NULL tasks.
-- Unset plan finalization under ``UNSET_POLICY`` (option B ``defaulted`` and option A ``off``) and explicit decline.
+- Unset plan finalization under ``UNSET_POLICY`` (``off``) and an explicit ``defaulted`` row, plus decline.
 - Contract rejection of ``advise`` while ``pending`` or ``off`` (zero ``agent_spawns`` rows).
 - Entry-point negative cases across tool, ``tasks.advisor_profile``, ``tasks.create``, ``tasks.agents``,
   ``looper_task_update``, import, ``open_consult``/``_ask``/``_judge``, checkpoints, and ``start_over``.
@@ -297,11 +297,14 @@ def test_unset_plan_finalization_both_policies_and_decline_and_advise_refusal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """8.1.4 & 8.1.5:
-    - Saving a plan while ``pending`` finalizes via ``UNSET_POLICY`` (``defaulted`` currently, ``off`` under option A).
-    - Explicit ``profile_id: null`` decline moves to ``off``/``declined``, skips checkpoints, blocks ``advise``, and
-      writes a typed summary line without mislabeling skipped checkpoints.
-    - ``advise`` while ``pending`` (``advisor_profile_unset``) or ``off`` (``advisor_off``) is rejected with zero
-      ``agent_spawns`` rows.
+    - Saving a plan while ``pending`` finalizes via ``UNSET_POLICY`` (``off``). ``advise`` is then refused with
+      ``advisor_off`` and no ``agent_spawns`` row. Flipping ``UNSET_POLICY`` back to ``DEFAULTED`` fails this check.
+    - An explicit ``DEFAULTED`` policy still stores ``defaulted`` and resolves the visible default chain, for rows
+      import can restore and rows already stored that way.
+    - A rejected choice under the active policy stores ``off``/``incompatible``, skips checkpoints, blocks
+      ``advise``, and writes a typed summary line without mislabeling skipped checkpoints.
+    - Explicit ``profile_id: null`` decline moves to ``off``/``declined``.
+    - ``advise`` while ``pending`` (``advisor_profile_unset``) is rejected with zero ``agent_spawns`` rows.
     """
     from looper.agents import advisor, advisor_profile
     from looper.agents.advisor_profile import AdvisorUnsetPolicy, finalize_unset_advisor_profile
@@ -328,19 +331,35 @@ def test_unset_plan_finalization_both_policies_and_decline_and_advise_refusal(
             await advisor.open_consult(advisor.Brief(t_pend, None, 1, advisor.Source.OPTIONAL), budget_usd=1.0)
         assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", t_pend) == 0
 
-        # 2) Default policy (option B: DEFAULTED) transitions pending -> defaulted/not_chosen and runs default chain.
-        fin_b = await finalize_unset_advisor_profile(t_pend)
+        # 2) Active policy (OFF) transitions pending -> off/not_chosen. advise is advisor_off and spawns nothing.
+        #    This fails if UNSET_POLICY is flipped back to DEFAULTED.
+        fin_off = await finalize_unset_advisor_profile(t_pend)
+        assert fin_off is not None and fin_off["state"] == "off" and fin_off["code"] == "not_chosen"
+        row_off = await db_tasks.get_task(t_pend)
+        assert row_off["advisor_profile_state"] == "off" and row_off["advisor_profile_id"] is None
+        await agent._refresh_project(plan)
+        checked_saved = await agent._asking(plan, None, lambda text: parse_plan(text, advisor=True, advise=True))
+        with pytest.raises(ProtocolError, match="advisor_off"):
+            checked_saved(advise_reply)
+        with pytest.raises(OpError) as exc_saved:
+            await advisor.open_consult(advisor.Brief(t_pend, None, 1, advisor.Source.OPTIONAL), budget_usd=1.0)
+        assert exc_saved.value.details and exc_saved.value.details.get("reason") == "advisor_off"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", t_pend) == 0
+
+        # Explicit DEFAULTED still stores defaulted and resolves the visible default chain (import / existing rows).
+        t_def = await _make_task(pool, tmp_path, proj["id"])
+        fin_b = await finalize_unset_advisor_profile(t_def, policy=AdvisorUnsetPolicy.DEFAULTED)
         assert fin_b is not None and fin_b["state"] == "defaulted" and fin_b["code"] == "not_chosen"
-        row_b = await db_tasks.get_task(t_pend)
+        row_b = await db_tasks.get_task(t_def)
         assert row_b["advisor_profile_state"] == "defaulted" and row_b["advisor_profile_id"] is None
-        snap_adv, _ = await advisor_profile.snapshot_profiles_for_consult(t_pend)
+        snap_adv, _ = await advisor_profile.snapshot_profiles_for_consult(t_def)
         assert snap_adv == "agent-claude-code-fable-5-2"
 
-        # 3) Option A (UNSET_POLICY = OFF) transitions pending -> off/not_chosen (and incompatible when rejected);
-        #    checkpoints skip advisor, advise is rejected with advisor_off, and summary states off.
+        # 3) A rejected choice under the active policy stores off/incompatible; checkpoints skip the advisor,
+        #    advise is rejected with advisor_off, and the summary states off.
         t_off = await _make_task(pool, tmp_path, proj["id"])
         fin_a = await finalize_unset_advisor_profile(
-            t_off, last_rejected=("bad-prof", ("price_blocks_cap",)), policy=AdvisorUnsetPolicy.OFF,
+            t_off, last_rejected=("bad-prof", ("price_blocks_cap",)),
         )
         assert fin_a is not None and fin_a["state"] == "off" and fin_a["code"] == "incompatible"
         agent_off = PlannerAgent(task_id=t_off, runtime_root=tmp_path)
@@ -430,8 +449,8 @@ def test_legacy_null_task_and_project_default_and_advice_check_override(
             assert seen[0]["as"] == "judge" and seen[0]["model"] == "claude-sonnet-5-5"
             assert seen[1]["as"] == "advisor" and seen[1]["model"] == "claude-fable-5-2"
 
-            # User overrides advice_check on the new task (after finalizing defaulted -> uses project default opus).
-            await advisor_profile.finalize_unset_advisor_profile(new_id)
+            # A stored defaulted row (not the active unset policy) uses the project default (opus).
+            await advisor_profile.finalize_unset_advisor_profile(new_id, policy=advisor_profile.AdvisorUnsetPolicy.DEFAULTED)
             st_j, body_j = await call("tasks.advisor_profile", {
                 "task_id": new_id, "role": "advice_check", "profile_id": "claude-code/opus",
             })
@@ -546,6 +565,14 @@ def test_entry_point_refusals_advisor_off_import_and_start_over(
             reason="from export",
         )
         assert res_imp["state"] == "planner" and res_imp["profile_id"] == "agent-claude-code-opus"
+        # An exported defaulted row is restored as defaulted. The active unset policy does not write this state.
+        tid_imp_def = await _make_task(pool, tmp_path, proj_on["id"])
+        res_def = await set_task_advisor_profile(
+            tid_imp_def, caller=AdvisorProfileCaller.IMPORT, profile_id=None, exported_state="defaulted",
+            exported_code="not_chosen", reason="from export",
+        )
+        assert res_def["state"] == "defaulted" and res_def["code"] == "not_chosen"
+        assert (await db_tasks.get_task(tid_imp_def))["advisor_profile_state"] == "defaulted"
         # Incompatible profile with exported_state == 'planner' is refused.
         await pool.execute(
             "INSERT INTO llm_providers (id, name, auth, vendor_type) VALUES ('p-bad', 'Bad', 'api_key', 'custom')"
@@ -578,7 +605,9 @@ def test_entry_point_refusals_advisor_off_import_and_start_over(
         await ops_p.call(hdr_p, "looper_task_advisor_init", {"profile_id": "claude-code/opus", "reason": "ok"})
         ops_o, hdr_o = _planner_ops(tid_off_s)
         await ops_o.call(hdr_o, "looper_task_advisor_init", {"profile_id": None, "reason": "skip"})
-        await advisor_profile.finalize_unset_advisor_profile(tid_def_s)
+        await advisor_profile.finalize_unset_advisor_profile(
+            tid_def_s, policy=advisor_profile.AdvisorUnsetPolicy.DEFAULTED,
+        )
         for tid in (tid_u, tid_legacy, tid_plan, tid_off_s, tid_def_s):
             await pool.execute("UPDATE tasks SET status = 'stopped' WHERE id = $1", tid)
             assert await db_tasks.reset_task_for_restart(tid, keep_steps=False, expected_status="stopped", notify=False)
@@ -700,7 +729,7 @@ def test_defaulted_resolution_preserves_failure_and_never_starts_wrong_model(
     async def test(pool: Any) -> None:
         proj = await _make_project(pool, tmp_path, name="DefFailProj", advisor="on")
         task_id = await _make_task(pool, tmp_path, proj["id"])
-        await advisor_profile.finalize_unset_advisor_profile(task_id)
+        await advisor_profile.finalize_unset_advisor_profile(task_id, policy=advisor_profile.AdvisorUnsetPolicy.DEFAULTED)
 
         # Case A1: Project default points to an unresolvable/missing profile -> must NOT fall through to role/built-in!
         default_missing = await advisor_profile.resolve_default_advisor(
@@ -932,10 +961,11 @@ def test_plan_save_failure_rolls_back_advisor_finalization_for_recovery(
     """Blocker 5: Planner's unset advisor finalization and plan save commit atomically as ONE transaction.
     If saving the plan fails, advisor_profile_state remains 'pending' so a restarted Planner still gets
     looper_task_advisor_init; once save succeeds, both plan and finalized state persist together."""
-    from looper.agents import advisor_profile
+    from looper.agents import advisor, advisor_profile
     from looper.agents.message import MessageEnvelope, MessageType
+    from looper.agents.ops import OpError
     from looper.agents.tiers.planner import PlannerAgent, TaskPlan
-    from looper.agents.tiers.planner_protocol import PlanReply, StepSpec
+    from looper.agents.tiers.planner_protocol import PlanReply, ProtocolError, StepSpec, parse_plan
     from looper.db import plans as db_plans, tasks as db_tasks
 
     async def test(pool: Any) -> None:
@@ -987,7 +1017,8 @@ def test_plan_save_failure_rolls_back_advisor_finalization_for_recovery(
         assert await db_plans.load(task_id) is None
         assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "pending"
 
-        # 3) Recovery: when both succeed, BOTH plan and defaulted advisor state commit together!
+        # 3) Recovery: when both succeed, BOTH plan and off advisor state commit together.
+        #    advise is refused with advisor_off and no agent_spawns row.
         monkeypatch.setattr(advisor_profile, "finalize_unset_advisor_profile", orig_finalize)
         plan3 = TaskPlan("plan-3", "goal-1", "req", str(tmp_path), project_id=proj["id"])
         agent._plan = plan3
@@ -995,7 +1026,15 @@ def test_plan_save_failure_rolls_back_advisor_finalization_for_recovery(
         loaded = await db_plans.load(task_id)
         assert loaded is not None and loaded["plan"]["plan_id"] == "plan-3"
         row = await db_tasks.get_task(task_id)
-        assert (row["advisor_profile_state"], row["advisor_profile_code"]) == ("defaulted", "not_chosen")
+        assert (row["advisor_profile_state"], row["advisor_profile_code"]) == ("off", "not_chosen")
+        checked = await agent._asking(plan3, None, lambda text: parse_plan(text, advisor=True, advise=True))
+        advise_reply = f"```json\n{json.dumps({'advise': {'advice_request': _request()}})}\n```"
+        with pytest.raises(ProtocolError, match="advisor_off"):
+            checked(advise_reply)
+        with pytest.raises(OpError) as exc_off:
+            await advisor.open_consult(advisor.Brief(task_id, None, 1, advisor.Source.OPTIONAL), budget_usd=1.0)
+        assert exc_off.value.details and exc_off.value.details.get("reason") == "advisor_off"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", task_id) == 0
 
     run_db(test, monkeypatch, setup=_seed)
 
@@ -1019,7 +1058,7 @@ def test_unavailable_default_checkpoint_dispatches_and_ordinary_consult_decides_
     async def test(pool: Any) -> None:
         proj = await _make_project(pool, tmp_path, name="DefFailCheckpointProj", advisor="on")
         task_id = await _make_task(pool, tmp_path, proj["id"])
-        await advisor_profile.finalize_unset_advisor_profile(task_id)
+        await advisor_profile.finalize_unset_advisor_profile(task_id, policy=advisor_profile.AdvisorUnsetPolicy.DEFAULTED)
 
         rt_claude = await pool.fetchval("SELECT id FROM agent_runtimes WHERE type = 'claude-code' LIMIT 1")
         await pool.execute(

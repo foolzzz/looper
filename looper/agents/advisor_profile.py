@@ -7,10 +7,9 @@ Design summary:
   (``user``).
 - The Planner initializes ``pending`` tasks through ``looper_task_advisor_init`` (``planner`` or ``off``/``declined``).
   A user write always wins and the Planner can never overwrite ``user``.
-- Pending decision (option A vs option B): ``UNSET_POLICY`` is the single typed decision point for what
-  happens when the Planner saves a plan while the task is still ``pending``. Currently ``DEFAULTED`` (option B:
-  advice runs via the visible project -> role -> built-in default chain with a typed ``defaulted`` marker);
-  switching to ``OFF`` (option A) disables advice until the user selects a profile.
+- ``UNSET_POLICY`` is the single typed decision for a plan saved while the task is still ``pending``.
+  It is ``OFF``: the advisor stays off until the Planner or the user picks a profile. ``DEFAULTED`` remains
+  so an import, or a row already stored as ``defaulted``, still resolves the visible default chain.
 - ``advice_check`` is user-overridable per task and never initialized by the Planner; unset keeps role -> built-in.
 """
 
@@ -67,14 +66,14 @@ class AdvisorProfileCaller(str, Enum):
 
 
 class AdvisorUnsetPolicy(str, Enum):
-    """Single typed decision point (option A vs option B) when the Planner does not set a profile."""
+    """What a plan saved while the advisor profile is still pending does. ``OFF`` is active."""
 
-    DEFAULTED = "defaulted"  # option B (current): visible fallback default chain, preserves existing consult behavior
-    OFF = "off"              # option A (pending decision): disable advice for the task until user sets one
+    DEFAULTED = "defaulted"  # stored rows and imports: visible project -> role -> built-in chain
+    OFF = "off"              # active policy: no advice until the Planner or the user picks a profile
 
 
-# Pending user decision: keep option B so today's advice behavior is unchanged for unset tasks.
-UNSET_POLICY: AdvisorUnsetPolicy = AdvisorUnsetPolicy.DEFAULTED
+# A plan saved while the task is still pending turns the advisor off.
+UNSET_POLICY: AdvisorUnsetPolicy = AdvisorUnsetPolicy.OFF
 
 
 def unset_target_state(policy: AdvisorUnsetPolicy | None = None) -> AdvisorProfileState:
@@ -815,14 +814,18 @@ async def planner_advisor_init_read(
             "name": suggested["name"],
             "source": suggested["source"],
             **({"error": suggested["error"], "reasons": suggested["reasons"]} if suggested.get("error") else {}),
-            "note": "Suggestion only, not active until you choose it with looper_task_advisor_init.",
+            "note": (
+                "Suggestion only. It is not used unless you choose it with looper_task_advisor_init. "
+                "Saving the plan without a choice turns the advisor off for this task."
+            ),
         },
         "note": (
             "Choose only from profiles listed above (profile_id plus required reason). "
             "If the requirement or user names a compatible profile here, choose it; otherwise pick one whose price "
             "fits the per-consult budget after the judge round. "
             "A price of null means Looper does not know it, not that it is free. "
-            "If profiles is empty (none_compatible), call with profile_id null and a reason; do not invent an id."
+            "If profiles is empty (none_compatible), call with profile_id null and a reason; do not invent an id. "
+            "Saving the plan without choosing a profile turns the advisor off for this task."
         ),
     }
 

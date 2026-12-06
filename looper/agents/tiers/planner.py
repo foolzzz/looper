@@ -1373,7 +1373,8 @@ class PlannerAgent:
         if self._advisor_init_pending:
             offer.append(
                 "Before you submit your plan (or ask the advisor), call looper_task_advisor_init with {} to inspect "
-                "compatible advisor profiles, then call it again with profile_id and reason."
+                "compatible advisor profiles, then call it again with profile_id and reason. "
+                "Saving the plan without that choice turns the advisor off for this task."
             )
         if spend is not None:
             from .planner_advice import offer_lines
