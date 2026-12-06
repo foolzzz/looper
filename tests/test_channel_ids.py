@@ -163,3 +163,29 @@ def test_the_manager_relays_a_notice_to_the_added_bot(tmp_path: Path) -> None:
 
     (envelope,) = asyncio.run(main())
     assert envelope.message_type is MessageType.CHAT_NOTICE and envelope.target.agent_id == "channel-telegram-2"
+
+
+def test_probe_interrupt_a_fails_first() -> None:
+    """Throwaway probe: a failure recorded before the session is interrupted."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    mark = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "looper-rerun-probe-interrupt"
+    mark.write_text("failed")
+    raise AssertionError("probe: fails, then the session is interrupted")
+
+
+def test_probe_interrupt_b_interrupts_the_session() -> None:
+    """Throwaway probe: interrupts the whole pytest session (exit code 2) after the failure above."""
+    import os
+    import tempfile
+    import time
+    from pathlib import Path
+
+    mark = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "looper-rerun-probe-interrupt"
+    deadline = time.monotonic() + 120
+    while not mark.exists() and time.monotonic() < deadline:
+        time.sleep(1)
+    time.sleep(5)  # let the failure's report reach the controller first
+    raise KeyboardInterrupt
