@@ -19,52 +19,85 @@ from tests.db_support import run_db
 
 DOC = Path(__file__).resolve().parents[1] / "docs" / "architecture" / "outbound-claimed-recovery.md"
 _TEST_ID = re.compile(r"^`(?P<name>test_[a-z0-9_]+)`$")
-_OWNED = {(cell, stop) for cell in ("2", "3", "4") for stop in ("G", "C", "K")}
+_RULE_CELL = re.compile(r"^:?-+:?$")
+_STATES = {"2", "3", "4"}
+_STOPS = {"G", "C", "K"}
+_OWNED = {(cell, stop) for cell in _STATES for stop in _STOPS}
 
 
-def _declarations(text: str) -> list[tuple[str, str, str]]:
-    """Every cells-table row, including a cell this stage does not own and a repeated key.
+def _cells_table(text: str) -> list[str]:
+    """Lines of the Cells table only, from its header through the line that ends it.
 
-    The header and the rule row are not declarations. Skipping a row before this list
-    used to hide an out-of-range cell. A mapping built first used to hide a duplicate.
+    A later heading, a blank line or prose ends the table. Other sections are not read.
     """
+    lines = text.splitlines()
+    start = next((index for index, line in enumerate(lines) if line.strip() == "## Cells"), None)
+    assert start is not None, "row '## Cells' is missing"
+    table = []
+    for line in lines[start + 1:]:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            break
+        if not stripped.startswith("|"):
+            if table:
+                break
+            continue
+        table.append(stripped)
+    assert table, "row '## Cells' has no table"
+    return table
+
+
+def _row_cells(line: str) -> list[str]:
+    return [part.strip() for part in line.strip().strip("|").split("|")]
+
+
+def _declarations(text: str) -> list[tuple[str, list[str]]]:
+    """Every data row of the Cells table, as ``(line, cells)``.
+
+    The header and the rule row are not declarations. A short row, an unknown
+    stop and a state outside 2, 3 and 4 stay in this list. Skipping them here
+    used to leave the table test green. No mapping is built.
+    """
+    table = _cells_table(text)
+    header = _row_cells(table[0])
+    assert header == ["Cell", "Stop", "Evidence"], f"row {table[0]!r} is not the Cells header"
     rows = []
-    for line in text.splitlines():
-        if not line.startswith("| "):
+    for line in table[1:]:
+        cells = _row_cells(line)
+        if len(cells) == 3 and all(_RULE_CELL.fullmatch(cell) for cell in cells):
             continue
-        parts = [part.strip() for part in line.strip().strip("|").split("|")]
-        if len(parts) != 3:
-            continue
-        cell, stop, evidence = parts
-        if stop not in {"G", "C", "K"} or not cell.isdigit():
-            continue
-        rows.append((cell, stop, evidence))
+        rows.append((line, cells))
     return rows
 
 
 def test_stop_table_names_a_collected_test_or_a_known_limit():
-    """Every owned cell names a test this file collects, or a kill has a written limit."""
+    """Every Cells-table row names a collected test, or a kill has a written limit."""
     text = DOC.read_text(encoding="utf-8")
-    rows = _declarations(text)
-    keys = [(cell, stop) for cell, stop, _evidence in rows]
-    duplicates = sorted({key for key in keys if keys.count(key) > 1})
-    assert not duplicates, duplicates
-    outside = sorted(key for key in keys if key not in _OWNED)
-    assert not outside, outside
-    found = {(cell, stop): evidence for cell, stop, evidence in rows}
-    assert set(found) == _OWNED
+    rows = []
+    for line, cells in _declarations(text):
+        assert len(cells) == 3, f"row {line!r} needs three columns"
+        cell, stop, evidence = cells
+        assert cell and stop, f"row {line!r} needs both coordinates"
+        assert cell in _STATES, f"row {line!r} has state {cell} outside 2, 3, 4"
+        assert stop in _STOPS, f"row {line!r} has unknown stop {stop}"
+        rows.append((cell, stop, evidence, line))
+    keys = [(cell, stop) for cell, stop, _evidence, _line in rows]
+    duplicates = [line for cell, stop, _evidence, line in rows if keys.count((cell, stop)) > 1]
+    assert not duplicates, f"duplicate row {duplicates}"
+    found = {(cell, stop): evidence for cell, stop, evidence, _line in rows}
+    assert set(found) == _OWNED, sorted(set(found) ^ _OWNED)
     assert "see #2199" in text and "see #2200" in text
     required = []
     for (cell, stop), evidence in sorted(found.items()):
         match = _TEST_ID.match(evidence)
         if stop in {"G", "C"}:
-            assert match, f"cell {cell} {stop} needs its own test id"
-            required.append(match.group("name"))
+            assert match, f"row {cell} {stop} needs its own test id"
+            required.append((cell, stop, match.group("name")))
         elif match:
-            required.append(match.group("name"))
+            required.append((cell, stop, match.group("name")))
         else:
             assert evidence.startswith("known-limit: ") and len(evidence) > len("known-limit: ") + 40, (
-                f"cell {cell} K needs a test id or a known-limit reason")
+                f"row {cell} {stop} needs a test id or a known-limit reason")
     root = DOC.parents[2]
     # A shard run sets LOOPER_TEST_SHARD. The nested collection must not inherit it, or this
     # file is reassigned and every test is deselected.
@@ -82,7 +115,9 @@ def test_stop_table_names_a_collected_test_or_a_known_limit():
         if "::" not in line:
             continue
         names.add(line.strip().split("::")[-1].split("[")[0])
-    missing = [name for name in required if name not in names]
+    missing = [
+        f"row {cell} {stop} names uncollected {name}"
+        for cell, stop, name in required if name not in names]
     assert not missing, missing
 
 
