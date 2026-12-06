@@ -461,7 +461,12 @@ class LarkChannelAdapter(ChannelAdapter):
                     or (cached_chat is not None and cached_parent is None and reply_to is not None
                         and envelope.message_type is not MessageType.STATUS_UPDATE)
                 )
-                if chat_mismatch or parent_mismatch:
+                thread_mismatch = (
+                    reply_in_thread is False
+                    and reply_to is not None
+                    and reply_to in self._thread_messages
+                )
+                if chat_mismatch or parent_mismatch or thread_mismatch:
                     logger.warning(
                         _ROUTE_CACHE_MISMATCH_LOG,
                         self.channel_id, corr_id, cached_chat, cached_parent, route_chat, reply_to,
@@ -552,8 +557,15 @@ class LarkChannelAdapter(ChannelAdapter):
                         _ACTIVE_STATUS_ROUTE.reset(token)
                 case StatusKind.PROGRESS:
                     # Task progress leaves the status line alone and does not populate live routing caches.
+                    # Online non-thread progress keeps main's chat send; only explicit thread progress or
+                    # post-restart recovery (correlation absent from live cache) replies to the parent message.
                     text = str(envelope.payload["text"])
-                    if resolved.from_route and resolved.reply_to is not None:
+                    use_reply = (
+                        resolved.from_route
+                        and resolved.reply_to is not None
+                        and (resolved.reply_in_thread is True or corr_id not in self._correlation_chat)
+                    )
+                    if use_reply:
                         await store_envelope_body(self.channel_id, envelope, text,
                                                   chat=resolved.chat_id, group=True)
                         try:
@@ -569,8 +581,12 @@ class LarkChannelAdapter(ChannelAdapter):
                                                    outcome=(PostOutcome.REJECTED if exc.refused
                                                             else PostOutcome.UNKNOWN))
                         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
+                    group = (
+                        False if (resolved.from_route and resolved.reply_to is None)
+                        else corr_id in self._group_message
+                    )
                     await store_envelope_body(self.channel_id, envelope, text,
-                                              chat=resolved.chat_id, group=resolved.reply_to is not None)
+                                              chat=resolved.chat_id, group=group)
                     return await self._send_message(resolved.chat_id, text, **receipt_kwargs)
             return DeliveryReceipt(channel=self.channel_type, success=True)
 

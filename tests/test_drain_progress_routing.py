@@ -153,9 +153,11 @@ def test_task_progress_reaches_original_chat_once(agent_db, tmp_path, monkeypatc
             (sent,) = api.sent
             assert sent["text"] == text
             assert sent["chat_id"] == (int(chat) if restart else 101)
-        else:
-            # For Lark, the envelope's reply_route is authoritative over conflicting in-memory caches.
+        elif restart:
             assert transport.calls == [("reply", {"message_id": "om_question", "markdown": text})]
+        else:
+            # Online non-thread progress keeps main's chat send; for Lark the route's chat_id wins over stale cache.
+            assert transport.calls == [("send", {"chat_id": chat, "markdown": text})]
 
         # Another startup replays the same journal; the acknowledged task report cannot send again.
         bus = MessageBus(runtime_root=tmp_path)

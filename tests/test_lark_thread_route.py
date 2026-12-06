@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,10 @@ import pytest
 
 from looper.agents import card_actions
 from looper.agents.bus import MessageBus
-from looper.agents.channels import lark
+from looper.agents.channels import lark, lark_cli
 from looper.agents.channels.allowlist import SenderAllowlist
 from looper.agents.channels.lark import LarkChannelAdapter
+from looper.agents.channels.lark_transport import CliTransport
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
 from looper.agents.tiers.manager import _reply_route, reply_envelope
 from looper.agents.tiers.task import Task, TaskRouter
@@ -154,6 +156,13 @@ def test_thread_question_replayed_after_restart_keeps_thread_for_answer_card_sta
         try:
             replayed_inbound = replayed_bus.get_queue("manager").get_nowait()
             assert replayed_inbound.message_id == inbound.message_id
+            # Raw inbound envelope from the journal must itself carry reply_in_thread (not reconstructed).
+            assert replayed_inbound.metadata["reply_route"] == {
+                "chat_id": "oc_group",
+                "reply_to": "om_thread_q",
+                "reply_in_thread": True,
+            }
+            assert type(replayed_inbound.metadata["reply_route"]["reply_in_thread"]) is bool
             route_meta = _reply_route(replayed_inbound)
             assert route_meta["reply_route"] == {
                 "chat_id": "oc_group",
@@ -241,6 +250,10 @@ def test_thread_question_replayed_after_restart_keeps_thread_for_answer_card_sta
         "channel-lark_bot" in line and "chat=oc_group" in line and "parent=om_thread_q" in line
         for line in info_lines
     )
+    assert not [
+        rec for rec in caplog.records
+        if rec.levelno == logging.WARNING and "reply_route differs from cache" in rec.getMessage()
+    ]
 
 
 def test_thread_reply_survives_thread_set_eviction(
@@ -350,11 +363,13 @@ def test_answers_outside_threads_are_byte_identical_and_log_nothing(
     "answer_group_route_over_dm_cache",
     "status_phase_diff_cache",
     "task_progress_diff_cache",
+    "task_progress_non_thread_diff_cache",
+    "thread_false_route_over_thread_cache",
 ])
 def test_envelope_route_wins_over_conflicting_cache_and_logs_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str,
 ) -> None:
-    """(d) Across every send entry point, when cached chat/parent differs from reply_route, route wins and warns."""
+    """(d) Across every send entry point, when cached chat/parent/thread differs from reply_route, route wins and warns."""
     monkeypatch.setattr(card_actions, "bind", AsyncMock())
 
     async def main() -> None:
@@ -419,6 +434,33 @@ def test_envelope_route_wins_over_conflicting_cache_and_logs_warning(
                 assert transport.calls == [
                     ("reply", {"message_id": "om_route", "markdown": "Step 1 done", "reply_in_thread": True}),
                 ]
+            elif case == "task_progress_non_thread_diff_cache":
+                adapter._correlation_chat[corr] = "oc_stale"
+                adapter._group_message[corr] = "om_stale"
+                env = MessageEnvelope.create(
+                    source=MANAGER_ADDRESS, target=channel_address("lark_bot"), message_type=MessageType.STATUS_UPDATE,
+                    correlation_id=corr, payload={"text": "Step 1 done"},
+                    metadata={"reply_route": {"chat_id": "oc_route", "reply_to": "om_route", "reply_in_thread": False}},
+                )
+                assert (await adapter.deliver(env)).success
+                assert transport.calls == [
+                    ("send", {"chat_id": "oc_route", "markdown": "Step 1 done"}),
+                ]
+            elif case == "thread_false_route_over_thread_cache":
+                adapter._correlation_chat[corr] = "oc_same"
+                adapter._group_message[corr] = "om_same"
+                adapter._thread_messages["om_same"] = None
+                env = MessageEnvelope.create(
+                    source=MANAGER_ADDRESS, target=channel_address("lark_bot"), message_type=MessageType.AGENT_REPLY,
+                    correlation_id=corr, payload={"text": "Main timeline.\n\nConfirm this action?"},
+                    metadata={"reply_route": {"chat_id": "oc_same", "reply_to": "om_same", "reply_in_thread": False},
+                              "cards": _card_meta()},
+                )
+                assert (await adapter.deliver(env)).success
+                assert transport.calls == [
+                    ("reply", {"message_id": "om_same", "markdown": "Main timeline."}),
+                    ("reply_card", {"message_id": "om_same", "reply_in_thread": False}),
+                ]
         finally:
             await adapter.stop()
 
@@ -451,17 +493,27 @@ def test_old_envelope_without_thread_flag_falls_back_to_cache(
             payload={"text": "Legacy answer.\n\nConfirm this action?"},
             metadata={"reply_route": {"chat_id": "oc_group", "reply_to": "om_legacy"}, "cards": _card_meta()},
         )
+        progress_env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=channel_address("lark_bot"), message_type=MessageType.STATUS_UPDATE,
+            correlation_id="corr-legacy-restarted-progress",
+            payload={"text": "Legacy progress."},
+            metadata={"reply_route": {"chat_id": "oc_group", "reply_to": "om_legacy"}},
+        )
         try:
             assert (await adapter.deliver(env)).success
+            assert (await adapter.deliver(progress_env)).success
         finally:
             await adapter.stop()
 
         expected_reply: dict[str, Any] = {"message_id": "om_legacy", "markdown": "Legacy answer."}
+        expected_progress: dict[str, Any] = {"message_id": "om_legacy", "markdown": "Legacy progress."}
         if in_cache:
             expected_reply["reply_in_thread"] = True
+            expected_progress["reply_in_thread"] = True
         assert transport.calls == [
             ("reply", expected_reply),
             ("reply_card", {"message_id": "om_legacy", "reply_in_thread": in_cache}),
+            ("reply", expected_progress),
         ]
 
     with caplog.at_level(logging.INFO, logger="looper.agents.channels.lark"):
@@ -501,5 +553,260 @@ def test_card_failure_text_fallback_keeps_route_thread_and_parent(
         assert transport.calls == [
             ("reply", {"message_id": "om_thread_q", "markdown": "Confirm this action?", "reply_in_thread": True}),
         ]
+
+    asyncio.run(main())
+
+
+def _intercept_lark_cli(monkeypatch: pytest.MonkeyPatch, *, chat_id: str) -> list[list[str]]:
+    """Intercept ``CliTransport`` at the ``subprocess.Popen`` boundary and record every real lark-cli argv."""
+    recorded: list[list[str]] = []
+    seq = 0
+
+    class _FakePopen:
+        def __init__(self, argv: tuple[str, ...] | list[str], **kwargs: Any) -> None:
+            nonlocal seq
+            seq += 1
+            recorded.append(list(argv))
+            self._seq = seq
+            self.returncode = 0
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            payload = {"ok": True, "data": {"message_id": f"om_cli_{self._seq}", "chat_id": chat_id}}
+            return json.dumps(payload).encode("utf-8"), b""
+
+        def poll(self) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    monkeypatch.setattr(lark_cli.subprocess, "Popen", _FakePopen)
+    return recorded
+
+
+@pytest.mark.parametrize("chat_type", ["group", "p2p"])
+@pytest.mark.parametrize("route_mode", ["flag_false", "flag_absent", "old_task_row"])
+def test_non_thread_cli_argv_matches_main_for_phase_answer_card_and_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    chat_type: str, route_mode: str,
+) -> None:
+    """Real CliTransport subprocess argvs for non-thread group and DM sends match origin/main byte-for-byte
+    across first status phase, answer, card answer, and online task progress (flag False, absent, and old task row)."""
+    monkeypatch.setattr(card_actions, "bind", AsyncMock())
+    chat_id = "oc_group" if chat_type == "group" else "oc_dm"
+    parent_id = "om_plain" if chat_type == "group" else "om_dm"
+    recorded = _intercept_lark_cli(monkeypatch, chat_id=chat_id)
+
+    async def main() -> None:
+        adapter = LarkChannelAdapter(
+            allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})),
+            channel_type="lark",
+            bot_open_id=BOT_ID,
+            transport=CliTransport(),
+            runtime_root=tmp_path,
+        )
+        adapter._status._clock = lambda: 100.0
+        corr = f"corr-{chat_type}-{route_mode}"
+        adapter._correlation_chat[corr] = chat_id
+        if chat_type == "group":
+            adapter._group_message[corr] = parent_id
+
+        if chat_type == "group":
+            base_route: dict[str, Any] = {"chat_id": chat_id, "reply_to": parent_id}
+            if route_mode == "flag_false":
+                base_route["reply_in_thread"] = False
+        else:
+            base_route = {"chat_id": chat_id}
+            if route_mode == "flag_false":
+                base_route["reply_in_thread"] = False
+
+        if route_mode == "old_task_row":
+            origin_env = MessageEnvelope.create(
+                source=channel_address("lark"), target=MANAGER_ADDRESS,
+                message_type=MessageType.USER_MESSAGE, correlation_id=corr,
+                payload={"text": "run task", "channel_context": {"chat_id": chat_id, "chat_type": chat_type,
+                                                                 "message_id": parent_id}},
+                metadata={"origin_channel_id": "channel-lark"},
+            )
+            old_task = Task.from_row("task-legacy", {
+                "requirement": "check",
+                "project_id": "proj-1",
+                "correlation_id": corr,
+                "origin_channel_id": "channel-lark",
+                "origin_reply_route": {"chat_id": chat_id, "reply_to": parent_id},
+            })
+            progress_route = TaskRouter._report_metadata(origin_env, old_task)["reply_route"]
+        else:
+            progress_route = {"chat_id": chat_id, "reply_to": parent_id}
+            if route_mode == "flag_false":
+                progress_route["reply_in_thread"] = False
+
+        status_env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=channel_address("lark"), message_type=MessageType.STATUS_UPDATE,
+            payload={"text": "", "delta": False, "phase": True, "activity": "thinking"},
+            correlation_id=corr,
+            metadata={"origin_channel_id": "channel-lark", "reply_route": base_route},
+        )
+        answer_env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=channel_address("lark"), message_type=MessageType.AGENT_REPLY,
+            payload={"text": "Plain answer.\n\nConfirm this action?"},
+            correlation_id=corr,
+            metadata={"origin_channel_id": "channel-lark", "reply_route": base_route, "cards": _card_meta()},
+        )
+        progress_env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=channel_address("lark"), message_type=MessageType.STATUS_UPDATE,
+            payload={"text": "进度更新: 1/2 完成"},
+            correlation_id=corr,
+            metadata={"origin_channel_id": "channel-lark", "reply_route": progress_route},
+        )
+        try:
+            assert (await adapter.deliver(status_env)).success
+            assert (await adapter.deliver(answer_env)).success
+            assert (await adapter.deliver(progress_env)).success
+        finally:
+            await adapter.stop()
+
+    with caplog.at_level(logging.INFO, logger="looper.agents.channels.lark"):
+        asyncio.run(main())
+
+    expected_card = card_actions.lark_card(
+        card_actions.Card("Confirm this action?", (card_actions.Button("Confirm", "tok:confirm", "primary"),)),
+    )
+    expected_card_json = json.dumps(expected_card, ensure_ascii=False, separators=(",", ":"))
+    if chat_type == "group":
+        expected_argvs = [
+            ["lark-cli", "im", "+messages-reply", "--as", "bot", "--message-id", "om_plain",
+             "--text", "⏳ 处理中：思考中 · 0s"],
+            ["lark-cli", "im", "+messages-reply", "--as", "bot", "--message-id", "om_plain",
+             "--markdown", "Plain answer."],
+            ["lark-cli", "im", "+messages-reply", "--as", "bot", "--message-id", "om_plain",
+             "--msg-type", "interactive", "--content", expected_card_json],
+            ["lark-cli", "im", "+messages-edit", "--as", "bot", "--message-id", "om_cli_1",
+             "--text", "✅ 完成 · 用时 0s · 工具 0 次"],
+            ["lark-cli", "im", "+messages-send", "--as", "bot", "--chat-id", "oc_group",
+             "--markdown", "进度更新: 1/2 完成"],
+        ]
+    else:
+        expected_argvs = [
+            ["lark-cli", "im", "+messages-send", "--as", "bot", "--chat-id", "oc_dm",
+             "--text", "⏳ 处理中：思考中 · 0s"],
+            ["lark-cli", "im", "+messages-send", "--as", "bot", "--chat-id", "oc_dm",
+             "--markdown", "Plain answer."],
+            ["lark-cli", "im", "+messages-send", "--as", "bot", "--chat-id", "oc_dm",
+             "--msg-type", "interactive", "--content", expected_card_json],
+            ["lark-cli", "im", "+messages-edit", "--as", "bot", "--message-id", "om_cli_1",
+             "--text", "✅ 完成 · 用时 0s · 工具 0 次"],
+            ["lark-cli", "im", "+messages-send", "--as", "bot", "--chat-id", "oc_dm",
+             "--markdown", "进度更新: 1/2 完成"],
+        ]
+
+    assert recorded == expected_argvs
+    assert all("--reply-in-thread" not in argv for argv in recorded)
+    assert not [
+        rec for rec in caplog.records
+        if "reply_in_thread from reply_route" in rec.getMessage()
+        or "reply_route differs from cache" in rec.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("case,event,expected_route", [
+    ("group_thread", _group_event("om_raw_thread", thread_id="omt_9"),
+     {"chat_id": "oc_group", "reply_to": "om_raw_thread", "reply_in_thread": True}),
+    ("group_plain", _group_event("om_raw_plain"),
+     {"chat_id": "oc_group", "reply_to": "om_raw_plain", "reply_in_thread": False}),
+    ("dm", {
+        "type": "im.message.receive_v1", "chat_id": "oc_dm", "chat_type": "p2p",
+        "sender_id": OPEN_ID, "sender_type": "user", "message_id": "om_raw_dm",
+        "message_type": "text", "content": "hi", "mentions": [],
+    }, {"chat_id": "oc_dm"}),
+])
+def test_raw_inbound_envelope_and_journal_persist_thread_flag(
+    tmp_path: Path, case: str, event: dict[str, Any], expected_route: dict[str, Any],
+) -> None:
+    """Raw inbound Lark envelopes and their persisted bus journal rows carry reply_in_thread directly,
+    without relying on Manager's channel_context fallback."""
+    async def main() -> None:
+        adapter = _adapter(tmp_path, _RecordingTransport())
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter._bus = bus
+        try:
+            await adapter._handle_lark_event(event)
+            (stored_row,) = bus.journal.undelivered()
+            assert stored_row.metadata["reply_route"] == expected_route
+            if "reply_in_thread" in expected_route:
+                assert type(stored_row.metadata["reply_route"]["reply_in_thread"]) is bool
+        finally:
+            await adapter.stop()
+            await bus.shutdown()
+
+        replayed_bus = MessageBus(runtime_root=tmp_path)
+        await replayed_bus.start()
+        try:
+            (replayed_row,) = replayed_bus.journal.undelivered()
+            replayed_env = replayed_bus.get_queue("manager").get_nowait()
+            assert replayed_row.metadata["reply_route"] == expected_route
+            assert replayed_env.metadata["reply_route"] == expected_route
+            if "reply_in_thread" in expected_route:
+                assert type(replayed_env.metadata["reply_route"]["reply_in_thread"]) is bool
+        finally:
+            await replayed_bus.shutdown()
+
+    asyncio.run(main())
+
+
+def test_outbound_loop_proactive_record_matches_route_over_conflicting_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proactive delivery recording in _outbound_loop records the envelope's reply_route destination,
+    matching the actual delivery when in-memory caches disagree."""
+    recorded_deliveries: list[tuple[str, str, bool]] = []
+
+    def capture_record(channel_id: str, envelope: MessageEnvelope, receipt: Any,
+                       *, chat: str, group: bool) -> None:
+        recorded_deliveries.append((channel_id, chat, group))
+
+    monkeypatch.setattr(lark, "record_delivery", capture_record)
+
+    async def main() -> None:
+        transport = _RecordingTransport()
+        adapter = _adapter(tmp_path, transport)
+        bus = MessageBus(runtime_root=tmp_path)
+        await bus.start()
+        adapter._bus = bus
+        adapter._running = True
+        adapter._correlation_chat["corr-proactive"] = "oc_stale_group"
+        adapter._group_message["corr-proactive"] = "om_stale_parent"
+        env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS,
+            target=channel_address("lark_bot"),
+            message_type=MessageType.AGENT_REPLY,
+            correlation_id="corr-proactive",
+            payload={"text": "Autonomous DM update.", "autonomous": True},
+            metadata={
+                "reply_route": {"chat_id": "oc_dm_route"},
+                "proactive": {"source": "completion", "source_ref": "task-1", "manager_id": "manager"},
+            },
+        )
+        await bus.publish(env)
+        task = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(5):
+                while not recorded_deliveries:
+                    await asyncio.sleep(0.01)
+        finally:
+            adapter._running = False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await adapter.stop()
+            await bus.shutdown()
+
+        assert transport.calls == [("send", {"chat_id": "oc_dm_route", "markdown": "Autonomous DM update."})]
+        assert recorded_deliveries == [("channel-lark_bot", "oc_dm_route", False)]
 
     asyncio.run(main())
