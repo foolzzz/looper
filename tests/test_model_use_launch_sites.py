@@ -8,7 +8,7 @@ boundaries directly without substring heuristics or scope/alias analysis:
 1. Module-level ``Launch`` boundary: any module under ``looper/`` whose AST references ``Launch``
    (import, star import of ``agent_settings``, attribute ``x.Launch``, name ``Launch``,
    ``class Launch``, or ``getattr(..., "Launch")``) must either own registered/exempted
-   ``Launch`` call sites or be listed in ``TYPE_ONLY_LAUNCH_MODULES`` with a reason.
+   ``Launch`` call sites, define the class, or be listed in ``TYPE_ONLY_LAUNCH_MODULES`` with a reason.
    In ``TYPE_ONLY_LAUNCH_MODULES``, ``from ... import Launch`` is allowed only in annotation-only
    positions (module top-level under ``from __future__ import annotations``, or direct statements
    inside top-level ``if TYPE_CHECKING:``); runtime-scope imports fail as
@@ -44,6 +44,7 @@ from looper.agents.model_uses import LAUNCH_ROLES, REGISTRY
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "looper"
+LAUNCH_DEFINITION_MODULE = "looper/agents/agent_settings.py"
 
 REGISTRY_BY_ID = {use.id: use for use in REGISTRY}
 REGISTRY_IDS = frozenset(REGISTRY_BY_ID)
@@ -583,7 +584,7 @@ def check_sites(
         if path in call_site_launch_modules:
             problems.append(Violation("duplicate_mapping", key, "listed in both call-site Launch tables and TYPE_ONLY_LAUNCH_MODULES"))
 
-    authorized_launch_modules = call_site_launch_modules | set(type_only_modules) | {"looper/agents/agent_settings.py"}
+    authorized_launch_modules = call_site_launch_modules | set(type_only_modules) | {LAUNCH_DEFINITION_MODULE}
     for path in sorted(scan.launch_modules - authorized_launch_modules):
         problems.append(
             Violation(
@@ -661,7 +662,7 @@ def test_every_model_launch_command_and_sdk_import_is_registered_or_exempt() -> 
     assert len(scan.sites) == len(MAPPED_SITES) + len(EXEMPTIONS)
     expected_modules = {
         path for (kind, path, *_) in (*MAPPED_SITES, *EXEMPTIONS) if kind == "launch"
-    } | set(TYPE_ONLY_LAUNCH_MODULES)
+    } | set(TYPE_ONLY_LAUNCH_MODULES) | {LAUNCH_DEFINITION_MODULE}
     assert scan.launch_modules == expected_modules
 
 
