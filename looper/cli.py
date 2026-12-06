@@ -682,6 +682,10 @@ def _init_ops(args: argparse.Namespace) -> int:
 
 
 def _service(args: argparse.Namespace) -> int:
+    if os.environ.get("LOOPER_CONTAINER") == "1":
+        print("error: looper service requires a host service manager. Use docker compose up, stop, restart or logs. "
+              "See https://github.com/foolzzz/looper/blob/main/docs/deploy/docker.md", file=sys.stderr)
+        return 1
     if args.service_command == "probe":
         from .agents import probe
 

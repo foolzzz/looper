@@ -1,0 +1,2 @@
+#!/bin/sh
+exec python /opt/looper-acceptance/fake_agent.py "$@"

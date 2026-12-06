@@ -30,7 +30,7 @@ def test_telegram_attempt_delivers_once_and_replay_keeps_receipt(monkeypatch):
 
 
 @pytest.mark.parametrize('attempted', [False, True])
-def test_telegram_restart_never_retries_a_sending_row(monkeypatch, attempted):
+def test_telegram_restart_retries_only_an_unattempted_claim(monkeypatch, attempted):
     from looper.agents.channels import outbound
     from looper.db import channel_outbox as db
 
@@ -41,15 +41,25 @@ def test_telegram_restart_never_retries_a_sending_row(monkeypatch, attempted):
         if attempted:
             await db.mark_attempted(row['id'], datetime.now(timezone.utc))
         transport = AsyncMock()
+        transport.send.return_value = '41'
         box = outbound.Outbox('telegram-test', transport, outbound.Gateway('telegram-test'),
                               protocol=outbound.OutboundProtocol.TELEGRAM)
         try:
             await box.start()
-            assert (await db.get(row['id']))['state'] == 'uncertain'
-            receipt = await box.send('send', '123', {'text': 'hello'}, None, 'interrupted', 'answer')
-            assert receipt.result == outbound.PostOutcome.UNKNOWN
-            assert (await db.get(row['id']))['state'] == 'uncertain'
-            transport.send.assert_not_awaited()
+            if attempted:
+                assert (await db.get(row['id']))['state'] == 'uncertain'
+                receipt = await box.send('send', '123', {'text': 'hello'}, None, 'interrupted', 'answer')
+                assert receipt.result == outbound.PostOutcome.UNKNOWN
+                assert (await db.get(row['id']))['state'] == 'uncertain'
+                transport.send.assert_not_awaited()
+            else:
+                async def sent():
+                    while (await db.get(row['id']))['state'] != 'sent':
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(sent(), 5)
+                assert transport.send.await_count == 1
+                receipt = await box.send('send', '123', {'text': 'hello'}, None, 'interrupted', 'answer')
+                assert receipt.success and transport.send.await_count == 1
         finally:
             await box.stop()
     run_db(check, monkeypatch, timeout=5)
