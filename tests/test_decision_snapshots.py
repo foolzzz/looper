@@ -166,7 +166,9 @@ def test_context_without_evidence_keeps_its_fixed_baseline_json():
     # Recorded from ecc2eedbf2ac4a1b44ff9078e634002c228458c1, before evidence gating.
     before = {"step": "s1", "result": "work", "succeeded": True, "review_required": False,
               "retries": 0, "max_retries": 2, "last_open": False, "open_gates": None,
-              "escalate": False, "verification_repair_required": False, "adjudication_findings": [],
+              "escalate": False, "verification_repair_required": False,
+              "escalation_workflow": False, "panel_review_pending": False,
+              "adjudication_findings": [],
               "advise": False, "checkpoint": False, "answered": False}
     context = DecisionContext("s1", ResultKind.WORK, True, False, 0)
     assert json.dumps(_context(context)) == json.dumps(before)
