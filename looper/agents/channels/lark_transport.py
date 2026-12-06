@@ -475,8 +475,12 @@ class CliTransport:
 
     async def _message(self, argv: list[str], *, return_id: bool, resolve_thread: bool = False) -> str | None:
         """Remember successful thread sends without turning a bookkeeping error into a send retry."""
+        from .base import note_transport_accepted
+
         if return_id or self.on_thread_activity is not None:
             answer = await lark_cli.run_json(argv, keep_result=True)
+            # The platform has the message. Thread bookkeeping below is another await a stop can land on.
+            note_transport_accepted()
             data = answer.get("data", answer)
             if self.on_thread_activity is not None:
                 try:
@@ -496,6 +500,7 @@ class CliTransport:
                 capture_sent(data)
             return lark_cli.sent_message_id(answer) if return_id else None
         await lark_cli.run(argv, keep_result=True)
+        note_transport_accepted()
         return None
 
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
@@ -759,6 +764,7 @@ class GatedLarkTransport:
             scope.answer_preview = scope.answer_outbox = None
 
     async def _message(self, kind: str, body: dict[str, Any], reply_to: str | None = None) -> str | None:
+        from .base import current_transport_receipt
         from .outbound import derived_key
 
         if body.get("idempotency_key") is not None:
@@ -792,11 +798,18 @@ class GatedLarkTransport:
         wait_for_terminal = scope.answer_preview is not None
         if wait_for_terminal:
             payload["answer_preview"] = scope.answer_preview
-        receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source,
-                                         **({"wait_for_terminal": True} if wait_for_terminal else {}))
+        with self.outbox.track_transport_receipt(key, current_transport_receipt()):
+            receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source,
+                                             **({"wait_for_terminal": True} if wait_for_terminal else {}))
         if not receipt.success:
             raise OutboundDeliveryError(receipt)
         return receipt.external_ids[0] if body.get("return_id") and receipt.external_ids else None
+
+    def skip_message_part(self) -> None:
+        """Keep the next outbox key in position when the journal already recorded a send."""
+        scope = self._scope.get()
+        if scope is not None and self._enabled() and self.outbox is not None:
+            scope.part += 1
 
     async def send(self, **kwargs: Any) -> str | None:
         return await self._message("send", kwargs)

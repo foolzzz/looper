@@ -11,6 +11,7 @@ import random
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable
+from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
@@ -21,7 +22,7 @@ from weakref import WeakSet, WeakValueDictionary
 import httpx
 
 from ..supervisor import cancel_tasks
-from .base import PostOutcome, PostReceipt
+from .base import PostOutcome, PostReceipt, transport_receipt
 from . import outbound_metrics
 from .outbound_metrics import EventKind
 from .lark_api import LarkApiError, MAX_RETRY_HINT
@@ -432,6 +433,7 @@ class Outbox:
         self._recovery_task: asyncio.Task | None = None
         self._workers: set[asyncio.Task] = set()
         self._waiters: dict[int, asyncio.Future] = {}
+        self._transport_receipts: dict[str, set[Callable[[], None]]] = {}
         # Commits that must wake the scanner even if send() is cancelled after they land.
         self._rejected_updates: set[asyncio.Task] = set()
         # Claims whose delivery task has not entered _deliver. A cancel before that
@@ -444,7 +446,7 @@ class Outbox:
             await self.start()
             return
         if self._task is None and (self._recovery_task is None or self._recovery_task.done()):
-            self._recovery_task = asyncio.create_task(self._recover_if_needed())
+            self._recovery_task = asyncio.create_task(self._recover_if_needed(), context=Context())
 
     async def _recover_if_needed(self):
         try:
@@ -462,7 +464,9 @@ class Outbox:
                 return
             await self.db.recover(self.channel_id, self.clock(),
                                   KEYED_DEDUPE_WINDOW if self.protocol == OutboundProtocol.LARK else 0)
-            self._task = asyncio.create_task(self._run())
+            # On-demand startup can run inside a send. The scanner and its workers
+            # only receive send context explicitly at the transport boundary.
+            self._task = asyncio.create_task(self._run(), context=Context())
 
     async def stop(self):
         # Join the probe first: it may be about to start the scanner or new workers.
@@ -502,6 +506,21 @@ class Outbox:
         except Exception:
             logger.warning(failure_log, exc_info=True)
             return None
+
+    @contextlib.contextmanager
+    def track_transport_receipt(self, key: str, receipt: Callable[[], None] | None):
+        """Associate the caller's receipt with its keyed send until the caller leaves."""
+        if receipt is None:
+            yield
+            return
+        receipts = self._transport_receipts.setdefault(key, set())
+        receipts.add(receipt)
+        try:
+            yield
+        finally:
+            receipts.discard(receipt)
+            if not receipts:
+                self._transport_receipts.pop(key)
 
     async def _call(self, row):
         if self.startup_gate is not None:
@@ -739,7 +758,14 @@ class Outbox:
         async def call_platform():
             # Set only once the transport coroutine is entered. A cancel before that is not a delivery.
             row['transport_entered'] = True
-            return await self._call(row)
+            receipts = tuple(self._transport_receipts.get(row['idempotency_key'], ()))
+
+            def accepted():
+                for receipt in receipts:
+                    receipt()
+
+            with transport_receipt(accepted) if receipts else contextlib.nullcontext():
+                return await self._call(row)
 
         async with asyncio.timeout(max(0, remaining)):
             return await call_platform()
