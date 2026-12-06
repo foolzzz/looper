@@ -23,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { SignOut } from "@/components/sign-out";
 import { ProjectDialog } from "@/components/project-dialog";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
@@ -443,6 +444,7 @@ function ProjectsSection({
               >
                 <Folder className="h-4 w-4 shrink-0" />
                 <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "lg:hidden")}>{p.name}</span>
+                <SandboxExemptBadge project={p} className={cn("shrink-0", collapsed && "lg:hidden")} />
                 {p.active_count > 0 ? (
                   <span className={cn("flex shrink-0 items-center gap-1 text-xs tabular-nums text-primary", collapsed && "lg:absolute lg:right-0.5 lg:top-0.5 lg:gap-0 lg:rounded-full lg:bg-primary/15 lg:px-1 lg:text-[10px] lg:leading-tight")}>
                     <Loader2 className={cn("h-3 w-3 motion-safe:animate-spin", collapsed && "lg:hidden")} />
