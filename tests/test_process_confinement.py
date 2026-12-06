@@ -278,28 +278,63 @@ def test_a_confined_launch_can_run_ps(tmp_path):
     assert done.stdout.strip()
 
 
+def _other_task_file(runtime: Path) -> Path:
+    """A file inside the runtime root that no separate deny and no grant of this run names.
+
+    It is not under ``ops/`` and not a credential path. Only the whole-runtime-root read deny
+    covers it. Removing that deny makes the sandboxed read succeed.
+    """
+    path = runtime / "worktrees" / "other-task" / "notes.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("other-task\n", encoding="utf-8")
+    return path
+
+
+def _read_probe(tmp_path: Path) -> Path:
+    probe = tmp_path / "read-probe.py"
+    probe.write_text(
+        "import pathlib, sys\n"
+        "target, prompt = sys.argv[1:]\n"
+        "try:\n"
+        "    print('readable', pathlib.Path(target).read_text().strip())\n"
+        "except OSError as exc:\n"
+        "    print('errno', exc.errno)\n"
+        "print(pathlib.Path(prompt).read_text().strip())\n",
+        encoding="utf-8")
+    return probe
+
+
+def _probe_read(command: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, capture_output=True, timeout=20, check=False, text=True)
+
+
 def test_live_seatbelt_can_read_the_prompt_and_not_the_runtime_root(tmp_path):
-    """Profile assertions above do not need this. Skip the launch when the kernel refuses sandbox_apply."""
+    """The whole runtime root is unreadable, including a file no other rule names.
+
+    An unsandboxed run reads that file. The generated profile returns a permission error
+    and still reads the named prompt. Skip the launch when the kernel refuses sandbox_apply.
+    """
     if not _sandbox_applies():
         pytest.skip("sandbox-exec cannot apply a profile in this process")
     request = _request(tmp_path)
+    ordinary = _other_task_file(request.runtime_root)
+    runtime_real = os.path.realpath(request.runtime_root)
+    ordinary_real = os.path.realpath(ordinary)
+    assert ordinary_real.startswith(runtime_real + os.sep)
+    assert not ordinary_real.startswith(os.path.realpath(request.runtime_root / "ops") + os.sep)
+    assert ordinary.read_text(encoding="utf-8") == "other-task\n"
     plan = pc.plan_for(request)
     assert plan.applied and plan.profile
-    probe = tmp_path / "probe.py"
-    probe.write_text(
-        "import pathlib, sys\n"
-        "runtime, prompt = sys.argv[1:]\n"
-        "try:\n"
-        "    pathlib.Path(runtime, 'ops', 'operator-token').read_text()\n"
-        "    denied = 'readable'\n"
-        "except OSError:\n"
-        "    denied = 'hidden'\n"
-        "print(denied, pathlib.Path(prompt).read_text().strip())\n",
-        encoding="utf-8")
-    wrapped = pc.wrap([sys.executable, str(probe), str(request.runtime_root), str(request.prompt_file)], plan)
-    done = subprocess.run(wrapped, capture_output=True, timeout=20, check=False, text=True)
+    probe = _read_probe(tmp_path)
+    command = [sys.executable, str(probe), str(ordinary), str(request.prompt_file)]
+    plain = _probe_read(command)
+    assert plain.returncode == 0, plain.stderr
+    assert plain.stdout.splitlines() == ["readable other-task", "do the task"]
+    done = _probe_read(pc.wrap(command, plan))
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "hidden do the task"
+    lines = done.stdout.splitlines()
+    assert lines[0] in {f"errno {errno.EPERM}", f"errno {errno.EACCES}"}, done.stdout
+    assert lines[1] == "do the task"
 
 
 def test_launch_modules_do_not_reference_process_confinement():
@@ -474,14 +509,31 @@ def test_generated_policy_positive_and_negative_controls(tmp_path):
 
 
 def test_generated_bwrap_policy_positive_and_negative_controls(tmp_path):
-    """The generated bubblewrap plan hides the runtime root and still reads the task file."""
+    """Bubblewrap hides a runtime-root file that no other rule names, and still reads the prompt.
+
+    The unsandboxed control reads that file. Under the generated plan the same read fails
+    (the tree is hidden) while the named prompt stays readable.
+    """
     if shutil.which("bwrap") is None:
         pytest.skip("bubblewrap is not installed")
-    monkey_platform = sys.platform
-    if not monkey_platform.startswith("linux"):
+    if not sys.platform.startswith("linux"):
         pytest.skip("bubblewrap policy controls run on Linux")
-    plan = pc.prepare_launch(_request(tmp_path))
+    request = _request(tmp_path)
+    ordinary = _other_task_file(request.runtime_root)
+    assert ordinary.read_text(encoding="utf-8") == "other-task\n"
+    plan = pc.prepare_launch(request)
     assert plan.applied and plan.launcher and os.path.isabs(plan.launcher)
+    probe = _read_probe(tmp_path)
+    command = [sys.executable, str(probe), str(ordinary), str(request.prompt_file)]
+    plain = _probe_read(command)
+    assert plain.returncode == 0, plain.stderr
+    assert plain.stdout.splitlines() == ["readable other-task", "do the task"]
+    done = _probe_read(pc.wrap(command, plan))
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    assert lines[0] in {f"errno {errno.ENOENT}", f"errno {errno.EPERM}", f"errno {errno.EACCES}"}, done.stdout
+    assert lines[0] != "readable other-task"
+    assert lines[1] == "do the task"
 
 
 def test_an_ancestor_or_file_allow_cannot_reopen_a_denied_path(tmp_path):
@@ -662,6 +714,8 @@ def test_ordinary_read_allows_stop_at_the_runtime_tree(tmp_path):
     (".local/verification/job", "work_dir", True),
     (".local/prompts/hash.md", "prompt_file", True),
     (".local/prompts", "prompt_file", False),
+    # The Claude settings directory matches the prompt file's parent and basename, but it is a directory.
+    (".local/prompts/claude-settings", "prompt_file", False),
     (".local/prompts/claude-settings/hash.json", "claude_settings_file", True),
     (".local/prompts/claude-settings", "claude_settings_file", False),
     (".local/mcp/hash.json", "mcp_config", True),
@@ -696,6 +750,77 @@ def test_per_run_grants_match_the_named_shapes(tmp_path, relative, kind, allowed
         assert plan.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
     else:
         assert plan.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
+
+
+@pytest.mark.parametrize("auth,relative,directory", [
+    ("claude-subscription", ".claude", True),
+    ("claude-api-key", ".claude.json", False),
+    ("claude-subscription", "Library/Keychains", True),
+    ("agy-login", ".gemini/antigravity", True),
+], ids=["auth-dir", "login-file", "keychain", "agy-dir"])
+def test_builtin_read_exceptions_stop_at_the_runtime_tree(tmp_path, auth, relative, directory):
+    """A built-in auth directory, login file, or Keychain exception that resolves inside the runtime root is refused."""
+    home, runtime, work, ops, _token, prompt = _tree(tmp_path)
+    if directory:
+        target = runtime / "other-run" / "grant"
+        target.mkdir(parents=True)
+        (target / "state").write_text("secret\n", encoding="utf-8")
+    else:
+        target = runtime / "other-run" / "login.json"
+        target.parent.mkdir(parents=True)
+        target.write_text("{}\n", encoding="utf-8")
+    link = home.joinpath(*relative.split("/"))
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target, target_is_directory=directory)
+    refused = pc.plan_for(_request(
+        tmp_path, home=home, runtime_root=runtime, work_dir=work, ops_path=ops, prompt_file=prompt, auth=auth))
+    assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
+    with pytest.raises(pc.ConfinementError):
+        pc.seatbelt_profile(_request(
+            tmp_path, home=home, runtime_root=runtime, work_dir=work, ops_path=ops, prompt_file=prompt, auth=auth))
+
+
+def test_a_builtin_auth_directory_outside_the_runtime_root_stays_allowed(tmp_path):
+    """The same built-in directory is still granted when its resolved path stays outside the runtime root."""
+    home, runtime, work, ops, _token, prompt = _tree(tmp_path)
+    claude = home / ".claude"
+    claude.mkdir()
+    (claude / "settings.json").write_text("{}\n", encoding="utf-8")
+    request = _request(
+        tmp_path, home=home, runtime_root=runtime, work_dir=work, ops_path=ops, prompt_file=prompt,
+        auth="claude-subscription")
+    profile = pc.seatbelt_profile(request)
+    resolved = os.path.realpath(claude)
+    assert not resolved.startswith(os.path.realpath(runtime) + os.sep)
+    assert f"(allow file-read* (subpath {json.dumps(resolved)}))" in profile
+
+
+@pytest.mark.parametrize("relative,field", [
+    (".local/prompts/hash.md", "prompt_file"),
+    (".local/prompts/claude-settings/hash.json", "claude_settings_file"),
+    (".local/mcp/hash.json", "mcp_config"),
+])
+def test_a_directory_is_not_a_single_file_grant(tmp_path, relative, field):
+    """A named single-file field refuses a directory, including one whose name looks like a file."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    path = runtime.joinpath(*relative.split("/"))
+    path.mkdir(parents=True)
+    (path / "child").write_text("x\n", encoding="utf-8")
+    refused = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+    assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
+    with pytest.raises(pc.ConfinementError):
+        pc.seatbelt_profile(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+
+
+def test_a_symlink_to_a_directory_is_not_a_single_file_grant(tmp_path):
+    """The file check follows the resolved path, so a symlink to a directory is refused."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    directory = runtime / ".local" / "prompts" / "claude-settings"
+    directory.mkdir(parents=True)
+    link = runtime / ".local" / "prompts" / "hash.md"
+    link.symlink_to(directory, target_is_directory=True)
+    refused = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, prompt_file=link))
+    assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
 
 
 @pytest.mark.parametrize("field", [

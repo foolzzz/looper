@@ -553,6 +553,15 @@ def _is_per_run_file(rel: str, directory: str) -> bool:
     return bool(name) and name not in (".", "..") and parent == directory
 
 
+def _directory_target(path: str) -> bool:
+    """True when the resolved path is a directory. A path that is not there is not one."""
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return True
+    return os.path.isdir(resolved)
+
+
 def _is_per_run_home(rel: str) -> bool:
     parts = [part for part in rel.split("/") if part not in ("", ".", "..")]
     if (len(parts) >= 4 and parts[0] == ".local" and parts[1] in _PER_RUN_HOME_RUNTIMES
@@ -604,8 +613,11 @@ def _named_grant_problem(path: str, runtime: str, kind: str) -> str | None:
     """None when ``path`` is a per-run grant that can be rendered. Otherwise a refusal detail.
 
     The path is resolved before rendering. ``..`` and a symlink that leaves the grant
-    for another part of the runtime root are refused.
+    for another part of the runtime root are refused. A named single-file field
+    (prompt, Claude settings, mcp) refuses a directory, including one reached by a symlink.
     """
+    if kind in ("prompt", "claude_settings", "mcp") and _directory_target(path):
+        return "a single-file grant is a directory"
     if _has_dotdot(path):
         return "a per-run path contains .."
     rel = _runtime_rel(path, runtime)
@@ -721,9 +733,11 @@ def _rules(request: ConfinementRequest) -> _Rules:
             grant = _named_grant_problem(os.fspath(path), runtime, kind)
             if grant:
                 return grant
-        if request.login_file is not None and _ordinary_read_hits_runtime(
-                os.fspath(request.login_file), runtime, cache):
-            return "an allow reopens the runtime root"
+        # Built-in auth directories, login files (the request's and the built-in ones)
+        # and the Keychain exception are ordinary grants. Check each resolved path.
+        for path in exceptions:
+            if _ordinary_read_hits_runtime(path, runtime, cache):
+                return "an allow reopens the runtime root"
         if (_same_path(work, home, cache) or _same_path(work, runtime, cache) or _contains(work, runtime, cache)
                 or _contains(work, ops, cache) or _contains(ops, work, cache)):
             return "the working directory overlaps the home directory, the runtime root, or operator state"
