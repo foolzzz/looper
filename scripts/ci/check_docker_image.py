@@ -2,11 +2,14 @@
 """Inspect OCI image archives, report build metrics, and check base-image currency.
 
 Subcommands:
-  scan-secrets-paths   Fail on secret-shaped strings or local absolute paths in
-                       image metadata (env, labels, history) or app-layer files.
-  scan-git-and-creds   Fail on any .git entry, leftover wheel/build caches, or
-                       build-time credential leakage (GITHUB_TOKEN, ACTIONS_*,
-                       NPM_TOKEN, PIP_* index credentials) anywhere in the image.
+  scan-secrets-paths   Fail on secret-shaped patterns or local absolute paths in
+                       OCI layout metadata (index/manifest annotations, full image
+                       config, history created_by and comment) or non-binary
+                       app-layer files up to 10 MiB.
+  scan-git-and-creds   Fail on .git entries, leftover wheel/build caches in image
+                       layers, or build-time credential patterns (GITHUB_TOKEN,
+                       ACTIONS_*, NPM_TOKEN, PIP_* index credentials) in OCI layout
+                       metadata.
   report-size          Print per-layer and total compressed image size (decimal MB)
                        and optionally append a Markdown table to a summary file.
   report-timing        Parse a BuildKit --progress=plain warm build log and write
@@ -113,7 +116,6 @@ class LayerInfo:
     index: int
     digest: str
     compressed_bytes: int
-    media_type: str
     created_by: str
 
 
@@ -123,6 +125,14 @@ class OciImage:
     config: dict
     layers: tuple[LayerInfo, ...]
     blobs: dict[str, bytes]
+    metadata_docs: tuple[tuple[str, dict], ...]
+
+
+def _normalize_tar_path(name: str) -> str:
+    """Strip only leading literal `./` or `/` prefixes, preserving dotfiles like `.git`."""
+    while name.startswith("./") or name.startswith("/"):
+        name = name[2:] if name.startswith("./") else name[1:]
+    return name
 
 
 def _blob_path(digest: str) -> str:
@@ -156,6 +166,40 @@ def _resolve_manifest(blobs: dict[str, bytes], descriptor: dict) -> dict:
     return doc
 
 
+def _collect_metadata_docs(
+    blobs: dict[str, bytes], root_index: dict, config: dict
+) -> tuple[tuple[str, dict], ...]:
+    """Collect every JSON index, manifest, attestation manifest, and config doc in the OCI layout."""
+    docs: list[tuple[str, dict]] = [("index", root_index)]
+    seen: set[str] = set()
+    queue = list(root_index.get("manifests") or [])
+    while queue:
+        desc = queue.pop(0)
+        digest = desc.get("digest") if isinstance(desc, dict) else None
+        if not isinstance(digest, str) or digest in seen:
+            continue
+        seen.add(digest)
+        blob = blobs.get(_blob_path(digest))
+        if blob is None:
+            continue
+        try:
+            doc = json.loads(blob.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        is_att = desc.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest"
+        if "manifests" in doc:
+            docs.append(("index_blob", doc))
+            queue.extend(doc.get("manifests") or [])
+        elif is_att:
+            docs.append(("attestation_manifest", doc))
+        else:
+            docs.append(("manifest", doc))
+    docs.append(("config", config))
+    return tuple(docs)
+
+
 def load_oci_tar(tar_path: Path) -> OciImage:
     """Load an OCI image layout archive exported by BuildKit (`type=oci`)."""
     blobs: dict[str, bytes] = {}
@@ -164,7 +208,7 @@ def load_oci_tar(tar_path: Path) -> OciImage:
         for member in archive.getmembers():
             if not member.isfile():
                 continue
-            name = member.name.lstrip("./")
+            name = _normalize_tar_path(member.name)
             extracted = archive.extractfile(member)
             if extracted is None:
                 continue
@@ -195,29 +239,52 @@ def load_oci_tar(tar_path: Path) -> OciImage:
             index=idx,
             digest=layer["digest"],
             compressed_bytes=int(layer["size"]),
-            media_type=layer.get("mediaType", ""),
             created_by=created_by,
         ))
-    return OciImage(manifest=manifest, config=config, layers=tuple(layers), blobs=blobs)
+    metadata_docs = _collect_metadata_docs(blobs, index, config)
+    return OciImage(
+        manifest=manifest,
+        config=config,
+        layers=tuple(layers),
+        blobs=blobs,
+        metadata_docs=metadata_docs,
+    )
 
 
-def _metadata_entries(config: dict) -> list[tuple[str, str]]:
-    """Collect (location, text) pairs from image config and history."""
+def _walk_json_strings(obj: object, path: str) -> list[tuple[str, str]]:
+    """Recursively collect (location, text) pairs from an OCI JSON metadata document."""
     entries: list[tuple[str, str]] = []
-    img_cfg = config.get("config") or {}
-    for item in img_cfg.get("Env") or []:
-        key = item.split("=", 1)[0]
-        entries.append((f"config.Env[{key}]", str(item)))
-    for key, value in sorted((img_cfg.get("Labels") or {}).items()):
-        entries.append((f"config.Labels[{key}]", f"{key}={value}"))
-    for field in ("Entrypoint", "Cmd"):
-        val = img_cfg.get(field)
-        if val:
-            entries.append((f"config.{field}", " ".join(str(x) for x in val)))
-    for idx, item in enumerate(config.get("history") or []):
-        created_by = item.get("created_by") or ""
-        if created_by:
-            entries.append((f"history[{idx}]", created_by))
+    if isinstance(obj, dict):
+        for key, value in sorted(obj.items()):
+            child = f"{path}.{key}" if path else str(key)
+            if isinstance(value, str):
+                entries.append((child, f"{key}={value}"))
+            else:
+                if isinstance(key, str) and key:
+                    entries.append((child, key))
+                entries.extend(_walk_json_strings(value, child))
+    elif isinstance(obj, list):
+        if obj and all(isinstance(x, str) for x in obj) and path.endswith((".Entrypoint", ".Cmd", ".OnBuild", ".Shell")):
+            entries.append((path, " ".join(obj)))
+        for idx, item in enumerate(obj):
+            if isinstance(item, str):
+                if path.endswith(".Env") and "=" in item:
+                    env_key = item.split("=", 1)[0]
+                    entries.append((f"{path}[{env_key}]", item))
+                else:
+                    entries.append((f"{path}[{idx}]", item))
+            else:
+                entries.extend(_walk_json_strings(item, f"{path}[{idx}]"))
+    elif isinstance(obj, str):
+        entries.append((path, obj))
+    return entries
+
+
+def _metadata_entries(image: OciImage) -> list[tuple[str, str]]:
+    """Collect (location, text) pairs from all OCI index, manifest, and config documents."""
+    entries: list[tuple[str, str]] = []
+    for doc_name, doc in image.metadata_docs:
+        entries.extend(_walk_json_strings(doc, doc_name))
     return entries
 
 
@@ -243,7 +310,7 @@ def _find_local_paths(text: str, location: str, allowed_homes: frozenset[str]) -
     return findings
 
 
-def _select_app_layers(layers: tuple[LayerInfo, ...], history: list[dict]) -> list[LayerInfo]:
+def _select_app_layers(layers: tuple[LayerInfo, ...]) -> list[LayerInfo]:
     """Select layers added by our application build (skipping base/apt/pg/deps).
 
     If the image does not look like the full Looper runtime (for example in a
@@ -296,13 +363,13 @@ def _iter_layer_members(image: OciImage, layer: LayerInfo):
 
 
 def scan_secrets_and_paths(image: OciImage) -> list[Finding]:
-    """Check (f): no secret-shaped strings or local absolute paths."""
+    """Check (f): no secret-shaped patterns or local absolute paths in scanned metadata/app files."""
     findings: list[Finding] = []
-    for location, text in _metadata_entries(image.config):
+    for location, text in _metadata_entries(image):
         findings.extend(_find_secrets(text, location))
         findings.extend(_find_local_paths(text, location, ALLOWED_METADATA_HOMES))
 
-    for layer in _select_app_layers(image.layers, image.config.get("history") or []):
+    for layer in _select_app_layers(image.layers):
         for layer_tar, member in _iter_layer_members(image, layer):
             if not member.isfile() or member.size == 0 or member.size > 10 * 1024 * 1024:
                 continue
@@ -313,7 +380,7 @@ def scan_secrets_and_paths(image: OciImage) -> list[Finding]:
             if b"\x00" in raw[:8192]:
                 continue
             text = raw.decode("utf-8", errors="ignore")
-            rel = member.name.lstrip("./")
+            rel = _normalize_tar_path(member.name)
             loc = f"layer[{layer.index}]:/{rel}"
             findings.extend(_find_secrets(text, loc))
             findings.extend(_find_local_paths(text, loc, ALLOWED_APP_FILE_HOMES))
@@ -321,17 +388,17 @@ def scan_secrets_and_paths(image: OciImage) -> list[Finding]:
 
 
 def scan_git_and_credentials(image: OciImage) -> list[Finding]:
-    """Check (i): no .git anywhere, no leftover wheel/caches, no build credentials."""
+    """Check (i): no .git entries, leftover wheels/caches, or build credentials in scanned metadata."""
     findings: list[Finding] = []
 
-    for location, text in _metadata_entries(image.config):
+    for location, text in _metadata_entries(image):
         for rule_name, pattern in BUILD_CREDENTIAL_RULES:
             if pattern.search(text):
                 findings.append(Finding(rule_name, location))
 
     for layer in image.layers:
         for _layer_tar, member in _iter_layer_members(image, layer):
-            rel = member.name.lstrip("./")
+            rel = _normalize_tar_path(member.name)
             parts = [p for p in rel.split("/") if p]
             if ".git" in parts:
                 findings.append(Finding("git_metadata_in_image", f"layer[{layer.index}]:/{rel}"))
@@ -344,18 +411,6 @@ def scan_git_and_credentials(image: OciImage) -> list[Finding]:
     return findings
 
 
-def _layer_uncompressed_bytes(image: OciImage, layer: LayerInfo) -> int:
-    blob = image.blobs.get(_blob_path(layer.digest))
-    if blob is None:
-        return 0
-    total = 0
-    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as layer_tar:
-        for member in layer_tar.getmembers():
-            if member.isfile():
-                total += member.size
-    return total
-
-
 def _short_command(created_by: str, limit: int = 72) -> str:
     cleaned = " ".join(created_by.replace("|", "\\|").split())
     if len(cleaned) <= limit:
@@ -364,23 +419,21 @@ def _short_command(created_by: str, limit: int = 72) -> str:
 
 
 def format_size_report(image: OciImage) -> str:
-    """Format compressed and uncompressed per-layer size summary in decimal MB."""
+    """Format compressed per-layer size summary in decimal MB."""
     total_compressed = sum(layer.compressed_bytes for layer in image.layers)
-    total_uncompressed = sum(_layer_uncompressed_bytes(image, layer) for layer in image.layers)
     lines = [
         "### Image Size (amd64, decimal MB)",
         "",
-        "| Layer | Compressed (MB) | Uncompressed (MB) | Instruction |",
-        "| --- | ---: | ---: | --- |",
+        "| Layer | Compressed (MB) | Instruction |",
+        "| --- | ---: | --- |",
     ]
     for layer in image.layers:
         comp_mb = layer.compressed_bytes / 1_000_000
-        uncomp_mb = _layer_uncompressed_bytes(image, layer) / 1_000_000
         lines.append(
-            f"| {layer.index} | {comp_mb:.2f} | {uncomp_mb:.2f} | `{_short_command(layer.created_by)}` |"
+            f"| {layer.index} | {comp_mb:.2f} | `{_short_command(layer.created_by)}` |"
         )
     lines.append(
-        f"| **Total** | **{total_compressed / 1_000_000:.2f}** | **{total_uncompressed / 1_000_000:.2f}** | "
+        f"| **Total** | **{total_compressed / 1_000_000:.2f}** | "
         f"{len(image.layers)} layers |"
     )
     lines.append("")
@@ -570,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
             for finding in findings:
                 print(f"  - {finding.format()}", file=sys.stderr)
             return 1
-        print("PASS: no secret-shaped strings or local absolute paths found in image metadata or app layers")
+        print("PASS: no matched secret patterns or local absolute paths found in scanned OCI metadata or app-layer files")
         return 0
 
     if args.command == "scan-git-and-creds":
@@ -581,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
             for finding in findings:
                 print(f"  - {finding.format()}", file=sys.stderr)
             return 1
-        print("PASS: no .git entries, leftover wheels/caches, or build-time credentials found in image")
+        print("PASS: no .git entries, leftover wheels/caches, or matched build-credential patterns found in scanned layers or OCI metadata")
         return 0
 
     if args.command == "report-size":

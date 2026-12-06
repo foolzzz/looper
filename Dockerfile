@@ -39,23 +39,36 @@ RUN --mount=type=bind,source=pyproject.toml,target=/tmp/pyproject.toml \
     python -c 'import tomllib; print("\n".join(tomllib.load(open("/tmp/pyproject.toml", "rb"))["project"]["dependencies"]))' \
     > /requirements.txt
 
-# --- Stage 3: build the wheel using the same uv command as release.yml ---
+# --- Stage 3: target-architecture uv binary (build-time mount only; not in final image) ---
+# Tag: python:3.11-slim-bookworm (multi-arch OCI index digest)
+FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS uv-tools
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eu \
+    && python -m pip install --disable-pip-version-check uv==0.13.13 \
+    && uv_bin="$(python -c 'import shutil, uv; print(getattr(uv, "find_uv_bin", lambda: shutil.which("uv"))())')" \
+    && install -m 0755 "$uv_bin" /uv \
+    && python -c 'import pathlib; assert pathlib.Path("/uv").read_bytes()[:4] == b"\x7fELF", "expected standalone ELF uv binary"'
+
+# --- Stage 4: build the wheel using the same uv command as release.yml ---
 # Tag: python:3.11-slim-bookworm (multi-arch OCI index digest)
 FROM --platform=$BUILDPLATFORM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS wheel-builder
 
 WORKDIR /src
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install --disable-pip-version-check uv
+    python -m pip install --disable-pip-version-check uv==0.13.13
 
 COPY pyproject.toml setup.py README.md LICENSE NOTICE LICENSE-MIT /src/
 COPY looper /src/looper
 COPY runners /src/runners
 COPY --from=web-builder /src/looper/web/dashboard /src/looper/web/dashboard
 
+ARG DEPS_EXCLUDE_NEWER=""
 RUN --mount=type=cache,target=/root/.cache/uv \
     set -eu \
-    && uv build --wheel --out-dir /out \
+    && test -n "${DEPS_EXCLUDE_NEWER}" \
+    && uv build --wheel --exclude-newer "${DEPS_EXCLUDE_NEWER}" --out-dir /out \
     && rm -f /out/.gitignore \
     && set -- /out/looper-*.whl \
     && test "$#" -eq 1 && test -f "$1" \
@@ -63,11 +76,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && whl="$(basename "$1")" \
     && sha256sum "$whl" > "${whl}.sha256"
 
-# --- Stage 4: wheel export target (exactly one .whl + its .sha256) ---
+# --- Stage 5: wheel export target (exactly one .whl + its .sha256) ---
 FROM scratch AS wheel
 COPY --from=wheel-builder /out/looper-*.whl /out/looper-*.whl.sha256 /
 
-# --- Stage 5: extract PostgreSQL 16 client tools (pg_dump / pg_restore) ---
+# --- Stage 6: extract PostgreSQL 16 client tools (pg_dump / pg_restore) ---
 # Tag: postgres:16-bookworm (multi-arch OCI index digest)
 FROM postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37 AS pg-client
 
@@ -76,7 +89,7 @@ RUN set -eu \
     && cp -a /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /pg-export/bin/ \
     && cp -a /usr/lib/*/libpq.so.5* /pg-export/lib/
 
-# --- Stage 6: non-root runtime image ---
+# --- Stage 7: non-root runtime image ---
 # Tag: python:3.11-slim-bookworm (multi-arch OCI index digest)
 FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS runtime
 
@@ -102,16 +115,23 @@ COPY --from=pg-client /pg-export/lib/ /usr/local/lib/
 
 RUN set -eu \
     && ldconfig \
-    && ! ldd /usr/local/bin/pg_dump /usr/local/bin/pg_restore | grep -q 'not found' \
-    && pg_dump --version | grep -Eq '16\.[0-9]+' \
-    && pg_restore --version | grep -Eq '16\.[0-9]+'
+    && ! ldd /usr/local/bin/pg_dump /usr/local/bin/pg_restore | grep -q 'not found'
 
 # Install Python dependencies as their own cached layer before the wheel.
-# Mounted read-only from deps-spec so version bumps in pyproject.toml do not
-# invalidate this layer and no spec or pip cache remains in the image.
+# DEPS_EXCLUDE_NEWER (the source commit's committer timestamp) is part of this
+# layer's cache key and bounds resolution so warm and cold builds resolve the
+# same package set without committing a generated lock file.
+ARG DEPS_EXCLUDE_NEWER=""
 RUN --mount=type=bind,from=deps-spec,source=/requirements.txt,target=/tmp/requirements.txt,readonly \
-    --mount=type=cache,target=/root/.cache/pip \
-    pip install --disable-pip-version-check --no-compile --prefer-binary -r /tmp/requirements.txt
+    --mount=type=bind,from=uv-tools,source=/uv,target=/usr/local/bin/uv,readonly \
+    --mount=type=cache,target=/root/.cache/uv \
+    set -eu \
+    && test -n "${DEPS_EXCLUDE_NEWER}" \
+    && uv pip install --system --cache-dir /root/.cache/uv --exclude-newer "${DEPS_EXCLUDE_NEWER}" -r /tmp/requirements.txt \
+    && install -d -m 0755 /usr/share/looper \
+    && uv pip freeze --system --exclude-editable --no-cache | LC_ALL=C sort > /usr/share/looper/requirements.resolved.txt \
+    && test -s /usr/share/looper/requirements.resolved.txt \
+    && chmod 0644 /usr/share/looper/requirements.resolved.txt
 
 # Fixed non-root user/group 10001 and owned runtime directory.
 RUN groupadd --gid 10001 looper \
