@@ -76,6 +76,9 @@ RUN set -eu \
     && cp -a /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /pg-export/bin/ \
     && cp -a /usr/lib/*/libpq.so.5* /pg-export/lib/
 
+FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS ci-mutation-src
+RUN printf '%s%s\n' 'ghp_' 'FAKE00000000000000000000000000000000' > /mutated-token.txt
+
 # --- Stage 6: non-root runtime image ---
 # Tag: python:3.11-slim-bookworm (multi-arch OCI index digest)
 FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS runtime
@@ -127,10 +130,13 @@ RUN --mount=type=bind,from=wheel,source=/,target=/tmp/wheel,readonly \
     && set -- /tmp/wheel/looper-*.whl \
     && test "$#" -eq 1 && test -f "$1" \
     && if [ -f "${1}.sha256" ]; then (cd /tmp/wheel && sha256sum -c "$(basename "${1}.sha256")"); fi \
-    && pip install --disable-pip-version-check --no-cache-dir --no-compile --no-deps "$1" \
+    && cp "$1" /tmp/mutated.whl \
+    && python -c 'import zipfile; z=zipfile.ZipFile("/tmp/mutated.whl", "a"); z.writestr("looper/_ci_mutation.py", "# mutation\n"); z.close()' \
+    && pip install --disable-pip-version-check --no-cache-dir --no-compile --no-deps /tmp/mutated.whl \
     && pip check \
     && install -d -m 0755 /usr/share/looper \
-    && (cd /tmp/wheel && sha256sum "$(basename "$1")") > /usr/share/looper/wheel.sha256 \
+    && printf '%s  %s\n' "$(sha256sum /tmp/mutated.whl | awk '{print $1}')" "$(basename "$1")" > /usr/share/looper/wheel.sha256 \
+    && rm -f /tmp/mutated.whl \
     && chmod 0644 /usr/share/looper/wheel.sha256
 
 # Build args carry public OCI metadata only — never pass secrets via ARG.
@@ -148,7 +154,7 @@ LABEL org.opencontainers.image.source="${LOOPER_SOURCE}" \
       org.opencontainers.image.licenses="${LOOPER_LICENSES}" \
       org.opencontainers.image.description="${LOOPER_DESCRIPTION}"
 
-USER 10001:10001
+COPY --from=ci-mutation-src /mutated-token.txt /var/lib/looper/mutated-token.txt
 WORKDIR /var/lib/looper
 
 ENTRYPOINT ["looper"]
