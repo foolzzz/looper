@@ -42,6 +42,9 @@ from ..ops.leads import for_group
 from .. import chat_settings
 from ..supervisor import RECANCEL_SEC, cancel_and_wait
 from .allowlist import SenderAllowlist
+from .answer_delivery import (
+    DirectAnswer, answer_journal, answer_uses_outbox, deliver_cards, first_line, journal_answer, outbox_answer,
+)
 from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
@@ -49,6 +52,7 @@ from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy
 from . import lark_cli, lark_content, lark_quote
 from .lark_cli import MESSAGE_GONE_CODES, RECEIVE_EVENT, LarkCliError, LarkCliOutputError, mention
 from .lark_transport import (
+    OutboundDeliveryError,
     _CONSUMER_STOP_GRACE_SEC, DEFAULT_MAX_EVENT_BYTES, OVERSIZED_EVENT, CliTransport, LarkTransport,
     LarkTransportKind, GatedLarkTransport,
 )
@@ -509,25 +513,74 @@ class LarkChannelAdapter(ChannelAdapter):
         if not text:
             return DeliveryReceipt(channel=self.channel_type, success=True)
 
+        in_cards = "card_index" in envelope.metadata.get("answer_delivery", {})
         cards: list[card_actions.Card] = []
-        if self._cards is not None and envelope.metadata.get("cards"):
+        if (self._cards is not None or in_cards) and envelope.metadata.get("cards"):
             text, cards = card_actions.shown(text, envelope.metadata["cards"])
         if text:
             await store_envelope_body(self.channel_id, envelope, text, chat=chat_id,
                                       group=corr_id in self._group_message)
-        receipt = DeliveryReceipt(channel=self.channel_type, success=True)
-        if text and corr_id in self._group_message:
-            receipt = await self._send_reply(corr_id, text, **receipt_kwargs)
-        elif text:
-            receipt = await self._send_message(chat_id, text, **receipt_kwargs)
-        for card in cards:
-            sent = await self._answer_card(corr_id, chat_id, card)
-            if not text:
-                receipt = sent
+        journal = answer_journal()
+        body = DeliveryReceipt(self.channel_type, True)
+        if text and not in_cards:
+            body = await self._send_answer_body(envelope, chat_id, text, **receipt_kwargs)
+        receipt = body
+        if cards and body.success and not body.pending:
+            async def send_card(card: card_actions.Card, _index: int, _use_outbox: bool) -> DeliveryReceipt:
+                return await self._answer_card(corr_id, chat_id, card)
+
+            async def send_text(text: str, index: int) -> DeliveryReceipt:
+                with self._transport.message_scope(f"card-text:{envelope.message_id}:{index}", chat=chat_id):
+                    return await self._send_answer_body(envelope, chat_id, text)
+
+            if journal is not None:
+                receipt = await deliver_cards(journal, envelope, self.channel_type, chat_id, cards,
+                                              send_card, send_text, body=body if text else None,
+                                              enabled=chat_settings.outbound_enabled())
+            else:
+                for index, card in enumerate(cards):
+                    sent = await self._answer_card(corr_id, chat_id, card)
+                    if not sent.success:
+                        sent = await send_text(card.text, index)
+                    if not text or not sent.success:
+                        receipt = sent
+                    if not sent.success:
+                        break
         if not envelope.payload.get("autonomous"):
             await self._status.finish(corr_id, error=envelope.payload.get("error"),
-                                      stopped=envelope.payload.get("outcome") == "stopped")
+                                      stopped=envelope.payload.get("outcome") == "stopped",
+                                      send_failed=not receipt.success)
         return receipt
+
+    async def _send_answer_body(self, envelope: MessageEnvelope, chat_id: str, text: str,
+                                **receipt_kwargs: Any) -> DeliveryReceipt:
+        corr_id = envelope.correlation_id
+        journal = answer_journal()
+        use_outbox = (await answer_uses_outbox(journal, envelope, chat_settings.outbound_enabled())
+                      if journal is not None else None)
+        if journal is not None and use_outbox is False:
+            operation = "reply" if corr_id in self._group_message else "send"
+            await self._transport._wait_for_startup(operation)
+            answer = DirectAnswer(journal, envelope, self.channel_type, chat_id, text)
+
+            async def send_direct(_formatted: bool) -> str | None:
+                if corr_id in self._group_message or receipt_kwargs:
+                    call = self._answer(corr_id, markdown=text, **receipt_kwargs)
+                    return await self._metrics_id(call) if receipt_kwargs else await call
+                await self._send_lark_message(chat_id, text)
+                return None
+
+            with self._transport.answer_body(None, outbox=False):
+                receipt = await answer.send_part(0, send_direct, checkpoint_success=bool(envelope.metadata.get("cards")))
+            return await answer.complete(receipt)
+
+        async def send():
+            with self._transport.answer_body(first_line(text) if journal is not None else None, outbox=use_outbox):
+                if corr_id in self._group_message:
+                    return await self._send_reply(corr_id, text, **receipt_kwargs)
+                return await self._send_message(chat_id, text, **receipt_kwargs)
+
+        return await outbox_answer(journal, envelope, self.channel_type, send) if journal is not None else await send()
 
     async def _reply(self, message_id: str, **kwargs: Any) -> str | None:
         if message_id in self._thread_messages:
@@ -559,14 +612,15 @@ class LarkChannelAdapter(ChannelAdapter):
         except LarkCliError as exc:
             logger.warning("%s: a reply in a group chat failed: %s", self.channel_id, exc)
             return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
-                                   outcome=(PostOutcome.REJECTED if exc.refused
-                                            else PostOutcome.UNKNOWN))
+                                   outcome=(PostOutcome.REJECTED if exc.refused else PostOutcome.UNKNOWN),
+                                   pending=isinstance(exc, OutboundDeliveryError) and exc.receipt.pending)
         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
 
     async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card) -> DeliveryReceipt:
-        """Send a card a reply carries where the reply went (under the group message it answers); its text alone
-        when the card cannot be sent, so the user can still answer it by typing."""
-        assert self._cards is not None
+        """Send a card where its reply went, under the original message for group replies."""
+        if self._cards is None:
+            return DeliveryReceipt(self.channel_type, False, error="card transport unavailable",
+                                   outcome=PostOutcome.REJECTED)
         content = card_actions.lark_card(replace(card, text=files.redact(card.text, self._runtime_root)))
         message_id = self._group_message.get(correlation_id)
         try:
@@ -575,10 +629,9 @@ class LarkChannelAdapter(ChannelAdapter):
             else:
                 sent = await self._cards.send(content, chat_id=chat_id)
         except LarkCliError as exc:
-            logger.warning("%s: a card failed, sending its text: %s", self.channel_id, exc)
-            if message_id is not None:
-                return await self._send_reply(correlation_id, card.text)
-            return await self._send_message(chat_id, card.text)
+            logger.warning("%s: a card failed: %s", self.channel_id, exc)
+            return DeliveryReceipt(self.channel_type, False, error=str(exc),
+                                   outcome=PostOutcome.REJECTED if exc.refused else PostOutcome.UNKNOWN)
         await card_actions.bind(card, *sent)
         return DeliveryReceipt(channel=self.channel_type, success=True)
 
@@ -782,7 +835,8 @@ class LarkChannelAdapter(ChannelAdapter):
             logger.warning("%s delivery failed: %s", self.channel_id, exc)
             return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
                                    outcome=(PostOutcome.REJECTED if isinstance(exc, LarkCliError) and exc.refused
-                                            else PostOutcome.UNKNOWN))
+                                            else PostOutcome.UNKNOWN),
+                                   pending=isinstance(exc, OutboundDeliveryError) and exc.receipt.pending)
 
     async def _send_status(self, correlation_id: str, text: str) -> str | None:
         with self._transport.message_scope(correlation_id, durable=False):
@@ -1880,11 +1934,13 @@ class LarkChannelAdapter(ChannelAdapter):
                 if not self._running:
                     break
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
-                receipt = await self.deliver(envelope)
+                with journal_answer(self._bus):
+                    receipt = await self.deliver(envelope)
                 self.record_envelope_delivery(envelope, receipt)
                 # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
                 # landing in them must not leave the sent message undelivered, or a restart would send it again.
-                settle_sent(self._bus, envelope)
+                if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
+                    settle_sent(self._bus, envelope)
                 if envelope.metadata.get("proactive"):
                     route = envelope.metadata.get("reply_route")
                     route = route if isinstance(route, dict) else {}
