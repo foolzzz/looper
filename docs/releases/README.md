@@ -26,6 +26,10 @@ so every release carries one, built from its tag. Users upgrade by running
      text is `none`) is deleted without appearing in the section. With no
      fragments and an empty `[Unreleased]` it changes nothing, so it is safe
      to run again.
+     The release pull request carries the `skip-changelog` label: it bumps
+     the version under `looper/` and deletes the consumed fragments, which the
+     pull-request fragment check would otherwise reject. Add the label before
+     pushing, because the check reads the labels of the event that started it.
    - Commit the exact release body as `docs/releases/vX.Y.Z.md` and its
      surfaces as `docs/releases/vX.Y.Z.surfaces`, one per line. An empty
      file declares that the release adds none.
