@@ -59,8 +59,9 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _VERSION_TEXT = re.compile(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 
+OCI_INDEX_MEDIA = "application/vnd.oci.image.index.v1+json"
 INDEX_TYPES = {
-    "application/vnd.oci.image.index.v1+json",
+    OCI_INDEX_MEDIA,
     "application/vnd.docker.distribution.manifest.list.v2+json",
 }
 MANIFEST_ACCEPT = ", ".join(
@@ -91,9 +92,15 @@ class HttpResult:
 
 
 class Transport:
-    """HTTP GET. Implementations must not add credentials the caller did not pass."""
+    """HTTP. Implementations must not add credentials the caller did not pass."""
 
-    def send(self, method: str, url: str, headers: Mapping[str, str]) -> HttpResult:
+    def send(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None = None,
+    ) -> HttpResult:
         raise NotImplementedError
 
 
@@ -101,8 +108,14 @@ class UrllibTransport(Transport):
     def __init__(self, timeout: float = 60) -> None:
         self.timeout = timeout
 
-    def send(self, method: str, url: str, headers: Mapping[str, str]) -> HttpResult:
-        request = urllib.request.Request(url, method=method, headers=dict(headers))
+    def send(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None = None,
+    ) -> HttpResult:
+        request = urllib.request.Request(url, data=body, method=method, headers=dict(headers))
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw_headers = {key.lower(): value for key, value in response.headers.items()}
@@ -155,6 +168,19 @@ class Predecessor:
     wheel_url: str = ""
     wheel_sha256: str = ""
     wheel_version: str = ""
+
+
+@dataclass(frozen=True)
+class PublicationPlan:
+    """What to do before any image build or registry push.
+
+    ``build`` means the version tag and the recorded digest are both absent.
+    ``reuse`` means the tag already points at the recorded digest.
+    ``reattach`` means the recorded digest is known and the tag is absent.
+    """
+
+    action: str
+    digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -439,7 +465,8 @@ def select_predecessor(
     Query, permission and network failures block, including on the first
     image release: an empty tag list is not inferred from a failed query.
     A bootstrap tag is never a predecessor. ``latest`` and wheel-only
-    history are not predecessors either.
+    history are not predecessors either. After the first image release, a
+    GHCR tag from the wheel era is not a predecessor either.
     """
     _require_query_ok(state)
     version = parse_version(candidate)
@@ -449,6 +476,10 @@ def select_predecessor(
     for tag in state.tags:
         accepted = accepted_predecessor_version(tag.name, version)
         if accepted is None:
+            continue
+        # Wheel-era tags still count against the first release's wheel
+        # exception. They are not predecessors of a later image release.
+        if version > FIRST_IMAGE_VERSION and accepted < FIRST_IMAGE_VERSION:
             continue
         digest = normalize_digest(tag.digest)
         if digest is None:
@@ -523,6 +554,284 @@ def existing_digest(state: RegistryState, tag: str) -> str | None:
     if None in digests or len(digests) != 1:
         raise ReleaseFailure("query", f"tag {tag} does not resolve to one digest")
     return next(iter(digests))
+
+
+def _optional_digest(value: str | None, label: str) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    digest = normalize_digest(text)
+    if digest is None:
+        raise ReleaseFailure("digest", f"{label} is not a sha256 digest")
+    return digest
+
+
+def publication_plan(*, existing_digest: str | None, recorded_digest: str | None) -> PublicationPlan:
+    """Decide before any build or push whether to build, reuse, or reattach.
+
+    A rerun whose version tag already points at the digest recorded by the
+    original run reuses that digest and must not build. A tag that points at
+    any other digest is refused. The version tag is not created here.
+    """
+    existing = _optional_digest(existing_digest, "existing tag digest")
+    recorded = _optional_digest(recorded_digest, "recorded digest")
+    if existing is not None and recorded is not None and existing != recorded:
+        raise ReleaseFailure("digest", "version tag already points at another digest")
+    if existing is not None:
+        return PublicationPlan("reuse", existing)
+    if recorded is not None:
+        return PublicationPlan("reattach", recorded)
+    return PublicationPlan("build", "")
+
+
+def _descriptor_digest(item: Mapping[str, object], label: str) -> str:
+    digest = normalize_digest(str(item.get("digest") or ""))
+    if digest is None:
+        raise ReleaseFailure("digest", f"{label} has no sha256 digest")
+    return digest
+
+
+def _attestation_subject(item: Mapping[str, object]) -> str | None:
+    annotations = item.get("annotations") or {}
+    if not isinstance(annotations, dict):
+        return None
+    if annotations.get("vnd.docker.reference.type") != _ATTESTATION:
+        return None
+    return normalize_digest(str(annotations.get("vnd.docker.reference.digest") or ""))
+
+
+def bind_accepted_index(*, index: Mapping[str, object], accepted: Mapping[str, str]) -> dict[str, str]:
+    """Refuse to move the version tag unless the index is the accepted build.
+
+    ``accepted`` maps ``linux/amd64`` and ``linux/arm64`` to the platform
+    manifest digests that passed acceptance. The index must contain exactly
+    those digests, and each one must have a provenance attestation whose
+    subject is that digest.
+    """
+    if index.get("mediaType") not in INDEX_TYPES:
+        raise ReleaseFailure("query", "image index is not a multi-arch index")
+    manifests = index.get("manifests")
+    if not isinstance(manifests, list):
+        raise ReleaseFailure("query", "image index has no manifests")
+    platforms: dict[str, str] = {}
+    attested: set[str] = set()
+    for item in manifests:
+        if not isinstance(item, dict):
+            raise ReleaseFailure("query", "image index manifest is not an object")
+        subject = _attestation_subject(item)
+        if subject is not None:
+            attested.add(subject)
+            continue
+        if _platform_key(item.get("platform")) is None and isinstance(item.get("annotations"), dict):
+            if item["annotations"].get("vnd.docker.reference.type") == _ATTESTATION:
+                raise ReleaseFailure("digest", "provenance attestation has no subject digest")
+        platform = _platform_key(item.get("platform"))
+        if platform is None:
+            continue
+        digest = _descriptor_digest(item, platform)
+        if platform in platforms:
+            raise ReleaseFailure("query", f"platform {platform} is listed more than once")
+        platforms[platform] = digest
+    wanted: dict[str, str] = {}
+    for platform in REQUIRED_PLATFORMS:
+        if platform not in accepted:
+            raise ReleaseFailure("digest", f"accepted artifacts have no {platform} digest")
+        digest = normalize_digest(str(accepted[platform]))
+        if digest is None:
+            raise ReleaseFailure("digest", f"accepted {platform} digest is not a sha256 digest")
+        wanted[platform] = digest
+    if platforms != wanted:
+        raise ReleaseFailure(
+            "digest",
+            "published platform digest differs from the accepted image; refusing to move the version tag",
+        )
+    missing = [platform for platform in REQUIRED_PLATFORMS if wanted[platform] not in attested]
+    if missing:
+        raise ReleaseFailure(
+            "digest",
+            "provenance attestation is missing for " + ", ".join(missing) + "; refusing to move the version tag",
+        )
+    return wanted
+
+
+def render_index(*, platforms: Mapping[str, Mapping[str, object]], attestations: Mapping[str, Mapping[str, object]]) -> bytes:
+    """Build the exact index bytes that a later push may assign to the version tag."""
+    manifests: list[dict[str, object]] = []
+    for platform in REQUIRED_PLATFORMS:
+        if platform not in platforms or platform not in attestations:
+            raise ReleaseFailure("digest", f"cannot render an index without {platform}")
+        descriptor = platforms[platform]
+        os_name, architecture = platform.split("/", 1)
+        digest = _descriptor_digest(descriptor, platform)
+        manifests.append(
+            {
+                "digest": digest,
+                "mediaType": str(descriptor.get("mediaType") or MANIFEST_MEDIA),
+                "platform": {"architecture": architecture, "os": os_name},
+                "size": int(descriptor["size"]),
+            }
+        )
+    for platform in REQUIRED_PLATFORMS:
+        attestation = attestations[platform]
+        subject = _descriptor_digest(platforms[platform], platform)
+        manifests.append(
+            {
+                "annotations": {
+                    "vnd.docker.reference.digest": subject,
+                    "vnd.docker.reference.type": _ATTESTATION,
+                },
+                "digest": _descriptor_digest(attestation, f"{platform} attestation"),
+                "mediaType": str(attestation.get("mediaType") or MANIFEST_MEDIA),
+                "platform": {"architecture": "unknown", "os": "unknown"},
+                "size": int(attestation["size"]),
+            }
+        )
+    payload = {"manifests": manifests, "mediaType": OCI_INDEX_MEDIA, "schemaVersion": 2}
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def split_platform_build(index: Mapping[str, object]) -> dict[str, object]:
+    """Return the one platform image and its attestation from a single-platform push."""
+    if index.get("mediaType") not in INDEX_TYPES:
+        raise ReleaseFailure("query", "platform build is not an image index")
+    manifests = index.get("manifests")
+    if not isinstance(manifests, list):
+        raise ReleaseFailure("query", "platform build has no manifests")
+    platform_item: dict[str, object] | None = None
+    attestation_item: dict[str, object] | None = None
+    for item in manifests:
+        if not isinstance(item, dict):
+            raise ReleaseFailure("query", "platform build manifest is not an object")
+        if _attestation_subject(item) is not None:
+            if attestation_item is not None:
+                raise ReleaseFailure("query", "platform build has more than one attestation")
+            attestation_item = item
+            continue
+        platform = _platform_key(item.get("platform"))
+        if platform is None:
+            continue
+        if platform_item is not None:
+            raise ReleaseFailure("query", "platform build has more than one image manifest")
+        platform_item = item
+    if platform_item is None or attestation_item is None:
+        raise ReleaseFailure("digest", "platform build is missing its image or its provenance attestation")
+    platform_digest = _descriptor_digest(platform_item, "platform image")
+    subject = _attestation_subject(attestation_item)
+    if subject != platform_digest:
+        raise ReleaseFailure("digest", "provenance attestation does not refer to the platform image")
+    return {"platform": platform_item, "attestation": attestation_item}
+
+
+def publish_verified_index(
+    *,
+    manifest: bytes,
+    tag: str,
+    accepted: Mapping[str, str],
+    transport: Transport,
+    github_token: str,
+) -> str:
+    """Assign ``tag`` to ``manifest`` only after the accepted digests match.
+
+    The registry write is the version-tag move. It is not attempted when the
+    index differs from the artifacts that passed acceptance.
+    """
+    if not _FORMAL_TAG.fullmatch(tag) and not tag.startswith(BOOTSTRAP_PREFIX):
+        raise ReleaseFailure("guard", "refusing to publish a tag outside the fixed names")
+    try:
+        index = json.loads(manifest.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ReleaseFailure("query", "image index is not JSON") from exc
+    if not isinstance(index, dict):
+        raise ReleaseFailure("query", "image index is not an object")
+    bind_accepted_index(index=index, accepted=accepted)
+    if not github_token:
+        raise ReleaseFailure("auth", "GH_TOKEN is empty")
+    token_url = f"https://{REGISTRY}/token?service={REGISTRY}&scope=repository:{REPOSITORY}:pull,push"
+    token_result = transport.send(
+        "GET",
+        token_url,
+        {"Accept": "application/json", "Authorization": f"Bearer {github_token}"},
+    )
+    if token_result.status != 200:
+        kind = "auth" if token_result.status in {401, 403} else "query"
+        raise ReleaseFailure(kind, f"registry token request failed (HTTP {token_result.status})")
+    try:
+        token_payload = json.loads(token_result.body.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ReleaseFailure("query", "registry token response is not JSON") from exc
+    registry_token = ""
+    if isinstance(token_payload, dict):
+        raw = token_payload.get("token") or token_payload.get("access_token") or ""
+        registry_token = raw if isinstance(raw, str) else ""
+    if not registry_token:
+        raise ReleaseFailure("auth", "registry token response did not include a token")
+    put = transport.send(
+        "PUT",
+        f"https://{REGISTRY}/v2/{REPOSITORY}/manifests/{tag}",
+        {
+            "Authorization": f"Bearer {registry_token}",
+            "Content-Type": OCI_INDEX_MEDIA,
+        },
+        manifest,
+    )
+    if put.status not in {201, 202}:
+        kind = "permission" if put.status in {401, 403} else "query"
+        raise ReleaseFailure(kind, f"version tag was not assigned (HTTP {put.status})")
+    published = normalize_digest(_header(put.headers, "docker-content-digest"))
+    expected = "sha256:" + hashlib.sha256(manifest).hexdigest()
+    if published is not None and published != expected:
+        raise ReleaseFailure("digest", "registry digest does not match the verified index")
+    return expected
+
+
+def push_failure_text() -> str:
+    """Guidance printed when a registry push fails. Matches the release manual."""
+    return "\n".join(
+        [
+            "The image push failed before the version tag could be verified.",
+            "",
+            PACKAGE_SETTINGS_PATH,
+            "",
+            REPOSITORY_LINK_CHECK,
+            "",
+            "Check that Actions access for this repository is allowed to publish the package.",
+            "Authentication failures, query failures and network failures are separate errors.",
+            "",
+            RERUN_STEPS,
+            "",
+        ]
+    )
+
+
+def accepted_digests(payload: Mapping[str, object]) -> dict[str, str]:
+    """Normalize a platform map of digests or descriptors to digest strings."""
+    raw = payload.get("platforms", payload)
+    if not isinstance(raw, dict):
+        raise ReleaseFailure("query", "accepted platforms are not an object")
+    digests: dict[str, str] = {}
+    for key, value in raw.items():
+        if isinstance(value, dict):
+            digests[str(key)] = str(value.get("digest") or "")
+        else:
+            digests[str(key)] = str(value)
+    return digests
+
+
+def load_recorded_digest(path: Path | None) -> str:
+    """Return the index digest stored for a later rerun, or an empty string."""
+    if path is None or not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ReleaseFailure("query", f"cannot read the recorded image digest: {exc}") from exc
+    if isinstance(data, str):
+        return data.strip()
+    if isinstance(data, dict):
+        return str(data.get("index") or data.get("digest") or "").strip()
+    raise ReleaseFailure("query", "recorded image digest is not an object")
 
 
 def promotion_for(candidate: tuple[int, int, int], tags: tuple[ImageTag, ...]) -> str:
@@ -891,6 +1200,31 @@ def main(argv: list[str] | None = None) -> int:
     tag.add_argument("--built-digest", required=True)
     tag.add_argument("--github-output")
 
+    publication = sub.add_parser("decide-publication")
+    publication.add_argument("--state", required=True, type=Path)
+    publication.add_argument("--tag", required=True)
+    publication.add_argument("--recorded", type=Path)
+    publication.add_argument("--github-output")
+
+    bind = sub.add_parser("bind-accepted")
+    bind.add_argument("--index", required=True, type=Path)
+    bind.add_argument("--accepted", required=True, type=Path)
+
+    render = sub.add_parser("render-index")
+    render.add_argument("--platforms", required=True, type=Path)
+    render.add_argument("--output", required=True, type=Path)
+
+    split = sub.add_parser("split-platform-build")
+    split.add_argument("--index", required=True, type=Path)
+    split.add_argument("--github-output")
+
+    publish = sub.add_parser("publish-index")
+    publish.add_argument("--manifest", required=True, type=Path)
+    publish.add_argument("--tag", required=True)
+    publish.add_argument("--accepted", required=True, type=Path)
+
+    sub.add_parser("push-failure")
+
     latest = sub.add_parser("decide-latest")
     latest.add_argument("--state", required=True, type=Path)
     latest.add_argument("--candidate", required=True)
@@ -983,6 +1317,70 @@ def _run(args: argparse.Namespace) -> int:
         action = tag_plan(existing_digest=existing_digest(state, args.tag), built_digest=args.built_digest)
         _write_output(args.github_output, {"tag_action": action})
         print(f"tag_action={action}")
+        return 0
+    if args.command == "decide-publication":
+        state = _load_state_file(args.state)
+        plan = publication_plan(
+            existing_digest=existing_digest(state, args.tag),
+            recorded_digest=load_recorded_digest(args.recorded),
+        )
+        _write_output(
+            args.github_output,
+            {"action": plan.action, "digest": plan.digest},
+        )
+        print(f"publication action={plan.action}")
+        return 0
+    if args.command == "bind-accepted":
+        index = json.loads(args.index.read_text(encoding="utf-8"))
+        accepted_payload = json.loads(args.accepted.read_text(encoding="utf-8"))
+        if not isinstance(index, dict) or not isinstance(accepted_payload, dict):
+            raise ReleaseFailure("query", "bind input is not an object")
+        bind_accepted_index(index=index, accepted=accepted_digests(accepted_payload))
+        print("accepted platform digests match the index")
+        return 0
+    if args.command == "render-index":
+        payload = json.loads(args.platforms.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ReleaseFailure("query", "platform record is not an object")
+        rendered = render_index(platforms=payload["platforms"], attestations=payload["attestations"])
+        args.output.write_bytes(rendered)
+        print("sha256:" + hashlib.sha256(rendered).hexdigest())
+        return 0
+    if args.command == "split-platform-build":
+        payload = json.loads(args.index.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ReleaseFailure("query", "platform build is not an object")
+        parts = split_platform_build(payload)
+        platform = parts["platform"]
+        attestation = parts["attestation"]
+        _write_output(
+            args.github_output,
+            {
+                "platform_digest": str(platform["digest"]),
+                "platform_size": str(platform["size"]),
+                "platform_media_type": str(platform.get("mediaType") or ""),
+                "attestation_digest": str(attestation["digest"]),
+                "attestation_size": str(attestation["size"]),
+                "attestation_media_type": str(attestation.get("mediaType") or ""),
+            },
+        )
+        print(f"platform {platform['digest']}")
+        return 0
+    if args.command == "publish-index":
+        accepted_payload = json.loads(args.accepted.read_text(encoding="utf-8"))
+        if not isinstance(accepted_payload, dict):
+            raise ReleaseFailure("query", "accepted platforms are not an object")
+        digest = publish_verified_index(
+            manifest=args.manifest.read_bytes(),
+            tag=args.tag,
+            accepted=accepted_digests(accepted_payload),
+            transport=UrllibTransport(),
+            github_token=os.environ.get("GH_TOKEN", ""),
+        )
+        print(digest)
+        return 0
+    if args.command == "push-failure":
+        print(push_failure_text(), end="")
         return 0
     if args.command == "decide-latest":
         state = _load_state_file(args.state)

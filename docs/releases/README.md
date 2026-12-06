@@ -70,16 +70,19 @@ so every release carries one, built from its tag. Users upgrade by running
       service: it builds the wheel from a clean copy of the tracked files,
       installs it into a fresh virtualenv and runs the installed
       `looper serve`;
-   5. builds the wheel with the Dockerfile `wheel` target (the same bytes the
-      image installs), runs `agent-serve-wheel-smoke.py` on that wheel, and
-      uploads it;
-   6. for v2.15.64 and later, builds the multi-arch image, runs the upgrade
-      acceptance, pushes the version tag only after that acceptance, and
-      requires an anonymous pull of the index and both platform manifests.
-      v2.15.63 and earlier stay wheel-only and skip this step;
-   7. only after that image gate, creates the release as a draft with the
-      body and the wheel, reads the body back, checks it again and only then
-      publishes it. The draft is not created when the image gate fails.
+   5. v2.15.63 and earlier skip the Docker wheel export. They build the wheel
+      with `uv build` and publish it from that same job. v2.15.64 and later
+      export the wheel with the Dockerfile `wheel` target (the same bytes the
+      image installs), run `agent-serve-wheel-smoke.py` on that wheel, and
+      upload it;
+   6. v2.15.63 and earlier skip the image gate. v2.15.64 and later build each
+      platform once, run the upgrade acceptance on that pushed image, and
+      assign the version tag only after the index contains those platform
+      digests and their provenance attestations;
+   7. creates the release as a draft with the body and the wheel, reads the
+      body back, checks it again and only then publishes it. For an image
+      release the draft is not created when the image gate fails. A wheel-only
+      release does not wait on that gate.
 
 A failed run can be repeated for the same tag from the Actions tab
 (`workflow_dispatch` with the tag). A rerun reuses an image digest that was
@@ -91,7 +94,7 @@ digest. It does not turn a published release back into a draft.
 v2.15.64 is the first release that publishes
 `ghcr.io/foolzzz/looper`. The workflow pushes `linux/amd64` and
 `linux/arm64` as one index, with BuildKit provenance in `mode=min`, and
-moves the `latest` image tag only from the publish job. `latest` is a
+moves the `latest` image tag only from the promote job. `latest` is a
 movable tag: a rerun of an older version does not move it backwards.
 
 The release body for an image release must contain the pull command for
@@ -114,13 +117,15 @@ fails instead of treating the release as the first one.
 
 The upgrade acceptance calls
 `docker/acceptance/upgrade.sh --previous-image <ref> --candidate-image <ref>`
-before the version tag is pushed. The candidate ref is the local image
+before the version tag is assigned. Each platform is pushed once by digest;
+the candidate ref is that accepted image, tagged locally as
 `looper:candidate`. The previous ref is `looper:previous` for v2.15.64 and
 `ghcr.io/foolzzz/looper@sha256:…` afterwards.
 
 Nothing in a pull request builds or pushes this image. `packages: write`
-is only on the tag workflow's image job and publish job, and on the
-bootstrap workflow's push job.
+is only on the registry push and on the `latest` promotion, plus the
+bootstrap workflow's push job. A wheel-only publication uses a
+contents-only token.
 
 ## One-time bootstrap
 
@@ -158,9 +163,9 @@ log names the same settings path, the repository-link check, and how to
 rerun: Actions → Release → Run workflow, with the same tag. Make the
 package public, then rerun. The rerun keeps the verified digest.
 
-A failed push also names that settings path so the Actions access and the
-repository link can be checked. Authentication failures, query failures
-and network failures are reported separately and block the release.
+A failed push prints that settings path, the repository-link check, and
+the Actions access check in the step log. Authentication failures, query
+failures and network failures are reported separately and block the release.
 
 ## What the release body must contain
 

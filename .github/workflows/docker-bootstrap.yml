@@ -48,9 +48,52 @@ jobs:
           BOOTSTRAP_FORK: ${{ github.event.repository.fork }}
         run: python3 scripts/release/image_release.py bootstrap-guard
 
+  decide:
+    name: Decide whether this bootstrap tag is already published
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      actions: write
+    outputs:
+      action: ${{ steps.retry.outputs.action }}
+      digest: ${{ steps.retry.outputs.digest }}
+    env:
+      BOOTSTRAP_TAG: bootstrap-${{ github.run_id }}
+    steps:
+      - name: Checkout the dispatched commit
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Restore the recorded bootstrap digest
+        uses: actions/cache/restore@v4
+        with:
+          path: recorded-image
+          key: looper-bootstrap-digest-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            looper-bootstrap-digest-${{ github.run_id }}-
+
+      - name: Read the package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/state.json"
+
+      - name: Decide whether this attempt builds
+        id: retry
+        run: >-
+          python3 scripts/release/image_release.py decide-publication
+          --state "$RUNNER_TEMP/state.json"
+          --tag "$BOOTSTRAP_TAG"
+          --recorded recorded-image/publication.json
+          --github-output "$GITHUB_OUTPUT"
+
   build:
     name: Build and check amd64 and arm64
-    needs: guard
+    needs: [guard, decide]
+    if: needs.decide.outputs.action == 'build'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -163,12 +206,21 @@ jobs:
 
   push:
     name: Push the bootstrap tag
-    needs: [guard, build]
+    needs: [guard, decide, build]
+    if: >-
+      needs.guard.result == 'success' &&
+      needs.decide.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
       contents: read
       packages: write
+      actions: write
+    env:
+      ACTION: ${{ needs.decide.outputs.action }}
+      RECORDED_DIGEST: ${{ needs.decide.outputs.digest }}
+      BOOTSTRAP_TAG: bootstrap-${{ github.run_id }}
     steps:
       - name: Checkout the dispatched commit
         uses: actions/checkout@v7
@@ -176,8 +228,6 @@ jobs:
           persist-credentials: false
 
       - name: Refuse a repository or tag outside the fixed names
-        env:
-          BOOTSTRAP_TAG: bootstrap-${{ github.run_id }}
         run: |
           set -euo pipefail
           [ "$GITHUB_REPOSITORY" = "foolzzz/looper" ]
@@ -187,12 +237,14 @@ jobs:
           esac
 
       - name: Download the wheel export
+        if: needs.decide.outputs.action == 'build'
         uses: actions/download-artifact@v4
         with:
           name: bootstrap-wheel
           path: dist/wheel
 
       - name: Prepare build metadata
+        if: needs.decide.outputs.action == 'build'
         id: meta
         run: |
           set -euo pipefail
@@ -204,14 +256,17 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
+        if: needs.decide.outputs.action == 'build'
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
 
       - name: Set up Docker Buildx
+        if: needs.decide.outputs.action == 'build' || needs.decide.outputs.action == 'reattach'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
+        if: needs.decide.outputs.action == 'build' || needs.decide.outputs.action == 'reattach'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -219,11 +274,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Read the package before pushing
+        if: needs.decide.outputs.action == 'build'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/before.json"
 
       - name: Push the index by digest
+        if: needs.decide.outputs.action == 'build'
         id: push
         uses: docker/build-push-action@v6
         with:
@@ -249,10 +306,10 @@ jobs:
           cache-to: type=gha,mode=max,scope=docker-bootstrap-runtime
 
       - name: Reuse the tag or refuse a different digest
+        if: needs.decide.outputs.action == 'build'
         id: tag
         env:
           GH_TOKEN: ${{ github.token }}
-          BOOTSTRAP_TAG: bootstrap-${{ github.run_id }}
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
@@ -264,9 +321,8 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
       - name: Point the bootstrap tag at the built digest
-        if: steps.tag.outputs.tag_action == 'create'
+        if: needs.decide.outputs.action == 'build' && steps.tag.outputs.tag_action == 'create'
         env:
-          BOOTSTRAP_TAG: bootstrap-${{ github.run_id }}
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
@@ -274,12 +330,64 @@ jobs:
             --tag "ghcr.io/foolzzz/looper:${BOOTSTRAP_TAG}" \
             "ghcr.io/foolzzz/looper@${DIGEST}"
 
-      - name: Write the digest and the package settings path
+      - name: Point the bootstrap tag at the recorded digest
+        if: needs.decide.outputs.action == 'reattach'
         env:
-          BOOTSTRAP_TAG: bootstrap-${{ github.run_id }}
+          DIGEST: ${{ needs.decide.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ]
+          docker buildx imagetools create \
+            --tag "ghcr.io/foolzzz/looper:${BOOTSTRAP_TAG}" \
+            "ghcr.io/foolzzz/looper@${DIGEST}"
+
+      - name: Record the published digest
+        if: needs.decide.outputs.action == 'build'
+        env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
+          [ -n "$DIGEST" ]
+          mkdir -p recorded-image
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          Path("recorded-image", "publication.json").write_text(
+              json.dumps({"index": os.environ["DIGEST"]}), encoding="utf-8"
+          )
+          PY
+
+      - name: Save the recorded digest
+        if: needs.decide.outputs.action == 'build'
+        uses: actions/cache/save@v4
+        with:
+          path: recorded-image
+          key: looper-bootstrap-digest-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Explain a failed image push
+        if: failure() && (steps.push.outcome == 'failure' || steps.tag.outcome == 'failure')
+        run: python3 scripts/release/image_release.py push-failure
+
+      - name: Remember the bootstrap digest
+        id: digest
+        if: steps.tag.outcome == 'success' || needs.decide.outputs.action != 'build'
+        run: |
+          set -euo pipefail
+          if [ "$ACTION" = "build" ]; then
+            echo "digest=${{ steps.push.outputs.digest }}" >> "$GITHUB_OUTPUT"
+          else
+            [ -n "$RECORDED_DIGEST" ]
+            echo "digest=${RECORDED_DIGEST}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write the digest and the package settings path
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ]
           python3 scripts/release/image_release.py admin-instructions \
             --digest "$DIGEST" \
             --tag "$BOOTSTRAP_TAG" \

@@ -59,7 +59,6 @@ updates:
 """
 
 LATEST_RE = re.compile(r"(?<![\w-])latest(?![\w-])|:latest\b|--latest\b")
-PROMOTE_STEP = "Promote latest and publish the release"
 DIGEST_A = "sha256:" + ("ab" * 32)
 DIGEST_B = "sha256:" + ("cd" * 32)
 DIGEST_C = "sha256:" + ("ef" * 32)
@@ -121,7 +120,7 @@ class ScriptedTransport(image_release.Transport):
         self.calls: list[tuple[str, str, dict[str, str]]] = []
         self._responder = responder
 
-    def send(self, method: str, url: str, headers) -> image_release.HttpResult:
+    def send(self, method: str, url: str, headers, body: bytes | None = None) -> image_release.HttpResult:
         stored = {key.lower(): value for key, value in dict(headers).items()}
         self.calls.append((method, url, stored))
         return self._responder(method, url, stored)
@@ -152,7 +151,7 @@ def _index(manifests: list[dict]) -> tuple[bytes, str]:
     return body, _digest(body)
 
 
-def _platform(digest: str, architecture: str, *, attestation: bool = False) -> dict:
+def _platform(digest: str, architecture: str, *, attestation: bool = False, subject: str | None = None) -> dict:
     item = {
         "mediaType": MANIFEST_MEDIA,
         "digest": digest,
@@ -163,7 +162,10 @@ def _platform(digest: str, architecture: str, *, attestation: bool = False) -> d
         },
     }
     if attestation:
-        item["annotations"] = {"vnd.docker.reference.type": "attestation-manifest"}
+        item["annotations"] = {
+            "vnd.docker.reference.type": "attestation-manifest",
+            "vnd.docker.reference.digest": subject or digest,
+        }
     return item
 
 
@@ -315,6 +317,26 @@ def test_later_image_releases_use_the_previous_formal_digest() -> None:
     assert caught.value.kind == "predecessor"
 
 
+def test_counterexample_wheel_era_ghcr_tag_is_not_a_later_predecessor() -> None:
+    """Candidate 2.15.65 with only a stray v2.15.62 GHCR tag must fail."""
+    state = _state(
+        tags=[("v2.15.62", DIGEST_A), ("latest", DIGEST_A)],
+        releases=[((2, 15, 62), False, False)],
+    )
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _select("2.15.65", state)
+    assert caught.value.kind == "predecessor"
+    assert "2.15.62" not in caught.value.kind
+    kept = _state(
+        tags=[("v2.15.62", DIGEST_A), ("v2.15.64", DIGEST_B)],
+        releases=[((2, 15, 62), False, False), ((2, 15, 64), False, False)],
+    )
+    chosen = _select("2.15.65", kept)
+    assert chosen.source == "ghcr"
+    assert chosen.digest == DIGEST_B
+    assert chosen.wheel_version == "2.15.64"
+
+
 def test_a_published_image_release_missing_its_tag_blocks() -> None:
     state = _state(
         tags=[("v2.15.64", DIGEST_A)],
@@ -346,6 +368,79 @@ def test_counterexample_latest_never_moves_back() -> None:
     assert image_release.promotion_for((2, 15, 64), ()) == "move"
 
 
+def _accepted_index(amd64: str, arm64: str, *, attest: bool = True) -> dict:
+    manifests = [
+        _platform(amd64, "amd64"),
+        _platform(arm64, "arm64"),
+    ]
+    if attest:
+        manifests.append(_platform(DIGEST_A, "amd64", attestation=True, subject=amd64))
+        manifests.append(_platform(DIGEST_B, "arm64", attestation=True, subject=arm64))
+    return json.loads(_index(manifests)[0])
+
+
+def test_rendered_index_matches_the_accepted_digests() -> None:
+    manifest = image_release.render_index(
+        platforms={
+            "linux/amd64": {"digest": DIGEST_A, "size": 2, "mediaType": MANIFEST_MEDIA},
+            "linux/arm64": {"digest": DIGEST_C, "size": 2, "mediaType": MANIFEST_MEDIA},
+        },
+        attestations={
+            "linux/amd64": {"digest": DIGEST_B, "size": 2, "mediaType": MANIFEST_MEDIA},
+            "linux/arm64": {"digest": DIGEST_B, "size": 2, "mediaType": MANIFEST_MEDIA},
+        },
+    )
+    image_release.bind_accepted_index(
+        index=json.loads(manifest),
+        accepted={"linux/amd64": DIGEST_A, "linux/arm64": DIGEST_C},
+    )
+
+
+def test_a_platform_digest_that_differs_from_the_accepted_one_blocks_the_version_tag() -> None:
+    accepted = {"linux/amd64": DIGEST_A, "linux/arm64": DIGEST_C}
+    index = _accepted_index(DIGEST_B, DIGEST_C)
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        image_release.bind_accepted_index(index=index, accepted=accepted)
+    assert caught.value.kind == "digest"
+    assert "version tag" in str(caught.value)
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if method == "PUT":
+            return _http(201, b"", {"docker-content-digest": DIGEST_A})
+        return _http(200, {"token": "registry-token"})
+
+    transport = ScriptedTransport(respond)
+    manifest = image_release.render_index(
+        platforms={
+            "linux/amd64": {"digest": DIGEST_B, "size": 2, "mediaType": MANIFEST_MEDIA},
+            "linux/arm64": {"digest": DIGEST_C, "size": 2, "mediaType": MANIFEST_MEDIA},
+        },
+        attestations={
+            "linux/amd64": {"digest": DIGEST_A, "size": 2, "mediaType": MANIFEST_MEDIA},
+            "linux/arm64": {"digest": DIGEST_A, "size": 2, "mediaType": MANIFEST_MEDIA},
+        },
+    )
+    with pytest.raises(image_release.ReleaseFailure):
+        image_release.publish_verified_index(
+            manifest=manifest,
+            tag="v2.15.65",
+            accepted=accepted,
+            transport=transport,
+            github_token="token",
+        )
+    assert [call[0] for call in transport.calls] == []
+
+
+def test_an_index_without_provenance_refuses_the_version_tag() -> None:
+    index = _accepted_index(DIGEST_A, DIGEST_C, attest=False)
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        image_release.bind_accepted_index(
+            index=index,
+            accepted={"linux/amd64": DIGEST_A, "linux/arm64": DIGEST_C},
+        )
+    assert "provenance" in str(caught.value)
+
+
 def test_counterexample_version_tag_pointing_elsewhere_is_refused() -> None:
     assert image_release.tag_plan(existing_digest=None, built_digest=DIGEST_A) == "create"
     assert image_release.tag_plan(existing_digest=DIGEST_A, built_digest=DIGEST_A) == "reuse"
@@ -353,6 +448,32 @@ def test_counterexample_version_tag_pointing_elsewhere_is_refused() -> None:
         image_release.tag_plan(existing_digest=DIGEST_A, built_digest=DIGEST_B)
     assert caught.value.kind == "digest"
     assert "another digest" in str(caught.value)
+
+
+def test_a_visibility_gate_rerun_reuses_the_recorded_digest_without_building() -> None:
+    plan = image_release.publication_plan(existing_digest=DIGEST_A, recorded_digest=DIGEST_A)
+    assert plan.action == "reuse"
+    assert plan.digest == DIGEST_A
+    missing_tag = image_release.publication_plan(existing_digest=None, recorded_digest=DIGEST_A)
+    assert missing_tag.action == "reattach"
+    assert missing_tag.digest == DIGEST_A
+    first = image_release.publication_plan(existing_digest="", recorded_digest="")
+    assert first.action == "build"
+    assert first.digest == ""
+
+
+def test_a_tag_pointing_at_other_content_is_refused_before_a_rebuild() -> None:
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        image_release.publication_plan(existing_digest=DIGEST_B, recorded_digest=DIGEST_A)
+    assert caught.value.kind == "digest"
+    assert "another digest" in str(caught.value)
+
+
+def test_push_failure_names_the_package_settings_path() -> None:
+    text = image_release.push_failure_text()
+    assert image_release.PACKAGE_SETTINGS_PATH in text
+    assert image_release.REPOSITORY_LINK_CHECK in text
+    assert "Actions access" in text
 
 
 def test_visibility_gate_blocks_a_missing_or_private_package_without_waiting() -> None:
@@ -485,15 +606,20 @@ def test_anonymous_pull_rejects_a_digest_mismatch() -> None:
     def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
         if "/token?" in url:
             return _http(200, {"token": "anonymous-bearer"})
-        return _http(200, index, {"docker-content-digest": DIGEST_A})
+        if url.endswith(f"/{amd64_digest}"):
+            return _http(200, amd64, {"docker-content-digest": amd64_digest})
+        if url.endswith(f"/{arm64_digest}"):
+            return _http(200, arm64, {"docker-content-digest": arm64_digest})
+        return _http(200, index, {"docker-content-digest": index_digest})
 
     with pytest.raises(image_release.ReleaseFailure) as caught:
         image_release.anonymous_pull(
             reference="v2.15.64",
-            expected_index_digest=index_digest,
+            expected_index_digest=DIGEST_A,
             transport=ScriptedTransport(respond),
         )
     assert caught.value.kind == "digest"
+    assert index_digest != DIGEST_A
 
 
 def test_fetch_state_keeps_query_failures_distinct_from_a_missing_package() -> None:
@@ -599,12 +725,175 @@ def test_packages_write_is_absent_from_pull_request_and_branch_push_jobs() -> No
                 assert not granted, f"{path.name}:{name}"
             elif tags_only:
                 if granted:
-                    assert name in {"image", "publish"}, f"{path.name}:{name}"
+                    assert name in {"image", "promote"}, f"{path.name}:{name}"
             elif dispatch_only:
                 if granted:
                     assert name == "push", f"{path.name}:{name}"
             else:
                 assert not granted, f"{path.name}:{name}"
+
+
+def _needs(job: dict) -> set[str]:
+    raw = job.get("needs")
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        return {raw}
+    return set(raw)
+
+
+def _step_ranges(lines: list[str]) -> list[tuple[str, int, int]]:
+    headers: list[tuple[str, int, int]] = []
+    for number, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("- name: "):
+            headers.append((stripped.removeprefix("- name: "), number, len(line) - len(line.lstrip())))
+    ranges: list[tuple[str, int, int]] = []
+    for name, start, indent in headers:
+        end = len(lines)
+        for number in range(start + 1, len(lines) + 1):
+            line = lines[number - 1]
+            if not line.strip():
+                continue
+            if len(line) - len(line.lstrip()) <= indent and line.lstrip().startswith("- "):
+                end = number - 1
+                break
+        ranges.append((name, start, end))
+    return ranges
+
+
+_WHEEL_SCRIPT = re.compile(r"(?:^|[^A-Za-z0-9_./-])((?:scripts|examples)/[A-Za-z0-9_./-]+)")
+_WHEEL_SCRIPTS_BEFORE_BUILD = {
+    "scripts/release-surface-args.sh",
+    "examples/release/release-readiness-doc-smoke.py",
+    "scripts/stage-dashboard.sh",
+    "examples/release/agent-serve-wheel-smoke.py",
+}
+
+
+def test_steps_before_the_wheel_build_do_not_run_a_script_from_the_tag_checkout() -> None:
+    doc = _workflow(WORKFLOWS / "release.yml")
+    classify_checkout = doc["jobs"]["classify"]["steps"][0]["with"]
+    assert classify_checkout["ref"] == "${{ github.workflow_sha }}"
+    assert "TAG" not in classify_checkout["ref"]
+    assert "inputs.tag" not in classify_checkout["ref"]
+    release = doc["jobs"]["release"]
+    wheel_at = next(
+        index for index, step in enumerate(release["steps"]) if step.get("name") == "Build the wheel"
+    )
+    for step in release["steps"][:wheel_at]:
+        text = "\n".join(str(step.get(key, "")) for key in ("name", "run", "uses", "with"))
+        assert "image_release.py" not in text
+        assert "release-tools/" not in text
+        for found in _WHEEL_SCRIPT.findall(text):
+            assert found in _WHEEL_SCRIPTS_BEFORE_BUILD, found
+    whole = "\n".join(str(step.get("run", "")) for step in release["steps"])
+    assert "image_release.py" not in whole
+    assert release["steps"][0]["with"]["ref"] == "${{ env.TAG }}"
+
+
+def test_wheel_only_path_matches_the_previous_release_job() -> None:
+    """The wheel job keeps the pre-image steps. Classification is the extra job."""
+    doc = _workflow(WORKFLOWS / "release.yml")
+    release = doc["jobs"]["release"]
+    assert release["name"] == "Build, verify and publish"
+    assert release["runs-on"] == "ubuntu-latest"
+    assert release["timeout-minutes"] == 30
+    assert release["permissions"] == {"contents": "write"}
+    assert release["concurrency"] == {
+        "group": "release-${{ inputs.tag || github.ref_name }}",
+        "cancel-in-progress": False,
+    }
+    assert "ghcr-looper-image" not in json.dumps(release["concurrency"])
+    assert release["env"]["TAG"] == "${{ inputs.tag || github.ref_name }}"
+    assert release["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert release["services"]["postgres"]["image"] == "postgres:16"
+    assert [step.get("name") for step in release["steps"]] == [
+        None,
+        None,
+        None,
+        "Install uv",
+        "Check the tag",
+        "Check the release body",
+        "Build the dashboard",
+        "Check that the installed wheel runs looper serve",
+        "Build the wheel",
+        "Publish the release",
+    ]
+    assert release["steps"][8]["run"] == "uv build --wheel --out-dir dist"
+    assert 'gh release edit "$TAG" --draft=false --latest' in release["steps"][9]["run"]
+    assert "upload-artifact" not in json.dumps(release)
+    assert "outputs" not in release
+    assert doc["permissions"] == {"contents": "read"}
+    assert "concurrency" not in doc
+    assert "image_release != 'true'" in release["if"]
+    assert _needs(release) == {"classify"}
+
+
+def test_wheel_only_jobs_cannot_hold_packages_write() -> None:
+    doc = _workflow(WORKFLOWS / "release.yml")
+    for name, job in doc["jobs"].items():
+        condition = str(job.get("if", ""))
+        on_wheel_path = "image_release == 'true'" not in condition
+        granted = _grants_packages_write(_effective_permissions(doc, job))
+        if on_wheel_path:
+            assert not granted, name
+        if granted:
+            assert name in {"image", "promote"}, name
+    assert doc["jobs"]["release"]["permissions"] == {"contents": "write"}
+    assert doc["jobs"]["publish"]["permissions"] == {"contents": "write"}
+    assert doc["jobs"]["decide"]["permissions"].get("packages") != "write"
+
+
+def test_publication_is_decided_before_a_rebuild() -> None:
+    release = _workflow(WORKFLOWS / "release.yml")
+    decide = release["jobs"]["decide"]
+    assert _needs(decide) == {"classify"}
+    assert "decide-publication" in decide["steps"][-1]["run"]
+    assert "image_release == 'true'" in decide["if"]
+    image = release["jobs"]["image"]
+    assert "decide" in _needs(image)
+    assert "prepare" in _needs(image)
+    for step in image["steps"]:
+        if step.get("id") in {"push_amd64", "push_arm64", "publish_index"}:
+            assert step["if"] == "needs.decide.outputs.action == 'build'"
+    bootstrap = _workflow(WORKFLOWS / "docker-bootstrap.yml")
+    assert "decide-publication" in json.dumps(bootstrap["jobs"]["decide"])
+    assert bootstrap["jobs"]["build"]["if"] == "needs.decide.outputs.action == 'build'"
+    assert _needs(bootstrap["jobs"]["build"]) == {"guard", "decide"}
+    push = next(
+        step
+        for step in bootstrap["jobs"]["push"]["steps"]
+        if step.get("name") == "Push the index by digest"
+    )
+    assert push["if"] == "needs.decide.outputs.action == 'build'"
+    assert "decide" in _needs(bootstrap["jobs"]["push"])
+    assert "looper-bootstrap-digest-${{ github.run_id }}" in (
+        WORKFLOWS / "docker-bootstrap.yml"
+    ).read_text(encoding="utf-8")
+
+
+def test_version_tag_is_assigned_only_after_the_accepted_digests_bind() -> None:
+    text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    doc = _workflow(WORKFLOWS / "release.yml")
+    steps = doc["jobs"]["image"]["steps"]
+    names = [step.get("name") for step in steps]
+    bind_at = names.index("Bind the index to the accepted platform digests")
+    tag_at = names.index("Point the version tag at the accepted index")
+    assert bind_at < tag_at
+    assert steps[tag_at]["if"] == "needs.decide.outputs.action == 'build'"
+    assert "always()" not in steps[tag_at]["if"]
+    assert "publish-index" in steps[tag_at]["run"]
+    assert "platforms: linux/amd64,linux/arm64" not in text
+    assert "push-by-digest=true" in text
+
+
+def test_release_manual_names_the_wheel_only_skips_and_the_failed_push_log() -> None:
+    text = (ROOT / "docs" / "releases" / "README.md").read_text(encoding="utf-8")
+    assert "skip the Docker wheel export" in text
+    assert "skip the image gate" in text
+    assert "A failed push prints that settings path" in text
+    assert "push-failure" in (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
 
 
 def test_bootstrap_build_job_has_read_only_contents() -> None:
@@ -613,7 +902,12 @@ def test_bootstrap_build_job_has_read_only_contents() -> None:
     assert doc["concurrency"]["group"] == "ghcr-looper-image"
     assert doc["jobs"]["guard"]["permissions"] == {"contents": "read"}
     assert doc["jobs"]["build"]["permissions"] == {"contents": "read"}
-    assert doc["jobs"]["push"]["permissions"] == {"contents": "read", "packages": "write"}
+    assert doc["jobs"]["decide"]["permissions"].get("packages") != "write"
+    assert doc["jobs"]["push"]["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+        "actions": "write",
+    }
     text = (WORKFLOWS / "docker-bootstrap.yml").read_text(encoding="utf-8")
     assert "pull_request:" not in text
     assert "admin-instructions" in text
@@ -625,11 +919,25 @@ def test_release_image_gate_uses_the_shared_lock_and_the_upgrade_script() -> Non
     doc = _workflow(path)
     text = path.read_text(encoding="utf-8")
     assert doc["permissions"] == {"contents": "read"}
-    assert doc["concurrency"]["group"] == "ghcr-looper-image"
-    assert set(doc["jobs"]) == {"prepare", "image", "publish"}
+    assert "concurrency" not in doc
+    assert set(doc["jobs"]) == {
+        "classify",
+        "release",
+        "decide",
+        "prepare",
+        "image",
+        "publish",
+        "promote",
+    }
+    for name in ("image", "publish", "promote"):
+        assert doc["jobs"][name]["concurrency"]["group"] == "ghcr-looper-image"
+        assert doc["jobs"][name]["concurrency"]["cancel-in-progress"] is False
+    assert doc["jobs"]["release"]["concurrency"]["group"] == "release-${{ inputs.tag || github.ref_name }}"
     assert doc["jobs"]["prepare"]["permissions"] == {"contents": "read"}
-    assert doc["jobs"]["image"]["permissions"] == {"contents": "read", "packages": "write"}
-    assert doc["jobs"]["publish"]["permissions"] == {"contents": "write", "packages": "write"}
+    assert doc["jobs"]["image"]["permissions"]["contents"] == "read"
+    assert doc["jobs"]["image"]["permissions"]["packages"] == "write"
+    assert doc["jobs"]["publish"]["permissions"] == {"contents": "write"}
+    assert doc["jobs"]["promote"]["permissions"] == {"contents": "read", "packages": "write"}
     assert "docker/acceptance/upgrade.sh" in text
     assert '--previous-image "$PREVIOUS_IMAGE"' in text
     assert "--candidate-image looper:candidate" in text
@@ -644,34 +952,43 @@ def test_release_image_gate_uses_the_shared_lock_and_the_upgrade_script() -> Non
     assert anonymous["env"]["GITHUB_TOKEN"] == ""
     publish_if = doc["jobs"]["publish"]["if"]
     assert "needs.image.result == 'success'" in publish_if
-    assert "needs.image.result == 'skipped'" in publish_if
+    assert "skipped" not in publish_if
+    image_if = doc["jobs"]["image"]["if"]
+    assert "needs.prepare.result == 'success'" in image_if
+    assert "needs.classify.outputs.image_release == 'true'" in image_if
 
 
-def test_latest_is_only_in_the_publish_promote_step() -> None:
+def test_ghcr_latest_tag_is_only_in_the_promote_step() -> None:
+    allowed = {"Publish the release", "Publish the GitHub release", "Promote latest"}
     for path in sorted(WORKFLOWS.glob("*.yml")):
         lines = path.read_text(encoding="utf-8").splitlines()
         hits = [number for number, line in enumerate(lines, 1) if LATEST_RE.search(line)]
+        ghcr_hits = [number for number, line in enumerate(lines, 1) if ":latest" in line]
         if path.name != "release.yml":
             assert hits == [], f"{path.name}:{hits}"
+            assert ghcr_hits == [], f"{path.name}:{ghcr_hits}"
             continue
-        start = next(number for number, line in enumerate(lines, 1) if line.strip() == f"- name: {PROMOTE_STEP}")
-        indent = len(lines[start - 1]) - len(lines[start - 1].lstrip())
-        end = start
-        while end < len(lines):
-            line = lines[end]
-            if line.strip() and (len(line) - len(line.lstrip())) <= indent and line.lstrip().startswith("- "):
-                break
-            end += 1
-        assert hits, "the promote step must publish the release"
-        assert all(start <= number <= end for number in hits), hits
-        step = next(
-            item
-            for item in _workflow(path)["jobs"]["publish"]["steps"]
-            if item.get("name") == PROMOTE_STEP
-        )
-        assert LATEST_RE.search(step["name"])
-        assert LATEST_RE.search(step["run"])
-        assert _workflow(path)["jobs"]["publish"]["permissions"]["contents"] == "write"
+        ranges = _step_ranges(lines)
+        allowed_lines = {
+            number
+            for name, start, end in ranges
+            if name in allowed
+            for number in range(start, end + 1)
+        }
+        promote_lines = {
+            number
+            for name, start, end in ranges
+            if name == "Promote latest"
+            for number in range(start, end + 1)
+        }
+        assert hits, "the mutable tag still has to be named"
+        assert set(hits) <= allowed_lines, set(hits) - allowed_lines
+        assert ghcr_hits and set(ghcr_hits) <= promote_lines
+        for job_name, job in _workflow(path)["jobs"].items():
+            if job_name == "promote":
+                assert ":latest" in json.dumps(job)
+            else:
+                assert ":latest" not in json.dumps(job), job_name
 
 
 def test_dependabot_docker_limit_is_the_only_change() -> None:
