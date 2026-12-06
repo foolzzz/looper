@@ -96,7 +96,7 @@ def test_release_workflows_test_the_head_before_publication():
     python_tests = yaml.load((workflows / "python-tests.yml").read_text(), Loader=yaml.BaseLoader)
     assert job["if"] == "github.event_name == 'schedule' || " + python_tests["jobs"]["provenance"]["if"]
     checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
-    assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}"
+    assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha || '' }}"
 
     release = yaml.load((workflows / "release.yml").read_text(), Loader=yaml.BaseLoader)
     assert release["permissions"]["actions"] == release["permissions"]["pull-requests"] == "read"

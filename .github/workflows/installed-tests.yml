@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || '' }}
       - name: Fetch the required database bridge source
         run: |
           git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
