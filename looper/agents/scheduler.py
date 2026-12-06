@@ -71,7 +71,7 @@ import logging
 import os
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -485,6 +485,7 @@ class Scheduler:
         # The one notice-retry task. The loop does not wait for it.
         self._notice_retries: asyncio.Task[Any] | None = None
         self._drain = drain
+        self.before_first_tick: Callable[[], Awaitable[None]] | None = None
         self._starting = 0
         self._gates: set[asyncio.Task[Any]] = set()  # the drain's gates: a task leaves when it ends, however it ends
 
@@ -645,6 +646,11 @@ class Scheduler:
             task.add_done_callback(self._gates.discard)
 
     async def _loop(self) -> None:
+        if self.before_first_tick is not None:
+            try:
+                await self.before_first_tick()
+            except Exception:
+                logger.exception("scheduler startup recovery failed; continuing with scheduled checks")
         while True:
             try:
                 await self.tick()
