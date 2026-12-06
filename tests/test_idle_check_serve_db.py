@@ -104,18 +104,26 @@ for line in sys.stdin:
                 await registry.register(adapter)
 
         start_http = serve.AgentHTTPServer.start
+        start_courier = serve.GateCourier.start
+        started_couriers = []
 
         async def http_started(server):
             await start_http(server)
             servers.append(server)
 
+        async def courier_started(courier):
+            await start_courier(courier)
+            started_couriers.append(courier)
+
         monkeypatch.setattr(serve, "_register_bots", register)
         monkeypatch.setattr(serve.AgentHTTPServer, "start", http_started)
+        monkeypatch.setattr(serve.GateCourier, "start", courier_started)
         loop = asyncio.get_running_loop()
         monkeypatch.setattr(loop, "add_signal_handler", lambda sig, callback, *args: stops.update({sig: callback}))
 
         async def start():
             stops.clear()
+            before_couriers = len(started_couriers)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
@@ -123,7 +131,10 @@ for line in sys.stdin:
                 host="127.0.0.1", port=port, operator_notes_root=str(tmp_path))
             task = asyncio.create_task(serve._run_agent_system(ops=ops, runtime_root=tmp_path, work_dir=tmp_path,
                 claude_bin=executable, skip_backup=True, runner_supervisor=SimpleNamespace(stop=AsyncMock())))
-            await until(lambda: signal.SIGTERM in stops or task.done(), "serve ready", timeout=30)
+            await until(
+                lambda: (signal.SIGTERM in stops and len(started_couriers) > before_couriers) or task.done(),
+                "serve ready", timeout=30,
+            )
             if task.done():
                 task.result()
             assert session_routing.routing_enabled() is True

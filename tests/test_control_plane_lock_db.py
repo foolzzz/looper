@@ -83,10 +83,17 @@ async def _running(pool: Any, monkeypatch: pytest.MonkeyPatch, root: Path, *, ke
     monkeypatch.setattr(serve.self_check, "check_lark_cli", lambda _: check)
     monkeypatch.setattr(serve.self_check, "check_git", lambda: check)
     real_start, real_fence = serve.AgentHTTPServer.start, serve.Fence
+    real_courier_start = serve.GateCourier.start
+    started_full = False
 
     async def start(server: Any) -> None:
         await real_start(server)
         servers.append(server)
+
+    async def start_courier(courier: Any) -> None:
+        nonlocal started_full
+        await real_courier_start(courier)
+        started_full = True
 
     def fence(*args: Any, **kwargs: Any) -> Any:
         instance = real_fence(*args, **kwargs)
@@ -94,6 +101,7 @@ async def _running(pool: Any, monkeypatch: pytest.MonkeyPatch, root: Path, *, ke
         return instance
 
     monkeypatch.setattr(serve.AgentHTTPServer, "start", start)
+    monkeypatch.setattr(serve.GateCourier, "start", start_courier)
     monkeypatch.setattr(serve, "Fence", fence)
     ops = OpsConfig(database_url=dsn, host="127.0.0.1", port=0, keeper_mode=keeper,
                     runtime_root=root, path=root / "ops.toml", operator_notes_root=str(root))
@@ -104,7 +112,7 @@ async def _running(pool: Any, monkeypatch: pytest.MonkeyPatch, root: Path, *, ke
         if system.done():
             system.result()
             raise AssertionError("serve stopped before readiness")
-        return bool(servers and signal.SIGTERM in signals)
+        return bool(servers and started_full and signal.SIGTERM in signals)
 
     try:
         # This guard allows real startup under test load; these tests do not assert a startup SLA.

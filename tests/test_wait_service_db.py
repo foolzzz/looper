@@ -734,6 +734,8 @@ def test_serve_loads_wait_settings_and_owns_wait_service_lifecycle(
                 value._ended_at_start = {}
             monkeypatch.setattr(serve, name, constructor)
 
+        waits_started = asyncio.Event()
+
         class WaitService:
             def __init__(self, **kwargs: Any) -> None:
                 assert kwargs["bus"] is bus
@@ -745,6 +747,7 @@ def test_serve_loads_wait_settings_and_owns_wait_service_lifecycle(
             async def start(self) -> None:
                 events.append("waits.start")
                 assert waits.limits() == waits.WaitLimits(7200, 900)
+                waits_started.set()
 
             async def stop(self) -> None:
                 events.append("waits.stop")
@@ -815,8 +818,9 @@ def test_serve_loads_wait_settings_and_owns_wait_service_lifecycle(
         serving = asyncio.create_task(serve._run_agent_system(ops=ops, runtime_root=tmp_path,
                                                               work_dir=tmp_path))
         try:
-            # Signal only once startup has installed both handlers; bound each lifecycle phase.
+            # Signal once both handlers are installed and wait_service has started; bound each lifecycle phase.
             await asyncio.wait_for(ready.wait(), 3)
+            await asyncio.wait_for(waits_started.wait(), 3)
             signals[serve.signal.SIGINT]()
             await asyncio.wait_for(serving, 3)
         finally:

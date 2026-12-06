@@ -291,6 +291,10 @@ def test_serve_http_reports_retry_and_recovery(monkeypatch, tmp_path):
             servers.append(server)
             await http_start(server)
 
+        import signal
+        handlers = {}
+        loop = asyncio.get_running_loop()
+
         async def check_http(supervisor):
             server = servers[0]
             port = server._server.sockets[0].getsockname()[1]
@@ -324,6 +328,8 @@ def test_serve_http_reports_retry_and_recovery(monkeypatch, tmp_path):
                 assert len(sent) == 2 and "恢复" in sent[-1]["text"]
                 assert not any(c["id"].startswith("channel_down:") for c in (await call("system.status"))["checks"])
                 assert not any(c["id"] == "channel:channel-lark" for c in (await call("system.status"))["checks"])
+            # Signal shutdown once recovery assertions finish; handlers are installed before supervisor.start_all.
+            loop.call_soon(handlers[signal.SIGTERM])
 
         monkeypatch.setattr(serve, "_lark_adapter_from_config", build)
         monkeypatch.setattr(ChannelRegistry, "_retry_wait", staticmethod(wait))
@@ -338,10 +344,7 @@ def test_serve_http_reports_retry_and_recovery(monkeypatch, tmp_path):
         ops = ops_config.OpsConfig(runtime_root=tmp_path, path=tmp_path / "ops.toml", database_url=DSN,
                                    port=0, operator_notes_root=str(tmp_path))
         # Exercise the normal service shutdown, without sending a signal to the test worker.
-        import signal
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "add_signal_handler", lambda sig, handler:
-                            loop.call_soon(handler) if sig == signal.SIGTERM else None)
+        monkeypatch.setattr(loop, "add_signal_handler", lambda sig, handler: handlers.__setitem__(sig, handler))
         await serve._run_agent_system(ops=ops, runtime_root=tmp_path, work_dir=tmp_path, skip_backup=True,
                                       runner_supervisor=SimpleNamespace(stop=AsyncMock()))
         assert transport.closed
