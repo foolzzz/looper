@@ -548,8 +548,7 @@ class TelegramChannelAdapter(ChannelAdapter):
         # must not send that text again. Its card units are journaled in that same callback, before the
         # chat-record write. Cards of a text-less answer are the answer, marked after they go out.
         if text and on_sent is not None:
-            self._card_units_to_journal = (card_followups.units(envelope, cards, self.channel_id) if cards else [])
-            await on_sent(receipt)
+            await card_followups.remember(self._bus, card_followups.units(envelope, cards, self.channel_id))
         missing: list[int] = []
         for i, card in enumerate(cards):
             gated = chat_settings.outbound_enabled()

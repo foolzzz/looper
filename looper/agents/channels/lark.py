@@ -535,8 +535,7 @@ class LarkChannelAdapter(ChannelAdapter):
         # chat-record write, so a stop in the write cannot drop them. Cards of a text-less answer are the answer,
         # marked after they go out, and are not split into units.
         if text and on_sent is not None:
-            self._card_units_to_journal = (card_followups.units(envelope, cards, self.channel_id) if cards else [])
-            await on_sent(receipt)
+            await card_followups.remember(self._bus, card_followups.units(envelope, cards, self.channel_id))
         for index, card in enumerate(cards):
             key = card_followups.card_key(self.channel_id, envelope.message_id, index) if on_sent is not None else None
             sent = await self._answer_card(corr_id, chat_id, card, idempotency_key=key)
