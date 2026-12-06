@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..acp_guards import AcpFallbackError
 from ..supervisor import RECANCEL_SEC, cancel_tasks
+from .. import file_io
 from .. import fallback_policy
 from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings, load_agent_settings, load_task_limit
 from ..bus import MessageBus
@@ -625,6 +626,12 @@ def answers_only_reminders(result_event: dict[str, Any], reminders: Collection[s
     return bool(answered) and bool(reminders) and all(u in reminders for u in answered)
 
 
+def _file_stderr_tail(path: Path) -> str:
+    with path.open("rb") as stream:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4_000))
+        return stream.read(4_000).decode("utf-8", errors="replace")
+
+
 class ProcessRun:
     """One runtime process, with its channel and process-tree cleanup owned together."""
 
@@ -703,7 +710,7 @@ class ProcessRun:
                 environment = self._launch.environment()
             # Give Agy a file descriptor, so even stderr written before ACP starts is kept without filling a pipe.
             with contextlib.ExitStack() as stack:
-                stderr = (stack.enter_context((self._agy_dir / "stderr.log").open("xb"))
+                stderr = (stack.enter_context(await file_io.run((self._agy_dir / "stderr.log").open, "xb"))
                           if self._agy_dir is not None else asyncio.subprocess.PIPE)
                 self.process = await proc_tree.spawn(
                     *command, cwd=self._cwd, env=environment,
@@ -741,9 +748,7 @@ class ProcessRun:
     async def error_output(self) -> str:
         assert self.process is not None
         if self._agy_dir is not None:
-            with (self._agy_dir / "stderr.log").open("rb") as stream:
-                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4_000))
-                return stream.read(4_000).decode("utf-8", errors="replace")
+            return await file_io.run(_file_stderr_tail, self._agy_dir / "stderr.log")
         return await stderr_tail(self.process.stderr, STDERR_DRAIN_SEC)
 
     def dropped_input(self) -> list[str]:

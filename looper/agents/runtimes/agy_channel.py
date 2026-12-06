@@ -20,6 +20,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
+from .. import file_io
 from ..claude_cli import iter_lines
 from .acp_channel import INIT_TIMEOUT_SEC, PROTOCOL_VERSION, SESSION_TIMEOUT_SEC
 from .channel import DeliveryResult
@@ -86,12 +87,11 @@ class AgyChannel:
 
     # --- Output ---
 
-    def _record_request(self, message: Mapping[str, Any]) -> None:
+    async def _record_request(self, message: Mapping[str, Any]) -> None:
         if self._run_dir is not None:
             # Keep the RPC flow without copying prompts or MCP credentials from request parameters.
             envelope = {key: message[key] for key in ("id", "method", "result", "error") if key in message}
-            with (self._run_dir / "acp.requests.jsonl").open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(envelope) + "\n")
+            await file_io.append_text(self._run_dir / "acp.requests.jsonl", json.dumps(envelope) + "\n")
 
     async def _write(self, message: dict[str, Any]) -> None:
         stdin = self._process.stdin
@@ -99,7 +99,7 @@ class AgyChannel:
             raise BrokenPipeError("agy stdin is closed")
         stdin.write((json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False) + "\n").encode("utf-8"))
         await stdin.drain()
-        self._record_request(message)
+        await self._record_request(message)
 
     async def _request(self, method: str, params: dict[str, Any]) -> None:
         self._ids += 1
@@ -112,9 +112,8 @@ class AgyChannel:
         if self._session and not self._cancel_sent and stdin is not None and not stdin.is_closing():
             self._cancel_sent = True
             try:
-                message = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self._session}}
-                stdin.write((json.dumps(message) + "\n").encode("utf-8"))
-                self._record_request(message)
+                stdin.write((json.dumps({"jsonrpc": "2.0", "method": "session/cancel",
+                                         "params": {"sessionId": self._session}}) + "\n").encode("utf-8"))
             except (OSError, RuntimeError):
                 pass
 
@@ -270,10 +269,10 @@ class AgyChannel:
         assert self._process.stdout is not None
         lines = iter_lines(self._process.stdout)
         succeeded = False
-        transcript = None
+        transcript = self._run_dir / "acp.stdout.log" if self._run_dir is not None else None
         try:
-            if self._run_dir is not None:
-                transcript = (self._run_dir / "acp.stdout.log").open("xb", buffering=0)
+            if transcript is not None:
+                await file_io.append_bytes(transcript, b"")
             if self._startup_error:
                 raise RuntimeError(self._startup_error)
             if self._step is _Step.NEW:
@@ -285,7 +284,7 @@ class AgyChannel:
                 except StopAsyncIteration:
                     raise RuntimeError("agy exited before its session/prompt result") from None
                 if transcript is not None:
-                    transcript.write(line)
+                    await file_io.append_bytes(transcript, line)
                 try:
                     message = json.loads(line)
                 except (ValueError, UnicodeError):
@@ -330,8 +329,6 @@ class AgyChannel:
             if not succeeded:
                 self._cancel()
             self.end_input()
-            if transcript is not None:
-                transcript.close()
             await lines.aclose()
 
     async def _answer(self, method: str, response: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]:
