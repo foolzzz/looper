@@ -197,13 +197,12 @@ def _problem(settings: AgentSettings, launch: Launch, role: str) -> str | None:
     return None
 
 
-def _refusal(result: Mapping[str, Any], model: str, runtime: RuntimeAdapter | None = None) -> str | None:
+def _refusal(result: Mapping[str, Any], model: str, *, runtime: RuntimeAdapter) -> str | None:
     """Why ``result`` is not the answer of ``model``: the model refused, or another model answered (checked only
-    when the runtime says which models answered). ``runtime`` defaults to Claude Code's reading."""
-    from .runtimes import adapter
+    when the runtime says which models answered). The runtime that actually ran the turn is required, so a result
+    is never read with Claude Code's rules when another runtime produced it."""
     from .runtimes.pricing import CLAUDE_CODE_ALIASES, base_model
 
-    runtime = runtime or adapter("claude-code")
     if runtime.refused(result):
         return "its model refused to answer"
     if isinstance(result.get("modelUsage"), Mapping) and (answered := runtime.answered_models(result)):
@@ -337,7 +336,7 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
         failed = ChildFailure.RUNTIME, "its run ended without a result"
     elif launch.runtime.rate_limited(result):
         failed = ChildFailure.RATE_LIMITED, "its model's rate limit or quota stopped it"
-    elif (refused := _refusal(result, launch.model, launch.runtime)) is not None:
+    elif (refused := _refusal(result, launch.model, runtime=launch.runtime)) is not None:
         failed = ChildFailure.REFUSED, refused
     elif launch.runtime.budget_error(result) is not None:
         failed = ChildFailure.BUDGET, f"it reached its spend cap of {cap:g} USD"
