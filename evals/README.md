@@ -153,7 +153,9 @@ the commit, the date (`started_at`), the repetitions, the runtime version
 (`runtime_version`, the first line of `claude --version` on a real run; a fake
 run stores null; an older file may omit it) and every row. Refresh a whole tier
 before a release. A new case adds one row. A changed check voids that case's
-row. With `--baseline previous`, the newest earlier run of the same mode
+row. Changing the model means recording a new baseline and renaming the file
+to the new model ID (`real-<model id>.json`, `dialogs-real-<model id>.json`).
+With `--baseline previous`, the newest earlier run of the same mode
 and model in `--out-dir` is the base; or the run file `--baseline` names. It prints which
 base it used, with its commit and its reps. The default used to be the newest
 earlier run in `evals/runs/`, which differs from one checkout to the next: use
@@ -252,7 +254,10 @@ overlap (touching at a point is overlap). 「用例回退」 when a case with at
 two non-skipped reps on both sides went from all passes to any failure.
 「代价回退」 when mean cost per passing case rose by 25% or more (a base of 0
 and a new cost above 0 counts; 24% does not) or mean attempts rose by 0.5 or
-more. Dialogs do not get these columns or markers. Read the errors as well as `k/n`: a task
+more. Dialogs do not get these columns or markers. When the two runs used
+different resolved models for a shared role, the first line notes
+`model differs: <old> → <new>`, and a `model differs` line is not counted as a
+case regression. Read the errors as well as `k/n`: a task
 that never finishes is a `timeout` error, not a fail, so a change that makes
 the Planner loop shows up as more timeouts. The exit code is 0 only
 when every row ran and passed, 1 when a row failed, is an error or was
@@ -1544,7 +1549,7 @@ the switch start a new session, and real mode reuses the selected Manager's runt
 `--register-agent SPEC.json` (as for `run`; `--dialogs status` with a Codex,
 OMP, Grok or Pi agent checks that runtime's tool calls), `--reps` (as for `run`),
 `--baseline <run.json>|previous` (the default is
-`baselines/dialogs-real-<model>.json` by the Manager's model: `haiku`, and
+`baselines/dialogs-real-<model>.json` by the Manager's model: `claude-haiku-4-5-20251001`, and
 `opus` for the run with the Manager on opus at xhigh), `--max-budget-usd`,
 `--total-cap-usd`, `--timeout` (seconds for each reply and each check),
 `--keep-work-dirs`. The run's JSON goes to

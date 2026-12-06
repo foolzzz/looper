@@ -25,6 +25,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -52,6 +53,7 @@ from looper import ops_config
 from looper.agents import operator_auth
 from looper.agents.project_execution import ProjectExecution
 from looper.agents.provider_presets import api_models
+from looper.agents.runtimes.pricing import CLAUDE_CODE_ALIASES, parse_model_name
 
 from . import metrics
 from . import spend as spending
@@ -106,6 +108,143 @@ class TaskError(EvalError):
     def __init__(self, message: str, *, cost_usd: float) -> None:
         super().__init__(message)
         self.cost_usd = cost_usd
+
+
+class PinnedModelUnavailableError(EvalError):
+    """The requested pinned model could not be used or resolved to a different model."""
+
+
+# Runtime error patterns indicating the requested model ID is unknown, retired, or unavailable.
+_MODEL_UNAVAILABLE_RE = re.compile(
+    r"(?:"
+    r"\b(?:unknown|invalid|unsupported|retired|deprecated|unavailable|missing)\s+model\b"
+    r"|\bmodel\b[^\n]{0,80}\b(?:not\s+found|not_found_error|does\s+not\s+exist|may\s+not\s+exist"
+    r"|unknown|invalid|unsupported|retired|deprecated|unavailable|not\s+available|no\s+longer\s+available)\b"
+    r"|\bno\s+such\s+model\b"
+    r"|\bnot_found_error\b[^\n]{0,80}\bmodel\b"
+    r"|\bissue\s+with\s+the\s+selected\s+model\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_pinned_model(model: str | None) -> bool:
+    """Whether ``model`` is a pinned model ID rather than a moving Claude Code alias."""
+    if not model:
+        return False
+    return parse_model_name(model).base.lower() not in CLAUDE_CODE_ALIASES
+
+
+def _model_unavailable_detail(texts: Iterable[str]) -> str | None:
+    for raw in texts:
+        text = " ".join(str(raw).split())
+        if text and _MODEL_UNAVAILABLE_RE.search(text):
+            return text
+    return None
+
+
+def _task_role_overrides(task: EvalTask, *, worker_agent: Any = None) -> dict[str, str | None]:
+    """Roles not governed by the system-layer pinned model (worker override or scripted stand-in roles)."""
+    overrides: dict[str, str | None] = {"worker": None} if worker_agent is not None else {}
+    if task.real_reviewer:
+        overrides["planner"] = None
+        overrides["worker"] = None
+    elif task.fake.get("real_planner"):
+        overrides["worker"] = None
+        overrides["reviewer"] = None
+    elif task.fake.get("scripted_planner"):
+        overrides["planner"] = None
+    return overrides
+
+
+def check_pinned_model_row(
+    row: Mapping[str, Any],
+    *,
+    default_model: str | None,
+    role_models: Mapping[str, str | None] | None = None,
+    ignored_models: Mapping[str, frozenset[str]] | None = None,
+    failed_record_errors: Iterable[str] = (),
+) -> None:
+    """Raise ``PinnedModelUnavailableError`` when a requested pinned model was unavailable or silently replaced."""
+    if row.get("skipped"):
+        return
+    expected_default = default_model if is_pinned_model(default_model) else None
+    overrides = {role: (value if is_pinned_model(value) else None)
+                 for role, value in (role_models or {}).items()}
+    pinned_ids = sorted({value for value in (expected_default, *overrides.values()) if value})
+    if not pinned_ids:
+        return
+    row_id = str(row.get("id") or "?")
+
+    candidates = [str(err) for err in failed_record_errors if err]
+    if isinstance(row.get("error"), str) and row["error"]:
+        candidates.append(row["error"])
+    problems = row.get("problems")
+    if row.get("outcome") != Outcome.PASS.value and isinstance(problems, Iterable) and not isinstance(problems, str):
+        candidates.extend(str(item) for item in problems if item)
+    if (detail := _model_unavailable_detail(candidates)) is not None:
+        named = next((model_id for model_id in pinned_ids if model_id in detail), ", ".join(pinned_ids))
+        raise PinnedModelUnavailableError(f"pinned model {named} is unavailable ({row_id}): {detail}")
+
+    models = row.get("models")
+    if not isinstance(models, Mapping):
+        return
+    ignored_map = ignored_models or {}
+    mismatches: list[tuple[str, str, list[str]]] = []
+    for role, raw in sorted(models.items()):
+        expected = overrides[role] if role in overrides else expected_default
+        if expected is None:
+            continue
+        if isinstance(raw, str):
+            items = [raw] if raw else []
+        elif isinstance(raw, Iterable):
+            items = [name for name in raw if isinstance(name, str) and name]
+        else:
+            continue
+        ignored = ignored_map.get(role, frozenset())
+        wrong = [name for name in items if name not in ignored and name != expected]
+        if wrong:
+            mismatches.append((str(role), expected, wrong))
+    if mismatches:
+        expected_set = {expected for _, expected, _ in mismatches}
+        if len(expected_set) == 1:
+            expected_id = next(iter(expected_set))
+            parts = ", ".join(f"{role} resolved to {', '.join(wrong)}" for role, _, wrong in mismatches)
+            raise PinnedModelUnavailableError(
+                f"pinned model {expected_id} was not used ({row_id}: {parts}); refusing to fall back silently"
+            )
+        parts = ", ".join(
+            f"{role} requested {expected} but resolved to {', '.join(wrong)}" for role, expected, wrong in mismatches
+        )
+        raise PinnedModelUnavailableError(
+            f"pinned model mismatch ({row_id}: {parts}); refusing to fall back silently"
+        )
+
+
+def check_run_pinned_models(
+    result: Mapping[str, Any],
+    *,
+    default_model: str | None,
+    role_models: Mapping[str, str | None] | None = None,
+    ignored_by_id: Mapping[str, Mapping[str, frozenset[str]]] | None = None,
+    role_models_by_id: Mapping[str, Mapping[str, str | None]] | None = None,
+) -> None:
+    """Check every row of a finished run against any requested pinned model ID(s)."""
+    rows = result.get("dialogs") if "dialogs" in result else result.get("tasks", ())
+    base_roles = dict(role_models or {})
+    per_id_roles = role_models_by_id or {}
+    per_id_ignored = ignored_by_id or {}
+    for row in rows or ():
+        if not isinstance(row, Mapping):
+            continue
+        row_id = str(row.get("id") or "")
+        merged_roles = {**base_roles, **dict(per_id_roles.get(row_id) or {})}
+        check_pinned_model_row(
+            row,
+            default_model=default_model,
+            role_models=merged_roles,
+            ignored_models=per_id_ignored.get(row_id),
+        )
 
 
 class Outcome(StrEnum):
@@ -1086,6 +1225,12 @@ def run_task(
             result["success"] = bool(result["success"] and not result["problems"])
         if step_workspaces:
             result["looper_commits"] = looper_commits(work_dir, task_id)
+        if not result.get("success"):
+            failed_errors = [str(r["error"]) for r in records
+                             if r.get("status") == metrics.RECORD_FAILED and r.get("error")]
+            if (detail_err := _model_unavailable_detail(failed_errors)) is not None:
+                if not any(detail_err in str(p) for p in result.get("problems") or ()):
+                    result["problems"].append(detail_err)
     except Exception as exc:
         raise TaskError(f"{type(exc).__name__}: {exc}", cost_usd=_cancel_after_error(api, task_id)) from exc
     if stopped_by_cap:
@@ -1262,6 +1407,7 @@ def run_suite(
     jobs: int = 1,
     run_budget_usd: float | None = None,
     catch: bool = True,
+    after_row: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Run every task (anything with an ``id``) ``reps`` times, rep-major (rep 1 of every task, then rep 2, ...),
     so drift over time does not land on one task, until their summed cost reaches ``total_cap_usd``; the rest are
@@ -1303,6 +1449,8 @@ def run_suite(
     def execute(task: Any, rep: int, cap_left: float | None) -> dict[str, Any]:
         try:
             row = run_one(task, rep, cap_left)
+        except PinnedModelUnavailableError:
+            raise
         except Exception as exc:
             if not catch:
                 raise
@@ -1345,6 +1493,11 @@ def run_suite(
                 spent += float(row.get("cost_usd") or 0.0)
                 stopped = stopped or bool(row.get("stopped_by_cap"))
                 rows[position] = row
+                if after_row is not None and failure is None:
+                    try:
+                        after_row(row)
+                    except Exception as exc:
+                        failure = exc
             flush()
     except BaseException:
         INTERRUPTED.set()
@@ -1533,7 +1686,13 @@ def run(
                 _set_json(database_url, SETTING_KEY, json.dumps(MEMORY_WRITE, ensure_ascii=False))
             if register is not None:
                 agent = register_agent(api, register)["name"]
-            chosen = select_agent(api, agent=agent, model=model, provider=provider, run_budget_usd=max_budget_usd)
+            pinned_default = model if mode == "real" and agent is None and provider is None and register is None else None
+            try:
+                chosen = select_agent(api, agent=agent, model=model, provider=provider, run_budget_usd=max_budget_usd)
+            except EvalError as exc:
+                if is_pinned_model(pinned_default) and _model_unavailable_detail([str(exc)]) is not None:
+                    raise PinnedModelUnavailableError(f"pinned model {pinned_default} is unavailable: {exc}") from None
+                raise
             require_claude(mode, real_claude, [chosen.get("runtime_type")])
             if register is not None:
                 api.post("/api/v1/agent_settings/update_system", {"values": {
@@ -1565,6 +1724,14 @@ def run(
                 chosen_profile_id = api.post("/api/v1/profiles/create", {
                     "name": CHOSEN_PROFILE,
                     **{key: chosen[key] for key in ("runtime_id", "model_id", "effort")}})["result"]["profile"]["profile_id"]
+            tasks_by_id = {task.id: task for task in tasks}
+
+            def check_row(row: dict[str, Any]) -> None:
+                task = tasks_by_id.get(str(row.get("id") or ""))
+                overrides = (_task_role_overrides(task, worker_agent=worker_agent) if task is not None
+                             else ({"worker": None} if worker_agent is not None else {}))
+                check_pinned_model_row(row, default_model=pinned_default, role_models=overrides)
+
             _, stopped = run_suite(
                 tasks,
                 lambda task, rep, cap_left: run_task(api, task, work_dirs[task.id, rep], timeout=timeout, poll=poll,
@@ -1581,6 +1748,7 @@ def run(
                 results=results,
                 jobs=jobs,
                 run_budget_usd=case_budget_usd,
+                after_row=check_row,
             )
             if scope is not None and scope.refusal():
                 stopped = True

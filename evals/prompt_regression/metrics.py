@@ -839,6 +839,9 @@ def task_metrics(
     problems = []
     if status != "completed":
         error = " ".join(str(detail.get("error") or "").split())[:200]
+        if not error:
+            error = next((" ".join(str(r.get("error") or "").split())[:200]
+                          for r in records if r.get("status") == RECORD_FAILED and r.get("error")), "")
         problems.append(f"task {status or 'unknown'}" + (f": {error}" if error else ""))
     if check_problem:
         problems.append(check_problem)

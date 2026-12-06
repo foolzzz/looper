@@ -351,6 +351,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     try:
+        if real and not result.get("aborted"):
+            pinned = args.model if not args.agent and provider is None and not args.register_agent else None
+            worker_override = {"worker": None} if args.worker_agent else {}
+            runner.check_run_pinned_models(
+                result,
+                default_model=pinned,
+                role_models=worker_override,
+                role_models_by_id={
+                    task.id: runner._task_role_overrides(task, worker_agent=args.worker_agent) for task in selected
+                },
+            )
         _report(result, path, args, is_dialogs=False)
     except runner.EvalError as exc:
         print(f"Run written to {path}", file=sys.stderr)
@@ -391,6 +402,20 @@ def _dialogs(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     try:
+        if real and not result.get("aborted"):
+            pinned = args.model if not args.agent and not args.register_agent else None
+            role_models: dict[str, str | None] = {}
+            if args.manager_agent:
+                role_models["manager"] = None
+            elif args.manager_model:
+                role_models["manager"] = args.manager_model
+            runner.check_run_pinned_models(
+                result,
+                default_model=pinned,
+                role_models=role_models,
+                ignored_by_id=dialogs.SEEDED_DIALOG_MODELS,
+                role_models_by_id={"session_profile_switch": {"manager": None}} if args.switch_agent else {},
+            )
         _report(result, path, args, is_dialogs=True)
     except runner.EvalError as exc:
         print(f"Run written to {path}", file=sys.stderr)
