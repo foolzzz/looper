@@ -174,13 +174,14 @@ jobs:
         run: |
           set -euo pipefail
           revision="$(gh api --jq .sha "repos/foolzzz/looper/commits/${TAG}")"
-          printf '%s\n' "$revision" | grep -Eq '^[0-9a-f]{40}$'
+          grep -Eq '^[0-9a-f]{40}$' <<< "$revision"
           echo "revision=${revision}" >> "$GITHUB_OUTPUT"
 
       - name: Restore the recorded image digest
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ steps.revision.outputs.revision }}
+          DISPATCH_REF: refs/heads/${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           python3 scripts/release/image_release.py fetch-record \
@@ -189,8 +190,9 @@ jobs:
             --workflow .github/workflows/release.yml \
             --event push \
             --event workflow_dispatch \
-            --ref "$TAG" \
-            --revision "$REVISION"
+            --ref "refs/tags/${TAG}" \
+            --revision "$REVISION" \
+            --dispatch-ref "$DISPATCH_REF"
 
       - name: Read the package
         env:
@@ -396,6 +398,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ steps.revision.outputs.revision }}
+          DISPATCH_REF: refs/heads/${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           python3 release-tools/scripts/release/image_release.py fetch-record \
@@ -404,8 +407,9 @@ jobs:
             --workflow .github/workflows/release.yml \
             --event push \
             --event workflow_dispatch \
-            --ref "$TAG" \
-            --revision "$REVISION"
+            --ref "refs/tags/${TAG}" \
+            --revision "$REVISION" \
+            --dispatch-ref "$DISPATCH_REF"
 
       - name: Re-check the version tag inside the lock
         env:
@@ -797,7 +801,8 @@ jobs:
               "revision": os.environ["REVISION"],
               "workflow": ".github/workflows/release.yml",
               "event": os.environ["GITHUB_EVENT_NAME"],
-              "ref": os.environ["TAG"],
+              "ref": "refs/tags/" + os.environ["TAG"],
+              "execution_ref": os.environ["GITHUB_REF"],
               "platforms": {
                   name: item["digest"] for name, item in accepted["platforms"].items()
               },
@@ -923,6 +928,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ steps.revision.outputs.revision }}
+          DISPATCH_REF: refs/heads/${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           python3 release-tools/scripts/release/image_release.py fetch-record \
@@ -931,8 +937,9 @@ jobs:
             --workflow .github/workflows/release.yml \
             --event push \
             --event workflow_dispatch \
-            --ref "$TAG" \
-            --revision "$REVISION"
+            --ref "refs/tags/${TAG}" \
+            --revision "$REVISION" \
+            --dispatch-ref "$DISPATCH_REF"
 
       - name: Re-check the version tag inside the lock
         env:
@@ -1138,42 +1145,39 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Read the registry without logging in
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/promote.json"
+
+      - name: Re-check the mutable tag before logging in
+        id: recheck
+        run: >-
+          python3 scripts/release/image_release.py decide-latest
+          --state "$RUNNER_TEMP/promote.json"
+          --candidate "$VERSION"
+          --github-output "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
+        if: steps.recheck.outputs.promote == 'move'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
+        if: steps.recheck.outputs.promote == 'move'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Read the package before promotion
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/promote.json"
-
       - name: Promote latest
+        if: steps.recheck.outputs.promote == 'move'
         run: |
           set -euo pipefail
           [ -n "$DIGEST" ]
-          promote="$(python3 scripts/release/image_release.py decide-latest \
-            --state "$RUNNER_TEMP/promote.json" \
-            --candidate "$VERSION" \
-            --github-output "$GITHUB_OUTPUT")"
-          case "$promote" in
-            *promote=move*)
-              docker buildx imagetools create \
-                --tag "ghcr.io/foolzzz/looper:latest" \
-                "ghcr.io/foolzzz/looper@${DIGEST}"
-              ;;
-            *promote=keep*)
-              ;;
-            *)
-              echo "::error::refusing to move the mutable tag without a plan"
-              exit 1
-              ;;
-          esac
+          docker buildx imagetools create \
+            --tag "ghcr.io/foolzzz/looper:latest" \
+            "ghcr.io/foolzzz/looper@${DIGEST}"
 
   promote-keep:
     name: Leave the mutable image tag where it is

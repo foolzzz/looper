@@ -62,6 +62,9 @@ _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _VERSION_TEXT = re.compile(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_FULL_REF = re.compile(r"^refs/(?:heads|tags)/[A-Za-z0-9][A-Za-z0-9._/-]*$")
+_SHORT_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+_DEFAULT_DISPATCH_REF = "refs/heads/main"
 
 OCI_INDEX_MEDIA = "application/vnd.oci.image.index.v1+json"
 INDEX_TYPES = {
@@ -211,12 +214,19 @@ class PublicationPlan:
 
 @dataclass(frozen=True)
 class RecordSource:
-    """The only workflow run that may supply a publication record."""
+    """The only workflow run that may supply a publication record.
+
+    ``ref`` and ``revision`` are the release target: a full ref and the
+    40-character commit it must name. ``dispatch_ref`` is the full ref of a
+    workflow_dispatch from the default branch. That run's execution ref is
+    not the target ref.
+    """
 
     workflow: str
     events: frozenset[str]
     ref: str
     revision: str
+    dispatch_ref: str = _DEFAULT_DISPATCH_REF
 
 
 @dataclass(frozen=True)
@@ -915,7 +925,23 @@ def accepted_digests(payload: Mapping[str, object]) -> dict[str, str]:
     return digests
 
 
-def record_source(*, workflow: str, events: list[str], ref: str, revision: str) -> RecordSource:
+def _require_full_ref(ref: str, *, branch: bool = False) -> str:
+    text = ref.strip()
+    if _FULL_REF.fullmatch(text) is None or any(part in {"", ".", ".."} for part in text.split("/")):
+        raise ReleaseFailure("guard", "publication record ref must be a full git ref")
+    if branch and not text.startswith("refs/heads/"):
+        raise ReleaseFailure("guard", "dispatch ref must be a full branch ref")
+    return text
+
+
+def record_source(
+    *,
+    workflow: str,
+    events: list[str],
+    ref: str,
+    revision: str,
+    dispatch_ref: str = _DEFAULT_DISPATCH_REF,
+) -> RecordSource:
     """Refuse a lookup that is not pinned to the release or bootstrap workflow."""
     allowed = _WORKFLOW_EVENTS.get(workflow)
     if allowed is None:
@@ -926,38 +952,100 @@ def record_source(*, workflow: str, events: list[str], ref: str, revision: str) 
     chosen = frozenset(events)
     if not chosen or not chosen <= allowed:
         raise ReleaseFailure("guard", "publication record event is not one this workflow runs")
-    if not ref.strip():
-        raise ReleaseFailure("guard", "publication record ref is empty")
+    full_ref = _require_full_ref(ref)
+    dispatch = _require_full_ref(dispatch_ref, branch=True)
     if not _SHA.fullmatch(revision or ""):
         raise ReleaseFailure("guard", "publication record revision must be the full commit SHA")
-    return RecordSource(workflow, chosen, ref.strip(), revision)
+    return RecordSource(workflow, chosen, full_ref, revision, dispatch)
 
 
-def _ref_names(ref: str) -> set[str]:
-    text = ref.strip()
-    names = {text}
-    for prefix in ("refs/heads/", "refs/tags/"):
-        if text.startswith(prefix):
-            names.add(text[len(prefix) :])
-        else:
-            names.add(prefix + text)
-    return names
+def _ref_matches(expected: str, candidates: list[str]) -> bool:
+    """True when ``expected`` is the run's only full ref.
+
+    A branch and a tag that share a short name are not the same ref, even
+    when both point at the same commit.
+    """
+    same = [item for item in candidates if item == expected and item.startswith("refs/")]
+    return len(candidates) == 1 and len(same) == 1
 
 
-def _ref_matches(expected: str, head_branch: str) -> bool:
-    if not head_branch.strip():
-        return False
-    return bool(_ref_names(expected) & _ref_names(head_branch))
+def _candidate_refs(name: str) -> list[str]:
+    text = name.strip()
+    if _SHORT_REF.fullmatch(text) is None or any(part in {"", ".", ".."} for part in text.split("/")):
+        return []
+    return [f"refs/heads/{text}", f"refs/tags/{text}"]
 
 
-def _run_accepted(run: Mapping[str, object], source: RecordSource) -> bool:
+def _commit_at_ref(
+    transport: Transport,
+    headers: Mapping[str, str],
+    full_ref: str,
+    cache: dict[str, str | None],
+) -> str | None:
+    """Commit at ``full_ref``, or None when GitHub reports that the ref is absent."""
+    if full_ref in cache:
+        return cache[full_ref]
+    checked = _require_full_ref(full_ref)
+    url = f"{API}/repos/{REPOSITORY}/commits/{quote(checked, safe='/')}"
+    if urlsplit(url).hostname != urlsplit(API).hostname:
+        raise ReleaseFailure("guard", "refusing to look up a ref off the GitHub API")
+    status, _response_headers, payload = _get_json(transport, url, headers)
+    if status == 404:
+        cache[full_ref] = None
+        return None
+    if status != 200:
+        body = json.dumps(payload).encode() if payload is not None else b""
+        kind, message = _error_kind_for_status(status, body)
+        raise ReleaseFailure(kind, message or "ref lookup failed")
+    sha = str(payload.get("sha") or "") if isinstance(payload, dict) else ""
+    if not _SHA.fullmatch(sha):
+        raise ReleaseFailure("query", "ref lookup did not return a commit")
+    cache[full_ref] = sha
+    return sha
+
+
+def _refs_at_commit(
+    transport: Transport,
+    headers: Mapping[str, str],
+    name: str,
+    sha: str,
+    cache: dict[str, str | None],
+) -> list[str]:
+    if not _SHA.fullmatch(sha or ""):
+        return []
+    return [
+        full
+        for full in _candidate_refs(name)
+        if _commit_at_ref(transport, headers, full, cache) == sha
+    ]
+
+
+def _refuse_moved_target(
+    transport: Transport,
+    headers: Mapping[str, str],
+    source: RecordSource,
+    cache: dict[str, str | None],
+) -> None:
+    """Bind the target ref to its commit, independent of the run that executed."""
+    current = _commit_at_ref(transport, headers, source.ref, cache)
+    if current is not None and current != source.revision:
+        raise ReleaseFailure("guard", "release target ref points at another commit")
+
+
+def _run_accepted(run: Mapping[str, object], source: RecordSource, candidates: list[str]) -> bool:
     if str(run.get("path") or "") != source.workflow:
         return False
     if str(run.get("event") or "") not in source.events:
         return False
-    if str(run.get("head_sha") or "") != source.revision:
-        return False
-    return _ref_matches(source.ref, str(run.get("head_branch") or ""))
+    if _ref_matches(source.ref, candidates):
+        return str(run.get("head_sha") or "") == source.revision
+    # workflow_dispatch from the default branch executes on that branch.
+    # Its target tag and commit are checked on their own.
+    return (
+        source.ref.startswith("refs/tags/")
+        and _ref_matches(source.dispatch_ref, candidates)
+        and str(run.get("event") or "") == "workflow_dispatch"
+    )
 
 
 def _anonymous_archive_headers() -> dict[str, str]:
@@ -1046,7 +1134,7 @@ def _workflow_run(transport: Transport, headers: Mapping[str, str], run_id: int)
     return payload
 
 
-def _publication_bytes(archive_bytes: bytes, source: RecordSource) -> tuple[bytes, str]:
+def _publication_bytes(archive_bytes: bytes, source: RecordSource, execution_ref: str) -> tuple[bytes, str]:
     try:
         with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
             names = [
@@ -1067,6 +1155,10 @@ def _publication_bytes(archive_bytes: bytes, source: RecordSource) -> tuple[byte
         raise ReleaseFailure("query", "recorded publication is not an object")
     if "revision" in data and str(data.get("revision") or "") != source.revision:
         raise ReleaseFailure("guard", "recorded publication revision does not match the target revision")
+    if "ref" in data and str(data.get("ref") or "") != source.ref:
+        raise ReleaseFailure("guard", "recorded publication ref does not match the target ref")
+    if "execution_ref" in data and str(data.get("execution_ref") or "") != execution_ref:
+        raise ReleaseFailure("guard", "recorded publication execution ref does not match the workflow run")
     if "workflow" in data and str(data.get("workflow") or "") != source.workflow:
         raise ReleaseFailure("guard", "recorded publication names another workflow")
     digest = str(data.get("index") or data.get("digest") or "").strip()
@@ -1100,8 +1192,10 @@ def fetch_recorded_publication(
         "X-GitHub-Api-Version": API_VERSION,
     }
     url = f"{API}/repos/{REPOSITORY}/actions/artifacts?name={quote(name)}&per_page=100"
+    ref_cache: dict[str, str | None] = {}
+    _refuse_moved_target(transport, headers, source, ref_cache)
     artifacts = _artifact_pages(transport, url, headers)
-    fresh_matches: list[dict] = []
+    fresh_matches: list[tuple[dict, str]] = []
     fresh_foreign: list[tuple[dict, dict]] = []
     expired_matches: list[dict] = []
     expired_foreign: list[dict] = []
@@ -1113,19 +1207,26 @@ def fetch_recorded_publication(
         if not isinstance(run_id, int):
             raise ReleaseFailure("query", "recorded artifact has no workflow run")
         run = _workflow_run(transport, headers, run_id)
-        accepted = _run_accepted(run, source)
+        candidates = _refs_at_commit(
+            transport,
+            headers,
+            str(run.get("head_branch") or ""),
+            str(run.get("head_sha") or ""),
+            ref_cache,
+        )
+        accepted = _run_accepted(run, source, candidates)
         expired = item.get("expired") is True
         if accepted and expired:
             expired_matches.append(item)
         elif accepted:
-            fresh_matches.append(item)
+            fresh_matches.append((item, candidates[0]))
         elif expired:
             expired_foreign.append(item)
         else:
             fresh_foreign.append((item, run))
     if fresh_matches:
-        fresh_matches.sort(key=lambda item: str(item.get("created_at") or ""))
-        chosen = fresh_matches[-1]
+        fresh_matches.sort(key=lambda item: str(item[0].get("created_at") or ""))
+        chosen, execution_ref = fresh_matches[-1]
     elif fresh_foreign:
         _run = fresh_foreign[0][1]
         if str(_run.get("path") or "") != source.workflow:
@@ -1143,7 +1244,11 @@ def fetch_recorded_publication(
     artifact_id = chosen.get("id")
     if not isinstance(artifact_id, int):
         raise ReleaseFailure("query", "recorded artifact has no id")
-    publication, digest = _publication_bytes(_download_artifact_zip(transport, artifact_id, headers), source)
+    publication, digest = _publication_bytes(
+        _download_artifact_zip(transport, artifact_id, headers),
+        source,
+        execution_ref,
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(publication)
     return RecordedPublication("found", digest)
@@ -1167,8 +1272,10 @@ def load_recorded_digest(path: Path | None) -> str:
 def promotion_for(candidate: tuple[int, int, int], tags: tuple[ImageTag, ...]) -> str:
     """Whether the mutable image tag may move to ``candidate``.
 
-    An older candidate never moves it. When the tag exists but its version
-    cannot be identified, it is left where it is.
+    An older candidate never moves it. A candidate that is already the newest
+    image the tag points at is ``keep``: the pointer is not rewritten.
+    When the tag exists but its version cannot be identified, it is left
+    where it is.
     """
     latest = [item for item in tags if item.name == "latest"]
     if not latest:
@@ -1184,7 +1291,9 @@ def promotion_for(candidate: tuple[int, int, int], tags: tuple[ImageTag, ...]) -
             holders.append(version)
     if not holders:
         return "keep"
-    return "move" if candidate >= max(holders) else "keep"
+    if candidate > max(holders):
+        return "move"
+    return "keep"
 
 
 def _gate_text(*parts: str) -> str:
@@ -1543,6 +1652,7 @@ def main(argv: list[str] | None = None) -> int:
     recorded.add_argument("--event", action="append", required=True)
     recorded.add_argument("--ref", required=True)
     recorded.add_argument("--revision", required=True)
+    recorded.add_argument("--dispatch-ref", default=_DEFAULT_DISPATCH_REF)
 
     confirm = sub.add_parser("confirm-publication")
     confirm.add_argument("--state", required=True, type=Path)
@@ -1686,6 +1796,7 @@ def _run(args: argparse.Namespace) -> int:
                 events=list(args.event),
                 ref=args.ref,
                 revision=args.revision,
+                dispatch_ref=args.dispatch_ref,
             ),
         )
         print("recorded digest" if found.outcome == "found" else "no recorded digest")

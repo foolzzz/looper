@@ -10,6 +10,7 @@ import re
 import sys
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 import yaml
@@ -382,11 +383,25 @@ def test_counterexample_latest_never_moves_back() -> None:
         image_release.ImageTag("bootstrap-4", DIGEST_B),
     )
     assert image_release.promotion_for((2, 15, 64), tags) == "keep"
-    assert image_release.promotion_for((2, 15, 65), tags) == "move"
+    assert image_release.promotion_for((2, 15, 65), tags) == "keep"
     assert image_release.promotion_for((2, 15, 66), tags) == "move"
     unknown = (image_release.ImageTag("latest", DIGEST_B), image_release.ImageTag("v2.15.65", DIGEST_A))
     assert image_release.promotion_for((2, 15, 66), unknown) == "keep"
     assert image_release.promotion_for((2, 15, 64), ()) == "move"
+
+
+def test_a_candidate_that_is_already_latest_keeps_the_pointer() -> None:
+    tags = (
+        image_release.ImageTag("v2.15.65", DIGEST_A),
+        image_release.ImageTag("latest", DIGEST_A),
+    )
+    assert image_release.promotion_for((2, 15, 65), tags) == "keep"
+    newer = (
+        image_release.ImageTag("v2.15.65", DIGEST_A),
+        image_release.ImageTag("latest", DIGEST_A),
+        image_release.ImageTag("v2.15.66", DIGEST_C),
+    )
+    assert image_release.promotion_for((2, 15, 66), newer) == "move"
 
 
 def _accepted_index(amd64: str, arm64: str, *, attest: bool = True) -> dict:
@@ -498,7 +513,7 @@ def _record_source(**overrides: object) -> image_release.RecordSource:
     values: dict[str, object] = {
         "workflow": ".github/workflows/release.yml",
         "events": ["push", "workflow_dispatch"],
-        "ref": "v2.15.64",
+        "ref": "refs/tags/v2.15.64",
         "revision": _REVISION,
     }
     values.update(overrides)
@@ -531,9 +546,39 @@ def _run_payload(**overrides: object) -> dict:
     return payload
 
 
-def _fetch(transport: ScriptedTransport, tmp_path: Path, name: str = "looper-image-digest-v2.15.64", **source: object):
+class _CommitMap(image_release.Transport):
+    """Answer full-ref commit lookups and delegate every other request."""
+
+    def __init__(self, inner: image_release.Transport, refs: dict[str, str | None]) -> None:
+        self.inner = inner
+        self.refs = refs
+
+    def send(self, method: str, url: str, headers, body: bytes | None = None) -> image_release.HttpResult:
+        marker = "/repos/foolzzz/looper/commits/"
+        if marker in url:
+            ref = unquote(url.split(marker, 1)[1])
+            sha = self.refs.get(ref)
+            if sha is None:
+                return _http(404, {"message": "Not Found"})
+            return _http(200, {"sha": sha})
+        return self.inner.send(method, url, headers, body)
+
+
+def _fetch(
+    transport: ScriptedTransport,
+    tmp_path: Path,
+    name: str = "looper-image-digest-v2.15.64",
+    refs: dict[str, str | None] | None = None,
+    **source: object,
+):
+    mapped: dict[str, str | None] = {
+        "refs/tags/v2.15.64": _REVISION,
+        "refs/tags/v2.15.65": _REVISION,
+    }
+    if refs:
+        mapped.update(refs)
     return image_release.fetch_recorded_publication(
-        transport,
+        _CommitMap(transport, mapped),
         "token",
         name,
         tmp_path / "publication.json",
@@ -630,6 +675,102 @@ def test_a_record_from_the_wrong_event_ref_or_revision_is_refused(tmp_path: Path
     assert "event, ref or revision" in str(caught.value)
 
 
+def test_a_branch_and_tag_with_the_same_name_are_not_the_same_ref(tmp_path: Path) -> None:
+    """A branch and a tag that share a short name and a commit are not one ref."""
+    name = "looper-image-digest-v2.15.64"
+    calls: list[str] = []
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        calls.append(url)
+        if method == "GET" and url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(200, _run_payload())
+        if url.endswith("/artifacts/4/zip"):
+            return _http(200, _publication_zip(DIGEST_A))
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(
+            ScriptedTransport(respond),
+            tmp_path,
+            refs={
+                "refs/heads/v2.15.64": _REVISION,
+                "refs/tags/v2.15.64": _REVISION,
+            },
+        )
+    assert caught.value.kind == "guard"
+    assert "ref" in str(caught.value)
+    assert not any(url.endswith("/artifacts/4/zip") for url in calls)
+
+
+def test_a_dispatch_from_the_default_branch_targets_the_tag_commit(tmp_path: Path) -> None:
+    """workflow_dispatch on the default branch may target the tag's own commit."""
+    name = "looper-image-digest-v2.15.64"
+    archive = _publication_zip(
+        DIGEST_A,
+        revision=_REVISION,
+        ref="refs/tags/v2.15.64",
+        execution_ref="refs/heads/main",
+    )
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if method == "GET" and url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(
+                200,
+                _run_payload(event="workflow_dispatch", head_branch="main", head_sha="b" * 40),
+            )
+        if url.endswith("/artifacts/4/zip"):
+            return _http(200, archive)
+        raise AssertionError(url)
+
+    found = _fetch(
+        ScriptedTransport(respond),
+        tmp_path,
+        refs={
+            "refs/heads/main": "b" * 40,
+            "refs/tags/main": None,
+            "refs/heads/v2.15.64": None,
+            "refs/tags/v2.15.64": _REVISION,
+        },
+    )
+    assert found.outcome == "found"
+    assert found.digest == DIGEST_A
+
+
+def test_a_target_tag_at_another_commit_is_refused(tmp_path: Path) -> None:
+    name = "looper-image-digest-v2.15.64"
+    calls: list[str] = []
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        calls.append(url)
+        if method == "GET" and url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(
+                200,
+                _run_payload(event="workflow_dispatch", head_branch="main", head_sha="b" * 40),
+            )
+        if url.endswith("/artifacts/4/zip"):
+            return _http(200, _publication_zip(DIGEST_A))
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(
+            ScriptedTransport(respond),
+            tmp_path,
+            refs={
+                "refs/heads/main": "b" * 40,
+                "refs/tags/v2.15.64": "c" * 40,
+            },
+        )
+    assert caught.value.kind == "guard"
+    assert "another commit" in str(caught.value)
+    assert not any(url.endswith("/artifacts/4/zip") for url in calls)
+
+
 def test_fetch_record_reads_the_newest_publication(tmp_path: Path) -> None:
     older = _publication_zip(DIGEST_B)
     newer = _publication_zip(DIGEST_A)
@@ -655,7 +796,7 @@ def test_fetch_record_reads_the_newest_publication(tmp_path: Path) -> None:
         raise AssertionError(url)
 
     output = tmp_path / "publication.json"
-    found = _fetch(ScriptedTransport(respond), tmp_path, name, ref="v2.15.65")
+    found = _fetch(ScriptedTransport(respond), tmp_path, name, ref="refs/tags/v2.15.65")
     assert found.outcome == "found"
     assert found.digest == DIGEST_A
     assert json.loads(output.read_text(encoding="utf-8"))["index"] == DIGEST_A
@@ -1350,6 +1491,68 @@ def test_release_image_gate_uses_the_shared_lock_and_the_upgrade_script() -> Non
     image_if = doc["jobs"]["image"]["if"]
     assert "needs.prepare.result == 'success'" in image_if
     assert "needs.classify.outputs.image_release == 'true'" in image_if
+
+
+def test_fetch_record_callers_pass_full_refs() -> None:
+    release = _workflow(WORKFLOWS / "release.yml")
+    bootstrap = _workflow(WORKFLOWS / "docker-bootstrap.yml")
+    release_calls = []
+    bootstrap_calls = []
+    for job in release["jobs"].values():
+        for step in job["steps"]:
+            run = str(step.get("run") or "")
+            if "fetch-record" in run:
+                release_calls.append(run)
+    for job in bootstrap["jobs"].values():
+        for step in job["steps"]:
+            run = str(step.get("run") or "")
+            if "fetch-record" in run:
+                bootstrap_calls.append(run)
+    assert len(release_calls) == 3
+    assert len(bootstrap_calls) == 3
+    for run in release_calls:
+        assert '--ref "refs/tags/${TAG}"' in run
+        assert "--dispatch-ref" in run
+        assert "github.ref_name" not in run
+    for run in bootstrap_calls:
+        assert '--ref "${{ github.ref }}"' in run
+        assert "github.ref_name" not in run
+
+
+def test_promote_rechecks_the_registry_before_logging_in() -> None:
+    """The reuse decision stays in the read-only job, and promote logs in only after a re-check."""
+    doc = _workflow(WORKFLOWS / "release.yml")
+    reuse = doc["jobs"]["image-reuse"]
+    assert reuse["permissions"]["packages"] == "read"
+    reuse_plan = [step for step in reuse["steps"] if "decide-latest" in str(step.get("run", ""))]
+    assert [step.get("id") for step in reuse_plan] == ["promote_plan"]
+    assert "promote_plan.outputs.promote" in str(reuse["outputs"]["promote"])
+    promote = doc["jobs"]["promote"]
+    assert promote["permissions"] == {"contents": "read", "packages": "write"}
+    assert "needs.image-reuse.outputs.promote == 'move'" in promote["if"]
+    keep = doc["jobs"]["promote-keep"]
+    assert keep["permissions"] == {"contents": "read", "packages": "read"}
+    assert "needs.image-reuse.outputs.promote == 'keep'" in keep["if"]
+    steps = promote["steps"]
+    checkout = steps[0]
+    assert checkout["uses"] == "actions/checkout@v7"
+    assert checkout["with"] == {
+        "ref": "${{ github.workflow_sha }}",
+        "fetch-depth": 1,
+        "persist-credentials": False,
+    }
+    read_at = next(index for index, step in enumerate(steps) if "fetch-state" in str(step.get("run", "")))
+    recheck_at = next(index for index, step in enumerate(steps) if step.get("id") == "recheck")
+    login_at = next(
+        index for index, step in enumerate(steps) if str(step.get("uses", "")).startswith("docker/login-action")
+    )
+    assert read_at < recheck_at < login_at
+    assert "decide-latest" in steps[recheck_at]["run"]
+    assert steps[login_at]["if"] == "steps.recheck.outputs.promote == 'move'"
+    move = next(step for step in steps if step.get("name") == "Promote latest")
+    assert move["if"] == "steps.recheck.outputs.promote == 'move'"
+    for step in steps[:login_at]:
+        assert not str(step.get("uses", "")).startswith("docker/login-action")
 
 
 def test_ghcr_latest_tag_is_only_in_the_promote_step() -> None:

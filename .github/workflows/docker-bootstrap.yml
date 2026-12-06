@@ -78,7 +78,7 @@ jobs:
             --output recorded-image/publication.json \
             --workflow .github/workflows/docker-bootstrap.yml \
             --event workflow_dispatch \
-            --ref "${{ github.ref_name }}" \
+            --ref "${{ github.ref }}" \
             --revision "${{ github.sha }}"
 
       - name: Read the package
@@ -356,7 +356,7 @@ jobs:
             --output recorded-image/publication.json \
             --workflow .github/workflows/docker-bootstrap.yml \
             --event workflow_dispatch \
-            --ref "${{ github.ref_name }}" \
+            --ref "${{ github.ref }}" \
             --revision "${{ github.sha }}"
           python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/assign.json"
           python3 scripts/release/image_release.py confirm-publication \
@@ -396,7 +396,8 @@ jobs:
                       "revision": os.environ["GITHUB_SHA"],
                       "workflow": ".github/workflows/docker-bootstrap.yml",
                       "event": os.environ["GITHUB_EVENT_NAME"],
-                      "ref": os.environ["GITHUB_REF_NAME"],
+                      "ref": os.environ["GITHUB_REF"],
+                      "execution_ref": os.environ["GITHUB_REF"],
                   }
               ),
               encoding="utf-8",
@@ -480,7 +481,7 @@ jobs:
             --output recorded-image/publication.json \
             --workflow .github/workflows/docker-bootstrap.yml \
             --event workflow_dispatch \
-            --ref "${{ github.ref_name }}" \
+            --ref "${{ github.ref }}" \
             --revision "${{ github.sha }}"
           python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/locked.json"
           python3 scripts/release/image_release.py confirm-publication \
