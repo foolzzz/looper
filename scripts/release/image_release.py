@@ -1583,14 +1583,31 @@ def evaluate_bootstrap(
         raise ReleaseFailure("guard", "expected_sha must equal the full commit SHA")
 
 
+# Characters that extend an image reference. A match needs a boundary on both sides,
+# so v2.15.650 and v2.15.65-rc1 do not satisfy the check for v2.15.65.
+_REFERENCE_EDGE = "A-Za-z0-9._/+@-"
+
+
+def _contains_bounded(body: str, token: str) -> bool:
+    """True when ``token`` occurs with a non-reference character on both sides."""
+    return (
+        re.search(
+            rf"(?<![{_REFERENCE_EDGE}]){re.escape(token)}(?![{_REFERENCE_EDGE}])",
+            body,
+        )
+        is not None
+    )
+
+
 def release_note_errors(body: str, version: str) -> list[str]:
     """Sentences an image release's body must contain. Wheel-only releases skip this."""
     parsed = parse_version(version)
     if parsed < FIRST_IMAGE_VERSION:
         return []
     errors: list[str] = []
-    pull = f"docker pull {IMAGE}:v{format_version(parsed)}"
-    if pull not in body:
+    reference = f"{IMAGE}:v{format_version(parsed)}"
+    pull = f"docker pull {reference}"
+    if not (_contains_bounded(body, pull) or _contains_bounded(body, reference)):
         errors.append(f"release notes must contain `{pull}`")
     if MOVABLE_LATEST_SENTENCE not in body:
         errors.append(f"release notes must contain `{MOVABLE_LATEST_SENTENCE}`")

@@ -6,7 +6,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -274,10 +276,71 @@ def test_v2_15_64_is_wheel_only_and_v2_15_65_is_an_image_release() -> None:
     assert image_release.baseline_source_for((2, 15, 65)) == "wheel"
     doc = _workflow(WORKFLOWS / "release.yml")
     assert "workflow_dispatch" in _triggers(doc)
-    assert "image_release != 'true'" in doc["jobs"]["release"]["if"]
+    assert "needs.classify.outputs.image_release == 'false'" in doc["jobs"]["release"]["if"]
     assert "image_release == 'true'" in doc["jobs"]["image"]["if"]
     classify_run = "\n".join(str(step.get("run", "")) for step in doc["jobs"]["classify"]["steps"])
     assert "classify-version" in classify_run
+
+
+def test_wheel_job_runs_only_for_an_explicit_false_classification(tmp_path: Path) -> None:
+    """A missing or invalid image_release value must fail before a publishing job."""
+    doc = _workflow(WORKFLOWS / "release.yml")
+    release_if = str(doc["jobs"]["release"]["if"])
+    assert "needs.classify.outputs.image_release == 'false'" in release_if
+    assert "image_release != 'true'" not in release_if
+    assert _needs(doc["jobs"]["release"]) == {"classify"}
+    for name in ("image", "publish", "promote"):
+        assert "needs.classify.outputs.image_release == 'true'" in str(doc["jobs"][name]["if"])
+        assert "classify" in _needs(doc["jobs"][name])
+    guard = next(
+        step
+        for step in doc["jobs"]["classify"]["steps"]
+        if step.get("name") == "Reject a missing or invalid image_release value"
+    )
+    assert guard["env"]["IMAGE_RELEASE"] == "${{ steps.classify.outputs.image_release }}"
+    script = str(guard["run"])
+    assert "before any publishing job" in script
+    for value, code in (
+        ("", 1),
+        ("yes", 1),
+        ("TRUE", 1),
+        ("true ", 1),
+        ("falsey", 1),
+        ("true", 0),
+        ("false", 0),
+    ):
+        completed = subprocess.run(
+            ["bash", "-c", script],
+            env={"PATH": os.environ["PATH"], "IMAGE_RELEASE": value},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == code, (value, completed.stdout, completed.stderr)
+        if code == 1:
+            assert "missing or invalid" in completed.stdout
+    script_path = ROOT / "scripts" / "release" / "image_release.py"
+    for tag, version, expected in (
+        ("v2.15.64", "2.15.64", "false"),
+        ("v2.15.65", "2.15.65", "true"),
+    ):
+        output = tmp_path / f"classify-{version}.txt"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "classify-version",
+                "--tag",
+                tag,
+                "--github-output",
+                str(output),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert output.read_text(encoding="utf-8") == f"version={version}\nimage_release={expected}\n"
+        assert completed.stdout == f"version {version} image_release={expected}\n"
 
 
 def test_counterexample_formal_predecessor_rejects_a_wheel_baseline() -> None:
@@ -1337,6 +1400,32 @@ def test_fetch_state_refuses_a_pagination_link_outside_the_api() -> None:
     assert "pagination" in state.error_message
 
 
+def test_release_notes_require_a_bounded_pull_command_or_image_reference() -> None:
+    """A longer tag that only prefixes v2.15.65 does not satisfy the v2.15.65 check."""
+    sentences = (
+        image_release.MOVABLE_LATEST_SENTENCE
+        + "\n"
+        + image_release.PERMANENTLY_PUBLIC_SENTENCE
+        + "\n"
+    )
+    pull = "docker pull ghcr.io/foolzzz/looper:v2.15.65"
+    reference = "ghcr.io/foolzzz/looper:v2.15.65"
+    for prefixed in (
+        "docker pull ghcr.io/foolzzz/looper:v2.15.650",
+        "docker pull ghcr.io/foolzzz/looper:v2.15.65-rc1",
+        "ghcr.io/foolzzz/looper:v2.15.650",
+        "ghcr.io/foolzzz/looper:v2.15.65-rc1",
+    ):
+        errors = image_release.release_note_errors(prefixed + "\n" + sentences, "2.15.65")
+        assert errors == [f"release notes must contain `{pull}`"]
+    assert image_release.release_note_errors(f"`{pull}`\n" + sentences, "2.15.65") == []
+    assert image_release.release_note_errors(f"Use `{reference}`.\n" + sentences, "2.15.65") == []
+    missing = image_release.release_note_errors(pull + "\n", "2.15.65")
+    assert all(pull not in item for item in missing)
+    assert any(image_release.MOVABLE_LATEST_SENTENCE in item for item in missing)
+    assert any(image_release.PERMANENTLY_PUBLIC_SENTENCE in item for item in missing)
+
+
 def test_release_notes_gain_image_sentences_only_at_the_first_image() -> None:
     assert image_release.release_note_errors("no image text", "2.15.64") == []
     errors = image_release.release_note_errors("notes", "2.15.65")
@@ -1504,7 +1593,7 @@ def test_wheel_only_path_matches_the_previous_release_job() -> None:
     assert "outputs" not in release
     assert doc["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert "concurrency" not in doc
-    assert "image_release != 'true'" in release["if"]
+    assert "needs.classify.outputs.image_release == 'false'" in release["if"]
     assert _needs(release) == {"classify"}
 
 

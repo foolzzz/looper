@@ -53,10 +53,21 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: python3 scripts/release/image_release.py classify-version --tag "$TAG" --github-output "$GITHUB_OUTPUT"
 
+      - name: Reject a missing or invalid image_release value
+        env:
+          IMAGE_RELEASE: ${{ steps.classify.outputs.image_release }}
+        run: |
+          set -euo pipefail
+          if [ "$IMAGE_RELEASE" = "true" ] || [ "$IMAGE_RELEASE" = "false" ]; then
+            exit 0
+          fi
+          echo "::error::classify wrote a missing or invalid image_release value; expected exactly true or false before any publishing job"
+          exit 1
+
   release:
     name: Build, verify and publish
     needs: classify
-    if: needs.classify.result == 'success' && needs.classify.outputs.image_release != 'true'
+    if: needs.classify.result == 'success' && needs.classify.outputs.image_release == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
