@@ -136,9 +136,10 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   to its conversation (the resident runtime and its lifecycle lock, the saved
   session, the turn lock and the turn holding it, the turn's research sources,
   what the next turn is told) is one `ManagerSession`
-  (`looper/agents/tiers/manager_session.py`). Every Manager has `main`; by
-  default it is the only one, and a group chat's turns run in the operator's
-  session. [Session routing](#manager-session-routing) gives the default
+  (`looper/agents/tiers/manager_session.py`). Every Manager has `main`, where
+  group chat turns run by default. The dashboard operator can open named
+  conversations alongside the default Manager's existing main conversation.
+  [Session routing](#manager-session-routing) gives the default
   Manager more, and each API client has [a session of its own](#manager-client-sessions) whatever the switch
   says; a scenario Manager can independently opt into one session per group.
   `session_routing.group_isolation` tells a feature that must
@@ -148,6 +149,18 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   [task templates](#task-templates), and can have its own Telegram or Lark bots
   ([Channels](#channels)). What follows holds for each Manager unless it says
   otherwise
+- **Named operator sessions** are available in the default Manager's chat.
+  The switcher opens a session with its own history, runtime context, Agent
+  Profile choice and session budget. The daily budget still applies across
+  sessions. Rename and archive are available in the switcher. Archiving
+  preserves history, and restoring makes the session available to open again.
+  `/new` resets the open session. The existing main conversation remains
+  available, and named sessions work with source routing off. Named sessions
+  share the Manager's resident cap with its other sessions.
+  With operator credentials, the generated CLI provides `manager-sessions`
+  for creation and management and `operator-chat send` and
+  `operator-chat messages` with `--session-id` for the named thread.
+  Lark and Telegram still use their existing chat bindings.
 - <a id="manager-client-sessions"></a>**API client sessions** (always on; no setting): the default Manager runs
   every turn of an API client (a `chat/send` message from a client's token) in a session of that client's own,
   `client:api:<client id>` (`session_routing.client_key`), with session routing on or off. Another client's, and
@@ -379,7 +392,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     process. Starts reserve capacity atomically, including saved-session
     restores; successful, failed and cancelled starts release their reservation.
     The shared setting applies independently to each routed Manager: count
-    its main process, its group/DM processes and starts with a reservation,
+    its main process, its named operator, client and group/DM processes and starts with a reservation,
     never another Manager's residents.
     A session other than main that would start one at the cap stops
     the least recently active idle one other than main; its session id stays

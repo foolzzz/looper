@@ -24,7 +24,7 @@ export function NewSessionPanel({
         if (e.key === "Escape") onCancel();
       }}
     >
-      <h3 className="text-sm font-medium">New Manager session</h3>
+      <h3 className="text-sm font-medium">Reset Manager session</h3>
       <p className="text-muted-foreground">Every channel shares the Manager's session. The next message starts clean.</p>
       <label className="sr-only" htmlFor="new-session-profile">Agent Profile for the new session</label>
       <select
@@ -43,7 +43,7 @@ export function NewSessionPanel({
         ))}
       </select>
       <div className="flex gap-2">
-        <Button size="sm" disabled={busy} onClick={() => onStart(value || null)}>Start new session</Button>
+        <Button size="sm" disabled={busy} onClick={() => onStart(value || null)}>Reset session</Button>
         <Button size="sm" variant="outline" onClick={onCancel}>Cancel</Button>
       </div>
     </div>
