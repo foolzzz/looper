@@ -513,14 +513,14 @@ class LarkChannelAdapter(ChannelAdapter):
         if not text:
             return DeliveryReceipt(channel=self.channel_type, success=True)
 
+        in_cards = "card_index" in envelope.metadata.get("answer_delivery", {})
         cards: list[card_actions.Card] = []
-        if self._cards is not None and envelope.metadata.get("cards"):
+        if (self._cards is not None or in_cards) and envelope.metadata.get("cards"):
             text, cards = card_actions.shown(text, envelope.metadata["cards"])
         if text:
             await store_envelope_body(self.channel_id, envelope, text, chat=chat_id,
                                       group=corr_id in self._group_message)
         journal = answer_journal()
-        in_cards = "card_index" in envelope.metadata.get("answer_delivery", {})
         body = DeliveryReceipt(self.channel_type, True)
         if text and not in_cards:
             body = await self._send_answer_body(envelope, chat_id, text, **receipt_kwargs)
@@ -618,7 +618,9 @@ class LarkChannelAdapter(ChannelAdapter):
 
     async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card) -> DeliveryReceipt:
         """Send a card where its reply went, under the original message for group replies."""
-        assert self._cards is not None
+        if self._cards is None:
+            return DeliveryReceipt(self.channel_type, False, error="card transport unavailable",
+                                   outcome=PostOutcome.REJECTED)
         content = card_actions.lark_card(replace(card, text=files.redact(card.text, self._runtime_root)))
         message_id = self._group_message.get(correlation_id)
         try:

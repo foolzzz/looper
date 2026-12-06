@@ -332,8 +332,9 @@ def test_answer_card_text_fallback(tmp_path, monkeypatch, channel, enabled, succ
             await adapter._channel_outbox.stop()
             await bus.shutdown()
         if not success:
+            # Mixed replies also exercise a Lark restart without a card transport.
             await restart(tmp_path, monkeypatch, channel, enabled, message, calls, send,
-                          send_card if channel == "lark" else None)
+                          send_card if channel == "lark" and not intro else None)
         else:
             restarted = MessageBus(tmp_path)
             await restarted.start()
