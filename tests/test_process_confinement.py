@@ -1,4 +1,5 @@
 """Process confinement policy text. Live seatbelt execution runs only when the host allows it."""
+import errno
 import json
 import logging
 import os
@@ -393,7 +394,7 @@ def test_an_invalid_stored_mode_stays_off_without_a_probe(monkeypatch):
 
 def _passing_probe_report(**overrides):
     report = {"allowed_read": True, "denied_read": False, "ps_ok": True, "procargs_denied": True,
-              "identity_ok": True}
+              "procargs_status": "denied", "identity_ok": True}
     report.update(overrides)
     return report
 
@@ -597,10 +598,16 @@ def test_the_capability_probe_masks_a_directory(monkeypatch):
     ("host=db.example,,/tmp port=5491,5492,5493", (5491, 5492, 5493), ("/tmp/.s.PGSQL.5493",)),
     ("postgresql:///app?host=/tmp&port=5494", (5494,), ("/tmp/.s.PGSQL.5494",)),
     ("postgresql://[::1]:5495,db.example:5496/app", (5495, 5496), (5495,)),
+    # libpq stores host and port separately, then applies each query key on its own.
+    ("postgresql://app@db.example:59991/app?host=/tmp/sock", (59991,), ("/tmp/sock/.s.PGSQL.59991",)),
+    ("postgresql://app@db.example/app?port=6000", (6000,), ()),
+    ("postgresql://app@db.example:59991/app?host=10.9.8.7", (59991,), ()),
 ])
 def test_database_endpoints_follow_client_list_semantics(dsn, ports, socket_marks):
     found_ports, sockets = pc.parse_database_endpoints(dsn)
     assert found_ports == ports
+    if not socket_marks:
+        assert sockets == ()
     for mark in socket_marks:
         if isinstance(mark, int):
             assert any(path.endswith(f"/.s.PGSQL.{mark}") for path in sockets), sockets
@@ -614,10 +621,122 @@ def test_a_readable_procargs_probe_is_refused(tmp_path, monkeypatch):
     """The ps exception is refused when the generated profile still allows kern.procargs."""
     monkeypatch.setattr(pc.sys, "platform", "darwin")
     monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
-    _capture_probe(monkeypatch, _passing_probe_report(procargs_denied=False))
+    _capture_probe(monkeypatch, _passing_probe_report(procargs_denied=False, procargs_status="open"))
     with pytest.raises(pc.ConfinementError) as raised:
         pc.prepare_launch(_request(tmp_path))
     assert raised.value.reason is pc.ConfinementReason.PREFLIGHT_FAILED
+
+
+def test_ordinary_read_allows_stop_at_the_runtime_tree(tmp_path):
+    """Read allows stop at the runtime root. Only a named per-run path may sit inside it."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    secret = runtime / "backups" / "dump.pg"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("dump\n", encoding="utf-8")
+    for allow in (runtime, runtime.parent, secret):
+        refused = pc.plan_for(_request(tmp_path, read_dirs=(allow,)))
+        assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, allow
+    per_run = runtime / "worktrees" / "proj"
+    per_run.mkdir(parents=True)
+    allowed = pc.plan_for(_request(
+        tmp_path, work_dir=per_run, home=home, runtime_root=runtime))
+    assert allowed.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    dotted = per_run / ".." / "other"
+    dotted.mkdir()
+    crossed = pc.plan_for(_request(
+        tmp_path, work_dir=per_run / ".." / "other", home=home, runtime_root=runtime))
+    assert crossed.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    escape = per_run / "escape"
+    escape.symlink_to(secret.parent)
+    leaked = pc.plan_for(_request(
+        tmp_path, work_dir=per_run, home=home, runtime_root=runtime))
+    assert leaked.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+@pytest.mark.parametrize("relative,kind,allowed", [
+    ("worktrees/proj", "work_dir", True),
+    ("worktrees", "work_dir", False),
+    ("task-worktrees/job", "work_dir", True),
+    (".local/consults/job", "work_dir", True),
+    (".local/explorers/job", "work_dir", True),
+    (".local/verification/job", "work_dir", True),
+    (".local/prompts/hash.md", "prompt_file", True),
+    (".local/prompts", "prompt_file", False),
+    (".local/prompts/claude-settings/hash.json", "claude_settings_file", True),
+    (".local/prompts/claude-settings", "claude_settings_file", False),
+    (".local/mcp/hash.json", "mcp_config", True),
+    (".local/mcp", "mcp_config", False),
+    (".local/codex/runs/hash", "runtime_home", True),
+    (".local/codex/runs", "runtime_home", False),
+    (".local/grok/run-sessions/task/run", "runtime_home", True),
+    (".local/grok/run-sessions/task", "runtime_home", False),
+    (".local/coco/shell-home", "runtime_home", True),
+    (".local/cursor/shell-home", "runtime_home", True),
+    (".local/codex", "runtime_home", False),
+    ("runners/dsh-1/sessions/key/home", "runtime_home", True),
+    ("runners/dsh-1/sessions/key", "runtime_home", False),
+    ("runners/state", "runtime_home", False),
+    ("dsh-sdk/sessions/abc", "runtime_home", True),
+    ("dsh-sdk/sessions/abc/home", "runtime_home", True),
+    ("dsh-sdk/sessions", "runtime_home", False),
+    ("dsh-sdk", "runtime_home", False),
+    (".local/dsh-sdk/sessions/abc", "runtime_home", False),
+])
+def test_per_run_grants_match_the_named_shapes(tmp_path, relative, kind, allowed):
+    """A per-run grant is one named shape. The parent of those shapes stays inside the deny tree."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    path = runtime.joinpath(*relative.split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix:
+        path.write_text("x\n", encoding="utf-8")
+    else:
+        path.mkdir(parents=True, exist_ok=True)
+    plan = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, **{kind: path}))
+    if allowed:
+        assert plan.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
+    else:
+        assert plan.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
+
+
+@pytest.mark.parametrize("field", [
+    "read_dirs", "work_dir", "prompt_file", "claude_settings_file", "mcp_config", "runtime_home",
+    "login_file",
+])
+def test_a_file_inside_the_runtime_root_is_refused_on_every_read_allow(tmp_path, field):
+    """Every read-allow field refuses a file inside the runtime root that is not a per-run grant."""
+    _home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    secret = runtime / "backups" / "dump.pg"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("dump\n", encoding="utf-8")
+    value = (secret,) if field == "read_dirs" else secret
+    refused = pc.plan_for(_request(tmp_path, **{field: value}))
+    assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+def test_procargs_probe_accepts_only_a_permission_denial(tmp_path, monkeypatch):
+    """EPERM or EACCES is a denial. Another errno or an exception fails the probe."""
+    monkeypatch.setattr(pc.sys, "platform", "darwin")
+    monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
+
+    def launch(status):
+        _capture_probe(monkeypatch, _passing_probe_report(procargs_status=status))
+        return pc.prepare_launch(_request(tmp_path))
+
+    assert launch("denied").applied
+    for status in ("open", "failed"):
+        with pytest.raises(pc.ConfinementError) as raised:
+            launch(status)
+        assert raised.value.reason is pc.ConfinementReason.PREFLIGHT_FAILED
+    assert pc.procargs_observation(1, errno.EPERM, False) == "denied"
+    assert pc.procargs_observation(1, errno.EACCES, False) == "denied"
+    assert pc.procargs_observation(1, errno.ESRCH, False) == "failed"
+    assert pc.procargs_observation(1, errno.EINVAL, False) == "failed"
+    assert pc.procargs_observation(0, 0, False) == "open"
+    assert pc.procargs_observation(None, None, True) == "failed"
+    assert "procargs_observation(" in pc._GENERATED_POLICY_PROBE
+    assert "read_kern_procargs2(" in pc._GENERATED_POLICY_PROBE
+    assert "procargs_denied = True" not in pc._GENERATED_POLICY_PROBE
+    assert "procargs_denied = rc != 0" not in pc._GENERATED_POLICY_PROBE
 
 
 def test_confined_profile_runs_process_identity_and_denies_procargs(tmp_path):
@@ -626,29 +745,33 @@ def test_confined_profile_runs_process_identity_and_denies_procargs(tmp_path):
         pytest.skip("process-identity Seatbelt evidence runs on macOS only")
     if not _sandbox_applies():
         pytest.skip("sandbox-exec cannot apply a profile in this process; nested Seatbelt is refused")
+    # The same KERN_PROCARGS2 query, outside confinement, must succeed for this process.
+    # The confined child asks about its parent, which is this process.
+    rc, err = pc.read_kern_procargs2(os.getpid())
+    assert (rc, err) == (0, 0), (rc, err)
     plan = pc.prepare_launch(_request(tmp_path))
     assert plan.applied
     script = tmp_path / "identity.py"
     script.write_text(
-        "import ctypes, ctypes.util, os, sys\n"
+        "import os\n"
         "from looper.agents import proc_tree\n"
         "from looper.agents.llmrec import process_alive\n"
+        "from looper.agents.process_confinement import procargs_observation, read_kern_procargs2\n"
         "parent = os.getppid()\n"
         "started = proc_tree._start_time(parent)\n"
         "alive = process_alive(parent, started or '')\n"
-        "libc = ctypes.CDLL(ctypes.util.find_library('c'))\n"
-        "mib = (ctypes.c_int * 3)(1, 49, parent)\n"
-        "size = ctypes.c_size_t(64)\n"
-        "buf = ctypes.create_string_buffer(64)\n"
-        "rc = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0)\n"
+        "rc, err = read_kern_procargs2(parent)\n"
+        "status = procargs_observation(rc, err, False)\n"
         "print('identity', 'ok' if started and alive is True else 'fail')\n"
-        "print('procargs', 'denied' if rc != 0 else 'open')\n",
+        "print('procargs', status)\n"
+        "print('errno', err)\n",
         encoding="utf-8")
     done = subprocess.run(pc.wrap([sys.executable, str(script)], plan), capture_output=True, timeout=20,
                           check=False, text=True)
     assert done.returncode == 0, done.stderr
     assert "identity ok" in done.stdout
     assert "procargs denied" in done.stdout
+    assert f"errno {errno.EPERM}" in done.stdout or f"errno {errno.EACCES}" in done.stdout
 
 
 def test_enforced_unavailable_host_is_on_the_startup_snapshot(monkeypatch):

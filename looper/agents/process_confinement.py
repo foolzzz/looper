@@ -8,6 +8,7 @@ the choices a later change can flip in one place.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -339,10 +340,11 @@ def parse_database_endpoints(dsn: str) -> tuple[tuple[int, ...], tuple[str, ...]
         ports: list[int | None] = [item for _host, item in parsed]
         host_values = params.get("host") or []
         port_values = params.get("port") or []
+        # libpq stores the authority host and port as separate keywords, then
+        # applies each query key on its own. A host query must not drop the
+        # authority port, and a port query must not drop the authority hosts.
         if host_values:
             hosts = [urllib.parse.unquote(piece).strip() for piece in _split_hosts(host_values[-1])]
-            if not port_values:
-                ports = [None] * len(hosts)
         if port_values:
             ports = _port_list(port_values[-1])
         return _classify(_finalize_endpoints(hosts, ports))
@@ -512,6 +514,141 @@ def _expand(paths: Iterable[str], cache: dict[str, tuple[str, ...]]) -> tuple[st
     return tuple(dict.fromkeys(spelled))
 
 
+# Directories under the runtime root that one run may use. Anything else inside
+# that tree stays denied, including an ancestor allow and a file allow.
+_PER_RUN_WORK_PREFIXES = (
+    "worktrees/",
+    "task-worktrees/",
+    ".local/consults/",
+    ".local/explorers/",
+    ".local/verification/",
+)
+_PER_RUN_HOME_RUNTIMES = frozenset({"codex", "grok", "coco", "cursor"})
+
+
+def _has_dotdot(path: str) -> bool:
+    return ".." in Path(path).parts
+
+
+def _runtime_rel(path: str, runtime: str) -> str | None:
+    """Relative path inside the runtime root, ``""`` at the root, or None when outside."""
+    try:
+        real_runtime = os.path.realpath(runtime)
+        real_path = os.path.realpath(path)
+    except OSError:
+        return ""
+    if real_path == real_runtime:
+        return ""
+    if _within(real_runtime, real_path):
+        return os.path.relpath(real_path, real_runtime)
+    return None
+
+
+def _is_per_run_work_dir(rel: str) -> bool:
+    return any(rel.startswith(prefix) for prefix in _PER_RUN_WORK_PREFIXES)
+
+
+def _is_per_run_file(rel: str, directory: str) -> bool:
+    parent, name = os.path.split(rel)
+    return bool(name) and name not in (".", "..") and parent == directory
+
+
+def _is_per_run_home(rel: str) -> bool:
+    parts = [part for part in rel.split("/") if part not in ("", ".", "..")]
+    if (len(parts) >= 4 and parts[0] == ".local" and parts[1] in _PER_RUN_HOME_RUNTIMES
+            and parts[2] == "runs"):
+        return True
+    if (len(parts) >= 5 and parts[0] == ".local" and parts[1] in _PER_RUN_HOME_RUNTIMES
+            and parts[2] == "run-sessions"):
+        return True
+    if (len(parts) >= 3 and parts[0] == ".local" and parts[1] in _PER_RUN_HOME_RUNTIMES
+            and parts[2] == "shell-home"):
+        return True
+    if (len(parts) >= 5 and parts[0] == "runners" and parts[1].startswith("dsh-")
+            and len(parts[1]) > 4 and parts[2] == "sessions" and parts[-1] == "home"):
+        return True
+    # This session only: dsh-sdk/sessions/<id>, not the sessions parent or another tree.
+    return len(parts) >= 3 and parts[0] == "dsh-sdk" and parts[1] == "sessions"
+
+
+def _symlink_inside_escapes(path: str, runtime: str) -> bool:
+    """True when a symlink inside ``path`` resolves into the runtime root outside ``path``."""
+    try:
+        real_dir = os.path.realpath(path)
+        real_runtime = os.path.realpath(runtime)
+    except OSError:
+        return True
+    if not os.path.isdir(real_dir):
+        return False
+    try:
+        walked = os.walk(real_dir, followlinks=False)
+    except OSError:
+        return True
+    for dirpath, dirnames, filenames in walked:
+        for name in (*dirnames, *filenames):
+            item = os.path.join(dirpath, name)
+            if not os.path.islink(item):
+                continue
+            try:
+                target = os.path.realpath(item)
+            except OSError:
+                return True
+            inside_runtime = target == real_runtime or _within(real_runtime, target)
+            inside_grant = target == real_dir or _within(real_dir, target)
+            if inside_runtime and not inside_grant:
+                return True
+    return False
+
+
+def _named_grant_problem(path: str, runtime: str, kind: str) -> str | None:
+    """None when ``path`` is a per-run grant that can be rendered. Otherwise a refusal detail.
+
+    The path is resolved before rendering. ``..`` and a symlink that leaves the grant
+    for another part of the runtime root are refused.
+    """
+    if _has_dotdot(path):
+        return "a per-run path contains .."
+    rel = _runtime_rel(path, runtime)
+    if rel is None:
+        try:
+            real_path = os.path.realpath(path)
+            real_runtime = os.path.realpath(runtime)
+        except OSError:
+            return "a per-run path cannot be resolved"
+        if real_path == real_runtime or _within(real_path, real_runtime) or _within(real_runtime, real_path):
+            return "a per-run path resolves into the runtime root"
+        return None
+    if kind == "work":
+        accepted = _is_per_run_work_dir(rel)
+    elif kind == "prompt":
+        accepted = _is_per_run_file(rel, ".local/prompts")
+    elif kind == "claude_settings":
+        accepted = _is_per_run_file(rel, ".local/prompts/claude-settings")
+    elif kind == "mcp":
+        accepted = _is_per_run_file(rel, ".local/mcp")
+    elif kind == "runtime_home":
+        accepted = _is_per_run_home(rel)
+    else:
+        accepted = False
+    if not accepted:
+        return "an allow is inside the runtime root and is not a per-run path"
+    if kind in ("work", "runtime_home") and _symlink_inside_escapes(path, runtime):
+        return "a symlink inside the per-run directory points into the runtime root"
+    return None
+
+
+def _ordinary_read_hits_runtime(path: str, runtime: str, cache: dict[str, tuple[str, ...]]) -> bool:
+    """True when a read allow is the runtime root, an ancestor of it, or anything inside it."""
+    if _same_path(path, runtime, cache) or _contains(path, runtime, cache) or _contains(runtime, path, cache):
+        return True
+    try:
+        real_path = os.path.realpath(path)
+        real_runtime = os.path.realpath(runtime)
+    except OSError:
+        return True
+    return real_path == real_runtime or _within(real_path, real_runtime) or _within(real_runtime, real_path)
+
+
 def _rules(request: ConfinementRequest) -> _Rules:
     cache: dict[str, tuple[str, ...]] = {}
     runtime = _real(request.runtime_root)
@@ -565,6 +702,28 @@ def _rules(request: ConfinementRequest) -> _Rules:
     def overlap(extra: Sequence[str] = ()) -> str | None:
         if WORK_DIR_OVERLAP_POLICY is not WorkDirOverlapPolicy.REFUSE:
             return None
+        # Ordinary read allows are checked against the whole runtime-root deny tree,
+        # not only the listed credential entries. Named per-run paths are the exception.
+        grant = _named_grant_problem(os.fspath(request.work_dir), runtime, "work")
+        if grant:
+            return grant
+        for path in request.read_dirs:
+            if _ordinary_read_hits_runtime(os.fspath(path), runtime, cache):
+                return "an allow reopens the runtime root"
+        for path, kind in (
+            (request.prompt_file, "prompt"),
+            (request.claude_settings_file, "claude_settings"),
+            (request.mcp_config, "mcp"),
+            (request.runtime_home, "runtime_home"),
+        ):
+            if path is None:
+                continue
+            grant = _named_grant_problem(os.fspath(path), runtime, kind)
+            if grant:
+                return grant
+        if request.login_file is not None and _ordinary_read_hits_runtime(
+                os.fspath(request.login_file), runtime, cache):
+            return "an allow reopens the runtime root"
         if (_same_path(work, home, cache) or _same_path(work, runtime, cache) or _contains(work, runtime, cache)
                 or _contains(work, ops, cache) or _contains(ops, work, cache)):
             return "the working directory overlaps the home directory, the runtime root, or operator state"
@@ -838,7 +997,8 @@ def readable(path):
         return False
 ps_ok = False
 identity_ok = False
-procargs_denied = sys.platform != "darwin"
+procargs_status = "skipped"
+procargs_denied = False
 try:
     from looper.agents.llmrec import process_alive
     from looper.agents import proc_tree
@@ -852,20 +1012,51 @@ except Exception:
     identity_ok = False
 if sys.platform == "darwin":
     try:
-        import ctypes, ctypes.util
-        libc = ctypes.CDLL(ctypes.util.find_library("c"))
-        # kern.procargs (KERN_PROCARGS2) stays denied for every other process.
-        mib = (ctypes.c_int * 3)(1, 49, os.getppid())
-        size = ctypes.c_size_t(64)
-        buf = ctypes.create_string_buffer(64)
-        rc = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0)
-        procargs_denied = rc != 0
+        # kern.procargs (KERN_PROCARGS2) is denied only by EPERM or EACCES.
+        from looper.agents.process_confinement import procargs_observation, read_kern_procargs2
+        rc, err = read_kern_procargs2(os.getppid())
+        procargs_status = procargs_observation(rc, err, False)
     except Exception:
-        procargs_denied = True
+        procargs_status = "failed"
+    procargs_denied = procargs_status == "denied"
 open(report, "w").write(json.dumps({
     "allowed_read": readable(allowed), "denied_read": readable(denied),
-    "ps_ok": ps_ok, "procargs_denied": procargs_denied, "identity_ok": identity_ok}))
+    "ps_ok": ps_ok, "procargs_denied": procargs_denied, "procargs_status": procargs_status,
+    "identity_ok": identity_ok}))
 """
+
+
+def procargs_observation(rc: int | None, err: int | None, failed: bool) -> str:
+    """Classify one KERN_PROCARGS2 probe.
+
+    Only ``EPERM`` or ``EACCES`` is a denial. A successful read is open. Any other
+    errno, or an exception while probing, is a failed probe.
+    """
+    if failed or rc is None:
+        return "failed"
+    if rc == 0:
+        return "open"
+    if err in (errno.EPERM, errno.EACCES):
+        return "denied"
+    return "failed"
+
+
+def read_kern_procargs2(pid: int) -> tuple[int, int]:
+    """Query KERN_PROCARGS2 for ``pid``. Returns ``(rc, errno)`` and discards the bytes.
+
+    The buffer is 1 MiB so a short buffer is not reported as a denial. The generated
+    probe and the unsandboxed control call this same function.
+    """
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, int(pid))
+    size = ctypes.c_size_t(1 << 20)
+    buf = ctypes.create_string_buffer(1 << 20)
+    rc = int(libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0))
+    if rc == 0:
+        return 0, 0
+    return rc, int(ctypes.get_errno())
 
 
 def _probe_command(plan: ConfinementPlan, allowed: str, denied: str, report: str) -> list[str]:
@@ -887,6 +1078,7 @@ def _probe_passed(mechanism: str, observed: object) -> bool:
     if mechanism != "macos-seatbelt":
         return True
     return (observed.get("ps_ok") is True and observed.get("procargs_denied") is True
+            and observed.get("procargs_status") == "denied"
             and observed.get("identity_ok") is True)
 
 
