@@ -14,15 +14,18 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
 import sys
 import urllib.error
 import urllib.request
+import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 REPOSITORY = "foolzzz/looper"
 OWNER = "foolzzz"
@@ -54,6 +57,7 @@ MOVABLE_LATEST_SENTENCE = "The latest tag is movable."
 PERMANENTLY_PUBLIC_SENTENCE = "The package is permanently public."
 
 _FORMAL_TAG = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_RECORD_NAME = re.compile(r"^looper-(?:image|bootstrap)-digest-[A-Za-z0-9._-]+$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -819,6 +823,79 @@ def accepted_digests(payload: Mapping[str, object]) -> dict[str, str]:
     return digests
 
 
+def fetch_recorded_publication(
+    transport: Transport,
+    token: str,
+    name: str,
+    output: Path,
+) -> str:
+    """Copy the newest publication artifact into ``output``.
+
+    An empty result means no record exists yet. A query, permission or
+    network failure is not an empty record: the caller must not build.
+    """
+    if not token:
+        raise ReleaseFailure("auth", "GH_TOKEN is empty")
+    if _RECORD_NAME.fullmatch(name) is None:
+        raise ReleaseFailure("guard", "refusing an artifact name outside the fixed prefix")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "looper-release",
+        "X-GitHub-Api-Version": API_VERSION,
+    }
+    url = f"{API}/repos/{REPOSITORY}/actions/artifacts?name={quote(name)}&per_page=100"
+    status, _response_headers, payload = _get_json(transport, url, headers)
+    if status != 200:
+        kind, message = _error_kind_for_status(
+            status, json.dumps(payload).encode() if payload is not None else b""
+        )
+        raise ReleaseFailure(kind, message or "artifact list failed")
+    if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
+        raise ReleaseFailure("query", "artifact list is not an object")
+    fresh = [
+        item
+        for item in payload["artifacts"]
+        if isinstance(item, dict) and item.get("expired") is not True and item.get("name") == name
+    ]
+    if not fresh:
+        return ""
+    fresh.sort(key=lambda item: str(item.get("created_at") or ""))
+    chosen = fresh[-1]
+    artifact_id = chosen.get("id")
+    if not isinstance(artifact_id, int):
+        raise ReleaseFailure("query", "recorded artifact has no id")
+    downloaded = transport.send(
+        "GET",
+        f"{API}/repos/{REPOSITORY}/actions/artifacts/{artifact_id}/zip",
+        headers,
+    )
+    if downloaded.status != 200:
+        kind, message = _error_kind_for_status(downloaded.status, downloaded.body)
+        raise ReleaseFailure(kind, message or "artifact download failed")
+    try:
+        with zipfile.ZipFile(io.BytesIO(downloaded.body)) as archive:
+            names = [
+                item
+                for item in archive.namelist()
+                if item.endswith("publication.json") and not item.endswith("/")
+            ]
+            if len(names) != 1:
+                raise ReleaseFailure("query", "recorded artifact has no publication.json")
+            publication = archive.read(names[0])
+    except zipfile.BadZipFile as exc:
+        raise ReleaseFailure("query", "recorded artifact is not a zip archive") from exc
+    try:
+        data = json.loads(publication.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ReleaseFailure("query", "recorded publication is not JSON") from exc
+    if not isinstance(data, dict):
+        raise ReleaseFailure("query", "recorded publication is not an object")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(publication if publication.endswith(b"\n") else publication + b"\n")
+    return str(data.get("index") or data.get("digest") or "").strip()
+
+
 def load_recorded_digest(path: Path | None) -> str:
     """Return the index digest stored for a later rerun, or an empty string."""
     if path is None or not path.is_file():
@@ -1206,6 +1283,10 @@ def main(argv: list[str] | None = None) -> int:
     publication.add_argument("--recorded", type=Path)
     publication.add_argument("--github-output")
 
+    recorded = sub.add_parser("fetch-record")
+    recorded.add_argument("--name", required=True)
+    recorded.add_argument("--output", required=True, type=Path)
+
     bind = sub.add_parser("bind-accepted")
     bind.add_argument("--index", required=True, type=Path)
     bind.add_argument("--accepted", required=True, type=Path)
@@ -1329,6 +1410,12 @@ def _run(args: argparse.Namespace) -> int:
             {"action": plan.action, "digest": plan.digest},
         )
         print(f"publication action={plan.action}")
+        return 0
+    if args.command == "fetch-record":
+        found = fetch_recorded_publication(
+            UrllibTransport(), os.environ.get("GH_TOKEN", ""), args.name, args.output
+        )
+        print("recorded digest" if found else "no recorded digest")
         return 0
     if args.command == "bind-accepted":
         index = json.loads(args.index.read_text(encoding="utf-8"))

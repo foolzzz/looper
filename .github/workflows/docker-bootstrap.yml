@@ -56,7 +56,7 @@ jobs:
     permissions:
       contents: read
       packages: read
-      actions: write
+      actions: read
     outputs:
       action: ${{ steps.retry.outputs.action }}
       digest: ${{ steps.retry.outputs.digest }}
@@ -69,12 +69,12 @@ jobs:
           persist-credentials: false
 
       - name: Restore the recorded bootstrap digest
-        uses: actions/cache/restore@v4
-        with:
-          path: recorded-image
-          key: looper-bootstrap-digest-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            looper-bootstrap-digest-${{ github.run_id }}-
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/release/image_release.py fetch-record
+          --name "looper-bootstrap-digest-${{ github.run_id }}"
+          --output recorded-image/publication.json
 
       - name: Read the package
         env:
@@ -359,12 +359,14 @@ jobs:
           )
           PY
 
-      - name: Save the recorded digest
+      - name: Upload the recorded digest
         if: needs.decide.outputs.action == 'build'
-        uses: actions/cache/save@v4
+        uses: actions/upload-artifact@v4
         with:
-          path: recorded-image
-          key: looper-bootstrap-digest-${{ github.run_id }}-${{ github.run_attempt }}
+          name: looper-bootstrap-digest-${{ github.run_id }}
+          path: recorded-image/publication.json
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Explain a failed image push
         if: failure() && (steps.push.outcome == 'failure' || steps.tag.outcome == 'failure')

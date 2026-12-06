@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import re
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -462,6 +464,74 @@ def test_a_visibility_gate_rerun_reuses_the_recorded_digest_without_building() -
     assert first.digest == ""
 
 
+def _publication_zip(digest: str) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("publication.json", json.dumps({"index": digest}))
+    return buffer.getvalue()
+
+
+def test_a_missing_digest_artifact_is_empty_and_a_permission_error_is_not(tmp_path: Path) -> None:
+    def empty(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        assert url.endswith("/actions/artifacts?name=looper-image-digest-v2.15.64&per_page=100")
+        return _http(200, {"artifacts": []})
+
+    output = tmp_path / "publication.json"
+    found = image_release.fetch_recorded_publication(
+        ScriptedTransport(empty), "token", "looper-image-digest-v2.15.64", output
+    )
+    assert found == ""
+    assert not output.exists()
+
+    def denied(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        return _http(403, {"message": "no"})
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        image_release.fetch_recorded_publication(
+            ScriptedTransport(denied), "token", "looper-image-digest-v2.15.64", output
+        )
+    assert caught.value.kind == "permission"
+
+
+def test_fetch_record_reads_the_newest_publication(tmp_path: Path) -> None:
+    older = _publication_zip(DIGEST_B)
+    newer = _publication_zip(DIGEST_A)
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if method == "GET" and url.endswith("/actions/artifacts?name=looper-image-digest-v2.15.65&per_page=100"):
+            return _http(
+                200,
+                {
+                    "artifacts": [
+                        {
+                            "id": 1,
+                            "name": "looper-image-digest-v2.15.65",
+                            "expired": False,
+                            "created_at": "2026-12-01T00:00:00Z",
+                        },
+                        {
+                            "id": 2,
+                            "name": "looper-image-digest-v2.15.65",
+                            "expired": False,
+                            "created_at": "2026-12-06T00:00:00Z",
+                        },
+                    ]
+                },
+            )
+        if url.endswith("/artifacts/2/zip"):
+            return _http(200, newer)
+        if url.endswith("/artifacts/1/zip"):
+            return _http(200, older)
+        raise AssertionError(url)
+
+    output = tmp_path / "publication.json"
+    found = image_release.fetch_recorded_publication(
+        ScriptedTransport(respond), "token", "looper-image-digest-v2.15.65", output
+    )
+    assert found == DIGEST_A
+    assert json.loads(output.read_text(encoding="utf-8"))["index"] == DIGEST_A
+
+
 def test_a_tag_pointing_at_other_content_is_refused_before_a_rebuild() -> None:
     with pytest.raises(image_release.ReleaseFailure) as caught:
         image_release.publication_plan(existing_digest=DIGEST_B, recorded_digest=DIGEST_A)
@@ -868,9 +938,14 @@ def test_publication_is_decided_before_a_rebuild() -> None:
     )
     assert push["if"] == "needs.decide.outputs.action == 'build'"
     assert "decide" in _needs(bootstrap["jobs"]["push"])
-    assert "looper-bootstrap-digest-${{ github.run_id }}" in (
-        WORKFLOWS / "docker-bootstrap.yml"
-    ).read_text(encoding="utf-8")
+    release_text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    bootstrap_text = (WORKFLOWS / "docker-bootstrap.yml").read_text(encoding="utf-8")
+    assert "actions/cache" not in release_text
+    assert "actions/cache" not in bootstrap_text
+    assert "fetch-record" in release_text
+    assert "fetch-record" in bootstrap_text
+    assert "looper-image-digest-" in release_text
+    assert "looper-bootstrap-digest-" in bootstrap_text
 
 
 def test_version_tag_is_assigned_only_after_the_accepted_digests_bind() -> None:
