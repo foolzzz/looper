@@ -1467,11 +1467,15 @@ async def _run_agent_system_watched(
                              stop_chat=fleet.stop_chat, startup=startup)
         from . import cost_alerts, cost_holds
         cost_alerts.configure(registry.notify, dashboard_url=dashboard_url)
-        # The web adapter is registered long before these bots. Deliver only after every adapter is registered:
-        # a Telegram or Lark question sent earlier is "not running" and stays unsent. A later unanswered pass
-        # retries a send that still fails.
-        await cost_holds.deliver_unsent_questions(
-            platform, sender=registry.notify, dashboard_url=dashboard_url, pool=pool)
+        cost_holds.configure(platform, sender=registry.notify, dashboard_url=dashboard_url)
+
+        async def recover_cost_questions() -> None:
+            # The first unanswered check can retry these same questions. Run recovery
+            # first, in the scheduler's own background task, after writes may proceed.
+            await outbound_gate.wait_until_open()
+            await cost_holds.resume_unanswered_questions(pool=pool)
+
+        scheduler.before_first_tick = recover_cost_questions
 
         # Receive and persist backlog before listening. Managers wait for HTTP readiness;
         # advisory checks run afterwards and only warn here and on system/status.

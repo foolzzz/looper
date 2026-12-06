@@ -127,7 +127,7 @@ def test_direct_writes_and_early_inbound_replies_wait_for_handlers(database, tmp
     assert result["open"] and result["fallback_count"] == 0
     for channel in CHATS:
         messages = [text for text, _ in sent(root, channel)]
-        assert sorted(messages) == sorted([*DIRECT_WRITES, "inbound", "replay0", "replay1", "reaction"])
+        assert sorted(messages) == sorted([*DIRECT_WRITES, "cost-recovery", "inbound", "replay0", "replay1", "reaction"])
     assert journal.undelivered() == []
 
 
@@ -323,7 +323,7 @@ async def child(root: Path, boundary: str):
     import httpx
     from telegram.request import HTTPXRequest
 
-    from looper.agents import card_actions, profile_registry, serve
+    from looper.agents import card_actions, cost_holds, profile_registry, serve
     from looper.agents.channels.allowlist import SenderAllowlist
     from looper.agents.channels.lark import LarkChannelAdapter
     from looper.agents.channels.telegram_request import outbox_attempt
@@ -354,7 +354,8 @@ async def child(root: Path, boundary: str):
             direct_waiting[f"{channel}-{text}"].set()
         with (root / f"{channel}.sent").open("a") as output:
             output.write(json.dumps([text, time.monotonic()]) + "\n")
-        expected = {*DIRECT_WRITES, "replay1", "inbound", "reaction"} if boundary == "inbound" else {"replay1"}
+        expected = {*DIRECT_WRITES, "replay1", "inbound", "reaction", "cost-recovery"} \
+            if boundary == "inbound" else {"replay1"}
         if all(expected <= set(messages) for messages in writes.values()):
             sent_all.set()
         return len(writes[channel])
@@ -451,6 +452,7 @@ async def child(root: Path, boundary: str):
     original_settle_soon = MessageBus.settle_soon
     original_receive = ManagerAgent._receive
     original_mark_sent = channel_outbox.mark_sent
+    original_cost_recovery = cost_holds.resume_unanswered_questions
     loop = asyncio.get_running_loop()
     original_handler = loop.add_signal_handler
 
@@ -546,6 +548,14 @@ async def child(root: Path, boundary: str):
         await original_mark_sent(row_id, external_id, **kwargs)
         outbox_sent.set()
 
+    async def recover_cost_questions(**kwargs):
+        if boundary == "inbound":
+            assert handlers == {signal.SIGINT, signal.SIGTERM}
+            for channel, chat in CHATS.items():
+                assert (await registry.notify(f"channel-{channel}", chat, "cost-recovery"))[0]
+        else:
+            await original_cost_recovery(**kwargs)
+
     def settle_soon(self, ids):
         if boundary == "replay":
             # Model the crash after platform acceptance and before the delivery mark.
@@ -614,6 +624,7 @@ async def child(root: Path, boundary: str):
         patch.object(profile_registry, "register_found_runtimes", AsyncMock(return_value=[])),
         patch.object(HTTPXRequest, "do_request", telegram_request),
         patch.object(channel_outbox, "mark_sent", mark_sent),
+        patch.object(cost_holds, "resume_unanswered_questions", recover_cost_questions),
         patch.object(MessageBus, "_start", start),
         patch.object(MessageBus, "_deliver", deliver),
         patch.object(MessageBus, "settle_soon", settle_soon),

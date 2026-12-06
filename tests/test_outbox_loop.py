@@ -107,6 +107,28 @@ def test_startup_gate_does_not_spend_the_outbox_receipt_timeout(monkeypatch):
     asyncio.run(run())
 
 
+def test_insert_failure_still_waits_at_the_outbox_transport_boundary():
+    async def run():
+        gate = OutboundStartupGate()
+        db = AsyncMock()
+        db.insert_or_get.side_effect = RuntimeError("insert failed")
+        transport = AsyncMock()
+        transport.send.return_value = "receipt"
+        box = outbound.Outbox("app", transport, outbound.Gateway("app"), db)
+        box.startup_gate = gate
+        async with asyncio.TaskGroup() as group:
+            sending = group.create_task(box.send("send", "chat", {"text": "held"}, None, "key", "notify"))
+            await until(lambda: gate.status()["held_sends"] > 0 or sending.done())
+            try:
+                transport.send.assert_not_awaited()
+                assert gate.status()["held_sends"] == 1
+            finally:
+                gate.release()
+        assert sending.result().external_ids == ("receipt",)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('finish', ['deadline', 'stop'])
 def test_disabled_recovery_is_bounded_and_cancelled_at_shutdown(monkeypatch, finish):
     monkeypatch.setattr(outbound, 'OFF_RECOVERY_TIMEOUT', .03 if finish == 'deadline' else 30)

@@ -415,7 +415,7 @@ def test_a_question_that_times_out_is_resent_after_restart_and_does_not_pause(mo
     serve = (root / "looper/agents/serve.py").read_text()
     holds = (root / "looper/agents/cost_holds.py").read_text()
     assert serve.index("await cost_guard.initialize(") < serve.index(
-        "await cost_holds.deliver_unsent_questions(")
+        "await cost_holds.resume_unanswered_questions(")
     initialize = holds.split("async def initialize", 1)[1].split("\nasync def ", 1)[0]
     assert "resume_unanswered_questions" not in initialize
 
@@ -468,7 +468,7 @@ def _startup_marks(source: str) -> list[str]:
             marks.append("web")
         elif text.startswith("await _register_bots("):
             marks.append("bots")
-        elif text.startswith("await cost_holds.deliver_unsent_questions("):
+        elif text.startswith("await cost_holds.resume_unanswered_questions("):
             marks.append("deliver")
         elif text.startswith("await scheduler.start("):
             marks.append("check")

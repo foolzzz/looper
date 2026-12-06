@@ -462,6 +462,9 @@ class Outbox:
         self._waiters.clear()
 
     async def _call(self, row):
+        if self.startup_gate is not None:
+            # Insert failures can reach this call without going through the scanner.
+            await self.startup_gate.wait(f"{self.channel_id}.outbox.{row['kind']}")
         body = dict(row['body'])
         body.update(idempotency_key=row['idempotency_key'], return_id=True)
         if row['kind'] == 'reply':
