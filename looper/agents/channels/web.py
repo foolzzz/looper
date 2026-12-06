@@ -95,6 +95,8 @@ class WebChannelAdapter(ChannelAdapter):
         if paths and envelope.message_type is MessageType.STATUS_UPDATE and envelope.payload.get("delta"):
             # A path split across deltas cannot be safely matched; send only the complete answer for these turns.
             return DeliveryReceipt(channel="web", success=True)
+        if self.outbound_gate is not None:
+            await self.outbound_gate.wait("channel-web.deliver")
         if self._bus:
             envelope = replace(envelope, payload={
                 key: chat_attachments.redact(value, self._bus.runtime_root, paths=paths)
@@ -186,6 +188,8 @@ class WebChannelAdapter(ChannelAdapter):
         """Fan out an already-persisted task conversation event to open thread subscribers."""
         from ...db.chat import task_thread
 
+        if self.outbound_gate is not None:
+            await self.outbound_gate.wait("channel-web.publish_task_event")
         self._chats.publish(task_thread(task_id), {"kind": "task.event", "payload": dict(payload)})
 
     def iter_chat_events(self, session_id: str, *, heartbeat: float = 15.0) -> AsyncGenerator[dict[str, Any], None]:
