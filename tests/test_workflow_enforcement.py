@@ -1,10 +1,13 @@
 """Typed enforcement of the three workflow contracts:
 
 (A) a review-panel step cannot be retried before its current attempt was reviewed, and acceptance only
-    counts verdicts on the latest attempt;
-(B) a content failure of a verification step stays unresolved until a reviewed repair and a separate
-    dependent verification succeed; infrastructure failures stay retryable;
-(C) with escalate_on_exhaustion the Planner cannot fail a step while its retries remain.
+    counts verdicts on the latest attempt. A retry commits the seats and the target attempt together, an
+    invalidated round stays on that attempt, and a seat that did not run cannot pass;
+(B) a content failure of a verification step stays unresolved until the repair it depends on has passed
+    and a later verification of that same step, or a later verification step, succeeds. A round with no
+    infra classification blocks completion until a classified round exists;
+(C) with escalate_on_exhaustion the Planner cannot fail a step while its retries remain, or at exhaustion.
+    Exhaustion opens a gate whose question stays bound to the failing step and its typed error.
 """
 from __future__ import annotations
 
@@ -267,9 +270,9 @@ def test_fail_is_refused_while_retries_remain_only_with_the_escalation_workflow(
         parse_decision(decide("fail", reason="Out of our control"), context, view)
     # Without the workflow the same failure may still end the task.
     assert Decision.FAIL in replace(context, escalation_workflow=False).allowed()
-    # At exhaustion FAIL returns, alongside the escalation replan.
+    # At exhaustion a direct fail is refused too: the turn must replan and open the gate.
     exhausted = replace(context, retries=2, escalate=True)
-    assert Decision.FAIL in exhausted.allowed() and Decision.REPLAN in exhausted.allowed()
+    assert Decision.FAIL not in exhausted.allowed() and Decision.REPLAN in exhausted.allowed()
 
 
 def test_escalation_workflow_replays_fail_with_retries_left_then_escalates(
@@ -321,3 +324,485 @@ def test_escalation_workflow_retries_when_the_decision_turn_fails_with_retries_l
     assert target.retries == 1
     assert any("This workflow keeps its retries" in line for line in
                [str(call.kwargs.get("summary")) for call in agent_db.insert_activity.await_args_list])
+
+
+# --- Fix round: the guards below were still bypassable at d69d2b991 ---------------------------------
+
+
+def _verification_entry(step, *, status, infra=None, attempt=1, repair_after_index=None):
+    import json
+
+    from looper.agents.tiers.journal import JournalEntry, JournalKind
+
+    payload = {"role": VERIFY, "attempt": attempt, "status": status}
+    if infra is not None:
+        payload["infra"] = infra
+    if repair_after_index is not None:
+        payload["repair_after_index"] = repair_after_index
+    return JournalEntry(step.step_id, step.label, json.dumps(payload), kind=JournalKind.VERIFICATION_ROUND)
+
+
+def test_retry_commits_the_seat_attempt_with_the_target(planner_claude, agent_db, monkeypatch):
+    """A plain retry writes the seat update and the target's new attempt in one save."""
+    from looper.agents.tiers.journal import JournalKind
+
+    configure(agent_db, monkeypatch, panel_workflow())
+    claude = planner_claude(
+        plan(step("s1", review=True)),
+        decide("review"),
+        decide("retry", feedback="Fix the findings"),
+        decide("review"),
+        decide("accept"),
+    )
+    seen = {"reviews": 0}
+
+    def outcome(envelope):
+        if envelope.message_type != MessageType.VERIFY_REQUEST:
+            return WORK_OK
+        seen["reviews"] += 1
+        return BLOCK if seen["reviews"] <= len(MEMBERS) else REVIEW_PASS
+
+    async def scenario(h):
+        calls = []
+        real = h.planner._save
+
+        async def spy(plan, *steps, **kwargs):
+            calls.append((steps, list(kwargs.get("entries") or [])))
+            await real(plan, *steps, **kwargs)
+
+        h.planner._save = spy
+        await h.start()
+        await h.finished()
+        retry_calls = [item for item in calls
+                       if any(getattr(entry, "kind", None) is JournalKind.STEP_RETRY for entry in item[1])]
+        assert len(retry_calls) == 1
+        saved, _entries = retry_calls[0]
+        target = next(item for item in saved if item.key == "s1")
+        seats = [item for item in saved if item.reviews == target.step_id]
+        assert seats and all(item.retries == target.retries for item in seats)
+
+    h = drive(claude, outcome, scenario)
+    assert h.final().payload["status"] == "completed"
+
+
+def test_restart_repairs_seats_left_ahead_of_the_attempt(planner_claude, agent_db, monkeypatch):
+    """A restart that loads seats already ahead of the target pulls them back before the next round."""
+    from looper.agents.message import MessageEnvelope, RestartMode, TASK_ROUTER_ADDRESS
+    from tests.test_planner_agent import chat
+
+    configure(agent_db, monkeypatch, panel_workflow())
+    claude = planner_claude(
+        plan(step("s1", review=True)),
+        decide("review"),
+        decide("fail", reason="Try again later"),
+        chat("Restarting"),
+        decide("review"),
+        decide("accept"),
+    )
+    seen = {"reviews": 0}
+
+    def outcome(envelope):
+        if envelope.message_type != MessageType.VERIFY_REQUEST:
+            return WORK_OK
+        seen["reviews"] += 1
+        return BLOCK if seen["reviews"] == len(MEMBERS) else REVIEW_PASS
+
+    async def scenario(h):
+        await h.start()
+        await h.finished()
+        saved = h.planner._plan
+        target = next(item for item in saved.steps if item.accept_when is not None)
+        for seat in saved.steps:
+            if seat.reviews == target.step_id:
+                seat.retries = target.retries + 1
+
+        async def load(*_args, **_kwargs):
+            h.planner._plan = saved
+
+        monkeypatch.setattr(h.planner, "_load_plan", load)
+        h.statuses.clear()
+        await h.bus.publish(MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address,
+            message_type=MessageType.TASK_REQUEST,
+            payload={"restart": RestartMode.CONTINUE, "ended": "failed"}))
+        await h.until(lambda: len(h.reviews) >= len(MEMBERS) * 2)
+        seats = [item for item in saved.steps if item.reviews == target.step_id]
+        assert seats and all(item.retries == target.retries for item in seats)
+        assert (await h.finished()).payload["status"] == "completed"
+
+    drive(claude, outcome, scenario)
+
+
+def test_invalidated_review_stays_bound_to_the_current_attempt(planner_claude, agent_db, monkeypatch):
+    from looper.agents.acceptance_decisions import _invalidate_review
+
+    configure(agent_db, monkeypatch, panel_workflow())
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.planner._plan and h.planner._plan.steps)
+        plan = h.planner._plan
+        target = plan.steps[0]
+        target.retries = 0
+        seats = []
+        for index, member in enumerate(MEMBERS):
+            seat = PlanStep(f"seat-{index}", index + 1, "review", key=f"s1/{member}", reviews=target.step_id,
+                            role=member, status="verified", retries=0, result={"passed": True, "findings": []})
+            plan.steps.append(seat)
+            seats.append(seat)
+        target.accept_when = {"all_of": [{"step": seat.step_id, "on": "passed"} for seat in seats]}
+        await _invalidate_review(h.planner, plan, target)
+        assert all(seat.retries == target.retries for seat in seats)
+        for seat in seats:
+            seat.status = "verified"
+            seat.result = {"passed": True, "findings": []}
+        assert review_panel.state(plan, target) is review_panel.State.SATISFIED
+
+    drive(planner_claude(plan(step("s1", review=True))), lambda envelope: None, scenario)
+
+
+def test_seat_that_did_not_run_cannot_be_adjudicated_into_a_pass(planner_claude, agent_db, monkeypatch):
+    from looper.agents.tiers.conditions import State, StepOutcome
+    from looper.agents.tiers.review_adjudication import adjudicate
+
+    configure(agent_db, monkeypatch, panel_workflow())
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.planner._plan and h.planner._plan.steps)
+        plan = h.planner._plan
+        target = plan.steps[0]
+        seat = PlanStep("seat-a", len(plan.steps), "review", key="s1/review_a", reviews=target.step_id,
+                        role="review_a", status="pending", retries=target.retries)
+        plan.steps.append(seat)
+        target.accept_when = {"all_of": [{"step": seat.step_id, "on": "passed"}]}
+        await h.planner._review_done(plan, seat, {"passed": False, "findings": [
+            {"severity": "blocking", "where": "left.txt:1", "text": "Expected left."}]}, ran=False)
+        assert seat.result["ran"] is False
+        with pytest.raises(ProtocolError, match="ran|did not run|review that ran"):
+            adjudicate(plan, target, [{
+                "member": "review_a", "finding": 0, "level": "suggestion", "reason": "Not a real review"}])
+        seat.result = {**seat.result, "passed": True, "status": "passed_by_adjudication"}
+        assert StepOutcome.from_step(seat).passed is not State.SATISFIED
+        assert review_panel.state(plan, target) is not review_panel.State.SATISFIED
+
+    drive(planner_claude(plan(step("s1", review=True))), lambda envelope: None, scenario)
+
+
+def test_unrelated_verification_success_cannot_clear_the_repair(planner_claude, agent_db, monkeypatch):
+    from looper.agents.tiers.journal import JournalEntry, JournalKind
+
+    configure(agent_db, monkeypatch, verification_workflow())
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.planner._plan and any(item.key == "v1" for item in h.planner._plan.steps))
+        plan = h.planner._plan
+        source = next(item for item in plan.steps if item.key == "s1")
+        failed = next(item for item in plan.steps if item.key == "v1")
+        repair = PlanStep("step-fix", 5, "repair", key="fix", status="verified", review=True,
+                          result={"verify_passed": True})
+        parallel = PlanStep("step-par", 6, "other check", key="vpar", role=VERIFY, status="verified",
+                            depends_on=[source.step_id])
+        plan.steps.extend([repair, parallel])
+        plan.journal.extend([
+            _verification_entry(failed, status="failed", infra=False, repair_after_index=failed.index),
+            _verification_entry(parallel, status="completed"),
+            JournalEntry(repair.step_id, repair.label, "accepted", kind=JournalKind.STEP_ACCEPTED),
+        ])
+        # A success that landed before the repair was accepted does not clear the failure.
+        assert h.planner._verification_repair_required(plan) is True
+        plan.journal.append(_verification_entry(parallel, status="completed", attempt=2))
+        # Nor does a later success that does not depend on the repair.
+        assert h.planner._verification_repair_required(plan) is True
+        failed.depends_on = [source.step_id]
+        plan.journal.append(_verification_entry(failed, status="completed", attempt=2))
+        # The same verification, without a dependency on the repair, does not clear it either.
+        assert h.planner._verification_repair_required(plan) is True
+        fresh = PlanStep("step-v2", 7, "verify again", key="v2", role=VERIFY, status="verified",
+                         depends_on=[repair.step_id])
+        plan.steps.append(fresh)
+        plan.journal.append(_verification_entry(fresh, status="completed"))
+        assert h.planner._verification_repair_required(plan) is False
+
+    drive(planner_claude(plan(step("s1"), {**step("v1", "s1"), "role": VERIFY})), lambda envelope: None, scenario)
+
+
+def test_parallel_verification_after_resume_cannot_clear_the_repair(planner_claude, agent_db, monkeypatch):
+    import json
+
+    from looper.agents.message import MessageEnvelope, TASK_ROUTER_ADDRESS
+    from looper.agents.tiers.planner import PlannerAgent
+
+    configure(agent_db, monkeypatch, verification_workflow())
+    claude = planner_claude(
+        plan(step("s1"), {**step("v1", "s1"), "role": VERIFY}),
+        decide("accept"),
+        decide("replan", steps=[step("fix", "s1", review=True)], reason="Repair without a new verification"),
+    )
+
+    def outcome(envelope):
+        if envelope.payload.get("step_key") == "v1":
+            return WORK_FAILED
+        if envelope.payload.get("step_key") == "fix":
+            return None
+        return WORK_OK
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: len(h.held) == 1)
+        await h.planner.stop()
+        stored = agent_db.store.steps["t1"]
+        failed = next(row for row in stored.values() if row["key"] == "v1")
+        repair = next(row for row in stored.values() if row["key"] == "fix")
+        repair["status"] = "verified"
+        repair["review"] = True
+        repair["result"] = {"verify_passed": True, "status": "completed"}
+        journal = agent_db.store.journal["t1"]
+        journal.append({"id": 910001, "step_id": failed["id"], "kind": "verification_round", "learnings": [],
+                        "delivered": True, "summary": json.dumps({
+                            "role": VERIFY, "attempt": 2, "status": "completed"})})
+        journal.append({"id": 910002, "step_id": repair["id"], "kind": "step_accepted", "learnings": [],
+                        "delivered": True, "summary": "accepted"})
+        journal.append({"id": 910003, "step_id": failed["id"], "kind": "verification_round", "learnings": [],
+                        "delivered": True, "summary": json.dumps({
+                            "role": VERIFY, "attempt": 3, "status": "completed"})})
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        h.statuses.clear()
+        h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
+        await h.planner.start(h.bus)
+        await h.bus.publish(MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address,
+            message_type=MessageType.TASK_RESUME, payload={"task_id": "t1"}, correlation_id="corr-1"))
+        final = await h.finished()
+        assert final.payload["status"] == "failed"
+        assert h.planner._verification_repair_required(h.planner._plan) is True
+
+    drive(claude, outcome, scenario)
+
+
+def test_missing_infra_is_unknown_and_blocks_completion_until_a_classified_round(
+    planner_claude, agent_db, monkeypatch,
+):
+    configure(agent_db, monkeypatch, verification_workflow())
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.planner._plan and any(item.key == "v1" for item in h.planner._plan.steps))
+        plan = h.planner._plan
+        failed = next(item for item in plan.steps if item.key == "v1")
+        plan.journal.append(_verification_entry(failed, status="failed"))
+        assert h.planner._verification_repair_required(plan) is False
+        assert h.planner._verification_needs_fresh(plan) is True
+        plan.journal.append(_verification_entry(failed, status="failed", infra=True, attempt=2))
+        assert h.planner._verification_needs_fresh(plan) is False
+        assert h.planner._verification_repair_required(plan) is False
+        plan.journal.append(_verification_entry(failed, status="failed", infra=False, attempt=3,
+                                                repair_after_index=failed.index))
+        assert h.planner._verification_repair_required(plan) is True
+        assert h.planner._verification_needs_fresh(plan) is False
+        reasons = []
+
+        async def fail(plan, *, reason="", **_kwargs):
+            reasons.append(reason)
+            plan.status = "failed"
+
+        # A round that never recorded a classification still blocks completion, on its own reason.
+        plan.journal[:] = [_verification_entry(failed, status="failed")]
+        h.planner._fail_plan = fail
+        await h.planner._complete_plan(plan)
+        assert any("classification" in reason for reason in reasons)
+
+    drive(planner_claude(plan(step("s1"), {**step("v1", "s1"), "role": VERIFY})), lambda envelope: None, scenario)
+
+
+def test_content_failure_records_an_explicit_infra_false(planner_claude, agent_db, monkeypatch):
+    import json
+
+    configure(agent_db, monkeypatch, verification_workflow())
+    claude = planner_claude(
+        plan(step("s1"), {**step("v1", "s1"), "role": VERIFY}),
+        decide("accept"),
+        decide("fail", reason="Stop after the failed check"),
+    )
+    h = drive(claude, lambda envelope: WORK_FAILED if envelope.payload.get("step_key") == "v1" else WORK_OK)
+    rounds = [json.loads(entry["summary"]) for entry in agent_db.store.journal["t1"]
+              if entry["kind"] == "verification_round"]
+    assert rounds and rounds[0]["infra"] is False
+    assert h.final().payload["status"] == "failed"
+
+
+def test_fail_is_refused_on_every_escalation_branch():
+    from looper.agents.acceptance_gate import Gate as EvidenceGate
+
+    evidence = EvidenceGate(False, failed=("c1",))
+    evidence_context = DecisionContext(
+        "s1", ResultKind.WORK, True, False, 0, max_retries=2, escalation_workflow=True, evidence=evidence)
+    assert Decision.FAIL not in evidence_context.allowed()
+    assert Decision.REPLAN in evidence_context.allowed()
+    repair_context = DecisionContext(
+        "v1", ResultKind.WORK, False, False, 0, max_retries=2, escalation_workflow=True,
+        verification_repair_required=True)
+    assert Decision.FAIL not in repair_context.allowed()
+    assert Decision.REPLAN in repair_context.allowed()
+    exhausted = DecisionContext(
+        "s1", ResultKind.WORK, False, False, 2, max_retries=2, escalation_workflow=True, escalate=True)
+    assert Decision.FAIL not in exhausted.allowed()
+    assert Decision.REPLAN in exhausted.allowed()
+
+
+def test_failed_review_decision_reruns_while_retries_remain(planner_claude, agent_db, monkeypatch):
+    configure(agent_db, monkeypatch, {
+        "key": "plain", "name": "Plain", "escalate_on_exhaustion": True, "max_step_retries": 2,
+        "review_all": True, "roles": []})
+    claude = planner_claude(plan(step("s1")), decide("review"), "<error>", decide("review"), decide("accept"))
+    seen = {"reviews": 0}
+
+    def outcome(envelope):
+        if envelope.message_type != MessageType.VERIFY_REQUEST:
+            return WORK_OK
+        seen["reviews"] += 1
+        return BLOCK if seen["reviews"] == 1 else REVIEW_PASS
+
+    h = drive(claude, outcome)
+    assert h.final().payload["status"] == "completed"
+    assert [item.payload["step_key"] for item in h.work_items].count("s1") == 2
+    target = next(item for item in h.planner._plan.steps if item.key == "s1")
+    assert target.retries == 1
+
+
+def test_panel_verification_and_escalation_refuse_fail_until_the_repair(
+    planner_claude, agent_db, monkeypatch,
+):
+    configure(agent_db, monkeypatch, panel_workflow(
+        escalate_on_exhaustion=True, max_step_retries=2,
+        verification={"role": VERIFY, "max_rounds": 4},
+        roles=[{"key": "dev", "kind": "work", "role_prompt": "Write the requested files."},
+               {"key": VERIFY, "kind": "work", "role_prompt": "Check the requested files."},
+               *[{"key": member, "kind": "review", "role_prompt": "Review the work."} for member in MEMBERS]]))
+    repair = step("fix", "s1", review=True)
+    verification = {**step("v2", "fix"), "role": VERIFY}
+    claude = planner_claude(
+        plan(step("s1", review=True), {**step("v1", "s1"), "role": VERIFY}),
+        decide("review"),
+        decide("accept"),
+        decide("fail", reason="Give up on the failed check"),
+        decide("replan", steps=[repair, verification], reason="Repair and then verify"),
+        decide("review"),
+        decide("accept"),
+        decide("accept"),
+    )
+
+    def outcome(envelope):
+        if envelope.message_type == MessageType.VERIFY_REQUEST:
+            return REVIEW_PASS
+        if envelope.payload.get("step_key") == "v1":
+            return WORK_FAILED
+        return WORK_OK
+
+    h = drive(claude, outcome)
+    assert h.final().payload["status"] == "completed"
+    assert any("fail is not allowed" in turn["text"] for turn in claude.turns())
+    assert [item.payload["step_key"] for item in h.work_items] == ["s1", "v1", "fix", "v2"]
+
+
+def test_resumed_decision_still_refuses_fail_while_retries_remain(planner_claude, agent_db, monkeypatch):
+    """A restarted decision on an unresolved verification failure still refuses fail while retries remain."""
+    from looper.agents.message import MessageEnvelope, TASK_ROUTER_ADDRESS
+
+    configure(agent_db, monkeypatch, verification_workflow(escalate_on_exhaustion=True, max_step_retries=2))
+    repair = step("fix", "s1", review=True)
+    verification = {**step("v2", "fix"), "role": VERIFY}
+    claude = planner_claude(
+        plan(step("s1"), {**step("v1", "s1"), "role": VERIFY}),
+        decide("fail", reason="Give up on the failed check"),
+        decide("replan", steps=[repair, verification], reason="Repair and then verify"),
+        decide("review"),
+        decide("accept"),
+        decide("accept"),
+    )
+
+    def outcome(envelope):
+        if envelope.message_type == MessageType.VERIFY_REQUEST:
+            return REVIEW_PASS
+        if envelope.payload.get("step_key") == "v1":
+            return WORK_FAILED
+        return None if not getattr(outcome, "released", False) else WORK_OK
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: len(h.held) == 1 and any(item.key == "v1" for item in h.planner._plan.steps))
+        plan = h.planner._plan
+        source = next(item for item in plan.steps if item.key == "s1")
+        failed = next(item for item in plan.steps if item.key == "v1")
+        source.status = "verified"
+        failed.status = "deciding"
+        failed.role = VERIFY
+        failed.result = dict(WORK_FAILED)
+        failed.retries = 0
+        plan.journal.append(_verification_entry(failed, status="failed", infra=False,
+                                                repair_after_index=failed.index))
+        outcome.released = True
+        await h.bus.publish(MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address,
+            message_type=MessageType.TASK_RESUME, payload={"task_id": "t1"}))
+        assert (await h.finished()).payload["status"] == "completed"
+        assert any("fail is not allowed" in turn["text"] for turn in claude.turns())
+
+    drive(claude, outcome, scenario)
+
+
+def test_exhaustion_without_a_decision_opens_the_bound_gate(planner_claude, agent_db, monkeypatch):
+    configure(agent_db, monkeypatch, {
+        "key": "plain", "name": "Plain", "escalate_on_exhaustion": True, "max_step_retries": 0, "roles": []})
+    claude = planner_claude(plan(step("s1")), "<error>")
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.final() or (h.planner._plan and h.planner._plan.waiting_gates()))
+
+    h = drive(claude, lambda envelope: WORK_FAILED, scenario)
+    assert h.final() is None
+    waiting = h.planner._plan.waiting_gates()
+    assert len(waiting) == 1
+    question = waiting[0].gate.agenda[0].question
+    assert "Failing step: s1" in question and "tests fail" in question
+    assert waiting[0].gate.purpose.value == "exhaustion"
+
+
+def test_exhaustion_prompt_does_not_offer_fail_and_binds_the_gate_question(
+    planner_claude, agent_db, monkeypatch,
+):
+    configure(agent_db, monkeypatch, {
+        "key": "plain", "name": "Plain", "escalate_on_exhaustion": True, "max_step_retries": 0, "roles": []})
+    gate = {"id": "g1", "kind": "gate", "topic": "how to proceed",
+            "agenda": [{"question": "What should we do next?"}], "depends_on": []}
+    claude = planner_claude(
+        plan(step("s1")),
+        decide("replan", steps=[gate, step("next", "g1")], reason="Ask the operator"),
+    )
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.final() or (h.planner._plan and h.planner._plan.waiting_gates()))
+
+    h = drive(claude, lambda envelope: WORK_FAILED, scenario)
+    allowed = [line for turn in claude.turns() for line in turn["text"].splitlines()
+               if line.startswith("Allowed decisions now:")]
+    assert allowed and all("fail" not in line for line in allowed)
+    question = h.planner._plan.waiting_gates()[0].gate.agenda[0].question
+    assert "What should we do next?" in question
+    assert "Failing step: s1" in question and "tests fail" in question
+
+
+def test_exhaustion_gate_update_cannot_drop_the_failing_step():
+    from looper.agents.user_gates import AgendaItem, GatePurpose, GateState, GateView
+    from looper.agents.tiers.planner_protocol import _gate_changes
+
+    question = "What should we do next? Failing step: s1. Error: tests fail"
+    view = PlanView(started={"g1": ()}, pending={}, gates={
+        "g1": GateView(GateState.OPEN, (AgendaItem("q1", question),), GatePurpose.EXHAUSTION)})
+    with pytest.raises(ProtocolError, match="bound"):
+        _gate_changes({"gates": [{"id": "g1", "action": "update", "topic": "how to proceed",
+                                  "agenda": [{"id": "q1", "question": "What should we do next?", "status": "open"}],
+                                  "note": "reworded"}]}, view)

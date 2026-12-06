@@ -373,11 +373,26 @@ def test_failed_review_at_retry_limit_still_escalates(planner_claude, agent_db, 
     from tests.test_planner_agent import REVIEW_FAIL
 
     configure(agent_db, monkeypatch, False, review_all=True, max_step_retries=0, escalate_on_exhaustion=True)
-    claude = planner_claude(plan(step("s1")), decide("review"), decide("review"), decide("fail", reason="Stop"))
-    h = drive(claude, always(WORK_OK, REVIEW_FAIL))
-    assert h.final().payload["status"] == "failed"
+    claude = planner_claude(
+        plan(step("s1")), decide("review"), decide("review"),
+        decide("replan", steps=[GATE, step("s3", "g1")], reason="Ask the operator"))
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.final() or (h.planner._plan and h.planner._plan.waiting_gates()))
+
+    h = drive(claude, always(WORK_OK, REVIEW_FAIL), scenario)
+    assert h.final() is None
+    assert h.planner._plan.waiting_gates()
     assert len(h.reviews) == 1
-    assert "review is not allowed" in claude.turns()[-1]["text"]
+    # The refused review is named on the repair turn. The exhaustion prompt is the earlier decision turn:
+    # it offers replan and does not list fail.
+    assert any("review is not allowed" in turn["text"] for turn in claude.turns())
+    assert any(
+        "Escalation required" in turn["text"] and any(
+            line.startswith("Allowed decisions now:") and "fail" not in line
+            for line in turn["text"].splitlines())
+        for turn in claude.turns())
 
 
 @pytest.mark.parametrize("rule", ["verification", "escalation"])

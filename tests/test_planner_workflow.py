@@ -42,7 +42,8 @@ def test_task_section_only_claims_the_workflow_rules_that_are_enforced() -> None
     assert "review_a" not in text
     assert "Verification role: verify_staging" in text
     assert "After 2 failed verification attempts" in text
-    assert "only fail or replan is allowed" in text
+    assert "a direct fail is refused" in text
+    assert "bound to the failing step" in text
 
 
 @pytest.mark.parametrize("explicit_role", [False, True])
@@ -76,9 +77,17 @@ def test_workflow_roles_run_even_with_project_roles_off(
 def test_workflow_retry_limit_is_used_for_the_result_decision(planner_claude: Any, agent_db: Any) -> None:
     agent_db.get_task_project.return_value = {
         **_project(), "max_step_retries": 3, "task_workflow": {**WORKFLOW, "roles": [], "work_role": None}}
+    gate = {"id": "g1", "kind": "gate", "topic": "how to proceed",
+            "agenda": [{"question": "What should we do next?"}], "depends_on": []}
     claude = planner_claude(plan(step("s1")), decide("retry", feedback="Try again"),
-                            decide("fail", reason="No retries remain"))
-    h = drive(claude, always(WORK_FAILED))
-    assert h.final().payload["status"] == "failed"
+                            decide("replan", steps=[gate, step("s3", "g1")], reason="Ask the operator"))
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.planner._plan and h.planner._plan.waiting_gates())
+
+    h = drive(claude, always(WORK_FAILED), scenario)
+    assert h.final() is None
+    assert h.planner._plan.waiting_gates()
     assert len(h.work_items) == 1
     assert "has used its 0 retries" in claude.turns()[2]["text"]

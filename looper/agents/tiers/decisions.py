@@ -185,6 +185,8 @@ def _context(context: DecisionContext) -> dict[str, Any]:
         value = getattr(context, item.name)
         if item.name == "evidence" and value is None:
             continue
+        if item.name == "exhaustion_error" and not value:
+            continue
         if isinstance(value, Gate):
             value = {"passed": value.passed, "failed": list(value.failed), "errored": list(value.errored),
                      "stale": list(value.stale), "rechecks_used": value.rechecks_used,

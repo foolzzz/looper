@@ -492,6 +492,8 @@ class DecisionContext:
     checkpoint: bool = False
     answered: bool = False
     evidence: Gate | None = None
+    # The typed error an exhaustion gate question must keep. Empty on every other turn, and omitted from snapshots.
+    exhaustion_error: str = ""
 
     @property
     def acceptable(self) -> bool:
@@ -501,17 +503,28 @@ class DecisionContext:
             return self.succeeded
         return self.succeeded and not self.review_required
 
+    def _fail_refused(self) -> bool:
+        """With escalate_on_exhaustion a direct fail is refused on every failure branch while retries remain,
+        and at exhaustion, when the turn must replan and open the gate."""
+        if not self.escalation_workflow:
+            return False
+        failed = not self.succeeded or (self.evidence is not None and not self.evidence.passed)
+        return failed and (self.retries < self.max_retries or self.escalate)
+
     def allowed(self) -> tuple[Decision, ...]:
         if self.evidence is not None and not self.evidence.passed:
             allowed = [Decision.RETRY] if self.retries < self.max_retries else []
             # A budget error means the step's whole checking budget is spent: another run would only repeat it.
             if self.evidence.errored and self.evidence.rechecks_used < 2 and not self.evidence.budget_spent:
                 allowed.append(Decision.RECHECK)
+            if self._fail_refused():
+                return (*allowed, Decision.REPLAN)
             return (*allowed, Decision.REPLAN, Decision.FAIL)
         if self.checkpoint:
             return (Decision.PROCEED, Decision.REPLAN, Decision.FAIL) if self.answered else (Decision.ADVISE,)
         if self.escalate or self.verification_repair_required:
-            return ((Decision.ADVISE,) if self.advise and not self.answered else ()) + (Decision.REPLAN, Decision.FAIL)
+            base = ((Decision.ADVISE,) if self.advise and not self.answered else ()) + (Decision.REPLAN,)
+            return base if self._fail_refused() else base + (Decision.FAIL,)
         allowed = []
         if self.acceptable:
             allowed.append(Decision.ACCEPT)
@@ -522,8 +535,8 @@ class DecisionContext:
         if self.advise and not self.answered:
             allowed.append(Decision.ADVISE)
         allowed.append(Decision.REPLAN)
-        # With escalate_on_exhaustion a failure while retries remain must be retried or replanned, not failed.
-        if not (self.escalation_workflow and not self.succeeded and self.retries < self.max_retries):
+        # With escalate_on_exhaustion a failure while retries remain, and the exhaustion turn itself, cannot fail.
+        if not self._fail_refused():
             allowed.append(Decision.FAIL)
         return tuple(allowed)
 
@@ -685,6 +698,8 @@ def parse_decision(text: str, context: DecisionContext, plan: PlanView, *, adjud
         # A checkpoint's step has not started: a replan may replace it in place, by its id.
         steps = _check_new_steps(steps, plan if context.acceptable or context.checkpoint else plan.dropping(context.step),
                                  replace_pending=True, escalate=context.escalate)
+        if context.escalate:
+            steps = bind_exhaustion_steps(steps, context.step, context.exhaustion_error)
     progress = _progress(data)
     final = FinalSummary(**_fields(data["final"], FINAL_FIELDS, "final", FINAL_FIELD_MAX_CHARS)) \
         if "final" in data else None
@@ -1088,10 +1103,14 @@ def _refusal(decision: Decision, context: DecisionContext) -> str:
                    "panel before a retry; send it to review first")
         else:
             why = f"step {context.step} has used its {context.max_retries} retries"
-    elif decision is Decision.FAIL and context.escalation_workflow and context.retries < context.max_retries:
-        why = (f"step {context.step} still has {context.max_retries - context.retries} retries: this workflow "
-               "requires exhausting them and escalating with a user gate before the task can be failed; "
-               "retry or replan now")
+    elif decision is Decision.FAIL and context._fail_refused():
+        if context.escalate or context.retries >= context.max_retries:
+            why = (f"step {context.step} has used its retries: replan and open the exhaustion gate; "
+                   "a direct fail is refused")
+        else:
+            why = (f"step {context.step} still has {context.max_retries - context.retries} retries: this workflow "
+                   "requires exhausting them and escalating with a user gate before the task can be failed; "
+                   "retry or replan now")
     elif decision is Decision.ACCEPT and context.result is ResultKind.WORK and context.succeeded:
         why = f"step {context.step} needs a passing review before it can be accepted"
     elif decision is Decision.ACCEPT and context.adjudication_findings:
@@ -1189,6 +1208,46 @@ def _check_new_steps(steps: tuple[StepSpec, ...], plan: PlanView, *, replace_pen
                     raise ProtocolError(f"step {step.id} must depend on exhaustion gate {label} until the operator decides")
     protected |= {s.id for s in steps if s.gate is not None and s.gate.purpose is not GatePurpose.DISCUSSION}
     return tuple(_require_passed_gates(s, protected) for s in steps)
+
+
+def exhaustion_binding(step: str, error: str) -> str:
+    """The suffix an exhaustion gate question keeps: the failing step and its typed error, not model prose."""
+    text = (error or "").strip() or "failed"
+    binding = f"Failing step: {step}. Error: {text}"
+    if len(binding) <= QUESTION_MAX_CHARS:
+        return binding
+    return binding[: QUESTION_MAX_CHARS - 1].rstrip() + "…"
+
+
+def _with_binding(wording: str, binding: str) -> str:
+    """Keep the model's wording as a prefix and the binding after it, clipped to the question limit."""
+    if binding in wording:
+        return wording[:QUESTION_MAX_CHARS]
+    prefix = wording.strip()
+    if not prefix:
+        return binding
+    room = QUESTION_MAX_CHARS - len(binding) - 1
+    if room <= 0:
+        return binding
+    if len(prefix) > room:
+        prefix = prefix[:room].rstrip()
+    if not prefix:
+        return binding
+    return f"{prefix} {binding}"
+
+
+def bind_exhaustion_steps(steps: tuple[StepSpec, ...], step_label: str, error: str) -> tuple[StepSpec, ...]:
+    """Rewrite each exhaustion gate's first question so it keeps the failing step and the typed error."""
+    binding = exhaustion_binding(step_label, error)
+    bound = []
+    for spec in steps:
+        if spec.gate is None or spec.gate.purpose is not GatePurpose.EXHAUSTION or not spec.gate.agenda:
+            bound.append(spec)
+            continue
+        first, *rest = spec.gate.agenda
+        agenda = (replace(first, question=_with_binding(first.question, binding)), *rest)
+        bound.append(replace(spec, gate=replace(spec.gate, agenda=agenda)))
+    return tuple(bound)
 
 
 def _require_new_gate(steps: tuple[StepSpec, ...], plan: PlanView,
@@ -1681,10 +1740,16 @@ def _gate_changes(data: Mapping[str, Any], plan: PlanView) -> tuple[GateChange, 
         if not {"topic", "agenda", "findings"} & set(item):
             raise ProtocolError(f"{where}: update needs at least one of topic, agenda and findings")
         note = _limited_text(item, "note", NOTE_MAX_CHARS, where, required=gate.state.waiting)
+        agenda = _agenda(item["agenda"], gate.agenda, f"{where}.agenda") if "agenda" in item else None
+        if gate.purpose is GatePurpose.EXHAUSTION and agenda is not None:
+            pieces = [entry.question[entry.question.find("Failing step:"):]
+                      for entry in gate.agenda if "Failing step:" in entry.question]
+            if pieces and not any(piece and any(piece in updated.question for updated in agenda) for piece in pieces):
+                raise ProtocolError(f"{where}: the exhaustion gate question stays bound to the failing step and its error")
         changes.append(GateChange(
             label, action,
             topic=_limited_text(item, "topic", TOPIC_MAX_CHARS, where, required=True) if "topic" in item else None,
-            agenda=_agenda(item["agenda"], gate.agenda, f"{where}.agenda") if "agenda" in item else None,
+            agenda=agenda,
             findings=_limited_text(item, "findings", FINDINGS_MAX_CHARS, where) if "findings" in item else None,
             note=note))
     return tuple(changes)

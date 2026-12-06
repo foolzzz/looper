@@ -255,10 +255,10 @@ def _workflow_lines(workflow: Mapping[str, Any] | None, checks: bool = False) ->
         lines.append(f"- Task spending cap: USD {workflow['budget_usd']}.")
     if workflow.get("escalate_on_exhaustion"):
         lines.append("- User gates are enabled. While a step still has retries you cannot fail the task: retry or "
-                     "replan instead. When retries are exhausted and a result cannot be accepted, only fail or "
-                     "replan is allowed; a replan must add a new user gate and every other new step must depend "
-                     "on it. The gate's topic and agenda questions must name the failed step and quote its last "
-                     "typed error; do not ask for anything the task context does not mention.")
+                     "replan instead. When retries are exhausted and a result cannot be accepted, replan and open "
+                     "a user gate; a direct fail is refused. A replan must add a new user gate and every other new "
+                     "step must depend on it. You word the gate question; it stays bound to the failing step and "
+                     "its typed error. Do not ask for anything the task context does not mention.")
     if panel := workflow.get("review_panel"):
         lines.append("- Review panel: every attempt of a reviewed step, including every retry, must be reviewed "
                      "by the panel again before it can be accepted; a verdict only counts for the attempt it "
