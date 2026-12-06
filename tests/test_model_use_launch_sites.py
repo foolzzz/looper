@@ -144,8 +144,10 @@ _ATTR_BINDINGS = {
     (("pkg", "looper.agents"), "agent_settings"): ("mod", "looper.agents.agent_settings"),
     (("mod", "looper.agents.agent_settings"), "Launch"): ("launch", "looper.agents.agent_settings"),
     (("mod", "looper.agents.agent_settings"), "AgentType"): ("agent_type", "looper.agents.agent_settings"),
+    (("importlib", "importlib"), "import_module"): ("import_module", "importlib"),
 }
 _FROM_BINDINGS = {
+    ("looper", "agents"): ("pkg", "looper.agents"),
     ("looper.agents.agent_settings", "Launch"): ("launch", "looper.agents.agent_settings"),
     ("looper.agents.agent_settings", "AgentType"): ("agent_type", "looper.agents.agent_settings"),
     ("looper.agents", "agent_settings"): ("mod", "looper.agents.agent_settings"),
@@ -160,21 +162,10 @@ Env = dict[str, set[Binding]]
 @dataclass
 class _Scope:
     is_class: bool
-    is_func: bool
-    current: Env
-    deferred: Env
-
-
-def _clone_env(env: Env) -> Env:
-    return {name: set(bindings) for name, bindings in env.items()}
-
-
-def _merge_envs(*envs: Env) -> Env:
-    merged: Env = {}
-    for env in envs:
-        for name, bindings in env.items():
-            merged.setdefault(name, set()).update(bindings)
-    return merged
+    is_comp: bool
+    env: Env
+    globals: set[str]
+    nonlocals: set[str]
 
 
 def _target_names(node: ast.AST) -> Iterator[str]:
@@ -187,36 +178,68 @@ def _target_names(node: ast.AST) -> Iterator[str]:
         yield from _target_names(node.value)
 
 
-def _param_env(args: ast.arguments) -> Env:
-    params = [a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
-    for extra in (args.vararg, args.kwarg):
-        if extra is not None:
-            params.append(extra.arg)
-    return {name: {("other", "")} for name in params}
+def _pattern_names(pattern: ast.pattern) -> Iterator[str]:
+    if isinstance(pattern, ast.MatchAs):
+        if pattern.pattern is not None:
+            yield from _pattern_names(pattern.pattern)
+        if pattern.name is not None:
+            yield pattern.name
+    elif isinstance(pattern, ast.MatchStar):
+        if pattern.name is not None:
+            yield pattern.name
+    elif isinstance(pattern, ast.MatchOr):
+        for sub in pattern.patterns:
+            yield from _pattern_names(sub)
+    elif isinstance(pattern, ast.MatchSequence):
+        for sub in pattern.patterns:
+            yield from _pattern_names(sub)
+    elif isinstance(pattern, ast.MatchMapping):
+        for sub in pattern.patterns:
+            yield from _pattern_names(sub)
+        if pattern.rest is not None:
+            yield pattern.rest
+    elif isinstance(pattern, ast.MatchClass):
+        for sub in (*pattern.patterns, *pattern.kwd_patterns):
+            yield from _pattern_names(sub)
 
 
-def _iter_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
-    """Yield statements that execute directly in one lexical scope, without descending into nested defs/classes."""
-    for stmt in stmts:
-        yield stmt
-        if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-            yield from _iter_scope_stmts(stmt.body)
-            yield from _iter_scope_stmts(stmt.orelse)
-        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            yield from _iter_scope_stmts(stmt.body)
-        elif isinstance(stmt, (ast.Try, ast.TryStar)):
-            yield from _iter_scope_stmts(stmt.body)
-            for handler in stmt.handlers:
-                yield from _iter_scope_stmts(handler.body)
-            yield from _iter_scope_stmts(stmt.orelse)
-            yield from _iter_scope_stmts(stmt.finalbody)
-        elif isinstance(stmt, ast.Match):
-            for case in stmt.cases:
-                yield from _iter_scope_stmts(case.body)
+def _iter_scope_binding_nodes(roots: Sequence[ast.AST]) -> Iterator[ast.AST]:
+    """Yield statements, exception handlers, and NamedExpr nodes in one lexical scope."""
+    stack: list[ast.AST] = list(reversed(roots))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield node
+            header: list[ast.AST] = [*node.decorator_list, *node.args.defaults]
+            header.extend(default for default in node.args.kw_defaults if default is not None)
+            if node.returns is not None:
+                header.append(node.returns)
+            for arg in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+                *(a for a in (node.args.vararg, node.args.kwarg) if a is not None),
+            ):
+                if arg.annotation is not None:
+                    header.append(arg.annotation)
+            stack.extend(reversed(header))
+            continue
+        if isinstance(node, ast.ClassDef):
+            yield node
+            header = [*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords)]
+            stack.extend(reversed(header))
+            continue
+        if isinstance(node, ast.Lambda):
+            header = [*node.args.defaults, *(default for default in node.args.kw_defaults if default is not None)]
+            stack.extend(reversed(header))
+            continue
+        if isinstance(node, (ast.stmt, ast.NamedExpr, ast.ExceptHandler)):
+            yield node
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 class _SiteScanner(ast.NodeVisitor):
-    """AST visitor collecting Launch(...) calls, runtime command refs, and direct LLM SDK imports."""
+    """AST visitor using whole-scope may-alias resolution for Launch, command, and SDK sites."""
 
     def __init__(self, rel_path: str) -> None:
         parts = Path(rel_path).parts
@@ -229,7 +252,7 @@ class _SiteScanner(ast.NodeVisitor):
             root_env["Launch"] = {("launch", "looper.agents.agent_settings")}
             root_env["AgentType"] = {("agent_type", "looper.agents.agent_settings")}
         self._scopes: list[_Scope] = [
-            _Scope(is_class=False, is_func=False, current=root_env, deferred=_clone_env(root_env))
+            _Scope(is_class=False, is_comp=False, env=root_env, globals=set(), nonlocals=set())
         ]
         self._functions: list[str] = []
         self._counts: dict[tuple[str, str, str], int] = {}
@@ -243,93 +266,256 @@ class _SiteScanner(ast.NodeVisitor):
         self._counts[(kind, qual, target)] = index + 1
         self.sites.append(Site(kind, self._rel_path, qual, index, target, role_kind, static_roles))
 
-    @staticmethod
-    def _set_binding(env: Env, name: str, bindings: set[Binding], *, accumulate: bool) -> None:
-        if accumulate:
-            env.setdefault(name, set()).update(bindings)
-        else:
-            env[name] = set(bindings)
+    def _nonlocal_env(self, name: str, *, from_index: int) -> Env:
+        for i in range(from_index - 1, 0, -1):
+            scope = self._scopes[i]
+            if scope.is_class or scope.is_comp:
+                continue
+            if name in scope.env:
+                return scope.env
+        for i in range(from_index - 1, 0, -1):
+            scope = self._scopes[i]
+            if not scope.is_class and not scope.is_comp:
+                return scope.env
+        return self._scopes[from_index].env
 
-    def _bind_stmt(self, stmt: ast.stmt, *, env: Env, accumulate: bool, use_deferred: bool) -> None:
-        if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
+    def _add_binding(self, name: str, bindings: set[Binding], *, named_expr: bool = False) -> bool:
+        scope_index = len(self._scopes) - 1
+        if named_expr:
+            for i in range(len(self._scopes) - 1, -1, -1):
+                if not self._scopes[i].is_comp:
+                    scope_index = i
+                    break
+        target_scope = self._scopes[scope_index]
+        if name in target_scope.globals:
+            env = self._scopes[0].env
+        elif name in target_scope.nonlocals:
+            env = self._nonlocal_env(name, from_index=scope_index)
+        else:
+            env = target_scope.env
+        existing = env.setdefault(name, set())
+        before = len(existing)
+        existing.update(bindings)
+        return len(existing) != before
+
+    def _seq_element_bindings(self, node: ast.AST) -> set[Binding]:
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            bindings: set[Binding] = set()
+            for elt in node.elts:
+                inner = elt.value if isinstance(elt, ast.Starred) else elt
+                bindings.update(self._expr_bindings(inner))
+                if isinstance(inner, (ast.Tuple, ast.List, ast.Set)):
+                    bindings.update(self._seq_element_bindings(inner))
+            return bindings
+        return set()
+
+    def _bind_assign_target(self, target: ast.AST, value: ast.AST) -> bool:
+        if isinstance(target, ast.Name):
+            rhs = self._expr_bindings(value) or {("other", "")}
+            return self._add_binding(target.id, rhs)
+        if (
+            isinstance(target, (ast.Tuple, ast.List))
+            and isinstance(value, (ast.Tuple, ast.List))
+            and len(target.elts) == len(value.elts)
+            and not any(isinstance(elt, ast.Starred) for elt in (*target.elts, *value.elts))
+        ):
+            changed = False
+            for sub_target, sub_value in zip(target.elts, value.elts):
+                if self._bind_assign_target(sub_target, sub_value):
+                    changed = True
+            return changed
+        rhs = (
+            self._seq_element_bindings(value)
+            if isinstance(target, (ast.Tuple, ast.List, ast.Starred))
+            else set()
+        ) or {("other", "")}
+        changed = False
+        for name in _target_names(target):
+            if self._add_binding(name, rhs):
+                changed = True
+        return changed
+
+    def _bind_match_pattern(self, pattern: ast.pattern, subject: ast.AST | None) -> bool:
+        changed = False
+        if isinstance(pattern, ast.MatchAs):
+            if pattern.pattern is not None and self._bind_match_pattern(pattern.pattern, subject):
+                changed = True
+            if pattern.name is not None:
+                rhs = (self._expr_bindings(subject) if subject is not None else set()) or {("other", "")}
+                if self._add_binding(pattern.name, rhs):
+                    changed = True
+            return changed
+        if isinstance(pattern, ast.MatchOr):
+            for sub in pattern.patterns:
+                if self._bind_match_pattern(sub, subject):
+                    changed = True
+            return changed
+        if isinstance(pattern, ast.MatchSequence):
+            if (
+                subject is not None
+                and isinstance(subject, (ast.Tuple, ast.List))
+                and len(pattern.patterns) == len(subject.elts)
+                and not any(isinstance(p, ast.MatchStar) for p in pattern.patterns)
+                and not any(isinstance(e, ast.Starred) for e in subject.elts)
+            ):
+                for sub_pat, sub_val in zip(pattern.patterns, subject.elts):
+                    if self._bind_match_pattern(sub_pat, sub_val):
+                        changed = True
+                return changed
+            fallback = (self._seq_element_bindings(subject) if subject is not None else set()) or {("other", "")}
+            for name in _pattern_names(pattern):
+                if self._add_binding(name, fallback):
+                    changed = True
+            return changed
+        for name in _pattern_names(pattern):
+            if self._add_binding(name, {("other", "")}):
+                changed = True
+        return changed
+
+    def _bind_node(self, node: ast.AST) -> bool:
+        changed = False
+        if isinstance(node, ast.Import):
+            for alias in node.names:
                 top = alias.name.split(".", 1)[0]
                 bound = alias.asname or top
                 if alias.name == "looper.agents.agent_settings" and alias.asname:
                     binding = ("mod", "looper.agents.agent_settings")
                 elif alias.name == "looper.agents" and alias.asname:
                     binding = ("pkg", "looper.agents")
-                elif top == "looper" and not alias.asname:
-                    bound, binding = "looper", ("pkg", "looper")
-                elif alias.name == "importlib":
+                elif alias.name == "looper" or (top == "looper" and not alias.asname):
+                    bound = alias.asname or "looper"
+                    binding = ("pkg", "looper")
+                elif alias.name == "importlib" or (top == "importlib" and not alias.asname):
+                    bound = alias.asname or "importlib"
                     binding = ("importlib", "importlib")
                 else:
                     binding = ("other", "")
-                self._set_binding(env, bound, {binding}, accumulate=accumulate)
-        elif isinstance(stmt, ast.ImportFrom):
-            module = self._resolve_module(stmt.module, stmt.level or 0)
+                if self._add_binding(bound, {binding}):
+                    changed = True
+        elif isinstance(node, ast.ImportFrom):
+            module = self._resolve_module(node.module, node.level or 0)
             if module is None:
-                return
-            for alias in stmt.names:
+                return False
+            for alias in node.names:
                 if alias.name == "*":
                     if module == "looper.agents.agent_settings":
                         for exported in ("Launch", "AgentType"):
-                            self._set_binding(
-                                env,
-                                exported,
-                                {_FROM_BINDINGS[("looper.agents.agent_settings", exported)]},
-                                accumulate=accumulate,
-                            )
+                            if self._add_binding(
+                                exported, {_FROM_BINDINGS[("looper.agents.agent_settings", exported)]}
+                            ):
+                                changed = True
                     continue
                 binding = _FROM_BINDINGS.get((module, alias.name), ("other", ""))
-                self._set_binding(env, alias.asname or alias.name, {binding}, accumulate=accumulate)
-        elif isinstance(stmt, ast.Assign):
-            rhs = self._expr_bindings(stmt.value, use_deferred=use_deferred) or {("other", "")}
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    self._set_binding(env, target.id, rhs, accumulate=accumulate)
-        elif isinstance(stmt, ast.AnnAssign):
-            if isinstance(stmt.target, ast.Name) and stmt.value is not None:
-                rhs = self._expr_bindings(stmt.value, use_deferred=use_deferred) or {("other", "")}
-                self._set_binding(env, stmt.target.id, rhs, accumulate=accumulate)
-        elif isinstance(stmt, ast.ClassDef):
-            if not (self._is_agent_settings and stmt.name in ("Launch", "AgentType")):
-                self._set_binding(env, stmt.name, {("other", "")}, accumulate=accumulate)
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            self._set_binding(env, stmt.name, {("other", "")}, accumulate=accumulate)
+                if self._add_binding(alias.asname or alias.name, {binding}):
+                    changed = True
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if self._bind_assign_target(target, node.value):
+                    changed = True
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is not None and self._bind_assign_target(node.target, node.value):
+                changed = True
+        elif isinstance(node, ast.NamedExpr):
+            rhs = self._expr_bindings(node.value) or {("other", "")}
+            if self._add_binding(node.target.id, rhs, named_expr=True):
+                changed = True
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            rhs = self._seq_element_bindings(node.iter) or {("other", "")}
+            for name in _target_names(node.target):
+                if self._add_binding(name, rhs):
+                    changed = True
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    for name in _target_names(item.optional_vars):
+                        if self._add_binding(name, {("other", "")}):
+                            changed = True
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name and self._add_binding(node.name, {("other", "")}):
+                changed = True
+        elif isinstance(node, ast.Match):
+            for case in node.cases:
+                if self._bind_match_pattern(case.pattern, node.subject):
+                    changed = True
+        elif isinstance(node, ast.ClassDef):
+            if not (self._is_agent_settings and node.name in ("Launch", "AgentType")):
+                if self._add_binding(node.name, {("other", "")}):
+                    changed = True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if self._add_binding(node.name, {("other", "")}):
+                changed = True
+        return changed
 
-    def _collect_deferred_bindings(self, stmts: Sequence[ast.stmt]) -> None:
-        """Collect whole-scope bindings visible to deferred nested function bodies."""
-        flat = list(_iter_scope_stmts(stmts))
-        deferred = self._scopes[-1].deferred
-        for _ in range(len(flat) + 1):
-            before = _clone_env(deferred)
-            for stmt in flat:
-                self._bind_stmt(stmt, env=deferred, accumulate=True, use_deferred=True)
-            if deferred == before:
+    def _collect_scope_bindings(self, roots: Sequence[ast.AST]) -> None:
+        """Compute the may-alias binding fixpoint for the current lexical scope."""
+        nodes = list(_iter_scope_binding_nodes(roots))
+        scope = self._scopes[-1]
+        for node in nodes:
+            if isinstance(node, ast.Global):
+                scope.globals.update(node.names)
+            elif isinstance(node, ast.Nonlocal):
+                scope.nonlocals.update(node.names)
+        while True:
+            changed = False
+            for node in nodes:
+                if self._bind_node(node):
+                    changed = True
+            if not changed:
                 break
 
-    def _lookup(self, name: str, *, use_deferred: bool = False) -> set[Binding]:
-        crossed_func = use_deferred
+    def _param_env(self, args: ast.arguments) -> Env:
+        env: Env = {}
+        pos_args = [*args.posonlyargs, *args.args]
+        default_offset = len(pos_args) - len(args.defaults)
+        for idx, arg in enumerate(pos_args):
+            bindings: set[Binding] = {("other", "")}
+            if idx >= default_offset:
+                bindings.update(self._expr_bindings(args.defaults[idx - default_offset]))
+            env[arg.arg] = bindings
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+            bindings = {("other", "")}
+            if default is not None:
+                bindings.update(self._expr_bindings(default))
+            env[arg.arg] = bindings
+        for extra in (args.vararg, args.kwarg):
+            if extra is not None:
+                env[extra.arg] = {("other", "")}
+        return env
+
+    def _lookup(self, name: str) -> set[Binding]:
+        result: set[Binding] = set()
         for i in range(len(self._scopes) - 1, -1, -1):
             scope = self._scopes[i]
             is_innermost = i == len(self._scopes) - 1
             if not is_innermost and scope.is_class:
                 continue
-            env = scope.deferred if crossed_func else scope.current
-            if name in env:
-                return env[name]
-            if scope.is_func:
-                crossed_func = True
-        return set()
+            if name in scope.globals:
+                return result | self._scopes[0].env.get(name, set())
+            if name in scope.nonlocals:
+                continue
+            if name in scope.env:
+                if scope.is_class:
+                    # Class bodies use LOAD_NAME: conditional or later class bindings can
+                    # still fall back to enclosing/module scope, so union both under may-alias.
+                    result.update(scope.env[name])
+                    continue
+                return result | scope.env[name]
+        return result
 
-    def _expr_bindings(self, node: ast.AST, *, use_deferred: bool = False) -> set[Binding]:
+    def _expr_bindings(self, node: ast.AST) -> set[Binding]:
         if isinstance(node, ast.Name):
-            return set(self._lookup(node.id, use_deferred=use_deferred))
+            return set(self._lookup(node.id))
         if isinstance(node, ast.NamedExpr):
-            return self._expr_bindings(node.value, use_deferred=use_deferred)
+            return self._expr_bindings(node.value)
+        if isinstance(node, ast.IfExp):
+            return self._expr_bindings(node.body) | self._expr_bindings(node.orelse)
+        if isinstance(node, ast.BoolOp):
+            bindings: set[Binding] = set()
+            for value in node.values:
+                bindings.update(self._expr_bindings(value))
+            return bindings
         if isinstance(node, ast.Attribute):
-            bases = self._expr_bindings(node.value, use_deferred=use_deferred)
+            bases = self._expr_bindings(node.value)
             return {
                 resolved
                 for base in bases
@@ -343,7 +529,7 @@ class _SiteScanner(ast.NodeVisitor):
             and isinstance(node.args[1], ast.Constant)
             and isinstance(node.args[1].value, str)
         ):
-            bases = self._expr_bindings(node.args[0], use_deferred=use_deferred)
+            bases = self._expr_bindings(node.args[0])
             return {
                 resolved
                 for base in bases
@@ -386,12 +572,8 @@ class _SiteScanner(ast.NodeVisitor):
         for stmt in stmts:
             self.visit(stmt)
 
-    def _visit_non_name_target(self, target: ast.AST) -> None:
-        if not isinstance(target, ast.Name):
-            self.visit(target)
-
     def visit_Module(self, node: ast.Module) -> None:
-        self._collect_deferred_bindings(node.body)
+        self._collect_scope_bindings(node.body)
         self._visit_block(node.body)
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -399,7 +581,6 @@ class _SiteScanner(ast.NodeVisitor):
             top = alias.name.split(".", 1)[0]
             if top in DIRECT_SDK_PACKAGES:
                 self._record("sdk", top)
-        self._bind_stmt(node, env=self._scopes[-1].current, accumulate=False, use_deferred=False)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         module = self._resolve_module(node.module, node.level or 0)
@@ -407,109 +588,6 @@ class _SiteScanner(ast.NodeVisitor):
             top = module.split(".", 1)[0]
             if (node.level or 0) == 0 and top in DIRECT_SDK_PACKAGES:
                 self._record("sdk", top)
-        self._bind_stmt(node, env=self._scopes[-1].current, accumulate=False, use_deferred=False)
-
-    def visit_Assign(self, node: ast.Assign) -> None:
-        self.visit(node.value)
-        for target in node.targets:
-            self._visit_non_name_target(target)
-        self._bind_stmt(node, env=self._scopes[-1].current, accumulate=False, use_deferred=False)
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        if node.annotation is not None:
-            self.visit(node.annotation)
-        if node.value is not None:
-            self.visit(node.value)
-        self._visit_non_name_target(node.target)
-        self._bind_stmt(node, env=self._scopes[-1].current, accumulate=False, use_deferred=False)
-
-    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
-        self.visit(node.value)
-        rhs = self._expr_bindings(node.value) or {("other", "")}
-        self._scopes[-1].current[node.target.id] = rhs
-
-    def visit_If(self, node: ast.If) -> None:
-        self.visit(node.test)
-        pre_env = _clone_env(self._scopes[-1].current)
-        self._visit_block(node.body)
-        body_env = self._scopes[-1].current
-        self._scopes[-1].current = _clone_env(pre_env)
-        self._visit_block(node.orelse)
-        else_env = self._scopes[-1].current
-        self._scopes[-1].current = _merge_envs(body_env, else_env)
-
-    def _visit_for(self, node: ast.For | ast.AsyncFor) -> None:
-        self.visit(node.iter)
-        pre_env = _clone_env(self._scopes[-1].current)
-        self._visit_non_name_target(node.target)
-        body_env = _clone_env(pre_env)
-        for name in _target_names(node.target):
-            body_env[name] = {("other", "")}
-        self._scopes[-1].current = body_env
-        self._visit_block(node.body)
-        after_body = self._scopes[-1].current
-        self._scopes[-1].current = _merge_envs(pre_env, after_body)
-        self._visit_block(node.orelse)
-        self._scopes[-1].current = _merge_envs(pre_env, after_body, self._scopes[-1].current)
-
-    visit_For = _visit_for
-    visit_AsyncFor = _visit_for
-
-    def visit_While(self, node: ast.While) -> None:
-        self.visit(node.test)
-        pre_env = _clone_env(self._scopes[-1].current)
-        self._visit_block(node.body)
-        after_body = self._scopes[-1].current
-        self._scopes[-1].current = _merge_envs(pre_env, after_body)
-        self._visit_block(node.orelse)
-        self._scopes[-1].current = _merge_envs(pre_env, after_body, self._scopes[-1].current)
-
-    def _visit_with(self, node: ast.With | ast.AsyncWith) -> None:
-        for item in node.items:
-            self.visit(item.context_expr)
-            if item.optional_vars is not None:
-                self._visit_non_name_target(item.optional_vars)
-                for name in _target_names(item.optional_vars):
-                    self._scopes[-1].current[name] = {("other", "")}
-        self._visit_block(node.body)
-
-    visit_With = _visit_with
-    visit_AsyncWith = _visit_with
-
-    def _visit_try(self, node: ast.Try | ast.TryStar) -> None:
-        pre_env = _clone_env(self._scopes[-1].current)
-        self._visit_block(node.body)
-        body_env = self._scopes[-1].current
-        handler_in = _merge_envs(pre_env, body_env)
-        branch_outs: list[Env] = []
-        for handler in node.handlers:
-            self._scopes[-1].current = _clone_env(handler_in)
-            if handler.type is not None:
-                self.visit(handler.type)
-            if handler.name:
-                self._scopes[-1].current[handler.name] = {("other", "")}
-            self._visit_block(handler.body)
-            branch_outs.append(self._scopes[-1].current)
-        self._scopes[-1].current = _clone_env(body_env)
-        self._visit_block(node.orelse)
-        branch_outs.append(self._scopes[-1].current)
-        self._scopes[-1].current = _merge_envs(*branch_outs)
-        self._visit_block(node.finalbody)
-
-    visit_Try = _visit_try
-    visit_TryStar = _visit_try
-
-    def visit_Match(self, node: ast.Match) -> None:
-        self.visit(node.subject)
-        pre_env = _clone_env(self._scopes[-1].current)
-        branch_outs = [pre_env]
-        for case in node.cases:
-            self._scopes[-1].current = _clone_env(pre_env)
-            if case.guard is not None:
-                self.visit(case.guard)
-            self._visit_block(case.body)
-            branch_outs.append(self._scopes[-1].current)
-        self._scopes[-1].current = _merge_envs(*branch_outs)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for expr in (*node.decorator_list, *node.bases):
@@ -517,20 +595,29 @@ class _SiteScanner(ast.NodeVisitor):
         for kw in node.keywords:
             self.visit(kw.value)
         self._functions.append(node.name)
-        self._scopes.append(_Scope(is_class=True, is_func=False, current={}, deferred={}))
+        self._scopes.append(_Scope(is_class=True, is_comp=False, env={}, globals=set(), nonlocals=set()))
+        self._collect_scope_bindings(node.body)
         self._visit_block(node.body)
         self._scopes.pop()
         self._functions.pop()
-        self._bind_stmt(node, env=self._scopes[-1].current, accumulate=False, use_deferred=False)
 
     def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for expr in (*node.args.defaults, *node.args.kw_defaults, *node.decorator_list):
             if expr is not None:
                 self.visit(expr)
-        self._bind_stmt(node, env=self._scopes[-1].current, accumulate=False, use_deferred=False)
-        params = _param_env(node.args)
-        self._scopes.append(_Scope(is_class=False, is_func=True, current=params, deferred=_clone_env(params)))
-        self._collect_deferred_bindings(node.body)
+        if node.returns is not None:
+            self.visit(node.returns)
+        for arg in (
+            *node.args.posonlyargs,
+            *node.args.args,
+            *node.args.kwonlyargs,
+            *(a for a in (node.args.vararg, node.args.kwarg) if a is not None),
+        ):
+            if arg.annotation is not None:
+                self.visit(arg.annotation)
+        params = self._param_env(node.args)
+        self._scopes.append(_Scope(is_class=False, is_comp=False, env=params, globals=set(), nonlocals=set()))
+        self._collect_scope_bindings(node.body)
         self._functions.append(node.name)
         self._visit_block(node.body)
         self._functions.pop()
@@ -543,10 +630,53 @@ class _SiteScanner(ast.NodeVisitor):
         for expr in (*node.args.defaults, *node.args.kw_defaults):
             if expr is not None:
                 self.visit(expr)
-        params = _param_env(node.args)
-        self._scopes.append(_Scope(is_class=False, is_func=True, current=params, deferred=_clone_env(params)))
+        params = self._param_env(node.args)
+        self._scopes.append(_Scope(is_class=False, is_comp=False, env=params, globals=set(), nonlocals=set()))
+        self._collect_scope_bindings([node.body])
         self.visit(node.body)
         self._scopes.pop()
+
+    def _visit_comp(
+        self, generators: Sequence[ast.comprehension], body_exprs: Sequence[ast.AST]
+    ) -> None:
+        if not generators:
+            return
+        self.visit(generators[0].iter)
+        comp_env: Env = {}
+        first_rhs = self._seq_element_bindings(generators[0].iter) or {("other", "")}
+        for name in _target_names(generators[0].target):
+            comp_env.setdefault(name, set()).update(first_rhs)
+        self._scopes.append(_Scope(is_class=False, is_comp=True, env=comp_env, globals=set(), nonlocals=set()))
+        for gen in generators[1:]:
+            rhs = self._seq_element_bindings(gen.iter) or {("other", "")}
+            for name in _target_names(gen.target):
+                comp_env.setdefault(name, set()).update(rhs)
+        comp_roots: list[ast.AST] = [*body_exprs]
+        for idx, gen in enumerate(generators):
+            if idx > 0:
+                comp_roots.append(gen.iter)
+            comp_roots.extend(gen.ifs)
+        self._collect_scope_bindings(comp_roots)
+        for idx, gen in enumerate(generators):
+            if idx > 0:
+                self.visit(gen.iter)
+            for cond in gen.ifs:
+                self.visit(cond)
+        for expr in body_exprs:
+            self.visit(expr)
+        self._scopes.pop()
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comp(node.generators, [node.elt])
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comp(node.generators, [node.elt])
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comp(node.generators, [node.elt])
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comp(node.generators, [node.key, node.value])
 
     def visit_Call(self, node: ast.Call) -> None:
         if ("launch", "looper.agents.agent_settings") in self._expr_bindings(node.func):
@@ -559,7 +689,7 @@ class _SiteScanner(ast.NodeVisitor):
             node.args
             and isinstance(node.args[0], ast.Constant)
             and isinstance(node.args[0].value, str)
-            and self._is_import_module(node.func)
+            and ("import_module", "importlib") in self._expr_bindings(node.func)
         ):
             top = node.args[0].value.split(".", 1)[0]
             if top in DIRECT_SDK_PACKAGES:
@@ -575,15 +705,6 @@ class _SiteScanner(ast.NodeVisitor):
         ):
             self._record("command", node.args[1].value)
         self.generic_visit(node)
-
-    def _is_import_module(self, func: ast.AST) -> bool:
-        if isinstance(func, ast.Name):
-            return ("import_module", "importlib") in self._lookup(func.id)
-        return (
-            isinstance(func, ast.Attribute)
-            and func.attr == "import_module"
-            and ("importlib", "importlib") in self._expr_bindings(func.value)
-        )
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if not self._is_runtimes and node.attr in COMMAND_METHODS:
@@ -707,12 +828,7 @@ def test_positive_control_registered_launch_and_decoys_pass(tmp_path: Path) -> N
         "    launch = Launch(s, role=AgentType.WORKER)\n"
         "    return launch.runtime.run_command('bin', launch=launch)\n"
         "def shadowed(Launch):\n"
-        "    return Launch()\n"
-        "def rebound_after_unrelated_call(s):\n"
-        "    alias = object\n"
-        "    alias()\n"
-        "    alias = Launch\n"
-        "    return alias\n",
+        "    return Launch()\n",
     )
     assert [(s.kind, s.function, s.target, s.role_kind, s.static_roles) for s in sites] == [
         ("launch", "run_worker", "Launch", "static", ("WORKER",)),
@@ -726,6 +842,27 @@ def test_positive_control_registered_launch_and_decoys_pass(tmp_path: Path) -> N
         },
         exemptions={},
     ) == []
+
+
+def test_positive_control_scope_never_bound_to_launch_is_not_flagged(tmp_path: Path) -> None:
+    sites = _scan_snippet(
+        tmp_path,
+        "clean_scope.py",
+        "from looper.agents import agent_settings as cfg\n"
+        "alias = cfg.Launch\n"
+        "plain = object\n"
+        "def local_only(flag):\n"
+        "    alias = object\n"
+        "    if flag:\n"
+        "        alias = dict\n"
+        "    return alias()\n"
+        "class Isolated:\n"
+        "    plain = cfg.Launch\n"
+        "    def method(self):\n"
+        "        return plain()\n",
+    )
+    assert sites == []
+    assert check_sites(sites, mapped={}, exemptions={}) == []
 
 
 @pytest.mark.parametrize(
@@ -742,6 +879,7 @@ def test_positive_control_registered_launch_and_decoys_pass(tmp_path: Path) -> N
         "from looper.agents import agent_settings as cfg\ndef f(s):\n    alias = cfg.Launch\n    alias(s)\n    alias = cfg\n",
         "def f(s):\n    return ctor(s)\nfrom looper.agents import agent_settings as cfg\nctor = cfg.Launch\nctor = cfg\n",
         "from looper.agents import agent_settings as cfg\ndef f(s, flag):\n    if flag:\n        alias = cfg.Launch\n    else:\n        alias = cfg\n    return alias(s)\n",
+        "from looper.agents import agent_settings as cfg\ndef f(s):\n    alias = object\n    alias(s)\n    alias = cfg.Launch\n",
     ],
     ids=[
         "direct",
@@ -755,12 +893,96 @@ def test_positive_control_registered_launch_and_decoys_pass(tmp_path: Path) -> N
         "rebound-after-call",
         "late-module-rebound-then-overwritten",
         "branch-rebound",
+        "bound-after-call",
     ],
 )
 def test_negative_control_unregistered_launch_forms_fail(tmp_path: Path, source: str) -> None:
     sites = _scan_snippet(tmp_path, "rogue.py", source)
     assert [(v.code, v.key) for v in check_sites(sites, mapped={}, exemptions={})] == [
         ("unregistered_launch", ("launch", "looper/agents/rogue.py", "f", 0, "Launch")),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_function"),
+    [
+        (
+            "from looper.agents import agent_settings as cfg\n"
+            "alias = cfg.Launch\n"
+            "class C:\n"
+            "    if flag:\n"
+            "        alias = cfg\n"
+            "    alias(s)\n",
+            "C",
+        ),
+        (
+            "from looper.agents import agent_settings as cfg\n"
+            "def f(s):\n"
+            "    alias = object\n"
+            "    for _ in range(2):\n"
+            "        alias(s)\n"
+            "        alias = cfg.Launch\n",
+            "f",
+        ),
+        (
+            "from looper.agents import agent_settings as cfg\n"
+            "def f(s, cond):\n"
+            "    alias = object\n"
+            "    while cond():\n"
+            "        alias(s)\n"
+            "        alias = cfg.Launch\n",
+            "f",
+        ),
+        (
+            "from looper.agents import agent_settings as cfg\n"
+            "def f(s, maybe_fail):\n"
+            "    alias = object\n"
+            "    try:\n"
+            "        alias = cfg.Launch\n"
+            "        maybe_fail()\n"
+            "        alias = object\n"
+            "    except RuntimeError:\n"
+            "        alias(s)\n",
+            "f",
+        ),
+        (
+            "from looper.agents import agent_settings as cfg\n"
+            "def f(s, suppress, maybe_fail):\n"
+            "    alias = object\n"
+            "    with suppress():\n"
+            "        alias = cfg.Launch\n"
+            "        maybe_fail()\n"
+            "        alias = object\n"
+            "    alias(s)\n",
+            "f",
+        ),
+        (
+            "from looper.agents import agent_settings as cfg\n"
+            "def f(s, value):\n"
+            "    alias = object\n"
+            "    match value:\n"
+            "        case _ if (alias := cfg.Launch) and False:\n"
+            "            pass\n"
+            "        case _:\n"
+            "            alias(s)\n",
+            "f",
+        ),
+    ],
+    ids=[
+        "if-class-branch-fallthrough",
+        "for-back-edge",
+        "while-back-edge",
+        "try-except-intermediate",
+        "with-suppressed-intermediate",
+        "match-guard-fallthrough",
+    ],
+)
+def test_negative_control_may_alias_control_flow_paths_fail(
+    tmp_path: Path, source: str, expected_function: str
+) -> None:
+    sites = _scan_snippet(tmp_path, "rogue_cf.py", source)
+    assert [(v.code, v.key) for v in check_sites(sites, mapped={}, exemptions={})] == [
+        ("unregistered_launch", ("launch", "looper/agents/rogue_cf.py", expected_function, 0, "Launch")),
     ]
 
 
