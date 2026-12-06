@@ -2,9 +2,11 @@
 import json
 import logging
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -189,6 +191,62 @@ def test_preflight_rejects_passthrough_launcher(tmp_path):
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     pc._SUCCESS_CACHE.clear()
     assert pc.preflight(mechanism="macos-seatbelt", executable=str(script)) is False
+
+
+def test_preflight_probe_profile_uses_the_resolved_symlink_root(monkeypatch):
+    """A probe directory reached through a symlink still puts the resolved path in the rules.
+
+    Seatbelt matches the path the kernel resolves. The assertions read the generated rule text
+    and the bubblewrap path arguments, so the test does not run sandbox-exec and Linux CI runs it.
+    """
+    base = Path(tempfile.mkdtemp(prefix="looper-probe-"))
+    captured: list[list[str]] = []
+    links: list[Path] = []
+
+    class _Keep:
+        def __init__(self, path: str):
+            self.path = path
+
+        def __enter__(self) -> str:
+            return self.path
+
+        def __exit__(self, *_exc) -> bool:
+            return False
+
+    def _linked_temp(*_args, **_kwargs):
+        real = base / f"real{len(links)}"
+        real.mkdir()
+        link = base / f"via{len(links)}"
+        link.symlink_to(real, target_is_directory=True)
+        links.append(link)
+        return _Keep(str(link))
+
+    def _capture(command, **_kwargs):
+        captured.append([str(part) for part in command])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(pc.tempfile, "TemporaryDirectory", _linked_temp)
+    monkeypatch.setattr(pc.subprocess, "run", _capture)
+    try:
+        pc._run_preflight("macos-seatbelt", "/usr/bin/false")
+        pc._run_preflight("linux-bwrap-fs", "/usr/bin/false")
+        assert len(captured) == 2 and len(links) == 2
+        profile = captured[0][2]
+        seatbelt_root = os.path.realpath(links[0])
+        assert seatbelt_root != str(links[0])
+        denied = str(Path(seatbelt_root) / "denied")
+        unix_path = str(Path(seatbelt_root) / "denied.sock")
+        assert f"(deny file-read* (subpath {json.dumps(denied)}))" in profile
+        assert f"(literal {json.dumps(unix_path)})" in profile
+        assert str(links[0] / "denied") not in profile
+        bwrap_root = os.path.realpath(links[1])
+        denied_file = str(Path(bwrap_root) / "denied" / "secret")
+        bwrap_unix = str(Path(bwrap_root) / "denied.sock")
+        assert denied_file in captured[1]
+        assert bwrap_unix in captured[1]
+        assert all(str(links[1] / "denied") not in part for part in captured[1])
+    finally:
+        shutil.rmtree(base)
 
 
 def _sandbox_applies() -> bool:
