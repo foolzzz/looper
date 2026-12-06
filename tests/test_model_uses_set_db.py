@@ -583,12 +583,15 @@ def test_agy_profile_supports_only_worker_and_reviewer(monkeypatch, tmp_path):
 
     from looper import loopercli
     from looper.agents import profile_registry
+    from looper.agents.runtimes import instructions
     from tests.test_profile_registry_db import _ok, _registry
 
     executable = fake_claude(tmp_path / "agy", """
 import sys
-print("1.5.22" if sys.argv[1:] == ["--version"] else "operator-selected-model")
+assert sys.argv[1] == "--version"
+print("1.5.25")
 """)
+    monkeypatch.setattr(instructions, "_runtime_root", tmp_path / "runtime")
     monkeypatch.setattr(adapter("agy"), "default_executable", str(executable))
     monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", str(executable))
 
@@ -613,7 +616,8 @@ print("1.5.22" if sys.argv[1:] == ["--version"] else "operator-selected-model")
         provider = next(row for row in registry["providers"] if row["provider_id"] == "prov-agy-login")
         assert (provider["builtin"], provider["vendor_type"], provider["auth"], provider["oauth_runtime_type"]) == (
             True, "agy-login", "oauth", "agy")
-        assert provider["login"]["state"] == "logged_in"
+        assert provider["login"]["state"] == "unknown"
+        assert next(row for row in registry["runtimes"] if row["runtime_id"] == "rt-agy")["version"] == "1.5.25"
         assert provider["suggested_models"] == []
         assert not [row for row in registry["models"] if row["provider_id"] == provider["provider_id"]]
         parser = loopercli.build_parser(api_v1.document())
