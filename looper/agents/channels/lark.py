@@ -48,8 +48,8 @@ from .answer_delivery import (
     DirectAnswer, answer_journal, answer_uses_outbox, deliver_cards, first_line, journal_answer, outbox_answer,
 )
 from .base import (
-    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress, current_direct_reply,
-    direct_reply, settle_sent,
+    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyPartStage, ReplyProgress,
+    current_direct_reply, direct_reply, settle_sent,
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
@@ -541,7 +541,11 @@ class LarkChannelAdapter(ChannelAdapter):
             text = for_group(notice.text) if notice.target.group else notice.text
             await store_envelope_body(self.channel_id, envelope, text)
             with direct_reply(ReplyProgress(self._bus, envelope)):
-                return await self._send_notice(notice.target, text, **receipt_kwargs)
+                receipt = await self._send_notice(notice.target, text, **receipt_kwargs)
+            note = getattr(self._bus, "note_send_returned", None)
+            if receipt.success and not receipt.pending and note is not None:
+                note(envelope.message_id)
+            return receipt
         corr_id = envelope.correlation_id
         resolved = self._resolve_route(envelope, warn_mismatch=True)
         if resolved is None:
@@ -666,13 +670,24 @@ class LarkChannelAdapter(ChannelAdapter):
                     fallback_part = f"{part}:text"
                     if progress.resumed(part) or progress.resumed(fallback_part):
                         continue
-                    with direct_reply(progress, part):
-                        sent = await send_card(card, index, False)
-                    if not sent.success and not sent.pending:
-                        with progress.accepting(fallback_part):
-                            sent = await send_text(card.text, index)
-                        if sent.success:
-                            progress.sent(fallback_part)
+                    if progress.card_stage(part) is ReplyPartStage.FALLBACK:
+                        sent = DeliveryReceipt(self.channel_type, False, outcome=PostOutcome.REJECTED)
+                    elif progress.begin_part(part):
+                        with direct_reply(progress, part):
+                            sent = await send_card(card, index, False)
+                    else:
+                        sent = DeliveryReceipt.uncertain(self.channel_type)
+                    if sent.result is PostOutcome.REJECTED and not sent.pending:
+                        progress.set_stage(part, ReplyPartStage.FALLBACK)
+                        if progress.begin_part(fallback_part):
+                            with progress.accepting(fallback_part):
+                                sent = await send_text(card.text, index)
+                            if not sent.pending:
+                                progress.finish_part(fallback_part, sent.result)
+                        else:
+                            sent = DeliveryReceipt.uncertain(self.channel_type)
+                    elif not sent.pending:
+                        progress.finish_part(part, sent.result)
                     if sent.success and not sent.pending:
                         progress.sent(part)
                     if not text or not sent.success or sent.pending:

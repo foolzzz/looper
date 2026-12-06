@@ -288,16 +288,25 @@ class MessageJournal:
         self._delivered.clear()
         self._delivered_path().unlink(missing_ok=True)
 
-    def save_reply_parts(self, parts: dict[str, set[str]]) -> None:
-        """Keep completed parts on the remaining envelopes across restart."""
+    def save_reply_parts(self, parts: dict[str, set[str]], stages: dict[str, dict[str, str]]) -> None:
+        """Keep receipts and interrupted send stages on the remaining envelopes."""
         entries = self._entries()
         changed = False
         for _, raw in entries:
-            sent = parts.get(raw["message_id"])
-            if sent:
+            sent = parts.get(raw["message_id"], set())
+            updates = stages.get(raw["message_id"], {})
+            if sent or updates:
                 metadata = raw["metadata"]
-                metadata["delivered_reply_parts"] = sorted(
-                    sent.union(metadata.get("delivered_reply_parts", ())))
+                completed = sent.union(metadata.get("delivered_reply_parts", ()))
+                if completed:
+                    metadata["delivered_reply_parts"] = sorted(completed)
+                progress = {**metadata.get("reply_part_stages", {}), **updates}
+                for part in sent:
+                    progress.pop(part, None)
+                if progress:
+                    metadata["reply_part_stages"] = progress
+                else:
+                    metadata.pop("reply_part_stages", None)
                 changed = True
         if changed:
             self._replace(self._journal_path, "".join(
@@ -325,6 +334,7 @@ class MessageBus:
         self._send_returned: set[str] = set()
         self._sent_during_shutdown: set[str] = set()
         self._reply_parts: dict[str, set[str]] = {}
+        self._reply_part_stages: dict[str, dict[str, str]] = {}
         self._save_reply_parts = False
 
     @property
@@ -356,6 +366,7 @@ class MessageBus:
         for message_id in ids:
             self._send_returned.discard(message_id)
             self._reply_parts.pop(message_id, None)
+            self._reply_part_stages.pop(message_id, None)
         # Counts as delivered in this process at once, so a shutdown compaction does not depend on the write having
         # finished; the queued write is what a restart after a crash sees.
         self._journal.note_delivered(ids)
@@ -369,6 +380,9 @@ class MessageBus:
 
     def note_reply_part(self, message_id: str, part: str) -> None:
         self._reply_parts.setdefault(message_id, set()).add(part)
+
+    def note_reply_part_stage(self, message_id: str, part: str, stage: str) -> None:
+        self._reply_part_stages.setdefault(message_id, {})[part] = stage
 
     def mark_send_returned(self) -> None:
         """Settle every send that has returned and not yet been settled. No await: a signal handler can call it.
@@ -636,12 +650,14 @@ class MessageBus:
                     await self._journal.mark_delivered_many_async(pending)
                 if self._started or self._save_reply_parts:
                     await self._journal.run_exclusive(self._journal.compact)
-                if self._save_reply_parts and self._reply_parts:
-                    await self._journal.run_exclusive(self._journal.save_reply_parts, self._reply_parts)
+                if self._save_reply_parts and (self._reply_parts or self._reply_part_stages):
+                    await self._journal.run_exclusive(
+                        self._journal.save_reply_parts, self._reply_parts, self._reply_part_stages)
                 self._started = False
                 self._sent_during_shutdown.clear()
                 self._save_reply_parts = False
                 self._reply_parts.clear()
+                self._reply_part_stages.clear()
             finally:
                 if self._journal_executor is not None:
                     self._journal_executor.shutdown(wait=False)

@@ -51,8 +51,8 @@ from .answer_delivery import (
 )
 from .. import card_actions, chat_attachments, chat_commands, chat_settings
 from .base import (
-    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress, await_accepted,
-    current_direct_reply, direct_reply, settle_sent,
+    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyPartStage, ReplyProgress,
+    await_accepted, current_direct_reply, direct_reply, settle_sent,
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
@@ -471,7 +471,18 @@ class TelegramChannelAdapter(ChannelAdapter):
         return PostReceipt(True, external_ids=(external_id,))
 
     async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
-        return await task_notice_delivery.send(envelope, self._deliver)
+        if envelope.message_type is not MessageType.CHAT_NOTICE:
+            return await self._deliver(envelope)
+
+        async def post(notice: MessageEnvelope) -> DeliveryReceipt:
+            receipt = await self._deliver(notice)
+            if receipt.success and not receipt.pending:
+                note = getattr(self._bus, "note_send_returned", None)
+                if note is not None:
+                    note(notice.message_id)
+            return receipt
+
+        return await task_notice_delivery.send(envelope, post)
 
     async def _deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         """Show a phase on the message's status line, send task progress or a task's end notice as a message of
@@ -592,13 +603,23 @@ class TelegramChannelAdapter(ChannelAdapter):
                     continue
                 gated = chat_settings.outbound_enabled()
                 with direct_reply(progress, part):
-                    if progress.resumed(f"{part}:0"):
+                    stage = progress.card_stage(part)
+                    if stage is ReplyPartStage.FALLBACK:
+                        progress.set_stage(part, stage)
                         sent = await self._send_answer(chat_id, card.text)
+                    elif stage in (ReplyPartStage.IN_FLIGHT, ReplyPartStage.UNCERTAIN):
+                        progress.set_stage(part, ReplyPartStage.UNCERTAIN)
+                        sent = DeliveryReceipt.uncertain("telegram")
                     else:
+                        if not gated:
+                            progress.set_stage(part, ReplyPartStage.IN_FLIGHT)
                         key = derived_key(self.channel_id, f"card:{envelope.message_id}", index) if gated else None
                         sent = self._delivery_receipt(await self.post_card(target, card, idempotency_key=key))
-                        if not sent.success and not sent.pending and not gated:
+                        if sent.result is PostOutcome.REJECTED and not sent.pending and not gated:
+                            progress.set_stage(part, ReplyPartStage.FALLBACK)
                             sent = await self._send_answer(chat_id, card.text)
+                        elif not sent.pending:
+                            progress.finish_part(part, sent.result)
                 if sent.success and not sent.pending:
                     progress.sent(part)
                 if not text or not sent.success or sent.pending:
@@ -709,16 +730,28 @@ class TelegramChannelAdapter(ChannelAdapter):
         """Send each chunk once. A chunk is kept when its send returns, and a later restart skips those chunks."""
         import telegram
 
+        card_fallback = progress.stage(part) is ReplyPartStage.FALLBACK
+
         async def send_chunks(**kwargs: Any) -> DeliveryReceipt:
             external_id = None
             for index, chunk in enumerate(self._split_message(text, max_len=4000)):
                 key = f"{part}:{index}"
                 if progress.resumed(key):
                     continue
-                with progress.accepting(key):
-                    message = await await_accepted(
-                        self._app.bot.send_message(chat_id=chat_id, text=chunk, **kwargs),
-                        lambda key=key: progress.sent(key))
+                if card_fallback and not progress.begin_part(key):
+                    return DeliveryReceipt.uncertain("telegram")
+                try:
+                    with progress.accepting(key):
+                        message = await await_accepted(
+                            self._app.bot.send_message(chat_id=chat_id, text=chunk, **kwargs),
+                            lambda key=key: progress.sent(key))
+                except Exception as exc:
+                    if card_fallback:
+                        outcome = _post_outcome(exc)
+                        progress.finish_part(key, outcome)
+                        if outcome is PostOutcome.UNKNOWN:
+                            return DeliveryReceipt.uncertain("telegram")
+                    raise
                 progress.sent(key)
                 external_id = str(message.message_id)
             return DeliveryReceipt(channel="telegram", success=True, external_id=external_id)
@@ -751,7 +784,8 @@ class TelegramChannelAdapter(ChannelAdapter):
         if journal is not None:
             use_outbox = await answer_uses_outbox(journal, envelope, use_outbox)
         if reply_progress is not None and journal is None:
-            if not use_outbox or reply_progress.resumed(f"{reply_name}:0"):
+            if (not use_outbox or reply_progress.stage(reply_name) is ReplyPartStage.FALLBACK
+                    or reply_progress.resumed(f"{reply_name}:0")):
                 return await self._send_tracked(chat_id, text, reply_progress, reply_name)
         if use_outbox:
             async def send():

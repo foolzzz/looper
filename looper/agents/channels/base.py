@@ -25,13 +25,17 @@ _T = TypeVar("_T")
 _transport_accepted: ContextVar[Callable[[], None] | None] = ContextVar("looper_transport_accepted", default=None)
 
 
+def current_transport_receipt() -> Callable[[], None] | None:
+    return _transport_accepted.get()
+
+
 def note_transport_accepted() -> None:
     """Record the armed reply part once the transport has accepted it.
 
     Call it synchronously after that acceptance and before any later await. A stop during the later await then
     keeps the part, so a restart does not send it again. A send with nothing armed records nothing.
     """
-    record = _transport_accepted.get()
+    record = current_transport_receipt()
     if record is not None:
         record()
 
@@ -86,22 +90,63 @@ def settle_sent(bus: MessageBus, envelope: MessageEnvelope) -> None:
         bus.settle_soon([envelope.message_id])
 
 
+class ReplyPartStage(StrEnum):
+    IN_FLIGHT = "in_flight"
+    FALLBACK = "fallback"
+    REJECTED = "rejected"
+    UNCERTAIN = "uncertain"
+
+
 class ReplyProgress:
-    """Track completed parts of a journaled reply until the channel settles it."""
+    """Track accepted parts and interrupted sends until the channel settles the envelope."""
 
     def __init__(self, bus: MessageBus | None, envelope: MessageEnvelope) -> None:
         self._message_id = envelope.message_id
         self._resumed = frozenset(envelope.metadata.get("delivered_reply_parts", ()))
+        self._stages = dict(envelope.metadata.get("reply_part_stages", {}))
         self._record = getattr(bus, "note_reply_part", None)
+        self._record_stage = getattr(bus, "note_reply_part_stage", None)
 
     def resumed(self, part: str) -> bool:
         return part in self._resumed
+
+    def stage(self, part: str) -> ReplyPartStage | None:
+        stage = self._stages.get(part)
+        return ReplyPartStage(stage) if stage is not None else None
+
+    def card_stage(self, part: str) -> ReplyPartStage | None:
+        if (stage := self.stage(part)) is not None:
+            return stage
+        # Upgrade journals that only stored the accepted text chunks of a rejected card.
+        if any(key.startswith(f"{part}:") for key in self._resumed):
+            return ReplyPartStage.FALLBACK
+        return None
+
+    def set_stage(self, part: str, stage: ReplyPartStage) -> None:
+        self._stages[part] = stage
+        if self._record_stage is not None:
+            self._record_stage(self._message_id, part, stage)
+
+    def begin_part(self, part: str) -> bool:
+        if self.stage(part) in (ReplyPartStage.IN_FLIGHT, ReplyPartStage.UNCERTAIN):
+            self.set_stage(part, ReplyPartStage.UNCERTAIN)
+            return False
+        self.set_stage(part, ReplyPartStage.IN_FLIGHT)
+        return True
+
+    def finish_part(self, part: str, outcome: PostOutcome) -> None:
+        if outcome is PostOutcome.SENT:
+            self.sent(part)
+        else:
+            self.set_stage(part, ReplyPartStage.REJECTED if outcome is PostOutcome.REJECTED
+                           else ReplyPartStage.UNCERTAIN)
 
     @property
     def tracking(self) -> bool:
         return self._record is not None or bool(self._resumed)
 
     def sent(self, part: str) -> None:
+        self._stages.pop(part, None)
         if self._record is not None:
             self._record(self._message_id, part)
 
@@ -111,11 +156,8 @@ class ReplyProgress:
         def record() -> None:
             self.sent(part)
 
-        token = _transport_accepted.set(record)
-        try:
+        with transport_receipt(record):
             yield
-        finally:
-            _transport_accepted.reset(token)
 
 
 # The no-journal reply being sent on this task, and the part name the send should keep. Unset for every other send.
@@ -161,6 +203,11 @@ class DeliveryReceipt:
     failure: DeliveryFailure | None = None  # when not ``success``: why, if not SEND_FAILED
     outcome: PostOutcome | None = None
     pending: bool = False
+
+    @classmethod
+    def uncertain(cls, channel: str) -> DeliveryReceipt:
+        return cls(channel, False, outcome=PostOutcome.UNKNOWN,
+                   error="delivery interrupted before receipt")
 
     @property
     def result(self) -> PostOutcome:

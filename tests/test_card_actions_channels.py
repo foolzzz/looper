@@ -407,7 +407,7 @@ def test_lark_card_text_fallback_accepted_by_the_transport_is_not_sent_twice(
     asyncio.run(main())
 
 
-@pytest.mark.parametrize("scenario", ["text", "notice", "fallback", "lark-card", "telegram-card",
+@pytest.mark.parametrize("scenario", ["text", "notice", "fallback", "lark-fallback-in-flight", "lark-card", "telegram-card",
                                       "telegram-fallback", "telegram-fallback-outbox", "lark-status", "telegram-status"])
 def test_restart_after_channel_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
     from telegram.error import BadRequest
@@ -422,7 +422,9 @@ def test_restart_after_channel_acceptance(tmp_path: Path, monkeypatch: pytest.Mo
     channel_id = f"channel-{channel}"
     chat = "99" if channel == "telegram" else "oc_dm"
     telegram_fallback = scenario.startswith("telegram-fallback")
-    has_card = telegram_fallback or scenario in {"fallback", "lark-card", "telegram-card"}
+    lark_fallback = scenario in {"fallback", "lark-fallback-in-flight"}
+    uncertain = telegram_fallback or scenario == "lark-fallback-in-flight"
+    has_card = telegram_fallback or lark_fallback or scenario in {"lark-card", "telegram-card"}
     card = card_actions.Card("first\nsecond", CARD.buttons) if telegram_fallback else CARD
     envelope = _reply(channel_id, chat, [card.to_dict()] if has_card else [])
     envelope.payload["text"] = card.text if has_card else "reply"
@@ -448,9 +450,12 @@ def test_restart_after_channel_acceptance(tmp_path: Path, monkeypatch: pytest.Mo
                 is_card = "--msg-type" in argv and argv[argv.index("--msg-type") + 1] == "interactive"
                 if is_card:
                     card_attempts += 1
-                    if scenario == "fallback":
+                    if lark_fallback:
                         raise LarkCliError("card refused", code=999)
+                is_fallback = not is_card and scenario == "lark-fallback-in-flight"
                 sent.append("card" if is_card else envelope.payload["text"])
+                if is_fallback:
+                    await interrupt()
                 return {"data": {"message_id": "om_sent", "chat_id": chat, "thread_id": "omt_sent"}}
 
             monkeypatch.setattr(lark_cli, "run_json", run_json)
@@ -458,7 +463,7 @@ def test_restart_after_channel_acceptance(tmp_path: Path, monkeypatch: pytest.Mo
                 allowlist=SenderAllowlist(channel_id, frozenset({ASKER})), runtime_root=tmp_path)
             if scenario in {"text", "notice", "fallback"}:
                 adapter._transport.inner.on_thread_activity = interrupt
-            elif scenario == "lark-status":
+            elif scenario in {"lark-status", "lark-fallback-in-flight"}:
                 adapter._transport.inner.on_thread_activity = AsyncMock()
         else:
             adapter, bot = _telegram(tmp_path)
@@ -474,9 +479,9 @@ def test_restart_after_channel_acceptance(tmp_path: Path, monkeypatch: pytest.Mo
                     else:
                         sent.append("card")
                 else:
+                    sent.append(text)
                     if telegram_fallback and text == "second":
                         await interrupt()
-                    sent.append(text)
                 return SimpleNamespace(message_id=len(sent))
 
             bot.send_message = send_message
@@ -505,14 +510,76 @@ def test_restart_after_channel_acceptance(tmp_path: Path, monkeypatch: pytest.Mo
         try:
             pending = restarted.journal.undelivered()
             for message in pending:
-                assert (await adapter.deliver(message)).success
+                receipt = await adapter.deliver(message)
+                assert receipt.success is not uncertain, (receipt, sent)
+                if uncertain:
+                    from looper.agents.channels.base import PostOutcome
+
+                    assert receipt.result is PostOutcome.UNKNOWN
             expected = (["first", "second"] if telegram_fallback
-                        else ["card"] if has_card and scenario != "fallback"
+                        else ["card"] if has_card and not lark_fallback
                         else [envelope.payload["text"]])
             assert sent == expected
             assert card_attempts == int(has_card)
             if scenario.endswith("-status"):
                 assert pending == []
+        finally:
+            await restarted.shutdown()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("rejected", [True, False])
+def test_direct_telegram_card_stage_distinguishes_rejection_from_unknown(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rejected: bool) -> None:
+    from telegram.error import BadRequest, TimedOut
+
+    from looper.agents import chat_settings
+    from looper.agents.channels.base import PostOutcome
+
+    async def main() -> None:
+        monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+        adapter, bot = _telegram(tmp_path)
+        envelope = _reply(adapter.channel_id, "99", [CARD.to_dict()])
+        envelope.payload["text"] = CARD.text
+        attempts = []
+
+        async def send_message(*, text, **kwargs):
+            if "reply_markup" in kwargs:
+                attempts.append("card")
+                raise BadRequest("card refused") if rejected else TimedOut()
+            attempts.append("text")
+            return SimpleNamespace(message_id=1)
+
+        async def stop_before_text(*args, **kwargs):
+            raise asyncio.CancelledError
+
+        bot.send_message = send_message
+        bus = MessageBus(tmp_path)
+        adapter._bus = bus
+        await bus.publish(envelope)
+        try:
+            if rejected:
+                with monkeypatch.context() as interrupted:
+                    interrupted.setattr(adapter, "_send_answer", stop_before_text)
+                    with pytest.raises(asyncio.CancelledError):
+                        await adapter.deliver(envelope)
+            else:
+                assert (await adapter.deliver(envelope)).result is PostOutcome.UNKNOWN
+        finally:
+            bus.mark_send_returned()
+            await bus.shutdown()
+        assert attempts == ["card"]
+
+        # An operator can enable the outbox between the stop and the recovery.
+        monkeypatch.setattr(chat_settings, "_outbound_enabled", True)
+        restarted = MessageBus(tmp_path)
+        adapter._bus = restarted
+        try:
+            pending, = restarted.journal.undelivered()
+            result = await adapter.deliver(pending)
+            assert result.result is (PostOutcome.SENT if rejected else PostOutcome.UNKNOWN)
+            assert attempts == (["card", "text"] if rejected else ["card"])
         finally:
             await restarted.shutdown()
 

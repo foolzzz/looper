@@ -1224,6 +1224,8 @@ async def _run_agent_system_watched(
         admission.configure_recovery_recheck(None)
         failure_handling.configure(None)
         await stop_component(registry, "stop_all")
+        if bus is not None:
+            bus.mark_send_returned()
         await stop_component(bus, "shutdown")
         if control is not None:
             await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
