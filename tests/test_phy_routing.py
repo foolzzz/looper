@@ -437,6 +437,26 @@ def test_workflow_never_uses_pull_request_target_and_defaults_to_read_only() -> 
     assert doc[True]["workflow_dispatch"]["inputs"]["runner"]["options"] == ["auto", "hosted", "phy"]
 
 
+def test_shards_print_the_live_database_tuning_before_pytest() -> None:
+    steps = _workflow()["jobs"]["agent-system"]["steps"]
+    tune = next(step for step in steps if step.get("name") == "Increase PostgreSQL lock capacity")
+    pick = next(step for step in steps if step.get("name") == "Pick the pytest worker count")
+    report = next(step for step in steps if step.get("name") == "Report the database tuning in effect")
+    tests = next(step for step in steps if step.get("name") == "Run the tests")
+    assert steps.index(tune) < steps.index(pick) < steps.index(report) < steps.index(tests)
+    run = report["run"]
+    guard = run.index('if [ "$RUNNER_LABEL" = phy-looper ]; then')
+    other = run.index("\nelse\n", guard)
+    # The pool path requires the tuning to have applied. Hosted shards print the image default and do not.
+    assert 'show-line "$PG_ID" "$PYTEST_WORKERS" 400' in run[guard:other]
+    assert "400" not in run[other:]
+    assert 'show-line "$PG_ID" "$PYTEST_WORKERS"' in run[other:]
+    assert run.startswith("set -o pipefail\n")
+    assert 'tee -a "$GITHUB_STEP_SUMMARY"' in run[guard:other] and 'tee -a "$GITHUB_STEP_SUMMARY"' in run[other:]
+    assert report["env"]["PG_ID"] == "${{ job.services.postgres.id }}"
+    assert report["env"]["RUNNER_LABEL"] == "${{ matrix.runner }}"
+
+
 def test_shard_pytest_workers_come_from_the_picker_step() -> None:
     steps = _workflow()["jobs"]["agent-system"]["steps"]
     pick = next(step for step in steps if step.get("name") == "Pick the pytest worker count")
@@ -483,16 +503,21 @@ def test_every_pool_shard_puts_the_database_on_tmpfs_with_its_settings_in_an_ini
     assert "POOL_DISK_SHARD" not in script and "df -hT" not in script
     guard = script.index('if [ "$RUNNER_LABEL" = phy-looper ]; then')
     other = script.index("\nelse\n", guard)
-    for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'", "max_connections = 400"):
-        assert script[guard:other].count(setting) == 1 and guard < script.index(setting) < other, setting
-    assert guard < script.index('"max_locks_per_transaction = 1024"') < other  # in the init script, not only ALTER SYSTEM
-    assert "docker-entrypoint-initdb.d" in script[guard:other] and "ALTER SYSTEM" not in script[guard:other]
+    pool = script[guard:other]
+    # The setting text lives once, in the shared script. A tmpfs restart would discard ALTER SYSTEM, so the pool
+    # branch installs the init script and does not set anything itself.
+    assert 'scripts/ci/tune_test_postgres.sh init-script "$PG_ID"' in pool
+    assert "alter-system" not in pool and "ALTER SYSTEM" not in pool
+    for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'",
+                    "max_connections = 400", "shared_buffers"):
+        assert setting not in script, setting
+    assert "docker-entrypoint-initdb.d" not in script
     # Hosted keeps the old ALTER SYSTEM way; the pool branch no longer carries any ALTER SYSTEM setting.
     assert other < script.index("ALTER SYSTEM SET max_locks_per_transaction = 1024")
     hosted = script[other:script.index("docker restart")]
-    assert "docker-entrypoint-initdb.d" not in hosted
+    assert "docker-entrypoint-initdb.d" not in hosted and "tune_test_postgres.sh" not in hosted
     # The restart empties the tmpfs, so the wait is over TCP for the final server, then the setting is asserted.
-    assert script.index("docker-entrypoint-initdb.d") < script.index("docker restart") < script.index("-h 127.0.0.1")
+    assert script.index("init-script") < script.index("docker restart") < script.index("-h 127.0.0.1")
     assert "SHOW max_locks_per_transaction" in script and '" = 1024' in script
 
 
