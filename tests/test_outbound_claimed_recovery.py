@@ -922,6 +922,54 @@ def test_cancel_retries_failed_release_without_restarting(monkeypatch, protocol)
     run_db(check, monkeypatch, timeout=8)
 
 
+@pytest.mark.parametrize("worker_entered", [False, True])
+def test_cancel_release_stops_on_programming_error(monkeypatch, caplog, worker_entered):
+    from looper.agents.channels import outbound
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        stamp, resume_stamp = _pause_after(monkeypatch, db, "mark_attempted")
+        transport = _Transport()
+        box = _box(transport, "telegram")
+        error = TypeError("invalid release arguments")
+        calls = 0
+        attempted = asyncio.Event()
+
+        async def fail_release(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            attempted.set()
+            raise error
+
+        monkeypatch.setattr(db, "release_before_transport", fail_release)
+        if not worker_entered:
+            async def cancel_before_delivery(row):
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(box, "_deliver", cancel_before_delivery)
+        task = asyncio.create_task(_submit(box, "claimed"))
+        try:
+            async with asyncio.timeout(2):
+                if worker_entered:
+                    await _until_entered(task, stamp)
+                    next(iter(box._workers)).cancel()
+                await attempted.wait()
+            row_id = await _row_id(pool, "claimed")
+            async with asyncio.timeout(0.5):
+                await box.stop()
+            assert calls == 1
+            assert transport.calls == []
+            assert (await db.get(row_id))["state"] == "sending"
+            records = [record for record in caplog.records if record.name == outbound.__name__]
+            assert [record.levelname for record in records] == ["ERROR"]
+            assert str(row_id) in records[0].getMessage()
+            assert records[0].exc_info[1] is error
+        finally:
+            await _finish(task, box, resume_stamp)
+
+    run_db(check, monkeypatch, timeout=8)
+
+
 @pytest.mark.parametrize("protocol", ["lark", "telegram"])
 def test_graceful_stop_joins_release_across_repeated_cancel(monkeypatch, protocol):
     from looper.agents.supervisor import SERVICE_STOP_AGAIN_SEC
@@ -1055,7 +1103,7 @@ def test_cancel_release_retry_does_not_clear_a_new_claim(monkeypatch):
     run_db(check, monkeypatch, timeout=8)
 
 
-def test_graceful_stop_bounds_retries_when_database_stays_unavailable(monkeypatch):
+def test_graceful_stop_bounds_retries_when_database_stays_unavailable(monkeypatch, caplog):
     from looper.agents.channels import outbound
     from looper.db import channel_outbox as db
 
@@ -1080,7 +1128,13 @@ def test_graceful_stop_bounds_retries_when_database_stays_unavailable(monkeypatc
                 monkeypatch.setattr(outbound, "STATE_WRITE_TIMEOUT", 0.1)
                 await box.stop()
             assert transport.calls == []
-            assert (await db.get(await _row_id(pool, "claimed")))["state"] == "sending"
+            row_id = await _row_id(pool, "claimed")
+            assert (await db.get(row_id))["state"] == "sending"
+            abandoned = [record for record in caplog.records
+                         if record.name == outbound.__name__ and "abandon" in record.getMessage()]
+            assert len(abandoned) == 1
+            assert abandoned[0].levelname == "WARNING"
+            assert abandoned[0].args == (1, [row_id])
         finally:
             await _finish(task, box, resume_stamp)
 

@@ -21,6 +21,7 @@ from weakref import WeakSet, WeakValueDictionary
 
 import httpx
 
+from ..self_check import is_unreachable_database_error
 from ..supervisor import cancel_tasks
 from .base import PostOutcome, PostReceipt, transport_receipt
 from . import outbound_metrics
@@ -439,7 +440,7 @@ class Outbox:
         # Claims whose delivery task has not entered _deliver. A cancel before that
         # coroutine starts never runs its handler, so the scanner releases them.
         self._unentered: dict[asyncio.Task, dict] = {}
-        self._claim_releases: set[asyncio.Task] = set()
+        self._claim_releases: dict[asyncio.Task, int] = {}
 
     async def start_if_needed(self):
         # Off only gates new inserts; persisted work keeps its delivery promise.
@@ -477,9 +478,14 @@ class Outbox:
         tasks = [*self._workers, *([self._task] if self._task else [])]
         await cancel_tasks(tasks)
         # Workers can start releases during cancellation. Drain them before a restart can reclaim rows.
-        with contextlib.suppress(TimeoutError):
+        releases = self._claim_releases.copy()
+        try:
             async with asyncio.timeout(STATE_WRITE_TIMEOUT):
-                await asyncio.gather(*self._claim_releases)
+                await asyncio.gather(*releases)
+        except TimeoutError:
+            abandoned = [row_id for task, row_id in releases.items() if task.cancelled()]
+            logger.warning('outbound shutdown abandoned %d claim releases for row ids %s',
+                           len(abandoned), abandoned)
         self._task = None
         self._workers.clear()
         for future in self._waiters.values():
@@ -703,19 +709,27 @@ class Outbox:
         self._wake.set()
 
     def _claim_release_finished(self, task):
-        self._claim_releases.discard(task)
+        self._claim_releases.pop(task)
         self._wake.set()
 
     def _start_claim_release(self, row):
         # A repeated worker cancel must not interrupt the write that makes this claim safe to retry.
-        task = asyncio.create_task(self._persist(lambda: self.db.release_before_transport(
-            row['id'], self.clock(), claim_token=row['claim_token'],
-            clear_timestamp=bool(row.get('release_clears_timestamp')))))
-        self._claim_releases.add(task)
+        task = asyncio.create_task(self._release_claim(row))
+        self._claim_releases[task] = row['id']
         task.add_done_callback(self._claim_release_finished)
         return task
 
-    async def _persist(self, call, *, timeout=None):
+    async def _release_claim(self, row):
+        try:
+            await self._persist(
+                lambda: self.db.release_before_transport(
+                    row['id'], self.clock(), claim_token=row['claim_token'],
+                    clear_timestamp=bool(row.get('release_clears_timestamp'))),
+                retry_if=lambda exc: isinstance(exc, ConnectionError) or is_unreachable_database_error(exc))
+        except Exception:
+            logger.exception('outbound claim release failed for row id %s', row['id'])
+
+    async def _persist(self, call, *, timeout=None, retry_if=None):
         try:
             # The optional total deadline includes calls and retry sleeps. A known
             # platform result keeps retrying outside the app slot until it is saved.
@@ -725,7 +739,9 @@ class Outbox:
                     try:
                         async with asyncio.timeout(STATE_WRITE_TIMEOUT):
                             return await call()
-                    except Exception:
+                    except Exception as exc:
+                        if retry_if is not None and not retry_if(exc):
+                            raise
                         attempt += 1
                         logger.warning('outbound state write unavailable; retrying without resending', exc_info=True)
                         await asyncio.sleep(min(MAX_BACKOFF, 2 ** min(attempt - 1, 6)))
