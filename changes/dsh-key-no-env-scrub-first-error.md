@@ -1,0 +1,4 @@
+### Fixed
+
+- **DSH tool-less roles no longer receive the provider key in the child environment** (`looper/agents/runtimes/dsh_runner.py`, `looper/agents/runtimes/dsh_bootstrap.mjs`): with `[runtimes] dsh = "runner"`, a role that runs without tools still uses the DSH CLI command, and the key is a private file the bootstrap reads and deletes at start, then resolves through the credentials service. `[runtimes] dsh = "cli"` is unchanged.
+- **The DSH runner scrubs an upstream error on every attempt** (`runners/dsh/src/provider.ts`, `runners/dsh/src/key-env.ts`): a provider failure message is scrubbed before it is stored or emitted, including a first request that is not retried. The runner also drops provider key variable names from the session environment and from the environment of a bash command.

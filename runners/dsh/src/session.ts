@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, stat, realpath, readdir, rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { addSecret, diagnostic, onShutdown, RpcError, scrub } from '../../common/rpc.ts';
+import { stripKeyEnv } from './key-env.ts';
 import { consultDefaults, ctx, dsh, environment } from './sdk.ts';
 import { cancelTurn, onEvent, type Turn } from './turn.ts';
 import { killProcesses, pathGuard, registerBash } from './exec.ts';
@@ -117,7 +118,7 @@ async function compose(params: Record<string, any>, resumed: boolean): Promise<o
   if (resumed) loading.add(params.session_id);
   const provider = params.provider, wireModel = provider.model.replace(/\[1m\]$/, '');
   const record: Session = { id: resumed ? params.session_id : randomUUID(), key: params.session_key,
-    role: params.role, cwd: params.cwd, ...validated, env: { ...params.env }, home: params.home,
+    role: params.role, cwd: params.cwd, ...validated, env: stripKeyEnv(params.env), home: params.home,
     limits: { ...params.limits }, accountId: provider.account_id, model: provider.model, wireModel,
     route: 'looper-' + params.session_key, routeOwner: undefined, handle: undefined, agent: undefined,
     agentCtx: undefined, builtin: [...params.tools.builtin], readOnly: params.tools.read_only,

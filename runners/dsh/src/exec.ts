@@ -3,6 +3,7 @@ import { fork, spawn, type ChildProcess } from 'node:child_process';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { diagnostic } from '../../common/rpc.ts';
+import { stripKeyEnv } from './key-env.ts';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Session } from './session.ts';
@@ -211,7 +212,7 @@ export function registerBash(record: Session, createExecutor: () => ChildProcess
           if (pid !== undefined) signalGroup(pid, 'SIGKILL');
           finish({}, new Error('bash executor stopped'));
         });
-        child.send({ cwd, env: { ...record.env, HOME: record.home }, command: args.command }, error => {
+        child.send({ cwd, env: { ...stripKeyEnv(record.env), HOME: record.home }, command: args.command }, error => {
           if (error && !stopping) finish({}, error);
         });
         if (exec.signal.aborted) abort();

@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import shutil
+import stat
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -304,7 +305,18 @@ def test_runner_delegates_a_tool_less_launch_to_the_cli_path(tmp_path, role, acc
     assert command[0] == "env" and command[-2:] == ["--json", "-"]
     assert {*dsh.NO_TOOLS_DISABLED} <= _disabled(_rows(command))
     cli = dsh.DshRuntime()
-    assert _runner().environment(launch) == cli.environment(launch)
+    cli_env = cli.environment(launch)
+    runner_env = _runner().environment(launch)
+    # The command is still the CLI launch. The runner does not put the provider key in the child environment;
+    # it names a 0600 file the bootstrap reads and deletes. The explicit CLI runtime still binds the key.
+    assert dsh.KEY_ENV not in runner_env
+    assert runner_env == {name: value for name, value in cli_env.items() if name != dsh.KEY_ENV}
+    assert cli_env[dsh.KEY_ENV] == launch.profile.provider.api_key
+    key_file = next(part for part in command if part.startswith("LOOPER_DSH_KEY_FILE="))
+    path = Path(key_file.split("=", 1)[1])
+    assert path.is_file() and stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.read_text(encoding="utf-8") == launch.profile.provider.api_key
+    assert launch.profile.provider.api_key not in "\n".join(command)
     assert _runner().prompt_blocks(launch, LOOPER_TEXT, cwd=tmp_path) == cli.prompt_blocks(
         launch, LOOPER_TEXT, cwd=tmp_path)
     assert _runner().launch_record(launch) == cli.launch_record(launch)

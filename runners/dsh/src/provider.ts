@@ -279,8 +279,8 @@ export function installProvider(): void {
       }
       yield* buffered;
       if (terminalChunk) {
-        if (terminal === 'error' && number > 1) {
-          const suffix = ` (after ${number} attempts)`;
+        if (terminal === 'error') {
+          const suffix = number > 1 ? ` (after ${number} attempts)` : '';
           const message = scrub(terminalChunk.reason.failure.message).replace(/[\r\n]+/g, ' ');
           terminalChunk = { ...terminalChunk,
             reason: { ...terminalChunk.reason, failure: { ...terminalChunk.reason.failure,
