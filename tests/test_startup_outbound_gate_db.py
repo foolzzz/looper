@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -92,7 +93,7 @@ def run_to_boundary(root, dsn, boundary, *, terminate_startup=False):
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)
             try:
-                code = process.wait(timeout=10 * time_scale())
+                code = process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
                 pytest.fail(f"SIGTERM did not stop serve\n{log.read_text()}")
@@ -100,22 +101,59 @@ def run_to_boundary(root, dsn, boundary, *, terminate_startup=False):
     return state
 
 
-@pytest.mark.parametrize("boundary", ["before_adapters", "replay", "after_replay", "services"])
-def test_sigterm_before_handlers_replays_each_message_once(database, tmp_path, boundary):
+def _assert_no_fallback(root: Path, boundary: str) -> None:
+    log = (root / f"{boundary}.log").read_text()
+    assert "outbound gate open by fallback" not in log
+    assert log.count("outbound gate open: stop handlers installed") == 1
+
+
+def _assert_sends_after_open(root: Path, state: dict, *, before: dict[str, int]) -> None:
+    opened = state["opened_at"]
+    for channel in CHATS:
+        fresh = sent(root, channel)[before[channel]:]
+        assert fresh
+        assert all(when >= opened for _text, when in fresh)
+
+
+def test_sigterm_before_the_gate_replays_each_message_once(database, tmp_path):
     root = tmp_path / "runtime"
     journal = seed(root)
     seeded_ids = {envelope.message_id for envelope in journal.undelivered()}
-    held = run_to_boundary(root, database, boundary, terminate_startup=True)
-    assert held["writes"] == {"lark": [], "telegram": []}
-    assert held["open"] is False
+    held = run_to_boundary(root, database, "before_gate", terminate_startup=True)
+    assert held == {"open": False, "writes": {"lark": [], "telegram": []}}
     assert seeded_ids <= {envelope.message_id for envelope in journal.undelivered()}
+    assert sent(root, "lark") == [] and sent(root, "telegram") == []
     normal = run_to_boundary(root, database, "normal")
     assert normal["open"] and normal["fallback_count"] == 0
-    log = (root / "normal.log").read_text()
-    assert log.count("outbound gate open") == 1
-    assert re.search(r"outbound gate open: stop handlers installed \(held \d+ sends, waited \d+\.\d{3} s\)", log)
+    _assert_no_fallback(root, "normal")
+    _assert_sends_after_open(root, normal, before={"lark": 0, "telegram": 0})
     for channel in CHATS:
         assert [item[0] for item in sent(root, channel)] == ["replay0", "replay1"]
+    assert journal.undelivered() == []
+
+
+@pytest.mark.parametrize("boundary", ["before_adapters", "replay", "after_replay", "services"])
+def test_sigterm_after_the_gate_stops_cleanly_and_keeps_each_message_once(database, tmp_path, boundary):
+    root = tmp_path / "runtime"
+    journal = seed(root)
+    held = run_to_boundary(root, database, boundary)
+    assert held["open"] is True and held["fallback_count"] == 0
+    _assert_no_fallback(root, boundary)
+    if boundary == "before_adapters":
+        assert held["writes"] == {"lark": [], "telegram": []}
+        assert journal.undelivered()
+    else:
+        _assert_sends_after_open(root, held, before={"lark": 0, "telegram": 0})
+        assert journal.undelivered() == []
+    before = {channel: len(sent(root, channel)) for channel in CHATS}
+    # A boundary that already settled the replay has nothing left to send. "normal" waits for those sends.
+    restart = "normal" if boundary == "before_adapters" else "settled"
+    normal = run_to_boundary(root, database, restart)
+    assert normal["open"] and normal["fallback_count"] == 0
+    _assert_no_fallback(root, restart)
+    for channel in CHATS:
+        assert [item[0] for item in sent(root, channel)] == ["replay0", "replay1"]
+        assert len(sent(root, channel)) == max(before[channel], 2)
     assert journal.undelivered() == []
 
 
@@ -123,8 +161,10 @@ def test_direct_writes_and_early_inbound_replies_wait_for_handlers(database, tmp
     root = tmp_path / "runtime"
     journal = seed(root)
     result = run_to_boundary(root, database, "inbound")
-    assert result["before_handlers"] == {"open": False, "writes": {"lark": [], "telegram": []}}
+    assert result["before_handlers"]["open"] is True
+    assert set(result["before_handlers"]["writes"]) == set(CHATS)
     assert result["open"] and result["fallback_count"] == 0
+    _assert_no_fallback(root, "inbound")
     for channel in CHATS:
         messages = [text for text, _ in sent(root, channel)]
         assert sorted(messages) == sorted([*DIRECT_WRITES, "cost-recovery", "inbound", "replay0", "replay1", "reaction"])
@@ -132,6 +172,11 @@ def test_direct_writes_and_early_inbound_replies_wait_for_handlers(database, tmp
 
 
 def test_fallback_is_reported_by_health_and_self_check(database, tmp_path):
+    """A waiter that outlasts the gate deadline is reported on health and the self-check.
+
+    The stand-in below calls ``wait`` itself. A degraded ``looper serve`` does not: it installs the
+    listener and opens the gate when the healthy path continues, so that start does not use the fallback.
+    """
     root = tmp_path / "runtime"
     seed(root)
     result = run_to_boundary(root, database, "fallback")
@@ -147,6 +192,68 @@ def test_fallback_is_reported_by_health_and_self_check(database, tmp_path):
     log = (root / "fallback.log").read_text()
     assert log.count("outbound gate open") == 1
     assert f"outbound gate open by fallback after {gate['waited_seconds']:.3f} s: waiting {gate['fallback_caller']}" in log
+
+
+def test_a_blocked_cost_question_does_not_delay_http(database, tmp_path):
+    """A channel send that does not return must not hold the HTTP listener.
+
+    The question is still sent once after the channel accepts another write. The readiness bound is fixed:
+    it is the behavior under test, not a measure of the machine.
+    """
+    import asyncpg
+
+    root = tmp_path / "runtime"
+    root.mkdir()
+    (root / "notes").mkdir()
+    log = root / "cost_hold.log"
+    blocked = root / "cost-blocked"
+    ready = root / "http.ready"
+    release = root / "release-cost"
+
+    async def cleanup() -> None:
+        connection = await asyncpg.connect(database)
+        try:
+            await connection.execute("DELETE FROM cost_holds WHERE scope_ref = 'sched-blocked'")
+        finally:
+            await connection.close()
+
+    with run_child(root, database, "cost_hold", log) as process:
+        try:
+            deadline = time.monotonic() + 20 * time_scale()
+            while time.monotonic() < deadline and not blocked.exists():
+                assert process.poll() is None, log.read_text()
+                time.sleep(0.02)
+            assert blocked.exists(), log.read_text()
+            limit = time.monotonic() + 2
+            while time.monotonic() < limit and not ready.exists():
+                assert process.poll() is None, log.read_text()
+                time.sleep(0.02)
+            assert ready.exists(), (
+                f"HTTP was not ready while the cost question send was blocked\n{log.read_text()}")
+            release.write_text("1")
+            deadline = time.monotonic() + 20 * time_scale()
+            lines: list[str] = []
+            while time.monotonic() < deadline:
+                lines = [text for text, _when in sent(root, "lark") if str(text).startswith("C-")]
+                if len(lines) == 1:
+                    break
+                assert process.poll() is None, log.read_text()
+                time.sleep(0.02)
+            assert len(lines) == 1 and str(lines[0]).startswith("C-"), (lines, log.read_text())
+            process.send_signal(signal.SIGTERM)
+            try:
+                code = process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                pytest.fail(f"SIGTERM did not stop serve\n{log.read_text()}")
+            assert code == 0, log.read_text()
+            lines = [text for text, _when in sent(root, "lark") if str(text).startswith("C-")]
+            assert len(lines) == 1, lines
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            asyncio.run(cleanup())
 
 
 def test_telegram_outbox_recovery_does_not_claim_while_gate_is_closed(database, tmp_path):
@@ -323,7 +430,8 @@ async def child(root: Path, boundary: str):
     import httpx
     from telegram.request import HTTPXRequest
 
-    from looper.agents import card_actions, cost_holds, profile_registry, serve
+    from looper import db as db_module
+    from looper.agents import card_actions, cost_holds, gate_service, profile_registry, serve
     from looper.agents.channels.allowlist import SenderAllowlist
     from looper.agents.channels.lark import LarkChannelAdapter
     from looper.agents.channels.telegram_request import outbox_attempt
@@ -346,6 +454,10 @@ async def child(root: Path, boundary: str):
     before_handlers = {}
     background = set()
     telegram_update_served = False
+    opened_at = None
+    created_gates = []
+    replay_settled = asyncio.Event()
+    database_failed = False
 
     def record(channel, text):
         writes[channel].append(text)
@@ -366,8 +478,13 @@ async def child(root: Path, boundary: str):
         temp.replace(root / f"{boundary}.ready")
 
     async def halt():
-        gate = getattr(registry, "outbound_gate", None)
-        ready({"open": gate is None or gate.is_open, "writes": writes})
+        gate = getattr(registry, "outbound_gate", None) if registry is not None else None
+        ready({
+            "open": bool(gate is not None and gate.is_open),
+            "fallback_count": gate.status()["fallback_count"] if gate is not None else 0,
+            "opened_at": opened_at,
+            "writes": writes,
+        })
         await asyncio.Future()
 
     class Lark:
@@ -385,7 +502,12 @@ async def child(root: Path, boundary: str):
             pass
 
         async def send(self, *, text=None, markdown=None, **kwargs):
-            return str(record("lark", text or markdown))
+            body = text or markdown or ""
+            if boundary == "cost_hold" and str(body).startswith("C-"):
+                (root / "cost-blocked").write_text("1")
+                while not (root / "release-cost").exists():
+                    await asyncio.sleep(0.01)
+            return str(record("lark", body))
 
         async def reply(self, message_id, **kwargs):
             return await self.send(**kwargs)
@@ -446,7 +568,7 @@ async def child(root: Path, boundary: str):
     ]
     original_register = serve.ChannelRegistry.register
     original_deliver = MessageBus._deliver
-    original_start = MessageBus._start
+    original_bus_start = MessageBus.start
     original_scheduler_start = serve.Scheduler.start
     original_http_start = serve.AgentHTTPServer.start
     original_settle_soon = MessageBus.settle_soon
@@ -483,27 +605,25 @@ async def child(root: Path, boundary: str):
         if not self._started and envelope.payload.get("text") == "replay0":
             with (root / "replay.times").open("a") as output:
                 output.write(f"{time.monotonic()}\n")
-        if not self._started and envelope.target == channel_address("telegram", "channel-telegram") \
-                and envelope.payload.get("text") == "replay1" and boundary == "replay":
-            # Both adapters get a scheduling turn to take work from their queues.
-            await let_adapters_run()
-            await halt()
-
     async def let_adapters_run():
         async with asyncio.timeout(5):
             for event in platform_waiting.values():
                 await event.wait()
 
-    async def start(self):
-        await original_start(self)
-        if boundary == "after_replay":
-            await let_adapters_run()
+    async def bus_start(self):
+        # start() holds the journal lock across replay. Answer delivery records progress with that same lock, so
+        # the already-running outbound loops can finish the replay only after start() returns it.
+        await original_bus_start(self)
+        if boundary in {"replay", "after_replay"}:
+            async with asyncio.timeout(8):
+                await replay_settled.wait()
             await halt()
 
     async def scheduler_start(self):
         await original_scheduler_start(self)
         if boundary == "services":
-            await let_adapters_run()
+            async with asyncio.timeout(8):
+                await replay_settled.wait()
             await halt()
         if boundary == "outbox_stop":
             async with asyncio.timeout(5):
@@ -543,6 +663,8 @@ async def child(root: Path, boundary: str):
         nonlocal server
         await original_http_start(self)
         server = self
+        if boundary == "cost_hold":
+            (root / "http.ready").write_text("ready\n")
 
     async def mark_sent(row_id, external_id, **kwargs):
         await original_mark_sent(row_id, external_id, **kwargs)
@@ -550,18 +672,19 @@ async def child(root: Path, boundary: str):
 
     async def recover_cost_questions(**kwargs):
         if boundary == "inbound":
-            assert handlers == {signal.SIGINT, signal.SIGTERM}
+            # The early installation uses signal.signal. The running-state add_signal_handler set is still empty.
+            assert signal.getsignal(signal.SIGINT) not in (signal.SIG_DFL, signal.SIG_IGN, None)
+            assert signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN, None)
+            assert registry.outbound_gate.is_open
             for channel, chat in CHATS.items():
                 assert (await registry.notify(f"channel-{channel}", chat, "cost-recovery"))[0]
         else:
             await original_cost_recovery(**kwargs)
 
     def settle_soon(self, ids):
-        if boundary == "replay":
-            # Model the crash after platform acceptance and before the delivery mark.
-            # The test pauses replay after both first writes would have been attempted.
-            return
         original_settle_soon(self, ids)
+        if all({"replay0", "replay1"} <= set(messages) for messages in writes.values()):
+            replay_settled.set()
 
     def receive(self, envelope):
         channel = envelope.source.channel
@@ -588,6 +711,7 @@ async def child(root: Path, boundary: str):
         gate = getattr(registry, "outbound_gate", None)
         assert handlers == {signal.SIGINT, signal.SIGTERM}
         state = gate.status() if gate is not None else {"open": True, "fallback_count": 0}
+        state["opened_at"] = opened_at
         if boundary == "inbound":
             await asyncio.gather(*background)
             state["before_handlers"] = before_handlers
@@ -602,36 +726,105 @@ async def child(root: Path, boundary: str):
         ready(state)
 
     def install(sig, callback, *args):
-        gate = getattr(registry, "outbound_gate", None)
-        if gate is not None and boundary != "fallback":
-            assert not gate.is_open, "platform writes released before installing both handlers"
         original_handler(sig, callback, *args)
         handlers.add(sig)
-        if sig == signal.SIGTERM and boundary in {"normal", "inbound", "fallback", "outbox"}:
+        # The degraded listener installs handlers before a registry exists. The running replacement is later.
+        if sig == signal.SIGTERM and registry is not None and boundary == "settled":
+            # The replay already settled. Ready once the running handlers are installed, with no further send.
+            gate = getattr(registry, "outbound_gate", None)
+            ready({
+                "open": bool(gate is not None and gate.is_open),
+                "fallback_count": gate.status()["fallback_count"] if gate is not None else 0,
+                "opened_at": opened_at,
+                "writes": {channel: list(messages) for channel, messages in writes.items()},
+            })
+        elif (sig == signal.SIGTERM and registry is not None
+                and boundary in {"normal", "inbound", "fallback", "outbox"}):
             asyncio.create_task(normal_ready())
 
+    real_gate = serve.OutboundStartupGate
+
+    def make_gate():
+        gate = real_gate(timeout=0.05) if boundary == "fallback" else real_gate()
+        original_release = gate.release
+
+        def release(*args, **kwargs):
+            nonlocal opened_at
+            original_release(*args, **kwargs)
+            if opened_at is None and gate.is_open:
+                opened_at = time.monotonic()
+
+        gate.release = release
+        created_gates.append(gate)
+        return gate
+
+    original_check_database = serve.self_check.check_database
+    original_wait_for_database = serve._wait_for_database
+    original_ensure_schema = db_module.ensure_schema
+    original_dashboard_target = gate_service.dashboard_target
+
+    async def ensure_schema(pool):
+        await original_ensure_schema(pool)
+        if boundary == "cost_hold":
+            await pool.execute(
+                "INSERT INTO cost_holds(scope, scope_ref, reason, pushes) "
+                "VALUES ('schedule', 'sched-blocked', 'unanswered', 3)")
+
+    async def dashboard_target():
+        if boundary != "cost_hold":
+            return await original_dashboard_target()
+        from looper.agents.task_notice import NotifyChannel
+
+        return gate_service.GateChat(
+            NotifyChannel.LARK, NotifyTarget(TargetKind.CHAT, CHATS["lark"]), channel_id="channel-lark")
+
+    async def check_database(dsn):
+        nonlocal database_failed
+        if boundary in {"before_gate", "outbox_stop"}:
+            ready({"open": False, "writes": {channel: [] for channel in CHATS}})
+            await asyncio.Future()
+        if boundary == "fallback" and not database_failed:
+            database_failed = True
+            return serve.self_check.database_failure_check(
+                dsn, ConnectionRefusedError(111, "Connection refused"))
+        return await original_check_database(dsn)
+
+    async def wait_for_database(dsn, state, stop):
+        if boundary != "fallback":
+            return await original_wait_for_database(dsn, state, stop)
+        async with asyncio.timeout(5):
+            while not created_gates:
+                await asyncio.sleep(0)
+        # This stand-in is the waiter. Production degraded start does not wait on the gate.
+        await created_gates[0].wait("channel-degraded.send")
+        return True
+
     ops = ops_config.load(ops_config.Flags(runtime_root=root, config=root / ops_config.FILE))
-    gate_factory = serve.OutboundStartupGate
-    with (
-        patch.object(serve, "OutboundStartupGate", lambda: gate_factory(timeout=0.05)
-                     if boundary == "fallback" else gate_factory()),
-        patch.object(serve.ChannelRegistry, "register", register),
-        patch.object(serve.AgentHTTPServer, "start", http_start),
-        patch.object(serve, "_enabled_bot_rows", AsyncMock(return_value=bots)),
-        patch.object(serve, "_lark_adapter", lark_adapter),
-        patch.object(serve, "_advisory_startup_checks", AsyncMock()),
-        patch.object(components, "prepare_loaded_manifest", AsyncMock()),
-        patch.object(profile_registry, "register_found_runtimes", AsyncMock(return_value=[])),
-        patch.object(HTTPXRequest, "do_request", telegram_request),
-        patch.object(channel_outbox, "mark_sent", mark_sent),
-        patch.object(cost_holds, "resume_unanswered_questions", recover_cost_questions),
-        patch.object(MessageBus, "_start", start),
-        patch.object(MessageBus, "_deliver", deliver),
-        patch.object(MessageBus, "settle_soon", settle_soon),
-        patch.object(ManagerAgent, "_receive", receive),
-        patch.object(serve.Scheduler, "start", scheduler_start),
-        patch.object(loop, "add_signal_handler", install),
-    ):
+    with ExitStack() as stack:
+        for patcher in (
+            patch.object(serve, "OutboundStartupGate", make_gate),
+            patch.object(serve.self_check, "check_database", check_database),
+            patch.object(serve, "_wait_for_database", wait_for_database),
+            patch.object(db_module, "ensure_schema", ensure_schema),
+            patch.object(gate_service, "dashboard_target", dashboard_target),
+            patch.object(serve.ChannelRegistry, "register", register),
+            patch.object(serve.AgentHTTPServer, "start", http_start),
+            patch.object(serve, "_enabled_bot_rows", AsyncMock(return_value=bots)),
+            patch.object(serve, "_lark_adapter", lark_adapter),
+            patch.object(serve, "_advisory_startup_checks", AsyncMock()),
+            patch.object(components, "prepare_loaded_manifest", AsyncMock()),
+            patch.object(profile_registry, "register_found_runtimes", AsyncMock(return_value=[])),
+            patch.object(HTTPXRequest, "do_request", telegram_request),
+            patch.object(channel_outbox, "mark_sent", mark_sent),
+            patch.object(cost_holds, "resume_unanswered_questions", recover_cost_questions),
+            patch.object(MessageBus, "start", bus_start),
+            patch.object(MessageBus, "_deliver", deliver),
+            patch.object(MessageBus, "settle_soon", settle_soon),
+            patch.object(ManagerAgent, "_receive", receive),
+            patch.object(serve.Scheduler, "start", scheduler_start),
+            patch.object(loop, "add_signal_handler", install),
+        ):
+            stack.enter_context(patcher)
         await serve._run_agent_system(ops=ops, runtime_root=root, work_dir=root,
                                       claude_bin="missing-test-cli", skip_backup=True)
 

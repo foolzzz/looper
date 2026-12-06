@@ -16,6 +16,7 @@ import re
 import uuid as _uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -46,7 +47,10 @@ from .allowlist import SenderAllowlist
 from .answer_delivery import (
     DirectAnswer, answer_journal, answer_uses_outbox, deliver_cards, first_line, journal_answer, outbox_answer,
 )
-from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
+from .base import (
+    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress, current_direct_reply,
+    direct_reply, settle_sent,
+)
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
@@ -536,7 +540,8 @@ class LarkChannelAdapter(ChannelAdapter):
                 return DeliveryReceipt(channel=self.channel_type, success=False, error="a notice without a Lark target")
             text = for_group(notice.text) if notice.target.group else notice.text
             await store_envelope_body(self.channel_id, envelope, text)
-            return await self._send_notice(notice.target, text, **receipt_kwargs)
+            with direct_reply(ReplyProgress(self._bus, envelope)):
+                return await self._send_notice(notice.target, text, **receipt_kwargs)
         corr_id = envelope.correlation_id
         resolved = self._resolve_route(envelope, warn_mismatch=True)
         if resolved is None:
@@ -621,11 +626,20 @@ class LarkChannelAdapter(ChannelAdapter):
         # The persisted route, not the live thread cache, decides whether this answer stays in its thread.
         in_thread = self._reply_in_thread(resolved) if (text or cards) and resolved.reply_to is not None else False
         journal = answer_journal()
+        # A direct deliver has no answer journal. Completed parts still stay on the bus until shutdown writes them,
+        # so a restart continues at the first part whose send had not returned.
+        progress = None if journal is not None else ReplyProgress(self._bus, envelope)
         body = DeliveryReceipt(self.channel_type, True)
         if text and not in_cards:
-            body = await self._send_answer_body(
-                envelope, resolved.chat_id, text, reply_to=resolved.reply_to,
-                reply_in_thread=in_thread, **receipt_kwargs)
+            if progress is not None and progress.resumed("text"):
+                self._transport.skip_message_part()
+            else:
+                with progress.accepting("text") if progress is not None else nullcontext():
+                    body = await self._send_answer_body(
+                        envelope, resolved.chat_id, text, reply_to=resolved.reply_to,
+                        reply_in_thread=in_thread, **receipt_kwargs)
+                if progress is not None and body.success:
+                    progress.sent("text")
         receipt = body
         if cards and body.success and not body.pending:
             async def send_card(card: card_actions.Card, _index: int, _use_outbox: bool) -> DeliveryReceipt:
@@ -646,16 +660,28 @@ class LarkChannelAdapter(ChannelAdapter):
                     send_card, send_text, body=body if text else None,
                     enabled=chat_settings.outbound_enabled())
             else:
+                assert progress is not None
                 for index, card in enumerate(cards):
-                    sent = await self._answer_card(
-                        corr_id, resolved.chat_id, card, reply_to=resolved.reply_to,
-                        reply_in_thread=in_thread, from_route=resolved.from_route)
-                    if not sent.success:
-                        sent = await send_text(card.text, index)
-                    if not text or not sent.success:
+                    part = f"card:{index}"
+                    fallback_part = f"{part}:text"
+                    if progress.resumed(part) or progress.resumed(fallback_part):
+                        continue
+                    with direct_reply(progress, part):
+                        sent = await send_card(card, index, False)
+                    if not sent.success and not sent.pending:
+                        with progress.accepting(fallback_part):
+                            sent = await send_text(card.text, index)
+                        if sent.success:
+                            progress.sent(fallback_part)
+                    if sent.success and not sent.pending:
+                        progress.sent(part)
+                    if not text or not sent.success or sent.pending:
                         receipt = sent
-                    if not sent.success:
+                    if not sent.success or sent.pending:
                         break
+        note = getattr(self._bus, "note_send_returned", None)
+        if receipt.success and not receipt.pending and note is not None:
+            note(envelope.message_id)
         if not envelope.payload.get("autonomous"):
             await self._status.finish(corr_id, error=envelope.payload.get("error"),
                                       stopped=envelope.payload.get("outcome") == "stopped",
@@ -762,6 +788,9 @@ class LarkChannelAdapter(ChannelAdapter):
             logger.warning("%s: a card failed: %s", self.channel_id, exc)
             return DeliveryReceipt(self.channel_type, False, error=str(exc),
                                    outcome=PostOutcome.REJECTED if exc.refused else PostOutcome.UNKNOWN)
+        if (tracked := current_direct_reply()) is not None:
+            progress, part = tracked
+            progress.sent(part)
         await card_actions.bind(card, *sent)
         return DeliveryReceipt(channel=self.channel_type, success=True)
 
@@ -896,6 +925,8 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _send_notice(self, target: NotifyTarget, text: str, *, return_id: bool = False) -> DeliveryReceipt:
         """Send a task's end notice as Markdown, like an answer: to a user in a direct message, or to a group chat
         @-mentioning the requester."""
+        tracked = current_direct_reply()
+        progress = tracked[0] if tracked is not None else None
         try:
             # Rich-text posts render Markdown; keep the durable notice unchanged.
             rendered = re.sub(
@@ -905,10 +936,18 @@ class LarkChannelAdapter(ChannelAdapter):
             # A group notice carries the whole summary: several messages in order, the first @-mentioning the
             # requester. A part that fails ends the notice; the parts before it are not sent again.
             parts = split_message(rendered) if target.group else [rendered]
+            message_id = None
             for number, part in enumerate(parts):
+                key = f"notice:{number}"
+                if progress is not None and progress.resumed(key):
+                    self._transport.skip_message_part()
+                    continue
                 send = self._send_target(target if number == 0 else replace(target, mention=None), part,
                                          **({"return_id": True} if return_id else {}))
-                message_id = await self._metrics_id(send) if return_id else await send
+                with progress.accepting(key) if progress is not None else nullcontext():
+                    message_id = await self._metrics_id(send) if return_id else await send
+                if progress is not None:
+                    progress.sent(key)
         except LarkCliError as exc:
             logger.warning("%s: a task's end notice to %s failed%s: %s", self.channel_id, target.id,
                            f" at part {number + 1} of {len(parts)}" if len(parts) > 1 else "", exc)

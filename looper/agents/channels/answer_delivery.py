@@ -14,7 +14,7 @@ from ..card_actions import Card
 from ..log_redaction import redact
 from ..message import MessageEnvelope
 from . import outbound
-from .base import DeliveryReceipt, PostOutcome
+from .base import DeliveryReceipt, PostOutcome, transport_receipt
 from .outbound import ErrorClass
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,28 @@ class DirectAnswer:
         self.state = {**self.state, **changes}
         await self.bus.checkpoint_answer(self.envelope, self.state)
 
+    async def _send_with_receipt(self, part: int, send: Callable[[bool], Awaitable[str | None]],
+                                 formatted: bool, *, save_after_send: bool) -> str | None:
+        checkpoint: asyncio.Task[None] | None = None
+
+        def accepted() -> None:
+            nonlocal checkpoint
+            if checkpoint is None:
+                self.state = {**self.state, "next_part": part + 1, "in_flight": False}
+                checkpoint = self.bus.checkpoint_answer_receipt(self.envelope, self.state)
+
+        returned = False
+        try:
+            with transport_receipt(accepted):
+                external_id = await send(formatted)
+            returned = True
+            return external_id
+        finally:
+            # Wait on interruption or before a later checkpoint for this part. A final send can
+            # return directly to settlement while the bus owns its queued receipt.
+            if checkpoint is not None and (not returned or save_after_send):
+                await asyncio.shield(checkpoint)
+
     async def send_part(self, part: int, send: Callable[[bool], Awaitable[str | None]], *,
                         formatted: bool = False, checkpoint_success: bool = True) -> DeliveryReceipt:
         if part < self.state.get("next_part", 0):
@@ -77,25 +99,32 @@ class DirectAnswer:
             return await self.fail(ErrorClass.UNKNOWN, "interrupted while sending")
 
         formatted = formatted and not self.state.get("plain")
+        save_after_send = checkpoint_success or bool(self.state.get("alert"))
         error_class = ErrorClass.TRANSIENT
         error = "delivery deadline expired"
         for attempt in range(outbound.MAX_RETRIES + 1):
             remaining = self.deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
+            if part < self.state.get("next_part", 0):
+                return DeliveryReceipt(self.channel, True, external_id=self.state.get("external_id"))
             await self.save(in_flight=True)
             try:
                 async with asyncio.timeout(remaining):
-                    external_id = await send(formatted)
+                    external_id = await self._send_with_receipt(
+                        part, send, formatted, save_after_send=save_after_send)
             except Exception as exc:
                 error_class, retry_after = outbound.classify(exc)
                 error = redact(str(exc))
                 if formatted and error_class == ErrorClass.REJECTED:
                     formatted = False
+                    if part < self.state.get("next_part", 0):
+                        return DeliveryReceipt(self.channel, True, external_id=self.state.get("external_id"))
                     await self.save(in_flight=True, plain=True)
                     try:
                         async with asyncio.timeout_at(self.deadline):
-                            external_id = await send(False)
+                            external_id = await self._send_with_receipt(
+                                part, send, False, save_after_send=save_after_send)
                     except Exception as fallback:
                         error_class, retry_after = outbound.classify(fallback)
                         error = redact(str(fallback))
