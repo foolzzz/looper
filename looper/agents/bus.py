@@ -247,6 +247,16 @@ class MessageJournal:
         envelope.metadata["notice_claims"] = claims
         return True
 
+    def checkpoint_answer(self, envelope: MessageEnvelope, state: dict) -> None:
+        entries = self._entries()
+        for _, raw in entries:
+            if raw["message_id"] == envelope.message_id:
+                raw["metadata"]["answer_delivery"] = state
+                self._replace(self._journal_path, "".join(json.dumps(item, ensure_ascii=False) + "\n"
+                                                         for _, item in entries))
+                break
+        envelope.metadata["answer_delivery"] = state
+
     def mark_consumed(self, message_id: str, turn_id: str) -> bool:
         """Record that ``message_id`` was consumed natively into turn ``turn_id``; False when it is not stored."""
         entries = self._entries()
@@ -386,6 +396,11 @@ class MessageBus:
         """Durably claim a notice before sending it, serialized with journal append and compaction."""
         async with self._journal_lock:
             return await self._journal_io(self._journal.claim_notice, envelope, notice)
+
+    async def checkpoint_answer(self, envelope: MessageEnvelope, state: dict) -> None:
+        # Save progress without moving the answer in the journal.
+        async with self._journal_lock:
+            await self._journal_io(self._journal.checkpoint_answer, envelope, state)
 
     async def mark_consumed(self, envelope: MessageEnvelope, turn_id: str) -> None:
         """Durably record that a running turn took this message as input, serialized with append and compaction."""
