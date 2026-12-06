@@ -1,0 +1,7 @@
+{
+  "first_image_version": "2.15.64",
+  "wheel_version": "2.15.62",
+  "url": "https://github.com/foolzzz/looper/releases/download/v2.15.62/looper-2.15.62-py3-none-any.whl",
+  "sha256": "19f833aa7b73687c2d0ac317cc7be3db069f85043e2575f7fc1bf09473c64d90",
+  "note": "Fixed from the newest public release when this baseline was added. v2.15.63 was not published. The release job rejects this file when a newer public release exists below the first image version."
+}

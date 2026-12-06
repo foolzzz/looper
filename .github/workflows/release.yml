@@ -5,6 +5,10 @@ name: Release
 # docs/releases/vX.Y.Z.md; vX.Y.Z.surfaces lists its optional-capability
 # surfaces, one per line (empty: the release declares none). A run can be
 # repeated for an existing tag from the Actions tab.
+#
+# From v2.15.64 the image job also publishes ghcr.io/foolzzz/looper. That job
+# shares its write lock with the one-time bootstrap workflow. Nothing here
+# runs on a pull request or a branch push.
 on:
   push:
     tags:
@@ -18,20 +22,24 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: ghcr-looper-image
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build, verify and publish
+  prepare:
+    name: Check the tag and build the wheel
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      image_release: ${{ steps.classify.outputs.image_release }}
+      version: ${{ steps.classify.outputs.version }}
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
     services:
       postgres:
         image: postgres:16
@@ -68,11 +76,17 @@ jobs:
           git merge-base --is-ancestor "$TAG" origin/main || { echo "::error::$TAG is not on main"; exit 1; }
           version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           package="$(python -c 'import looper; print(looper.__version__)')"
-          [ "v$version" = "$TAG" ] && [ "$package" = "$version" ] \
-            || { echo "::error::$TAG does not match pyproject $version / looper $package"; exit 1; }
+          if [ "v$version" != "$TAG" ] || [ "$package" != "$version" ]; then
+            echo "::error::$TAG does not match pyproject $version / looper $package"
+            exit 1
+          fi
           for f in "docs/releases/$TAG.md" "docs/releases/$TAG.surfaces"; do
             [ -f "$f" ] || { echo "::error::$f is missing"; exit 1; }
           done
+
+      - name: Classify a wheel-only release or an image release
+        id: classify
+        run: python3 scripts/release/image_release.py classify-version --tag "$TAG" --github-output "$GITHUB_OUTPUT"
 
       - name: Check the release body
         run: |
@@ -80,6 +94,10 @@ jobs:
           surfaces=()
           while IFS= read -r arg; do surfaces+=("$arg"); done < <(scripts/release-surface-args.sh "docs/releases/$TAG.surfaces")
           uv run --extra test python examples/release/release-readiness-doc-smoke.py --release-notes "docs/releases/$TAG.md" "${surfaces[@]}"
+
+      - name: Check the image release sentences
+        if: steps.classify.outputs.image_release == 'true'
+        run: python3 scripts/release/image_release.py check-release-notes --notes "docs/releases/$TAG.md" --version "$TAG"
 
       - name: Build the dashboard
         run: scripts/stage-dashboard.sh
@@ -89,25 +107,467 @@ jobs:
           LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: uv run python examples/release/agent-serve-wheel-smoke.py
 
-      - name: Build the wheel
-        run: uv build --wheel --out-dir dist
+      - name: Set up Docker Buildx
+        if: steps.classify.outputs.image_release == 'true'
+        uses: docker/setup-buildx-action@v3
 
-      - name: Publish the release
+      - name: Prepare image build metadata
+        if: steps.classify.outputs.image_release == 'true'
+        id: meta
+        run: |
+          set -euo pipefail
+          revision="$(git rev-parse HEAD)"
+          deps_exclude_newer="$(git log -1 --format=%cI)"
+          [ -n "$deps_exclude_newer" ]
+          echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+          echo "deps_exclude_newer=${deps_exclude_newer}" >> "$GITHUB_OUTPUT"
+
+      - name: Build the wheel with the image toolchain
+        if: steps.classify.outputs.image_release == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: wheel
+          provenance: false
+          build-args: |
+            DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}
+          outputs: type=local,dest=dist/release-wheel
+          cache-from: type=gha,scope=docker-release-wheel
+          cache-to: type=gha,mode=max,scope=docker-release-wheel
+
+      - name: Check the exported wheel
+        if: steps.classify.outputs.image_release == 'true'
+        run: |
+          set -euo pipefail
+          set -- dist/release-wheel/looper-*.whl
+          [ "$#" -eq 1 ]
+          ( cd dist/release-wheel && sha256sum -c -- ./*.whl.sha256 )
+
+      - name: Check that the exported wheel runs looper serve
+        if: steps.classify.outputs.image_release == 'true'
+        env:
+          LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          set -euo pipefail
+          set -- dist/release-wheel/looper-*.whl
+          [ "$#" -eq 1 ]
+          uv run python examples/release/agent-serve-wheel-smoke.py --wheel "$1"
+
+      - name: Build the wheel
+        if: steps.classify.outputs.image_release != 'true'
+        run: uv build --wheel --out-dir dist/release-wheel
+
+      - name: Stage one wheel for the release
+        run: |
+          set -euo pipefail
+          mkdir -p dist/upload
+          set -- dist/release-wheel/looper-*.whl
+          [ "$#" -eq 1 ]
+          cp "$1" "dist/upload/$(basename "$1")"
+
+      - name: Upload the release wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-wheel
+          path: dist/upload/
+          if-no-files-found: error
+          retention-days: 1
+
+  image:
+    name: Publish the multi-arch image
+    needs: prepare
+    if: needs.prepare.outputs.image_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      promote: ${{ steps.promote_plan.outputs.promote }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Prepare image build metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          revision="$(git rev-parse HEAD)"
+          deps_exclude_newer="$(git log -1 --format=%cI)"
+          [ -n "$deps_exclude_newer" ]
+          [ "v${VERSION}" = "$TAG" ]
+          echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+          echo "deps_exclude_newer=${deps_exclude_newer}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the release wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: release-wheel
+          path: dist/wheel
+
+      - name: Require one wheel in the build context
+        run: |
+          set -euo pipefail
+          set -- dist/wheel/looper-*.whl
+          [ "$#" -eq 1 ]
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read the package before pushing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/before.json"
+
+      - name: Record package visibility before the push
+        id: visibility_before
+        run: |
+          python3 scripts/release/image_release.py decide-visibility \
+            --state "$RUNNER_TEMP/before.json" \
+            --phase before \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Select the previous image
+        id: predecessor
+        run: |
+          python3 scripts/release/image_release.py decide-predecessor \
+            --state "$RUNNER_TEMP/before.json" \
+            --candidate "$VERSION" \
+            --baseline scripts/release/first_image_baseline.json \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Download the locked previous wheel
+        if: steps.predecessor.outputs.source == 'wheel'
+        env:
+          WHEEL_URL: ${{ steps.predecessor.outputs.wheel_url }}
+          WHEEL_SHA256: ${{ steps.predecessor.outputs.wheel_sha256 }}
+          WHEEL_VERSION: ${{ steps.predecessor.outputs.wheel_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/previous-wheel
+          wheel="dist/previous-wheel/looper-${WHEEL_VERSION}-py3-none-any.whl"
+          curl -fsSL --retry 3 -o "$wheel" "$WHEEL_URL"
+          python3 scripts/release/image_release.py verify-wheel --path "$wheel" --sha256 "$WHEEL_SHA256"
+          ( cd dist/previous-wheel && echo "${WHEEL_SHA256}  looper-${WHEEL_VERSION}-py3-none-any.whl" | sha256sum -c - )
+
+      - name: Build the previous image from the locked wheel
+        if: steps.predecessor.outputs.source == 'wheel'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          provenance: false
+          load: true
+          tags: looper:previous
+          build-contexts: |
+            wheel=dist/previous-wheel
+          build-args: |
+            DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}
+            LOOPER_SOURCE=https://github.com/foolzzz/looper
+            LOOPER_REVISION=${{ steps.meta.outputs.revision }}
+            LOOPER_VERSION=${{ steps.predecessor.outputs.wheel_version }}
+          cache-from: type=gha,scope=docker-release-runtime
+          cache-to: type=gha,mode=max,scope=docker-release-runtime
+
+      - name: Pull the previous image by digest
+        if: steps.predecessor.outputs.source == 'ghcr'
+        env:
+          PREVIOUS_DIGEST: ${{ steps.predecessor.outputs.previous_digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$PREVIOUS_DIGEST" ]
+          docker pull "ghcr.io/foolzzz/looper@${PREVIOUS_DIGEST}"
+
+      - name: Name the previous image
+        id: previous
+        env:
+          SOURCE: ${{ steps.predecessor.outputs.source }}
+          PREVIOUS_DIGEST: ${{ steps.predecessor.outputs.previous_digest }}
+        run: |
+          set -euo pipefail
+          if [ "$SOURCE" = "wheel" ]; then
+            echo "previous_image=looper:previous" >> "$GITHUB_OUTPUT"
+          elif [ "$SOURCE" = "ghcr" ]; then
+            echo "previous_image=ghcr.io/foolzzz/looper@${PREVIOUS_DIGEST}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::this image release has no previous image"
+            exit 1
+          fi
+
+      - name: Build the amd64 candidate
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          provenance: false
+          load: true
+          tags: looper:candidate
+          build-contexts: |
+            wheel=dist/wheel
+          build-args: |
+            DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}
+            LOOPER_SOURCE=https://github.com/foolzzz/looper
+            LOOPER_REVISION=${{ steps.meta.outputs.revision }}
+            LOOPER_VERSION=${{ env.VERSION }}
+          cache-from: type=gha,scope=docker-release-runtime
+          cache-to: type=gha,mode=max,scope=docker-release-runtime
+
+      - name: Check the amd64 candidate
+        run: |
+          set -euo pipefail
+          actual="$(docker run --rm looper:candidate --version)"
+          [ "$actual" = "looper ${VERSION}" ]
+          uid="$(docker run --rm --entrypoint id looper:candidate -u)"
+          [ "$uid" = "10001" ]
+
+      - name: Smoke the arm64 candidate
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/arm64
+          provenance: false
+          load: true
+          tags: looper:candidate-arm64
+          build-contexts: |
+            wheel=dist/wheel
+          build-args: |
+            DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}
+            LOOPER_SOURCE=https://github.com/foolzzz/looper
+            LOOPER_REVISION=${{ steps.meta.outputs.revision }}
+            LOOPER_VERSION=${{ env.VERSION }}
+          cache-from: type=gha,scope=docker-release-runtime
+          cache-to: type=gha,mode=max,scope=docker-release-runtime
+
+      - name: Check the arm64 smoke
+        run: |
+          set -euo pipefail
+          actual="$(docker run --rm --platform linux/arm64 looper:candidate-arm64 --version)"
+          [ "$actual" = "looper ${VERSION}" ]
+          uid="$(docker run --rm --platform linux/arm64 --entrypoint id looper:candidate-arm64 -u)"
+          [ "$uid" = "10001" ]
+
+      - name: Run the upgrade acceptance
+        env:
+          PREVIOUS_IMAGE: ${{ steps.previous.outputs.previous_image }}
+        run: |
+          set -euo pipefail
+          script="docker/acceptance/upgrade.sh"
+          if [ ! -f "$script" ]; then
+            echo "::error::$script is not in this checkout. The compose change supplies it; an image release cannot publish without that acceptance."
+            exit 1
+          fi
+          bash "$script" --previous-image "$PREVIOUS_IMAGE" --candidate-image looper:candidate
+
+      - name: Push the index by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          provenance: mode=min
+          sbom: false
+          build-contexts: |
+            wheel=dist/wheel
+          build-args: |
+            DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}
+            LOOPER_SOURCE=https://github.com/foolzzz/looper
+            LOOPER_REVISION=${{ steps.meta.outputs.revision }}
+            LOOPER_VERSION=${{ env.VERSION }}
+          annotations: |
+            index:org.opencontainers.image.source=https://github.com/foolzzz/looper
+            index:org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
+            manifest:org.opencontainers.image.source=https://github.com/foolzzz/looper
+            manifest:org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
+          outputs: type=image,name=ghcr.io/foolzzz/looper,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-release-runtime
+          cache-to: type=gha,mode=max,scope=docker-release-runtime
+
+      - name: Reuse the version tag or refuse a different digest
+        id: tag
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ]
+          python3 scripts/release/image_release.py decide-tag \
+            --state "$RUNNER_TEMP/before.json" \
+            --tag "$TAG" \
+            --built-digest "$DIGEST" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Point the version tag at the built digest
+        if: steps.tag.outputs.tag_action == 'create'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --tag "ghcr.io/foolzzz/looper:${TAG}" \
+            "ghcr.io/foolzzz/looper@${DIGEST}"
+
+      - name: Read the package after pushing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/after.json"
+
+      - name: Require a public package before the release continues
+        run: |
+          python3 scripts/release/image_release.py decide-visibility \
+            --state "$RUNNER_TEMP/after.json" \
+            --phase after \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Pull the version index without logging in
+        env:
+          GH_TOKEN: ""
+          GITHUB_TOKEN: ""
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/image_release.py anonymous-pull \
+            --reference "$TAG" \
+            --expected-digest "$DIGEST"
+
+      - name: Plan whether the mutable tag may move
+        id: promote_plan
+        run: |
+          python3 scripts/release/image_release.py decide-latest \
+            --state "$RUNNER_TEMP/after.json" \
+            --candidate "$VERSION" \
+            --github-output "$GITHUB_OUTPUT"
+
+  publish:
+    name: Verify and publish the release
+    needs: [prepare, image]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.image.result == 'success' || needs.image.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      IMAGE_RELEASE: ${{ needs.prepare.outputs.image_release }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+      PROMOTE: ${{ needs.image.outputs.promote }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        run: python -m pip install uv
+
+      - name: Download the release wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: release-wheel
+          path: dist
+
+      - name: Check the release body and the wheel again
         run: |
           set -euo pipefail
           wheel="dist/looper-${TAG#v}-py3-none-any.whl"
-          [ -f "$wheel" ] || { echo "::error::$wheel was not built"; exit 1; }
-          # A draft first: install.sh reads the latest published release, so it
+          [ -f "$wheel" ]
+          if [ "$IMAGE_RELEASE" = "true" ]; then
+            python3 scripts/release/image_release.py check-release-notes --notes "docs/releases/$TAG.md" --version "$TAG"
+          fi
+          surfaces=()
+          while IFS= read -r arg; do surfaces+=("$arg"); done < <(scripts/release-surface-args.sh "docs/releases/$TAG.surfaces")
+          uv run --extra test python examples/release/release-readiness-doc-smoke.py --release-notes "docs/releases/$TAG.md" "${surfaces[@]}"
+
+      - name: Record the draft when the release is missing or already a draft
+        run: |
+          set -euo pipefail
+          wheel="dist/looper-${TAG#v}-py3-none-any.whl"
+          [ -f "$wheel" ]
+          # A draft first: install.sh reads the newest published release, so it
           # never sees this one before its wheel and body are in place.
+          # An already published release stays published.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --draft --title "Looper $TAG" --notes-file "docs/releases/$TAG.md"
+            draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            if [ "$draft" = "true" ]; then
+              gh release edit "$TAG" --draft --title "Looper $TAG" --notes-file "docs/releases/$TAG.md"
+            fi
             gh release upload "$TAG" "$wheel" --clobber
           else
             gh release create "$TAG" "$wheel" --draft --verify-tag --title "Looper $TAG" --notes-file "docs/releases/$TAG.md"
           fi
+
+      - name: Read the release back
+        run: |
+          set -euo pipefail
+          wheel="dist/looper-${TAG#v}-py3-none-any.whl"
           gh release view "$TAG" --json body --jq .body > readback.md
           surfaces=()
           while IFS= read -r arg; do surfaces+=("$arg"); done < <(scripts/release-surface-args.sh "docs/releases/$TAG.surfaces")
           uv run --extra test python examples/release/release-readiness-doc-smoke.py --release-notes readback.md "${surfaces[@]}"
           gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$(basename "$wheel")"
-          gh release edit "$TAG" --draft=false --latest
+
+      - name: Set up Docker Buildx
+        if: env.IMAGE_RELEASE == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: env.IMAGE_RELEASE == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote latest and publish the release
+        run: |
+          set -euo pipefail
+          if [ "$IMAGE_RELEASE" = "true" ]; then
+            [ -n "$DIGEST" ]
+            if [ "$PROMOTE" = "move" ]; then
+              docker buildx imagetools create \
+                --tag "ghcr.io/foolzzz/looper:latest" \
+                "ghcr.io/foolzzz/looper@${DIGEST}"
+              gh release edit "$TAG" --draft=false --latest
+            elif [ "$PROMOTE" = "keep" ]; then
+              gh release edit "$TAG" --draft=false --latest=false
+            else
+              echo "::error::refusing to publish without a plan for the latest tag"
+              exit 1
+            fi
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi

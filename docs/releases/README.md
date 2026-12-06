@@ -70,12 +70,97 @@ so every release carries one, built from its tag. Users upgrade by running
       service: it builds the wheel from a clean copy of the tracked files,
       installs it into a fresh virtualenv and runs the installed
       `looper serve`;
-   5. builds the wheel and creates the release as a draft with the body and
-      the wheel, reads the body back, checks it again and only then publishes
-      it as the latest release, so the latest release never lacks its wheel.
+   5. builds the wheel with the Dockerfile `wheel` target (the same bytes the
+      image installs), runs `agent-serve-wheel-smoke.py` on that wheel, and
+      uploads it;
+   6. for v2.15.64 and later, builds the multi-arch image, runs the upgrade
+      acceptance, pushes the version tag only after that acceptance, and
+      requires an anonymous pull of the index and both platform manifests.
+      v2.15.63 and earlier stay wheel-only and skip this step;
+   7. only after that image gate, creates the release as a draft with the
+      body and the wheel, reads the body back, checks it again and only then
+      publishes it. The draft is not created when the image gate fails.
 
 A failed run can be repeated for the same tag from the Actions tab
-(`workflow_dispatch` with the tag).
+(`workflow_dispatch` with the tag). A rerun reuses an image digest that was
+already verified and refuses a version tag that would point at a different
+digest. It does not turn a published release back into a draft.
+
+## Image release, from v2.15.64
+
+v2.15.64 is the first release that publishes
+`ghcr.io/foolzzz/looper`. The workflow pushes `linux/amd64` and
+`linux/arm64` as one index, with BuildKit provenance in `mode=min`, and
+moves the `latest` image tag only from the publish job. `latest` is a
+movable tag: a rerun of an older version does not move it backwards.
+
+The release body for an image release must contain the pull command for
+that version, the sentence `The latest tag is movable.`, and, for v2.15.64
+only, the sentence `The package is permanently public.` The workflow
+rejects the release without them. Point readers at the deployment page for
+the compose setup.
+
+The first image release does not pull a previous GHCR image. Its upgrade
+acceptance installs the locked previous public wheel,
+[v2.15.62](https://github.com/foolzzz/looper/releases/tag/v2.15.62), through
+the image's runtime target. v2.15.63 was not a public release when that
+pair was fixed. If a newer public release exists below v2.15.64, the job
+fails until `scripts/release/first_image_baseline.json` is updated to that
+wheel's URL and SHA-256. From v2.15.65 on, the job pulls the previous
+formal image by digest. A bootstrap tag, `latest`, the candidate tag, and
+a release that only has a wheel are not that previous image. If the
+registry query fails, or the expected previous image is missing, the job
+fails instead of treating the release as the first one.
+
+The upgrade acceptance calls
+`docker/acceptance/upgrade.sh --previous-image <ref> --candidate-image <ref>`
+before the version tag is pushed. The candidate ref is the local image
+`looper:candidate`. The previous ref is `looper:previous` for v2.15.64 and
+`ghcr.io/foolzzz/looper@sha256:…` afterwards.
+
+Nothing in a pull request builds or pushes this image. `packages: write`
+is only on the tag workflow's image job and publish job, and on the
+bootstrap workflow's push job.
+
+## One-time bootstrap
+
+An administrator publishes the package once, before the v2.15.64 tag,
+from the default branch of `foolzzz/looper`. Forks cannot run it. The
+maintainer opens Actions → Docker bootstrap image → Run workflow and sets
+both inputs:
+
+- `expected_sha`: the full commit SHA of that default-branch commit. It
+  must equal the commit the run checks out.
+- `confirm_bootstrap`: true. The input states that an administrator
+  afterwards makes the package public, permanently.
+
+The run builds `linux/amd64` and `linux/arm64` and pushes only
+`ghcr.io/foolzzz/looper:bootstrap-<run id>`. It does not push `latest`, a
+version tag, or a GitHub Release, and it does not change visibility. A
+rerun of the same run reuses that digest and fails if the tag would point
+somewhere else.
+
+The job summary prints the digest and the settings path. After the push,
+an administrator opens Packages → looper → Package settings → Danger Zone
+→ Change visibility → Public, confirms the repository link (Connect
+repository → foolzzz/looper) and Actions access, then checks the digest
+from a client that is not logged in to the registry.
+
+## When the visibility gate fails
+
+The release job records whether the package exists before it pushes the
+version tag. If the package does not exist, the job fails without creating
+it and without creating a release draft. Run the bootstrap workflow first.
+
+If the package exists but is still private after the push, the job fails
+immediately. It does not wait, and it does not start the publish job. The
+log names the same settings path, the repository-link check, and how to
+rerun: Actions → Release → Run workflow, with the same tag. Make the
+package public, then rerun. The rerun keeps the verified digest.
+
+A failed push also names that settings path so the Actions access and the
+repository link can be checked. Authentication failures, query failures
+and network failures are reported separately and block the release.
 
 ## What the release body must contain
 
