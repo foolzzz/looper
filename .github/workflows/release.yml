@@ -223,6 +223,8 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
+      actions: read
+      pull-requests: read
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     services:
@@ -274,6 +276,11 @@ jobs:
           for f in "docs/releases/$TAG.md" "docs/releases/$TAG.surfaces"; do
             [ -f "$f" ] || { echo "::error::$f is missing"; exit 1; }
           done
+
+      - name: Require installed runtime tests at the release PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release/check_installed_tests.py "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
 
       - name: Check the release body
         run: |

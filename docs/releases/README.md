@@ -76,7 +76,9 @@ so every release carries one, built from its tag. Users upgrade by running
       completed, successful **Installed runtime tests** run at that PR's
       head SHA with a successful `installed` job in that run attempt. The
       check logs the run link and job state, or reports that no run exists
-      at that head;
+      at that head. The wheel-only job and the image prepare job both run
+      this check after the tag and file checks and before the release-body
+      check;
    3. runs `release-readiness-doc-smoke` on the committed body with its
       surfaces;
    4. builds the dashboard from `web/` into `looper/web/dashboard`
@@ -115,6 +117,20 @@ v2.15.64 is the first release that publishes
 `linux/arm64` as one index, with BuildKit provenance in `mode=min`, and
 moves the `latest` image tag only from the promote job. `latest` is a
 movable tag: a rerun of an older version does not move it backwards.
+
+The image path runs these checks in order and stops before it builds a
+wheel, pushes an image, or publishes the release:
+
+1. checks that the tag is `vX.Y.Z`, is on `main`, matches
+   `pyproject.toml` and `looper.__version__`, and that both release files
+   exist;
+2. finds the merged release PR from the tag's commit and requires a
+   completed, successful **Installed runtime tests** run at that PR's
+   head SHA with a successful `installed` job in that run attempt. The
+   check logs the run link and job state, or reports that no run exists
+   at that head;
+3. runs `release-readiness-doc-smoke` on the committed body with its
+   surfaces.
 
 The release body for an image release must contain the pull command for
 that version, the sentence `The latest tag is movable.`, and, for v2.15.64

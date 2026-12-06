@@ -1039,9 +1039,16 @@ def _refuse_moved_target(
     source: RecordSource,
     cache: dict[str, str | None],
 ) -> None:
-    """Bind the target ref to its commit, independent of the run that executed."""
+    """Bind the target ref to its commit, independent of the run that executed.
+
+    An absent target ref is a guard. It must not fall through into accepting
+    a record. A first release still has a target ref and no archive, so that
+    path returns missing and does not return found.
+    """
     current = _commit_at_ref(transport, headers, source.ref, cache)
-    if current is not None and current != source.revision:
+    if current is None:
+        raise ReleaseFailure("guard", "release target ref is absent")
+    if current != source.revision:
         raise ReleaseFailure("guard", "release target ref points at another commit")
 
 

@@ -900,6 +900,37 @@ def test_a_target_tag_at_another_commit_is_refused(tmp_path: Path) -> None:
     assert not any(url.endswith("/artifacts/4/zip") for url in calls)
 
 
+def test_an_absent_target_ref_is_refused_before_a_record_is_accepted(tmp_path: Path) -> None:
+    """A missing target ref is a guard even when the archive would otherwise match."""
+    name = "looper-image-digest-v2.15.64"
+    calls: list[str] = []
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        calls.append(url)
+        if method == "GET" and url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(200, _run_payload())
+        if url.endswith("/artifacts/4/zip"):
+            return _http(200, _publication_zip(DIGEST_A))
+        raise AssertionError(url)
+
+    output = tmp_path / "publication.json"
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(
+            ScriptedTransport(respond),
+            tmp_path,
+            refs={
+                "refs/tags/v2.15.64": None,
+                "refs/heads/v2.15.64": None,
+            },
+        )
+    assert caught.value.kind == "guard"
+    assert "absent" in str(caught.value)
+    assert not output.exists()
+    assert not any(url.endswith("/artifacts/4/zip") for url in calls)
+
+
 def test_fetch_record_reads_the_newest_publication(tmp_path: Path) -> None:
     fields = {"ref": "refs/tags/v2.15.65", "execution_ref": "refs/tags/v2.15.65"}
     older = _publication_zip(DIGEST_B, **fields)
@@ -1567,7 +1598,11 @@ def test_release_image_gate_uses_the_shared_lock_and_the_upgrade_script() -> Non
         assert doc["jobs"][name]["concurrency"]["group"] == "ghcr-looper-image"
         assert doc["jobs"][name]["concurrency"]["cancel-in-progress"] is False
     assert doc["jobs"]["release"]["concurrency"]["group"] == "release-${{ inputs.tag || github.ref_name }}"
-    assert doc["jobs"]["prepare"]["permissions"] == {"contents": "read"}
+    assert doc["jobs"]["prepare"]["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "pull-requests": "read",
+    }
     assert doc["jobs"]["image"]["permissions"] == {
         "contents": "read",
         "packages": "write",
