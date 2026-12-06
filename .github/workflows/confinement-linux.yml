@@ -91,12 +91,12 @@ jobs:
           echo "var-run-before=$(stat -c '%F %N' /var/run)"
           sudo mkdir -p /run/postgresql
           if [[ -L /var/run ]]; then
-            stage=$(sudo mktemp -d /var/run-bind.XXXXXX)
-            sudo mount --bind /run "${stage}"
+            # mount --move is rejected here: the runner's / is a shared
+            # subtree. Replace the symlink, then bind /run onto the new
+            # directory in place.
             sudo rm /var/run
             sudo mkdir /var/run
-            sudo mount --move "${stage}" /var/run
-            sudo rmdir "${stage}"
+            sudo mount --bind /run /var/run
           fi
           if [[ -L /var/run ]]; then
             echo "var-run is still a symlink"
