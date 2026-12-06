@@ -420,6 +420,9 @@ class DshRuntime(RuntimeAdapter):
     cache_writes_untimed = True
     read_only = ReadOnly.PERMISSIONS
     can_fork_consult = True
+    # CLI mode requires the Looper stdio MCP bridge for manager/planner roles, so it cannot build
+    # bridge-free side runs (EMPTY_LIBRARY); DshRunnerRuntime overrides this to True.
+    can_side_run = False
 
     def capabilities_for(self, version: str | None) -> frozenset[Capability]:
         return self.capabilities if version == SUPPORTED_VERSION else frozenset()
