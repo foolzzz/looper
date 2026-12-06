@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TypedDict
 
-from ..db import profile_registry as db
 from ..db.connection import PoolNotInitializedError, get_pool
-from .agent_settings import AgentProfile, AgentSettings, Layer
+from .agent_settings import AgentProfile, AgentSettings, Launch, Layer
 from .model_modes import CLAUDE, DEEPSEEK
 from .profile_registry import ResolvedAgentProfile
 from .ops import ErrorCode, OpError, Turn
@@ -40,6 +41,28 @@ class Assignment:
     mode_id: str
     profile_id: str | None
     strict: bool
+
+
+_record_choice: ContextVar[tuple[str, AgentProfile, ChoiceSource] | None] = ContextVar(
+    "model_mode_record_choice", default=None)
+
+
+@contextmanager
+def record_launch(launch: Launch | None, source: ChoiceSource | None) -> Iterator[None]:
+    """Carry the launch's selection into the record writer without changing run metadata."""
+    choice = None
+    if launch is not None and (role := getattr(launch, "role", None)) is not None:
+        choice = (use_for_role(role.value), launch.profile, source or source_for(launch.settings))
+    token = _record_choice.set(choice)
+    try:
+        yield
+    finally:
+        _record_choice.reset(token)
+
+
+async def selection_for_record(pool) -> ModeSelection | None:
+    choice = _record_choice.get()
+    return await run_selection(*choice, pool=pool) if choice is not None else None
 
 
 class OutsideModelMode(OpError):
@@ -83,9 +106,15 @@ async def assignment_for(use_id: str, *, pool) -> Assignment | None:
 
 async def _selection(use_id: str, chosen_id: str, source: ChoiceSource, assignment: Assignment, *,
                      pool, chosen: AgentProfile | None = None) -> ModeSelection:
-    assigned = await db.get_profile(assignment.profile_id, pool=pool) if assignment.profile_id else None
+    ids = [profile_id for profile_id in (assignment.profile_id, chosen_id if chosen is None else None)
+           if profile_id is not None]
+    rows = await pool.fetch(
+        "SELECT a.id, a.runtime_id, m.provider_id FROM agent_profiles a "
+        "JOIN llm_models m ON m.id = a.model_id WHERE a.id = ANY($1::text[])", ids) if ids else ()
+    bindings = {row["id"]: row for row in rows}
+    assigned = bindings.get(assignment.profile_id)
     if chosen is None:
-        row = await db.get_profile(chosen_id, pool=pool)
+        row = bindings.get(chosen_id)
         runtime_id = row["runtime_id"] if row else None
         provider_id = row["provider_id"] if row else None
     else:
@@ -99,11 +128,8 @@ async def _selection(use_id: str, chosen_id: str, source: ChoiceSource, assignme
     )
 
 
-async def run_selection(use_id: str, profile: AgentProfile, source: ChoiceSource) -> ModeSelection | None:
-    try:
-        pool = get_pool()
-    except PoolNotInitializedError:
-        return None
+async def run_selection(use_id: str, profile: AgentProfile, source: ChoiceSource, *, pool=None) -> ModeSelection | None:
+    pool = pool or get_pool()
     assignment = await assignment_for(use_id, pool=pool)
     if assignment is None or assignment.profile_id == profile.id:
         return None
@@ -124,7 +150,7 @@ async def check_choice(use_id: str, chosen_id: str, source: ChoiceSource, *, tas
     selection = await _selection(use_id, chosen_id, source, assignment, pool=pool)
     await pool.execute("INSERT INTO model_mode_refusals(task_id, selection) VALUES ($1, $2::jsonb)",
                        task_id, json.dumps(selection))
-    allowed = [assignment.profile_id] if assignment.profile_id else []
+    allowed = [assignment.profile_id] if assignment.profile_id and selection["runtime_differs"] is not None else []
     raise OutsideModelMode(
         ErrorCode.FORBIDDEN,
         f"Profile {chosen_id!r} is outside the active model mode for {use_id}. "

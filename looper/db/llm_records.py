@@ -185,7 +185,14 @@ async def start_record(
     agent id says (``run_kind_of``); ``parent_record_id`` is the run that started it."""
     if run_kind is not None and run_kind not in RUN_KINDS:
         raise ValueError(f"unknown run kind {run_kind!r}")
+    from ..agents.mode_selection import selection_for_record
+
     pool = pool or get_pool()
+    if mode_selection is None:
+        try:
+            mode_selection = await selection_for_record(pool)
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError, OSError):
+            logger.warning("could not read model mode attribution for %s", agent_id, exc_info=True)
     row = await pool.fetchrow(
         """
         INSERT INTO llm_records

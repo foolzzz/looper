@@ -2196,41 +2196,36 @@ class ClaudeRunRecorder:
                 self._spend.cap = reservation.usd
         self._track(datetime.now(timezone.utc))
         try:
-            selection = None
-            if role is not None:
-                from .mode_selection import run_selection, source_for, use_for_role
+            from .mode_selection import record_launch
 
-                use_id = use_for_role(role.value)
-                source = self._choice_source or source_for(self._launch.settings)
-                selection = await run_selection(use_id, self._launch.profile, source)
-            self._record_id = await llm_records.start_record(
-                **({"mode_selection": selection} if selection is not None else {}),
-                agent_id=self._agent_id,
-                task_id=self._task_id,
-                session_id=self._session_id,
-                input_text=self._input_text,
-                run_kind=self._run_kind,
-                parent_record_id=self._parent_record_id,
-                metadata={
-                    "command": self._command,
-                    **admission.record_metadata(),
-                    # What Looper composed to append (project instructions it adds for a runtime are named below);
-                    # Claude Code's own prompt is not included.
-                    **(self._system_prompt.record() if self._system_prompt is not None else {}),
-                    # The model asked for and where it came from; the variables' names, not their values.
-                    **(await asyncio.to_thread(self._launch.record) if self._launch is not None else {}),
-                    # The project's own instruction files this run is given, and how.
-                    **({"project_instructions": self._given_instructions()} if self._launch is not None else {}),
-                    "cwd": self._cwd,
-                    # The task step a Worker or Reviewer ran, so its run stays tied to that step.
-                    **({"step_id": self._step_id} if self._step_id else {}),
-                    # The resident process that served this turn, for a long-lived agent.
-                    **({"pid": self._pid} if self._pid is not None else {}),
-                    # A turn Claude ran on its own, answering no user message (input_text says so too).
-                    **({"autonomous": True} if self._autonomous else {}),
-                    **(reservation.metadata() if reservation is not None else {}),
-                },
-            )
+            with record_launch(self._launch, self._choice_source):
+                self._record_id = await llm_records.start_record(
+                    agent_id=self._agent_id,
+                    task_id=self._task_id,
+                    session_id=self._session_id,
+                    input_text=self._input_text,
+                    run_kind=self._run_kind,
+                    parent_record_id=self._parent_record_id,
+                    metadata={
+                        "command": self._command,
+                        **admission.record_metadata(),
+                        # What Looper composed to append (project instructions it adds for a runtime are named below);
+                        # Claude Code's own prompt is not included.
+                        **(self._system_prompt.record() if self._system_prompt is not None else {}),
+                        # The model asked for and where it came from; the variables' names, not their values.
+                        **(await asyncio.to_thread(self._launch.record) if self._launch is not None else {}),
+                        # The project's own instruction files this run is given, and how.
+                        **({"project_instructions": self._given_instructions()} if self._launch is not None else {}),
+                        "cwd": self._cwd,
+                        # The task step a Worker or Reviewer ran, so its run stays tied to that step.
+                        **({"step_id": self._step_id} if self._step_id else {}),
+                        # The resident process that served this turn, for a long-lived agent.
+                        **({"pid": self._pid} if self._pid is not None else {}),
+                        # A turn Claude ran on its own, answering no user message (input_text says so too).
+                        **({"autonomous": True} if self._autonomous else {}),
+                        **(reservation.metadata() if reservation is not None else {}),
+                    },
+                )
             admission.bind_record(self._record_id)
             from .llmrec import LlmrecRoute
             from .llmrec.control import bind

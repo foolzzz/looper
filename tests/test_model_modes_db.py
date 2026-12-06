@@ -278,6 +278,8 @@ def test_assignment_shape_is_checked_on_create_and_update(monkeypatch, use_id, r
 
 
 def test_builtin_deepseek_switches_with_a_complete_runner_binding(monkeypatch):
+    from looper.agents.agent_settings import AgentType, load_agent_settings
+    from looper.agents.mode_selection import ChoiceSource, run_selection
     from looper.agents.runtimes import ADAPTERS, dsh
     from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
     from looper.agents.runtimes.pricing import BUILTIN_PRICES, PRICE_FIELDS
@@ -328,6 +330,10 @@ def test_builtin_deepseek_switches_with_a_complete_runner_binding(monkeypatch):
         assert result["status"] == "applied"
         assert result["mode"]["usable"]
         assert any(item["reason"] == "task_manager_runtime_without_sandbox" for item in result["warnings"])
+        chosen = await load_agent_settings(AgentType.WORKER, profile_id=model_modes.CLAUDE["worker"], static=True)
+        marker = await run_selection("worker", chosen.profile, ChoiceSource.OPERATOR)
+        assert marker["assigned_profile_id"] == "agent-fixture-deepseek-v4-pro"
+        assert marker["runtime_differs"] and marker["provider_differs"]
         assert (await model_modes.switch_mode("claude", acknowledge=True))["mode"]["current"]
     run_db(check, monkeypatch)
 
@@ -403,5 +409,30 @@ def test_manager_run_keeps_source_of_a_saved_session_choice(monkeypatch, operato
         assert settings.profile.id == chosen
         selection = await run_selection("manager", settings.profile, source_for(settings))
         assert selection["source"] == source
+
+    run_db(check, monkeypatch)
+
+
+def test_unavailable_mode_audit_keeps_the_run_record(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import asyncpg
+
+    from looper.agents import mode_selection
+    from looper.agents.agent_settings import AgentType, Launch, load_agent_settings
+    from looper.agents.claude_cli import ClaudeRunRecorder
+    from looper.db import llm_records
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        settings = await load_agent_settings(AgentType.WORKER, profile_id=model_modes.CLAUDE["explorer"], static=True)
+        monkeypatch.setattr(mode_selection, "assignment_for", AsyncMock(side_effect=asyncpg.InterfaceError("fixture")))
+        recorder = ClaudeRunRecorder(agent_id="worker-example", task_id=None, command=[], cwd=".",
+                                     input_text="sample", launch=Launch(settings, role=AgentType.WORKER))
+        await recorder.start()
+        record = await llm_records.get_record(recorder.record_id, pool=pool)
+        assert record["agent_id"] == "worker-example"
+        assert "mode_selection" not in record
+        await recorder.end_left_open()
 
     run_db(check, monkeypatch)
