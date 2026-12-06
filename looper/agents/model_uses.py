@@ -16,7 +16,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from types import MappingProxyType
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
@@ -217,7 +216,7 @@ def counted_roles(use: ModelUse) -> tuple[AgentType, ...]:
 
 
 # The legacy direct Task Manager inherits its profile's prompt mode with role=None.
-LAUNCH_ROLES = MappingProxyType({
+LAUNCH_ROLES: Mapping[str, frozenset[AgentType | None]] = MappingProxyType({
     **{use.id: frozenset((*counted_roles(use), None) if use.role is AgentType.TASK_MANAGER
                         else counted_roles(use)) for use in REGISTRY},
     # Diagnostics and prompt preview never execute these launches.
@@ -492,7 +491,7 @@ def _settings_problem(settings: AgentSettings) -> str | None:
 
 
 def _launch_stop(use: ModelUse, settings: AgentSettings) -> str | None:
-    """The refusal a launch of ``use`` returns after the profile checks, or None.
+    """Preflight the profile for ``use`` and return a refusal without starting a run, or None.
 
     Processor runs and the leads check share ``unrecorded_run_problem`` with ``processor._run_once`` (the leads
     check launches through ``processor.run``). Spawned roles and explorer share it with ``spawn._problem``.
