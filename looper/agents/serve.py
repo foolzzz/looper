@@ -1214,7 +1214,7 @@ async def _run_agent_system_watched(
         await stop_component(scheduler)
         await stop_component(http_server)
         await stop_component(fleet)
-        await stop_component(supervisor, "stop_all", shutdown_bus=False)
+        await stop_component(supervisor, "stop_all")
         for runner_supervisor in runner_supervisors:
             await runner_supervisor.stop()
         await admission.stop()
@@ -1467,7 +1467,10 @@ async def _run_agent_system_watched(
             broadcaster = Broadcaster()
 
             bus = MessageBus(runtime_root=runtime_root)
-            supervisor = AgentSupervisor(bus=bus, runtime_root=runtime_root, startup_checkpoint=check_starting)
+            if ownership is not None:
+                ownership.push_async_callback(bus.shutdown)
+            supervisor = AgentSupervisor(bus=bus, runtime_root=runtime_root, startup_checkpoint=check_starting,
+                                         owns_bus=False)
             if ownership is not None:
                 ownership.push_async_callback(supervisor.stop_all)
             registry = ChannelRegistry(bus=bus)

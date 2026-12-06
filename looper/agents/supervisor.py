@@ -165,6 +165,7 @@ class AgentSupervisor:
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         startup_checkpoint: Callable[[], None] = lambda: None,
+        owns_bus: bool = True,
     ) -> None:
         self._bus = bus
         self._runtime_root = runtime_root
@@ -175,6 +176,7 @@ class AgentSupervisor:
         self._clock = clock
         self._sleep = sleep
         self._startup_checkpoint = startup_checkpoint
+        self._owns_bus = owns_bus
 
     @property
     def bus(self) -> MessageBus:
@@ -253,8 +255,8 @@ class AgentSupervisor:
         await self._publish_lifecycle(agent_id, entry.agent.agent_address, "started")
         return True
 
-    async def stop_all(self, *, shutdown_bus: bool = True) -> None:
-        """Gracefully stop all agents and the bus."""
+    async def stop_all(self) -> None:
+        """Gracefully stop all agents and the bus when owned by this supervisor."""
         self._running = False
 
         if self._health_task:
@@ -271,7 +273,7 @@ class AgentSupervisor:
             except Exception:
                 logger.exception("error stopping agent %s", agent_id)
 
-        if shutdown_bus:
+        if self._owns_bus:
             await self._bus.shutdown()
         logger.info("supervisor stopped")
 
