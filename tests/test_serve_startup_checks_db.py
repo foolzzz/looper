@@ -54,7 +54,8 @@ def test_http_answers_before_slow_advisory_check_finishes(monkeypatch, tmp_path,
             result = response.json()["result"]
             assert {c["id"] for c in result["checks"] if c["status"] == "pending"} == {
                 "claude_cli", "claude_login", "codex_login", "grok_login", "cursor_login", "ttadk",
-                "llmrec", "gateway", "lark_cli", "git", "projects_root", "provider_limits",
+                "llmrec", "gateway", "lark_cli", "git", "projects_root", "process_confinement",
+                "provider_limits",
             }
             api_v1.validate_arguments(api_v1.find("POST", "/api/v1/system/status").result, result)
 
@@ -138,7 +139,7 @@ def test_advisory_checks_overlap_and_log_in_original_order(monkeypatch, caplog):
         await serve._advisory_startup_checks(snapshot, serve.self_check.Check("database", "Database", "ok", ""),
                                             claude_bin="unused", lark_enabled=False, projects_root="")
         expected = ["claude", "codex", "grok", "cursor", "ttadk", "llmrec", "gateway", "lark", "git", "projects"]
-        assert [c["id"] for c in snapshot] == ["database", *expected]
+        assert [c["id"] for c in snapshot] == ["database", *expected, "process_confinement"]
         assert [r.message.split(":")[0].split()[-1] for r in caplog.records if "SELF-CHECK" in r.message] == expected
 
     asyncio.run(run())
