@@ -151,3 +151,23 @@ def test_release_branch_matches_installed_workflow(branch):
     assert match is not None
     # GitHub Actions evaluates startsWith without regard to case.
     assert gate.is_release_branch(branch) == branch.lower().startswith(match[1].lower())
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "job_name", "test_step"),
+    [
+        ("installed-tests.yml", "installed", "Run installed tests against local stand-ins"),
+        ("confinement-linux.yml", "bubblewrap", "Run the confinement tests"),
+    ],
+)
+def test_bubblewrap_host_preparation_precedes_tests(workflow_name, job_name, test_step):
+    path = ROOT / ".github/workflows" / workflow_name
+    workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"][job_name]["steps"]
+    test_index = next(index for index, step in enumerate(steps) if step.get("name") == test_step)
+    assert any(
+        step.get("uses") == "./.github/actions/prepare-bubblewrap"
+        and "if" not in step
+        and "continue-on-error" not in step
+        for step in steps[:test_index]
+    )
