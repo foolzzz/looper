@@ -437,3 +437,153 @@ def test_background_side_run_refuses_non_enforcing_runtime_without_starting_in_w
             await bus.shutdown()
 
     run_db(check, monkeypatch, timeout=45)
+
+
+def test_background_side_run_refuses_preexisting_dsh_cli_pin_without_starting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A pre-existing DSH CLI pin for manager.background is refused at launch without starting a process."""
+    from looper.agents import model_use_override
+    from looper.agents.runtimes import ADAPTERS
+    from looper.agents.runtimes.dsh import DshRuntime
+
+    async def check(pool: Any) -> None:
+        cli_dsh = DshRuntime()
+        monkeypatch.setitem(ADAPTERS, "dsh", cli_dsh)
+        started: list[str] = []
+        monkeypatch.setattr(cli_dsh, "resident_command", lambda *a, **kw: started.append("cmd") or [])
+        monkeypatch.setattr(cli_dsh, "resident_session", lambda label: started.append(label))
+
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, vendor_type, auth) VALUES "
+            "('prov-dsh-bg', 'DSH BG Provider', 'custom', 'api_key')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url, use_runtime_default) VALUES "
+            "('prov-dsh-bg', 'anthropic-messages', 'https://example.invalid/v1', false)"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_secrets (provider_id, api_key) VALUES ('prov-dsh-bg', 'synthetic-key')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, name, protocol) VALUES "
+            "('model-dsh-bg', 'prov-dsh-bg', 'deepseek-v4-pro', 'anthropic-messages')"
+        )
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) VALUES "
+            "('rt-dsh-bg', 'dsh-cli', 'dsh', 'native', '{run,mcp,resident_session,resume,no_tools}')"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) VALUES "
+            "('prof-dsh-bg', 'dsh/cli-bg', 'rt-dsh-bg', 'model-dsh-bg')"
+        )
+        await pool.execute(
+            "INSERT INTO model_use_profile_overrides (use_id, profile_id) VALUES ('manager.background', 'prof-dsh-bg')"
+        )
+
+        bus = MessageBus(runtime_root=tmp_path)
+        agent = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+        agent._bus = bus
+        try:
+            target = MessageEnvelope.create(
+                source=channel_address("web", "channel-web"), target=MANAGER_ADDRESS,
+                message_type=MessageType.COMPLETION_DUE,
+                payload={"text": "", "channel_context": {"chat_id": _CHAT}},
+                metadata={"origin_channel_id": "channel-web"},
+            )
+            state: dict[str, Any] = {}
+            with pytest.raises(model_use_override.OverrideUnavailable) as exc:
+                await background_turn.turn(
+                    agent, origin_kind=background_turn.TurnOrigin.COMPLETION,
+                    message="facts", metadata={}, target=target, state=state,
+                )
+            assert exc.value.reason == "side_run_unsupported"
+            assert state.get("override_error") == "side_run_unsupported"
+            assert started == []
+        finally:
+            await agent.stop()
+            await bus.shutdown()
+
+    run_db(check, monkeypatch, timeout=45)
+
+
+def test_background_override_profile_deleted_after_pin_read_returns_typed_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Clearing and deleting the pinned profile right after reading the pin converts SettingsError to
+    typed OverrideUnavailable and falls back cleanly without running the main session."""
+    from looper.agents import model_use_override
+    from looper.agents.agent_settings import AgentType
+    from looper.db import model_use_profiles
+
+    async def check(pool: Any) -> None:
+        prof_id = "prof-ephemeral-bg-race"
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "SELECT $1, $1, runtime_id, model_id FROM agent_profiles WHERE id = $2",
+            prof_id, _SIDE_PROFILE,
+        )
+        await model_use_settings.set_use("manager.background", prof_id, operator=True)
+
+        real_selected = model_use_profiles.selected
+        raced = False
+
+        async def select_then_delete(use_id: str, **kwargs: Any) -> str | None:
+            nonlocal raced
+            selected_id = await real_selected(use_id, **kwargs)
+            if use_id == "manager.background" and selected_id == prof_id and not raced:
+                raced = True
+                await model_use_settings.clear_use("manager.background", operator=True)
+                await profile_registry.delete_profile(prof_id)
+            return selected_id
+
+        monkeypatch.setattr(model_use_profiles, "selected", select_then_delete)
+
+        # Direct loader check: typed OverrideUnavailable, never bare SettingsError.
+        with pytest.raises(model_use_override.OverrideUnavailable) as exc:
+            await model_use_override.load_override_settings(
+                "manager.background", AgentType.MANAGER, manager_id="manager",
+            )
+        assert exc.value.reason == "unknown_profile"
+        assert raced is True
+
+        # End-to-end completion turn: falls back cleanly without starting main session.
+        prof_id2 = "prof-ephemeral-bg-race-2"
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "SELECT $1, $1, runtime_id, model_id FROM agent_profiles WHERE id = $2",
+            prof_id2, _SIDE_PROFILE,
+        )
+        await model_use_settings.set_use("manager.background", prof_id2, operator=True)
+        raced2 = False
+
+        async def select_then_delete_2(use_id: str, **kwargs: Any) -> str | None:
+            nonlocal raced2
+            selected_id = await real_selected(use_id, **kwargs)
+            if use_id == "manager.background" and selected_id == prof_id2 and not raced2:
+                raced2 = True
+                await model_use_settings.clear_use("manager.background", operator=True)
+                await profile_registry.delete_profile(prof_id2)
+            return selected_id
+
+        monkeypatch.setattr(model_use_profiles, "selected", select_then_delete_2)
+
+        await _seed_task(pool, tmp_path, task_id="t-bg-del-race")
+        bus = MessageBus(runtime_root=tmp_path)
+        agent = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+        agent._bus = bus
+        prepare_spy = AsyncMock(side_effect=AssertionError("main Manager must never run when override vanishes"))
+        monkeypatch.setattr(agent, "_prepare_turn", prepare_spy)
+        try:
+            await agent._handle_goal_status(_goal_status("t-bg-del-race"))
+            batch = uuid.uuid4()
+            rows = await event_store.claim("manager", "channel-web", _CHAT, batch, pool=pool)
+            await agent._tell_completion(rows, batch)
+            assert raced2 is True
+            assert prepare_spy.await_count == 0
+            assert await pool.fetchval("SELECT state FROM manager_events WHERE task_id='t-bg-del-race'") == "fallback"
+        finally:
+            await agent.stop()
+            await bus.shutdown()
+
+    run_db(check, monkeypatch, timeout=45)

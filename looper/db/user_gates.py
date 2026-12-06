@@ -299,6 +299,37 @@ async def record_reminder(step_id: str, task_id: str, text: str, *, pool: asyncp
                            "updated_at = now() WHERE step_id = $1", step_id)
 
 
+async def record_failure(
+    step_id: str,
+    task_id: str,
+    *,
+    failures: int,
+    failed_through: int,
+    failed_at: datetime,
+    message: Mapping[str, Any],
+    pool: asyncpg.Pool | None = None,
+) -> dict[str, Any] | None:
+    """Record a failed [GATE] turn's failure counters and notice without overwriting agenda, cursor, turns or step."""
+    pool = pool or get_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            f"UPDATE task_user_gates "
+            f"SET state = CASE WHEN state = 'open' THEN 'discussing' ELSE state END, "
+            f"    failures = $2, "
+            f"    failed_through = GREATEST(failed_through, $3), "
+            f"    failed_at = $4, "
+            f"    updated_at = now() "
+            f"WHERE step_id = $1 AND state NOT IN {CLOSED!r} "
+            f"RETURNING *",
+            step_id, failures, failed_through, failed_at,
+        )
+        await conn.execute(_ADD_MESSAGE.replace("RETURNING *", ""), *_message_args(task_id, message))
+        if row is not None:
+            return _gate(row)
+        existing = await conn.fetchrow("SELECT * FROM task_user_gates WHERE step_id = $1", step_id)
+        return _gate(existing) if existing is not None else None
+
+
 # --- Channels: what Looper posts of a gate's discussion, and the replies to it (agents/gate_courier, gate_routing) ---
 
 # The messages of the Planner's and Looper's not yet handled, oldest first, each with its gate and its task: where

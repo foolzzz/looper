@@ -533,3 +533,107 @@ def test_gate_side_run_reports_unavailable_override_without_silently_falling_bac
     assert len(claude.turns()) == 1  # ONLY the initial [PLAN] turn ran; main Planner NEVER ran [GATE]
     assert _gate(agent_db)["delivered_through"] == 0
     assert any("provider_disabled" in m["text"] for m in agent_db.store.gate_messages if m["kind"] == "error")
+
+
+def test_gate_side_run_stale_failure_preserves_newer_agenda_cursor_and_turns(
+    planner_claude: Any, agent_db: Any, gates_on: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stale gate failure must not overwrite a newer persisted agenda, cursor or turn count."""
+    newer_agenda = [
+        {"id": "q1", "question": "Which database?", "options": ["PostgreSQL", "SQLite"],
+         "status": "resolved", "answer": "PostgreSQL 16"},
+    ]
+
+    async def write_newer_gate_in_flight(turn_no: int, _text: str) -> None:
+        if turn_no == 1:
+            gate_row = _gate(agent_db)
+            assert gate_row is not None
+            gate_row["agenda"] = list(newer_agenda)
+            gate_row["delivered_through"] = 999
+            gate_row["turns"] = 2
+
+    _install_side_runtime(
+        monkeypatch,
+        [_gate_reply("Stale continue", "continue", OPEN_Q1)],
+        on_turn=write_newer_gate_in_flight,
+    )
+    claude = planner_claude(plan(GATE))
+
+    async def scenario(h: Any) -> None:
+        await h.start()
+        await h.until(lambda: (_gate(agent_db) or {}).get("state") == "open")
+        await _write_entry(h, agent_db, "Use PostgreSQL")
+        await h.until(lambda: (_gate(agent_db) or {}).get("failures") == 1)
+
+    drive(claude, always(WORK_OK), scenario)
+
+    gate_row = _gate(agent_db)
+    assert gate_row is not None
+    assert gate_row["agenda"] == newer_agenda
+    assert gate_row["delivered_through"] == 999
+    assert gate_row["turns"] == 2
+    assert gate_row["failures"] == 1
+    assert any(
+        m["role"] == "looper" and m["kind"] == "error" and "persisted_cursor_advanced" in m["text"]
+        for m in agent_db.store.gate_messages
+    )
+
+
+def test_gate_side_run_refuses_dsh_cli_without_starting(
+    planner_claude: Any, agent_db: Any, gates_on: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-existing DSH CLI pin for gate is refused with side_run_unsupported without starting a session."""
+    from looper.agents.profile_registry import (
+        Endpoint,
+        ModelSpec,
+        ProviderSpec,
+        ResolvedAgentProfile,
+        ResolvedModel,
+        RuntimeSpec,
+    )
+    from looper.agents.runtimes import ApiProtocol, AuthKind, VendorType
+    from looper.agents.runtimes.dsh import DshRuntime
+    from looper.agents.tiers import planner as planner_mod
+
+    cli_dsh = DshRuntime()
+    monkeypatch.setitem(ADAPTERS, "dsh", cli_dsh)
+    started: list[str] = []
+
+    def forbid_cmd(*args: Any, **kwargs: Any) -> list[str]:
+        started.append("resident_command")
+        raise AssertionError("DSH CLI must never build resident_command for a gate side run")
+
+    def forbid_session(self: Any, label: str) -> Any:
+        started.append(label)
+        raise AssertionError("DSH CLI must never create a gate side session")
+
+    monkeypatch.setattr(cli_dsh, "resident_command", forbid_cmd)
+    monkeypatch.setattr(cli_dsh, "resident_session", forbid_session.__get__(cli_dsh, DshRuntime))
+
+    provider = ProviderSpec("prov-dsh-cli", "DSH CLI", VendorType.CUSTOM, AuthKind.API_KEY, api_key="k")
+    model = ModelSpec("m-dsh-cli", provider.id, "deepseek-v4-pro", ApiProtocol.ANTHROPIC_MESSAGES)
+    resolved = ResolvedModel(model, provider, Endpoint(provider.id, ApiProtocol.ANTHROPIC_MESSAGES, "https://example.invalid/v1"))
+    dsh_profile = ResolvedAgentProfile(
+        "prof-dsh-cli", "dsh/cli",
+        RuntimeSpec("rt-dsh-cli", "dsh-cli", "dsh", capabilities=cli_dsh.capabilities),
+        model.id, resolved_model=resolved,
+    )
+
+    async def return_dsh_override(use_id: str, role: AgentType, **kwargs: Any) -> AgentSettings | None:
+        return AgentSettings(profile=dsh_profile) if use_id == "gate" else None
+
+    monkeypatch.setattr(planner_mod, "load_override_settings", return_dsh_override)
+    claude = planner_claude(plan(GATE))
+
+    async def scenario(h: Any) -> None:
+        await h.start()
+        await h.until(lambda: (_gate(agent_db) or {}).get("state") == "open")
+        await _write_entry(h, agent_db, "Use PostgreSQL")
+        await h.until(lambda: (_gate(agent_db) or {}).get("failures") == 1)
+
+    drive(claude, always(WORK_OK), scenario)
+
+    assert started == []
+    assert len(claude.turns()) == 1
+    assert _gate(agent_db)["delivered_through"] == 0
+    assert any("side_run_unsupported" in m["text"] for m in agent_db.store.gate_messages if m["kind"] == "error")

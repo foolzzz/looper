@@ -99,6 +99,7 @@ class Incompatibility(str, Enum):
     PRICE_BLOCKS_CAP = "price_blocks_cap"
     RESTRICTED_SESSIONS_UNSUPPORTED = "restricted_sessions_unsupported"
     CONSULT_FORK_UNSUPPORTED = "consult_fork_unsupported"
+    SIDE_RUN_UNSUPPORTED = "side_run_unsupported"
 
 
 @dataclass(frozen=True)
@@ -164,7 +165,7 @@ REGISTRY: tuple[ModelUse, ...] = (
          "The resident session that talks with the operator.", Requirement.RESIDENT_SESSION),
     _use("manager.background", AgentType.MANAGER, Group.CONVERSATION,
          "A manager turn that runs while the session is idle.",
-         Requirement.RESIDENT_SESSION, Requirement.READ_ONLY_ENFORCED,
+         Requirement.RESIDENT_SESSION,
          follows=Follows.MANAGER, side_effects=(SideEffect.OPERATOR_ONLY,), independent=True),
     _use("manager.handoff", AgentType.MANAGER, Group.CONVERSATION,
          "The turn the current manager session writes before it switches to another profile.",
@@ -218,9 +219,11 @@ REGISTRY: tuple[ModelUse, ...] = (
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED, no_default=True),
     _use("gate", AgentType.PLANNER, Group.TASK_EXECUTION,
          "The planner turn that answers a gate.",
-         Requirement.RESIDENT_SESSION, Requirement.READ_ONLY_ENFORCED,
+         Requirement.RESIDENT_SESSION,
          follows=Follows.PLANNER, side_effects=(SideEffect.OPERATOR_ONLY,), independent=True),
 )
+
+SIDE_RUN_USES = frozenset({"manager.background", "gate"})
 
 
 def chain_layers(role: AgentType) -> tuple[Layer, ...]:
@@ -415,18 +418,29 @@ def consult_fork_supported(profile: AgentProfile) -> bool:
     return runtime is not None and runtime.can_fork_consult
 
 
+def side_run_supported(profile: AgentProfile) -> bool:
+    from .runtimes import ADAPTERS
+
+    runtime = ADAPTERS.get(profile.runtime.type)
+    return runtime is not None and runtime.can_side_run
+
+
 def selection_incompatibilities(use: ModelUse, profile: AgentProfile, *,
                                 present: frozenset[str] | None = None) -> tuple[Incompatibility, ...]:
-    """Check a selectable profile, including the additional requirements of an explicit consult choice."""
-    reasons = incompatibilities(use, profile, present=present)
+    """Check a selectable profile, including the additional requirements of an explicit per-use choice."""
+    reasons = list(incompatibilities(use, profile, present=present))
     if use is CONSULT:
         from .agent_settings import profile_problem
 
         if not consult_fork_supported(profile):
-            reasons = (*reasons, Incompatibility.CONSULT_FORK_UNSUPPORTED)
+            reasons.append(Incompatibility.CONSULT_FORK_UNSUPPORTED)
         elif not reasons and all(profile_problem(profile, role) for role in counted_roles(use)):
-            reasons = (Incompatibility.BINDING_INVALID,)
-    return reasons
+            reasons.append(Incompatibility.BINDING_INVALID)
+    elif use.id in SIDE_RUN_USES:
+        reasons.extend(_requirement_reasons(profile, frozenset({Requirement.READ_ONLY_ENFORCED})))
+        if not side_run_supported(profile):
+            reasons.append(Incompatibility.SIDE_RUN_UNSUPPORTED)
+    return _dedupe(reasons)
 
 
 def restricted_sessions_possible() -> bool:
@@ -687,6 +701,8 @@ def assemble_use(
             reasons = selection_incompatibilities(use, selected, present=present)
             problem = ", ".join(reason.value for reason in reasons) or None
     requires = sorted(item.value for item in use.requires)
+    if override_profile_id is not None and use.id in SIDE_RUN_USES:
+        requires = sorted({*requires, Requirement.READ_ONLY_ENFORCED.value})
     notices: list[dict[str, Any]] = []
     if Requirement.CLAUDE_CODE_SANDBOX in use.requires:
         from . import chat_settings, task_manager_runtime

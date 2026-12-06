@@ -82,6 +82,7 @@ class DshRunnerRuntime(DshRuntime):
     # startup); the CLI path (``DshRuntime``) neither declares the result shape nor the launch.
     result_shapes = DshRuntime.result_shapes | {ResultShape.TASK_MANAGER_TURNS}
     task_manager_launch = True
+    can_side_run = True
 
     def __init__(self, supervisor: RunnerSupervisor | None, *, dsh: Path | None,
                  unavailable: str | None = None):

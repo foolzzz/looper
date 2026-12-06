@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from ..db import model_use_profiles, profile_registry as db_profiles
 from .agent_settings import (
-    AgentSettings, AgentType, _check_profile_settings, load_agent_settings, profile_problem,
+    AgentSettings, AgentType, SettingsError, _check_profile_settings, load_agent_settings, profile_problem,
 )
 from .model_uses import REGISTRY, Incompatibility, selection_incompatibilities
+from .profile_registry import RegistryError
 from .runtimes.api.tools import ToolCall, ToolOutcome, ToolSpec
 
 _BY_ID = {use.id: use for use in REGISTRY}
@@ -60,10 +61,20 @@ async def load_override_settings(
         ) from None
     if not override_id:
         return None
-    settings = await load_agent_settings(
-        role, project_id, task_id, profile_id=override_id, manager_session=False,
-        manager_id=manager_id, wait=False, static=True,
-    )
+    try:
+        settings = await load_agent_settings(
+            role, project_id, task_id, profile_id=override_id, manager_session=False,
+            manager_id=manager_id, wait=False, static=True,
+        )
+    except SettingsError as exc:
+        reason = str((exc.details or {}).get("reason") or "profile_unavailable")
+        raise OverrideUnavailable(use_id, override_id, str(exc), reason=reason) from None
+    except RegistryError as exc:
+        raise OverrideUnavailable(
+            use_id, override_id, str(exc),
+            reason=Incompatibility.BINDING_INVALID.value,
+            reasons=(Incompatibility.BINDING_INVALID.value,),
+        ) from None
     if settings.error:
         raise OverrideUnavailable(use_id, override_id, settings.error, reason="settings_error")
     present = await db_profiles.api_keys_set()

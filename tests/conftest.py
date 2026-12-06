@@ -882,6 +882,23 @@ class _PlanStore:
     async def gate_thread(self, step_id: str, **_: object) -> list[dict[str, Any]]:
         return [dict(m) for m in self.gate_messages if m["step_id"] == step_id]
 
+    async def record_gate_failure(
+        self, step_id: str, task_id: str, *, failures: int, failed_through: int, failed_at: Any,
+        message: Any, **_: object,
+    ) -> dict[str, Any] | None:
+        stored = self.gates.get(task_id, {}).get(step_id)
+        if stored is not None and stored["state"] not in ("passed", "cancelled", "skipped"):
+            if stored["state"] == "open":
+                stored["state"] = "discussing"
+            stored["failures"] = failures
+            stored["failed_through"] = max(int(stored.get("failed_through") or 0), int(failed_through))
+            stored["failed_at"] = failed_at
+        self.gate_messages.append({
+            "id": next(self._ids), "task_id": task_id, "author": None, "via": "",
+            "agenda_item": None, "option": None, "created_at": None, **dict(message),
+        })
+        return self._gate_row(task_id, stored) if stored is not None else None
+
     async def waits_for_planner(self, task_id: str, **_: object) -> list[dict[str, Any]]:
         """Ready, timed-out and cancel-requested waits, as ``db.waits.for_planner`` lists them, in plan order."""
         steps = self.steps.get(task_id, {})
@@ -1458,6 +1475,7 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
         (user_gates, "pending_gate_messages", "pending", store.pending_gate_messages),
         (user_gates, "gate_thread", "thread", store.gate_thread),
         (user_gates, "add_gate_message", "add_user_message", store.add_gate_message),
+        (user_gates, "record_gate_failure", "record_failure", store.record_gate_failure),
     ):
         mock = AsyncMock(side_effect=method)
         monkeypatch.setattr(module, function, mock)

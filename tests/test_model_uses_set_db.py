@@ -786,14 +786,93 @@ def test_background_and_gate_config_transfer_round_trip_and_refusals(monkeypatch
             bad_plan = await config_transfer.run_import(conn, bad, apply=True)
             by_key = {c.key: c for c in bad_plan.changes if c.section == "model_use_overrides"}
             assert by_key["manager.background"].code == "incompatible_profile"
+            assert by_key["manager.background"].reasons == ("read_only_not_enforced",)
             assert "read_only_not_enforced" in (by_key["manager.background"].reason or "")
             assert by_key["gate"].code == "incompatible_profile"
+            assert by_key["gate"].reasons == ("read_only_not_enforced",)
             assert "read_only_not_enforced" in (by_key["gate"].reason or "")
+            view_by_key = {
+                c["key"]: c for c in bad_plan.view()["changes"] if c["section"] == "model_use_overrides"
+            }
+            assert view_by_key["manager.background"]["reasons"] == ["read_only_not_enforced"]
+            assert view_by_key["gate"]["reasons"] == ["read_only_not_enforced"]
+            from looper.agents import api_v1
+
+            api_v1.validate_arguments(api_v1._PLAN, bad_plan.view())
             assert by_key["manager.handoff"].action is config_transfer.Action.SKIPPED
             # Existing valid pins remain untouched.
             assert await model_use_profiles.selections(conn=conn) == {
                 "gate": _HAIKU,
                 "manager.background": _SONNET,
             }
+
+    run_db(check, monkeypatch)
+
+
+def test_background_and_gate_refuse_dsh_cli_at_save_import_and_launch(monkeypatch) -> None:
+    """DSH in CLI mode is refused with side_run_unsupported at save, config import, and launch re-check."""
+    from looper.agents import config_transfer, model_use_override
+    from looper.agents.agent_settings import AgentType
+    from looper.agents.runtimes import ADAPTERS
+    from looper.agents.runtimes.dsh import DshRuntime
+
+    async def check(pool) -> None:
+        cli_dsh = DshRuntime()
+        monkeypatch.setitem(ADAPTERS, "dsh", cli_dsh)
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, vendor_type, auth) VALUES "
+            "('prov-dsh-cli', 'DSH CLI Provider', 'custom', 'api_key')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url, use_runtime_default) VALUES "
+            "('prov-dsh-cli', 'anthropic-messages', 'https://example.invalid/v1', false)"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_secrets (provider_id, api_key) VALUES ('prov-dsh-cli', 'synthetic-key')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, name, protocol) VALUES "
+            "('model-dsh-cli', 'prov-dsh-cli', 'deepseek-v4-pro', 'anthropic-messages')"
+        )
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) VALUES "
+            "('rt-dsh-cli', 'DSH CLI', 'dsh', 'native', '{run,mcp,resident_session,resume,no_tools}')"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) VALUES "
+            "('prof-dsh-cli', 'DSH CLI Profile', 'rt-dsh-cli', 'model-dsh-cli')"
+        )
+
+        for use_id, role in (("manager.background", AgentType.MANAGER), ("gate", AgentType.PLANNER)):
+            refused = await _refused("model_uses.set", {"use_id": use_id, "profile_id": "prof-dsh-cli"})
+            assert refused.code is ErrorCode.INVALID, use_id
+            assert refused.details == {"reason": "incompatible_profile", "reasons": ["side_run_unsupported"]}, use_id
+            assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+
+            async with pool.acquire() as conn:
+                plan = await config_transfer.run_import(
+                    conn,
+                    {"format": config_transfer.FORMAT, "model_use_overrides": {use_id: "DSH CLI Profile"}},
+                    apply=True,
+                )
+            row = next(c for c in plan.changes if c.section == "model_use_overrides" and c.key == use_id)
+            assert row.action is config_transfer.Action.SKIPPED
+            assert row.code == "incompatible_profile"
+            assert row.reasons == ("side_run_unsupported",)
+            assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+
+            await pool.execute(
+                "INSERT INTO model_use_profile_overrides (use_id, profile_id) VALUES ($1, $2)",
+                use_id, "prof-dsh-cli",
+            )
+            try:
+                with pytest.raises(model_use_override.OverrideUnavailable) as unavail:
+                    await model_use_override.load_override_settings(
+                        use_id, role, manager_id="manager" if role is AgentType.MANAGER else None,
+                    )
+                assert unavail.value.reason == "side_run_unsupported"
+                assert unavail.value.reasons == ("side_run_unsupported",)
+            finally:
+                await pool.execute("DELETE FROM model_use_profile_overrides WHERE use_id = $1", use_id)
 
     run_db(check, monkeypatch)

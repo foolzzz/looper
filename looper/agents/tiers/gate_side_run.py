@@ -246,6 +246,14 @@ async def ask_gate(
             reason=Incompatibility.READ_ONLY_NOT_ENFORCED.value,
             reasons=(Incompatibility.READ_ONLY_NOT_ENFORCED.value,),
         )
+    if not launch.runtime.can_side_run:
+        raise OverrideUnavailable(
+            "gate",
+            launch.profile.id,
+            f"Agent Profile {launch.profile.name!r} runtime {launch.runtime.label!r} cannot run a side run for gate",
+            reason=Incompatibility.SIDE_RUN_UNSUPPORTED.value,
+            reasons=(Incompatibility.SIDE_RUN_UNSUPPORTED.value,),
+        )
     launch = await llmrec.attach(launch, agent_id=planner.agent_id, task_id=planner._task_id,
                                  reuse=True, cwd=plan.work_dir)
     base_prompt = planner._system_prompt(plan, settings, knowledge, launch.settings.harness,

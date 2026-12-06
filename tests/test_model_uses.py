@@ -51,7 +51,7 @@ _BUILTIN = {
 _NO_TOOLS = frozenset({Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED})
 _REQUIRES = {
     "manager": frozenset({Requirement.RESIDENT_SESSION}),
-    "manager.background": frozenset({Requirement.RESIDENT_SESSION, Requirement.READ_ONLY_ENFORCED}),
+    "manager.background": frozenset({Requirement.RESIDENT_SESSION}),
     "manager.handoff": frozenset({Requirement.RESIDENT_SESSION}),
     "planner": frozenset({Requirement.RESIDENT_SESSION}),
     "worker": frozenset(), "reviewer": frozenset(),
@@ -62,7 +62,7 @@ _REQUIRES = {
     "processor.intent_recognition": _NO_TOOLS, "processor.leads_backfill": _NO_TOOLS,
     "leads_check": _NO_TOOLS, "advisor": _NO_TOOLS, "advice_check": _NO_TOOLS,
     "outbound_check": _NO_TOOLS, "memory_draft": _NO_TOOLS, "memory_retro": _NO_TOOLS,
-    "gate": frozenset({Requirement.RESIDENT_SESSION, Requirement.READ_ONLY_ENFORCED}),
+    "gate": frozenset({Requirement.RESIDENT_SESSION}),
 }
 _GROUPS = {
     "manager": Group.CONVERSATION, "manager.background": Group.CONVERSATION,
@@ -858,6 +858,41 @@ def test_background_and_gate_refuse_every_non_enforcing_runtime_class_in_catalog
             degraded_reasons = selection_incompatibilities(use, degraded_profile)
             assert Incompatibility.READ_ONLY_NOT_ENFORCED in degraded_reasons, f"{rt_adapter.type} degraded"
     assert {"acp", "agy", "api", "cursor-agent"} <= set(check_types)
+
+
+@pytest.mark.parametrize("use_id", ["manager.background", "gate"])
+def test_background_and_gate_refuse_dsh_cli_with_side_run_unsupported_and_allow_runner(
+    monkeypatch: pytest.MonkeyPatch, use_id: str,
+) -> None:
+    """DSH in CLI mode cannot build bridge-free side runs and is refused with side_run_unsupported;
+    DSH runner mode supports side runs and is compatible."""
+    from looper.agents.model_uses import selection_incompatibilities
+    from looper.agents.runtimes.dsh import DshRuntime
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+
+    use = _BY_ID[use_id]
+    cli_dsh = DshRuntime()
+    provider = LegacyProviderSpec("prov-dsh", "dsh", AuthKind.API_KEY, frozenset({ApiProtocol.ANTHROPIC_MESSAGES}))
+    profile = LegacyAgentProfile(
+        "p-dsh", "dsh/default",
+        RuntimeSpec("rt-dsh", "dsh", "dsh", "", cli_dsh.capabilities),
+        provider, "deepseek-v4-pro",
+    )
+
+    monkeypatch.setitem(ADAPTERS, "dsh", cli_dsh)
+    assert Incompatibility.SIDE_RUN_UNSUPPORTED in selection_incompatibilities(use, profile)
+    assert incompatibilities(use, profile) == ()  # inherited path keeps its legacy compatibility check
+    listed = assemble_use(use, _settings(), ((profile.id, profile.name, profile),), ())
+    assert listed["compatible_profiles"] == [{
+        "profile_id": profile.id,
+        "name": profile.name,
+        "compatible": False,
+        "reasons": [Incompatibility.SIDE_RUN_UNSUPPORTED.value],
+    }]
+
+    runner_dsh = DshRunnerRuntime(None, dsh=None)
+    monkeypatch.setitem(ADAPTERS, "dsh", runner_dsh)
+    assert Incompatibility.SIDE_RUN_UNSUPPORTED not in selection_incompatibilities(use, profile)
 
 
 def test_the_generated_web_fixture_matches_the_real_registry() -> None:

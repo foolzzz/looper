@@ -2242,9 +2242,21 @@ class PlannerAgent:
         except PlannerTurnError as exc:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
+            # Re-read the persisted gate row so a stale turn reconciles against newer state, then write ONLY the
+            # failure counters and notice without overwriting a newer agenda, cursor, round count or step row.
+            try:
+                rows = await db_user_gates.list_for_task(self._task_id)
+            except Exception:
+                persisted = None
+            else:
+                persisted = next((row for row in rows if row.get("step_id") == step.step_id), None)
+            if persisted is not None:
+                step.gate = Gate.from_row(persisted)
+                gate = step.gate
             # The same messages again (an automatic retry) count on; a newer one starts the count again.
             gate.failures = gate.failures + 1 if newest <= gate.failed_through else 1
-            gate.failed_through, gate.failed_at = newest, datetime.now(timezone.utc)
+            gate.failed_through = max(gate.failed_through, newest)
+            gate.failed_at = datetime.now(timezone.utc)
             if gate.failures <= len(GATE_RETRY_WAIT_SEC):
                 again = (f"it tries again in {max(1, round(GATE_RETRY_WAIT_SEC[gate.failures - 1] / 60))} min, "
                          "and your next message sends it again too.")
@@ -2252,8 +2264,18 @@ class PlannerAgent:
                 again = "your message is kept, and your next message sends it again."
             await self._activity("error", f"Planner could not take the messages in gate {step.label} "
                                           f"(failure {gate.failures}): {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
-            await self._save(plan, step, gate_messages=[self._looper_message(
-                step, MessageKind.ERROR, f"The Planner could not take this ({exc}); {again}")])
+            error_msg = self._looper_message(step, MessageKind.ERROR, f"The Planner could not take this ({exc}); {again}")
+            try:
+                updated = await db_user_gates.record_failure(
+                    step.step_id, self._task_id,
+                    failures=gate.failures, failed_through=gate.failed_through, failed_at=gate.failed_at,
+                    message=error_msg,
+                )
+            except Exception:
+                logger.exception("failed to record gate failure for task %s gate %s", self._task_id, step.label)
+            else:
+                if updated is not None:
+                    step.gate = Gate.from_row(updated)
             return
         gate.agenda = reply.agenda
         gate.turns += 1

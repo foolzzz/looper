@@ -251,6 +251,15 @@ async def run_turn(
                 reason=Incompatibility.READ_ONLY_NOT_ENFORCED.value,
                 reasons=(Incompatibility.READ_ONLY_NOT_ENFORCED.value,),
             )
+        if not launch.runtime.can_side_run:
+            state["override_error"] = Incompatibility.SIDE_RUN_UNSUPPORTED.value
+            raise OverrideUnavailable(
+                "manager.background",
+                launch.profile.id,
+                f"Agent Profile {launch.profile.name!r} runtime {launch.runtime.label!r} cannot run a side run for manager.background",
+                reason=Incompatibility.SIDE_RUN_UNSUPPORTED.value,
+                reasons=(Incompatibility.SIDE_RUN_UNSUPPORTED.value,),
+            )
         launch = await token.step("llmrec_attach", llmrec.attach(
             launch, agent_id=agent.agent_id, task_id=None, reuse=True, cwd=agent._session_work_dir()))
         system_prompt = build_system_prompt(
