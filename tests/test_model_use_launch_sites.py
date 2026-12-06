@@ -14,7 +14,7 @@ call/import boundaries directly without substring heuristics:
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -153,6 +153,26 @@ _FROM_BINDINGS = {
 }
 
 
+def _iter_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+    """Yield statements that execute directly in one lexical scope, without descending into nested defs/classes."""
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            yield from _iter_scope_stmts(stmt.body)
+            yield from _iter_scope_stmts(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_scope_stmts(stmt.body)
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            yield from _iter_scope_stmts(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_scope_stmts(handler.body)
+            yield from _iter_scope_stmts(stmt.orelse)
+            yield from _iter_scope_stmts(stmt.finalbody)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                yield from _iter_scope_stmts(case.body)
+
+
 class _SiteScanner(ast.NodeVisitor):
     """AST visitor collecting Launch(...) calls, runtime command refs, and direct LLM SDK imports."""
 
@@ -166,7 +186,7 @@ class _SiteScanner(ast.NodeVisitor):
         if self._is_agent_settings:
             root_scope["Launch"] = ("launch", "looper.agents.agent_settings")
             root_scope["AgentType"] = ("agent_type", "looper.agents.agent_settings")
-        self._scopes: list[dict[str, tuple[str, str]]] = [root_scope]
+        self._scopes: list[tuple[bool, dict[str, tuple[str, str]]]] = [(False, root_scope)]
         self._functions: list[str] = []
         self._counts: dict[tuple[str, str, str], int] = {}
         self.sites: list[Site] = []
@@ -180,16 +200,72 @@ class _SiteScanner(ast.NodeVisitor):
         self.sites.append(Site(kind, self._rel_path, qual, index, target, role_kind, static_roles))
 
     def _bind(self, name: str, binding: tuple[str, str]) -> None:
-        self._scopes[-1][name] = binding
+        scope = self._scopes[-1][1]
+        if binding[0] == "other" and name in scope and scope[name][0] != "other":
+            return
+        scope[name] = binding
+
+    def _bind_stmt(self, stmt: ast.stmt) -> None:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                top = alias.name.split(".", 1)[0]
+                bound = alias.asname or top
+                if alias.name == "looper.agents.agent_settings" and alias.asname:
+                    self._bind(bound, ("mod", "looper.agents.agent_settings"))
+                elif alias.name == "looper.agents" and alias.asname:
+                    self._bind(bound, ("pkg", "looper.agents"))
+                elif top == "looper" and not alias.asname:
+                    self._bind("looper", ("pkg", "looper"))
+                elif alias.name == "importlib":
+                    self._bind(bound, ("importlib", "importlib"))
+                else:
+                    self._bind(bound, ("other", ""))
+        elif isinstance(stmt, ast.ImportFrom):
+            module = self._resolve_module(stmt.module, stmt.level or 0)
+            if module is None:
+                return
+            for alias in stmt.names:
+                if alias.name == "*":
+                    if module == "looper.agents.agent_settings":
+                        self._bind("*", ("star", "agent_settings"))
+                    continue
+                self._bind(alias.asname or alias.name, _FROM_BINDINGS.get((module, alias.name), ("other", "")))
+        elif isinstance(stmt, ast.Assign):
+            if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                self._bind(stmt.targets[0].id, self._expr_binding(stmt.value) or ("other", ""))
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                self._bind(stmt.target.id, self._expr_binding(stmt.value) or ("other", ""))
+        elif isinstance(stmt, ast.ClassDef):
+            if not (self._is_agent_settings and stmt.name in ("Launch", "AgentType")):
+                self._bind(stmt.name, ("other", ""))
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self._bind(stmt.name, ("other", ""))
+
+    def _collect_scope_bindings(self, stmts: Sequence[ast.stmt]) -> None:
+        """Resolve all direct bindings in the current scope before checking nested bodies."""
+        flat = list(_iter_scope_stmts(stmts))
+        scope = self._scopes[-1][1]
+        for _ in range(len(flat) + 1):
+            before = dict(scope)
+            for stmt in flat:
+                self._bind_stmt(stmt)
+            if scope == before:
+                break
 
     def _lookup(self, name: str) -> tuple[str, str] | None:
-        for scope in reversed(self._scopes):
-            if name in scope:
+        current = self._scopes[-1][1]
+        if name in current:
+            return current[name]
+        for is_class, scope in reversed(self._scopes[:-1]):
+            if not is_class and name in scope:
                 return scope[name]
         return None
 
     def _star_imported(self) -> bool:
-        return any(("star", "agent_settings") in scope.values() for scope in self._scopes)
+        if ("star", "agent_settings") in self._scopes[-1][1].values():
+            return True
+        return any(not is_class and ("star", "agent_settings") in scope.values() for is_class, scope in self._scopes[:-1])
 
     def _expr_binding(self, node: ast.AST) -> tuple[str, str] | None:
         if isinstance(node, ast.Name):
@@ -244,22 +320,15 @@ class _SiteScanner(ast.NodeVisitor):
             parts.extend(module.split("."))
         return ".".join(part for part in parts if part)
 
+    def visit_Module(self, node: ast.Module) -> None:
+        self._collect_scope_bindings(node.body)
+        self.generic_visit(node)
+
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             top = alias.name.split(".", 1)[0]
             if top in DIRECT_SDK_PACKAGES:
                 self._record("sdk", top)
-            bound = alias.asname or top
-            if alias.name == "looper.agents.agent_settings" and alias.asname:
-                self._bind(bound, ("mod", "looper.agents.agent_settings"))
-            elif alias.name == "looper.agents" and alias.asname:
-                self._bind(bound, ("pkg", "looper.agents"))
-            elif top == "looper" and not alias.asname:
-                self._bind("looper", ("pkg", "looper"))
-            elif alias.name == "importlib":
-                self._bind(bound, ("importlib", "importlib"))
-            else:
-                self._bind(bound, ("other", ""))
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         module = self._resolve_module(node.module, node.level or 0)
@@ -268,30 +337,13 @@ class _SiteScanner(ast.NodeVisitor):
         top = module.split(".", 1)[0]
         if (node.level or 0) == 0 and top in DIRECT_SDK_PACKAGES:
             self._record("sdk", top)
-        for alias in node.names:
-            if alias.name == "*":
-                if module == "looper.agents.agent_settings":
-                    self._bind("*", ("star", "agent_settings"))
-                continue
-            self._bind(alias.asname or alias.name, _FROM_BINDINGS.get((module, alias.name), ("other", "")))
-
-    def visit_Assign(self, node: ast.Assign) -> None:
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            self._bind(node.targets[0].id, self._expr_binding(node.value) or ("other", ""))
-        self.generic_visit(node)
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        if isinstance(node.target, ast.Name) and node.value is not None:
-            self._bind(node.target.id, self._expr_binding(node.value) or ("other", ""))
-        self.generic_visit(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        if not (self._is_agent_settings and node.name in ("Launch", "AgentType")):
-            self._bind(node.name, ("other", ""))
         for dec in node.decorator_list:
             self.visit(dec)
         self._functions.append(node.name)
-        self._scopes.append({})
+        self._scopes.append((True, {}))
+        self._collect_scope_bindings(node.body)
         for stmt in node.body:
             self.visit(stmt)
         self._scopes.pop()
@@ -301,12 +353,12 @@ class _SiteScanner(ast.NodeVisitor):
         for expr in (*node.args.defaults, *node.args.kw_defaults, *node.decorator_list):
             if expr is not None:
                 self.visit(expr)
-        self._bind(node.name, ("other", ""))
         params = [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
         for extra in (node.args.vararg, node.args.kwarg):
             if extra is not None:
                 params.append(extra.arg)
-        self._scopes.append({name: ("other", "") for name in params})
+        self._scopes.append((False, {name: ("other", "") for name in params}))
+        self._collect_scope_bindings(node.body)
         self._functions.append(node.name)
         for stmt in node.body:
             self.visit(stmt)
@@ -473,7 +525,9 @@ def test_positive_control_registered_launch_and_decoys_pass(tmp_path: Path) -> N
         "from looper.agents.agent_settings import AgentType, Launch\n"
         "def run_worker(s):\n"
         "    launch = Launch(s, role=AgentType.WORKER)\n"
-        "    return launch.runtime.run_command('bin', launch=launch)\n",
+        "    return launch.runtime.run_command('bin', launch=launch)\n"
+        "def shadowed(Launch):\n"
+        "    return Launch()\n",
     )
     assert [(s.kind, s.function, s.target, s.role_kind, s.static_roles) for s in sites] == [
         ("launch", "run_worker", "Launch", "static", ("WORKER",)),
@@ -498,8 +552,19 @@ def test_positive_control_registered_launch_and_decoys_pass(tmp_path: Path) -> N
         "from . import agent_settings\ndef f(s):\n    ctor = agent_settings.Launch\n    return ctor(s)\n",
         "from . import agent_settings\ndef f(s):\n    return getattr(agent_settings, 'Launch')(s)\n",
         "def f(s):\n    from .agent_settings import *\n    return Launch(s)\n",
+        "def f(s):\n    return L(s)\nfrom looper.agents.agent_settings import Launch as L\n",
+        "def f(s):\n    return ctor(s)\nfrom looper.agents import agent_settings as cfg\nctor = cfg.Launch\n",
     ],
-    ids=["direct", "aliased", "module-attr", "rebound", "getattr", "star-import"],
+    ids=[
+        "direct",
+        "aliased",
+        "module-attr",
+        "rebound",
+        "getattr",
+        "star-import",
+        "late-module-import",
+        "late-module-rebound",
+    ],
 )
 def test_negative_control_unregistered_launch_forms_fail(tmp_path: Path, source: str) -> None:
     sites = _scan_snippet(tmp_path, "rogue.py", source)
