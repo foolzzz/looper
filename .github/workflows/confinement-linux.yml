@@ -1,0 +1,132 @@
+name: Linux confinement
+
+# Proves the generated bubblewrap plan on a GitHub-hosted Linux runner.
+# ubuntu-latest is Ubuntu 26.04 (actions/runner-images). That image does not
+# install bubblewrap. Ubuntu keeps kernel.apparmor_restrict_unprivileged_userns=1
+# and allows a user namespace only for a binary with an AppArmor profile that
+# grants userns. This job installs the distribution bubblewrap (not setuid) and
+# loads that profile. It does not set the sysctl to 0.
+on:
+  pull_request:
+    paths:
+      - looper/agents/process_confinement.py
+      - tests/test_process_confinement.py
+      - tests/test_process_confinement_db.py
+      - .github/workflows/confinement-linux.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: confinement-linux-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bubblewrap:
+    name: Bubblewrap confinement controls
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        run: python -m pip install uv
+
+      - name: Install bubblewrap and allow its user namespace
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          echo "os=${ID}-${VERSION_ID}"
+          echo "sysctl-before=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo missing)"
+          echo "bwrap-before=$(command -v bwrap || true)"
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes bubblewrap
+          if [[ -u /usr/bin/bwrap ]]; then
+            echo "refusing setuid bubblewrap"
+            exit 1
+          fi
+          stat -c 'bwrap-mode %a %n' /usr/bin/bwrap
+          echo "bwrap profiles before load:"
+          find /etc/apparmor.d /usr/share/apparmor -iname '*bwrap*' -print 2>/dev/null || true
+          # One profile may attach to /usr/bin/bwrap. Prefer the profile Ubuntu
+          # ships (enabled on 26.04, extra-only on 24.04). Write the small
+          # unconfined userns profile only when the image has neither.
+          if [[ -f /etc/apparmor.d/bwrap-userns-restrict ]]; then
+            profile=/etc/apparmor.d/bwrap-userns-restrict
+          elif [[ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]]; then
+            sudo install -m 0644 \
+              /usr/share/apparmor/extra-profiles/bwrap-userns-restrict \
+              /etc/apparmor.d/bwrap-userns-restrict
+            profile=/etc/apparmor.d/bwrap-userns-restrict
+          else
+            sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+            profile=/etc/apparmor.d/bwrap
+          fi
+          if [[ -e /etc/apparmor.d/disable/bwrap-userns-restrict ]]; then
+            sudo rm /etc/apparmor.d/disable/bwrap-userns-restrict
+          fi
+          if [[ -e /etc/apparmor.d/disable/bwrap ]]; then
+            sudo rm /etc/apparmor.d/disable/bwrap
+          fi
+          echo "loading ${profile}"
+          sudo apparmor_parser -r "${profile}"
+          echo "sysctl-after=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo missing)"
+
+      - name: Positive control
+        run: |
+          set -euo pipefail
+          bwrap --version
+          bwrap --ro-bind / / true
+
+      - name: Run the confinement tests
+        run: |
+          set -euo pipefail
+          rc=0
+          uv run --extra test python -m pytest -q -rs \
+            --junitxml=confinement-junit.xml -o junit_family=xunit1 \
+            tests/test_process_confinement.py || rc=$?
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          path = Path("confinement-junit.xml")
+          node = "test_generated_bwrap_policy_positive_and_negative_controls"
+          if not path.is_file():
+              sys.exit("junit file missing; cannot prove the bubblewrap node ran")
+          cases = list(ET.parse(path).iter("testcase"))
+          skipped_bwrap = []
+          for case in cases:
+              name = case.get("name") or ""
+              skipped = case.find("skipped")
+              if skipped is not None:
+                  message = (skipped.get("message") or "").strip()
+                  print(f"skipped {case.get('classname')}::{name}: {message}")
+                  if "bwrap" in name:
+                      skipped_bwrap.append(f"{name} ({message})")
+          if skipped_bwrap:
+              sys.exit("bwrap node skipped, which is a failure here: " + "; ".join(skipped_bwrap))
+          matched = [
+              case for case in cases
+              if (case.get("name") or "") == node or (case.get("name") or "").startswith(node + "[")
+          ]
+          if len(matched) != 1:
+              sys.exit(f"expected one junit testcase named {node}, found {len(matched)}")
+          case = matched[0]
+          if case.find("failure") is not None or case.find("error") is not None:
+              sys.exit(f"{node} did not pass")
+          print(f"{node} PASSED")
+          PY
+          exit "$rc"
