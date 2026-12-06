@@ -113,7 +113,7 @@ def test_planner_init_sets_profile_snapshots_consult_and_user_wins(monkeypatch: 
     """8.1.1 & 8.1.2 & 5.5: Planner reads compatible list, writes ``planner``, consult snapshots and runs that
     profile; user override switches state to ``user``, blocks Planner overwrite with ``forbidden``, and applies
     only to the next consult (in-flight consult keeps its snapshot)."""
-    from looper.agents import advisor, advisor_profile
+    from looper.agents import advisor
     from looper.db import agent_spawns, llm_records, tasks as db_tasks
 
     async def test(pool: Any) -> None:
