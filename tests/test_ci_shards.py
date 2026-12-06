@@ -484,7 +484,7 @@ def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
-    assert "needs: [changes, route, agent-system, shard-partition, real-collection-shards, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]" in result
+    assert "needs: [changes, route, agent-system, shard-partition, real-collection-shards, darwin-kernel, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]" in result
     assert "if: always()" in result
     assert "SHARDS_RESULT: ${{ needs.agent-system.result }}" in result
     assert 'test "$SHARDS_RESULT" = success' in result

@@ -19,7 +19,11 @@ import pytest
 
 from looper.agents import git_confinement, git_jail, git_safe, task_manager_sandbox
 
-darwin = pytest.mark.skipif(sys.platform != "darwin", reason="the jail is macOS Seatbelt (sandbox-exec)")
+def darwin(func):
+    """Skip off macOS and select this test in the hosted macos-latest kernel job."""
+    return pytest.mark.darwin_kernel(
+        pytest.mark.skipif(sys.platform != "darwin", reason="the jail is macOS Seatbelt (sandbox-exec)")(func)
+    )
 
 MARKER = "FAKEMARKER"
 _IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",

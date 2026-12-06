@@ -238,6 +238,7 @@ def test_failed_preflight_refused(configured, repository, monkeypatch):
     assert error.value.record["reason"] == "write_policy_unavailable"
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("sandbox-exec"), reason="macOS seatbelt required")
 def test_real_child_and_grandchild_inherit_write_boundary(configured, repository, tmp_path):
@@ -325,6 +326,7 @@ def test_home_or_its_ancestor_cannot_be_writable(configured, repository, monkeyp
     assert error.value.reason.value == "config_dir_overlaps"
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS seatbelt required")
 @pytest.mark.parametrize("missing_rule", ["unix-socket", "loopback"])
@@ -342,6 +344,7 @@ def test_preflight_refuses_missing_ipc_enforcement(configured, repository, monke
         asyncio.run(acp_policy.prepare_policy(["grok", "agent", "stdio"], cwd=repository, config_dir=configured))
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS seatbelt required")
 def test_readonly_and_fifo_inspect_roots_need_no_write_probe(configured, repository, tmp_path, monkeypatch):
@@ -364,6 +367,7 @@ def test_readonly_and_fifo_inspect_roots_need_no_write_probe(configured, reposit
         readonly.chmod(0o755)
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS seatbelt required")
 @pytest.mark.parametrize("host,key", [("::1" if key == "HTTPS_PROXY" else "127.0.0.1", key) for key in _PROXY_KEYS])
@@ -405,6 +409,7 @@ print(json.dumps(results))
             policy.cleanup()
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS seatbelt required")
 @pytest.mark.parametrize("replacement", ["regular", "fifo"])
@@ -447,6 +452,7 @@ def test_profile_denies_application_ipc(configured, tmp_path):
     assert '(allow network-outbound (remote unix-socket (path "/private/var/run/mDNSResponder")))' in profile
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS seatbelt required")
 @pytest.mark.parametrize("behavior,reason", [("forward", "proxy_loopback_allowed"),
@@ -461,6 +467,7 @@ def test_proxy_preflight_refuses_unsafe_or_unproven_proxy(configured, repository
         assert url not in str(error.value)  # Never record proxy credentials.
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS seatbelt required")
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost", "0.0.0.0"])
@@ -478,6 +485,7 @@ def test_proxy_preflight_refuses_plain_http_bypass(configured, repository, monke
         assert any(line.startswith("GET ") and urlsplit(line.split()[1]).hostname == host for line, _ in requests)
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS seatbelt required")
 def test_role_layer_proxy_cannot_open_loopback_port(configured, repository, monkeypatch):
@@ -541,6 +549,7 @@ def test_unverifiable_operator_proxy_refused(configured, repository, monkeypatch
     assert error.value.reason.value == "unknown_cli_config"
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS seatbelt required")
 def test_proxy_preflight_checks_every_proxy_with_credentials(configured, repository, monkeypatch):

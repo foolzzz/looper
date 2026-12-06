@@ -725,6 +725,7 @@ def test_a_linked_directory_below_the_skill_is_refused(home: Path, tmp_path: Pat
     assert _snapshot(destination) == before and (moved / "more.md").read_text() == "more"
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.skipif(not hasattr(os, "chflags"), reason="file flags are a BSD and macOS feature")
 def test_an_immutable_file_is_found_before_anything_is_removed(home: Path, packaged: Path,
                                                                capsys: pytest.CaptureFixture[str]) -> None:

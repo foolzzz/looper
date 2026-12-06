@@ -623,9 +623,44 @@ jobs:
       - name: Check collection-time shards against the post-collection assignment
         run: uv run --extra test python -m pytest -q -s tests/test_ci_shards.py::test_collection_time_assignment_matches_post_collection_on_real_tree
 
+  darwin-kernel:
+    # GitHub-hosted macOS runner for tests that exercise macOS kernel enforcement (Seatbelt / sandbox-exec,
+    # libproc, BSD file flags). Linux shards and nested sandboxes skip these tests. Runs in parallel with
+    # the Linux shards (needs only `changes`, never `agent-system` or `route`) without PostgreSQL.
+    name: macOS kernel sandbox tests
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      MIN_DARWIN_KERNEL_TESTS: "105"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      # Only uv's download/build cache is cached, never the .venv itself.
+      - name: Cache uv packages
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
+      - name: Install uv
+        run: python -m pip install uv
+      - name: Check that every darwin/sandbox-exec test is marked
+        run: uv run --extra test python scripts/ci/darwin_kernel_ci.py check-markers --min-tests "$MIN_DARWIN_KERNEL_TESTS"
+      - name: Run the macOS kernel tests
+        run: uv run --extra test python -m pytest -q -n auto --dist worksteal -rs -m darwin_kernel --junitxml=darwin-kernel-junit.xml -o junit_family=xunit1 -o junit_duration_report=total
+      - name: Enforce zero skips and minimum test count
+        if: always()
+        run: python scripts/ci/darwin_kernel_ci.py check-junit --junit darwin-kernel-junit.xml --min-tests "$MIN_DARWIN_KERNEL_TESTS"
+
   agent-system-result:
     name: Agent system tests
-    needs: [changes, route, agent-system, shard-partition, real-collection-shards, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]
+    needs: [changes, route, agent-system, shard-partition, real-collection-shards, darwin-kernel, bridge-schema-pg18, provenance, dashboard, wheel-smoke, changelog-fragment]
     if: always()
     # On the pool only when every shard ran there AND they all succeeded (the pool is then known to be alive, and the
     # check is not stuck behind a lost pool's queue even though this job runs after a cancel or a failure); hosted
@@ -643,6 +678,7 @@ jobs:
           WHEEL_RESULT: ${{ needs.wheel-smoke.result }}
           PARTITION_RESULT: ${{ needs.shard-partition.result }}
           REAL_COLLECTION_RESULT: ${{ needs.real-collection-shards.result }}
+          DARWIN_KERNEL_RESULT: ${{ needs.darwin-kernel.result }}
           CHANGELOG_RESULT: ${{ needs.changelog-fragment.result }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
@@ -650,7 +686,7 @@ jobs:
           test "$SHARDS_RESULT" = success
           test "$CHANGELOG_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
-          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT" "$REAL_COLLECTION_RESULT"; do
+          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT" "$REAL_COLLECTION_RESULT" "$DARWIN_KERNEL_RESULT"; do
             case "$result" in
               success|skipped) ;;
               *) echo "Enabled check did not succeed: $result"; exit 1 ;;

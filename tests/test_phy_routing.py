@@ -408,7 +408,7 @@ def test_python_tests_routes_only_the_agent_shards() -> None:
         if name == "agent-system-result":  # the required check follows the route: the pool only if every shard is there
             assert "needs.route.outputs.summary_runner == 'phy-looper'" in job["runs-on"]  # see the summary test below
         elif name != "agent-system":
-            assert str(job["runs-on"]).startswith("ubuntu-"), name  # short jobs and the route job stay hosted
+            assert str(job["runs-on"]).startswith(("ubuntu-", "macos-")), name  # short jobs, macOS kernel job and route stay hosted
     assert jobs["route"]["permissions"] == {"contents": "read", "actions": "read"}
     assert jobs["route"]["steps"][1]["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
 
