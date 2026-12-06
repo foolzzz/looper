@@ -322,7 +322,7 @@ def _proxy_preflight(environment: Mapping[str, str]) -> None:
 
 def _profile(scratch: Path, config_dir: Path, proxy_ports: Sequence[int] = ()) -> str:
     writable = tuple(dict.fromkeys((scratch, config_dir)))
-    return "\n".join(("(version 1)", "(allow default)", "(deny file-write*)", "(deny job-creation)",
+    return "\n".join(("(version 1)", "(allow default)", "(deny job-creation)",
                       '(deny network-outbound (remote unix-socket))',
                       '(allow network-outbound (remote unix-socket (path "/private/var/run/mDNSResponder")))',
                       '(deny network-outbound (remote ip "localhost:*"))',
