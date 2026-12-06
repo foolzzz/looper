@@ -222,6 +222,7 @@ class ToolHook:
     command: str
     timeout: int = HOOK_TIMEOUT_SEC
     trusted: Trusted | None = None  # the MCP names of the process launched with this hook
+    config_file: Path | None = None
 
     def settings(self) -> dict[str, Any]:
         return {"PreToolUse": [{"matcher": "*",
@@ -258,7 +259,7 @@ def write_hook(runtime_root: Path, owner: str, *, url: str, token: str) -> ToolH
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    return ToolHook(hook_command(path))
+    return ToolHook(hook_command(path), config_file=path)
 
 
 def protected(path: Any, *, cwd: Any, runtime_root: Path) -> bool:
