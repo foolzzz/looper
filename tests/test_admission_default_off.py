@@ -45,9 +45,9 @@ def snapshot(monkeypatch):
 
     asyncio.run(scenario())
     values["records"] = {name: [(c.args, c.kwargs) for c in save.await_args_list] for name, save in saves.items()}
-    # The synthetic runtime omits init; verify the launch-model fallback before hashing the historical shape.
+    # The synthetic runtime omits init and reports no tokens. A retained bill supports the launch model.
     for _, fields in values["records"]["finish_record"]:
-        assert fields["model"] == "opus"
+        assert fields["model"] == ("opus" if fields["cost_usd"] is not None else None)
         fields["model"] = None
     return {key: hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             for key, value in values.items()}

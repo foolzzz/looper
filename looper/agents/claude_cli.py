@@ -2673,8 +2673,8 @@ class ClaudeRunRecorder:
 
                 cost = replace(cost, source=CostSource.PROVIDER_PRICE)
             usage = cost.usage
-            has_call_evidence = (self._request_observed or settlement[0] is not None or self._result is not None
-                                 or usage.cost_usd is not None or any(usage.to_dict().values()))
+            has_call_evidence = (self._request_observed or usage.cost_usd is not None
+                                 or any(usage.to_dict().values()))
             if self._spend is not None and self._spend.unknown_models:
                 from .runtimes import CostSource
 

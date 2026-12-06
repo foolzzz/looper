@@ -75,18 +75,31 @@ def test_settlement_model(runtime, agent_id, group, reported, monkeypatch, tmp_p
     (AuthKind.API_KEY, VendorType.CUSTOM, "provider_priced_usd"),
     (AuthKind.OAUTH, VendorType.CODEX_LOGIN, "equivalent_usd"),
 ], ids=["api-key", "subscription"])
-@pytest.mark.parametrize("close", ["finish", "end_left_open"])
-def test_never_started_settlement_rebuilds_as_known_zero(auth, vendor, currency, close, monkeypatch, tmp_path):
+@pytest.mark.parametrize(("close", "failed_turn"), [
+    ("finish", False),
+    ("end_left_open", False),
+    ("finish", True),
+    ("end_left_open", True),
+], ids=["finish", "end_left_open", "failed-turn-finish", "failed-turn-end_left_open"])
+def test_settlement_without_model_call_rebuilds_as_known_zero(
+    auth, vendor, currency, close, failed_turn, monkeypatch, tmp_path,
+):
     launch = _launch("codex", vendor, auth, "launch-model")
 
     async def test(pool):
         recorder = ClaudeRunRecorder(agent_id="manager", task_id=None, command=[], cwd=str(tmp_path),
-                                     input_text="test", launch=launch)
+                                     input_text="test", launch=launch, whole_process=True)
         await recorder.start()
-        error = OSError("synthetic launch failure")
+        error = OSError("synthetic runtime failure")
+        result = None
+        if failed_turn:
+            stream = CodexStream(model=launch.model)
+            init, = stream.translate({"type": "thread.started", "thread_id": "thread-test"})
+            await recorder.record(init)
+            result, = stream.translate({"type": "turn.failed", "error": {"message": str(error)}})
+            await recorder.record(result)
         if close == "finish":
-            # Manager's spawn failure settles the open record without a result.
-            await recorder.finish(output_text=None, result_event=None, error=str(error))
+            await recorder.finish(output_text=None, result_event=result, error=str(error))
         else:
             await recorder.end_left_open(error)
 
