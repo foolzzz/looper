@@ -334,7 +334,7 @@ rpc.method('test/tool', async p => {{
             await client.start()
             writer, reader = raw_lease(tmp_path, "writer"), raw_lease(tmp_path, "reader")
             writable = {"builtin": ["read", "write", "edit", "bash"], "platform": [], "read_only": False}
-            first = session_params(writer, tools=writable)
+            first = session_params(writer, tools=writable, shell_confinement={"mode": "off"})
             second = session_params(reader, system_prompt={"mode": "append", "text": "Reader private section."})
             second["provider"]["api_key"] = "another-synthetic-key"
             first_id = (await client.call("session/new", first))["session_id"]

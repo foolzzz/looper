@@ -21,6 +21,8 @@ def task_manager(tmp_path, server, *, direct, links=(), **overrides):
     params = params_for(tmp_path, server)
     params.update(role="task_manager", add_dirs=[str(link) for link in links],
                   tools={"builtin": DIRECT if direct else ORCHESTRATED, "platform": [], "read_only": not direct})
+    if direct:
+        params["shell_confinement"] = {"mode": "off"}
     params.update(overrides)
     return params
 
@@ -44,8 +46,11 @@ def test_startup_report_names_the_roots_and_tools_the_guard_enforces(tmp_path, d
                 alias.symlink_to(real, target_is_directory=True)
                 params = task_manager(tmp_path, server, direct=direct, links=[alias])
                 created = await client.call("session/new", params)
-                assert created["report"] == {"tools": sorted(DIRECT if direct else ORCHESTRATED),
-                                             "roots": [os.path.realpath(params["cwd"]), os.path.realpath(real)]}
+                expected = {"tools": sorted(DIRECT if direct else ORCHESTRATED),
+                            "roots": [os.path.realpath(params["cwd"]), os.path.realpath(real)]}
+                if direct:
+                    expected["confinement"] = {"mode": "off", "mechanism": None}
+                assert created["report"] == expected
                 await client.call("session/close", {"session_id": created["session_id"]})
                 loaded = await client.call("session/load", {**params, "session_id": created["session_id"]})
                 assert loaded["report"] == created["report"]

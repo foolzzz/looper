@@ -15,8 +15,13 @@ export type Session = {
   handle: any; agent: any; agentCtx: any; builtin: string[]; readOnly: boolean;
   ephemeral: boolean; fork: boolean; processes: Set<number>; platformTools: Map<string, Registration>;
   allowed: Set<string>; turn: Turn | null; activeRequest: string | null; closing: boolean;
+  confinement: ShellConfinement | null; denyPaths: string[];
 };
 export const SESSION_CAP = 32;
+export type ShellConfinement =
+  | { mode: 'off' }
+  | { mode: 'exempt'; deny_paths: string[] }
+  | { mode: 'enforced'; mechanism: 'macos-seatbelt' | 'linux-bwrap'; prefix: string[]; deny_paths: string[] };
 export const sessions = new Map<string, Session>();
 const opening = new Set<string>(), loading = new Set<string>();
 const closing = new Map<string, Promise<void>>();
@@ -51,7 +56,41 @@ async function directory(path: unknown, noLink = false): Promise<boolean> {
   if (typeof path !== 'string' || !isAbsolute(path)) return false;
   try { return (await (noLink ? lstat(path) : stat(path))).isDirectory(); } catch { return false; }
 }
-async function validate(params: Record<string, any>): Promise<{ roots: string[]; ephemeral: boolean }> {
+function absolutePaths(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string' && isAbsolute(item));
+}
+function shellConfinement(value: unknown): ShellConfinement | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const body = value as { mode?: unknown; mechanism?: unknown; prefix?: unknown; deny_paths?: unknown };
+  const keys = Object.keys(value);
+  if (body.mode === 'off') return keys.length === 1 ? { mode: 'off' } : undefined;
+  if (body.mode === 'exempt') {
+    if (!absolutePaths(body.deny_paths) || keys.some(key => key !== 'mode' && key !== 'deny_paths')) return;
+    return { mode: 'exempt', deny_paths: body.deny_paths };
+  }
+  if (body.mode !== 'enforced' || (body.mechanism !== 'macos-seatbelt' && body.mechanism !== 'linux-bwrap')) return;
+  if (!Array.isArray(body.prefix) || !body.prefix.length || !body.prefix.every(item => typeof item === 'string')
+      || !isAbsolute(body.prefix[0]) || !absolutePaths(body.deny_paths)) return;
+  if (keys.some(key => !['mode', 'mechanism', 'prefix', 'deny_paths'].includes(key))) return;
+  return { mode: 'enforced', mechanism: body.mechanism, prefix: body.prefix, deny_paths: body.deny_paths };
+}
+// A bash session names its confinement. Null means this session has no shell.
+function requireShellConfinement(params: Record<string, any>): ShellConfinement | null {
+  const bash = Array.isArray(params.tools?.builtin) && params.tools.builtin.includes('bash');
+  if (!bash) {
+    if (params.shell_confinement !== undefined) throw new RpcError(-32602, 'invalid shell confinement');
+    return null;
+  }
+  const parsed = shellConfinement(params.shell_confinement);
+  if (!parsed) throw new RpcError(-32602, 'invalid shell confinement');
+  return parsed;
+}
+function covers(parent: string, child: string): boolean {
+  const root = parent.endsWith(sep) ? parent : parent + sep;
+  return child === parent || child.startsWith(root);
+}
+async function validate(params: Record<string, any>): Promise<{ roots: string[]; ephemeral: boolean;
+  confinement: ShellConfinement | null; denyPaths: string[] }> {
   const provider = params.provider, prompt = params.system_prompt, tools = params.tools, limits = params.limits;
   // Even a rejected credential must be scrubbed before any SDK work or diagnostic.
   if (typeof provider?.api_key === 'string') addSecret(provider.api_key);
@@ -81,6 +120,8 @@ async function validate(params: Record<string, any>): Promise<{ roots: string[];
   if (tools.read_only && tools.builtin.some((name: string) => ['write', 'edit', 'bash'].includes(name))) {
     throw new RpcError(-32008, 'read-only sessions cannot enable write, edit or bash');
   }
+  let confinement: ShellConfinement | null = null;
+  confinement = requireShellConfinement(params);
   if (tools.platform.length) throw new RpcError(-32007, 'platform tools arrive with each prompt');
   if ('fork_from' in params) {
     if (!['worker', 'reviewer'].includes(params.role) || !tools.read_only) {
@@ -90,9 +131,21 @@ async function validate(params: Record<string, any>): Promise<{ roots: string[];
         || !nonempty(params.fork_from.session_id)) throw new RpcError(-32602, 'invalid fork source');
   }
   const roots = await Promise.all([params.cwd, ...params.add_dirs].map(path => realpath(path)));
+  const denyPaths: string[] = [];
+  if (confinement && confinement.mode !== 'off') {
+    for (const raw of confinement.deny_paths) {
+      let resolved = raw;
+      try { resolved = await realpath(raw); } catch { /* A missing path is still denied by its literal. */ }
+      if (roots.some(root => covers(root, resolved) || covers(resolved, root))) {
+        throw new RpcError(-32602, 'invalid shell confinement');
+      }
+      denyPaths.push(resolved);
+    }
+  }
   const state = await realpath(params.state_dir);
   const leasePath = relative(join(await realpath(process.cwd()), 'sessions'), state);
-  return { roots, ephemeral: leasePath !== '' && leasePath !== '..' && !leasePath.startsWith('..' + sep) && !isAbsolute(leasePath) };
+  return { roots, confinement, denyPaths,
+    ephemeral: leasePath !== '' && leasePath !== '..' && !leasePath.startsWith('..' + sep) && !isAbsolute(leasePath) };
 }
 export function getSession(params: Record<string, unknown>): Session {
   const record = sessions.get(params.session_id as string);
@@ -199,8 +252,11 @@ async function compose(params: Record<string, any>, resumed: boolean): Promise<o
     if (!resumed) await ctx!.sessionPersistence.flush();
     sessions.set(record.id, record);
     // The launch check: what the guard admits and which roots it confines, as the runner holds them.
-    return { session_id: record.id, ...(resumed ? { resumed: true } : {}),
-      report: { tools: [...record.allowed].sort(), roots: [...record.roots] } };
+    const report: { tools: string[]; roots: string[]; confinement?: { mode: string; mechanism: string | null } } = {
+      tools: [...record.allowed].sort(), roots: [...record.roots] };
+    if (record.confinement) report.confinement = { mode: record.confinement.mode,
+      mechanism: record.confinement.mode === 'enforced' ? record.confinement.mechanism : null };
+    return { session_id: record.id, ...(resumed ? { resumed: true } : {}), report };
   } catch (error) {
     let disposed = false;
     try { await record.handle?.dispose(); disposed = true; }

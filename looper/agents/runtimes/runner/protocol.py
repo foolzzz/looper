@@ -43,13 +43,22 @@ Tools = TypedDict("Tools", {"builtin": list[Name], "read_only": bool, "platform"
 Limits = TypedDict("Limits", {
     "max_requests_per_turn": Count, "tool_timeout_s": Positive, "tool_output_bytes": Literal[102400]})
 ForkFrom = TypedDict("ForkFrom", {"session_id": Name})
+ShellOff = TypedDict("ShellOff", {"mode": Literal["off"]})
+ShellExempt = TypedDict("ShellExempt", {"mode": Literal["exempt"], "deny_paths": list[str]})
+ShellEnforced = TypedDict("ShellEnforced", {
+    "mode": Literal["enforced"], "mechanism": Literal["macos-seatbelt", "linux-bwrap"],
+    "prefix": list[str], "deny_paths": list[str]})
+ShellConfinement = ShellOff | ShellExempt | ShellEnforced
 NewSessionParams = TypedDict("NewSessionParams", {
     "session_key": Annotated[str, r"[A-Za-z0-9_-]+"], "role": Literal["manager", "planner", "worker", "reviewer", "task_manager"], "cwd": Name,
     "add_dirs": list[str], "env": dict[str, str], "home": Name, "state_dir": Name, "provider": Provider,
-    "system_prompt": SystemPrompt, "tools": Tools, "limits": Limits, "fork_from": NotRequired[ForkFrom]})
+    "system_prompt": SystemPrompt, "tools": Tools, "limits": Limits, "fork_from": NotRequired[ForkFrom],
+    "shell_confinement": NotRequired[ShellConfinement]})
 # What the runner set a session up with: the built-in tool names its guard admits (sorted) and the directories its
 # path guard allows (realpaths, the working directory first). Looper's task Manager checks it against what it asked for.
-StartupReport = TypedDict("StartupReport", {"tools": list[Name], "roots": list[str]})
+ConfinementEcho = TypedDict("ConfinementEcho", {"mode": Name, "mechanism": str | None})
+StartupReport = TypedDict("StartupReport", {
+    "tools": list[Name], "roots": list[str], "confinement": NotRequired[ConfinementEcho]})
 Session = TypedDict("Session", {"session_id": Name, "report": NotRequired[StartupReport]})
 _load_session_fields = {key: value for key, value in NewSessionParams.__annotations__.items() if key != "fork_from"}
 LoadSessionParams = TypedDict("LoadSessionParams", {**_load_session_fields, "session_id": Name})
