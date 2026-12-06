@@ -496,6 +496,11 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
         "AND ($1::text IS NULL OR p.profile_id = $1) AND ($2::text IS NULL OR m.id = $2) "
         "ORDER BY lower(m.name), t.key", profile_id, manager_id,
     )
+    model_uses = await pool.fetch(
+        "SELECT profile_id, use_id FROM model_use_overrides "
+        "WHERE ($1::text IS NULL OR profile_id = $1) AND $2::text IS NULL ORDER BY use_id",
+        profile_id, manager_id,
+    )
     uses: dict[str, dict[str, Any]] = {}
 
     def use(profile: str) -> dict[str, Any]:
@@ -525,6 +530,8 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
         names = use(row["profile_id"])["workflows"]
         if row["name"] not in names:
             names.append(row["name"])
+    for row in model_uses:
+        use(row["profile_id"]).setdefault("model_uses", []).append(row["use_id"])
     return uses
 
 

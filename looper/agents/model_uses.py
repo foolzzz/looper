@@ -54,12 +54,20 @@ class Requirement(str, Enum):
 
 
 class Follows(str, Enum):
-    """Whose profile a derived use shows. The derived use has no setting of its own."""
+    """Whose profile a derived use shows. By default it inherits that target's profile."""
 
     MANAGER = "manager"
     PREVIOUS_SESSION = "previous_session"
     SEAT = "seat"
     PLANNER = "planner"
+
+
+class WriteScope(str, Enum):
+    """How a model use's Agent Profile can be configured."""
+
+    ROLE_LAYER = "role_layer"
+    USE_OVERRIDE = "use_override"
+    NONE = "none"
 
 
 class SideEffect(str, Enum):
@@ -101,6 +109,13 @@ class ModelUse:
     follows: Follows | None = None
     side_effects: frozenset[SideEffect] = frozenset()
     no_default: bool = False
+    write_scope: WriteScope = WriteScope.ROLE_LAYER
+    uneditable_reason: str | None = None
+
+    @property
+    def editable(self) -> bool:
+        """Whether ``model_uses.set`` / ``model_uses.clear`` can configure this use."""
+        return self.write_scope is not WriteScope.NONE
 
     @property
     def layers(self) -> tuple[Layer, ...]:
@@ -115,9 +130,12 @@ class ModelUse:
 def _use(
     use_id: str, role: AgentType, group: Group, purpose: str, *requires: Requirement,
     follows: Follows | None = None, side_effects: tuple[SideEffect, ...] = (), no_default: bool = False,
+    write_scope: WriteScope | None = None, uneditable_reason: str | None = None,
 ) -> ModelUse:
+    scope = (WriteScope.ROLE_LAYER if follows is None else WriteScope.NONE) if write_scope is None else write_scope
+    reason = ("follows_other_use" if scope is WriteScope.NONE else None) if uneditable_reason is None else uneditable_reason
     return ModelUse(use_id, role, group, purpose, frozenset(requires), follows, frozenset(side_effects),
-                    no_default)
+                    no_default, scope, reason)
 
 
 # The initial entries. Processor purposes share one role layer; they are four rows, not four settings.
@@ -129,7 +147,8 @@ REGISTRY: tuple[ModelUse, ...] = (
          "The resident session that talks with the operator.", Requirement.RESIDENT_SESSION),
     _use("manager.background", AgentType.MANAGER, Group.CONVERSATION,
          "A manager turn that runs while the session is idle.", Requirement.RESIDENT_SESSION,
-         follows=Follows.MANAGER),
+         follows=Follows.MANAGER, side_effects=(SideEffect.OPERATOR_ONLY,),
+         write_scope=WriteScope.USE_OVERRIDE),
     _use("manager.handoff", AgentType.MANAGER, Group.CONVERSATION,
          "The turn the current manager session writes before it switches to another profile.",
          Requirement.RESIDENT_SESSION, follows=Follows.PREVIOUS_SESSION),
@@ -183,7 +202,8 @@ REGISTRY: tuple[ModelUse, ...] = (
          "Reviews memories in a private run. It has no built-in profile.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED, no_default=True),
     _use("gate", AgentType.PLANNER, Group.TASK_EXECUTION,
-         "The planner turn that answers a gate.", Requirement.RESIDENT_SESSION, follows=Follows.PLANNER),
+         "The planner turn that answers a gate.", Requirement.RESIDENT_SESSION, follows=Follows.PLANNER,
+         side_effects=(SideEffect.OPERATOR_ONLY,), write_scope=WriteScope.USE_OVERRIDE),
 )
 
 
@@ -450,8 +470,7 @@ def _engine_options_view(profile: AgentProfile) -> dict[str, Any] | None:
     return None
 
 
-def _profile_view(settings: AgentSettings) -> dict[str, Any]:
-    profile = settings.profile
+def _profile_view_of(profile: AgentProfile) -> dict[str, Any]:
     model = profile.model
     view: dict[str, Any] = {
         "profile_id": profile.id,
@@ -463,6 +482,10 @@ def _profile_view(settings: AgentSettings) -> dict[str, Any]:
     if (options := _engine_options_view(profile)) is not None:
         view["engine_options"] = options
     return view
+
+
+def _profile_view(settings: AgentSettings) -> dict[str, Any]:
+    return _profile_view_of(settings.profile)
 
 
 def _identity(settings: AgentSettings) -> tuple[Any, ...]:
@@ -592,8 +615,24 @@ def request_limit_notes(use: ModelUse, settings: AgentSettings | None, max_turns
             "set 0 for the default of 10000."]
 
 
+def _override_problem(use: ModelUse, profile: AgentProfile, *,
+                      present: frozenset[str] | None = None) -> str | None:
+    """Why an explicitly pinned per-use override profile cannot run ``use``, or None."""
+    from .agent_settings import api_key_missing, profile_problem
+
+    if found := profile_problem(profile, use.role):
+        return found
+    if present is not None and api_key_missing(profile, present):
+        return Incompatibility.API_KEY_MISSING.value
+    reasons = incompatibilities(use, profile, present=present)
+    if not reasons:
+        return None
+    return "the profile is incompatible with this use: " + ", ".join(reason.value for reason in reasons)
+
+
 def _fallback_view(use: ModelUse, settings: Mapping[AgentType, AgentSettings],
-                   catalog: Sequence[tuple[str, str, AgentProfile | None]]) -> dict[str, Any] | None:
+                   catalog: Sequence[tuple[str, str, AgentProfile | None]],
+                   *, override_profile: AgentProfile | None = None) -> dict[str, Any] | None:
     """The fallback chain a launch of ``use`` walks, or None for a use whose launch has no fallback.
 
     The chain starts at the profile the use resolves to and follows ``fallback_profile_id`` the way
@@ -605,19 +644,34 @@ def _fallback_view(use: ModelUse, settings: Mapping[AgentType, AgentSettings],
     if use.id not in fallback_policy.FALLBACK_USES:
         return None
     profiles = {profile_id: profile for profile_id, _name, profile in catalog if profile is not None}
-    return fallback_policy.describe(settings[use.role].profile, profiles)
+    return fallback_policy.describe(override_profile or settings[use.role].profile, profiles)
 
 
 def assemble_use(
     use: ModelUse, settings: Mapping[AgentType, AgentSettings],
     catalog: Sequence[tuple[str, str, AgentProfile | None]], overrides: Sequence[StoredOverride],
     *, present: frozenset[str] | None = None, max_turns: Mapping[AgentType, int] | None = None,
+    use_overrides: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """One use as ``model_uses.list`` returns it, from settings already loaded.
 
     ``present`` is the set of provider ids that have a stored key. None skips that check.
     """
-    profile, layer, problem = _effective(use, settings, present=present)
+    override_id = (use_overrides or {}).get(use.id) if use.write_scope is WriteScope.USE_OVERRIDE else None
+    override_profile: AgentProfile | None = None
+    override_source: str | None = None
+    if override_id is not None:
+        override_source = WriteScope.USE_OVERRIDE.value
+        layer = WriteScope.USE_OVERRIDE.value
+        found = next((item for item in catalog if item[0] == override_id), None)
+        if found is None or found[2] is None:
+            profile, problem = None, f"the profile is incompatible with this use: {Incompatibility.BINDING_INVALID.value}"
+        else:
+            override_profile = found[2]
+            profile = _profile_view_of(override_profile)
+            problem = _override_problem(use, override_profile, present=present)
+    else:
+        profile, layer, problem = _effective(use, settings, present=present)
     requires = sorted(item.value for item in use.requires)
     notices: list[dict[str, Any]] = []
     if Requirement.CLAUDE_CODE_SANDBOX in use.requires:
@@ -640,6 +694,8 @@ def assemble_use(
                 problem = f"the profile is incompatible with this use: {code}"
             elif code not in problem:
                 problem = f"{problem}, {code}"
+    fallback = None if (override_id is not None and override_profile is None) else _fallback_view(
+        use, settings, catalog, override_profile=override_profile)
     return {
         "id": use.id,
         "role": use.role.value,
@@ -648,13 +704,17 @@ def assemble_use(
         "layers": [item.value for item in use.layers],
         "requires": requires,
         "follows": None if use.follows is None else use.follows.value,
+        "editable": use.editable,
+        "write_scope": use.write_scope.value,
+        "uneditable_reason": use.uneditable_reason,
+        "override_source": override_source,
         "side_effects": sorted(item.value for item in use.side_effects),
         "no_default": use.no_default,
         "profile": profile,
         "layer": layer,
         "problem": problem,
         "notes": request_limit_notes(use, settings.get(use.role), (max_turns or {}).get(use.role)),
-        "fallback": _fallback_view(use, settings, catalog),
+        "fallback": fallback,
         "compatible_profiles": _compatible(use, catalog, present=present),
         "overrides": count_overrides(counted_roles(use), overrides),
         **({"warnings": notices} if notices else {}),
@@ -719,7 +779,7 @@ async def list_uses() -> dict[str, Any]:
     The settings load is static: ``profile_problem`` only. The list then calls ``api_keys_set`` (presence, not
     the key), ``unrecorded_run_problem`` and ``price_blocks_cap``. It does not start a login check or read a key.
     """
-    from ..db import profile_registry as db
+    from ..db import model_use_overrides as db_use_overrides, profile_registry as db
 
     loaded: dict[AgentType, AgentSettings] = {}
     for role in dict.fromkeys(use.role for use in REGISTRY):
@@ -727,11 +787,13 @@ async def list_uses() -> dict[str, Any]:
             role, manager_session=False, manager_id="manager", wait=False, static=True)
     catalog = await _catalog()
     overrides = await _stored_overrides()
+    use_overrides = await db_use_overrides.list_overrides()
     present = await db.api_keys_set()
     max_turns = await _stored_max_turns()
     from . import fallback_policy
 
-    return {"uses": [assemble_use(use, loaded, catalog, overrides, present=present, max_turns=max_turns)
+    return {"uses": [assemble_use(use, loaded, catalog, overrides, present=present, max_turns=max_turns,
+                                  use_overrides=use_overrides)
                      for use in REGISTRY],
             "cross_runtime_fallback": (await fallback_policy.load()).value}
 

@@ -10,7 +10,7 @@ from .. import idle_checks, lanes, turn_metrics
 from ..message import MessageEnvelope, MessageType, channel_address, parse_channel_id
 from ..ops import TurnOrigin
 from ..turn_metrics import TurnDelivery
-from . import background_turn, manager_budget
+from . import background_side_run, background_turn, manager_budget
 from .turn_token import TurnStopped
 
 if TYPE_CHECKING:
@@ -113,6 +113,16 @@ async def handle(agent: ManagerAgent, envelope: MessageEnvelope) -> None:
             delivery = TurnDelivery.FAILED
             await fallback("delivery_failed")
             return
+        if state.get("side_run"):
+            if (commit_err := background_side_run.validate_commit(agent, state, mark_committed=True)) is not None:
+                if commit_err in ("turn_stopped", "stale_generation", "session_changed"):
+                    delivery = TurnDelivery.STOPPED
+                    await idle_checks.settle(check_id, "preempted", record_id=_record_id(state))
+                    _note_preemption(agent, state)
+                    return
+                delivery = TurnDelivery.FAILED
+                await fallback("manager_off" if commit_err in ("manager_off", "scope_restricted") else "turn_failed")
+                return
         token = state.get("token")
         outcome = await idle_checks.deliver_result(check, reply, post=_post, record_id=_record_id(state),
             cancelled=lambda: token is not None and token.cancel.requested)
@@ -121,6 +131,9 @@ async def handle(agent: ManagerAgent, envelope: MessageEnvelope) -> None:
             _note_preemption(agent, state)
         if outcome == "failed":
             delivery = TurnDelivery.FAILED
+        if state.get("side_run") and outcome in ("sent", "silent"):
+            background_side_run.record_committed_summary(
+                agent, state, origin=TurnOrigin.IDLE_CHECK, reply=reply, delivered=(outcome == "sent"))
     finally:
         token, record_id = state.get("token"), _record_id(state)
         if token is not None and token.times is not None and record_id is not None:

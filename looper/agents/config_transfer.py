@@ -130,7 +130,7 @@ class Action(str, Enum):
     SKIPPED = "skipped"
 
 
-SECTIONS = ("runtimes", "providers", "models", "profiles", "gateway.aliases", "settings.layers", "settings.roles", "settings.scheduler", "settings.chat", "settings.system", "settings.cost_guard", "settings.manager_lanes", "channels",
+SECTIONS = ("runtimes", "providers", "models", "profiles", "gateway.aliases", "settings.layers", "settings.roles", "settings.model_use_overrides", "settings.scheduler", "settings.chat", "settings.system", "settings.cost_guard", "settings.manager_lanes", "channels",
             "catalog", "installs", "workflows",
             "projects", "project.layers", "project.items", "project.knowledge", "project.role_templates",
             "project.schedules", "project.installs", "managers", "manager.templates", "manager.installs")
@@ -615,6 +615,12 @@ async def export_chunks(
         head["settings"]["manager_lanes"] = manager_lanes
         if manager_lanes["enabled"]:
             summary.counts["settings.manager_lanes"] = len(manager_lanes)
+    from . import model_use_settings
+
+    all_profile_names = {row["id"]: row["name"] for row in await db.read_profiles(conn)}
+    if use_overrides := await model_use_settings.portable(conn, all_profile_names):
+        head["settings"]["model_use_overrides"] = use_overrides
+        summary.counts["settings.model_use_overrides"] = len(use_overrides)
     summary.counts.update({"runtimes": len(head["runtimes"]), "providers": len(providers),
                            "models": len(head["models"]), "profiles": len(head["profiles"]),
                            "settings.layers": len(head["settings"]["layers"]),
@@ -786,6 +792,8 @@ def validate_document(data: Any, *, label: str = "configuration") -> None:
         raise ConfigFileError("settings.cost_guard must be a JSON object")
     if not isinstance(data.get("settings", {}).get("manager_lanes", {}), dict):
         raise ConfigFileError("settings.manager_lanes must be a JSON object")
+    if not isinstance(data.get("settings", {}).get("model_use_overrides", {}), dict):
+        raise ConfigFileError("settings.model_use_overrides must be a JSON object")
     # Rule configuration uses its own versioned preview/confirm contract, also for operators.
     settings = data.get("settings", {})
     for path, values in (("settings", settings), ("settings.system", settings.get("system", {}))):
@@ -3046,6 +3054,10 @@ async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
         from . import lanes_settings
 
         await lanes_settings.import_into(importer, settings["manager_lanes"])
+    if "model_use_overrides" in settings:
+        from . import model_use_settings
+
+        await model_use_settings.import_into(importer, settings["model_use_overrides"])
     for entry in data.get("catalog", []):
         await importer.item(entry, None)
 
