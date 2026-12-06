@@ -170,6 +170,7 @@ LABEL org.opencontainers.image.source="${LOOPER_SOURCE}" \
 
 USER 10001:10001
 WORKDIR /var/lib/looper
+ENV LOOPER_CONTAINER=1
 
 ENTRYPOINT ["looper"]
 CMD ["serve", "--runtime-root", "/var/lib/looper"]
