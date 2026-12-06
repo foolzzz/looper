@@ -70,6 +70,12 @@ class SideEffect(str, Enum):
     RUNNING_STEPS_KEEP_OLD = "RUNNING_STEPS_KEEP_OLD"
 
 
+class UseProblem(str, Enum):
+    """A use-level issue independent of the compatibility of any candidate profile."""
+
+    EXPLICIT_PROFILE_REQUIRED = "explicit_profile_required"
+
+
 class Incompatibility(str, Enum):
     """Why a profile cannot be chosen for a use. These are codes, not parsed error text."""
 
@@ -460,6 +466,8 @@ def _profile_view(settings: AgentSettings) -> dict[str, Any]:
         "model": model if isinstance(model, str) else str(model),
         "effort": profile.effort,
     }
+    if isinstance(profile, ResolvedAgentProfile) and profile.resolved_model.model.background_model is not None:
+        view["background_model"] = profile.resolved_model.model.background_model
     if (options := _engine_options_view(profile)) is not None:
         view["engine_options"] = options
     return view
@@ -467,7 +475,7 @@ def _profile_view(settings: AgentSettings) -> dict[str, Any]:
 
 def _identity(settings: AgentSettings) -> tuple[Any, ...]:
     view = _profile_view(settings)
-    return (view["name"], view["runtime"], view["model"], view["effort"])
+    return (view["name"], view["runtime"], view["model"], view["effort"], view.get("background_model"))
 
 
 def _global_layer(settings: AgentSettings) -> str | None:
@@ -618,6 +626,10 @@ def assemble_use(
     ``present`` is the set of provider ids that have a stored key. None skips that check.
     """
     profile, layer, problem = _effective(use, settings, present=present)
+    problem_code = None
+    if use.no_default and layer == Layer.BUILTIN.value:
+        profile = None
+        problem_code = UseProblem.EXPLICIT_PROFILE_REQUIRED.value
     requires = sorted(item.value for item in use.requires)
     notices: list[dict[str, Any]] = []
     if Requirement.CLAUDE_CODE_SANDBOX in use.requires:
@@ -653,6 +665,7 @@ def assemble_use(
         "profile": profile,
         "layer": layer,
         "problem": problem,
+        **({"problem_code": problem_code} if problem_code else {}),
         "notes": request_limit_notes(use, settings.get(use.role), (max_turns or {}).get(use.role)),
         "fallback": _fallback_view(use, settings, catalog),
         "compatible_profiles": _compatible(use, catalog, present=present),

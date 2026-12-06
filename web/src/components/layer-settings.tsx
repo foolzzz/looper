@@ -243,6 +243,7 @@ export function LayerSettingsForm({
   const budgetText = (value: number | null) => (value == null ? "no cap" : formatUsd(value));
   const concurrencyText = (value: number) => String(value);
 
+  const retroWithoutProfile = only === "memory_retro" && effective?.profile.source === "builtin";
   const profileField = (
     <div className="space-y-1 sm:col-span-2">
       <label htmlFor={`${idPrefix}-profile`} className="text-xs font-medium text-muted-foreground">
@@ -252,13 +253,19 @@ export function LayerSettingsForm({
         id={`${idPrefix}-profile`}
         value={draft.profile}
         onChange={(profile) => set({ profile })}
-        emptyLabel={only === "outbound_check" || only === "task_manager" ? "使用本角色内置 Profile" : isSystem ? `Built-in: ${limits.builtin_profile.name}` : "Inherit"}
+        emptyLabel={only === "memory_retro" ? "No profile selected"
+          : only === "outbound_check" || only === "task_manager" ? "使用本角色内置 Profile"
+          : isSystem ? `Built-in: ${limits.builtin_profile.name}` : "Inherit"}
         roles={roles}
         describedBy={`${idPrefix}-profile-now ${idPrefix}-profile-hint`}
         unlistedName={effective?.profile.value.profile_id === draft.profile ? profileName(effective.profile.value) : undefined}
       />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <NowValue id={`${idPrefix}-profile-now`} setting={effective?.profile} layer={layer} show={profileText} />
+        {retroWithoutProfile ? (
+          <span id={`${idPrefix}-profile-now`} className="text-xs text-muted-foreground">No profile selected</span>
+        ) : (
+          <NowValue id={`${idPrefix}-profile-now`} setting={effective?.profile} layer={layer} show={profileText} />
+        )}
         {!isSystem && draft.profile && (
           <button
             type="button"

@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from .memory_draft import CASES as DRAFT_CASES
-from .memory_retro import CASES as RETRO_CASES
+from .memory_retro import CASES as RETRO_CASES, DEFAULT_EXPECTED_MODELS
 
 HERE = Path(__file__).resolve().parents[2]
 SCHEMA = "looper-processor/v1"
@@ -1028,7 +1028,8 @@ async def evaluate(args: argparse.Namespace, database_url: str, root: Path) -> l
                         return runs
                     from .memory_retro import evaluate_case
                     runs.append(await evaluate_case(key, rep, root / f"{key}-{rep}", mode="real",
-                        cap_usd=args.budget_usd, claude_bin=args.claude or "claude", timeout_s=args.timeout))
+                        cap_usd=args.budget_usd, claude_bin=args.claude or "claude", timeout_s=args.timeout,
+                        expected_models=args.retro_expected_model or DEFAULT_EXPECTED_MODELS))
                     continue
                 if key in DRAFT_CASES:
                     from .memory_draft import evaluate_case
@@ -1557,6 +1558,9 @@ def main() -> int:
     parser.add_argument("--engine", choices=("runtime", "messages"), default="runtime")
     parser.add_argument("--base-url", help="Messages API base URL, including its version prefix")
     parser.add_argument("--model", help="Messages model wire ID")
+    parser.add_argument("--retro-expected-model", action="append", metavar="MODEL",
+                        help="a reported model ID accepted by real memory_retro cases (repeatable; default: "
+                             + ", ".join(DEFAULT_EXPECTED_MODELS) + ")")
     parser.add_argument("--api-key-env", help="environment variable containing the Messages API key")
     parser.add_argument("--prices-file", help="JSON model-to-price table overriding built-in prices")
     parser.add_argument("--max-output-tokens", type=int, default=4096)

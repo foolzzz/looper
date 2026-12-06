@@ -518,6 +518,7 @@ export function RolesSection({ sub }: { sub: string }) {
           const layerOnly = LAYER_ONLY.includes(config.role);
           const layer = settings && showsLayer(config.role) ? roleLayer(settings, config.role) : undefined;
           const name = nameOf(config);
+          const retroWithoutProfile = config.role === "memory_retro" && layer?.effective.profile.source === "builtin";
           // History filters by the roles `runs.list` knows; the advisor's runs are under their task's Planner run.
           const historyRole = isHistoryRole(config.role) ? config.role : null;
           const runs = historyRole && (
@@ -536,8 +537,11 @@ export function RolesSection({ sub }: { sub: string }) {
               {...row(config.role)}
               name={name}
               detail={config.display_name && config.display_name !== name ? config.display_name : undefined}
-              summary={layer ? roleSummary(config.role, layer.effective, registry) : ""}
-              marks={!layerOnly && !config.enabled && <Badge variant="outline" className="shrink-0">Disabled</Badge>}
+              summary={layer ? roleSummary(config.role, retroWithoutProfile ? undefined : layer.effective, registry) : ""}
+              marks={<>
+                {retroWithoutProfile && <Badge variant="warning" className="shrink-0">No profile selected</Badge>}
+                {!layerOnly && !config.enabled && <Badge variant="outline" className="shrink-0">Disabled</Badge>}
+              </>}
             >
               {(marks) => (
                 <>
@@ -547,13 +551,15 @@ export function RolesSection({ sub }: { sub: string }) {
                         <div>
                           <h3 id={`role-layer-${config.role}`} className="text-xs font-semibold">Overrides for this role</h3>
                           <p className="mt-1 text-xs text-muted-foreground">
-                            {config.role === "task_manager"
+                            {config.role === "memory_retro"
+                              ? "Retrospectives require a profile selected for this role."
+                              : config.role === "task_manager"
                               ? "An empty profile uses this role's built-in profile. The shared defaults do not choose it."
                               : SPAWNED.includes(config.role)
                               ? "Empty fields use this role's built-in defaults: the shared defaults do not apply to it."
                               : "Empty fields use the shared defaults."}
                           </p>
-                          {config.role === "memory_retro" && layer.effective.profile.source === "builtin" && (
+                          {retroWithoutProfile && (
                             <p className="mt-1 text-xs text-warning">
                               No built-in model is selected yet. Choose an Agent Profile for this role before running retrospectives.
                             </p>

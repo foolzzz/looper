@@ -4,6 +4,8 @@ import asyncio
 from argparse import Namespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from evals.processor.memory_retro import CASES, evaluate_case
 
 
@@ -47,7 +49,42 @@ def test_real_retro_eval_reserves_the_whole_case_before_starting(monkeypatch, tm
     case = AsyncMock(return_value={"cost_usd": .06})
     monkeypatch.setattr(memory_retro, "evaluate_case", case)
     args = Namespace(cases=[next(iter(CASES))], cases_file=None, intents_file=None,
-        budget_usd=.10, total_budget_usd=.10, reps=3, claude="unused", timeout=90)
+        budget_usd=.10, total_budget_usd=.10, reps=3, claude="unused", timeout=90,
+        retro_expected_model=["reported-custom"])
     runs = asyncio.run(runner.evaluate(args, "unused", tmp_path))
     assert len(runs) == 1 and case.await_count == 1
     prepare.assert_awaited_once_with(args, role="memory_retro")
+    assert case.await_args.kwargs["expected_models"] == ["reported-custom"]
+
+
+@pytest.mark.parametrize(("reported", "expected", "passed"), [
+    (("custom-retro",), ("custom-retro",), True),
+    (("other-model",), ("custom-retro",), False),
+    (None, ("custom-retro",), False),
+    (("custom-retro", "other-model"), ("custom-retro", "other-model"), False),
+    (("claude-haiku-5-5",), None, True),
+    (("claude-sonnet-5-5",), None, True),
+    (("custom-retro",), None, False),
+])
+def test_retro_eval_checks_the_reported_model_against_the_requested_set(
+    monkeypatch, tmp_path, reported, expected, passed,
+):
+    from evals.processor import __main__ as runner, memory_retro
+
+    async def run(input, **kwargs):
+        from looper.agents import model_call
+        from looper.agents.memory_retro import parse_reply
+
+        output = '{"lessons": [], "note": "No reusable lesson."}'
+        execution = model_call.Execution(output, cost_usd=0, models=reported)
+        return model_call.CallOk(execution=execution, value=parse_reply(output, input))
+
+    # Stub the role and record reader so the real-mode checks see reported model IDs without a runtime.
+    monkeypatch.setattr(memory_retro.memory_retro_role, "run", run)
+    monkeypatch.setattr(runner, "_record", AsyncMock(return_value={
+        "init_tools": 0, "init_mcp_servers": 0, "tool_uses": 0, "text_kept": False,
+    }))
+    options = {"expected_models": expected} if expected is not None else {}
+    result = asyncio.run(evaluate_case("memory_retro_environment", 1, tmp_path, mode="real", **options))
+    assert result["checks"]["model_version"] is passed
+    assert result["passed"] is passed

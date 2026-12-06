@@ -152,7 +152,7 @@ const ROLES_ON_ROLES_PAGE = new Set([
 ]);
 
 function isUnconfigured(use: ModelUseItem): boolean {
-  return use.no_default && (use.layer === "builtin" || use.layer === null || use.profile === null);
+  return use.problem_code === "explicit_profile_required";
 }
 
 function overrideTotal(overrides: ModelUseOverrides): number {
@@ -540,6 +540,12 @@ function ModelUseRow({
                 来源：<SourceLayer use={use} unconfigured={unconfigured} />
               </span>
             </div>
+
+            {use.profile.background_model && (
+              <p className="break-all text-muted-foreground">
+                后台模型 <code className="font-mono text-foreground">{use.profile.background_model}</code>
+              </p>
+            )}
 
             {plugins.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">

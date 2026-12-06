@@ -228,8 +228,8 @@ def test_a_profile_error_is_the_problem() -> None:
     settings[AgentType.MEMORY_RETRO] = replace(settings[AgentType.MEMORY_RETRO], profile_error=message)
     view = assemble_use(_BY_ID["memory_retro"], settings, (), ())
     assert view["no_default"] is True and "runnable" not in view and view["problem"] == message
-    assert (view["profile"]["name"], view["profile"]["model"], view["profile"]["effort"]) == (
-        "claude-code/opus", "opus", None)
+    assert view["profile"] is None
+    assert view["problem_code"] == "explicit_profile_required"
 
 
 def test_incompatibility_reasons_are_typed() -> None:
@@ -318,6 +318,21 @@ def _installed(profile, *roles: AgentType) -> dict:
     for role in roles:
         settings[role] = replace(settings[role], profile=profile)
     return settings
+
+
+def test_background_model_follows_the_catalog_binding_and_distinguishes_seats() -> None:
+    profile = _resolved(ApiProtocol.ANTHROPIC_MESSAGES, "primary")
+    with_background = replace(profile, resolved_model=replace(
+        profile.resolved_model, model=replace(profile.resolved_model.model, background_model="small")))
+    settings = _installed(with_background, AgentType.MANAGER, AgentType.WORKER)
+    settings[AgentType.REVIEWER] = replace(settings[AgentType.REVIEWER], profile=profile)
+    for use_id in ("manager", "manager.background", "manager.handoff", "worker"):
+        assert assemble_use(_BY_ID[use_id], settings, (), ())["profile"]["background_model"] == "small"
+    assert "background_model" not in assemble_use(_BY_ID["reviewer"], settings, (), ())["profile"]
+    assert assemble_use(_BY_ID["consult"], settings, (), ())["profile"] is None
+
+    settings[AgentType.REVIEWER] = replace(settings[AgentType.REVIEWER], profile=with_background)
+    assert assemble_use(_BY_ID["consult"], settings, (), ())["profile"]["background_model"] == "small"
 
 
 def test_schedule_overrides_count_where_a_schedule_stores_them() -> None:

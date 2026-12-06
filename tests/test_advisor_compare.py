@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from evals import advisor_compare
@@ -40,3 +42,10 @@ def test_the_estimate_can_price_the_advisor_and_its_judge_on_other_models(capsys
     assert "| total |" in capsys.readouterr().out
     with pytest.raises(KeyError):
         per_problem(Sizes(advisor_model="no-such-model"))
+
+
+def test_estimate_cli_prices_the_worker_on_the_requested_model(capsys: pytest.CaptureFixture[str]) -> None:
+    assert advisor_compare.main(["estimate", "--worker-model", "deepseek-flash", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["sizes"]["worker_model"] == "deepseek-flash"
+    assert result["per_run_usd"] == per_problem(Sizes(worker_model="deepseek-flash"))

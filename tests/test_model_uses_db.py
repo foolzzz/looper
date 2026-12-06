@@ -25,7 +25,7 @@ _PINNED = {
     "processor.intent_recognition": _OPUS, "processor.leads_backfill": _OPUS,
     "explorer": _SONNET, "task_manager": _SONNET, "advice_check": _SONNET,
     "memory_draft": _SONNET, "outbound_check": _SONNET,
-    "advisor": _FABLE, "leads_check": _HAIKU, "memory_retro": _OPUS,
+    "advisor": _FABLE, "leads_check": _HAIKU,
 }
 _RETRO = "memory_retro requires an explicit profile in Settings → Roles"
 _ZERO = {"project": 0, "task": 0, "schedule": 0, "manager": 0, "conversation": 0}
@@ -46,24 +46,43 @@ def test_with_no_setting_rows_each_use_is_todays_builtin_profile(monkeypatch) ->
             row = by_id[use.id]
             settings = await load_agent_settings(
                 use.role, manager_session=False, manager_id="manager", wait=False)
-            assert row["profile"] is not None
-            assert _shown(row["profile"]) == _PINNED[use.id]
-            assert _shown(row["profile"]) == (
-                settings.profile.name, settings.profile.runtime.name, settings.profile.model,
-                settings.profile.effort)
             assert row["layer"] == "builtin"
             assert row["overrides"] == _ZERO
             assert "runnable" not in row
             if use.id == "memory_retro":
                 assert row["no_default"] is True
                 assert row["problem"] == settings.profile_error == _RETRO
+                assert row["problem_code"] == "explicit_profile_required"
+                assert row["profile"] is None
             else:
                 assert row["no_default"] is False
+                assert "problem_code" not in row
+                assert _shown(row["profile"]) == _PINNED[use.id]
+                assert _shown(row["profile"]) == (
+                    settings.profile.name, settings.profile.runtime.name, settings.profile.model,
+                    settings.profile.effort)
                 assert row["problem"] == (settings.profile_error or settings.error)
             assert all(item["compatible"] is (not item["reasons"]) for item in row["compatible_profiles"])
         opus = next(item for item in by_id["manager"]["compatible_profiles"]
                     if item["name"] == "claude-code/opus")
         assert opus["compatible"] is True and opus["reasons"] == []
+
+    run_db(check, monkeypatch)
+
+
+def test_catalog_background_model_is_visible_in_the_list_result(monkeypatch) -> None:
+    async def check(pool) -> None:
+        await pool.execute(
+            "UPDATE llm_models SET background_model = $1 WHERE id = "
+            "(SELECT model_id FROM agent_profiles WHERE name = 'claude-code/opus')",
+            "synthetic-small-model",
+        )
+        body = {**await list_uses(), "operator": True}
+        assert validate_arguments(OPERATIONS[0].result, body) == body
+        by_id = {row["id"]: row for row in body["uses"]}
+        assert by_id["manager"]["profile"]["background_model"] == "synthetic-small-model"
+        assert "background_model" not in by_id["advisor"]["profile"]
+        assert by_id["memory_retro"]["profile"] is None
 
     run_db(check, monkeypatch)
 

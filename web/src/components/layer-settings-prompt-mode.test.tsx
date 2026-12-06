@@ -55,6 +55,10 @@ describe("the role layer's system prompt mode", () => {
     try {
       await act(async () => root.render(<RolesSection sub="memory_retro" />));
       expect(container.textContent).toContain("Choose an Agent Profile for this role before running retrospectives.");
+      const header = container.querySelector("#roles-memory_retro-button");
+      expect(header?.textContent).toContain("No profile selected");
+      expect(header?.textContent).not.toContain(MODEL_SUMMARY);
+      expect(container.querySelector("#role-memory_retro-profile-now")?.textContent).toContain("No profile selected");
     } finally {
       act(() => root.unmount());
       container.remove();
