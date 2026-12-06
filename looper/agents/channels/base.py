@@ -15,6 +15,7 @@ from typing import Any
 from ..bus import MessageBus, _journaled
 from ..message import MessageEnvelope, MessageType
 from ..task_notice import NotifyTarget
+from .startup_gate import OutboundStartupGate
 
 
 def settle_sent(bus: MessageBus, envelope: MessageEnvelope) -> None:
@@ -145,6 +146,7 @@ class ChannelAdapter(ABC):
     """
 
     delivery_observer: Callable[[bool], None] | None = None
+    outbound_gate: OutboundStartupGate | None = None
 
     def record_delivery(self, success: bool) -> None:
         if self.delivery_observer is not None:
