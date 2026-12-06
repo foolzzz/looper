@@ -13,26 +13,21 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+env:
+  EXAMPLE: docker/examples/claude-code
+  COMPOSE_PROJECT_NAME: claude-example
+  COMPOSE_FILE: compose.yaml:docker/examples/claude-code/compose.override.yaml
+  LOOPER_PORT: "18767"
+
 jobs:
-  claude-code:
-    name: Claude Code (linux/${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+  # Literal runner labels let the pool checker verify that both jobs are hosted.
+  claude-code-amd64:
+    name: Claude Code (linux/amd64)
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
     env:
-      EXAMPLE: docker/examples/claude-code
-      PLATFORM: linux/${{ matrix.arch }}
-      COMPOSE_PROJECT_NAME: claude-example
-      COMPOSE_FILE: compose.yaml:docker/examples/claude-code/compose.override.yaml
-      LOOPER_PORT: "18767"
-    steps:
+      PLATFORM: linux/amd64
+    steps: &claude-code-steps
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -132,3 +127,11 @@ jobs:
       - name: Remove Compose containers and volumes
         if: always()
         run: docker compose down --volumes
+
+  claude-code-arm64:
+    name: Claude Code (linux/arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      PLATFORM: linux/arm64
+    steps: *claude-code-steps
