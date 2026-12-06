@@ -13,7 +13,13 @@ PyPI. `install.sh` installs the wheel attached to the latest GitHub release,
 so every release carries one, built from its tag. Users upgrade by running
 `install.sh` again.
 
-1. **Release pull request.**
+1. **Release pull request.** Open it from a branch starting with
+   `codex/release-` (case-insensitive). Before merging, open
+   **Installed runtime tests** from the PR's **Checks** tab and verify
+   that the `installed` job completed successfully at the current PR head
+   SHA. Read the run's summary for any skipped
+   paths. Fix a failing run before release and wait for a successful run
+   at the updated head.
    - Bump `looper.__version__` (`looper/__init__.py`) and `version` in
      `pyproject.toml` together.
    - Assemble the changelog:
@@ -66,24 +72,29 @@ so every release carries one, built from its tag. Users upgrade by running
    1. checks that the tag is `vX.Y.Z`, is on `main`, matches
       `pyproject.toml` and `looper.__version__`, and that both release files
       exist;
-   2. runs `release-readiness-doc-smoke` on the committed body with its
+   2. finds the merged release PR from the tag's commit and requires a
+      completed, successful **Installed runtime tests** run at that PR's
+      head SHA with a successful `installed` job in that run attempt. The
+      check logs the run link and job state, or reports that no run exists
+      at that head;
+   3. runs `release-readiness-doc-smoke` on the committed body with its
       surfaces;
-   3. builds the dashboard from `web/` into `looper/web/dashboard`
+   4. builds the dashboard from `web/` into `looper/web/dashboard`
       (`scripts/stage-dashboard.sh`);
-   4. runs `examples/release/agent-serve-wheel-smoke.py` against a PostgreSQL
+   5. runs `examples/release/agent-serve-wheel-smoke.py` against a PostgreSQL
       service: it builds the wheel from a clean copy of the tracked files,
       installs it into a fresh virtualenv and runs the installed
       `looper serve`;
-   5. v2.15.63 and earlier skip the Docker wheel export. They build the wheel
+   6. v2.15.63 and earlier skip the Docker wheel export. They build the wheel
       with `uv build` and publish it from that same job. v2.15.64 and later
       export the wheel with the Dockerfile `wheel` target (the same bytes the
       image installs), run `agent-serve-wheel-smoke.py` on that wheel, and
       upload it;
-   6. v2.15.63 and earlier skip the image gate. v2.15.64 and later build each
+   7. v2.15.63 and earlier skip the image gate. v2.15.64 and later build each
       platform once, run the upgrade acceptance on that pushed image, and
       assign the version tag only after the index contains those platform
       digests and their provenance attestations;
-   7. creates the release as a draft with the body and the wheel, reads the
+   8. creates the release as a draft with the body and the wheel, reads the
       body back, checks it again and only then publishes it. For an image
       release the draft is not created when the image gate fails. A wheel-only
       release does not wait on that gate.

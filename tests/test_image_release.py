@@ -1368,6 +1368,7 @@ _WHEEL_SCRIPTS_BEFORE_BUILD = {
     "examples/release/release-readiness-doc-smoke.py",
     "scripts/stage-dashboard.sh",
     "examples/release/agent-serve-wheel-smoke.py",
+    "scripts/release/check_installed_tests.py",
 }
 
 
@@ -1399,7 +1400,11 @@ def test_wheel_only_path_matches_the_previous_release_job() -> None:
     assert release["name"] == "Build, verify and publish"
     assert release["runs-on"] == "ubuntu-latest"
     assert release["timeout-minutes"] == 30
-    assert release["permissions"] == {"contents": "write"}
+    assert release["permissions"] == {
+        "contents": "write",
+        "actions": "read",
+        "pull-requests": "read",
+    }
     assert release["concurrency"] == {
         "group": "release-${{ inputs.tag || github.ref_name }}",
         "cancel-in-progress": False,
@@ -1414,17 +1419,18 @@ def test_wheel_only_path_matches_the_previous_release_job() -> None:
         None,
         "Install uv",
         "Check the tag",
+        "Require installed runtime tests at the release PR head",
         "Check the release body",
         "Build the dashboard",
         "Check that the installed wheel runs looper serve",
         "Build the wheel",
         "Publish the release",
     ]
-    assert release["steps"][8]["run"] == "uv build --wheel --out-dir dist"
-    assert 'gh release edit "$TAG" --draft=false --latest' in release["steps"][9]["run"]
+    assert release["steps"][9]["run"] == "uv build --wheel --out-dir dist"
+    assert 'gh release edit "$TAG" --draft=false --latest' in release["steps"][10]["run"]
     assert "upload-artifact" not in json.dumps(release)
     assert "outputs" not in release
-    assert doc["permissions"] == {"contents": "read"}
+    assert doc["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert "concurrency" not in doc
     assert "image_release != 'true'" in release["if"]
     assert _needs(release) == {"classify"}
@@ -1440,7 +1446,11 @@ def test_wheel_only_jobs_cannot_hold_packages_write() -> None:
             assert not granted, name
         if granted:
             assert name in {"image", "promote"}, name
-    assert doc["jobs"]["release"]["permissions"] == {"contents": "write"}
+    assert doc["jobs"]["release"]["permissions"] == {
+        "contents": "write",
+        "actions": "read",
+        "pull-requests": "read",
+    }
     assert doc["jobs"]["publish"]["permissions"] == {"contents": "write"}
     assert doc["jobs"]["decide"]["permissions"].get("packages") != "write"
 
@@ -1539,7 +1549,7 @@ def test_release_image_gate_uses_the_shared_lock_and_the_upgrade_script() -> Non
     path = WORKFLOWS / "release.yml"
     doc = _workflow(path)
     text = path.read_text(encoding="utf-8")
-    assert doc["permissions"] == {"contents": "read"}
+    assert doc["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert "concurrency" not in doc
     assert set(doc["jobs"]) == {
         "classify",

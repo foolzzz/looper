@@ -25,6 +25,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 jobs:
   classify:
@@ -58,6 +60,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      actions: read
+      pull-requests: read
     concurrency:
       group: release-${{ inputs.tag || github.ref_name }}
       cancel-in-progress: false
@@ -105,6 +109,9 @@ jobs:
           for f in "docs/releases/$TAG.md" "docs/releases/$TAG.surfaces"; do
             [ -f "$f" ] || { echo "::error::$f is missing"; exit 1; }
           done
+
+      - name: Require installed runtime tests at the release PR head
+        run: python scripts/release/check_installed_tests.py "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
 
       - name: Check the release body
         run: |
