@@ -240,8 +240,16 @@ def test_buildkit_timing_parser_and_base_currency_warning(tmp_path: Path) -> Non
         "#4 DONE 2.1s",
     ])
     assert scanner.parse_buildkit_cache_stats(log) == (2, 3)
-    timing_md = scanner.format_timing_report(120.0, 15.0, [log, log])
-    assert "4/6 (66.7%)" in timing_md
+    log1, log2 = tmp_path / "warm1.log", tmp_path / "warm2.log"
+    log1.write_text(log, encoding="utf-8")
+    log2.write_text(log, encoding="utf-8")
+    timing_summary = tmp_path / "timing.md"
+    assert scanner.main([
+        "report-timing", "--cold-seconds", "120", "--warm-seconds", "15",
+        "--warm-log", str(log1), "--warm-log", str(log2),
+        "--summary-file", str(timing_summary),
+    ]) == 0
+    assert "4/6 (66.7%)" in timing_summary.read_text(encoding="utf-8")
 
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     pinned = scanner.parse_pinned_base_images(dockerfile)

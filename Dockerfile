@@ -56,6 +56,7 @@ COPY --from=web-builder /src/looper/web/dashboard /src/looper/web/dashboard
 RUN --mount=type=cache,target=/root/.cache/uv \
     set -eu \
     && uv build --wheel --out-dir /out \
+    && rm -f /out/.gitignore \
     && set -- /out/looper-*.whl \
     && test "$#" -eq 1 && test -f "$1" \
     && cd /out \
@@ -64,7 +65,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # --- Stage 4: wheel export target (exactly one .whl + its .sha256) ---
 FROM scratch AS wheel
-COPY --from=wheel-builder /out/ /
+COPY --from=wheel-builder /out/looper-*.whl /out/looper-*.whl.sha256 /
 
 # --- Stage 5: extract PostgreSQL 16 client tools (pg_dump / pg_restore) ---
 # Tag: postgres:16-bookworm (multi-arch OCI index digest)
