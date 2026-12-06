@@ -94,6 +94,7 @@ class ErrorDetails(TypedDict, total=False):
     supported: str
     reason: str  # a model_uses refusal's code (the use or profile cannot take this change)
     reasons: list[str]  # the profile's typed incompatibilities for the use
+    allowed_profile_ids: list[str]
     affected_uses: list[str]  # the use points a refused shared default would break
 
 

@@ -677,10 +677,11 @@ async def _update(call: Call) -> dict[str, Any]:
             raise OpError(ErrorCode.INVALID, f"work_dir: {exc}") from None
     changed: list[str] = []
     if own_agents.get("profiles") and call.turn.channel != API_CHANNEL:
-        from ..mode_selection import check_manager_choices
+        from ..mode_selection import check_manager_choices, strict_active
 
-        await check_manager_choices(call.turn, await _profile_choices(own_agents["profiles"], clearing=True),
-                                    task_id=task_id)
+        if await strict_active():
+            await check_manager_choices(call.turn, await _profile_choices(own_agents["profiles"], clearing=True),
+                                        task_id=task_id)
     if own_agents:
         # As the task page sets them: one check and one write (projects.set_task_agents).
         try:

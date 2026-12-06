@@ -129,8 +129,17 @@ async def check_choice(use_id: str, chosen_id: str, source: ChoiceSource, *, tas
         ErrorCode.FORBIDDEN,
         f"Profile {chosen_id!r} is outside the active model mode for {use_id}. "
         f"Allowed profiles: {', '.join(allowed) or 'none'}.",
-        details={"reason": "outside_model_mode", "allowed_profile_ids": allowed, **selection},
+        details={"reason": "outside_model_mode", "allowed_profile_ids": allowed},
     )
+
+
+async def strict_active() -> bool:
+    try:
+        pool = get_pool()
+    except PoolNotInitializedError:
+        return False
+    return bool(await pool.fetchval(
+        "SELECT true FROM model_mode_state s JOIN model_mode_strict p ON p.mode_id = s.active_key WHERE s.singleton"))
 
 
 def use_for_role(role: str) -> str:

@@ -66,20 +66,22 @@ async def manager_sessions_selecting(
 
 
 async def select_profile(
-    agent_id: str, profile_id: str | None, *, pool: asyncpg.Pool | asyncpg.Connection | None = None,
+    agent_id: str, profile_id: str | None, *, operator: bool = False,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> None:
     """Set the Agent Profile the user chose for ``agent_id``'s current session (None: follow Settings).
 
-    Writes only ``selected_profile_id``; with no row yet, inserts one without a session.
+    Writes the choice and its source; with no row yet, inserts one without a session.
     """
     pool = pool or get_pool()
     await pool.execute(
         """
-        INSERT INTO agent_sessions (agent_id, selected_profile_id, updated_at)
-        VALUES ($1, $2, now())
-        ON CONFLICT (agent_id) DO UPDATE SET selected_profile_id = EXCLUDED.selected_profile_id, updated_at = now()
+        INSERT INTO agent_sessions (agent_id, selected_profile_id, selected_profile_by_operator, updated_at)
+        VALUES ($1, $2, $3, now())
+        ON CONFLICT (agent_id) DO UPDATE SET selected_profile_id = EXCLUDED.selected_profile_id,
+            selected_profile_by_operator = EXCLUDED.selected_profile_by_operator, updated_at = now()
         """,
-        agent_id, profile_id,
+        agent_id, profile_id, operator if profile_id is not None else None,
     )
 
 

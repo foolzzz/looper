@@ -403,12 +403,13 @@ async def _update(call: Call, row: Mapping[str, Any], expected: Mapping[str, str
 
 
 async def _check_model_mode(call: Call, data: Mapping[str, Any]) -> str | None:
-    from ..mode_selection import API_CHANNEL, ChoiceSource, check_manager_choices
+    from ..mode_selection import API_CHANNEL, ChoiceSource, check_manager_choices, strict_active
 
     if call.turn.channel != API_CHANNEL and data.get("profile_overrides"):
-        profiles = await answered(schedules._profile_overrides(
-            data["profile_overrides"], roles=(*schedules.TASK_PROFILE_ROLES, "processor")))
-        await check_manager_choices(call.turn, profiles)
+        if await strict_active():
+            profiles = await answered(schedules._profile_overrides(
+                data["profile_overrides"], roles=(*schedules.TASK_PROFILE_ROLES, "processor")))
+            await check_manager_choices(call.turn, profiles)
         return ChoiceSource.ROLE
     return None
 

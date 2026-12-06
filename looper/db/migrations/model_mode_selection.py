@@ -4,6 +4,7 @@ name = "model_mode_selection"
 order = pending_order = 2490
 fresh_ddl = """
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS mode_selection JSONB;
+ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS selected_profile_by_operator BOOLEAN;
 ALTER TABLE agent_setting_layers ADD COLUMN IF NOT EXISTS profile_chosen_by TEXT CHECK (profile_chosen_by = 'role');
 ALTER TABLE task_profile_overrides ADD COLUMN IF NOT EXISTS profile_chosen_by TEXT CHECK (profile_chosen_by = 'role');
 ALTER TABLE schedule_profile_overrides ADD COLUMN IF NOT EXISTS profile_chosen_by TEXT CHECK (profile_chosen_by = 'role');
@@ -20,7 +21,11 @@ CREATE TABLE IF NOT EXISTS model_mode_refusals (
 
 
 async def pending(conn) -> bool:
-    return await conn.fetchval("SELECT to_regclass('model_mode_refusals') IS NULL")
+    return not await conn.fetchval(
+        "SELECT to_regclass('model_mode_refusals') IS NOT NULL AND EXISTS ("
+        "SELECT 1 FROM pg_attribute WHERE attrelid = 'agent_sessions'::regclass "
+        "AND attname = 'selected_profile_by_operator' AND NOT attisdropped)"
+    )
 
 
 async def apply(conn, *, sql, state) -> bool:

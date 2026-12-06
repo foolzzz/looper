@@ -386,3 +386,22 @@ def test_strict_default_and_operator_override(monkeypatch):
         assert await pool.fetchval("SELECT count(*) FROM model_mode_refusals") == 1
 
     run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("operator, source", [(True, "operator"), (False, "user")])
+def test_manager_run_keeps_source_of_a_saved_session_choice(monkeypatch, operator, source):
+    from looper.agents.agent_settings import AgentType, load_agent_settings
+    from looper.agents.mode_selection import run_selection, source_for
+    from looper.db import agent_sessions
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+        chosen = model_modes.CLAUDE["explorer"]
+        await agent_sessions.select_profile("manager", chosen, operator=operator)
+        settings = await load_agent_settings(AgentType.MANAGER, static=True)
+        assert settings.profile.id == chosen
+        selection = await run_selection("manager", settings.profile, source_for(settings))
+        assert selection["source"] == source
+
+    run_db(check, monkeypatch)

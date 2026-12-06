@@ -210,8 +210,8 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
         </ul>
       </div>}
 
-      {outsideError && <p role="status" className="text-xs text-muted-foreground">无法读取模式外运行。</p>}
-      {!!outsideRuns.length && <div className="space-y-1 rounded-md border border-border p-3">
+      {data?.operator && outsideError && <p role="status" className="text-xs text-muted-foreground">无法读取模式外运行。</p>}
+      {data?.operator && !!outsideRuns.length && <div className="space-y-1 rounded-md border border-border p-3">
         <h3 className="text-sm font-medium">最近的模式外运行</h3>
         <ul className="space-y-1 break-words text-xs text-muted-foreground">
           {outsideRuns.map((run) => <li key={run.id} className="flex flex-wrap items-center gap-2">

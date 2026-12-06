@@ -101,6 +101,7 @@ async def list_layers(
     elif manager_id is not None and with_session:
         chosen_session = await pool.fetch(
             f"SELECT 'session' AS scope, 'manager' AS role, s.selected_profile_id AS profile_id, "
+            f"CASE WHEN s.selected_profile_by_operator THEN 'operator' ELSE 'user' END AS profile_chosen_by, "
             f"(SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = s.selected_profile_id) AS profile "
             "FROM agent_sessions s WHERE s.agent_id = $1 AND s.selected_profile_id IS NOT NULL", manager_id)
         layers += [_row(r) for r in chosen_session]
