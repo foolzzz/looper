@@ -24,6 +24,7 @@ from . import outbound_metrics
 from .outbound_metrics import EventKind
 from .lark_api import LarkApiError, MAX_RETRY_HINT
 from .lark_cli import LarkCliError, MESSAGE_GONE_CODES, TIMEOUT
+from .startup_gate import OutboundStartupGate
 
 logger = logging.getLogger(__name__)
 BACKOFF = (1, 2, 4, 8, 16)
@@ -412,6 +413,7 @@ class Outbox:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.protocol = OutboundProtocol(protocol)
         self.enabled = enabled
+        self.startup_gate: OutboundStartupGate | None = None
         self._start_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self.gateway._outbox_wakes.add(self._wake)
@@ -460,6 +462,9 @@ class Outbox:
         self._waiters.clear()
 
     async def _call(self, row):
+        if self.startup_gate is not None:
+            # Insert failures can reach this call without going through the scanner.
+            await self.startup_gate.wait(f"{self.channel_id}.outbox.{row['kind']}")
         body = dict(row['body'])
         body.pop('answer_preview', None)
         body.update(idempotency_key=row['idempotency_key'], return_id=True)
@@ -525,6 +530,9 @@ class Outbox:
                                    pending=wait_for_terminal)
         if row['state'] in {'sent', 'failed', 'uncertain'}:
             return self._receipt(row)
+        # Begin the receipt timeout only once the worker is allowed to attempt delivery.
+        if self.startup_gate is not None:
+            await self.startup_gate.wait(f"{self.channel_id}.outbox.{source}")
         future = self._waiters.setdefault(row['id'], asyncio.get_running_loop().create_future())
         self._wake.set()
         if self._task is None:
@@ -557,6 +565,9 @@ class Outbox:
                                                  expired_before=self.clock() - timedelta(seconds=DELIVERY_DEADLINE))
                     if row is None:
                         break
+                    if self.startup_gate is not None:
+                        # A pre-gate crash must leave a recovered Telegram row unclaimed.
+                        await self.startup_gate.wait(f"{self.channel_id}.outbox.worker")
                     if reason := self._expiry(row):
                         await self._expire(row, reason)
                         await self._complete(row)

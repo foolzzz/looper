@@ -292,13 +292,11 @@ class LarkChannelAdapter(ChannelAdapter):
         self._gateway = Gateway(self._channel_id, app_id=bot_app_id)
         self._channel_outbox = Outbox(self._channel_id, self._transport, self._gateway, channel_outbox,
                                       enabled=chat_settings.outbound_enabled)
-        # Cards share the gateway while retaining the bot transport's card methods.
-        self._cards = CardWrites(self._transport, gateway=self._gateway, enabled=chat_settings.outbound_enabled) \
-            if hasattr(self._transport, "send_card") else None
-        self._card_tasks: set[asyncio.Task[None]] = set()
-        self._card_task: asyncio.Task[None] | None = None
         self._transport = GatedLarkTransport(self._transport, self._gateway,
                                              enabled=chat_settings.outbound_enabled, outbox=self._channel_outbox)
+        self._cards = CardWrites(self._transport) if hasattr(self._transport.inner, "send_card") else None
+        self._card_tasks: set[asyncio.Task[None]] = set()
+        self._card_task: asyncio.Task[None] | None = None
         self._allowlist = allowlist  # open_ids
         self._profile = profile  # lark-cli's --profile; "" for its active one
         # The bot's own open_id: a group message is handled only when it @-mentions this; none, none is.
@@ -350,6 +348,9 @@ class LarkChannelAdapter(ChannelAdapter):
         if not self._transport.available():
             logger.warning("%s not started: its transport is unavailable", self.channel_id)
             return
+
+        self._transport.startup_gate = self.outbound_gate
+        self._channel_outbox.startup_gate = self.outbound_gate
 
         if self.channel_type == "lark":
             self._inbox = await LarkInbox.open(bus.runtime_root / ".local" / "lark" / self.channel_id / "inbox.sqlite3")
