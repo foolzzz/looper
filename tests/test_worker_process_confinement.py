@@ -34,12 +34,12 @@ def _fake_seatbelt(monkeypatch):
     monkeypatch.setattr(process_confinement, "preflight", lambda **kwargs: True)
 
 
-def _run(monkeypatch, tmp_path, kept, command, spawn, *, launch=None, enforced=False, **settings):
+def _run(monkeypatch, tmp_path, kept, command, spawn, *, launch=None, enforced=False, cwd=None, **settings):
     launch = launch or builtin_launch(role=AgentType.WORKER)
     root = tmp_path / "runtime"
     work = tmp_path / "work"
     work.mkdir()
-    args = dict(launch=launch, cwd=work, label="test", session_dir=None, runtime_root=root, **settings)
+    args = dict(launch=launch, cwd=cwd or work, label="test", session_dir=None, runtime_root=root, **settings)
     if enforced:
         _set_enforced(monkeypatch)
         args["confinement_host"] = _host(root)
@@ -105,6 +105,7 @@ def test_unreadable_project_policy_refuses_spawn(monkeypatch, tmp_path, kept):
     monkeypatch.setattr(worker_confinement.projects, "get_project", AsyncMock(return_value=None))
     refusal = asyncio.run(_start_refused(handle, process_confinement.ConfinementError))
     assert refusal.reason is process_confinement.ConfinementReason.POLICY_UNREADABLE
+    assert "project's confinement policy is missing" in refusal.detail
     spawn.assert_not_awaited()
 
 
@@ -120,6 +121,29 @@ def test_exempt_project_uses_the_original_launch(monkeypatch, tmp_path, kept):
     assert (argv[argv.index("--") + 1:] if kept else argv) == tuple(command)
     assert handle.launch_record["process_confinement"] == {
         "mode": "exempt", "reason": "exempt", "detail": "External build service"}
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
+@pytest.mark.parametrize("input_kind", ["work_directory", "prompt_file", "mcp_file"])
+def test_confined_launch_refuses_a_private_runtime_path_as_input(monkeypatch, tmp_path, kept, input_kind):
+    from looper.agents.library import AgentLibrary
+
+    _fake_seatbelt(monkeypatch)
+    private = tmp_path / "runtime" / "unrelated-state"
+    private.mkdir(parents=True)
+    file = private / "input.json"
+    file.write_text("synthetic fixture")
+    if input_kind == "work_directory":
+        settings = {"cwd": private}
+    elif input_kind == "prompt_file":
+        settings = {"prompt_file": file}
+    else:
+        settings = {"launch": builtin_launch(library=AgentLibrary(mcp_config=str(file)))}
+    spawn = AsyncMock(side_effect=AssertionError("a protected path must not become a mount"))
+    handle = _run(monkeypatch, tmp_path, kept, ["synthetic-runtime"], spawn, enforced=True, **settings)
+    refusal = asyncio.run(_start_refused(handle, process_confinement.ConfinementError))
+    assert refusal.reason is process_confinement.ConfinementReason.PATH_OVERLAP_REFUSED
+    spawn.assert_not_awaited()
 
 
 @pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
@@ -174,7 +198,9 @@ def test_worker_and_keeper_spawn_with_the_prepared_argv(monkeypatch, tmp_path, k
         raise OSError("synthetic spawn stopped")
 
     handle = _run(monkeypatch, tmp_path, kept, run_command, stop, enforced=True)
-    asyncio.run(_start_refused(handle, RunStartError, "synthetic spawn stopped"))
+    error = asyncio.run(_start_refused(handle, RunStartError, "synthetic spawn stopped"))
+    assert isinstance(error, process_confinement.ConfinementError)
+    assert error.reason is process_confinement.ConfinementReason.SANDBOX_UNAVAILABLE
     assert handle.command == run_command
     assert handle.launch_record["process_confinement"] == decision
     if kept:

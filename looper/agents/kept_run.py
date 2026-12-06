@@ -21,6 +21,7 @@ from . import keeper, output_gate, proc_tree, thread_spawn, worker_confinement
 from .agent_settings import AgentType
 from .keeper.client import KeeperClient, KeeperGone
 from .keeper.protocol import ErrorCode, KeeperError, MAX_STDIN_BYTES, Stream
+from .process_confinement import ConfinementError, ConfinementReason
 from .runtimes.channel import RunStartError, RunStartTimeout
 
 logger = logging.getLogger(__name__)
@@ -578,6 +579,10 @@ class KeptRun:
                 # Cancellation of that read must not skip removing the directory.
                 if created:
                     await asyncio.to_thread(self.release)
+            if (isinstance(exc, (OSError, KeeperError, KeeperGone, TimeoutError, RunStartError))
+                    and not isinstance(exc, ConfinementError)
+                    and self.manifest.get("process_confinement", {}).get("mode") == "enforced"):
+                raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, message) from exc
             if isinstance(exc, (OSError, KeeperError, KeeperGone, TimeoutError)):
                 raise RunStartError(message) from exc
             raise

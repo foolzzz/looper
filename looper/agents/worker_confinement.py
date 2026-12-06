@@ -117,8 +117,8 @@ def _client_denials(env: dict[str, str], home: Path, auth: str | None) -> tuple[
         paths.append(home / "Library" / "Application Support" / "antigravity")
     for source in (os.environ, env):
         paths.extend(Path(source[name]).expanduser() for name in names if source.get(name))
-        if config := source.get("XDG_CONFIG_HOME"):
-            paths.extend(Path(config).expanduser() / name for name in ("looper", "obs-cli"))
+        config_base = Path(source.get("XDG_CONFIG_HOME") or (Path(source.get("HOME") or home) / ".config"))
+        paths.extend(config_base.expanduser() / name for name in ("looper", "obs-cli"))
         if (claude := source.get("CLAUDE_CONFIG_DIR")) and auth not in {"claude-api-key", "claude-subscription"}:
             paths.append(Path(claude).expanduser())
         if (gemini := source.get("GEMINI_CLI_HOME")) and auth != "agy-login":

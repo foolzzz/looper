@@ -69,6 +69,21 @@ def test_confined_worker_cannot_read_ops_or_operator_token(tmp_path):
     assert "--unshare-pid" in args and "--proc" in args
 
 
+def test_bwrap_masks_existing_credentials_with_their_mount_type(tmp_path):
+    request = _request(tmp_path)
+    client = request.home / ".config" / "looper"
+    client.mkdir(parents=True)
+    (client / "client.json").write_text("synthetic")
+    credentials = request.home / ".vault-token"
+    credentials.write_text("synthetic")
+    args = pc.render_bwrap(pc._rules(request))
+    client_arg = args.index(str(client.resolve()))
+    token_arg = args.index(str(credentials.resolve()))
+    assert args[client_arg - 1] == "--tmpfs"
+    assert args[token_arg - 2:token_arg] == ("--ro-bind", "/dev/null")
+    assert str(request.home.resolve() / ".loopx") not in args
+
+
 def test_confined_worker_cannot_connect_db_port_loopback_or_lan(tmp_path):
     request = _request(tmp_path, database_url="postgresql://app@10.1.2.3:59991/app")
     profile = pc.seatbelt_profile(request)
