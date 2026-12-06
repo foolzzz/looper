@@ -46,6 +46,7 @@ class Requirement(str, Enum):
     NO_TOOLS = "NO_TOOLS"
     RESIDENT_SESSION = "RESIDENT_SESSION"
     READ_ONLY_ENFORCED = "READ_ONLY_ENFORCED"
+    CLI_COMMAND = "CLI_COMMAND"
     CLAUDE_CODE_SANDBOX = "CLAUDE_CODE_SANDBOX"
     NOT_GATEWAY_TRANSLATED = "NOT_GATEWAY_TRANSLATED"
     # Conditional, and only for the Manager entry: listed while restricted sessions can occur
@@ -87,6 +88,7 @@ class Incompatibility(str, Enum):
     RUNTIME_LACKS_NO_TOOLS = "runtime_lacks_no_tools"
     RUNTIME_LACKS_RESIDENT_SESSION = "runtime_lacks_resident_session"
     READ_ONLY_NOT_ENFORCED = "read_only_not_enforced"
+    RUNTIME_LACKS_CLI_COMMAND = "runtime_lacks_cli_command"
     NOT_CLAUDE_CODE = "not_claude_code"
     SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = "sandbox_required_runtime_unsupported"
     GATEWAY_TRANSLATED = "gateway_translated"
@@ -177,7 +179,7 @@ REGISTRY: tuple[ModelUse, ...] = (
     CONSULT,
     _use("explorer", AgentType.EXPLORER, Group.TASK_EXECUTION,
          "Reads a project without changing it.",
-         Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED),
+         Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED, Requirement.CLI_COMMAND),
     _use("task_manager", AgentType.TASK_MANAGER, Group.TASK_EXECUTION,
          "The operator's task manager, in a Claude Code sandbox.", Requirement.CLAUDE_CODE_SANDBOX),
     _use("processor.subscription", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
@@ -339,6 +341,15 @@ def _is_translated(profile: AgentProfile) -> bool:
     return translated(SimpleNamespace(runtime=adapter, profile=probe_profile))
 
 
+def cli_command_problem(profile: AgentProfile) -> Incompatibility | None:
+    from .runtimes import ADAPTERS
+
+    adapter = ADAPTERS.get(profile.runtime.type)
+    if adapter is not None and not adapter.tool_run_command:
+        return Incompatibility.RUNTIME_LACKS_CLI_COMMAND
+    return None
+
+
 def _requirement_reasons(profile: AgentProfile, requires: frozenset[Requirement]) -> tuple[Incompatibility, ...]:
     from .runtimes import ADAPTERS, Capability, ReadOnly
 
@@ -354,6 +365,8 @@ def _requirement_reasons(profile: AgentProfile, requires: frozenset[Requirement]
     if Requirement.READ_ONLY_ENFORCED in requires and (
             adapter is None or adapter.read_only_for(capabilities) is ReadOnly.CHECK):
         reasons.append(Incompatibility.READ_ONLY_NOT_ENFORCED)
+    if Requirement.CLI_COMMAND in requires and (problem := cli_command_problem(profile)):
+        reasons.append(problem)
     if Requirement.CLAUDE_CODE_SANDBOX in requires:
         from . import task_manager_runtime
 
