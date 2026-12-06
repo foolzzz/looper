@@ -66,6 +66,8 @@ async def _child_environment_source(directory: Path, environment: dict[str, str]
         if not creating.cancelled() and creating.exception() is None:
             creating.result().close()
         raise
+    except OSError as exc:
+        raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, str(exc)) from exc
 
 
 class KeptRunState(StrEnum):
@@ -605,10 +607,6 @@ class KeptRun:
                 # Cancellation of that read must not skip removing the directory.
                 if created:
                     await asyncio.to_thread(self.release)
-            if (isinstance(exc, (OSError, KeeperError, KeeperGone, TimeoutError, RunStartError))
-                    and not isinstance(exc, ConfinementError)
-                    and self.manifest.get("process_confinement", {}).get("mode") == "enforced"):
-                raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, message) from exc
             if isinstance(exc, (OSError, KeeperError, KeeperGone, TimeoutError)):
                 raise RunStartError(message) from exc
             raise

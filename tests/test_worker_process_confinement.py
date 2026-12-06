@@ -215,12 +215,46 @@ def test_worker_and_keeper_spawn_with_the_prepared_argv(monkeypatch, tmp_path, k
 
     handle = _run(monkeypatch, tmp_path, kept, run_command, stop, enforced=True)
     error = asyncio.run(_start_refused(handle, RunStartError, "synthetic spawn stopped"))
-    assert isinstance(error, process_confinement.ConfinementError)
-    assert error.reason is process_confinement.ConfinementReason.SANDBOX_UNAVAILABLE
+    if kept:
+        assert type(error) is RunStartError
+    else:
+        assert isinstance(error, process_confinement.ConfinementError)
+        assert error.reason is process_confinement.ConfinementReason.SANDBOX_UNAVAILABLE
     assert handle.command == run_command
     assert handle.launch_record["process_confinement"] == decision
     if kept:
         assert handle.manifest["process_confinement"] == decision
+
+
+@pytest.mark.parametrize("confinement_failed", [False, True], ids=["ordinary", "confinement"])
+def test_keeper_start_error_only_suppresses_fallback_for_confinement_failure(
+        monkeypatch, tmp_path, confinement_failed):
+    _fake_seatbelt(monkeypatch)
+    launch = builtin_launch(role=AgentType.WORKER)
+    command = ["synthetic-runtime"]
+    spawn = AsyncMock(side_effect=OSError("keeper could not start"))
+    handle = _run(monkeypatch, tmp_path, True, command, spawn, launch=launch, enforced=True)
+    if confinement_failed:
+        monkeypatch.setattr(process_confinement, "preflight", lambda **kwargs: False)
+    recorder = SimpleNamespace(record_id=1, annotate=AsyncMock(), finish=AsyncMock())
+    monkeypatch.setattr(worker, "ClaudeRunRecorder", lambda **kwargs: recorder)
+    pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=tmp_path)
+    monkeypatch.setattr(pool, "_record_run", lambda *args: nullcontext())
+    monkeypatch.setattr(pool, "_activity", AsyncMock())
+    ctx = worker.RunContext("run", "task", None, str(tmp_path), "", False, launch, launch.runtime,
+                            None, 0, datetime.now(timezone.utc), False, command, handle)
+
+    result = asyncio.run(pool._execute_once(ctx, []))
+
+    assert result["status"] == "failed"
+    if confinement_failed:
+        assert ctx.fallback_reason is None
+        assert result["process_confinement"]["reason"] == "preflight_failed"
+        spawn.assert_not_awaited()
+    else:
+        assert ctx.fallback_reason == "start_error"
+        assert "process_confinement" not in result
+        spawn.assert_awaited_once()
 
 
 @pytest.mark.parametrize("stop", ["cancel", "fence"])

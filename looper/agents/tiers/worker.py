@@ -847,6 +847,7 @@ class RunContext:
     lesson_delivered: bool = False
     # The places of the git directory this step has already warned about.
     git_warnings: tuple[ref_links.Finding, ...] = ()
+    hosted_confinement: dict[str, str] | None = None
 
 
 @git_safe.cached_operation
@@ -2670,11 +2671,12 @@ class WorkerPool:
         session_dir = run_session_dir(self._runtime_root, runtime.type, parent_task_id, worker_id) \
             if seat is not None else None
         run_command = runtime.steer_command if launch.steers else runtime.run_command
+        hosted_confinement = None
         if hosted:
             from ..process_confinement import ConfinementError
 
             try:
-                exemption = await worker_confinement.hosted_exemption(self._confinement_host, project_id)
+                hosted_confinement = await worker_confinement.hosted_decision(self._confinement_host, project_id)
             except ConfinementError as exc:
                 if lesson_delivery:
                     await db_lesson_injection.abandon_injection(lesson_delivery["id"])
@@ -2683,11 +2685,10 @@ class WorkerPool:
                 return await self._control_failure(
                     {**result, "process_confinement": record}, failures.Failure(failures.FailureCause.PROFILE),
                     provider_id=launch.profile.provider.id)
-            if exemption is not None and parent_task_id:
-                record = {"mode": "exempt", "reason": "exempt", "detail": exemption}
+            if hosted_confinement and hosted_confinement["mode"] == "exempt" and parent_task_id:
                 await self._activity(parent_task_id, worker_id, "phase",
-                                     f"Process confinement exempt: {exemption}"[:500],
-                                     metadata={"process_confinement": record},
+                                     f"Process confinement exempt: {hosted_confinement['detail']}"[:500],
+                                     metadata={"process_confinement": hosted_confinement},
                                      category=db_activity.ActivityCategory.PROGRESS)
         try:
             if hosted:
@@ -2778,7 +2779,8 @@ class WorkerPool:
                           and not isinstance(consult, bool) else None,
                           attempt_id=attempt if type(attempt := payload.get("attempt_id")) is int else None,
                           lesson_block=lesson_block,
-                          lesson_injection_id=lesson_delivery["id"] if lesson_delivery else None)
+                          lesson_injection_id=lesson_delivery["id"] if lesson_delivery else None,
+                          hosted_confinement=hosted_confinement)
 
     async def _execute(self, envelope: MessageEnvelope, *, is_verify: bool = False,
                        started_at: datetime | None = None) -> dict[str, Any]:
@@ -3111,6 +3113,8 @@ class WorkerPool:
                 if isinstance(handle, KeptRun):
                     handle.set_record(recorder.record_id)
                     self._launching_kept[worker_id] = (handle, asyncio.Event())
+                if ctx.hosted_confinement:
+                    await recorder.annotate({"process_confinement": ctx.hosted_confinement})
                 await handle.launch()
                 if manifest := getattr(handle, "launch_record", None):
                     await recorder.annotate(manifest)

@@ -58,13 +58,17 @@ async def _selection(host: Host | None, project_id: str | None) -> tuple[Confine
                                f"The confinement policy could not be read ({type(exc).__name__}).") from exc
 
 
-async def hosted_exemption(host: Host | None, project_id: str | None) -> str | None:
+def _exemption_record(detail: str) -> dict[str, str]:
+    return {"mode": "exempt", "reason": "exempt", "detail": detail}
+
+
+async def hosted_decision(host: Host | None, project_id: str | None) -> dict[str, str] | None:
     """Check the policy before calling an in-process runner factory."""
     mode, exemption = await _selection(host, project_id)
     if mode is ConfinementMode.ENFORCED and exemption is None:
         raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE,
                                "Hosted runs cannot apply the required process confinement.")
-    return exemption
+    return _exemption_record(exemption) if exemption is not None else None
 
 
 def _assignments(command: list[str]) -> dict[str, str]:
@@ -208,7 +212,7 @@ async def prepare(command: list[str], *, host: Host | None = None, runtime_root:
     if mode is ConfinementMode.OFF:
         return LaunchPlan(command, env)
     if exemption is not None:
-        return LaunchPlan(command, env, {"mode": "exempt", "reason": "exempt", "detail": exemption})
+        return LaunchPlan(command, env, _exemption_record(exemption))
     if host is None or runtime_root is None:
         raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "The serving runtime configuration is missing.")
     try:
