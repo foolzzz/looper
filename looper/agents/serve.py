@@ -51,6 +51,7 @@ from .channels.base import ChannelAdapter
 from .channels.bots import BOT_TYPES, builtin_env_token, clashes, lark_app_id
 from .channels.lark import LarkChannelAdapter
 from .channels.registry import ChannelRegistry
+from .channels.startup_gate import OutboundStartupGate
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
@@ -1313,7 +1314,9 @@ async def _run_agent_system_watched(
             supervisor = AgentSupervisor(bus=bus, runtime_root=runtime_root)
             if ownership is not None:
                 ownership.push_async_callback(supervisor.stop_all)
+            outbound_gate = OutboundStartupGate()
             registry = ChannelRegistry(bus=bus)
+            registry.outbound_gate = outbound_gate
 
         # --- Channel Adapters ---
 
@@ -1457,7 +1460,7 @@ async def _run_agent_system_watched(
             metrics_alert_service = MetricsAlertService(registry)
             from .completion_service import CompletionService
             completion_service = CompletionService(
-                bus=bus, manager_running=fleet.is_running, drain=drain,
+                bus=bus, manager_running=fleet.is_running, drain=drain, outbound_gate=outbound_gate,
                 running_managers=lambda: [agent.agent_id for agent in fleet.agents()])
         # Start receiving only once every enabled Manager is known, so backlog is not lost or sent to a disabled one.
         await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("telegram",),
@@ -1466,11 +1469,15 @@ async def _run_agent_system_watched(
                              stop_chat=fleet.stop_chat, startup=startup)
         from . import cost_alerts, cost_holds
         cost_alerts.configure(registry.notify, dashboard_url=dashboard_url)
-        # The web adapter is registered long before these bots. Deliver only after every adapter is registered:
-        # a Telegram or Lark question sent earlier is "not running" and stays unsent. A later unanswered pass
-        # retries a send that still fails.
-        await cost_holds.deliver_unsent_questions(
-            platform, sender=registry.notify, dashboard_url=dashboard_url, pool=pool)
+        cost_holds.configure(platform, sender=registry.notify, dashboard_url=dashboard_url)
+
+        async def recover_cost_questions() -> None:
+            # The first unanswered check can retry these same questions. Run recovery
+            # first, in the scheduler's own background task, after writes may proceed.
+            await outbound_gate.wait_until_open()
+            await cost_holds.resume_unanswered_questions(pool=pool)
+
+        scheduler.before_first_tick = recover_cost_questions
 
         # Receive and persist backlog before listening. Managers wait for HTTP readiness;
         # advisory checks run afterwards and only warn here and on system/status.
@@ -1682,6 +1689,7 @@ async def _run_agent_system_watched(
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop_signal_handler(
                 stop_event, exit_now=fence.exit, prepare_stop=lambda sig=sig: prepare_stop(sig)))
+        outbound_gate.release()
 
         async def check_recording_proxy() -> None:
             suspend_detector = _SuspendDetector()
