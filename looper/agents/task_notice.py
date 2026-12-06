@@ -44,7 +44,6 @@ class NotifyChannel(str, Enum):
     TELEGRAM = "telegram"
     LARK = "lark"
     LARK_BOT = "lark_bot"
-    WEB = "web"
 
     @property
     def is_lark(self) -> bool:

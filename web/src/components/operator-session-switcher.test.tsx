@@ -160,6 +160,7 @@ describe("Operator session switcher", () => {
     await flush();
     expect(callsTo("/api/v1/manager_sessions/create")).toEqual([{ name: "New one", profile_id: "p-sonnet" }]);
     expect(onSelect).toHaveBeenLastCalledWith("op-0123456789abcdef0123456789abcdef");
+    expect(container.querySelector("[role=dialog]")).toBeNull();
   });
 
   it("creates with Follow Settings as a null profile id", async () => {
@@ -283,13 +284,13 @@ describe("Operator session switcher", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
-  it("gives the trigger and row controls a 44 px touch target below the sm breakpoint", async () => {
+  it("gives the trigger and row controls a 44 px target on touch devices", async () => {
     await mount();
     const trigger = container.querySelector("button[aria-haspopup='dialog']") as HTMLButtonElement;
     expect(trigger.className).toContain("h-11");
     await open();
     for (const label of ["Rename 发布排查", "Archive 发布排查"]) {
-      expect(byLabel(label)!.className).toContain("h-11 w-11");
+      expect(byLabel(label)!.className).toContain("pointer-coarse:h-11 pointer-coarse:w-11");
     }
   });
 

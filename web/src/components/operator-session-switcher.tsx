@@ -137,6 +137,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
     const row = await createOperatorSession(newName, newProfileId || null);
     setCreating(false);
     onSelect(row.session_id);
+    setOpen(false);
   });
 
   const submitRename = () => {
@@ -163,7 +164,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
             aria-label="Save the new name"
             disabled={busy}
             onClick={() => void submitRename()}
-            className="flex h-11 w-11 items-center justify-center sm:h-7 sm:w-7 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
+            className="flex h-7 w-7 items-center justify-center pointer-coarse:h-11 pointer-coarse:w-11 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
           >
             <Check className="h-3.5 w-3.5" />
           </button>
@@ -172,7 +173,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
             aria-label="Cancel the rename"
             disabled={busy}
             onClick={() => setRenaming(null)}
-            className="flex h-11 w-11 items-center justify-center sm:h-7 sm:w-7 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
+            className="flex h-7 w-7 items-center justify-center pointer-coarse:h-11 pointer-coarse:w-11 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -185,7 +186,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
             title="Rename"
             disabled={busy}
             onClick={() => { setActionError(""); setRenaming({ id: row.session_id, name: row.name }); }}
-            className="flex h-11 w-11 items-center justify-center sm:h-7 sm:w-7 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
+            className="flex h-7 w-7 items-center justify-center pointer-coarse:h-11 pointer-coarse:w-11 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
           >
             <Pencil className="h-3.5 w-3.5" />
           </button>
@@ -200,7 +201,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
                 // An archived thread refuses new messages: an open chat on it returns to the main session.
                 if (row.session_id === operatorThreadId) onSelect(null);
               })}
-              className="flex h-11 w-11 items-center justify-center sm:h-7 sm:w-7 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
+              className="flex h-7 w-7 items-center justify-center pointer-coarse:h-11 pointer-coarse:w-11 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
             >
               <Archive className="h-3.5 w-3.5" />
             </button>
@@ -211,7 +212,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
               title="Restore"
               disabled={busy}
               onClick={() => void runAction(() => restoreOperatorSession(row.session_id))}
-              className="flex h-11 w-11 items-center justify-center sm:h-7 sm:w-7 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
+              className="flex h-7 w-7 items-center justify-center pointer-coarse:h-11 pointer-coarse:w-11 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
             >
               <ArchiveRestore className="h-3.5 w-3.5" />
             </button>
@@ -242,14 +243,14 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
                 if (event.key === "Enter") void submitRename();
                 if (event.key === "Escape") setRenaming(null);
               }}
-              className="h-11 flex-1 text-xs sm:h-8"
+              className="h-8 flex-1 text-xs pointer-coarse:h-11 pointer-coarse:text-base"
             />
           ) : (
             <button
               type="button"
               disabled={disabled || row.state === "archived"}
               onClick={() => { onSelect(row.session_id); setOpen(false); }}
-              className="flex min-h-11 min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default sm:min-h-0"
+              className="flex min-h-0 min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default pointer-coarse:min-h-11"
               title={row.state === "archived" ? "Restore the session to open it" : row.session_id}
             >
               <span className="min-w-0 flex-1 truncate text-sm">{row.name}</span>
@@ -272,7 +273,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
         disabled={disabled}
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="flex h-11 items-center gap-1.5 rounded-md border border-border px-2.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50 sm:h-8"
+        className="flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50 pointer-coarse:h-11"
         title="Switch Manager session"
       >
         <span className="max-w-40 truncate">{selectedName ?? MAIN_FALLBACK}</span>
@@ -303,7 +304,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
                     type="button"
                     disabled={disabled}
                     onClick={() => { onSelect(null); setOpen(false); }}
-                    className="min-h-11 min-w-0 flex-1 truncate text-left text-sm sm:min-h-0"
+                    className="min-h-0 min-w-0 flex-1 truncate text-left text-sm pointer-coarse:min-h-11"
                   >
                     {MAIN_FALLBACK}
                   </button>
@@ -319,7 +320,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
                     type="button"
                     aria-expanded={showArchived}
                     onClick={() => setShowArchived((value) => !value)}
-                    className="flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left sm:min-h-0 text-xs text-muted-foreground hover:bg-accent transition-colors"
+                    className="flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left pointer-coarse:min-h-11 text-xs text-muted-foreground hover:bg-accent transition-colors"
                   >
                     <ChevronDown className={`h-3 w-3 transition-transform ${showArchived ? "" : "-rotate-90"}`} />
                     {showArchived ? "Hide archived" : `Show archived (${archived.length})`}
@@ -344,7 +345,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
                   if (event.key === "Escape") setCreating(false);
                   if (event.key === "Enter" && newName.trim()) void submitCreate();
                 }}
-                className="h-11 text-xs sm:h-8"
+                className="h-8 text-xs pointer-coarse:h-11 pointer-coarse:text-base"
               />
               <label htmlFor="operator-session-profile" className="sr-only">Agent Profile for the new session</label>
               <select
@@ -352,7 +353,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
                 value={newProfileId}
                 disabled={busy || choices === null}
                 onChange={(event) => setNewProfileId(event.target.value)}
-                className={`${SELECT} h-11 text-xs sm:h-8`}
+                className={`${SELECT} h-8 text-xs pointer-coarse:h-11 pointer-coarse:text-base`}
               >
                 <option value="">Follow Settings</option>
                 {(choices ?? []).map((choice) => (
@@ -363,18 +364,18 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
                 ))}
               </select>
               <div className="flex gap-2">
-                <Button type="button" size="sm" className="h-11 sm:h-8" disabled={busy || !newName.trim()} onClick={() => void submitCreate()}>
+                <Button type="button" size="sm" disabled={busy || !newName.trim()} onClick={() => void submitCreate()}>
                   {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   Create
                 </Button>
-                <Button type="button" size="sm" className="h-11 sm:h-8" variant="outline" disabled={busy} onClick={() => setCreating(false)}>
+                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setCreating(false)}>
                   Cancel
                 </Button>
               </div>
             </div>
           ) : (
             <div className="mt-2 border-t border-border pt-2">
-              <Button type="button" size="sm" className="h-11 sm:h-8" variant="outline" disabled={busy} onClick={() => void openCreate()}>
+              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void openCreate()}>
                 <Plus className="h-3.5 w-3.5" />
                 New named session
               </Button>

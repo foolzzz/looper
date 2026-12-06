@@ -138,6 +138,7 @@ def test_named_dashboard_gate_is_saved_once_in_its_tasks_thread(monkeypatch: pyt
         rows = await pool.fetch("SELECT session_id, content FROM chat_messages")
         assert [tuple(row) for row in rows] == [(thread, text)]
         assert "Which database?" in text
+        assert "[在任务页面作答](/#tasks/task-a)" in text
 
     run_db(test, monkeypatch)
 
