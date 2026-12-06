@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from looper.agents import attention, chat_settings
+from looper.agents import attention, attention_acks, chat_settings
 from looper.agents.bus import MessageBus
 from looper.agents.channels import outbound
 from looper.agents.channels.allowlist import SenderAllowlist
@@ -101,7 +101,9 @@ def test_answer_failure_matrix(tmp_path, monkeypatch, channel, enabled, failure)
                 expected = 2  # explicitly rejected Markdown may fall back to plain text
             assert len(calls) == expected
             if success and channel == "telegram":
-                assert calls[0]["parse_mode"] == calls[1]["parse_mode"]
+                assert calls[0].get("parse_mode") == calls[1].get("parse_mode") == "MarkdownV2"
+            if failure == "unknown" and channel == "lark" and enabled:
+                assert {call["idempotency_key"] for call in calls} == {calls[0]["idempotency_key"]}
             assert len(sent) == int(success)
             assert (message.message_id in bus._journal._delivered) is not pending
             items, _ = await attention._deliveries(None)
@@ -112,6 +114,15 @@ def test_answer_failure_matrix(tmp_path, monkeypatch, channel, enabled, failure)
                 assert "7" in failures[0]["title"]
                 assert ANSWER.splitlines()[0] in failures[0]["title"]
                 assert failures[0]["since"]
+                state = "uncertain" if failure == "unknown" else "failed"
+                assert failures[0]["facts"]["state"] == state
+                assert await pool.fetchval("SELECT state FROM channel_outbox") == state
+                ack = await attention_acks.acknowledge(
+                    keys=[failures[0]["key"]], via="web", operator="test",
+                )
+                assert ack["count"] == 1
+                section = await attention.read_section("deliveries")
+                assert failures[0]["key"] not in {item["key"] for item in section["pending"]}
             status = edit.await_args.args[-1]
             if success:
                 assert status.encode() == "✅ 完成 · 用时 0s · 工具 0 次".encode()
@@ -127,14 +138,21 @@ def test_answer_failure_matrix(tmp_path, monkeypatch, channel, enabled, failure)
     run_db(check, monkeypatch, timeout=12)
 
 
-@pytest.mark.parametrize("channel", ["lark", "telegram"])
-def test_restart_replays_an_answer_stopped_in_retry_backoff(tmp_path, monkeypatch, channel):
+@pytest.mark.parametrize(("channel", "mode"), [
+    ("lark", "backoff"), ("telegram", "backoff"), ("telegram", "multipart"),
+    ("telegram", "in_flight"),
+])
+def test_restart_preserves_answer_delivery_state(tmp_path, monkeypatch, channel, mode):
     calls = []
-    sleeping = asyncio.Event()
+    stopping_point = asyncio.Event()
+    first_part = 2 if mode == "multipart" else 1
 
     async def send(**kwargs):
         calls.append(kwargs)
-        if len(calls) == 1:
+        if len(calls) == first_part:
+            if mode == "in_flight":
+                stopping_point.set()
+                await asyncio.Event().wait()
             if channel == "lark":
                 raise LarkCliError("not connected", not_sent=True)
             raise TelegramWriteError("not connected", outbound.ErrorClass.TRANSIENT)
@@ -142,21 +160,28 @@ def test_restart_replays_an_answer_stopped_in_retry_backoff(tmp_path, monkeypatc
 
     async def check(pool):
         def hold_backoff(*args):
-            sleeping.set()
+            stopping_point.set()
             return 60
 
         monkeypatch.setattr(outbound, "backoff", hold_backoff)
         message = envelope(channel)
+        if mode == "multipart":
+            message.payload["text"] = "x" * 4000 + "\n" + "next part"
+
+        def adapter_at(bus):
+            adapter = setup(monkeypatch, channel, False, send)
+            adapter._bus, adapter._running = bus, True
+            return adapter
+
         first_bus = MessageBus(tmp_path)
         await first_bus.start()
-        first = setup(monkeypatch, channel, False, send)
-        first._bus, first._running = first_bus, True
+        first = adapter_at(first_bus)
         loop = asyncio.create_task(first._outbound_loop())
         try:
             await first_bus.publish(message)
             async with asyncio.timeout(3):
-                await sleeping.wait()
-            assert len(calls) == 1
+                await stopping_point.wait()
+            assert len(calls) == first_part
         finally:
             loop.cancel()
             await loop
@@ -165,18 +190,20 @@ def test_restart_replays_an_answer_stopped_in_retry_backoff(tmp_path, monkeypatc
 
         second_bus = MessageBus(tmp_path)
         await second_bus.start()
-        second = setup(monkeypatch, channel, False, send)
-        second._bus, second._running = second_bus, True
-        delivered = asyncio.Event()
-        second.delivery_observer = lambda success: delivered.set() if success else None
+        second = adapter_at(second_bus)
+        delivered = asyncio.Future()
+        second.delivery_observer = delivered.set_result
         loop = asyncio.create_task(second._outbound_loop())
         try:
             async with asyncio.timeout(3):
-                await delivered.wait()
-            assert len(calls) == 2
+                assert await delivered is (mode != "in_flight")
+            assert len(calls) == first_part + int(mode != "in_flight")
+            if mode == "multipart":
+                assert calls[1]["text"] == calls[2]["text"] == "next part"
             assert message.message_id in second_bus.journal._delivered
             items, _ = await attention._deliveries(None)
-            assert not any(item["facts"]["source"] == "answer_send" for item in items)
+            assert [item["facts"]["state"] for item in items if item["facts"]["source"] == "answer_send"] == (
+                ["uncertain"] if mode == "in_flight" else [])
         finally:
             loop.cancel()
             await loop

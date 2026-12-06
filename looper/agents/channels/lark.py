@@ -42,7 +42,7 @@ from ..ops.leads import for_group
 from .. import chat_settings
 from ..supervisor import RECANCEL_SEC, cancel_and_wait
 from .allowlist import SenderAllowlist
-from .answer_delivery import DirectAnswer, answer_uses_outbox, first_line
+from .answer_delivery import DirectAnswer, answer_journal, answer_uses_outbox, first_line, journal_answer
 from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
@@ -422,7 +422,7 @@ class LarkChannelAdapter(ChannelAdapter):
             self._inbox = None
         logger.info("%s adapter stopped", self.channel_id)
 
-    async def deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> DeliveryReceipt:
+    async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         source = ("notice" if envelope.message_type is MessageType.CHAT_NOTICE else
                   "progress" if envelope.message_type is MessageType.STATUS_UPDATE else "answer")
         raw_route = envelope.metadata.get("reply_route")
@@ -430,7 +430,7 @@ class LarkChannelAdapter(ChannelAdapter):
         chat = self._correlation_chat.get(envelope.correlation_id) or route.get("chat_id")
         with self._transport.message_scope(envelope.message_id, source=source, chat=chat):
             with lark_quote.capture_delivery() as items:
-                receipt = await task_notice_delivery.send(envelope, lambda item: self._deliver(item, journaled=journaled))
+                receipt = await task_notice_delivery.send(envelope, self._deliver)
             session = lark_quote.QuoteSession.from_payload(envelope.metadata.get("quote_session"))
             if (receipt.success and session is not None and session.manager_id == envelope.source.agent_id
                     and envelope.source.agent_type == "manager" and envelope.message_type is MessageType.AGENT_REPLY
@@ -444,7 +444,7 @@ class LarkChannelAdapter(ChannelAdapter):
                         del self._quote_deliveries[next(iter(self._quote_deliveries))]
             return receipt
 
-    async def _deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> DeliveryReceipt:
+    async def _deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         """Show a phase on the message's status line, send task progress or a task's end notice as a message of
         its own, or send the answer to the chat the message came from and close its status line."""
         envelope = replace(envelope, payload={
@@ -519,10 +519,13 @@ class LarkChannelAdapter(ChannelAdapter):
                                       group=corr_id in self._group_message)
         receipt = DeliveryReceipt(channel=self.channel_type, success=True)
         if text:
-            use_outbox = (await answer_uses_outbox(self._bus, envelope, chat_settings.outbound_enabled())
-                          if journaled else None)
-            if use_outbox is False:
-                answer = DirectAnswer(self._bus, envelope, self.channel_type, chat_id, text)
+            journal = answer_journal()
+            use_outbox = (await answer_uses_outbox(journal, envelope, chat_settings.outbound_enabled())
+                          if journal is not None else None)
+            if journal is not None and use_outbox is False:
+                operation = "reply" if corr_id in self._group_message else "send"
+                await self._transport._wait_for_startup(operation)
+                answer = DirectAnswer(journal, envelope, self.channel_type, chat_id, text)
                 async def send(_formatted: bool) -> str | None:
                     if corr_id in self._group_message or receipt_kwargs:
                         call = self._answer(corr_id, markdown=text, **receipt_kwargs)
@@ -534,7 +537,7 @@ class LarkChannelAdapter(ChannelAdapter):
                     receipt = await answer.send_part(0, send, checkpoint_success=False)
                 receipt = await answer.complete(receipt)
             else:
-                with self._transport.answer_body(first_line(text) if journaled else None, outbox=use_outbox):
+                with self._transport.answer_body(first_line(text) if journal is not None else None, outbox=use_outbox):
                     if corr_id in self._group_message:
                         receipt = await self._send_reply(corr_id, text, **receipt_kwargs)
                     else:
@@ -1903,7 +1906,8 @@ class LarkChannelAdapter(ChannelAdapter):
                 if not self._running:
                     break
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
-                receipt = await self.deliver(envelope, journaled=True)
+                with journal_answer(self._bus):
+                    receipt = await self.deliver(envelope)
                 self.record_envelope_delivery(envelope, receipt)
                 # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
                 # landing in them must not leave the sent message undelivered, or a restart would send it again.

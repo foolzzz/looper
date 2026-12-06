@@ -18,6 +18,8 @@ from typing import Any
 from uuid import uuid4
 from weakref import WeakSet, WeakValueDictionary
 
+import httpx
+
 from ..supervisor import cancel_tasks
 from .base import PostOutcome, PostReceipt
 from . import outbound_metrics
@@ -75,11 +77,17 @@ def classify(exc: Exception) -> tuple[ErrorClass, float | None]:
     if isinstance(exc, TelegramWriteError):
         return exc.error_class, exc.retry_after
     retry_after = getattr(exc, 'retry_after', None)
-    if isinstance(exc, LarkApiError) and exc.http_status == 429:
-        return ErrorClass.RATE_LIMITED, retry_after
+    if isinstance(exc, LarkApiError):
+        status = exc.http_status
+        if status == 429:
+            return ErrorClass.RATE_LIMITED, retry_after
+        if isinstance(exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+            return ErrorClass.TRANSIENT, None
     if isinstance(exc, LarkCliError):
         if exc.code in {230020, 99991400}:
             return ErrorClass.RATE_LIMITED, retry_after
+        if isinstance(exc, LarkApiError) and exc.http_status is not None and 400 <= exc.http_status < 500:
+            return (ErrorClass.UNKNOWN if exc.http_status == 408 else ErrorClass.REJECTED), None
         # refused includes not_sent in the legacy transport; a call that never
         # started is safe to retry rather than a permanent platform rejection.
         if exc.refused and not exc.not_sent:
@@ -535,15 +543,15 @@ class Outbox:
             await self.startup_gate.wait(f"{self.channel_id}.outbox.{source}")
         future = self._waiters.setdefault(row['id'], asyncio.get_running_loop().create_future())
         self._wake.set()
-        if self._task is None:
-            await self.start()
-        # One read closes insert/register and startup-recovery races.
         try:
+            if self._task is None:
+                await self.start()
+            # One read closes insert/register and startup-recovery races.
             current = await self.db.get(row['id'])
         except Exception:
             if not wait_for_terminal:
                 raise
-            logger.exception('could not read the answer outbox row; keeping it in the journal')
+            logger.exception('could not start or read the answer outbox; keeping it in the journal')
             return PostReceipt(False, pending=True)
         if current['state'] in {'sent', 'failed', 'uncertain'} and not future.done():
             future.set_result(self._receipt(current))
@@ -677,7 +685,8 @@ class Outbox:
             error_class, retry_after = classify(exc)
             error = json.dumps({'code': getattr(exc, 'code', None), 'message': str(exc)[:200]},
                                ensure_ascii=False)
-            if error_class == ErrorClass.UNKNOWN and self.protocol != OutboundProtocol.LARK:
+            if error_class == ErrorClass.UNKNOWN and (self.protocol != OutboundProtocol.LARK or (
+                    row.get('source') == OutboxSource.ANSWER and row['attempts'] > MAX_RETRIES)):
                 await self._persist(lambda: self.db.mark_uncertain(row['id'], error))
             elif error_class == ErrorClass.REJECTED or row['attempts'] > MAX_RETRIES:
                 await self._persist(lambda: self.db.mark_failed(row['id'], error_class, error))

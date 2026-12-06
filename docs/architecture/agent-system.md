@@ -12437,7 +12437,11 @@ implementation supplies it and is retested.
   attachment paths, including filenames with spaces and Unicode. Dashboard
   turns with attachments show the final answer without streaming text deltas,
   so a path split across chunks cannot escape redaction. With `channels.outbound.enabled` off (the default),
-  Lark and Telegram retain their original calls and write no new outbox rows. Settings → Chat reads and updates
+  Lark and Telegram send answers directly. A definite pre-send failure or rate limit retries within the outbox
+  limits. An exhausted retryable answer stays in its original journal position for restart. The journal records
+  completed Telegram chunks so replay resumes from the next chunk. An unkeyed send whose outcome is unknown
+  is surfaced as uncertain. Failed answers close any open status line with a send failure and record a
+  terminal row for Needs you. Successful direct sends create no outbox rows. Settings → Chat reads and updates
   `outbound_enabled` through the separate operator-only `outbound_gateway.get/update` operations; the existing
   `chat_settings` response fields, accepted writes and Manager tools remain unchanged. Gateway updates are
   high-risk operations with confirmation for callers that require it; null restores each field's default.

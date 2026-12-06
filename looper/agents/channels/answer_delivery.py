@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 
 from ...db import channel_outbox
@@ -17,6 +19,20 @@ from .outbound import ErrorClass
 logger = logging.getLogger(__name__)
 
 _RETRYABLE = {ErrorClass.RATE_LIMITED, ErrorClass.TRANSIENT}
+_delivery_bus: ContextVar[MessageBus | None] = ContextVar("answer_delivery_bus", default=None)
+
+
+@contextmanager
+def journal_answer(bus: MessageBus):
+    token = _delivery_bus.set(bus)
+    try:
+        yield
+    finally:
+        _delivery_bus.reset(token)
+
+
+def answer_journal() -> MessageBus | None:
+    return _delivery_bus.get()
 
 
 def first_line(text: str) -> str:
@@ -111,6 +127,7 @@ class DirectAnswer:
 
     async def fail(self, error_class: ErrorClass, error: str) -> DeliveryReceipt:
         pending = error_class in _RETRYABLE
+        logger.warning("%s answer delivery failed (%s): %s", self.channel_id, error_class, error)
         await self.save(in_flight=False, terminal=None if pending else error_class, error=error, alert=True)
         try:
             await channel_outbox.record_answer_failure(self.channel_id, self.key, self.chat, self.preview,

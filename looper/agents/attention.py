@@ -256,7 +256,7 @@ def _delivery_item(row: Mapping[str, Any]) -> dict[str, Any]:
         return _item(f"delivery:answer_send:{row['key']}",
                      f"{row['channel']} · {row['ref']} · {state} · {row['title']}", since=row["at"],
                      source="answer_send", channel=_channel_type(row["channel"]), chat=row["ref"],
-                     state=row["reason"])
+                     state=row["reason"], reason=row["reason"])
     if row["source"] == "intent_rule":
         task = row["ref"] if row["ref"] and row["ref"].startswith("task-") else None
         return _item(f"delivery:intent_rule:{row['key']}", row["title"], since=row["at"],
