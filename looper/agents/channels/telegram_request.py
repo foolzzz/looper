@@ -10,6 +10,7 @@ import httpx
 from telegram.error import TelegramError
 from telegram.request import HTTPXRequest
 
+from .base import note_transport_accepted
 from .outbound import ErrorClass, WriteKind
 
 
@@ -48,15 +49,23 @@ class TelegramWriteError(TelegramError):
 
 
 class GatedRequest(HTTPXRequest):
-    def __init__(self, gateway, *, enabled, inner=None, **kwargs):
+    def __init__(self, gateway, *, enabled, inner=None, startup_gate=None, **kwargs):
         super().__init__(**kwargs)
         self.gateway, self.enabled, self.inner = gateway, enabled, inner
+        self.startup_gate = startup_gate
 
     async def do_request(self, url: str, **kwargs: Any) -> tuple[int, bytes]:
         raw = self.inner or super().do_request
         method = url.rsplit('/', 1)[-1]
+        # PTB's deleteWebhook(drop_pending_updates=False) belongs to polling
+        # bootstrap. It allows getUpdates to receive and sends no channel content.
+        if method in WRITE_METHODS and self.startup_gate is not None:
+            await self.startup_gate.wait(f"{self.gateway.channel_id}.{method}")
         if method not in WRITE_METHODS or not (self.enabled() or outbox_attempt.get()):
-            return await raw(url=url, **kwargs)
+            code, payload = await raw(url=url, **kwargs)
+            if method in WRITE_METHODS and code < 400:
+                note_transport_accepted()
+            return code, payload
 
         async def call():
             try:
@@ -78,6 +87,7 @@ class GatedRequest(HTTPXRequest):
                                   ErrorClass.REJECTED if code < 500 else ErrorClass.UNKNOWN)
                 raise TelegramWriteError(response.get('description') or f'Telegram HTTP {code}',
                                          classification, retry_after)
+            note_transport_accepted()
             return code, payload
 
         if outbox_attempt.get():

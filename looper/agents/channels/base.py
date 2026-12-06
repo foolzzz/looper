@@ -6,15 +6,60 @@ to bridge between channel-native events and the internal MessageEnvelope format.
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypeVar
 
 from ..bus import MessageBus, _journaled
 from ..message import MessageEnvelope, MessageType
 from ..task_notice import NotifyTarget
+from .startup_gate import OutboundStartupGate
+
+_T = TypeVar("_T")
+# The reply part whose transport call is in progress on this task. Unset for every other send.
+_transport_accepted: ContextVar[Callable[[], None] | None] = ContextVar("looper_transport_accepted", default=None)
+
+
+def note_transport_accepted() -> None:
+    """Record the armed reply part once the transport has accepted it.
+
+    Call it synchronously after that acceptance and before any later await. A stop during the later await then
+    keeps the part, so a restart does not send it again. A send with nothing armed records nothing.
+    """
+    record = _transport_accepted.get()
+    if record is not None:
+        record()
+
+
+def _retrieve_task_error(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def await_accepted(send: Awaitable[_T], note: Callable[[], None]) -> _T:
+    """Await ``send`` and keep its reply part when this task is cancelled after ``send`` finished.
+
+    Cancelling a task discards a result that is already ready at the await it is suspended on. The inner task
+    still holds that result, so the part is recorded before the cancellation propagates. A send that has not
+    finished is cancelled and is not recorded.
+    """
+    task = asyncio.ensure_future(send)
+    try:
+        result = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(_retrieve_task_error)
+        if task.done() and not task.cancelled() and task.exception() is None:
+            note()
+        raise
+    note()
+    return result
 
 
 def settle_sent(bus: MessageBus, envelope: MessageEnvelope) -> None:
@@ -49,6 +94,18 @@ class ReplyProgress:
     def sent(self, part: str) -> None:
         if self._record is not None:
             self._record(self._message_id, part)
+
+    @contextmanager
+    def accepting(self, part: str):
+        """Arm ``part`` so the transport records it at acceptance, before a later await."""
+        def record() -> None:
+            self.sent(part)
+
+        token = _transport_accepted.set(record)
+        try:
+            yield
+        finally:
+            _transport_accepted.reset(token)
 
 
 class DeliveryFailure(StrEnum):
@@ -165,6 +222,7 @@ class ChannelAdapter(ABC):
     """
 
     delivery_observer: Callable[[bool], None] | None = None
+    outbound_gate: OutboundStartupGate | None = None
 
     def record_delivery(self, success: bool) -> None:
         if self.delivery_observer is not None:

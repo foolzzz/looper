@@ -254,6 +254,89 @@ def test_startup_stop_resumes_unsent_reply_parts(
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("channel", ["lark", "telegram"])
+def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str) -> None:
+    """A stop after the transport accepted a part, before that send's await returns, must not resend it.
+
+    The transport records the part and then waits (Lark thread bookkeeping, or a Telegram send whose result a
+    cancellation discards). Restart reads the part from the journal and does not send it again.
+    """
+    from looper.agents import chat_settings
+    from looper.agents.channels import lark_cli
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+    chat = "99" if channel == "telegram" else "oc_dm"
+    channel_id = f"channel-{channel}"
+    text = "accepted reply"
+    envelope = _reply(channel_id, chat, [])
+    envelope.payload["text"] = text
+    envelope.payload["autonomous"] = True
+    part = "text:0" if channel == "telegram" else "text"
+
+    async def main() -> None:
+        sends: list[str] = []
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        await bus.publish(envelope)
+        first_send = True
+
+        if channel == "telegram":
+            adapter, bot = _telegram(tmp_path)
+
+            async def telegram_send(*, text: str, **kwargs: Any) -> Any:
+                nonlocal first_send
+                sends.append(text)
+                if first_send:
+                    first_send = False
+                    bus.mark_send_returned()
+                    deliver_task.cancel()
+                return SimpleNamespace(message_id=len(sends))
+
+            bot.send_message = telegram_send
+        else:
+            calls = {"n": 0}
+
+            async def run_json(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+                calls["n"] += 1
+                sends.append(text)
+                return {"data": {"message_id": "om_accepted", "chat_id": chat, "thread_id": "omt_accepted"}}
+
+            async def hang(chat_id: str, thread_id: str) -> None:
+                nonlocal first_send
+                if first_send:
+                    first_send = False
+                    bus.mark_send_returned()
+                    deliver_task.cancel()
+                    await asyncio.Event().wait()
+
+            monkeypatch.setattr(lark_cli, "run_json", run_json)
+            adapter = lark.LarkChannelAdapter(
+                allowlist=SenderAllowlist(channel_id, frozenset({ASKER})), runtime_root=tmp_path)
+            adapter._transport.inner.on_thread_activity = hang
+
+        adapter._bus = bus
+        deliver_task = asyncio.create_task(adapter.deliver(envelope))
+        try:
+            async with asyncio.timeout(5):
+                await asyncio.gather(deliver_task, return_exceptions=True)
+        finally:
+            bus.mark_send_returned()
+            await bus.shutdown()
+        assert sends == [text]
+
+        restarted = MessageBus(tmp_path)
+        try:
+            (pending,) = restarted.journal.undelivered()
+            assert part in pending.metadata["delivered_reply_parts"]
+            assert (await adapter.deliver(pending)).success
+            assert sends == [text]
+        finally:
+            await restarted.shutdown()
+
+    asyncio.run(main())
+
+
 @pytest.mark.parametrize("presser", [7, 8])
 def test_telegram_a_press_is_answered_and_its_card_edited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                          presser: int) -> None:

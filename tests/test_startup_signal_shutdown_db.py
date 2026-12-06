@@ -257,7 +257,7 @@ def _instrument_startup(mode: str, work: Path) -> object | None:
         if mode == "before-adapters":
             serve.WebChannelAdapter.start = signal_at_boundary
         else:
-            cost_holds.deliver_unsent_questions = signal_at_boundary
+            cost_holds.resume_unanswered_questions = signal_at_boundary
     if mode == "after-replay":
         start = MessageBus.start
 

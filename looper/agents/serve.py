@@ -51,6 +51,7 @@ from .channels.base import ChannelAdapter
 from .channels.bots import BOT_TYPES, builtin_env_token, clashes, lark_app_id
 from .channels.lark import LarkChannelAdapter
 from .channels.registry import ChannelRegistry
+from .channels.startup_gate import OutboundStartupGate
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
@@ -1059,6 +1060,9 @@ async def _run_agent_system_watched(
     dsn = ops.database_url
     # Set inside the degraded branch to the already-listening server, which the full start-up then reuses.
     http_server: AgentHTTPServer | None = None
+    # One gate for this start. The degraded path creates it and leaves it closed; the healthy path opens it
+    # with the early stop handlers. A later construction would close it again.
+    outbound_gate: OutboundStartupGate | None = None
     with startup.measure("database_check"):
         database_check = await self_check.check_database(dsn)
     if database_check.status != self_check.OK:
@@ -1078,6 +1082,8 @@ async def _run_agent_system_watched(
         # is open must start a graceful shutdown, not hit the default disposition and kill the process.
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop_signal_handler(degraded_stop))
+        # Leave the gate closed. Nothing here sends; a waiter that outlasts the deadline opens it by fallback.
+        outbound_gate = OutboundStartupGate()
         http_server = await _start_degraded_listener(
             ops=ops, host=host, port=port, runtime_root=runtime_root,
             operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
@@ -1264,12 +1270,18 @@ async def _run_agent_system_watched(
                     await lease.release()
 
     try:
+        if outbound_gate is None:
+            outbound_gate = OutboundStartupGate()
+
         def receive_stop(signum: int, _frame: Any) -> None:
             loop.call_soon_threadsafe(stop_callback(signum, during_startup=starting))
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             startup_signal_previous.append((sig, signal.getsignal(sig)))
             signal.signal(sig, receive_stop)
+        # Open in this turn, before any await. Replay, adapters, HTTP, and cost notices all send after this.
+        # A fallback that already opened the degraded gate makes this a no-op, so the log keeps that one reason.
+        outbound_gate.release()
 
         if ops.keeper_mode is KeeperMode.ON:
             with startup.measure("lease"):
@@ -1468,7 +1480,9 @@ async def _run_agent_system_watched(
                                          owns_bus=False)
             if ownership is not None:
                 ownership.push_async_callback(supervisor.stop_all)
+            assert outbound_gate is not None
             registry = ChannelRegistry(bus=bus)
+            registry.outbound_gate = outbound_gate
 
         # Dispatch a signal queued during synchronous construction before any adapter starts.
         await asyncio.sleep(0)
@@ -1616,7 +1630,7 @@ async def _run_agent_system_watched(
             metrics_alert_service = MetricsAlertService(registry)
             from .completion_service import CompletionService
             completion_service = CompletionService(
-                bus=bus, manager_running=fleet.is_running, drain=drain,
+                bus=bus, manager_running=fleet.is_running, drain=drain, outbound_gate=outbound_gate,
                 running_managers=lambda: [agent.agent_id for agent in fleet.agents()])
         # Start receiving only once every enabled Manager is known, so backlog is not lost or sent to a disabled one.
         check_starting()
@@ -1628,11 +1642,11 @@ async def _run_agent_system_watched(
         check_starting()
         from . import cost_alerts, cost_holds
         cost_alerts.configure(registry.notify, dashboard_url=dashboard_url)
-        # The web adapter is registered long before these bots. Deliver only after every adapter is registered:
-        # a Telegram or Lark question sent earlier is "not running" and stays unsent. A later unanswered pass
-        # retries a send that still fails.
-        await cost_holds.deliver_unsent_questions(
-            platform, sender=registry.notify, dashboard_url=dashboard_url, pool=pool)
+        # The web adapter is registered long before these bots. Send only after every adapter is registered:
+        # a Telegram or Lark question sent earlier is "not running" and stays unsent. The gate is already open.
+        # A later unanswered pass retries a send that still fails.
+        cost_holds.configure(platform, sender=registry.notify, dashboard_url=dashboard_url)
+        await cost_holds.resume_unanswered_questions(pool=pool)
         check_starting()
 
         # Receive and persist backlog before listening. Managers wait for HTTP readiness;

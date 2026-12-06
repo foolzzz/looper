@@ -43,8 +43,8 @@ async def initialize(*, pool=None):
     """Note holds that still need a task wakeup.
 
     Unsent questions are not delivered here. ``serve`` calls this before any channel
-    adapter exists. ``deliver_unsent_questions`` runs after every adapter is registered,
-    and a later unanswered pass retries a send that still failed.
+    adapter exists, then sends those questions after every adapter is registered and the
+    outbound gate is open. A later unanswered pass retries a send that still failed.
     """
     from . import cost_guard
 
@@ -75,8 +75,8 @@ def configure(platform=None, *, sender=None, dashboard_url=''):
 async def deliver_unsent_questions(platform=None, *, sender=None, dashboard_url='', pool=None):
     """Install the sender, then send questions a restart left with ``asked_at`` null.
 
-    ``serve`` calls this after every channel adapter is registered. A send that times out
-    or finds the channel not running leaves ``asked_at`` null, so a later pass retries it.
+    A send that times out or finds the channel not running leaves ``asked_at`` null,
+    so a later pass retries it.
     """
     configure(platform, sender=sender, dashboard_url=dashboard_url)
     await resume_unanswered_questions(pool=pool)

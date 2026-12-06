@@ -47,7 +47,10 @@ from .. import task_notice_delivery
 from ..ops.leads import for_group
 from .allowlist import SenderAllowlist
 from .. import card_actions, chat_attachments, chat_commands, chat_settings
-from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress, settle_sent
+from .base import (
+    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress,
+    await_accepted, settle_sent,
+)
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, observe_chat, log_route
@@ -176,12 +179,18 @@ class TelegramChannelAdapter(ChannelAdapter):
             TypeHandler,
             filters,
         )
-        from telegram import LinkPreviewOptions, Update
+        from telegram import BotCommand, LinkPreviewOptions, Update
         from telegram.request import HTTPXRequest
         from .telegram_request import GatedRequest, TelegramOutboxTransport
 
         self._bus = bus
         self._running = True
+
+        async def register_commands() -> None:
+            try:
+                await self._app.bot.set_my_commands([BotCommand(name, desc) for name, desc in bot_commands()])
+            except Exception:
+                logger.warning("telegram set_my_commands failed", exc_info=True)
 
         add_secret(self._bot_token)  # python-telegram-bot puts it in every request URL and in the Bot's repr
         try:
@@ -210,8 +219,10 @@ class TelegramChannelAdapter(ChannelAdapter):
             self._channel_outbox = Outbox(
                 self.channel_id, TelegramOutboxTransport(lambda: self._app.bot), self._gateway,
                 protocol=OutboundProtocol.TELEGRAM, enabled=chat_settings.outbound_enabled)
+            self._channel_outbox.startup_gate = self.outbound_gate
             self._requests = (PollingRequest(connection_pool_size=1), GatedRequest(
-                self._gateway, enabled=chat_settings.outbound_enabled, connection_pool_size=256))
+                self._gateway, enabled=chat_settings.outbound_enabled, startup_gate=self.outbound_gate,
+                connection_pool_size=256))
             builder.get_updates_request(self._requests[0])
             builder.request(self._requests[1])
             builder.update_queue(self._inbox)
@@ -243,16 +254,13 @@ class TelegramChannelAdapter(ChannelAdapter):
             await self._channel_outbox.start_if_needed()
             await self._inbox.polling_started(int(datetime.now(timezone.utc).timestamp()))
             await self._inbox.replay(self._app.bot)
-            try:
-                from telegram import BotCommand
-
-                await self._app.bot.set_my_commands(
-                    [BotCommand(name, desc) for name, desc in bot_commands()]
-                )
-            except Exception:
-                logger.warning("telegram set_my_commands failed", exc_info=True)
+            defer_commands = self.outbound_gate is not None and not self.outbound_gate.is_open
+            if not defer_commands:
+                await register_commands()
             await self._app.start()
             await self._app.updater.start_polling(drop_pending_updates=False)  # type: ignore[union-attr]
+            if defer_commands:
+                self._app.create_task(register_commands(), name=f"{self.channel_id}.set_commands")
         except BaseException:
             await self.stop()
             raise
@@ -684,9 +692,14 @@ class TelegramChannelAdapter(ChannelAdapter):
                 key = f"{part}:{i}"
                 if progress is not None and progress.resumed(key):
                     continue
-                msg = await self._app.bot.send_message(chat_id=chat_id, text=chunk, **kwargs)
-                if progress is not None:
-                    progress.sent(key)
+                if progress is None:
+                    msg = await self._app.bot.send_message(chat_id=chat_id, text=chunk, **kwargs)
+                else:
+                    # Record the chunk from acceptance. A cancel at this await can discard a finished send.
+                    with progress.accepting(key):
+                        msg = await await_accepted(
+                            self._app.bot.send_message(chat_id=chat_id, text=chunk, **kwargs),
+                            lambda key=key: progress.sent(key))
                 external_id = str(msg.message_id)
             return DeliveryReceipt(channel="telegram", success=True, external_id=external_id)
 
