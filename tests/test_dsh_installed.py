@@ -109,9 +109,27 @@ def _messages(replies, installation, transport):
 
 
 @contextmanager
+def _handed(env):
+    """Pass a tool-less key descriptor through, and keep this stand-in's network guard after the preload."""
+    from looper.agents import dsh_key_handoff
+
+    child, read_fd = dsh_key_handoff.take(dict(env))
+    guard = os.environ.get("NODE_OPTIONS", "")
+    if read_fd is not None and guard.startswith("--import=") and "--import=" not in child.get("NODE_OPTIONS", ""):
+        child["NODE_OPTIONS"] = (child.get("NODE_OPTIONS", "") + " " + guard).strip()
+    try:
+        yield child, ((read_fd,) if read_fd is not None else ())
+    finally:
+        if read_fd is not None:
+            os.close(read_fd)
+
+
+@contextmanager
 def _process(command, env, cwd, prompt="offline first turn"):
-    process = subprocess.Popen(command, env=env, cwd=cwd, text=True, stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    with _handed(env) as (child, fds):
+        extra = {"pass_fds": fds} if fds else {}
+        process = subprocess.Popen(command, env=child, cwd=cwd, text=True, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **extra)
     try:
         process.stdin.write(prompt)
         process.stdin.close()
@@ -176,8 +194,10 @@ def _node(tmp_path, installation, script, *args, env=None):
 
 
 def _dump(tmp_path, installation, command, env):
-    done = subprocess.run([*command[:command.index("--json")], "--dump-config"],
-                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+    with _handed(env) as (child, fds):
+        extra = {"pass_fds": fds} if fds else {}
+        done = subprocess.run([*command[:command.index("--json")], "--dump-config"],
+                              cwd=tmp_path, env=child, capture_output=True, text=True, timeout=10, **extra)
     assert done.returncode == 0, done.stderr
     parsed = _node(tmp_path, installation, '''
 import {createRequire} from 'node:module';
@@ -558,7 +578,10 @@ def test_installed_dsh_tool_less_configuration_enables_only_the_pinned_entries(t
     server = SimpleNamespace(url="http://127.0.0.1:1", port=1)
     launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
     env = launch.environment()
-    env.pop("DEEPSEEK_API_KEY")
+    # A tool-less launch never places the provider key in the environment. The child reads it from the
+    # inherited descriptor. The handoff token stays; it is not the key.
+    assert "DEEPSEEK_API_KEY" not in env
+    assert KEY not in json.dumps(env)
     entries = _dump(cwd, installation, command, env)
     enabled = enabled_ids(entries)
     assert enabled == TOOL_LESS_ENABLED, sorted(enabled ^ TOOL_LESS_ENABLED)
