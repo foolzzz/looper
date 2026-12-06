@@ -286,7 +286,7 @@ def test_unsupported_file_formats_require_the_bridge_before_bot_admission(versio
     path.write_text(json.dumps(document))
     with pytest.raises(transfer.ConfigFileError, match="v2.13.165") as refused:
         transfer.read_file(path)
-    assert "required format looper-config/v4" in str(refused.value)
+    assert "required format looper-config/v5" in str(refused.value)
     assert "upgrade" in str(refused.value) and "export v4" in str(refused.value)
 
 

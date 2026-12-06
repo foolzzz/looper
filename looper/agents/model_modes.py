@@ -200,12 +200,7 @@ async def snapshot(*, pool=None) -> Snapshot:
     layers = agent_settings.index_layers(await agent_setting_layers.list_layers(pool=pool), None)
     state = Snapshot(rows, layers, await db.api_keys_set(pool=pool), await _stored_overrides(pool=pool))
     state.active = await pool.fetchval("SELECT active_key FROM model_mode_state WHERE singleton")
-    assignments: dict[str, dict[str, Assignment]] = {}
-    for row in await pool.fetch("SELECT * FROM model_mode_assignments ORDER BY use_id"):
-        assignments.setdefault(row["mode_id"], {})[row["use_id"]] = Assignment(
-            row["profile_id"], row["profile_name"])
-    for row in await pool.fetch("SELECT id, name FROM model_modes ORDER BY lower(name), id"):
-        state.modes[row["id"]] = Mode(row["id"], row["name"], assignments.get(row["id"], {}))
+    state.modes.update({mode.key: mode for mode in await stored_modes(pool)})
     return state
 
 
@@ -412,3 +407,44 @@ async def save_current(name: str, *, use: bool = False, acknowledge: bool = Fals
             state.active = mode.key
         state.modes[mode.key] = mode
         return {"status": APPLIED, **(impact or {}), "mode": await state.view(mode, pool=conn)}
+
+
+async def stored_modes(conn) -> list[Mode]:
+    assignments: dict[str, dict[str, Assignment]] = {}
+    for row in await conn.fetch("SELECT * FROM model_mode_assignments ORDER BY use_id"):
+        assignments.setdefault(row["mode_id"], {})[row["use_id"]] = Assignment(
+            row["profile_id"], row["profile_name"])
+    return [Mode(row["id"], row["name"], assignments.get(row["id"], {}))
+            for row in await conn.fetch("SELECT id, name FROM model_modes ORDER BY lower(name), id")]
+
+
+async def export_modes(conn, profile_names: dict[str, str]) -> dict:
+    modes = await stored_modes(conn)
+    active = await conn.fetchval("SELECT active_key FROM model_mode_state WHERE singleton")
+    names = {mode.key: mode.name for mode in modes}
+    return {
+        "active": active if active in ("claude", "deepseek") else names.get(active),
+        "custom": [{
+            "name": mode.name,
+            "assignments": {key: profile_names.get(item.profile_id, item.profile_name)
+                            if item.profile_id is not None else None
+                            for key, item in mode.assignments.items()},
+        } for mode in modes],
+    }
+
+
+def imported_mode(entry: dict, profiles: dict[str, tuple], existing: Mode | None) -> Mode:
+    name = _custom_name(entry["name"])
+    assignments = entry["assignments"]
+    if assignments.keys() != SETTABLE.keys():
+        raise _invalid("invalid_assignments")
+    found = {}
+    for key, profile_name in assignments.items():
+        if profile_name is None and SETTABLE[key].no_default:
+            found[key] = Assignment(None)
+        elif profile_name not in profiles:
+            raise OpError(ErrorCode.INVALID, f"{key}: unknown Agent Profile {profile_name!r}",
+                          details={"reason": "unknown_profile"})
+        else:
+            found[key] = Assignment(profiles[profile_name][0], profile_name)
+    return Mode(existing.key if existing else f"mode-{uuid4()}", name, found)

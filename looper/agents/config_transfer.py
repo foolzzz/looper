@@ -1,6 +1,6 @@
 """Configuration export and import: one file that recreates an installation's agent configuration (M8e).
 
-**The file** is one UTF-8 JSON document, ``looper-config/v4``. Its sections:
+**The file** is one UTF-8 JSON document, ``looper-config/v5``. Its sections:
 
 - ``runtimes``, ``providers``, ``models`` and ``profiles``: the registered ones (the
   built-ins exist everywhere). Models name their provider; profiles reference a
@@ -79,8 +79,8 @@ from . import dsh_plugins
 from .engine_options import EngineOptions, PluginRefusal
 from .message import builtin_channel_id
 
-FORMAT = "looper-config/v4"
-V4_FORMAT = FORMAT
+V4_FORMAT = "looper-config/v4"
+FORMAT = "looper-config/v5"
 # What the file holds in place of a secret value it leaves out.
 PLACEHOLDER = {"secret": "omitted"}
 
@@ -131,7 +131,7 @@ class Action(str, Enum):
 
 
 SECTIONS = ("runtimes", "providers", "models", "profiles", "gateway.aliases", "settings.layers", "settings.roles", "settings.scheduler", "settings.chat", "settings.system", "settings.cost_guard", "settings.manager_lanes", "channels",
-            "catalog", "installs", "workflows",
+            "catalog", "installs", "workflows", "modes",
             "projects", "project.layers", "project.items", "project.knowledge", "project.role_templates",
             "project.schedules", "project.installs", "managers", "manager.templates", "manager.installs")
 # A schedule's settings the file carries as they are; its notify target, Agent Profiles and task limits are
@@ -563,6 +563,9 @@ async def export_chunks(
         "channels": channels,
         "installs": [install_entry(r) for r in installs if r["scope"] == "global"],
     }
+    from .model_modes import export_modes
+
+    head["modes"] = await export_modes(conn, {row["id"]: row["name"] for row in await db.read_profiles(conn)})
     workflows = await db_workflows.list_workflows(pool=conn)
     if workflows:
         profile_names = {row["id"]: row["name"] for row in await db.read_profiles(conn)}
@@ -755,9 +758,9 @@ def read_file(path: Path, *, label: str | None = None) -> dict[str, Any]:
 def validate_format(data: Any, *, label: str = "configuration") -> None:
     """Reject unsupported formats before reading a destination or staging an import."""
     supplied = data.get("format") if isinstance(data, Mapping) else None
-    if supplied != FORMAT:
+    if supplied not in (V4_FORMAT, FORMAT):
         raise ConfigFileError(
-            f"{label}: supplied format {supplied!r}; required format {FORMAT}. "
+            f"{label}: supplied format {supplied!r}; required format {FORMAT} or {V4_FORMAT}. "
             "Import old files on v2.13.165, upgrade that installation/database, then export v4 "
             "with the new release.")
 
@@ -766,6 +769,8 @@ def validate_document(data: Any, *, label: str = "configuration") -> None:
     validate_format(data, label=label)
     unknown = set(data) - {"format", "looper_version", "exported_at", "secrets", "runtimes", "providers",
                            "models", "profiles", "gateway", "settings", "channels", "catalog", "installs", "projects", "managers", "workflows"}
+    if data["format"] == FORMAT:
+        unknown.discard("modes")
     if unknown:
         raise ConfigFileError(f"unknown configuration field {sorted(unknown)[0]!r}")
     for section, kind in (("settings", dict), ("channels", list), ("installs", list), ("catalog", list),
@@ -802,7 +807,21 @@ def validate_document(data: Any, *, label: str = "configuration") -> None:
         gateway = data["gateway"]
         if not isinstance(gateway, dict) or set(gateway) - {"aliases"} or not isinstance(gateway.get("aliases", []), list):
             raise ConfigFileError("gateway must contain only an aliases list")
+    if "modes" in data:
+        _check_modes_document(data["modes"])
     _check_channel_document(data)
+
+
+def _check_modes_document(modes):
+    if (not isinstance(modes, dict) or set(modes) - {"active", "custom"}
+            or not isinstance(modes.get("active"), (str, type(None)))
+            or not isinstance(modes.get("custom", []), list)):
+        raise ConfigFileError("modes must contain an active name or null and a custom list")
+    for mode in modes.get("custom", []):
+        if (not isinstance(mode, dict) or set(mode) != {"name", "assignments"}
+                or not isinstance(mode["name"], str) or not isinstance(mode["assignments"], dict)
+                or any(not isinstance(value, (str, type(None))) for value in mode["assignments"].values())):
+            raise ConfigFileError("each custom mode must contain a name and an object of Profile names or null")
 
 
 def _check_retired_fields(entries: Any, path: str, fields: Sequence[str]) -> None:
@@ -2940,6 +2959,51 @@ class _Importer:
                 "its project's directory until you set one")
 
 
+async def _import_modes(importer: _Importer, section: Mapping[str, Any]) -> None:
+    from . import model_modes
+    from .ops import OpError
+
+    conn = importer.conn
+    entries = section.get("custom", [])
+    # Read-only previews also run against a database with no Looper schema.
+    stored = importer.apply or await conn.fetchval("SELECT to_regclass('model_modes') IS NOT NULL")
+    modes = {mode.name.lower(): mode for mode in await model_modes.stored_modes(conn)} if stored else {}
+    counts = Counter(entry["name"].strip().lower() for entry in entries)
+    for entry in entries:
+        name = entry["name"]
+        if counts[name.strip().lower()] > 1:
+            importer.record("modes", name, Action.SKIPPED, reason="duplicate mode name", code="name_conflict")
+            continue
+        before = modes.get(name.strip().lower())
+        try:
+            mode = model_modes.imported_mode(entry, importer.profiles, before)
+        except OpError as exc:
+            importer.record("modes", name, Action.SKIPPED, reason=str(exc), code=exc.details["reason"])
+            continue
+        fields = tuple(field for field in ("name", "assignments")
+                       if before is None or getattr(mode, field) != getattr(before, field))
+        action = importer.outcome("modes", name, before, fields)
+        if importer.apply and action in (Action.ADDED, Action.CHANGED):
+            await model_modes._store(conn, mode, existing=before is not None)
+        modes[mode.name.lower()] = mode
+    if "active" not in section:
+        return
+    active = section["active"]
+    key = active
+    if active is not None and active not in ("claude", "deepseek"):
+        mode = modes.get(active.strip().lower())
+        if mode is None:
+            importer.record("modes", "active", Action.SKIPPED,
+                            reason=f"unknown custom mode {active!r}", code="mode_missing")
+            return
+        key = mode.key
+    previous = await conn.fetchval("SELECT active_key FROM model_mode_state WHERE singleton") if stored else None
+    importer.record("modes", "active", Action.UNCHANGED if key == previous else Action.CHANGED,
+                    () if key == previous else ("active",))
+    if importer.apply and key != previous:
+        await model_modes._set_active(conn, key)
+
+
 async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
                         created_directories: list[Path] | None = None, client: bool = False) -> Plan:
     """The import's plan for ``data`` (from ``read_file``); with ``apply`` also written, in the caller's
@@ -3025,6 +3089,8 @@ async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
     for entry in data.get("profiles", []):
         await importer.profile(entry)
     await importer.settle_profile_fallbacks()
+    if "modes" in data:
+        await _import_modes(importer, data["modes"])
     for entry in data.get("workflows", []):
         await importer.workflow(entry)
     for entry in data.get("gateway", {}).get("aliases", []):

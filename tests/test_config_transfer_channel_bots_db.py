@@ -198,7 +198,7 @@ def test_export_includes_added_bot_without_credential(monkeypatch: pytest.Monkey
             added = next(c for c in channels if c["channel_id"] == BOT)
             assert added["manager_id"] == "manager-review"
             assert added["config"]["allowed_user_ids"] == [BOT_ALLOWED]
-            assert json.loads(text)["format"] == "looper-config/v4"
+            assert json.loads(text)["format"] == "looper-config/v5"
             assert BOT_TOKEN not in text and "bots of Managers are not exported" not in out
 
     asyncio.run(_test())

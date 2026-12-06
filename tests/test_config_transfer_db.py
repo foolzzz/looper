@@ -69,7 +69,7 @@ def test_documented_v3_example_previews_applies_and_reads_back(monkeypatch, tmp_
             code, _, err = await _transfer_file(url, "export", str(exported))
             assert code == 0, err
             saved = json.loads(exported.read_text())
-            assert saved["format"] == "looper-config/v4"
+            assert saved["format"] == "looper-config/v5"
             assert saved["profiles"][0]["model"] == data["profiles"][0]["model"]
             code, out, err = await _transfer_file(url, "import", str(path), json_output=True)
             assert code == 0, err
@@ -414,7 +414,7 @@ def test_configuration_export_excludes_api_session_state(tmp_path: Path) -> None
             code, _, err = await _transfer_file(url, "export", str(exported), include_projects=True)
             assert code == 0, err
             raw = exported.read_text()
-            assert json.loads(raw)["format"] == "looper-config/v4"
+            assert json.loads(raw)["format"] == "looper-config/v5"
             assert all(value not in raw for value in (
                 "api_sessions", "api_session_items", "runtime-only-session", "runtime-only-model", "runtime-only-history"))
 
@@ -845,7 +845,7 @@ def test_command_schedule_roundtrips_disabled_and_rewrites_changed_fields(monkey
                                                   include_secrets=True))[0] == 0
             data = json.loads(path.read_text())
             entry = data["projects"][0]["schedules"][0]
-            assert data["format"] == "looper-config/v4"
+            assert data["format"] == "looper-config/v5"
             assert all(entry[key] == value for key, value in fields.items())
             assert not set(entry) & {"requirement", "gate_command", "gate_timeout_seconds", "run_budget_usd",
                                      "daily_budget_usd", "user_gates", "profiles", "task_limits"}

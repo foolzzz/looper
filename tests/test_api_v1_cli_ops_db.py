@@ -131,7 +131,7 @@ def test_cli_commands_against_disposable_serve(tmp_path, monkeypatch, capsys):
             assert loopercli.main([*base, "config", "export", str(exported), *credentials]) == 0
             capsys.readouterr()
             document = json.loads(exported.read_text())
-            assert document["format"] == "looper-config/v4" and not document.get("managers")
+            assert document["format"] == "looper-config/v5" and not document.get("managers")
             assert any(role["role"] == "outbound_check" for role in document["settings"]["roles"])
             assert loopercli.main([*base, "config", "import", str(exported), *credentials]) == 0
             roundtrip = json.loads(capsys.readouterr().out)["result"]

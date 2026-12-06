@@ -28,7 +28,7 @@ def test_v4_bot_schema_requires_graph_identity_and_config(field):
     document = copy.deepcopy(GRAPH)
     del document["channels"][0][field]
     with pytest.raises(OpError):
-        api_v1.validate_arguments(CONFIG_DOCUMENT, document)
+        api_v1.validate_arguments(api_v1.CONFIG_IMPORT_DOCUMENT, document)
 
 
 @pytest.mark.parametrize("fields", [
@@ -43,7 +43,7 @@ def test_v4_bot_schema_is_closed_and_typed(fields):
 
 
 def test_v4_nullable_display_name_and_export_share_document_projection():
-    document = {"format": "looper-config/v4", "channels": [{**BOT, "display_name": None}]}
+    document = {"format": "looper-config/v5", "channels": [{**BOT, "display_name": None}]}
     assert api_v1.validate_arguments(CONFIG_DOCUMENT, document) == document
     assert api_v1.RESULTS["config.export"]["properties"]["document"]["properties"] == CONFIG_DOCUMENT["properties"]
 
@@ -61,7 +61,7 @@ def test_v4_old_backup_builtin_without_manager_still_validates(kind):
     entry = {"channel_id": f"channel-{kind}", "channel_type": kind, "enabled": False, "config": {}}
     document = {"format": "looper-config/v4", "channels": [entry], "managers": [
         {"id": "manager-example", "name": "Example"}]}
-    assert api_v1.validate_arguments(CONFIG_DOCUMENT, document) == document
+    assert api_v1.validate_arguments(api_v1.CONFIG_IMPORT_DOCUMENT, document) == document
 
 
 @pytest.mark.parametrize("route", ["import_preview", "import_upload"])

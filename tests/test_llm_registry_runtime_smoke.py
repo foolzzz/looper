@@ -226,7 +226,7 @@ def test_migrated_service_manager_creates_dashboard_reads(migrated, tmp_path):
                               "--url", api.base_url, "--operator-token-file", str(running.runtime_root / "operator-token")],
                              cwd=ROOT, env=running.env, capture_output=True, text=True, timeout=15)
         assert cli.returncode == 0, cli.stderr
-        assert "looper-config/v4" in cli.stdout
+        assert "looper-config/v5" in cli.stdout
         registry = api.post("/api/v1/registry/view", {})["result"]
         assert registry["profiles"]
         profile = next(p for p in registry["profiles"] if p["profile_id"] == "agent-claude-code-opus")

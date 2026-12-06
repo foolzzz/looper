@@ -118,3 +118,35 @@ def test_save_current_can_select_without_rewriting_roles(monkeypatch):
         assert (await model_modes.list_modes())["current_key"] == saved["mode"]["key"]
         assert before == await pool.fetch("SELECT * FROM agent_setting_layers")
     run_db(check, monkeypatch)
+
+
+def test_config_round_trip_preserves_modes_without_switching(monkeypatch):
+    import json
+
+    from looper.agents import config_transfer
+
+    async def check(pool):
+        await model_modes.save_current("Portable", use=True)
+        async with pool.acquire() as conn:
+            exported = json.loads("".join([chunk async for chunk in config_transfer.export_chunks(
+                conn, include_projects=False, include_secrets=True)]))
+            modes = exported["modes"]
+            assert modes["active"] == "Portable"
+            assert modes["custom"][0]["assignments"]["worker"] == "claude-code/opus"
+            assert exported["format"] == "looper-config/v5"
+            await conn.execute("DELETE FROM model_mode_state")
+            await conn.execute("DELETE FROM model_modes")
+            before = await conn.fetch("SELECT * FROM agent_setting_layers")
+            doc = {"format": exported["format"], "modes": modes}
+            await config_transfer.run_import(conn, doc, apply=False)
+            assert not await conn.fetchval("SELECT count(*) FROM model_modes")
+            await config_transfer.run_import(conn, doc, apply=True)
+            assert before == await conn.fetch("SELECT * FROM agent_setting_layers")
+            assert await conn.fetchval("SELECT name FROM model_modes") == "Portable"
+            active = await conn.fetchval("SELECT active_key FROM model_mode_state")
+            assert active.startswith("mode-")
+            await config_transfer.run_import(conn, {"format": "looper-config/v4"}, apply=True)
+            assert await conn.fetchval("SELECT active_key FROM model_mode_state") == active
+            with pytest.raises(config_transfer.ConfigFileError):
+                await config_transfer.run_import(conn, {"format": "looper-config/v4", "modes": modes}, apply=True)
+    run_db(check, monkeypatch)

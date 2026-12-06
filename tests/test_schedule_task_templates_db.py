@@ -227,13 +227,13 @@ def test_manager_export_contract_includes_v4_templates_and_omitted_bots(monkeypa
         await setup(env)
         result = await _config_export(SimpleNamespace(platform=SimpleNamespace(runtime_root=tmp_path),
                                                       arguments={"include_projects": True}))
-        assert result["format"] == "looper-config/v4" and result["bots_left_out"] == 0
+        assert result["format"] == "looper-config/v5" and result["bots_left_out"] == 0
         import json
         document = json.loads(Path(result["path"]).read_text())
         assert next(m for m in document["managers"] if m["id"] == OWNER)["templates"][0]["key"] == "report"
         tool = next(t for t in TOOLS if t.name == "looper_config_export")
         for text in (EXPORT_NOTE, tool.description):
-            assert "looper-config/v4" in text and "Manager definitions and task templates" in text
+            assert "looper-config/v5" in text and "Manager definitions and task templates" in text
     from pathlib import Path
     run_scheduled(test, monkeypatch, tmp_path)
 

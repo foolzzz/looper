@@ -208,7 +208,7 @@ def test_a_file_over_the_request_cap_is_previewed_without_writing(
 
             assert status == 200, answer
             assert answer["bytes"] == exported.stat().st_size
-            assert answer["file"] == {"format": "looper-config/v4", "looper_version": __version__,
+            assert answer["file"] == {"format": "looper-config/v5", "looper_version": __version__,
                                       "exported_at": answer["file"]["exported_at"], "secrets": "omitted"}
             plan = answer["plan"]
             assert not plan["applied"]
@@ -344,7 +344,7 @@ def test_v3_preview_merge_apply_and_readback_share_the_core_contract(
             assert status == 200, saved
             status, exported = await _request(port, "POST", "/api/v1/config/export")
             exported = exported["document"]
-            assert status == 200 and exported["format"] == "looper-config/v4"
+            assert status == 200 and exported["format"] == "looper-config/v5"
             assert exported["providers"][0]["api_key"] == {"secret": "omitted"}
             core_path = tmp_path / "core.json"
             code, _, err = await _transfer_file(url, "export", str(core_path))
@@ -449,7 +449,7 @@ def test_v3_upload_previews_models_and_retention_reasons_without_a_database(
         reader.feed_eof()
         try:
             uploaded = await imports.receive(reader, len(body))
-            assert uploaded["file"]["format"] == "looper-config/v4"
+            assert uploaded["file"]["format"] == "looper-config/v5"
             assert uploaded["plan"]["counts"]["models"] == {
                 "added": 1, "changed": 0, "unchanged": 0, "skipped": 1}
             skipped = next(c for c in uploaded["plan"]["changes"] if c["action"] == "skipped")

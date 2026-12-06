@@ -16,13 +16,13 @@ from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clien
 from tests.test_operator_auth import TOKEN
 
 
-GRAPH = {"format": "looper-config/v4", "managers": [
+GRAPH = {"format": "looper-config/v5", "managers": [
     {"id": "manager", "name": "Portable manager", "description": "Default metadata"},
     {"id": "manager-example", "name": "Example manager", "system_prompt": "Handle example tasks.",
      "tools": "tasks", "enabled": False, "templates": [
          {"key": "example", "name": "Example task", "requirement": "Inspect the example."}]},
 ]}
-INSTALL_GRAPH = {"format": "looper-config/v4", "managers": [{"id": "manager", "name": "Default", "installs": [
+INSTALL_GRAPH = {"format": "looper-config/v5", "managers": [{"id": "manager", "name": "Default", "installs": [
     {"item": {"kind": "skill", "name": "public-example"}, "enabled": True}]}]}
 
 
@@ -43,18 +43,18 @@ def test_legacy_document_versions_reject_manager_fields(version):
 ])
 def test_manager_document_schema_rejects_nonportable_or_default_overrides(manager):
     with pytest.raises(OpError):
-        api_v1.validate_arguments(CONFIG_DOCUMENT, {"format": "looper-config/v4", "managers": [manager]})
+        api_v1.validate_arguments(CONFIG_DOCUMENT, {"format": "looper-config/v5", "managers": [manager]})
 
 
 def test_manager_full_identity_schema_keeps_manager_suffix_distinct():
-    document = {"format": "looper-config/v4", "managers": [
+    document = {"format": "looper-config/v5", "managers": [
         {"id": "manager", "name": "Default"}, {"id": "manager-manager", "name": "Scenario"}]}
     assert api_v1.validate_arguments(CONFIG_DOCUMENT, document) == document
     assert api_v1.RESULTS["config.export"]["properties"]["document"]["properties"] == CONFIG_DOCUMENT["properties"]
 
 
 def test_project_scope_document_schema_uses_portable_project_names():
-    document = {"format": "looper-config/v4", "managers": [
+    document = {"format": "looper-config/v5", "managers": [
         {"id": "manager-example", "name": "Example", "tools": "tasks", "task_scope": "projects",
          "scope_projects": ["Example"]}]}
     for schema in (CONFIG_DOCUMENT, api_v1.CONFIG_IMPORT_DOCUMENT):
@@ -137,7 +137,7 @@ def test_operator_default_install_preview_apply_and_export(tmp_path, monkeypatch
             assert status == 200, exported
             exported = exported["result"]["document"]
             api_v1.validate_arguments(CONFIG_DOCUMENT, exported)
-            assert exported["format"] == "looper-config/v4"
+            assert exported["format"] == "looper-config/v5"
             assert exported["managers"][0]["installs"] == INSTALL_GRAPH["managers"][0]["installs"]
     run_db(run, monkeypatch, timeout=30)
 

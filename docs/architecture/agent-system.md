@@ -6403,7 +6403,11 @@ tokens, plugin hook context 3.8k).
 
 `loopercli config export <file>` and `loopercli config import <file>`
 (`looper/agents/config_transfer.py`) move an installation's agent configuration
-through one JSON file. Every export is `format: looper-config/v4`. The registry sections are
+through one JSON file. Exports use `looper-config/v5`, and imports also accept `looper-config/v4`.
+The `modes` section carries custom mode names, assignments by Profile name,
+and the selected mode name. It carries no credentials or environment values.
+Importing mode definitions does not apply their assignments to global model uses.
+The registry sections are
 `runtimes`, `providers` (account settings and endpoints keyed by protocol),
 `models` (settings keyed by provider name, exact model name and protocol), and
 `profiles` (runtime name and a composite `model` reference). Built-ins exist
