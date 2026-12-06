@@ -251,6 +251,35 @@ def test_exempt_hosted_project_can_run(tmp_path, monkeypatch, agent_db):
     asyncio.run(scenario())
 
 
+def test_enforced_confinement_refuses_pi_runner(tmp_path, monkeypatch, agent_db):
+    from looper.agents import process_confinement
+    from looper.agents.agent_settings import AgentSettings
+    from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
+    from looper.agents.runtimes import ApiProtocol, AuthKind
+    from looper.agents.runtimes.pi_runner import PiRunnerRuntime
+    from tests.runtime_model_helpers import resolved_profile
+
+    runtime = PiRunnerRuntime(None, pi=None)
+    monkeypatch.setitem(ADAPTERS, "pi", runtime)
+    factory = Mock(side_effect=AssertionError("required confinement must prevent a hosted Pi launch"))
+    monkeypatch.setattr(runtime, "hosted_run", factory)
+    provider = LegacyProviderSpec("prov-test", "Test endpoint", AuthKind.API_KEY,
+                                  frozenset({ApiProtocol.OPENAI_RESPONSES}), api_key="synthetic")
+    spec = RuntimeSpec("rt-pi", "Pi runner", "pi", "", runtime.capabilities)
+    profile = resolved_profile("profile-pi", "Pi runner", spec, provider, "synthetic-model")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=AgentSettings(profile=profile)))
+    monkeypatch.setattr(worker, "_load_settings", AsyncMock(return_value=worker.WorkerSettings(0, 0, "work")))
+    monkeypatch.setattr(worker.worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}))
+    pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+
+    result = asyncio.run(pool._execute(_item(tmp_path)))
+
+    assert result["status"] == "failed"
+    assert result["process_confinement"]["reason"] == "sandbox_unavailable"
+    factory.assert_not_called()
+
+
 @pytest.mark.parametrize("review", [False, True])
 @pytest.mark.parametrize("task_id", ["t1", ""])
 def test_run_lifecycle_logs_name_the_task_and_step(tmp_path, monkeypatch, agent_db, caplog, review, task_id):
