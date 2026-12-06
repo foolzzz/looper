@@ -337,7 +337,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "attention.manager_ack_get", "attention.manager_ack_update",  # operator-only switch of the Manager's tools
         "model_uses.list",  # read-only registry of where a model is called
         "model_uses.set", "model_uses.clear",  # write the global profile of one use (the role layer's own write)
-        # Operator-only mode management, with no Manager tools.
+        # Model mode operations have no Manager tools.
         "model_modes.list", "model_modes.get", "model_modes.create", "model_modes.update",
         "model_modes.delete", "model_modes.copy", "model_modes.switch", "model_modes.save_current",
         "mid_turn_steer.get", "mid_turn_steer.update",  # operator-only, no Manager tool

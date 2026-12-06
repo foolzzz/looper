@@ -12,7 +12,7 @@ vi.mock("@/lib/v1", async (original) => ({ ...await original<typeof import("@/li
 const mode = {
   key: "claude", name: "claude", builtin: true, usable: true,
   deviations: [{ use_id: "worker", current_profile_name: "custom/worker", assigned_profile_name: "claude-code/opus" }],
-  items: [{ use_id: "consult", profile_id: "opus", profile_name: "claude-code/opus", follows: "seat", reasons: [] }],
+  items: [{ use_id: "consult", profile_id: "opus", profile_name: "claude-code/opus", follows: "seat", reasons: [] as string[] }],
 };
 
 const container = document.createElement("div");
