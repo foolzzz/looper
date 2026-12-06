@@ -69,10 +69,16 @@ def test_stop_table_names_a_collected_test_or_a_known_limit():
             assert evidence.startswith("known-limit: ") and len(evidence) > len("known-limit: ") + 40, (
                 f"state {state} K needs a test id or a known-limit reason")
     root = DOC.parents[2]
+    # A shard run sets LOOPER_TEST_SHARD. The nested collection must not inherit it, or this
+    # file is reassigned and every test is deselected.
+    env = os.environ.copy()
+    for key in ("LOOPER_TEST_SHARD", "LOOPER_TEST_SHARD_BY", "PYTEST_XDIST_WORKER",
+                "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID"):
+        env.pop(key, None)
     collected = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q",
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:xdist",
          "tests/test_outbound_rejection_reopen.py"],
-        cwd=root, capture_output=True, text=True, timeout=120, check=False)
+        cwd=root, capture_output=True, text=True, timeout=120, check=False, env=env)
     assert collected.returncode == 0, collected.stderr[-2000:]
     names = set()
     for line in collected.stdout.splitlines():
