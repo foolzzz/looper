@@ -68,7 +68,7 @@ import re
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -130,7 +130,7 @@ class Action(str, Enum):
     SKIPPED = "skipped"
 
 
-SECTIONS = ("runtimes", "providers", "models", "profiles", "gateway.aliases", "settings.layers", "settings.roles", "settings.scheduler", "settings.chat", "settings.system", "settings.cost_guard", "settings.manager_lanes", "channels",
+SECTIONS = ("runtimes", "providers", "models", "profiles", "model_use_overrides", "gateway.aliases", "settings.layers", "settings.roles", "settings.scheduler", "settings.chat", "settings.system", "settings.cost_guard", "settings.manager_lanes", "channels",
             "catalog", "installs", "workflows",
             "projects", "project.layers", "project.items", "project.knowledge", "project.role_templates",
             "project.schedules", "project.installs", "managers", "manager.templates", "manager.installs")
@@ -548,6 +548,7 @@ async def export_chunks(
     manager_installs = await db.read_manager_installs(conn)
     channels = [channel_entry(row, include_secrets) for row in channel_rows]
     summary.format = FORMAT
+    profiles = await db.read_profiles(conn)
     providers = [provider_entry(r, include_secrets) for r in await db.read_providers(conn) if not r["builtin"]]
     head = {
         "format": summary.format,
@@ -557,15 +558,22 @@ async def export_chunks(
         "runtimes": [runtime_entry(r) for r in await db.read_runtimes(conn) if not r["builtin"]],
         "providers": providers,
         "models": [model_entry(r) for r in await db.read_models(conn) if not r["builtin"]],
-        "profiles": [profile_entry(r) for r in await db.read_profiles(conn) if not r["builtin"]],
+        "profiles": [profile_entry(r) for r in profiles if not r["builtin"]],
         "settings": {"layers": [layer_entry(r, include_secrets=include_secrets) for r in layers if r["project_id"] is None],
                      "roles": [role_entry(r) for r in await db.read_roles(conn)]},
         "channels": channels,
         "installs": [install_entry(r) for r in installs if r["scope"] == "global"],
     }
     workflows = await db_workflows.list_workflows(pool=conn)
+    from ..db import model_use_profiles
+
+    if (await conn.fetchval("SELECT to_regclass('model_use_profile_overrides') IS NOT NULL")
+            and (pins := await model_use_profiles.selections(conn=conn))):
+        names = {row["id"]: row["name"] for row in profiles}
+        head["model_use_overrides"] = {use_id: names[pid] for use_id, pid in pins.items()}
+        summary.counts["model_use_overrides"] = len(pins)
     if workflows:
-        profile_names = {row["id"]: row["name"] for row in await db.read_profiles(conn)}
+        profile_names = {row["id"]: row["name"] for row in profiles}
         head["workflows"] = [workflow_entry(row, profile_names) for row in workflows]
         summary.counts["workflows"] = len(workflows)
     from ..db import gateway as db_gateway
@@ -765,12 +773,13 @@ def validate_format(data: Any, *, label: str = "configuration") -> None:
 def validate_document(data: Any, *, label: str = "configuration") -> None:
     validate_format(data, label=label)
     unknown = set(data) - {"format", "looper_version", "exported_at", "secrets", "runtimes", "providers",
-                           "models", "profiles", "gateway", "settings", "channels", "catalog", "installs", "projects", "managers", "workflows"}
+                           "models", "profiles", "gateway", "settings", "channels", "catalog", "installs", "projects",
+                           "managers", "workflows", "model_use_overrides"}
     if unknown:
         raise ConfigFileError(f"unknown configuration field {sorted(unknown)[0]!r}")
     for section, kind in (("settings", dict), ("channels", list), ("installs", list), ("catalog", list),
                           ("projects", list), ("runtimes", list), ("providers", list), ("profiles", list),
-                          ("models", list), ("managers", list), ("workflows", list)):
+                          ("models", list), ("managers", list), ("workflows", list), ("model_use_overrides", dict)):
         if section in data and not isinstance(data[section], kind):
             raise ConfigFileError(f"{section} must be a JSON {'object' if kind is dict else 'list'}")
     for section in ("layers", "roles"):
@@ -1646,6 +1655,37 @@ class _Importer:
         except (RegistryError, _Skip) as exc:
             self.blocked_profiles.add(label)
             self.record("profiles", label, Action.SKIPPED, reason=str(exc))
+
+    async def model_use_overrides(self, pins: Mapping[str, Any]) -> None:
+        from ..db import model_use_profiles
+        from .model_uses import CONSULT, selection_incompatibilities
+
+        for use_id, name in pins.items():
+            section = "model_use_overrides"
+            if use_id != CONSULT.id:
+                self.record(section, use_id, Action.SKIPPED, reason="the use has no independent profile setting")
+                continue
+            if self.client:
+                self.record(section, use_id, Action.SKIPPED, reason="consult settings require operator identity",
+                            code="operator_only")
+                continue
+            if not isinstance(name, str) or name in self.blocked_profiles or name not in self.profiles:
+                self.record(section, use_id, Action.SKIPPED, reason="no valid Agent Profile here or in the file")
+                continue
+            profile_id, spec = self.profiles[name]
+            provider = self.providers[spec.provider.name][1]
+            spec = replace(spec, resolved_model=replace(spec.resolved_model, provider=provider))
+            # An export may omit secrets; launch checks their presence on the destination.
+            if reasons := selection_incompatibilities(CONSULT, spec):
+                self.record(section, use_id, Action.SKIPPED, reason=", ".join(reason.value for reason in reasons),
+                            code="incompatible_profile")
+                continue
+            current = None
+            if await self.conn.fetchval("SELECT to_regclass('model_use_profile_overrides') IS NOT NULL"):
+                current = await model_use_profiles.selected(use_id, conn=self.conn)
+            action = self.outcome(section, use_id, current, ("profile",) if current != profile_id else ())
+            if self.apply and action in (Action.ADDED, Action.CHANGED):
+                await model_use_profiles.set_profile(use_id, profile_id, conn=self.conn)
 
     async def _engine_options(self, raw: Any, row: Mapping[str, Any] | None) -> EngineOptions:
         """The engine options of a profile entry. An export carries each plugin's config masked, with its hash: the
@@ -3025,6 +3065,8 @@ async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
     for entry in data.get("profiles", []):
         await importer.profile(entry)
     await importer.settle_profile_fallbacks()
+    if pins := data.get("model_use_overrides"):
+        await importer.model_use_overrides(pins)
     for entry in data.get("workflows", []):
         await importer.workflow(entry)
     for entry in data.get("gateway", {}).get("aliases", []):

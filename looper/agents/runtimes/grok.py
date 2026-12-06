@@ -149,6 +149,7 @@ class GrokRuntime(RuntimeAdapter):
     runtime_cost_capped = False
     # A read-only run gets reading tools only (``READ_ONLY_TOOLS``).
     read_only = ReadOnly.TOOLS
+    can_fork_consult = True
     # The Manager's and a Planner's session is one process over ACP (``grok_acp``); steering Workers and
     # Reviewers use ``grok_steer``, while other runs stay headless.
     resident_transport = ResidentTransport.ACP

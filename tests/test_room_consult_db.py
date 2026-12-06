@@ -550,8 +550,9 @@ def test_a_consult_finishes_without_messages_when_its_room_was_turned_off(
     run_db(test, monkeypatch)
 
 
+@pytest.mark.parametrize("pin", [None, "agent-claude-code-sonnet-5-5"])
 def test_a_question_for_a_seat_whose_run_ended_is_answered_by_a_fork_of_its_session(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pin: str | None,
 ) -> None:
     seen = tmp_path / "seen.jsonl"
     monkeypatch.setenv("SEEN", str(seen))
@@ -559,6 +560,10 @@ def test_a_question_for_a_seat_whose_run_ended_is_answered_by_a_fork_of_its_sess
     async def test(pool: Any) -> None:
         await _room_task(pool)
         await _ran(pool, tmp_path / "work")
+        if pin:
+            from looper.agents.model_use_settings import set_use
+
+            await set_use("consult", pin, operator=True)
         source = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "consult" / "s-1.jsonl"
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("source")
@@ -574,6 +579,7 @@ def test_a_question_for_a_seat_whose_run_ended_is_answered_by_a_fork_of_its_sess
         record = json.loads(seen.read_text().splitlines()[0])
         argv = record["argv"]
         assert argv[argv.index("--resume") + 1] == "s-1" and "--fork-session" in argv
+        assert argv[argv.index("--model") + 1] == ("claude-sonnet-5-5" if pin else "opus")
         assert "--dangerously-skip-permissions" not in argv
         assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep"
         assert argv[argv.index("--allowedTools") + 1] == "Read,Glob,Grep"
@@ -762,13 +768,20 @@ def test_a_question_the_consult_left_unanswered_goes_to_the_planner_and_the_answ
     run_db(test, monkeypatch)
 
 
-def test_a_reviewer_seat_is_consulted_only_by_the_planner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("pin", [None, "agent-claude-code-haiku-5-5"])
+def test_a_reviewer_seat_is_consulted_only_by_the_planner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pin: str | None,
+) -> None:
     from looper.agents.ops import OpError
 
     monkeypatch.setenv("SEEN", str(tmp_path / "seen.jsonl"))
 
     async def test(pool: Any) -> None:
         await _room_task(pool)
+        if pin:
+            from looper.agents.model_use_settings import set_use
+
+            await set_use("consult", pin, operator=True)
         (tmp_path / "work").mkdir()
         await pool.execute("UPDATE tasks SET work_dir = $1", str(tmp_path / "work"))
         await pool.execute("UPDATE task_steps SET status = 'verified', reviewer_id = 'reviewer-1' WHERE id = 'step-s1'")
@@ -783,9 +796,45 @@ def test_a_reviewer_seat_is_consulted_only_by_the_planner(monkeypatch: pytest.Mo
         await room.post("task-r", PLANNER, kind="question", body="what did you check?", to=["reviewer@s1"])
         consult = await _settled(pool)
         assert consult["state"] == "answered"
+        argv = json.loads((tmp_path / "seen.jsonl").read_text().splitlines()[0])["argv"]
+        assert argv[argv.index("--model") + 1] == ("claude-haiku-5-5" if pin else "opus")
         answer = await pool.fetchrow("SELECT * FROM room_messages WHERE kind = 'answer'")
         assert (answer["sender_seat"], answer["sender_kind"], answer["audience"], answer["planner_pending"]) == (
             "reviewer@s1", "review", ["planner"], True)
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize(("change", "detail"), [
+    ("provider", "another runtime or provider"),
+    ("fork", "consult_fork_unsupported"),
+    ("read_only", "read_only_not_enforced"),
+])
+def test_consult_checks_the_pin_again_at_launch(monkeypatch, tmp_path, change, detail) -> None:
+    from looper.agents.model_use_settings import set_use
+    from looper.agents.runtimes import ReadOnly, adapter
+
+    async def test(pool: Any) -> None:
+        await _room_task(pool)
+        await set_use("consult", "agent-claude-code-haiku-5-5", operator=True)
+        source_provider = "other-provider" if change == "provider" else "prov-claude-subscription"
+        await _ran(pool, tmp_path / "work", provider=source_provider)
+        runtime = adapter("claude-code")
+        if change == "fork":
+            monkeypatch.setattr(runtime, "can_fork_consult", False)
+        if change == "read_only":
+            monkeypatch.setattr(runtime, "read_only", ReadOnly.CHECK)
+        room = RoomService(batch_seconds=0)
+        service = _service(tmp_path, room, _Pool({"worker-2": "running"}))
+        try:
+            question = await room.post("task-r", FE, kind="question", body="qty?", to=["backend_rd@s1"])
+            row = await _settled(pool)
+            assert (row["state"], row["fallback_reason"]) == ("fallback", "runtime_cannot")
+            assert detail in row["detail"]
+            assert await pool.fetchval("SELECT count(*) FROM llm_records WHERE agent_id LIKE 'consult-%'") == 0
+            assert await pool.fetchval("SELECT reply_to FROM room_messages WHERE kind = 'escalation'") == question["id"]
+        finally:
+            await service.stop()
 
     run_db(test, monkeypatch)
 
@@ -1125,8 +1174,9 @@ def test_a_consult_does_not_resume_its_seats_newer_run(monkeypatch: pytest.Monke
     run_db(test, monkeypatch)
 
 
+@pytest.mark.parametrize("pin", [False, True])
 def test_a_consult_stops_if_its_seat_restarts_during_the_session_copy(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pin: bool,
 ) -> None:
     from looper.agents import consult
     from looper.agents.runtimes.claude_code import ClaudeCodeRuntime
@@ -1137,6 +1187,10 @@ def test_a_consult_stops_if_its_seat_restarts_during_the_session_copy(
     async def test(pool: Any) -> None:
         await _room_task(pool)
         await _ran(pool, tmp_path / "work")
+        if pin:
+            from looper.agents.model_use_settings import set_use
+
+            await set_use("consult", "agent-claude-code-haiku-5-5", operator=True)
         room = RoomService(batch_seconds=0)
         service = _service(tmp_path, room, _Pool({"worker-2": "running"}))
         start, held = service._start, []
@@ -1166,11 +1220,18 @@ def test_a_consult_stops_if_its_seat_restarts_during_the_session_copy(
                 return {**record, "id": pinned if calls == 1 else pinned + 1}
 
             monkeypatch.setattr(consult.db_room, "latest_run", latest)
+            if pin:
+                last_run = service._last_run
+
+                async def retried(task_id, seat, kind):
+                    return "worker-retry" if forks else await last_run(task_id, seat, kind)
+
+                monkeypatch.setattr(service, "_last_run", retried)
             start(held[0])
             row = await _settled(pool)
             assert (row["state"], row["fallback_reason"]) == ("fallback", "no_session")
             assert "while its session was copied" in row["detail"]
-            assert calls == 2 and len(forks) == 1
+            assert calls == (1 if pin else 2) and len(forks) == 1
             assert not forks[0].exists() and not seen.exists()
         finally:
             await service.stop()
@@ -1673,3 +1734,69 @@ def test_queued_consult_waits_then_answers_once_after_cancel(monkeypatch: pytest
             await service.stop()
 
     run_db(test, monkeypatch, timeout=25)
+
+
+@pytest.mark.parametrize("lose_price", [False, True])
+def test_dsh_consult_uses_the_pinned_model_and_its_current_price(monkeypatch, tmp_path, lose_price) -> None:
+    from looper.agents import profile_registry
+    from looper.agents.model_use_settings import set_use
+    from looper.agents.model_uses import list_uses
+    from looper.agents.ops import OpError
+    from tests.test_dsh_runtime import _kept_dsh_run, _tree_bytes
+
+    runtime, _, executable, _, directory, command, sid = _kept_dsh_run(tmp_path, task_id="task-r")
+    original = _tree_bytes(directory)
+
+    async def test(pool: Any) -> None:
+        await _room_task(pool)
+        provider = (await profile_registry.create_provider({
+            "name": "Synthetic DSH account", "vendor_type": "custom", "api_key": "synthetic-key",
+            "endpoints": [{"protocol": "anthropic-messages", "base_url": "https://example.invalid/anthropic"}],
+        }))["provider"]["provider_id"]
+        model = (await profile_registry.create_model({
+            "provider_id": provider, "name": "synthetic-consult-model", "protocol": "anthropic-messages",
+            "input_usd_per_mtok": 1, "output_usd_per_mtok": 2,
+            "cache_read_usd_per_mtok": 0.1, "cache_write_usd_per_mtok": 1,
+        }))["model"]["model_id"]
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, executable, capabilities) "
+            "VALUES ('synthetic-dsh', 'Synthetic DSH', 'dsh', $1, $2)",
+            executable, [cap.value for cap in runtime.capabilities])
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('synthetic-pin', 'Synthetic consult', 'synthetic-dsh', $1)", model)
+        await set_use("consult", "synthetic-pin", operator=True)
+        if lose_price:
+            await pool.execute("UPDATE llm_models SET output_usd_per_mtok = NULL WHERE id = $1", model)
+            view = next(use for use in (await list_uses())["uses"] if use["id"] == "consult")
+            assert view["problem"] == "price_blocks_cap"
+            with pytest.raises(OpError) as refused:
+                await set_use("consult", "synthetic-pin", operator=True)
+            assert refused.value.details["reasons"] == ["price_blocks_cap"]
+        await _ran(pool, tmp_path, session=sid, provider=provider, runtime="dsh")
+        await pool.execute("UPDATE llm_records SET metadata = metadata || $1::jsonb",
+                           json.dumps({"command": command}))
+        room = RoomService(batch_seconds=0)
+        service = _service(tmp_path, room, _Pool({"worker-2": "running"}))
+        service.runtime_root = tmp_path
+
+        async def prompt(task_id, seat, step, questions):
+            return json.dumps({"answers": [{"reply_to": questions[0]["id"], "body": "qty"}]})
+
+        monkeypatch.setattr(service, "_prompt", prompt)
+        try:
+            await room.post("task-r", FE, kind="question", body="qty?", to=["backend_rd@s1"])
+            row = await _settled(pool)
+            saved = await pool.fetchrow("SELECT metadata, cost_usd FROM llm_records WHERE agent_id = $1",
+                                       row["consult_run"])
+            if lose_price:
+                assert row["fallback_reason"] == "budget_unavailable" and saved is None
+            else:
+                assert row["state"] == "answered", row
+                assert json.loads(saved["metadata"])["profile"]["model"] == "synthetic-consult-model"
+                assert saved["cost_usd"] > 0
+            assert _tree_bytes(directory) == original
+        finally:
+            await service.stop()
+
+    run_db(test, monkeypatch)

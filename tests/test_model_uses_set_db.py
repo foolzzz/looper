@@ -3,6 +3,7 @@ acknowledgement, the shared-default check, and the unchanged resolution when not
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
@@ -96,16 +97,206 @@ def test_set_writes_the_role_layer_through_update_role(monkeypatch) -> None:
 
 def test_a_use_that_follows_another_has_no_setting_of_its_own(monkeypatch) -> None:
     async def check(pool) -> None:
-        followers = [use.id for use in REGISTRY if use.follows is not None]
-        assert {"manager.background", "manager.handoff", "consult", "gate"} <= set(followers)
-        for use_id in followers:
+        for use_id, reason in (
+            ("manager.background", "follows_other_use"),
+            ("manager.handoff", "requires_previous_session_author"),
+            ("gate", "follows_other_use"),
+        ):
             for name, arguments in (("model_uses.set", {"use_id": use_id, "profile_id": _SONNET}),
                                     ("model_uses.clear", {"use_id": use_id})):
                 refused = await _refused(name, arguments)
-                assert refused.code is ErrorCode.INVALID and refused.details == {"reason": "follows_other_use"}
+                assert refused.code is ErrorCode.INVALID and refused.details == {"reason": reason}
         assert await _role_rows(pool) == []
 
     run_db(check, monkeypatch)
+
+
+def test_consult_can_pin_the_inherited_profile_and_clear_its_own_choice(monkeypatch) -> None:
+    async def check(pool) -> None:
+        before = {row["id"]: row for row in (await _call("model_uses.list", {}))["uses"]}
+        inherited = before["consult"]
+        assert inherited["setting_scope"] == "use" and inherited["follows"] == "seat"
+        assert inherited["requires_source_binding"] and inherited["override_profile_id"] is None
+        assert before["manager.handoff"]["edit_reason"] == "requires_previous_session_author"
+        profile_id = inherited["profile"]["profile_id"]
+        args = {"use_id": "consult", "profile_id": profile_id}
+        saved = await _call("model_uses.set", args)
+        assert saved["use"]["override_profile_id"] == profile_id
+        assert saved["affected_subscriptions"] == 0
+        assert api_v1.validate_arguments(_OP["model_uses.set"].result, saved) == saved
+        await _call("model_uses.set", {"use_id": "worker", "profile_id": _SONNET})
+        after = {row["id"]: row for row in (await list_uses())["uses"]}
+        assert after["consult"]["profile"]["profile_id"] == profile_id
+        assert await _role_rows(pool) == [("worker", _SONNET)]
+        assert after["reviewer"] == before["reviewer"]
+        assert after["processor.subscription"] == before["processor.subscription"]
+        await pool.execute("INSERT INTO model_use_profile_overrides VALUES ('synthetic-sibling', $1)", _SONNET)
+        for _ in range(2):
+            cleared = await _call("model_uses.clear", {"use_id": "consult"})
+            assert cleared["use"]["override_profile_id"] is None
+            assert cleared["use"]["profile"] is None
+            assert await _role_rows(pool) == [("worker", _SONNET)]
+            assert await pool.fetchval("SELECT profile_id FROM model_use_profile_overrides "
+                                       "WHERE use_id = 'synthetic-sibling'") == _SONNET
+
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("entry", [api.impact, api.run])
+@pytest.mark.parametrize("name", ["model_uses.set", "model_uses.clear"])
+def test_consult_write_requires_operator_at_both_api_entry_points(entry, name) -> None:
+    arguments = {"use_id": "consult", "profile_id": _SONNET}
+    with pytest.raises(OpError) as refused:
+        asyncio.run(entry(None, _OP[name], arguments, _CLIENT, {}))
+    assert refused.value.code is ErrorCode.FORBIDDEN
+    assert refused.value.details == {"reason": "operator_only"}
+
+
+@pytest.mark.parametrize("write", [model_use_settings.set_use, model_use_settings.clear_use])
+def test_consult_setting_service_requires_operator(write) -> None:
+    args = ("consult", _SONNET) if write is model_use_settings.set_use else ("consult",)
+    with pytest.raises(OpError) as refused:
+        asyncio.run(write(*args))
+    assert refused.value.details == {"reason": "operator_only"}
+
+
+def test_generated_cli_routes_pin_list_and_clear_over_http(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import httpx
+
+    from looper.agents.http_server import AgentHTTPServer
+    from looper.agents.ops.clients import ClientOps
+    from looper.loopercli import build_parser, request_body
+
+    async def check(pool) -> None:
+        token = "synthetic-operator"
+        server = AgentHTTPServer(port=0, operator_token=token, runtime_root=tmp_path, static_dir=tmp_path,
+                                 web_adapter=SimpleNamespace(), task_router=SimpleNamespace(),
+                                 supervisor=SimpleNamespace(), client_ops=ClientOps(SimpleNamespace()))
+        await server.start()
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server._port}",
+                                         headers={"Authorization": f"Bearer {token}"}) as client:
+                document = (await client.get("/api/v1/openapi.json")).raise_for_status().json()
+                parser = build_parser(document)
+
+                async def call(*command):
+                    args = parser.parse_args(["model-uses", *command])
+                    operation = args._generated
+                    response = await client.request(operation.method, operation.path, json=request_body(args, operation))
+                    assert response.is_success, response.json()
+                    return response.raise_for_status().json()["result"]
+
+                pin = await call("set", "--use-id", "consult", "--profile-id", _SONNET)
+                assert pin["use"]["override_profile_id"] == _SONNET
+                listed = await call("list")
+                assert next(row for row in listed["uses"] if row["id"] == "consult") == pin["use"]
+                cleared = await call("clear", "--use-id", "consult")
+                assert cleared["use"]["override_profile_id"] is None
+        finally:
+            await server.stop()
+
+    run_db(check, monkeypatch)
+
+
+def test_consult_refuses_a_candidate_without_fork_support(monkeypatch) -> None:
+    async def check(pool) -> None:
+        monkeypatch.setattr(adapter("claude-code"), "can_fork_consult", False)
+        listed = next(row for row in (await _call("model_uses.list", {}))["uses"] if row["id"] == "consult")
+        candidate = next(row for row in listed["compatible_profiles"] if row["profile_id"] == _SONNET)
+        assert not candidate["compatible"] and candidate["reasons"] == ["consult_fork_unsupported"]
+        refused = await _refused("model_uses.set", {"use_id": "consult", "profile_id": _SONNET})
+        assert refused.details == {"reason": "incompatible_profile", "reasons": ["consult_fork_unsupported"]}
+        assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+
+    run_db(check, monkeypatch)
+
+
+def test_consult_pin_restricts_profile_deletion_and_a_deleted_candidate_cannot_be_saved(monkeypatch) -> None:
+    from asyncpg import ForeignKeyViolationError
+
+    from looper.db import profile_registry
+
+    async def check(pool) -> None:
+        profile_id = "synthetic-consult-deletion"
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "SELECT $1, $1, runtime_id, model_id FROM agent_profiles WHERE id = $2", profile_id, _SONNET)
+        args = {"use_id": "consult", "profile_id": profile_id}
+        await _call("model_uses.set", args)
+        with pytest.raises(ForeignKeyViolationError):
+            await profile_registry.delete_profile(profile_id)
+        await _call("model_uses.clear", {"use_id": "consult"})
+        check_compatible = model_use_settings._check_compatible
+
+        async def deleted_before_write(use, profile_id):
+            profile = await check_compatible(use, profile_id)
+            assert await profile_registry.delete_profile(profile_id)
+            return profile
+
+        monkeypatch.setattr(model_use_settings, "_check_compatible", deleted_before_write)
+        refused = await _refused("model_uses.set", args)
+        assert refused.code is ErrorCode.NOT_FOUND and refused.details == {"reason": "unknown_profile"}
+        assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+
+    run_db(check, monkeypatch)
+
+
+def test_consult_pin_config_round_trip_and_client_refusal(monkeypatch) -> None:
+    import json
+
+    from looper.agents import config_transfer
+    from looper.db import model_use_profiles, profile_registry
+
+    async def check(pool) -> None:
+        source_id = "synthetic-consult-transfer"
+        name = "Synthetic portable consult"
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "SELECT $1, $2, runtime_id, model_id FROM agent_profiles WHERE id = $3", source_id, name, _SONNET)
+        args = {"use_id": "consult", "profile_id": source_id}
+        await _call("model_uses.set", args)
+        async with pool.acquire() as conn:
+            export = config_transfer.export_chunks(conn, include_projects=False, include_secrets=False)
+            data = json.loads("".join([chunk async for chunk in export]))
+            assert data["model_use_overrides"] == {"consult": name}
+            await _call("model_uses.clear", {"use_id": "consult"})
+            portable = {"format": data["format"], "model_use_overrides": data["model_use_overrides"]}
+            client = await config_transfer.run_import(conn, portable, apply=True, client=True)
+            assert any(change.code == "operator_only" for change in client.changes)
+            assert await model_use_profiles.selected("consult") is None
+            assert await profile_registry.delete_profile(source_id)
+            portable["profiles"] = [entry for entry in data["profiles"] if entry["name"] == name]
+            preview = await config_transfer.run_import(conn, portable, apply=False)
+            assert preview.writes == 2 and await model_use_profiles.selected("consult") is None
+            applied = await config_transfer.run_import(conn, portable, apply=True)
+            imported = await model_use_profiles.selected("consult")
+            assert applied.writes == 2 and imported is not None and imported != source_id
+            assert await conn.fetchval("SELECT name FROM agent_profiles WHERE id = $1", imported) == name
+            await config_transfer.run_import(conn, {"format": data["format"]}, apply=True)
+            assert await model_use_profiles.selected("consult") == imported
+
+    run_db(check, monkeypatch)
+
+
+def test_consult_pin_migration_leaves_an_upgraded_installation_inheriting(monkeypatch) -> None:
+    from looper.db.connection import ensure_schema
+    from looper.db.migrations import model_use_profile_overrides as migration
+
+    async def check(pool) -> None:
+        await _call("model_uses.set", {"use_id": "worker", "profile_id": _SONNET})
+        async with pool.acquire() as conn:
+            await conn.execute("DROP TABLE model_use_profile_overrides")
+            await conn.execute("DELETE FROM schema_migrations WHERE name = $1", migration.name)
+            assert await migration.pending(conn)
+            await ensure_schema(conn)
+            assert not await migration.pending(conn)
+            assert await conn.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+            assert await conn.fetchval("SELECT count(*) FROM schema_migrations WHERE name = $1", migration.name) == 1
+        assert await _role_rows(pool) == [("worker", _SONNET)]
+
+    run_db(check, monkeypatch, migrate=True)
 
 
 def test_an_unknown_use_or_profile_is_refused_with_its_reason(monkeypatch) -> None:
@@ -168,8 +359,8 @@ def test_the_list_answer_reports_whether_the_caller_is_the_operator(monkeypatch)
     run_db(check, monkeypatch)
 
 
-def test_outbound_check_needs_the_operator_and_the_other_uses_do_not(monkeypatch) -> None:
-    assert {use.id for use in REGISTRY if SideEffect.OPERATOR_ONLY in use.side_effects} == {"outbound_check"}
+def test_outbound_check_still_needs_the_operator(monkeypatch) -> None:
+    assert {use.id for use in REGISTRY if SideEffect.OPERATOR_ONLY in use.side_effects} == {"outbound_check", "consult"}
 
     async def check(pool) -> None:
         for name, arguments in (("model_uses.set", {"use_id": "outbound_check", "profile_id": _SONNET}),

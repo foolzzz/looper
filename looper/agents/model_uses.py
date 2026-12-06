@@ -54,12 +54,23 @@ class Requirement(str, Enum):
 
 
 class Follows(str, Enum):
-    """Whose profile a derived use shows. The derived use has no setting of its own."""
+    """Whose profile a use inherits by default."""
 
     MANAGER = "manager"
     PREVIOUS_SESSION = "previous_session"
     SEAT = "seat"
     PLANNER = "planner"
+
+
+class SettingScope(str, Enum):
+    ROLE = "role"
+    USE = "use"
+    FOLLOW = "follow"
+
+
+class EditReason(str, Enum):
+    FOLLOWS_OTHER_USE = "follows_other_use"
+    REQUIRES_PREVIOUS_SESSION_AUTHOR = "requires_previous_session_author"
 
 
 class SideEffect(str, Enum):
@@ -87,6 +98,7 @@ class Incompatibility(str, Enum):
     API_KEY_MISSING = "api_key_missing"
     PRICE_BLOCKS_CAP = "price_blocks_cap"
     RESTRICTED_SESSIONS_UNSUPPORTED = "restricted_sessions_unsupported"
+    CONSULT_FORK_UNSUPPORTED = "consult_fork_unsupported"
 
 
 @dataclass(frozen=True)
@@ -101,6 +113,21 @@ class ModelUse:
     follows: Follows | None = None
     side_effects: frozenset[SideEffect] = frozenset()
     no_default: bool = False
+    independent: bool = False
+
+    @property
+    def setting_scope(self) -> SettingScope:
+        if self.independent:
+            return SettingScope.USE
+        return SettingScope.ROLE if self.follows is None else SettingScope.FOLLOW
+
+    @property
+    def edit_reason(self) -> EditReason | None:
+        if self.follows is Follows.PREVIOUS_SESSION:
+            return EditReason.REQUIRES_PREVIOUS_SESSION_AUTHOR
+        if self.setting_scope is SettingScope.FOLLOW:
+            return EditReason.FOLLOWS_OTHER_USE
+        return None
 
     @property
     def layers(self) -> tuple[Layer, ...]:
@@ -115,15 +142,23 @@ class ModelUse:
 def _use(
     use_id: str, role: AgentType, group: Group, purpose: str, *requires: Requirement,
     follows: Follows | None = None, side_effects: tuple[SideEffect, ...] = (), no_default: bool = False,
+    independent: bool = False,
 ) -> ModelUse:
     return ModelUse(use_id, role, group, purpose, frozenset(requires), follows, frozenset(side_effects),
-                    no_default)
+                    no_default, independent)
 
 
 # The initial entries. Processor purposes share one role layer; they are four rows, not four settings.
 # ``consult`` uses the worker's layer sequence (the same sequence a reviewer has) and shows a profile only
 # when the worker and reviewer global profiles are the same. ``manager.handoff`` shows the manager's global
 # profile, which a session starts from, and says that it follows the previous session.
+CONSULT = _use(
+    "consult", AgentType.WORKER, Group.TASK_EXECUTION,
+    "A read-only question answered as the worker or reviewer seat it follows.",
+    Requirement.READ_ONLY_ENFORCED, follows=Follows.SEAT, side_effects=(SideEffect.OPERATOR_ONLY,),
+    independent=True,
+)
+
 REGISTRY: tuple[ModelUse, ...] = (
     _use("manager", AgentType.MANAGER, Group.CONVERSATION,
          "The resident session that talks with the operator.", Requirement.RESIDENT_SESSION),
@@ -139,9 +174,7 @@ REGISTRY: tuple[ModelUse, ...] = (
          "Runs one step of a task.", side_effects=(SideEffect.RUNNING_STEPS_KEEP_OLD,)),
     _use("reviewer", AgentType.REVIEWER, Group.TASK_EXECUTION,
          "Reviews one step of a task.", side_effects=(SideEffect.RUNNING_STEPS_KEEP_OLD,)),
-    _use("consult", AgentType.WORKER, Group.TASK_EXECUTION,
-         "A read-only question answered as the worker or reviewer seat it follows.",
-         Requirement.READ_ONLY_ENFORCED, follows=Follows.SEAT),
+    CONSULT,
     _use("explorer", AgentType.EXPLORER, Group.TASK_EXECUTION,
          "Reads a project without changing it.",
          Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED),
@@ -372,6 +405,27 @@ def incompatibilities(use: ModelUse, profile: AgentProfile, *,
     return _dedupe((*role_reasons, *_requirement_reasons(profile, use.requires), *disabled, *extra))
 
 
+def consult_fork_supported(profile: AgentProfile) -> bool:
+    from .runtimes import ADAPTERS
+
+    runtime = ADAPTERS.get(profile.runtime.type)
+    return runtime is not None and runtime.can_fork_consult
+
+
+def selection_incompatibilities(use: ModelUse, profile: AgentProfile, *,
+                                present: frozenset[str] | None = None) -> tuple[Incompatibility, ...]:
+    """Check a selectable profile, including the additional requirements of an explicit consult choice."""
+    reasons = incompatibilities(use, profile, present=present)
+    if use is CONSULT:
+        from .agent_settings import profile_problem
+
+        if not consult_fork_supported(profile):
+            reasons = (*reasons, Incompatibility.CONSULT_FORK_UNSUPPORTED)
+        elif not reasons and all(profile_problem(profile, role) for role in counted_roles(use)):
+            reasons = (Incompatibility.BINDING_INVALID,)
+    return reasons
+
+
 def restricted_sessions_possible() -> bool:
     """Whether the default Manager can now run a session outside ``main``.
 
@@ -559,7 +613,7 @@ def _compatible(use: ModelUse, catalog: Sequence[tuple[str, str, AgentProfile | 
         if profile is None:
             reasons = (Incompatibility.BINDING_INVALID,)
         else:
-            reasons = incompatibilities(use, profile, present=present)
+            reasons = selection_incompatibilities(use, profile, present=present)
         rows.append({
             "profile_id": profile_id,
             "name": name,
@@ -612,12 +666,23 @@ def assemble_use(
     use: ModelUse, settings: Mapping[AgentType, AgentSettings],
     catalog: Sequence[tuple[str, str, AgentProfile | None]], overrides: Sequence[StoredOverride],
     *, present: frozenset[str] | None = None, max_turns: Mapping[AgentType, int] | None = None,
+    override_profile_id: str | None = None,
 ) -> dict[str, Any]:
     """One use as ``model_uses.list`` returns it, from settings already loaded.
 
     ``present`` is the set of provider ids that have a stored key. None skips that check.
     """
-    profile, layer, problem = _effective(use, settings, present=present)
+    if override_profile_id is None:
+        profile, layer, problem = _effective(use, settings, present=present)
+    else:
+        selected = next((profile for pid, _, profile in catalog if pid == override_profile_id), None)
+        profile, layer = None, None
+        if selected is None:
+            problem = Incompatibility.BINDING_INVALID.value
+        else:
+            profile = _profile_view(AgentSettings(profile=selected))
+            reasons = selection_incompatibilities(use, selected, present=present)
+            problem = ", ".join(reason.value for reason in reasons) or None
     requires = sorted(item.value for item in use.requires)
     notices: list[dict[str, Any]] = []
     if Requirement.CLAUDE_CODE_SANDBOX in use.requires:
@@ -648,6 +713,10 @@ def assemble_use(
         "layers": [item.value for item in use.layers],
         "requires": requires,
         "follows": None if use.follows is None else use.follows.value,
+        "setting_scope": use.setting_scope.value,
+        "edit_reason": use.edit_reason.value if use.edit_reason is not None else None,
+        "override_profile_id": override_profile_id,
+        "requires_source_binding": use is CONSULT,
         "side_effects": sorted(item.value for item in use.side_effects),
         "no_default": use.no_default,
         "profile": profile,
@@ -719,19 +788,21 @@ async def list_uses() -> dict[str, Any]:
     The settings load is static: ``profile_problem`` only. The list then calls ``api_keys_set`` (presence, not
     the key), ``unrecorded_run_problem`` and ``price_blocks_cap``. It does not start a login check or read a key.
     """
-    from ..db import profile_registry as db
+    from ..db import model_use_profiles, profile_registry as db
 
     loaded: dict[AgentType, AgentSettings] = {}
     for role in dict.fromkeys(use.role for use in REGISTRY):
         loaded[role] = await load_agent_settings(
             role, manager_session=False, manager_id="manager", wait=False, static=True)
+    pins = await model_use_profiles.selections()
     catalog = await _catalog()
     overrides = await _stored_overrides()
     present = await db.api_keys_set()
     max_turns = await _stored_max_turns()
     from . import fallback_policy
 
-    return {"uses": [assemble_use(use, loaded, catalog, overrides, present=present, max_turns=max_turns)
+    return {"uses": [assemble_use(use, loaded, catalog, overrides, present=present, max_turns=max_turns,
+                                  override_profile_id=pins.get(use.id) if use.independent else None)
                      for use in REGISTRY],
             "cross_runtime_fallback": (await fallback_policy.load()).value}
 

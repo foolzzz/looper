@@ -6408,6 +6408,12 @@ through one JSON file. Every export is `format: looper-config/v4`. The registry 
 `models` (settings keyed by provider name, exact model name and protocol), and
 `profiles` (runtime name and a composite `model` reference). Built-ins exist
 everywhere and are not exported. Registry database ids are never portable references.
+When Consult has a pinned Agent Profile, the optional top-level
+`model_use_overrides` maps `consult` to the Profile's portable name.
+Operator imports resolve the name in the destination and validate the candidate.
+The destination can fill in omitted credentials before the first consult.
+An omitted field preserves the destination's current pin. Older readers reject
+the unknown top-level field.
 `settings` carries the system/role layers, role prompts, timeouts and enabled
 flags; `channels`, global `installs` and `catalog` carry their existing content.
 In v4, `managers` carries immutable full ids, definitions, idle timeout,
@@ -10142,10 +10148,14 @@ before.
   outside it (another path or the home directory) is neither prevented nor
   detected. The checkout and fork are removed even when preparing or running
   the consult fails. Claude Code ignores `fork_dir`: it keeps the fork in its
-  own session store, like every Claude Code session, and Looper leaves it
-  there, since Looper never changes anything in Claude Code's own directory.
-  Its answers
-  are posted as the seat (`via` `consult`, `cc_planner`); its final state,
+  own session store, like every Claude Code session.
+  An operator can pin a Profile for Consult through `model_uses.set`.
+  The runtime and provider must match the finished source session. Each launch
+  validates the actual Worker or Reviewer, the fork and read-only support, and
+  the selected binding's pricing. An invalid selection routes the questions to
+  the Planner. Clearing the pin restores the seat's current Profile.
+  Consult answers are posted as the seat (`via` `consult`, `cc_planner`).
+  Its final state,
   answers and unanswered questions' escalations and notices are stored in
   one transaction, with notifications after commit. A refused state change
   stores nothing, so finishing again cannot post the answers twice. If the
@@ -11669,8 +11679,8 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
 | `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. `update_role` for `task_manager` refuses a profile that is not Claude Code at save time with `details.reason` `not_claude_code` and writes nothing. |
 | `/api/v1/model_uses/list` | POST | `model_uses.list`. The result also carries `operator`, true only when the caller holds the operator identity; the `uses` payload is identical for every caller, so a non-operator dashboard can lock its write controls on load instead of waiting for a 403, and an API client still reads the full list. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. While routing or the operator profile makes a platform-tools-only session possible, the Manager row also lists a conditional `PLATFORM_TOOLS` requirement and, for a runtime whose adapter lacks that launch mode, the typed `restricted_sessions_unsupported` problem; the row is unchanged when no restricted session can occur. |
-| `/api/v1/model_uses/set` | POST | `model_uses.set`. Sets the global (role-layer) Agent Profile of one use through `agent_settings.update_role`, the same write Settings → Roles makes. Refusals are typed in `details.reason`: `unknown_use`, `follows_other_use` (manager.background, manager.handoff, consult and gate have no setting of their own), `unknown_profile`, `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer, so a profile has to run all four. `outbound_check` needs the operator. A change that would make confirmed subscriptions stale (processor, and the leads check for extractions that check items) answers `needs_acknowledgement` with `affected_subscriptions` and writes nothing until `acknowledge_invalidation` is true. `task_manager` takes Claude Code profiles only. Runs already started keep the profile they started with. The restricted-session check is advisory, never a refusal: while such sessions are possible and the chosen runtime lacks the platform-tools mode, the response carries a typed `warnings` entry (`reason` `restricted_sessions_unsupported`, with a message and fixes). |
-| `/api/v1/model_uses/clear` | POST | `model_uses.clear`. Removes the use's role-layer choice, with the same refusals, operator requirement and acknowledgement as `model_uses.set`. A use with no built-in profile (`memory_retro`) then shows its `problem` and does not run. |
+| `/api/v1/model_uses/set` | POST | `model_uses.set` pins a Consult Profile or updates the use's role layer through `agent_settings.update_role`. Consult and `outbound_check` require operator identity. Typed refusal reasons include `unknown_use`, `follows_other_use`, `requires_previous_session_author`, `unknown_profile` and `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer. A change that would invalidate confirmed subscriptions answers `needs_acknowledgement` with `affected_subscriptions` and writes only after `acknowledge_invalidation` is true. Runs already started keep their Profile. Manager selections can carry the advisory `restricted_sessions_unsupported` warning with a message and fixes. |
+| `/api/v1/model_uses/clear` | POST | `model_uses.clear` removes a Consult pin or the use's role-layer choice. The operator requirements, refusal reasons and acknowledgement match `model_uses.set`. A cleared Consult follows its seat again. `memory_retro` requires an explicit Profile. |
 | `/api/v1/models/{get,add_many}` | POST | `models.{get,add_many}` |
 | `/api/v1/profiles/{create,update,delete,prompt_preview}` | POST | `profiles.{create,update,delete,prompt_preview}` |
 | `/api/v1/project_knowledge/{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` | POST | `project_knowledge.{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` |

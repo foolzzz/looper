@@ -7,8 +7,9 @@ to the Planner with the reason (``room.FallbackReason``), as in R1a.
 
 - **What it resumes.** The pinned, finished record of the seat's last run (its step's Worker, or Reviewer): its
   session id, its runtime and provider, its system prompt. Claude Code keeps every session itself; Codex, OMP and pi only the
-  sessions of runs in a room (``room.run_session_dir``); Grok in the home its recorded command names. The seat's Agent Profile must still run on that runtime and
-  provider (a session belongs to both, as the Planner's does), else ``runtime_cannot``. A newer record of that run
+  sessions of runs in a room (``room.run_session_dir``); Grok in the home its recorded command names. The consult
+  uses its own pinned Agent Profile if configured, otherwise the seat's. The profile must match the recorded runtime
+  and provider, else ``runtime_cannot``. A newer record of that run
   makes the pin unusable (``no_session``), checked before and again after the session is copied (a seat's run
   writes its session only after its record exists), so a session being written is not consulted.
 - **A fork.** Claude Code ``--resume <id> --fork-session``; Codex and OMP a copy of the run's session directory;
@@ -60,10 +61,12 @@ from .supervisor import RECANCEL_SEC, cancel_tasks
 from . import git_jail, git_safe
 from .llmrec import control as llmrec
 from ..db import llm_records as db_llm_records, projects as db_projects, room as db_room, steps as db_steps
+from ..db import model_use_profiles
 from ..db import tasks as db_tasks
 from . import single_run
-from .agent_settings import Access, AgentType, Launch, load_agent_settings
+from .agent_settings import Access, AgentType, Launch, SettingsError, _check_profile_settings, load_agent_settings
 from .drain import DrainState
+from .model_uses import CONSULT, Incompatibility, consult_fork_supported
 from .runtimes import ReadOnly
 from .runtimes.channel import Fork, RunHandle, RunStartError
 from .room import FallbackReason, Member, MemberKind, RoomService, _line, run_session_dir
@@ -168,7 +171,7 @@ class ConsultService:
         from .project_execution import ProjectExecution
 
         limits = ProjectExecution.from_row(project).room_limits
-        run = await self._last_run(task_id, member)
+        run = await self._last_run(task_id, member.seat, member.kind)
         if run is None:
             return FallbackReason.NO_SESSION
         record = await db_room.latest_run(task_id, run)
@@ -197,15 +200,16 @@ class ConsultService:
             command if isinstance(command, list) else [])
 
     @staticmethod
-    async def _last_run(task_id: str, member: Member) -> str | None:
+    async def _last_run(task_id: str, seat: str, kind: MemberKind) -> str | None:
         """The agent id of the seat's last run: its step's Worker, Reviewer or review role's Reviewer."""
-        step = next((s for s in await db_steps.list_steps(task_id) if (s.get("step_key") or s["id"]) == member.step_key),
+        role, _, step_key = seat.partition("@")
+        step = next((s for s in await db_steps.list_steps(task_id) if (s.get("step_key") or s["id"]) == step_key),
                     None)
         if step is None:
             return None
-        if member.kind is MemberKind.WORK:
+        if kind is MemberKind.WORK:
             return step.get("worker_id")
-        role_stage = member.role != "reviewer"
+        role_stage = role != "reviewer"
         if (step.get("review_stage") == "role") != role_stage and step.get("review_stage") is not None:
             return None  # its Reviewer now is the other review's
         return step.get("reviewer_id")
@@ -326,20 +330,38 @@ class ConsultService:
         metadata = (record or {}).get("metadata") or {}
         if record is None or not record.get("session_id") or record["status"] == "running":
             raise _Failed(FallbackReason.NO_SESSION, "its last run kept no finished session")
-        await self._ensure_current(task_id, row, record, "its seat started another run meanwhile")
-        # The seat's profile now, which must still run where the session is: its runtime and its provider.
+        override = await model_use_profiles.selected(CONSULT.id)
+        check_seat = (seat_name, kind) if override is not None else None
+        await self._ensure_current(task_id, row, record, "its seat started another run meanwhile", seat=check_seat)
+        # Resolve the actual seat's settings and pin only the Profile when a consult choice exists.
         role_key = step.get("role_key") if kind is MemberKind.WORK else (
             step.get("review_role_key") if seat_name.split("@", 1)[0] != "reviewer" else None)
         version = step.get("role_version") if kind is MemberKind.WORK else step.get("review_role_version")
-        settings = await load_agent_settings(agent, task.get("project_id"), task_id, step_id=step["id"],
-                                             task_role=(role_key, int(version)) if role_key and version else None)
+        pin = {"profile_id": override, "static": True} if override is not None else {}
+        try:
+            settings = await load_agent_settings(
+                agent, task.get("project_id"), task_id, step_id=step["id"],
+                task_role=(role_key, int(version)) if role_key and version else None, **pin)
+        except SettingsError as exc:
+            if override is None:
+                raise
+            raise _Failed(FallbackReason.RUNTIME_CANNOT, f"consult Profile {override!r}: {exc}") from None
+        if override is not None and settings.error:
+            raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.error)
         if settings.profile_error:
             raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.profile_error)
         before = metadata.get("profile") or {}
         if (settings.profile.runtime.type, settings.profile.provider.id) != (
                 (before.get("runtime") or {}).get("type"), (before.get("provider") or {}).get("id")):
-            raise _Failed(FallbackReason.RUNTIME_CANNOT, "the seat's Agent Profile now runs on another runtime or "
+            choice = "the consult override" if override is not None else "the seat's Agent Profile"
+            raise _Failed(FallbackReason.RUNTIME_CANNOT, f"{choice} now runs on another runtime or "
                                                          "provider than its session")
+        if override is not None:
+            if not consult_fork_supported(settings.profile):
+                raise _Failed(FallbackReason.RUNTIME_CANNOT, Incompatibility.CONSULT_FORK_UNSUPPORTED.value)
+            settings = await _check_profile_settings(settings, agent)
+            if settings.profile_error:
+                raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.profile_error)
         budget = min(limits.consult_budget_usd, settings.max_budget_usd or limits.consult_budget_usd)
         launch = Launch(replace(settings, max_budget_usd=budget), role=agent, access=Access.CONSULT)
         launch = await llmrec.attach(launch, agent_id=run_id, task_id=task_id)
@@ -350,6 +372,8 @@ class ConsultService:
                                                          "room_consult_budget_usd cannot hold")
         runtime = launch.runtime
         if launch.read_only_mode is ReadOnly.CHECK:
+            if override is not None:
+                raise _Failed(FallbackReason.RUNTIME_CANNOT, Incompatibility.READ_ONLY_NOT_ENFORCED.value)
             raise _Failed(FallbackReason.RUNTIME_CANNOT, "its runtime, as probed, cannot be kept read-only "
                                                          "(OMP before 18.4.3 has no verified --tools)")
         # Where it runs: where the step ran, its runtime keeping it from writing; else a throwaway checkout.
@@ -407,7 +431,8 @@ class ConsultService:
                 raise _Failed(FallbackReason.RUNTIME_CANNOT, str(exc)) from None
             # A run of the seat writes its session only after its record exists, so a record that is still missing
             # now means the copy above (Codex, OMP, Grok) is of a finished session.
-            await self._ensure_current(task_id, row, record, "its seat started another run while its session was copied")
+            await self._ensure_current(task_id, row, record, "its seat started another run while its session was copied",
+                                       seat=check_seat)
             asked = ", ".join(f"#{m['id']}" for m in questions)
             await self._note(task_id, run_id, f"Consulting {seat_name} for question(s) {asked} (read only: {read_only})")
             from . import admission
@@ -464,10 +489,12 @@ class ConsultService:
         finally:
             await asyncio.to_thread(_cleanup, snapshot, fork_dir)
 
-    @staticmethod
-    async def _ensure_current(task_id: str, row: Mapping[str, Any], record: Mapping[str, Any], why: str) -> None:
+    async def _ensure_current(self, task_id: str, row: Mapping[str, Any], record: Mapping[str, Any], why: str,
+                              *, seat: tuple[str, MemberKind] | None = None) -> None:
         """Raise ``no_session`` when the seat's run has a newer record than the pinned ``record``: its session is
         being written."""
+        if seat is not None and await self._last_run(task_id, *seat) != row["source_run"]:
+            raise _Failed(FallbackReason.NO_SESSION, why)
         latest = await db_room.latest_run(task_id, row["source_run"])
         if latest is not None and latest["id"] > record["id"]:
             raise _Failed(FallbackReason.NO_SESSION, why)

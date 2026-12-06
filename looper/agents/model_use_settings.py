@@ -1,13 +1,4 @@
-"""Write the global Agent Profile of a model use: ``model_uses.set`` and ``model_uses.clear``.
-
-The write is ``agent_settings.update_role`` on the use's role layer, the same call Settings → Roles makes, so
-there is one write path and one place that checks the profile exists and can run the role. This module adds what
-a use point knows beyond the role: whether the use can be set at all (a derived use follows another one), the
-typed reasons a profile cannot run it, and what the change does to confirmed subscriptions.
-
-Processor's four uses share one role layer. Setting or clearing any of them changes that layer, so a profile has
-to run all four.
-"""
+"""Write per-use pins or shared role-layer choices through model_uses.set and model_uses.clear."""
 
 from __future__ import annotations
 
@@ -16,10 +7,14 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from asyncpg import ForeignKeyViolationError
+
+from ..db import model_use_profiles
 from . import agent_settings, processor_provider_notice
 from .agent_settings import EMPTY_LAYER, AgentType, Layer, index_layers, resolve
 from .model_uses import (
-    REGISTRY, Incompatibility, ModelUse, SideEffect, _parse_profile, incompatibilities, list_uses,
+    REGISTRY, EditReason, Incompatibility, ModelUse, SettingScope, SideEffect, _parse_profile, list_uses,
+    selection_incompatibilities,
 )
 from .ops import ErrorCode, OpError
 
@@ -44,17 +39,24 @@ def _settable(use_id: str) -> ModelUse:
     if use is None:
         raise OpError(ErrorCode.NOT_FOUND, f"no model use {use_id!r}; model_uses.list names them",
                       details={"reason": "unknown_use"})
-    if use.follows is not None:
+    if (reason := use.edit_reason) is not None:
+        message = (f"{use.id} follows {use.follows.value}"
+                   if reason is EditReason.FOLLOWS_OTHER_USE
+                   else "The previous Manager session holds the history and must author its handoff")
         raise OpError(
-            ErrorCode.INVALID,
-            f"{use.id} has no setting of its own: it follows {use.follows.value}",
-            details={"reason": "follows_other_use"})
+            ErrorCode.INVALID, message, details={"reason": reason.value})
     return use
+
+
+def require_operator(use_id: str, *, operator: bool) -> None:
+    if operator_only(use_id) and not operator:
+        raise OpError(ErrorCode.FORBIDDEN, f"{use_id} settings require operator identity",
+                      details={"reason": "operator_only"})
 
 
 def _role_uses(use: ModelUse) -> tuple[ModelUse, ...]:
     """The settable uses that share ``use``'s role layer (a processor's four purposes)."""
-    return tuple(item for item in REGISTRY if item.role is use.role and item.follows is None)
+    return tuple(item for item in REGISTRY if item.role is use.role and item.setting_scope is SettingScope.ROLE)
 
 
 async def _role_profile_id(role: AgentType) -> str | None:
@@ -78,8 +80,9 @@ async def _check_compatible(use: ModelUse, profile_id: str) -> Any:
                       details={"reason": "incompatible_profile", "reasons": [Incompatibility.BINDING_INVALID.value]})
     present = await db.api_keys_set()
     reasons: dict[Incompatibility, None] = {}
-    for item in _role_uses(use):
-        for reason in incompatibilities(item, profile, present=present):
+    candidates = (use,) if use.independent else _role_uses(use)
+    for item in candidates:
+        for reason in selection_incompatibilities(item, profile, present=present):
             reasons[reason] = None
     if reasons:
         codes = [reason.value for reason in reasons]
@@ -133,6 +136,17 @@ async def _result(use: ModelUse, status: str, count: int, notices: Mapping[str, 
 
 async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal: str,
                  operator: bool) -> dict[str, Any]:
+    if use.independent:
+        if new is None:
+            await model_use_profiles.clear_profile(use.id)
+        else:
+            try:
+                await model_use_profiles.set_profile(use.id, new.id)
+            except ForeignKeyViolationError:
+                raise OpError(ErrorCode.NOT_FOUND, f"Agent Profile {new.id!r} no longer exists",
+                              details={"reason": "unknown_profile"}) from None
+        logger.info("model use %s: profile pin %s, by %s", use.id, new.id if new is not None else None, principal)
+        return await _result(use, APPLIED, 0)
     count = 0
     if SideEffect.INVALIDATES_SUBSCRIPTIONS in use.side_effects:
         count = await affected_subscriptions(use.role, new)
@@ -164,11 +178,13 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
 
 async def set_use(use_id: str, profile_id: str, *, acknowledge: bool = False, principal: str = "operator",
                   operator: bool = False) -> dict[str, Any]:
-    """Choose the global profile of ``use_id``; refuse a use that follows another and a profile that cannot run it.
+    """Choose the global Profile of an editable use after checking compatibility.
 
     ``operator`` says the operator is choosing: only then may the task Manager's use move to a runtime without a
     shell sandbox (``agent_settings.update_role`` decides)."""
     use = _settable(use_id)
+    if use.independent:
+        require_operator(use_id, operator=operator)
     if use.role is AgentType.TASK_MANAGER and not operator:
         # A non-operator's choice of a runtime without a shell sandbox is forbidden whatever else is wrong with it.
         try:
@@ -181,6 +197,8 @@ async def set_use(use_id: str, profile_id: str, *, acknowledge: bool = False, pr
 
 async def clear_use(use_id: str, *, acknowledge: bool = False, principal: str = "operator",
                     operator: bool = False) -> dict[str, Any]:
-    """Remove the role layer's choice for ``use_id``: it inherits again, or falls back to its built-in profile."""
+    """Remove the per-use pin or role layer choice so the use inherits again."""
     use = _settable(use_id)
+    if use.independent:
+        require_operator(use_id, operator=operator)
     return await _write(use, None, acknowledge=acknowledge, principal=principal, operator=operator)

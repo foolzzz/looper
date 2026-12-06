@@ -153,6 +153,7 @@ class CodexRuntime(RuntimeAdapter):
     isolation_id = HOME_LAYOUT_ID
     # A read-only run (a Planner's, a consult) has Codex's read-only sandbox, where a write fails (``launch_args``).
     read_only = ReadOnly.SANDBOX
+    can_fork_consult = True
     # Set by the binding and the run's home: a provider's own variables cannot set them.
     provider_env_owned: ClassVar[frozenset[str]] = frozenset({KEY_ENV, CODEX.env})
 
