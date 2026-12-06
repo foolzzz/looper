@@ -953,7 +953,7 @@ def render_bwrap(rules: _Rules) -> tuple[str, ...]:
         raise ConfinementError(rules.reason, rules.detail)
     if LINUX_STRATEGY is not LinuxStrategy.BWRAP_FILESYSTEM:
         raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, "linux confinement strategy is not bubblewrap")
-    args = ["--dev-bind", "/", "/"]
+    args = ["--dev-bind", "/", "/", "--tmpfs", rules.runtime_root]
     for path in rules.write_allows:
         if os.path.exists(path):
             args.extend(["--bind", path, path])
