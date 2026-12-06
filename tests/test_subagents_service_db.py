@@ -65,6 +65,30 @@ def test_runtimes_without_read_only_refuse_new_and_queued_explorer_runs(
     run_db(check, monkeypatch)
 
 
+def test_dsh_runner_refuses_explorer_before_starting(tmp_path, monkeypatch):
+    from looper.agents.runtimes import ADAPTERS
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from tests.runtime_model_helpers import dsh_explorer_profile
+
+    async def check(pool):
+        service, parent = await setup(pool, tmp_path, monkeypatch)
+        load = subagents.load_agent_settings
+        load.return_value = replace(load.return_value, profile=dsh_explorer_profile())
+        queued = await service.admit(parent, brief(), key="queued-before-runner-mode")
+        monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
+        run_child = AsyncMock(side_effect=AssertionError("unsupported Explorer must not start"))
+        monkeypatch.setattr(subagents.spawn, "run_child", run_child)
+        with pytest.raises(subagents.Refused) as caught:
+            await service.admit(parent, brief(), key="new")
+        assert caught.value.reason.value == "runtime_lacks_cli_command"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns") == 1
+        result = await service.run(queued["id"])
+        assert result["state"] == "failed" and "runtime_lacks_cli_command" in result["detail"]
+        assert result["child_record_id"] is None
+        run_child.assert_not_awaited()
+    run_db(check, monkeypatch)
+
+
 def test_same_key_and_different_keys_reserve_without_overselling(tmp_path, monkeypatch):
     async def check(pool):
         service, parent = await setup(pool, tmp_path, monkeypatch, subagent_task_budget_usd=.5)
