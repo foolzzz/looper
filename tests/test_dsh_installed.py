@@ -29,6 +29,7 @@ from looper.agents.runtimes import dsh
 from tests.dsh_installed_stand_in import (
     FetchMessages, MessagesServer, NETWORK_GUARD, enabled_ids, mcp_command, read_records, tool,
 )
+from tests.launch_test_support import launch_use_id
 
 
 pytestmark = [pytest.mark.installed, pytest.mark.skipif(os.environ.get("LOOPER_TEST_INSTALLED_DSH") != "1",
@@ -85,7 +86,7 @@ def _launch(tmp_path, installation, server, *, role="worker", gate=None, mode="r
     profile = resolved_profile("offline", "Offline", RuntimeSpec("offline", "DSH", "dsh", executable,
                            runtime.capabilities), provider, "deepseek-flash", "high")
     launch = Launch(AgentSettings(profile=profile), AgentLibrary(mcp_config=str(source), role=role),
-                    role=AgentType(role))
+                    role=AgentType(role), use_id=launch_use_id(AgentType(role)))
     prompt = tmp_path / ".local" / "prompts" / "system.md"
     prompt.parent.mkdir(parents=True, exist_ok=True)
     prompt.write_text(LITERAL)
@@ -453,7 +454,7 @@ def _tool_less_launch(tmp_path, installation, server, *, budget=None):
     profile = resolved_profile("offline", "Offline", RuntimeSpec("offline", "DSH", "dsh", executable,
                                runtime.capabilities), provider, "deepseek-flash", "high")
     launch = Launch(AgentSettings(profile=profile, max_budget_usd=budget), AgentLibrary(),
-                    role=AgentType.ADVISOR, access=Access.ADVISOR)
+                    role=AgentType.ADVISOR, access=Access.ADVISOR, use_id="advisor")
     assert launch.no_tools
     cwd = tmp_path / "private-cwd"
     cwd.mkdir(mode=0o700)

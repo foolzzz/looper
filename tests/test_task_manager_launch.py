@@ -18,10 +18,11 @@ from looper.agents.agent_settings import Access, AgentSettings, Launch
 from looper.agents.outbound_hook import ToolHook
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.runtimes import CLAUDE_CODE
+from tests.launch_test_support import launch_use_id
 
 
 def launch(**fields):
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 
 def test_operator_command_golden(tmp_path):

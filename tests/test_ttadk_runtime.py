@@ -62,7 +62,7 @@ def _launch(launcher: Launcher = Launcher.TTADK, executable: str = "ttadk") -> L
                           CODEX.capabilities, launcher=launcher, version="ttadk 1.2 / codex-cli 0.161.0")
     profile = ResolvedAgentProfile("agent-login", "codex/login", runtime, model.id,
         resolved_model=ResolvedModel(model, provider, Endpoint(provider.id, model.protocol, "")))
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 @pytest.fixture(autouse=True)

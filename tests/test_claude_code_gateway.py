@@ -28,7 +28,7 @@ def translated_launch():
     profile = resolved_profile('test-agent', 'Test agent', RuntimeSpec('test-runtime', 'Claude Code', 'claude-code'),
                                provider, 'chat-main')
     return Launch(AgentSettings(profile=profile, env=((API_KEY, 'settings-key'),
-        ('CLAUDE_CODE_ATTRIBUTION_HEADER', '1'), ('CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS', '0'))))
+        ('CLAUDE_CODE_ATTRIBUTION_HEADER', '1'), ('CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS', '0'))), use_id="task_manager")
 
 
 def test_translated_environment_enforces_gateway_and_preserves_model_binding(translated_launch, monkeypatch):
@@ -217,7 +217,7 @@ def test_direct_environment_is_byte_stable(official, monkeypatch, tmp_path):
         base_url='' if official else 'https://messages.example.invalid', catalog=(CatalogModel('haiku'),))
     profile = resolved_profile('test-agent', 'Test agent', RuntimeSpec('rt', 'Claude Code', 'claude-code'),
                                provider, 'haiku', agent_teams=False)
-    launch = Launch(AgentSettings(profile=profile, env=(('CUSTOM_SETTING', 'kept'),)))
+    launch = Launch(AgentSettings(profile=profile, env=(('CUSTOM_SETTING', 'kept'),)), use_id="task_manager")
     # The one variable every agent process carries: the run's marker (`looper ledger` refuses to write under it).
     expected = {'PATH': '/synthetic/bin', 'ENABLE_TOOL_SEARCH': 'false', 'CUSTOM_SETTING': 'kept',
                 'LOOPER_AGENT_RUN': 'agent'}
@@ -235,11 +235,11 @@ def test_direct_environment_is_byte_stable(official, monkeypatch, tmp_path):
 
 def test_default_legacy_launch_keeps_its_direct_environment(monkeypatch):
     monkeypatch.setattr(child_env, 'inherited', lambda: {'PATH': '/synthetic/bin', 'CUSTOM_ENV': 'preserved'})
-    default = Launch()
+    default = Launch(use_id="task_manager")
     assert 'llmrec' not in default.record()
     profile = replace(default.profile, provider=replace(default.profile.provider,
         catalog=(CatalogModel(default.model),)), agent_teams=True)
-    launch = Launch(AgentSettings(profile=profile))
+    launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
     assert launch.environment() == {'PATH': '/synthetic/bin', 'CUSTOM_ENV': 'preserved',
                                     'CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS': '1', 'LOOPER_AGENT_RUN': 'agent'}
     assert 'llmrec' not in launch.record()

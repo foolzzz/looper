@@ -20,6 +20,7 @@ import pytest
 from looper.agents.agent_settings import Access
 from looper.agents.consult import CONSULT_CONTRACT, ConsultService, consult_answers, consult_prompt
 from looper.agents.system_prompt import REVIEW_CONTRACT, WORK_CONTRACT
+from tests.launch_test_support import launch_use_id
 
 
 @pytest.fixture(autouse=True)
@@ -157,7 +158,7 @@ def _pi_launch(**kwargs: Any) -> Any:
             protocols=frozenset({ApiProtocol.OPENAI_RESPONSES}), base_url="https://pi.example.invalid/v1",
             catalog=(CatalogModel("selected", input_usd_per_mtok=1, output_usd_per_mtok=2,
                                   cache_read_usd_per_mtok=0, cache_write_usd_per_mtok=0),)), "selected")
-    return Launch(AgentSettings(profile=profile), **kwargs)
+    return Launch(AgentSettings(profile=profile), **kwargs, use_id=launch_use_id(kwargs.get("role")))
 
 
 @pytest.mark.parametrize(("cost", "compact_fixture"), [
@@ -172,7 +173,7 @@ def test_claude_consult_budget_checks_own_recorded_cost(
     from looper.agents.profile_registry import builtin_resolved_profile
     from looper.agents.room import FallbackReason, MemberKind
 
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.WORKER, access=Access.CONSULT)
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.WORKER, access=Access.CONSULT, use_id="consult")
     room = SimpleNamespace(finish_consult=AsyncMock())
     service = ConsultService(room=room, worker_pool=None, runtime_root=tmp_path)
     record = {"id": 1, "status": "completed", "session_id": "source-session",

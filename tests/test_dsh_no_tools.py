@@ -30,6 +30,7 @@ from tests.dsh_installed_stand_in import enabled_ids
 from looper.agents.profile_registry import RuntimeSpec
 from tests.runtime_model_helpers import resolved_profile
 from tests.test_dsh_runtime import PROVIDER, _node, _run_launch
+from tests.launch_test_support import launch_use_id
 
 LOOPER_TEXT = 'Looper literal {{unknown}} / {{ secrets }} 中文 ${value}'
 ROLES = [pytest.param(role, None if role is AgentType.PROCESSOR else Access.ADVISOR, id=role.value)
@@ -61,7 +62,7 @@ def _tool_less(tmp_path: Path, role: AgentType, access: Access | None, *, bridge
                budget: float | None = None) -> Launch:
     base = _run_launch(tmp_path, budget=budget)
     library = replace(base.library, role=role.value) if bridge else EMPTY_LIBRARY
-    launch = Launch(base.settings, library, role=role, access=access)
+    launch = Launch(base.settings, library, role=role, access=access, use_id=launch_use_id(role))
     assert launch.no_tools
     return launch
 
@@ -109,7 +110,7 @@ def test_g1_patch_disables_every_tool_surface_for_every_tool_less_role(tmp_path,
 
 def test_g1_a_launch_that_only_lacks_an_mcp_bridge_still_gets_the_full_configuration(tmp_path):
     """The processor has no access level; removing only the bridge requirement must not yield tools."""
-    launch = Launch(_run_launch(tmp_path).settings, EMPTY_LIBRARY, role=AgentType.PROCESSOR)
+    launch = Launch(_run_launch(tmp_path).settings, EMPTY_LIBRARY, role=AgentType.PROCESSOR, use_id="processor.subscription")
     command = _command(tmp_path, launch)
     assert {*dsh.NO_TOOLS_DISABLED, *dsh.NO_TOOLS_EPHEMERAL} <= _disabled(_rows(command))
 
@@ -327,14 +328,14 @@ def test_runner_delegation_is_only_for_a_tool_less_launch(tmp_path):
     worker = _run_launch(tmp_path)
     with pytest.raises(RuntimeUnsupported, match="runner hosts"):
         _command(tmp_path, worker, runtime=_runner())
-    tool_less_worker = Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER, access=Access.ADVISOR)
+    tool_less_worker = Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER, access=Access.ADVISOR, use_id="worker")
     assert tool_less_worker.no_tools
     # A role the runner would host with tools never takes the hosted path when the launch is tool-less.
     with pytest.raises(RuntimeUnsupported):
         _runner().hosted_run(_installation(tmp_path), cwd=tmp_path, prompt_file=_prompt(tmp_path),
                              launch=tool_less_worker, max_turns=1, timeout_s=1, session_dir=None, tools=None,
                              limits=None)
-    planner = Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.PLANNER, access=Access.ADVISOR)
+    planner = Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.PLANNER, access=Access.ADVISOR, use_id="planner")
     with pytest.raises(RuntimeUnsupported):
         _runner().resident_command(_installation(tmp_path), cwd=tmp_path, prompt_file=_prompt(tmp_path),
                                    launch=planner)
@@ -393,7 +394,7 @@ def test_g6_a_provider_variable_that_selects_the_program_is_refused(tmp_path):
     profile = resolved_profile("dsh-test", "DSH test", RuntimeSpec("dsh-test", "DSH", "dsh", "",
                                base.runtime.capabilities), provider, "deepseek-flash", "high")
     launch = Launch(replace(base.settings, profile=profile), EMPTY_LIBRARY, role=AgentType.ADVISOR,
-                    access=Access.ADVISOR)
+                    access=Access.ADVISOR, use_id="advisor")
     assert dict(launch.profile.provider.env) == {"PATH": str(tmp_path)}
     with pytest.raises(RuntimeUnsupported, match="PATH"):
         _command(tmp_path, launch)
@@ -425,7 +426,7 @@ def test_g6_the_packages_the_configuration_relies_on_must_be_the_pinned_version(
 @pytest.mark.parametrize("role", [role for role in NO_HARNESS_ROLES if role is not AgentType.PROCESSOR])
 def test_g6_a_tool_less_role_never_gets_a_tool_bearing_launch(tmp_path, role):
     base = _run_launch(tmp_path)
-    launch = Launch(base.settings, base.library, role=role, access=Access.FULL)
+    launch = Launch(base.settings, base.library, role=role, access=Access.FULL, use_id=launch_use_id(role))
     assert not launch.no_tools
     with pytest.raises(RuntimeUnsupported, match=role.value):
         dsh.DshRuntime().run_command(_installation(tmp_path), cwd=tmp_path, prompt_file=_prompt(tmp_path),
@@ -585,8 +586,8 @@ def golden_actual(tmp_path: Path, name: str) -> dict[str, str]:
     worker = _run_launch(base)
     launch = {
         "worker": worker,
-        "worker_without_bridge": Launch(worker.settings, AgentLibrary(role="worker"), role=AgentType.WORKER),
-        "consult": Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER, access=Access.CONSULT),
+        "worker_without_bridge": Launch(worker.settings, AgentLibrary(role="worker"), role=AgentType.WORKER, use_id="worker"),
+        "consult": Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER, access=Access.CONSULT, use_id="consult"),
     }[name]
 
     def normal(text: str) -> str:
