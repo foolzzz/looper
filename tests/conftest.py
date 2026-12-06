@@ -696,6 +696,8 @@ _AGENT_DB_READS = (
     ("user_gates", "open_gates", []),
     ("user_gates", "find_reference", None),
     ("role_templates", "list_templates", []),
+    ("model_use_profiles", "selected", None),
+    ("model_use_profiles", "selections", {}),
 )
 
 # Columns the wait loop writes. A Planner save leaves them as they are.

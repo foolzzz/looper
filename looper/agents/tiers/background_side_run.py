@@ -24,11 +24,12 @@ from ..llmrec import control as llmrec
 from ..agent_settings import EMPTY_LIBRARY, Access, AgentSettings, AgentType, Launch
 from ..claude_cli import ClaudeRunRecorder, TurnBlocked
 from ..message import MessageEnvelope
-from ..model_use_override import SideRunNoTools
+from ..model_use_override import OverrideUnavailable, SideRunNoTools
+from ..model_uses import Incompatibility
 from ..ops import TurnOrigin
 from ..turn_request_cap import load_request_cap
 from ..run_usage import Usage
-from ..runtimes import InProcessTools
+from ..runtimes import InProcessTools, ReadOnly
 from ..runtimes.cancel import TurnCancelled
 from ..system_prompt import build_system_prompt
 from .manager_session import MAIN_SESSION, ManagerSession
@@ -241,6 +242,15 @@ async def run_turn(
         context_block = await token.step("side_run_context", _build_context(agent, session, target))
         side_prompt = f"{context_block}\n\n{text}" if context_block else text
         launch = Launch(override_settings, EMPTY_LIBRARY, role=AgentType.MANAGER, access=Access.READ_ONLY)
+        if launch.read_only_mode is ReadOnly.CHECK:
+            state["override_error"] = Incompatibility.READ_ONLY_NOT_ENFORCED.value
+            raise OverrideUnavailable(
+                "manager.background",
+                launch.profile.id,
+                f"Agent Profile {launch.profile.name!r} cannot enforce read-only for manager.background",
+                reason=Incompatibility.READ_ONLY_NOT_ENFORCED.value,
+                reasons=(Incompatibility.READ_ONLY_NOT_ENFORCED.value,),
+            )
         launch = await token.step("llmrec_attach", llmrec.attach(
             launch, agent_id=agent.agent_id, task_id=None, reuse=True, cwd=agent._session_work_dir()))
         system_prompt = build_system_prompt(

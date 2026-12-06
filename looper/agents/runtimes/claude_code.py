@@ -205,6 +205,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
                                     *BACKGROUND_MODEL_VARS})
     # A read-only run refuses what would change files and reports each refusal (claude_cli.read_only_args).
     read_only = ReadOnly.PERMISSIONS
+    can_fork_consult = True
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         if event.get("type") == "system" and event.get("subtype") == "init":

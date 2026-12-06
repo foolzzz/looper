@@ -1,7 +1,7 @@
 """Paired baseline-vs-treatment eval comparing side-run gate and background Manager turns against main-session turns.
 
 Both arms run a fresh disposable PostgreSQL database and an isolated ``looper serve`` on identical inputs:
-- ``baseline``: no ``model_use_overrides`` row (gate runs in the main Planner session; completion runs in the main
+- ``baseline``: no ``model_use_profile_overrides`` row (gate runs in the main Planner session; completion runs in the main
   Manager session).
 - ``treatment``: ``model_uses.set`` pins ``gate`` or ``manager.background`` to a dedicated Agent Profile on the same
   model, exercising the independent read-only side run, bounded context summary, and provenance-tagged next-turn

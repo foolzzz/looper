@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the web fixture pinning the model-uses registry's switchable set.
+"""Regenerate the web fixture pinning the model-uses registry.
 
 The dashboard structural test (web/src/components/model-uses.test.tsx) renders one editor per
 follows-free use from the generated snapshot. A registry change fails tests/test_model_uses.py until
@@ -33,10 +33,11 @@ def render_fixture() -> str:
     lines.append(
         '  readonly follows: "manager" | "previous_session" | "seat" | "planner" | null;'
     )
+    lines.append('  readonly setting_scope: "role" | "use" | "follow";')
     lines.append("}")
     lines.append("")
     lines.append(
-        "/** The registry's id/role/group/follows rows in registry order; the structural test pins editor coverage to this. */"
+        "/** The registry rows in registry order. The structural test pins editor coverage to this. */"
     )
     lines.append(
         "export const MODEL_USE_REGISTRY: readonly ModelUseRegistryEntry[] = ["
@@ -44,7 +45,8 @@ def render_fixture() -> str:
     for use in REGISTRY:
         follows = "null" if use.follows is None else f'"{use.follows.value}"'
         lines.append(
-            f'  {{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", follows: {follows} }},'
+            f'  {{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", '
+            f'follows: {follows}, setting_scope: "{use.setting_scope.value}" }},'
         )
     lines.append("];")
     lines.append("")

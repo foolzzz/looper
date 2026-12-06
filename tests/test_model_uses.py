@@ -15,9 +15,9 @@ from looper.agents.model_uses import (
     Group,
     Incompatibility,
     Requirement,
+    SettingScope,
     SideEffect,
     StoredOverride,
-    WriteScope,
     assemble_use,
     chain_layers,
     counted_roles,
@@ -51,7 +51,7 @@ _BUILTIN = {
 _NO_TOOLS = frozenset({Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED})
 _REQUIRES = {
     "manager": frozenset({Requirement.RESIDENT_SESSION}),
-    "manager.background": frozenset({Requirement.RESIDENT_SESSION}),
+    "manager.background": frozenset({Requirement.RESIDENT_SESSION, Requirement.READ_ONLY_ENFORCED}),
     "manager.handoff": frozenset({Requirement.RESIDENT_SESSION}),
     "planner": frozenset({Requirement.RESIDENT_SESSION}),
     "worker": frozenset(), "reviewer": frozenset(),
@@ -62,7 +62,7 @@ _REQUIRES = {
     "processor.intent_recognition": _NO_TOOLS, "processor.leads_backfill": _NO_TOOLS,
     "leads_check": _NO_TOOLS, "advisor": _NO_TOOLS, "advice_check": _NO_TOOLS,
     "outbound_check": _NO_TOOLS, "memory_draft": _NO_TOOLS, "memory_retro": _NO_TOOLS,
-    "gate": frozenset({Requirement.RESIDENT_SESSION}),
+    "gate": frozenset({Requirement.RESIDENT_SESSION, Requirement.READ_ONLY_ENFORCED}),
 }
 _GROUPS = {
     "manager": Group.CONVERSATION, "manager.background": Group.CONVERSATION,
@@ -84,6 +84,7 @@ _FOLLOWS = {
 }
 _SIDE_EFFECTS = {
     "manager.background": frozenset({SideEffect.OPERATOR_ONLY}),
+    "consult": frozenset({SideEffect.OPERATOR_ONLY}),
     "gate": frozenset({SideEffect.OPERATOR_ONLY}),
     "worker": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
     "reviewer": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
@@ -548,6 +549,7 @@ def test_coco_consult_and_a_turned_off_role_are_listed_as_not_evaluated() -> Non
         ((profile.id, profile.name, profile),), ())
     assert "consulted" not in (view["problem"] or "")
     assert "runnable" not in view
+    assert "consult_fork_unsupported" in view["compatible_profiles"][0]["reasons"]
 
 
 def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_present() -> None:
@@ -707,7 +709,6 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
 
     from looper.agents import agent_settings, model_use_settings, model_uses
     from looper.agents.ops import ErrorCode, OpError
-    from looper.db import model_use_overrides as db_overrides
 
     stub_profile = SimpleNamespace(id="stub-profile", runtime=SimpleNamespace(type="claude-code"))
     monkeypatch.setattr(model_use_settings, "_check_compatible", AsyncMock(return_value=stub_profile))
@@ -716,39 +717,24 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
     monkeypatch.setattr(model_uses, "manager_restricted_session_warning", AsyncMock(return_value=None))
 
     saved: list[tuple[str, dict]] = []
-    saved_overrides: dict[str, str] = {}
 
     async def fake_update_role(role, data, **kwargs):
         saved.append((role, data))
         return {}
 
-    async def fake_get_override(use_id, **kwargs):
-        return saved_overrides.get(use_id)
-
-    async def fake_set_override(use_id, profile_id, **kwargs):
-        saved_overrides[use_id] = profile_id
-
-    async def fake_clear_override(use_id, **kwargs):
-        return saved_overrides.pop(use_id, None) is not None
-
     monkeypatch.setattr(agent_settings, "update_role", fake_update_role)
-    monkeypatch.setattr(db_overrides, "get_override", fake_get_override)
-    monkeypatch.setattr(db_overrides, "set_override", fake_set_override)
-    monkeypatch.setattr(db_overrides, "clear_override", fake_clear_override)
 
     async def fake_list_uses():
         return {"uses": [
-            {"id": use.id,
-             "layer": "use_override" if use.write_scope is WriteScope.USE_OVERRIDE else "role",
-             "profile": {"profile_id": "stub-profile"}}
-            for use in REGISTRY if use.editable]}
+            {"id": use.id, "layer": "role", "profile": {"profile_id": "stub-profile"}}
+            for use in REGISTRY if use.follows is None]}
 
     monkeypatch.setattr(model_use_settings, "list_uses", AsyncMock(side_effect=fake_list_uses))
 
     async def check() -> None:
-        role_uses = [use for use in REGISTRY if use.write_scope is WriteScope.ROLE_LAYER]
-        assert len(role_uses) == 16
-        for use in role_uses:
+        switchable = [use for use in REGISTRY if use.follows is None]
+        assert len(switchable) == 16
+        for use in switchable:
             saved.clear()
             # The operator path: a non-operator's task Manager choice runs a profile-table precheck this stub store
             # cannot serve; its typed refusal has its own case below.
@@ -759,18 +745,6 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
             cleared = await model_use_settings.clear_use(use.id)
             assert cleared["status"] == "applied" and cleared["use"]["id"] == use.id
             assert saved[-1] == (use.role.value, {"profile_id": None})
-
-        override_uses = [use for use in REGISTRY if use.write_scope is WriteScope.USE_OVERRIDE]
-        assert {use.id for use in override_uses} == {"manager.background", "gate"}
-        for use in override_uses:
-            saved.clear()
-            saved_overrides.clear()
-            chosen = await model_use_settings.set_use(use.id, "stub-profile", operator=True)
-            assert chosen["status"] == "applied" and chosen["affected_subscriptions"] == 0
-            assert chosen["use"]["id"] == use.id and chosen["use"]["layer"] == "use_override"
-            assert saved == [] and saved_overrides == {use.id: "stub-profile"}
-            cleared = await model_use_settings.clear_use(use.id, operator=True)
-            assert cleared["status"] == "applied" and saved == [] and saved_overrides == {}
 
         # A change that invalidates confirmed subscriptions writes nothing until acknowledged. Only the
         # processor uses and the leads check bind confirmations; a plain role such as worker never asks.
@@ -785,15 +759,15 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
             ("processor", {"profile_id": "stub-profile"})]
         monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
 
-        uneditable = [use for use in REGISTRY if use.write_scope is WriteScope.NONE]
-        assert {use.id for use in uneditable} == {"manager.handoff", "consult"}
-        for use in uneditable:
+        derived = [use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW]
+        assert {use.id for use in derived} == {"manager.handoff"}
+        for use in derived:
             for write in (lambda: model_use_settings.set_use(use.id, "stub-profile"),
                           lambda: model_use_settings.clear_use(use.id)):
                 with pytest.raises(OpError) as caught:
                     await write()
                 assert caught.value.code is ErrorCode.INVALID
-                assert caught.value.details == {"reason": use.uneditable_reason}
+                assert caught.value.details == {"reason": "requires_previous_session_author"}
 
         with pytest.raises(OpError) as unknown:
             await model_use_settings.set_use("not-a-use", "stub-profile")
@@ -830,51 +804,60 @@ def test_every_use_is_either_derived_or_reports_typed_incompatibility() -> None:
 
 
 def test_the_real_registry_partitions_into_switchable_and_derived_uses() -> None:
-    """Every registry use has an explicit write_scope: 16 role_layer, 2 use_override, 2 none."""
+    """The registry distinguishes role settings, independent pins and read-only followers."""
     from looper.agents import model_use_settings
     from looper.agents.ops import OpError
 
-    role_layer = tuple(use for use in REGISTRY if use.write_scope is WriteScope.ROLE_LAYER)
-    use_override = tuple(use for use in REGISTRY if use.write_scope is WriteScope.USE_OVERRIDE)
-    uneditable = tuple(use for use in REGISTRY if use.write_scope is WriteScope.NONE)
-    assert len(role_layer) == 16
-    assert {use.id for use in use_override} == {"manager.background", "gate"}
-    assert {use.id for use in uneditable} == {"manager.handoff", "consult"}
-    assert len(role_layer) + len(use_override) + len(uneditable) == len(REGISTRY) == 20
-    for use in (*role_layer, *use_override):
-        assert use.editable is True and use.uneditable_reason is None
+    role = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.ROLE)
+    independent = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.USE)
+    derived = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW)
+    assert (len(role), len(independent), len(derived)) == (16, 3, 1)
+    assert [use.id for use in independent] == ["manager.background", "consult", "gate"]
+    assert [use.id for use in derived] == ["manager.handoff"]
+    for use in (*role, *independent):
         assert model_use_settings._settable(use.id) is use
-        assert model_use_settings._checked_uses(use), use.id
-    for use in use_override:
-        assert model_use_settings._checked_uses(use) == (use,)
-    for use in uneditable:
-        assert use.editable is False and use.uneditable_reason is not None
+    for use in derived:
         with pytest.raises(OpError) as caught:
             model_use_settings._settable(use.id)
-        assert caught.value.details == {"reason": use.uneditable_reason}
+        assert caught.value.details == {"reason": "requires_previous_session_author"}
 
 
-def test_per_use_override_preserves_follows_and_distinguishes_same_profile_pin() -> None:
-    """Unset follows its target; setting an override (even to the identical profile) marks override_source."""
-    settings = _settings()
-    inherited_profile = settings[AgentType.MANAGER].profile
-    alt = _legacy("claude-code")
-    catalog = ((inherited_profile.id, inherited_profile.name, inherited_profile), (alt.id, alt.name, alt))
-    bg = _BY_ID["manager.background"]
-    unset = assemble_use(bg, settings, catalog, ())
-    assert unset["follows"] == "manager" and unset["editable"] is True
-    assert unset["write_scope"] == "use_override" and unset["override_source"] is None
-    assert unset["layer"] == "builtin" and unset["profile"]["profile_id"] == inherited_profile.id
+@pytest.mark.parametrize("use_id", ["manager.background", "gate"])
+def test_background_and_gate_refuse_every_non_enforcing_runtime_class_in_catalogue(use_id: str) -> None:
+    """Every runtime class in the catalogue whose read-only mode is CHECK is refused with READ_ONLY_NOT_ENFORCED."""
+    from looper.agents.model_uses import selection_incompatibilities
+    from looper.agents.runtimes import ADAPTERS, Capability, ReadOnly
+    from looper.agents.runtimes.agy import AgyRuntime
 
-    pinned_same = assemble_use(bg, settings, catalog, (), use_overrides={"manager.background": inherited_profile.id})
-    assert pinned_same["follows"] == "manager" and pinned_same["override_source"] == "use_override"
-    assert pinned_same["layer"] == "use_override" and pinned_same["profile"]["profile_id"] == inherited_profile.id
-
-    pinned_alt = assemble_use(bg, settings, catalog, (), use_overrides={"manager.background": alt.id})
-    assert pinned_alt["follows"] == "manager" and pinned_alt["override_source"] == "use_override"
-    assert pinned_alt["layer"] == "use_override" and pinned_alt["profile"]["profile_id"] == alt.id
-    operation = model_uses_api.OPERATIONS[0]
-    assert api_v1.validate_arguments(operation.result, _list_result([unset, pinned_same, pinned_alt]))
+    use = _BY_ID[use_id]
+    adapters = [*sorted(ADAPTERS.values(), key=lambda a: a.type), AgyRuntime()]
+    check_types: list[str] = []
+    for rt_adapter in adapters:
+        provider = LegacyProviderSpec("prov", "prov", AuthKind.API_KEY, frozenset())
+        # Probe default capabilities of this runtime class.
+        profile = LegacyAgentProfile(
+            f"p-{rt_adapter.type}", f"{rt_adapter.type}/m",
+            RuntimeSpec(f"rt-{rt_adapter.type}", rt_adapter.type, rt_adapter.type, "", rt_adapter.capabilities),
+            provider, "m",
+        )
+        reasons = selection_incompatibilities(use, profile)
+        if rt_adapter.read_only_for(rt_adapter.capabilities) is ReadOnly.CHECK:
+            check_types.append(rt_adapter.type)
+            assert Incompatibility.READ_ONLY_NOT_ENFORCED in reasons, rt_adapter.type
+        else:
+            assert Incompatibility.READ_ONLY_NOT_ENFORCED not in reasons, rt_adapter.type
+        # For runtimes whose read-only depends on probed capabilities (e.g. OMP without READ_TOOLS), degraded
+        # capabilities falling back to ReadOnly.CHECK must also be refused.
+        degraded_caps = rt_adapter.capabilities - {Capability.READ_TOOLS}
+        if rt_adapter.read_only_for(degraded_caps) is ReadOnly.CHECK:
+            degraded_profile = LegacyAgentProfile(
+                f"p-{rt_adapter.type}-degraded", f"{rt_adapter.type}/degraded",
+                RuntimeSpec(f"rt-{rt_adapter.type}-deg", rt_adapter.type, rt_adapter.type, "", degraded_caps),
+                provider, "m",
+            )
+            degraded_reasons = selection_incompatibilities(use, degraded_profile)
+            assert Incompatibility.READ_ONLY_NOT_ENFORCED in degraded_reasons, f"{rt_adapter.type} degraded"
+    assert {"acp", "agy", "api", "cursor-agent"} <= set(check_types)
 
 
 def test_the_generated_web_fixture_matches_the_real_registry() -> None:
@@ -894,14 +877,14 @@ def test_the_generated_web_fixture_matches_the_real_registry() -> None:
     # Every switchable id is pinned with its role/group and a null follows target, one line each.
     for use in switchable:
         line = (f'{{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", '
-                f"follows: null }},")
+                f'follows: null, setting_scope: "{use.setting_scope.value}" }},')
         assert line in rendered
     assert rendered.count("follows: null") == len(switchable)
     # Every derived use keeps its typed follows target.
     for use in REGISTRY:
         if use.follows is not None:
             line = (f'{{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", '
-                    f'follows: "{use.follows.value}" }},')
+                    f'follows: "{use.follows.value}", setting_scope: "{use.setting_scope.value}" }},')
             assert line in rendered
     # The snapshot carries one line per registry row in registry order.
     assert rendered.count("{ id: ") == len(REGISTRY)

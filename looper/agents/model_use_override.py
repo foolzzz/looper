@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from ..db import model_use_overrides as db_overrides, profile_registry as db_profiles
+from ..db import model_use_profiles, profile_registry as db_profiles
 from .agent_settings import AgentSettings, AgentType, load_agent_settings, profile_problem
-from .model_uses import REGISTRY, Incompatibility, WriteScope, incompatibilities
+from .model_uses import REGISTRY, Incompatibility, selection_incompatibilities
 from .runtimes.api.tools import ToolCall, ToolOutcome, ToolSpec
 
 _BY_ID = {use.id: use for use in REGISTRY}
@@ -48,9 +48,14 @@ async def load_override_settings(
     so post-save profile/provider/probe changes report a typed failure instead of silently falling back.
     """
     use = _BY_ID.get(use_id)
-    if use is None or use.write_scope is not WriteScope.USE_OVERRIDE:
+    if use is None or not use.independent:
         return None
-    override_id = await db_overrides.get_override(use_id)
+    try:
+        override_id = await model_use_profiles.selected(use_id)
+    except Exception as exc:
+        raise OverrideUnavailable(
+            use_id, "", f"cannot load profile override for {use_id}: {exc}", reason="lookup_failed",
+        ) from None
     if not override_id:
         return None
     settings = await load_agent_settings(
@@ -62,7 +67,7 @@ async def load_override_settings(
     if settings.profile_error:
         raise OverrideUnavailable(use_id, override_id, settings.profile_error, reason="profile_error")
     present = await db_profiles.api_keys_set()
-    reasons = incompatibilities(use, settings.profile, present=present)
+    reasons = selection_incompatibilities(use, settings.profile, present=present)
     if reasons:
         codes = tuple(reason.value for reason in reasons)
         raise OverrideUnavailable(

@@ -3,13 +3,14 @@ acknowledgement, the shared-default check, and the unchanged resolution when not
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
 
 from looper.agents import agent_settings, api_v1, model_use_settings
 from looper.agents.agent_settings import AgentType, SettingsError, load_agent_settings
-from looper.agents.model_uses import REGISTRY, Requirement, SideEffect, WriteScope, list_uses
+from looper.agents.model_uses import REGISTRY, Requirement, SideEffect, list_uses
 from looper.agents.ops import ErrorCode, OpError
 from looper.agents.runtimes import adapter
 from looper.agents.v1_domains import model_uses as api
@@ -96,16 +97,209 @@ def test_set_writes_the_role_layer_through_update_role(monkeypatch) -> None:
 
 def test_a_use_that_follows_another_has_no_setting_of_its_own(monkeypatch) -> None:
     async def check(pool) -> None:
-        uneditable = [use for use in REGISTRY if use.write_scope is WriteScope.NONE]
-        assert {use.id for use in uneditable} == {"manager.handoff", "consult"}
-        for use in uneditable:
-            for name, arguments in (("model_uses.set", {"use_id": use.id, "profile_id": _SONNET}),
-                                    ("model_uses.clear", {"use_id": use.id})):
+        for use_id, reason in (("manager.handoff", "requires_previous_session_author"),):
+            for name, arguments in (("model_uses.set", {"use_id": use_id, "profile_id": _SONNET}),
+                                    ("model_uses.clear", {"use_id": use_id})):
                 refused = await _refused(name, arguments)
-                assert refused.code is ErrorCode.INVALID and refused.details == {"reason": use.uneditable_reason}
+                assert refused.code is ErrorCode.INVALID and refused.details == {"reason": reason}
         assert await _role_rows(pool) == []
 
     run_db(check, monkeypatch)
+
+
+def test_consult_can_pin_the_inherited_profile_and_clear_its_own_choice(monkeypatch) -> None:
+    async def check(pool) -> None:
+        before = {row["id"]: row for row in (await _call("model_uses.list", {}))["uses"]}
+        inherited = before["consult"]
+        assert inherited["setting_scope"] == "use" and inherited["follows"] == "seat"
+        assert inherited["requires_source_binding"] and inherited["override_profile_id"] is None
+        assert before["manager.handoff"]["edit_reason"] == "requires_previous_session_author"
+        profile_id = inherited["profile"]["profile_id"]
+        args = {"use_id": "consult", "profile_id": profile_id}
+        saved = await _call("model_uses.set", args)
+        assert saved["use"]["override_profile_id"] == profile_id
+        assert saved["affected_subscriptions"] == 0
+        assert api_v1.validate_arguments(_OP["model_uses.set"].result, saved) == saved
+        await _call("model_uses.set", {"use_id": "worker", "profile_id": _SONNET})
+        after = {row["id"]: row for row in (await list_uses())["uses"]}
+        assert after["consult"]["profile"]["profile_id"] == profile_id
+        assert await _role_rows(pool) == [("worker", _SONNET)]
+        assert after["reviewer"] == before["reviewer"]
+        assert after["processor.subscription"] == before["processor.subscription"]
+        replaced = await _call("model_uses.set", {"use_id": "consult", "profile_id": _HAIKU})
+        assert replaced["use"]["override_profile_id"] == _HAIKU
+        await pool.execute("INSERT INTO model_use_profile_overrides VALUES ('synthetic-sibling', $1)", _SONNET)
+        for _ in range(2):
+            cleared = await _call("model_uses.clear", {"use_id": "consult"})
+            assert cleared["use"]["override_profile_id"] is None
+            assert cleared["use"]["profile"] is None
+            assert await _role_rows(pool) == [("worker", _SONNET)]
+            assert await pool.fetchval("SELECT profile_id FROM model_use_profile_overrides "
+                                       "WHERE use_id = 'synthetic-sibling'") == _SONNET
+
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("use_id", ["consult", "manager.background", "gate"])
+@pytest.mark.parametrize("entry", [api.impact, api.run])
+@pytest.mark.parametrize("name", ["model_uses.set", "model_uses.clear"])
+def test_independent_pin_write_requires_operator_at_both_api_entry_points(use_id, entry, name) -> None:
+    arguments = {"use_id": use_id, "profile_id": _SONNET}
+    with pytest.raises(OpError) as refused:
+        asyncio.run(entry(None, _OP[name], arguments, _CLIENT, {}))
+    assert refused.value.code is ErrorCode.FORBIDDEN
+    assert refused.value.details == {"reason": "operator_only"}
+
+
+@pytest.mark.parametrize("use_id", ["consult", "manager.background", "gate"])
+@pytest.mark.parametrize("write", [model_use_settings.set_use, model_use_settings.clear_use])
+def test_independent_pin_setting_service_requires_operator(use_id, write) -> None:
+    args = (use_id, _SONNET) if write is model_use_settings.set_use else (use_id,)
+    with pytest.raises(OpError) as refused:
+        asyncio.run(write(*args))
+    assert refused.value.details == {"reason": "operator_only"}
+
+
+def test_generated_cli_routes_pin_list_and_clear_over_http(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import httpx
+
+    from looper.agents.http_server import AgentHTTPServer
+    from looper.agents.ops.clients import ClientOps
+    from looper.loopercli import build_parser, request_body
+
+    async def check(pool) -> None:
+        token = "synthetic-operator"
+        server = AgentHTTPServer(port=0, operator_token=token, runtime_root=tmp_path, static_dir=tmp_path,
+                                 web_adapter=SimpleNamespace(), task_router=SimpleNamespace(),
+                                 supervisor=SimpleNamespace(), client_ops=ClientOps(SimpleNamespace()))
+        await server.start()
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server._port}",
+                                         headers={"Authorization": f"Bearer {token}"}) as client:
+                document = (await client.get("/api/v1/openapi.json")).raise_for_status().json()
+                parser = build_parser(document)
+
+                async def call(*command):
+                    args = parser.parse_args(["model-uses", *command])
+                    operation = args._generated
+                    response = await client.request(operation.method, operation.path, json=request_body(args, operation))
+                    assert response.is_success, response.json()
+                    return response.raise_for_status().json()["result"]
+
+                pin = await call("set", "--use-id", "consult", "--profile-id", _SONNET)
+                assert pin["use"]["override_profile_id"] == _SONNET
+                listed = await call("list")
+                assert next(row for row in listed["uses"] if row["id"] == "consult") == pin["use"]
+                cleared = await call("clear", "--use-id", "consult")
+                assert cleared["use"]["override_profile_id"] is None
+        finally:
+            await server.stop()
+
+    run_db(check, monkeypatch)
+
+
+def test_consult_refuses_a_candidate_without_fork_support(monkeypatch) -> None:
+    async def check(pool) -> None:
+        monkeypatch.setattr(adapter("claude-code"), "can_fork_consult", False)
+        listed = next(row for row in (await _call("model_uses.list", {}))["uses"] if row["id"] == "consult")
+        candidate = next(row for row in listed["compatible_profiles"] if row["profile_id"] == _SONNET)
+        assert not candidate["compatible"] and candidate["reasons"] == ["consult_fork_unsupported"]
+        refused = await _refused("model_uses.set", {"use_id": "consult", "profile_id": _SONNET})
+        assert refused.details == {"reason": "incompatible_profile", "reasons": ["consult_fork_unsupported"]}
+        assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+
+    run_db(check, monkeypatch)
+
+
+def test_consult_pin_restricts_profile_deletion_and_a_deleted_candidate_cannot_be_saved(monkeypatch) -> None:
+    from asyncpg import ForeignKeyViolationError
+
+    from looper.db import profile_registry
+
+    async def check(pool) -> None:
+        profile_id = "synthetic-consult-deletion"
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "SELECT $1, $1, runtime_id, model_id FROM agent_profiles WHERE id = $2", profile_id, _SONNET)
+        args = {"use_id": "consult", "profile_id": profile_id}
+        await _call("model_uses.set", args)
+        with pytest.raises(ForeignKeyViolationError):
+            await profile_registry.delete_profile(profile_id)
+        await _call("model_uses.clear", {"use_id": "consult"})
+        check_compatible = model_use_settings._check_compatible
+
+        async def deleted_before_write(use, profile_id):
+            profile = await check_compatible(use, profile_id)
+            assert await profile_registry.delete_profile(profile_id)
+            return profile
+
+        monkeypatch.setattr(model_use_settings, "_check_compatible", deleted_before_write)
+        refused = await _refused("model_uses.set", args)
+        assert refused.code is ErrorCode.NOT_FOUND and refused.details == {"reason": "unknown_profile"}
+        assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+
+    run_db(check, monkeypatch)
+
+
+def test_consult_pin_config_round_trip_and_client_refusal(monkeypatch) -> None:
+    import json
+
+    from looper.agents import config_transfer
+    from looper.db import model_use_profiles, profile_registry
+
+    async def check(pool) -> None:
+        source_id = "synthetic-consult-transfer"
+        name = "Synthetic portable consult"
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "SELECT $1, $2, runtime_id, model_id FROM agent_profiles WHERE id = $3", source_id, name, _SONNET)
+        args = {"use_id": "consult", "profile_id": source_id}
+        await _call("model_uses.set", args)
+        async with pool.acquire() as conn:
+            export = config_transfer.export_chunks(conn, include_projects=False, include_secrets=False)
+            data = json.loads("".join([chunk async for chunk in export]))
+            assert data["model_use_overrides"] == {"consult": name}
+            await _call("model_uses.clear", {"use_id": "consult"})
+            portable = {"format": data["format"], "model_use_overrides": data["model_use_overrides"]}
+            client = await config_transfer.run_import(conn, portable, apply=True, client=True)
+            assert any(change.code == "operator_only" for change in client.changes)
+            assert await model_use_profiles.selected("consult") is None
+            handoff = {"format": data["format"], "model_use_overrides": {"manager.handoff": name}}
+            plan = await config_transfer.run_import(conn, handoff, apply=True)
+            assert plan.writes == 0 and await model_use_profiles.selected("manager.handoff") is None
+            assert await profile_registry.delete_profile(source_id)
+            portable["profiles"] = [entry for entry in data["profiles"] if entry["name"] == name]
+            preview = await config_transfer.run_import(conn, portable, apply=False)
+            assert preview.writes == 2 and await model_use_profiles.selected("consult") is None
+            applied = await config_transfer.run_import(conn, portable, apply=True)
+            imported = await model_use_profiles.selected("consult")
+            assert applied.writes == 2 and imported is not None and imported != source_id
+            assert await conn.fetchval("SELECT name FROM agent_profiles WHERE id = $1", imported) == name
+            await config_transfer.run_import(conn, {"format": data["format"]}, apply=True)
+            assert await model_use_profiles.selected("consult") == imported
+
+    run_db(check, monkeypatch)
+
+
+def test_consult_pin_migration_leaves_an_upgraded_installation_inheriting(monkeypatch) -> None:
+    from looper.db.connection import ensure_schema
+    from looper.db.migrations import model_use_profile_overrides as migration
+
+    async def check(pool) -> None:
+        await _call("model_uses.set", {"use_id": "worker", "profile_id": _SONNET})
+        async with pool.acquire() as conn:
+            await conn.execute("DROP TABLE model_use_profile_overrides")
+            await conn.execute("DELETE FROM schema_migrations WHERE name = $1", migration.name)
+            assert await migration.pending(conn)
+            await ensure_schema(conn)
+            assert not await migration.pending(conn)
+            assert await conn.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+            assert await conn.fetchval("SELECT count(*) FROM schema_migrations WHERE name = $1", migration.name) == 1
+        assert await _role_rows(pool) == [("worker", _SONNET)]
+
+    run_db(check, monkeypatch, migrate=True)
 
 
 def test_an_unknown_use_or_profile_is_refused_with_its_reason(monkeypatch) -> None:
@@ -168,21 +362,20 @@ def test_the_list_answer_reports_whether_the_caller_is_the_operator(monkeypatch)
     run_db(check, monkeypatch)
 
 
-def test_outbound_check_needs_the_operator_and_the_other_uses_do_not(monkeypatch) -> None:
+def test_outbound_check_still_needs_the_operator(monkeypatch) -> None:
     assert {use.id for use in REGISTRY if SideEffect.OPERATOR_ONLY in use.side_effects} == {
-        "outbound_check", "manager.background", "gate"}
+        "outbound_check", "consult", "manager.background", "gate",
+    }
 
     async def check(pool) -> None:
-        for use_id in ("outbound_check", "manager.background", "gate"):
-            for name, arguments in (("model_uses.set", {"use_id": use_id, "profile_id": _SONNET}),
-                                    ("model_uses.clear", {"use_id": use_id})):
-                refused = await _refused(name, arguments, _CLIENT)
-                assert refused.code is ErrorCode.FORBIDDEN and refused.details == {"reason": "operator_only"}
-                # The refusal comes from the confirmation step too, before a client is asked to confirm.
-                with pytest.raises(OpError):
-                    await api.impact(None, _OP[name], arguments, _CLIENT, {})
+        for name, arguments in (("model_uses.set", {"use_id": "outbound_check", "profile_id": _SONNET}),
+                                ("model_uses.clear", {"use_id": "outbound_check"})):
+            refused = await _refused(name, arguments, _CLIENT)
+            assert refused.code is ErrorCode.FORBIDDEN and refused.details == {"reason": "operator_only"}
+            # The refusal comes from the confirmation step too, before a client is asked to confirm.
+            with pytest.raises(OpError):
+                await api.impact(None, _OP[name], arguments, _CLIENT, {})
         assert await _role_rows(pool) == []
-        assert await pool.fetchval("SELECT count(*) FROM model_use_overrides") == 0
         assert (await _call("model_uses.set", {"use_id": "outbound_check", "profile_id": _HAIKU}))["status"] == "applied"
         assert await _role_rows(pool) == [("outbound_check", _HAIKU)]
         assert (await _call("model_uses.clear", {"use_id": "outbound_check"}))["status"] == "applied"
@@ -352,184 +545,260 @@ def test_the_manager_use_warns_but_saves_when_its_runtime_cannot_run_restricted_
     run_db(check, monkeypatch)
 
 
-@pytest.mark.parametrize("use_id,parent_use_id,follows_name", [
+@pytest.mark.parametrize(("use_id", "parent_use", "parent_role"), [
     ("manager.background", "manager", "manager"),
     ("gate", "planner", "planner"),
 ])
-def test_per_use_override_inherits_pins_same_profile_persists_and_clears(
-    use_id: str, parent_use_id: str, follows_name: str, monkeypatch,
+def test_background_and_gate_pin_inherited_or_alt_profile_and_clear_independently(
+    use_id: str, parent_use: str, parent_role: str, monkeypatch,
 ) -> None:
-    """Per-use overrides inherit live when unset, pin even the identical profile, isolate siblings/roles/subscriptions,
-    and restore live following on idempotent clear."""
     async def check(pool) -> None:
-        await _confirmed_subscription(pool, "sub-1")
-        # 1. Unset: follows parent live.
-        await _call("model_uses.set", {"use_id": parent_use_id, "profile_id": _SONNET})
-        by_id = {row["id"]: row for row in (await list_uses())["uses"]}
-        assert by_id[use_id]["follows"] == follows_name
-        assert by_id[use_id]["editable"] is True and by_id[use_id]["write_scope"] == "use_override"
-        assert by_id[use_id]["override_source"] is None and by_id[use_id]["layer"] == "role"
-        assert by_id[use_id]["profile"]["profile_id"] == _SONNET
-
-        # 2. Explicitly pin the EXACT SAME profile as inherited: survives later parent change.
-        pinned = await _call("model_uses.set", {"use_id": use_id, "profile_id": _SONNET})
-        assert pinned["status"] == "applied" and pinned["affected_subscriptions"] == 0
-        assert pinned["use"]["follows"] == follows_name
-        assert pinned["use"]["override_source"] == "use_override" and pinned["use"]["layer"] == "use_override"
-        assert pinned["use"]["profile"]["profile_id"] == _SONNET
-        assert api_v1.validate_arguments(_OP["model_uses.set"].result, pinned) == pinned
-        await _call("model_uses.set", {"use_id": parent_use_id, "profile_id": _HAIKU})
-        by_id = {row["id"]: row for row in (await list_uses())["uses"]}
-        assert by_id[parent_use_id]["profile"]["profile_id"] == _HAIKU
-        assert by_id[use_id]["profile"]["profile_id"] == _SONNET
-        assert by_id[use_id]["override_source"] == "use_override"
-
-        # 3. Switch override to another profile: role layers and sibling uses are untouched.
-        updated = await _call("model_uses.set", {"use_id": use_id, "profile_id": _HAIKU})
-        assert updated["use"]["profile"]["profile_id"] == _HAIKU
-        assert await _role_rows(pool) == [(parent_use_id, _HAIKU)]
         other_use = "gate" if use_id == "manager.background" else "manager.background"
-        by_id = {row["id"]: row for row in (await list_uses())["uses"]}
-        assert by_id[other_use]["override_source"] is None
-        assert by_id["processor.subscription"]["layer"] == "builtin"
-
-        # 4. Clearing one override leaves the other override intact; clear is idempotent and restores live following.
-        await _call("model_uses.set", {"use_id": other_use, "profile_id": _SONNET})
-        cleared = await _call("model_uses.clear", {"use_id": use_id})
-        assert cleared["status"] == "applied" and cleared["use"]["override_source"] is None
-        assert cleared["use"]["layer"] == "role" and cleared["use"]["profile"]["profile_id"] == _HAIKU
-        assert await pool.fetchval("SELECT profile_id FROM model_use_overrides WHERE use_id = $1", other_use) == _SONNET
-        cleared_again = await _call("model_uses.clear", {"use_id": use_id})
-        assert cleared_again["status"] == "applied" and cleared_again["use"]["override_source"] is None
-        assert await pool.fetchval("SELECT count(*) FROM model_use_overrides WHERE use_id = $1", use_id) == 0
-        await _call("model_uses.clear", {"use_id": other_use})
-        assert await pool.fetchval("SELECT count(*) FROM model_use_overrides") == 0
+        before = {row["id"]: row for row in (await _call("model_uses.list", {}))["uses"]}
+        row = before[use_id]
+        assert row["setting_scope"] == "use" and row["follows"] == parent_use
+        assert row["override_profile_id"] is None and row["requires_source_binding"] is False
+        inherited_id = row["profile"]["profile_id"]
+        # Pinning the exact inherited profile marks override_profile_id without touching role layers.
+        pinned = await _call("model_uses.set", {"use_id": use_id, "profile_id": inherited_id})
+        assert pinned["status"] == "applied" and pinned["affected_subscriptions"] == 0
+        assert pinned["use"]["override_profile_id"] == inherited_id
+        assert api_v1.validate_arguments(_OP["model_uses.set"].result, pinned) == pinned
+        assert await _role_rows(pool) == []
+        # Changing the parent role leaves the pinned use on its pinned profile and leaves sibling/processor untouched.
+        await _call("model_uses.set", {"use_id": parent_use, "profile_id": _SONNET})
+        after = {r["id"]: r for r in (await list_uses())["uses"]}
+        assert after[use_id]["profile"]["profile_id"] == inherited_id
+        assert after[use_id]["override_profile_id"] == inherited_id
+        assert after[other_use]["override_profile_id"] is None
+        assert after["processor.subscription"] == before["processor.subscription"]
+        assert await _role_rows(pool) == [(parent_role, _SONNET)]
+        # Replacing and clearing twice (idempotent) leaves sibling pins untouched and restores live follow.
+        await _call("model_uses.set", {"use_id": other_use, "profile_id": _HAIKU})
+        for _ in range(2):
+            cleared = await _call("model_uses.clear", {"use_id": use_id})
+            assert cleared["status"] == "applied" and cleared["use"]["override_profile_id"] is None
+            assert cleared["use"]["profile"]["profile_id"] == _SONNET
+            assert await pool.fetchval(
+                "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = $1", other_use,
+            ) == _HAIKU
+            assert await pool.fetchval(
+                "SELECT count(*) FROM model_use_profile_overrides WHERE use_id = $1", use_id,
+            ) == 0
 
     run_db(check, monkeypatch)
 
 
-def test_per_use_override_refuses_incompatible_profile_fk_delete_and_concurrent_race(monkeypatch) -> None:
-    """Invalid candidates are refused; FK restricts profile deletion; concurrent delete never leaves a dangling row."""
-    import asyncpg
-    from looper.agents import profile_registry
-    from looper.agents.model_use_override import OverrideUnavailable, load_override_settings
-    from looper.db import model_use_overrides as db_overrides
+def test_background_and_gate_refuse_non_enforcing_read_only_runtimes_at_save_and_launch(monkeypatch) -> None:
+    """Every CHECK-mode runtime in the catalogue is refused at save and launch with read_only_not_enforced."""
+    from looper.agents import model_use_override
+    from looper.agents.runtimes import ADAPTERS, Capability, ReadOnly
 
     async def check(pool) -> None:
-        # A runtime without RESIDENT_SESSION cannot run manager.background or gate.
+        # Insert one valid-binding profile per runtime class whose read_only_for is ReadOnly.CHECK (including degraded OMP).
         await pool.execute(
-            "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) VALUES "
-            "('rt-no-resident', 'no resident', 'acp', 'native', '{}')")
+            "INSERT INTO llm_providers (id, name, vendor_type, auth) VALUES "
+            "('prov-ro-api', 'Synthetic RO API Provider', 'custom', 'api_key') "
+            "ON CONFLICT (id) DO NOTHING"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) VALUES "
+            "('prov-ro-api', 'openai-responses', 'https://example.invalid') "
+            "ON CONFLICT (provider_id, protocol) DO NOTHING"
+        )
         await pool.execute(
             "INSERT INTO llm_models (id, provider_id, name, protocol) VALUES "
-            "('model-no-resident', 'prov-codex-login', 'synthetic-model', 'openai-responses')")
+            "('model-ro-api', 'prov-ro-api', 'synthetic-ro-model', 'openai-responses') "
+            "ON CONFLICT (id) DO NOTHING"
+        )
         await pool.execute(
-            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) VALUES "
-            "('profile-no-resident', 'no resident profile', 'rt-no-resident', 'model-no-resident')")
-        for use_id in ("manager.background", "gate"):
-            refused = await _refused("model_uses.set", {"use_id": use_id, "profile_id": "profile-no-resident"})
-            assert refused.code is ErrorCode.INVALID and refused.details["reason"] == "incompatible_profile"
-            assert "runtime_lacks_resident_session" in refused.details["reasons"]
-        assert await pool.fetchval("SELECT count(*) FROM model_use_overrides") == 0
+            "INSERT INTO llm_provider_secrets (provider_id, api_key) VALUES ('prov-ro-api', 'synthetic-key') "
+            "ON CONFLICT (provider_id) DO NOTHING"
+        )
+        oauth_models: dict[str, str] = {}
+        for rt_type, vendor in (("cursor-agent", "cursor-login"), ("acp", "acp-command")):
+            prov_id = f"prov-ro-{rt_type}"
+            model_id = f"model-ro-{rt_type}"
+            await pool.execute(
+                "INSERT INTO llm_providers (id, name, vendor_type, auth, oauth_runtime_type) VALUES "
+                "($1, $1, $2, 'oauth', $3) ON CONFLICT (id) DO NOTHING",
+                prov_id, vendor, rt_type,
+            )
+            await pool.execute(
+                "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url, use_runtime_default) VALUES "
+                "($1, 'openai-responses', '', false) ON CONFLICT (provider_id, protocol) DO NOTHING",
+                prov_id,
+            )
+            await pool.execute(
+                "INSERT INTO llm_models (id, provider_id, name, protocol) VALUES "
+                "($1, $2, 'synthetic-oauth-model', 'openai-responses') ON CONFLICT (id) DO NOTHING",
+                model_id, prov_id,
+            )
+            oauth_models[rt_type] = model_id
 
-        # Custom profile: FK blocks deletion while selected, and post-save provider disable fails at launch check.
-        prov = await profile_registry.create_provider({
-            "name": "side-prov", "vendor_type": "custom",
-            "endpoints": [{"protocol": "anthropic-messages", "base_url": "https://example.invalid/v1"}],
-            "api_key": "synthetic-key",
-        })
-        prov_id = prov["provider"]["provider_id"]
-        model = await profile_registry.create_model({
-            "provider_id": prov_id, "name": "claude-sonnet-5-5", "protocol": "anthropic-messages",
-        })
-        prof = await profile_registry.create_profile({
-            "name": "side-override-profile", "runtime_id": "rt-claude-code", "model_id": model["model"]["model_id"],
-        })
-        prof_id = prof["profile"]["profile_id"]
+        cases: list[tuple[str, str, list[str], str]] = []
+        for rt_type, rt_adapter in sorted(ADAPTERS.items()):
+            model_id = oauth_models.get(rt_type, "model-ro-api")
+            if rt_adapter.read_only_for(rt_adapter.capabilities) is ReadOnly.CHECK:
+                cases.append((rt_type, rt_type, [c.value for c in rt_adapter.capabilities], model_id))
+            degraded = rt_adapter.capabilities - {Capability.READ_TOOLS}
+            if rt_adapter.read_only_for(rt_adapter.capabilities) is not ReadOnly.CHECK and (
+                rt_adapter.read_only_for(degraded) is ReadOnly.CHECK
+            ):
+                cases.append((f"{rt_type}-no-read-tools", rt_type, [c.value for c in degraded], model_id))
+        assert {"acp", "api", "cursor-agent", "omp-no-read-tools"} <= {label for label, _, _, _ in cases}
+
+        for label, rt_type, caps, model_id in cases:
+            rt_id = f"rt-check-{label}"
+            prof_id = f"prof-check-{label}"
+            await pool.execute(
+                "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) VALUES ($1, $1, $2, 'native', $3)",
+                rt_id, rt_type, caps,
+            )
+            await pool.execute(
+                "INSERT INTO agent_profiles (id, name, runtime_id, model_id) VALUES ($1, $1, $2, $3)",
+                prof_id, rt_id, model_id,
+            )
+            for use_id, role in (("manager.background", AgentType.MANAGER), ("gate", AgentType.PLANNER)):
+                refused = await _refused("model_uses.set", {"use_id": use_id, "profile_id": prof_id})
+                assert refused.code is ErrorCode.INVALID, (label, use_id)
+                assert refused.details["reason"] == "incompatible_profile", (label, use_id)
+                assert "read_only_not_enforced" in refused.details["reasons"], (label, use_id, refused.details)
+                assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+                # Simulate post-save downgrade by inserting directly and verifying launch re-check refuses.
+                await pool.execute(
+                    "INSERT INTO model_use_profile_overrides (use_id, profile_id) VALUES ($1, $2)",
+                    use_id, prof_id,
+                )
+                try:
+                    with pytest.raises(model_use_override.OverrideUnavailable) as unavail:
+                        await model_use_override.load_override_settings(
+                            use_id, role, manager_id="manager" if role is AgentType.MANAGER else None,
+                        )
+                    # Runtimes that cannot run the role itself (acp for both, api for planner) are already refused
+                    # by load_agent_settings as profile_error; all role-capable CHECK runtimes fail read_only_not_enforced.
+                    if rt_type == "acp" or (rt_type == "api" and role is AgentType.PLANNER):
+                        assert unavail.value.reason == "profile_error", (label, use_id, unavail.value)
+                    else:
+                        assert "read_only_not_enforced" in unavail.value.reasons, (label, use_id, unavail.value.reasons)
+                finally:
+                    await pool.execute("DELETE FROM model_use_profile_overrides WHERE use_id = $1", use_id)
+
+    run_db(check, monkeypatch)
+
+
+def test_per_use_pin_profile_deletion_precheck_and_used_by(monkeypatch) -> None:
+    """Profile deletion pre-check names referencing model uses; empty overrides omit model_uses from used_by."""
+    from asyncpg import ForeignKeyViolationError
+
+    from looper.agents import profile_registry
+    from looper.db import profile_registry as db_profiles
+
+    async def check(pool) -> None:
+        prof_id = "synthetic-bg-delete-guard"
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "SELECT $1, $1, runtime_id, model_id FROM agent_profiles WHERE id = $2", prof_id, _SONNET,
+        )
+        # Unset: used_by has no model_uses key (byte-identical to empty installation).
+        before_used = (await db_profiles.profile_usage(prof_id)).get(prof_id, {})
+        assert "model_uses" not in before_used
         await _call("model_uses.set", {"use_id": "manager.background", "profile_id": prof_id})
-
+        used = (await db_profiles.profile_usage(prof_id))[prof_id]
+        assert used["model_uses"] == ["manager.background"]
         with pytest.raises(profile_registry.RegistryConflict, match="manager.background"):
             await profile_registry.delete_profile(prof_id)
-        with pytest.raises(asyncpg.ForeignKeyViolationError):
-            await pool.execute("DELETE FROM agent_profiles WHERE id = $1", prof_id)
-
-        # Disabling provider after save causes launch-time re-verification to report a typed failure.
-        await pool.execute("UPDATE llm_providers SET enabled = false WHERE id = $1", prov_id)
-        with pytest.raises(OverrideUnavailable) as unavail:
-            await load_override_settings("manager.background", AgentType.MANAGER, manager_id="manager")
-        assert unavail.value.use_id == "manager.background" and unavail.value.profile_id == prof_id
-        await pool.execute("UPDATE llm_providers SET enabled = true WHERE id = $1", prov_id)
-
-        # Concurrent delete race: set_override hitting FK violation returns typed unknown_profile, leaving no bad row.
+        with pytest.raises(ForeignKeyViolationError):
+            await db_profiles.delete_profile(prof_id)
         await _call("model_uses.clear", {"use_id": "manager.background"})
-        with pytest.raises(asyncpg.ForeignKeyViolationError):
-            await db_overrides.set_override("gate", "profile-gone", pool=pool)
-        assert await pool.fetchval("SELECT count(*) FROM model_use_overrides") == 0
+        after_used = (await db_profiles.profile_usage(prof_id)).get(prof_id, {})
+        assert "model_uses" not in after_used
         await profile_registry.delete_profile(prof_id)
 
     run_db(check, monkeypatch)
 
 
-def test_per_use_overrides_config_transfer_export_preview_and_import(monkeypatch) -> None:
-    """Config export omits model_use_overrides when empty, exports sparse names when set, and round-trips cleanly."""
+def test_background_and_gate_config_transfer_round_trip_and_refusals(monkeypatch) -> None:
+    """Top-level model_use_overrides exports/imports background and gate pins and skips invalid or non-enforcing ones."""
     import json
-    from looper.agents import config_transfer as transfer
+
+    from looper.agents import config_transfer
+    from looper.db import model_use_profiles
 
     async def check(pool) -> None:
-        async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
-            empty_export = json.loads("".join([part async for part in transfer.export_chunks(
+        async with pool.acquire() as conn:
+            empty = json.loads("".join([chunk async for chunk in config_transfer.export_chunks(
                 conn, include_projects=False, include_secrets=False)]))
-        assert "model_use_overrides" not in empty_export["settings"]
-
-        await _call("model_uses.set", {"use_id": "manager.background", "profile_id": _SONNET})
-        await _call("model_uses.set", {"use_id": "gate", "profile_id": _HAIKU})
-        async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
-            exported = json.loads("".join([part async for part in transfer.export_chunks(
+            assert "model_use_overrides" not in empty
+            await _call("model_uses.set", {"use_id": "manager.background", "profile_id": _SONNET})
+            await _call("model_uses.set", {"use_id": "gate", "profile_id": _HAIKU})
+            exported = json.loads("".join([chunk async for chunk in config_transfer.export_chunks(
                 conn, include_projects=False, include_secrets=False)]))
-        assert exported["settings"]["model_use_overrides"] == {
-            "gate": "claude-code/haiku-5-5",
-            "manager.background": "claude-code/sonnet-5-5",
-        }
-
-        # Clear overrides and preview/apply import; non-operator (client=True) is refused/skipped.
-        await _call("model_uses.clear", {"use_id": "manager.background"})
-        await _call("model_uses.clear", {"use_id": "gate"})
-        async with pool.acquire() as conn:
-            client_preview = await transfer.run_import(conn, exported, apply=False, client=True)
-        client_changes = [c for c in client_preview.view()["changes"] if c["section"] == "settings.model_use_overrides"]
-        assert [(c["key"], c["action"]) for c in client_changes] == [("gate", "skipped"), ("manager.background", "skipped")]
-        async with pool.acquire() as conn:
-            preview = await transfer.run_import(conn, exported, apply=False)
-        changes = [c for c in preview.view()["changes"] if c["section"] == "settings.model_use_overrides"]
-        assert [(c["key"], c["action"]) for c in changes] == [("gate", "added"), ("manager.background", "added")]
-        assert await pool.fetchval("SELECT count(*) FROM model_use_overrides") == 0
-
-        async with pool.acquire() as conn:
-            applied = await transfer.run_import(conn, exported, apply=True)
-        assert applied.applied is True
-        assert await pool.fetchval("SELECT profile_id FROM model_use_overrides WHERE use_id = 'manager.background'") == _SONNET
-        assert await pool.fetchval("SELECT profile_id FROM model_use_overrides WHERE use_id = 'gate'") == _HAIKU
-
-        # Importing an older bundle without model_use_overrides leaves existing overrides untouched.
-        legacy_bundle = {"format": transfer.V4_FORMAT, "settings": {"layers": [], "roles": []}}
-        async with pool.acquire() as conn:
-            legacy = await transfer.run_import(conn, legacy_bundle, apply=True)
-        assert not [c for c in legacy.view()["changes"] if c["section"] == "settings.model_use_overrides"]
-        assert await pool.fetchval("SELECT count(*) FROM model_use_overrides") == 2
-
-        # Unknown use, non-override use, and unknown profile are skipped cleanly.
-        bad_bundle = {
-            "format": transfer.V4_FORMAT,
-            "settings": {"model_use_overrides": {
-                "nope": "claude-code/sonnet-5-5",
-                "worker": "claude-code/sonnet-5-5",
-                "gate": "missing-profile",
-            }},
-        }
-        async with pool.acquire() as conn:
-            skipped = await transfer.run_import(conn, bad_bundle, apply=True)
-        skip_rows = {c["key"]: c["action"] for c in skipped.view()["changes"]
-                     if c["section"] == "settings.model_use_overrides"}
-        assert skip_rows == {"nope": "skipped", "worker": "skipped", "gate": "skipped"}
+            assert exported["model_use_overrides"] == {
+                "gate": "claude-code/haiku-5-5",
+                "manager.background": "claude-code/sonnet-5-5",
+            }
+            await _call("model_uses.clear", {"use_id": "manager.background"})
+            await _call("model_uses.clear", {"use_id": "gate"})
+            portable = {"format": exported["format"], "model_use_overrides": exported["model_use_overrides"]}
+            client_plan = await config_transfer.run_import(conn, portable, apply=True, client=True)
+            client_rows = {c.key: c.code for c in client_plan.changes if c.section == "model_use_overrides"}
+            assert client_rows == {"gate": "operator_only", "manager.background": "operator_only"}
+            assert await model_use_profiles.selections(conn=conn) == {}
+            preview = await config_transfer.run_import(conn, portable, apply=False)
+            assert preview.writes == 2 and await model_use_profiles.selections(conn=conn) == {}
+            applied = await config_transfer.run_import(conn, portable, apply=True)
+            assert applied.writes == 2
+            assert await model_use_profiles.selections(conn=conn) == {
+                "gate": _HAIKU,
+                "manager.background": _SONNET,
+            }
+            # Omitting model_use_overrides preserves existing pins.
+            await config_transfer.run_import(conn, {"format": exported["format"]}, apply=True)
+            assert await model_use_profiles.selections(conn=conn) == {
+                "gate": _HAIKU,
+                "manager.background": _SONNET,
+            }
+            # Non-enforcing runtime (cursor-agent) is refused on import with read_only_not_enforced.
+            await pool.execute(
+                "INSERT INTO llm_providers (id, name, vendor_type, auth, oauth_runtime_type) VALUES "
+                "('prov-import-ca', 'Import CA Provider', 'cursor-login', 'oauth', 'cursor-agent')"
+            )
+            await pool.execute(
+                "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url, use_runtime_default) VALUES "
+                "('prov-import-ca', 'openai-responses', '', false)"
+            )
+            await pool.execute(
+                "INSERT INTO llm_models (id, provider_id, name, protocol) VALUES "
+                "('model-import-ca', 'prov-import-ca', 'ca-model', 'openai-responses')"
+            )
+            await pool.execute(
+                "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) VALUES "
+                "('rt-import-ca', 'Import Cursor', 'cursor-agent', 'native', '{resident_session,resume}')"
+            )
+            await pool.execute(
+                "INSERT INTO agent_profiles (id, name, runtime_id, model_id) VALUES "
+                "('prof-import-ca', 'Import Cursor Profile', 'rt-import-ca', 'model-import-ca')"
+            )
+            bad = {
+                "format": exported["format"],
+                "model_use_overrides": {
+                    "manager.background": "Import Cursor Profile",
+                    "gate": "Import Cursor Profile",
+                    "manager.handoff": "claude-code/sonnet-5-5",
+                },
+            }
+            bad_plan = await config_transfer.run_import(conn, bad, apply=True)
+            by_key = {c.key: c for c in bad_plan.changes if c.section == "model_use_overrides"}
+            assert by_key["manager.background"].code == "incompatible_profile"
+            assert "read_only_not_enforced" in (by_key["manager.background"].reason or "")
+            assert by_key["gate"].code == "incompatible_profile"
+            assert "read_only_not_enforced" in (by_key["gate"].reason or "")
+            assert by_key["manager.handoff"].action is config_transfer.Action.SKIPPED
+            # Existing valid pins remain untouched.
+            assert await model_use_profiles.selections(conn=conn) == {
+                "gate": _HAIKU,
+                "manager.background": _SONNET,
+            }
 
     run_db(check, monkeypatch)

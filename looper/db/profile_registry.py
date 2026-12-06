@@ -497,7 +497,7 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
         "ORDER BY lower(m.name), t.key", profile_id, manager_id,
     )
     model_uses = await pool.fetch(
-        "SELECT profile_id, use_id FROM model_use_overrides "
+        "SELECT profile_id, use_id FROM model_use_profile_overrides "
         "WHERE ($1::text IS NULL OR profile_id = $1) AND $2::text IS NULL ORDER BY use_id",
         profile_id, manager_id,
     )

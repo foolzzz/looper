@@ -356,3 +356,84 @@ def test_side_run_guards_reject_stale_generation_duplicate_commit_timeout_and_re
             await bus.shutdown()
 
     run_db(check, monkeypatch, timeout=45)
+
+
+def test_background_side_run_refuses_non_enforcing_runtime_without_starting_in_work_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A runtime whose read-only mode is CHECK must never start a background side run in the live work dir."""
+    from looper.agents import model_use_override
+    from looper.agents.agent_settings import AgentSettings
+    from looper.agents.profile_registry import (
+        Endpoint,
+        ModelSpec,
+        ProviderSpec,
+        ResolvedAgentProfile,
+        ResolvedModel,
+        RuntimeSpec,
+    )
+    from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind, Capability, ReadOnly, VendorType
+
+    async def check(pool: Any) -> None:
+        bus = MessageBus(runtime_root=tmp_path)
+        agent = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+        agent._bus = bus
+        started: list[str] = []
+
+        def forbid_start(self, label: str):
+            started.append(label)
+            raise AssertionError("non-enforcing runtime must never create or start a side session")
+
+        check_cases = []
+        for rt_type, rt_adapter in sorted(ADAPTERS.items()):
+            if rt_adapter.read_only_for(rt_adapter.capabilities) is ReadOnly.CHECK:
+                check_cases.append((rt_type, rt_adapter, rt_adapter.capabilities))
+            degraded = rt_adapter.capabilities - {Capability.READ_TOOLS}
+            if rt_adapter.read_only_for(rt_adapter.capabilities) is not ReadOnly.CHECK and (
+                rt_adapter.read_only_for(degraded) is ReadOnly.CHECK
+            ):
+                check_cases.append((f"{rt_type}-degraded", rt_adapter, degraded))
+        assert {"acp", "api", "cursor-agent", "omp-degraded"} <= {label for label, _, _ in check_cases}
+
+        try:
+            for label, rt_adapter, caps in check_cases:
+                monkeypatch.setattr(rt_adapter, "resident_session", forbid_start.__get__(rt_adapter, type(rt_adapter)))
+                provider = ProviderSpec(
+                    f"prov-{label}", f"Provider {label}", VendorType.CUSTOM, AuthKind.API_KEY,
+                    api_key="synthetic-key",
+                )
+                model = ModelSpec(f"m-{label}", provider.id, "synthetic-m", ApiProtocol.OPENAI_RESPONSES)
+                resolved_model = ResolvedModel(
+                    model, provider, Endpoint(provider.id, ApiProtocol.OPENAI_RESPONSES, "https://example.invalid/v1"),
+                )
+                profile = ResolvedAgentProfile(
+                    f"prof-{label}", f"{label}/m",
+                    RuntimeSpec(f"rt-{label}", label, rt_adapter.type, capabilities=caps),
+                    model.id, resolved_model=resolved_model,
+                )
+                target = MessageEnvelope.create(
+                    source=channel_address("web", "channel-web"), target=MANAGER_ADDRESS,
+                    message_type=MessageType.COMPLETION_DUE,
+                    payload={"text": "", "channel_context": {"chat_id": _CHAT}},
+                    metadata={"origin_channel_id": "channel-web"},
+                )
+                state: dict[str, Any] = {}
+                background_turn.register(agent, background_turn.TurnOrigin.COMPLETION, target, state)
+                with pytest.raises(model_use_override.OverrideUnavailable) as exc:
+                    await background_side_run.run_turn(
+                        agent,
+                        override_settings=AgentSettings(profile=profile),
+                        origin_kind=background_turn.TurnOrigin.COMPLETION,
+                        message="facts",
+                        metadata={},
+                        target=target,
+                        state=state,
+                    )
+                assert exc.value.reason == "read_only_not_enforced", label
+                assert state.get("override_error") == "read_only_not_enforced", label
+            assert started == []
+        finally:
+            await agent.stop()
+            await bus.shutdown()
+
+    run_db(check, monkeypatch, timeout=45)

@@ -2220,34 +2220,25 @@ class PlannerAgent:
                 override = await load_override_settings(
                     "gate", AgentType.PLANNER, project_id=plan.project_id or None, task_id=self._task_id,
                 )
+                if override is not None:
+                    from . import gate_side_run
+
+                    snapshot = gate_side_run.capture_snapshot(self, plan, step, newest)
+                    reply, _raw_reply, side_run_profile, side_run_record_id = await gate_side_run.ask_gate(
+                        self, plan, step, messages, context, view, override_settings=override,
+                    )
+                    stale = await gate_side_run.verify_snapshot(self, plan, step, snapshot)
+                    if stale is not None:
+                        raise PlannerTurnError(f"stale gate side-run result ({stale})")
+                else:
+                    reply = await self._ask(TurnKind.GATE, self._gate_message(plan, step, messages, context,
+                                                                              fence=await untrusted.enabled()),
+                                            lambda text: parse_gate(text, context, view))
             except OverrideUnavailable as exc:
                 raise PlannerTurnError(
                     f"gate override unavailable ({exc.reason}): {exc}",
                     failure=failures.Failure(failures.FailureCause.PROFILE),
                 ) from None
-            if override is not None:
-                from . import gate_side_run
-
-                snapshot = gate_side_run.capture_snapshot(self, plan, step, newest)
-                reply, raw_reply, side_run_profile, side_run_record_id = await gate_side_run.ask_gate(
-                    self, plan, step, messages, context, view, override_settings=override,
-                )
-                stale = await gate_side_run.verify_snapshot(self, plan, step, snapshot)
-                if stale is None:
-                    revalidated, stale = gate_side_run.revalidate_for_plan(self, plan, raw_reply, context, snapshot)
-                    if revalidated is not None:
-                        reply = revalidated
-                if stale is not None:
-                    await self._activity(
-                        "phase",
-                        f"Discarded stale gate side-run result for gate {step.label} ({stale})"[:500],
-                        category=db_activity.ActivityCategory.PROGRESS,
-                    )
-                    return
-            else:
-                reply = await self._ask(TurnKind.GATE, self._gate_message(plan, step, messages, context,
-                                                                          fence=await untrusted.enabled()),
-                                        lambda text: parse_gate(text, context, view))
         except PlannerTurnError as exc:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return

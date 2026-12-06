@@ -23,9 +23,10 @@ from .. import failures, untrusted
 from ..llmrec import control as llmrec
 from ..agent_settings import EMPTY_LIBRARY, Access, AgentSettings, AgentType, Launch
 from ..claude_cli import ClaudeRunRecorder, TurnBlocked
-from ..model_use_override import SideRunNoTools
+from ..model_use_override import OverrideUnavailable, SideRunNoTools
+from ..model_uses import Incompatibility
 from ..turn_request_cap import load_request_cap
-from ..runtimes import InProcessTools, RuntimeUnsupported
+from ..runtimes import InProcessTools, ReadOnly, RuntimeUnsupported
 from ..runtimes.runner.bridge import RpcFailure
 from ..runtimes.runner.protocol import ProtocolError as RunnerProtocolError
 from ..user_gates import GateState, MessageRole, conclusion_text, resolved
@@ -35,7 +36,6 @@ from .planner_protocol import (
     GateContext,
     GateReply,
     GateVerdict,
-    ProtocolError,
     TurnKind,
     parse_gate,
 )
@@ -122,6 +122,8 @@ async def verify_snapshot(
         return "gate_not_waiting"
     if gate.delivered_through != snapshot.delivered_through or gate.turns != snapshot.turns:
         return "cursor_advanced"
+    if _step_version(plan) != snapshot.step_version:
+        return "step_version_changed"
     try:
         rows = await db_user_gates.list_for_task(snapshot.task_id)
     except Exception:
@@ -136,17 +138,6 @@ async def verify_snapshot(
         if persisted_cursor != snapshot.delivered_through:
             return "persisted_cursor_advanced"
     return None
-
-
-def revalidate_for_plan(planner: PlannerAgent, plan: TaskPlan, raw_reply: str,
-                        context: GateContext, snapshot: GateSnapshot) -> tuple[GateReply | None, str | None]:
-    """If the plan drifted while the side run was in flight, re-parse against live state before committing."""
-    if _step_version(plan) == snapshot.step_version:
-        return None, None
-    try:
-        return parse_gate(raw_reply, context, planner._checked(plan.view())), None
-    except ProtocolError as exc:
-        return None, f"plan_drifted: {exc}"
 
 
 async def build_gate_prompt(
@@ -219,8 +210,6 @@ def record_gate_summary(
             f"Reply to user: {_clip(reply.chat.reply, 240)}"
         )
     planner._gate_side_run_notes = [*planner._gate_side_run_notes, note][-_MAX_GATE_NOTES:]
-    # Force a fresh plan view on the next main Planner turn so it sees the updated gate state and steps.
-    planner._plan_shown = None
 
 
 async def ask_gate(
@@ -249,6 +238,14 @@ async def ask_gate(
         access=Access.READ_ONLY,
         read_dirs=tuple(s.workspace.path for s in plan.steps if s.isolated and s.workspace is not None),
     )
+    if launch.read_only_mode is ReadOnly.CHECK:
+        raise OverrideUnavailable(
+            "gate",
+            launch.profile.id,
+            f"Agent Profile {launch.profile.name!r} cannot enforce read-only for gate",
+            reason=Incompatibility.READ_ONLY_NOT_ENFORCED.value,
+            reasons=(Incompatibility.READ_ONLY_NOT_ENFORCED.value,),
+        )
     launch = await llmrec.attach(launch, agent_id=planner.agent_id, task_id=planner._task_id,
                                  reuse=True, cwd=plan.work_dir)
     base_prompt = planner._system_prompt(plan, settings, knowledge, launch.settings.harness,

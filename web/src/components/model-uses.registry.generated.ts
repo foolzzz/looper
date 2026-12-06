@@ -6,28 +6,29 @@ export interface ModelUseRegistryEntry {
   readonly role: string;
   readonly group: string;
   readonly follows: "manager" | "previous_session" | "seat" | "planner" | null;
+  readonly setting_scope: "role" | "use" | "follow";
 }
 
-/** The registry's id/role/group/follows rows in registry order; the structural test pins editor coverage to this. */
+/** The registry rows in registry order. The structural test pins editor coverage to this. */
 export const MODEL_USE_REGISTRY: readonly ModelUseRegistryEntry[] = [
-  { id: "manager", role: "manager", group: "conversation", follows: null },
-  { id: "manager.background", role: "manager", group: "conversation", follows: "manager" },
-  { id: "manager.handoff", role: "manager", group: "conversation", follows: "previous_session" },
-  { id: "planner", role: "planner", group: "task_execution", follows: null },
-  { id: "worker", role: "worker", group: "task_execution", follows: null },
-  { id: "reviewer", role: "reviewer", group: "task_execution", follows: null },
-  { id: "consult", role: "worker", group: "task_execution", follows: "seat" },
-  { id: "explorer", role: "explorer", group: "task_execution", follows: null },
-  { id: "task_manager", role: "task_manager", group: "task_execution", follows: null },
-  { id: "processor.subscription", role: "processor", group: "message_processing", follows: null },
-  { id: "processor.extraction", role: "processor", group: "message_processing", follows: null },
-  { id: "processor.intent_recognition", role: "processor", group: "message_processing", follows: null },
-  { id: "processor.leads_backfill", role: "processor", group: "message_processing", follows: null },
-  { id: "leads_check", role: "leads_check", group: "message_processing", follows: null },
-  { id: "advisor", role: "advisor", group: "review_advice", follows: null },
-  { id: "advice_check", role: "advice_check", group: "review_advice", follows: null },
-  { id: "outbound_check", role: "outbound_check", group: "review_advice", follows: null },
-  { id: "memory_draft", role: "memory_draft", group: "memory", follows: null },
-  { id: "memory_retro", role: "memory_retro", group: "memory", follows: null },
-  { id: "gate", role: "planner", group: "task_execution", follows: "planner" },
+  { id: "manager", role: "manager", group: "conversation", follows: null, setting_scope: "role" },
+  { id: "manager.background", role: "manager", group: "conversation", follows: "manager", setting_scope: "use" },
+  { id: "manager.handoff", role: "manager", group: "conversation", follows: "previous_session", setting_scope: "follow" },
+  { id: "planner", role: "planner", group: "task_execution", follows: null, setting_scope: "role" },
+  { id: "worker", role: "worker", group: "task_execution", follows: null, setting_scope: "role" },
+  { id: "reviewer", role: "reviewer", group: "task_execution", follows: null, setting_scope: "role" },
+  { id: "consult", role: "worker", group: "task_execution", follows: "seat", setting_scope: "use" },
+  { id: "explorer", role: "explorer", group: "task_execution", follows: null, setting_scope: "role" },
+  { id: "task_manager", role: "task_manager", group: "task_execution", follows: null, setting_scope: "role" },
+  { id: "processor.subscription", role: "processor", group: "message_processing", follows: null, setting_scope: "role" },
+  { id: "processor.extraction", role: "processor", group: "message_processing", follows: null, setting_scope: "role" },
+  { id: "processor.intent_recognition", role: "processor", group: "message_processing", follows: null, setting_scope: "role" },
+  { id: "processor.leads_backfill", role: "processor", group: "message_processing", follows: null, setting_scope: "role" },
+  { id: "leads_check", role: "leads_check", group: "message_processing", follows: null, setting_scope: "role" },
+  { id: "advisor", role: "advisor", group: "review_advice", follows: null, setting_scope: "role" },
+  { id: "advice_check", role: "advice_check", group: "review_advice", follows: null, setting_scope: "role" },
+  { id: "outbound_check", role: "outbound_check", group: "review_advice", follows: null, setting_scope: "role" },
+  { id: "memory_draft", role: "memory_draft", group: "memory", follows: null, setting_scope: "role" },
+  { id: "memory_retro", role: "memory_retro", group: "memory", follows: null, setting_scope: "role" },
+  { id: "gate", role: "planner", group: "task_execution", follows: "planner", setting_scope: "use" },
 ];

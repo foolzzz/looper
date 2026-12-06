@@ -40,6 +40,7 @@ class CocoRuntime(CodexRuntime):
     effort_levels = ()
     isolation_id = COCO.layout_id
     read_only = ReadOnly.SANDBOX
+    can_fork_consult = False
     provider_env_owned = frozenset({"TRAE_HOME", "TRAECLI_HOME"})
 
     def auth_kinds_for(self, launcher: Launcher) -> frozenset[AuthKind]:

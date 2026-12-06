@@ -15,6 +15,7 @@ Tests every entry point and guard required for Option A:
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -291,17 +292,20 @@ def test_gate_side_run_pins_same_override_binding_for_repair_turn_and_leaves_cur
 def test_gate_side_run_discards_stale_snapshot_without_advancing_cursor_or_closing(
     planner_claude: Any, agent_db: Any, gates_on: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """If the gate cursor advances or gate closes while the side run is in flight, its result is discarded."""
+    """When verify_snapshot fails, count the failure, set failed_through, notify the user and honour retry wait."""
     async def mutate_cursor_in_flight(turn_no: int, _text: str) -> None:
         if turn_no == 1:
-            # Simulate concurrent cursor advance / close in persisted store while side run is running.
+            # Simulate concurrent cursor advance in persisted store while side run is running.
             gate_row = _gate(agent_db)
             assert gate_row is not None
             gate_row["delivered_through"] = 999
 
     side_log, _sessions = _install_side_runtime(
         monkeypatch,
-        [_gate_reply("Stale close", "close", SETTLED, summary=SUMMARY, action="none", final=FINAL)],
+        [
+            _gate_reply("Stale close", "close", SETTLED, summary=SUMMARY, action="none", final=FINAL),
+            _gate_reply("Should not retry immediately", "continue", OPEN_Q1),
+        ],
         on_turn=mutate_cursor_in_flight,
     )
     claude = planner_claude(plan(GATE))
@@ -310,15 +314,196 @@ def test_gate_side_run_discards_stale_snapshot_without_advancing_cursor_or_closi
         await h.start()
         await h.until(lambda: (_gate(agent_db) or {}).get("state") == "open")
         await _write_entry(h, agent_db, "Use PostgreSQL")
-        await h.until(lambda: any("Discarded stale gate side-run result" in a for a in activity(agent_db)))
+        await h.until(lambda: (_gate(agent_db) or {}).get("failures") == 1)
+        # Re-triggering a planner gate event immediately must honour GATE_RETRY_WAIT_SEC (no immediate retry).
+        await h.bus.publish(MessageEnvelope.create(
+            source=WEB, target=planner_address("t1"),
+            message_type=MessageType.GATE_MESSAGE, payload={"task_id": "t1", "gate": "g1"},
+        ))
+        await asyncio.sleep(0.1)
 
     drive(claude, always(WORK_OK), scenario)
 
     assert len(side_log) == 1
     gate_row = _gate(agent_db)
     assert gate_row is not None and gate_row["state"] in ("open", "discussing")
+    assert gate_row["failures"] == 1
+    first_user_msg = next(m for m in agent_db.store.gate_messages if m["role"] == "user")
+    assert gate_row["failed_through"] == first_user_msg["id"]
+    assert gate_row["failed_at"] is not None
+    assert any(
+        m["role"] == "looper" and m["kind"] == "error" and "persisted_cursor_advanced" in m["text"]
+        for m in agent_db.store.gate_messages
+    )
     assert not any(m["kind"] == "closed" for m in agent_db.store.gate_messages)
     assert not any(e["kind"] == "supplement" and e.get("via") == "gate" for e in agent_db.store.journal["t1"])
+
+
+def test_gate_side_run_hard_refuses_step_version_change_without_reparsing(
+    planner_claude: Any, agent_db: Any, gates_on: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A step-version change during a gate side run is a hard refusal (no reparse) using the failure/retry path."""
+    live_planner: list[Any] = []
+
+    async def mutate_step_version_in_flight(turn_no: int, _text: str) -> None:
+        if turn_no == 1:
+            # Mutate a sibling step on the live plan while the gate reply itself would still parse validly.
+            plan_obj = live_planner[0]._plan
+            sibling = next(s for s in plan_obj.steps if s.label == "s1")
+            sibling.retries += 1
+
+    side_log, _sessions = _install_side_runtime(
+        monkeypatch,
+        [
+            _gate_reply("Close despite drifted plan", "close", SETTLED, summary=SUMMARY, action="none"),
+            _gate_reply("Should not retry immediately", "continue", OPEN_Q1),
+        ],
+        on_turn=mutate_step_version_in_flight,
+    )
+    claude = planner_claude(plan(step("s1"), GATE))
+
+    async def scenario(h: Any) -> None:
+        live_planner.append(h.planner)
+        await h.start()
+        await h.until(lambda: (_gate(agent_db) or {}).get("state") == "open" and h.work_items)
+        await _write_entry(h, agent_db, "Use PostgreSQL")
+        await h.until(lambda: (_gate(agent_db) or {}).get("failures") == 1)
+        # Immediate event must not bypass GATE_RETRY_WAIT_SEC.
+        await h.bus.publish(MessageEnvelope.create(
+            source=WEB, target=planner_address("t1"),
+            message_type=MessageType.GATE_MESSAGE, payload={"task_id": "t1", "gate": "g1"},
+        ))
+        await asyncio.sleep(0.1)
+
+    drive(claude, hold_first(), scenario)
+
+    assert len(side_log) == 1
+    gate_row = _gate(agent_db)
+    assert gate_row is not None and gate_row["state"] in ("open", "discussing")
+    assert gate_row["delivered_through"] == 0
+    assert gate_row["failures"] == 1
+    first_user_msg = next(m for m in agent_db.store.gate_messages if m["role"] == "user")
+    assert gate_row["failed_through"] == first_user_msg["id"]
+    assert gate_row["failed_at"] is not None
+    assert any(
+        m["role"] == "looper" and m["kind"] == "error" and "step_version_changed" in m["text"]
+        for m in agent_db.store.gate_messages
+    )
+    assert not any(m["kind"] == "closed" for m in agent_db.store.gate_messages)
+    assert not any(e["kind"] == "supplement" and e.get("via") == "gate" for e in agent_db.store.journal["t1"])
+
+
+def test_gate_side_run_refuses_non_enforcing_runtime_without_starting_in_work_dir(
+    planner_claude: Any, agent_db: Any, gates_on: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every CHECK-mode runtime class is refused before starting a gate side session in the live task directory."""
+    from looper.agents.profile_registry import (
+        Endpoint,
+        ModelSpec,
+        ProviderSpec,
+        ResolvedAgentProfile,
+        ResolvedModel,
+        RuntimeSpec,
+    )
+    from looper.agents.runtimes import ApiProtocol, AuthKind, Capability, ReadOnly, VendorType
+    from looper.agents.tiers import planner as planner_mod
+
+    started: list[str] = []
+
+    def forbid_start(self, label: str):
+        started.append(label)
+        raise AssertionError("non-enforcing runtime must never create or start a gate side session")
+
+    check_cases = []
+    for rt_type, rt_adapter in sorted(ADAPTERS.items()):
+        if rt_adapter.read_only_for(rt_adapter.capabilities) is ReadOnly.CHECK:
+            check_cases.append((rt_type, rt_adapter, rt_adapter.capabilities))
+        degraded = rt_adapter.capabilities - {Capability.READ_TOOLS}
+        if rt_adapter.read_only_for(rt_adapter.capabilities) is not ReadOnly.CHECK and (
+            rt_adapter.read_only_for(degraded) is ReadOnly.CHECK
+        ):
+            check_cases.append((f"{rt_type}-degraded", rt_adapter, degraded))
+    assert {"acp", "api", "cursor-agent", "omp-degraded"} <= {label for label, _, _ in check_cases}
+
+    for _label, rt_adapter, _caps in check_cases:
+        monkeypatch.setattr(rt_adapter, "resident_session", forbid_start.__get__(rt_adapter, type(rt_adapter)))
+
+    # Exercise end-to-end through _gate_turn for EVERY CHECK-mode runtime class in the catalogue!
+    profiles = []
+    for label, rt_adapter, caps in check_cases:
+        provider = ProviderSpec(
+            f"prov-{label}", f"Provider {label}", VendorType.CUSTOM, AuthKind.API_KEY,
+            api_key="synthetic-key",
+        )
+        model = ModelSpec(f"m-{label}", provider.id, "synthetic-m", ApiProtocol.OPENAI_RESPONSES)
+        resolved_model = ResolvedModel(
+            model, provider, Endpoint(provider.id, ApiProtocol.OPENAI_RESPONSES, "https://example.invalid/v1"),
+        )
+        profiles.append((label, ResolvedAgentProfile(
+            f"prof-{label}", f"{label}/synthetic-m",
+            RuntimeSpec(f"rt-{label}", label, rt_adapter.type, capabilities=caps),
+            model.id, resolved_model=resolved_model,
+        )))
+
+    current: list[ResolvedAgentProfile] = [profiles[0][1]]
+
+    async def return_check_override(use_id: str, role: AgentType, **kwargs: Any) -> AgentSettings | None:
+        return AgentSettings(profile=current[0]) if use_id == "gate" else None
+
+    monkeypatch.setattr(planner_mod, "load_override_settings", return_check_override)
+    claude = planner_claude(plan(GATE))
+
+    async def scenario(h: Any) -> None:
+        await h.start()
+        await h.until(lambda: (_gate(agent_db) or {}).get("state") == "open")
+        for idx, (label, prof) in enumerate(profiles, start=1):
+            current[0] = prof
+            await _write_entry(h, agent_db, f"Use PostgreSQL ({label})")
+            await h.until(lambda n=idx: sum(
+                1 for m in agent_db.store.gate_messages if m["kind"] == "error"
+            ) >= n)
+
+    drive(claude, always(WORK_OK), scenario)
+
+    assert started == []
+    assert len(claude.turns()) == 1  # main Planner never ran [GATE]
+    assert _gate(agent_db)["delivered_through"] == 0
+    errors = [m["text"] for m in agent_db.store.gate_messages if m["kind"] == "error"]
+    assert len(errors) == len(profiles)
+    assert all("read_only_not_enforced" in text for text in errors)
+
+
+def test_gate_side_run_preserves_planner_incremental_plan_shown_cursor(
+    planner_claude: Any, agent_db: Any, gates_on: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Committing a gate side-run result leaves the main Planner's incremental _plan_shown cursor intact."""
+    _install_side_runtime(monkeypatch, [
+        _gate_reply("Still discussing.", "continue", OPEN_Q1),
+        _gate_reply("Done.", "close", SETTLED, summary=SUMMARY, action="none", final=FINAL),
+    ])
+    claude = planner_claude(plan(step("s1"), GATE), decide("accept", summary="s1 done"))
+    shown_before: list[Any] = []
+    shown_after_continue: list[Any] = []
+
+    async def scenario(h: Any) -> None:
+        await h.start()
+        await h.until(lambda: (_gate(agent_db) or {}).get("state") == "open" and h.work_items)
+        # Seed _plan_shown as if the main Planner already rendered an incremental plan view.
+        from looper.agents.tiers.plan_view import PlanShown
+
+        marker = PlanShown(items={"s1": "initial"}, progress=(), turns_since_full=2)
+        h.planner._plan_shown = marker
+        shown_before.append(marker)
+        await _write_entry(h, agent_db, "First thought")
+        await h.until(lambda: (_gate(agent_db) or {}).get("turns") == 1)
+        shown_after_continue.append(h.planner._plan_shown)
+        await h.release(WORK_OK)
+        await _write_entry(h, agent_db, "PostgreSQL")
+        await h.finished()
+
+    drive(claude, hold_first(), scenario)
+
+    assert shown_after_continue[0] is shown_before[0]
 
 
 def test_gate_side_run_reports_unavailable_override_without_silently_falling_back_to_main(
