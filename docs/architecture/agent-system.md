@@ -6399,6 +6399,31 @@ with 3 plugins and 104 skills, the first request of a minimal `--print` run
 on Opus went from 15,674 to 29,114 tokens (`/context`: skills 2.1k → 10k
 tokens, plugin hook context 3.8k).
 
+### Model modes
+
+Settings → Model uses displays the selected mode, deviations from its assignments,
+and compatibility reasons. Operators can copy either built-in mode, create and
+edit custom modes, or save the current assignments. The generated
+`loopercli model-modes` commands provide the same operations.
+
+A switch checks the full target and applies its role-layer Profile assignments
+in one transaction. If it affects subscription confirmations, running steps,
+or existing overrides, the response requests a single acknowledgement with
+those counts. Running steps keep their starting Profile and stored overrides
+continue to apply.
+
+The built-in `claude` mode uses the built-in role defaults. The `deepseek` mode
+looks up the `dsh/deepseek-v4-pro` and `dsh/deepseek-flash` Profiles by name.
+The DSH runner uses the DeepSeek Anthropic Messages endpoint and a provider with
+an empty environment list. Complete all four catalog prices for each model
+before switching. The built-in price table gives these values in USD per million
+tokens.
+
+| Catalog model | Input | Output | Cache read | Cache write |
+| --- | ---: | ---: | ---: | ---: |
+| `deepseek-v4-pro[1m]` | 1.32 | 3.96 | 0.044 | 1.32 |
+| `deepseek-flash[1m]` | 0.30 | 1.20 | 0.006 | 0.30 |
+
 ### Moving the configuration: export and import
 
 `loopercli config export <file>` and `loopercli config import <file>`

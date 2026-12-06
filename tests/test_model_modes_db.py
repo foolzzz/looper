@@ -269,3 +269,58 @@ def test_assignment_shape_is_checked_on_create_and_update(monkeypatch, use_id, r
             assert {"use_id": use_id, "reasons": [reason]} in error.value.details["items"]
         assert await pool.fetchval("SELECT count(*) FROM model_modes") == 1
     run_db(check, monkeypatch)
+
+
+def test_builtin_deepseek_switches_with_a_complete_runner_binding(monkeypatch):
+    from looper.agents.runtimes import ADAPTERS, dsh
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from looper.agents.runtimes.pricing import BUILTIN_PRICES, PRICE_FIELDS
+
+    runner = DshRunnerRuntime(None, dsh=None)
+
+    async def check(pool):
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) "
+            "VALUES ('rt-mode-dsh', 'DSH mode fixture', 'dsh', 'native', $1)",
+            [item.value for item in runner.capabilities])
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type) "
+            "VALUES ('provider-mode-dsh', 'Mode fixture', 'api_key', 'deepseek')")
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('provider-mode-dsh', 'anthropic-messages', 'https://api.deepseek.com/anthropic')")
+        for suffix in ("deepseek-v4-pro", "deepseek-flash"):
+            prices = BUILTIN_PRICES[suffix]
+            await pool.execute(
+                "INSERT INTO llm_models (id, provider_id, protocol, name, background_model, "
+                "input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok, cache_write_usd_per_mtok) "
+                "VALUES ($1, 'provider-mode-dsh', 'anthropic-messages', $2, 'deepseek-flash', $3, $4, $5, $6)",
+                f"model-fixture-{suffix}", f"{suffix}[1m]", *(getattr(prices, field) for field in PRICE_FIELDS))
+            await pool.execute(
+                "INSERT INTO agent_profiles (id, name, runtime_id, model_id, effort) "
+                "VALUES ($1, $2, 'rt-mode-dsh', $3, 'high')",
+                f"agent-fixture-{suffix}", f"dsh/{suffix}", f"model-fixture-{suffix}")
+
+        async def reasons(use):
+            mode = await model_modes.get_mode("deepseek")
+            return next(item["reasons"] for item in mode["items"] if item["use_id"] == use)
+
+        monkeypatch.setitem(ADAPTERS, "dsh", dsh.DshRuntime())
+        assert "not_claude_code" in await reasons("task_manager")
+        monkeypatch.setitem(ADAPTERS, "dsh", runner)
+        assert "api_key_missing" in await reasons("worker")
+        await pool.execute("INSERT INTO llm_provider_secrets VALUES ('provider-mode-dsh', 'synthetic-test-value')")
+        await pool.execute("UPDATE llm_models SET cache_write_usd_per_mtok=NULL WHERE id='model-fixture-deepseek-v4-pro'")
+        assert "prices_incomplete" in await reasons("manager")
+        await pool.execute("UPDATE llm_models SET cache_write_usd_per_mtok=1.32 WHERE id='model-fixture-deepseek-v4-pro'")
+        await pool.execute(
+            "UPDATE llm_providers SET env = '[{\"key\":\"REGION\",\"value\":\"fixture\"}]' "
+            "WHERE id='provider-mode-dsh'")
+        assert "provider_env_unsupported" in await reasons("worker")
+        await pool.execute("UPDATE llm_providers SET env = '[]' WHERE id='provider-mode-dsh'")
+        result = await model_modes.switch_mode("deepseek", acknowledge=True)
+        assert result["status"] == "applied"
+        assert result["mode"]["usable"]
+        assert any(item["reason"] == "task_manager_runtime_without_sandbox" for item in result["warnings"])
+        assert (await model_modes.switch_mode("claude", acknowledge=True))["mode"]["current"]
+    run_db(check, monkeypatch)

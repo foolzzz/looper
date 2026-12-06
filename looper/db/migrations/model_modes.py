@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS model_mode_state (
 """
 
 
-async def pending(conn):
+async def pending(conn) -> bool:
     # On a fresh schema the baseline runner has already installed fresh_ddl.
     return not await conn.fetchval(
         "SELECT to_regclass('model_modes') IS NOT NULL "
@@ -34,7 +34,7 @@ async def pending(conn):
     )
 
 
-async def apply(conn, *, sql, state):
+async def apply(conn, *, sql, state) -> bool:
     if not await pending(conn):
         return False
     await conn.execute(fresh_ddl)

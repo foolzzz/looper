@@ -163,10 +163,10 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
   return (
     <Card className="space-y-4 p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <h2 className="text-sm font-semibold">模型模式</h2>
           <p className="text-sm text-muted-foreground">
-            {data ? <>当前模式 <strong className="text-foreground">{active?.name ?? "自定义未保存"}</strong></> : "正在读取模式…"}
+            {data ? <>当前模式 <strong className="break-all text-foreground">{active?.name ?? "自定义未保存"}</strong></> : "正在读取模式…"}
           </p>
           {!!matching?.length && <p className="text-xs text-muted-foreground">相同指派：{matching.map((mode) => mode.name).join("、")}</p>}
           {data && disabled && !busy && <p className="text-xs text-muted-foreground">仅操作者可更改模式</p>}
@@ -229,7 +229,7 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
       }}
       className="m-auto max-h-[85dvh] w-[min(36rem,calc(100%_-_2rem))] overflow-y-auto rounded-lg border border-border bg-card p-4 text-card-foreground backdrop:bg-background/75">
         {confirmation ? <div className="space-y-4">
-          <h3 id="mode-dialog-title" className="font-semibold">确认使用 {confirmation.impact.mode.name}</h3>
+          <h3 id="mode-dialog-title" className="break-words font-semibold">确认使用 {confirmation.impact.mode.name}</h3>
           <ul className="space-y-2 text-sm text-muted-foreground">
             <li>需重新确认的订阅 {confirmation.impact.affected_subscriptions ?? 0}</li>
             <li>保留原 Profile 的运行：Worker {confirmation.impact.running_steps?.worker ?? 0}，Reviewer {confirmation.impact.running_steps?.reviewer ?? 0}</li>
