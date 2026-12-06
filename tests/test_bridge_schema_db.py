@@ -112,9 +112,10 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
                 elif table == "agent_runtimes":
                     assert after[table] == [{**r, "launcher": "native"} for r in before[table]]
                 elif table == "chat_messages":
+                    # The missing-card bitset is nullable. Existing rows stay NULL: nothing was recorded.
                     assert after[table] == [
                         {**r, "manager_session": None, "sender_kind": None, "sender_name": None,
-                         "entry_kind": None}
+                         "entry_kind": None, "cards_undelivered": None}
                         for r in before[table]]
                 elif table == "library_items":
                     # Machine imports have no project-skill version; every historical field stays intact.

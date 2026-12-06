@@ -7,6 +7,7 @@ developer tool — an in-process asyncio bus is the right fit.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -260,6 +261,202 @@ class MessageJournal:
                                                      for _, raw in entries))
         return found
 
+    def _sent_with_cards_dir(self) -> Path:
+        return self._dir / "sent-with-cards"
+
+    def _card_accepted_dir(self) -> Path:
+        return self._dir / "card-accepted"
+
+    def repair_partial_card_append(self) -> None:
+        """Drop a torn trailing line left by a crash during a card append, before the journal is validated.
+
+        The intent still names every card. A torn line is removed only when that intent still owes a card that is
+        not a complete line, so an unrelated corrupt line is left for validation to refuse. A trailing envelope that
+        is already valid JSON keeps its missing newline.
+        """
+        path = self._journal_path
+        if not path.exists():
+            return
+        raw = path.read_bytes()
+        if not raw or raw.endswith(b"\n"):
+            return
+        directory = self._sent_with_cards_dir()
+        if not directory.is_dir():
+            return
+        owed: set[str] = set()
+        for intent in sorted(directory.glob("*.json")):
+            try:
+                payload = json.loads(intent.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            cards = payload.get("cards") if isinstance(payload, dict) else None
+            if not isinstance(cards, list):
+                continue
+            for card in cards:
+                if isinstance(card, dict) and isinstance(card.get("message_id"), str):
+                    owed.add(card["message_id"])
+        if not owed:
+            return
+        head, separator, tail = raw.rpartition(b"\n")
+        complete = head + separator if separator else b""
+        present: set[str] = set()
+        if complete:
+            try:
+                text = complete.decode("utf-8")
+            except UnicodeError:
+                return
+            for line in text.split("\n"):
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    return
+                if isinstance(item, dict) and isinstance(item.get("message_id"), str):
+                    present.add(item["message_id"])
+        if owed <= present:
+            return
+        try:
+            tail_text = tail.decode("utf-8")
+            parsed = json.loads(tail_text)
+        except (UnicodeError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("message_id"), str):
+            self._replace(path, (complete.decode("utf-8") if complete else "") + tail_text + "\n")
+            return
+        self._replace(path, complete.decode("utf-8") if complete else "")
+
+    def stage_card_accepted(self, message_id: str, evidence: dict[str, Any]) -> None:
+        """Durably record acceptance before the journal lock is taken.
+
+        The file is the commit point. A stop while the journal line is still waiting for the lock leaves it for
+        shutdown or the next start, so the card is not sent again.
+        """
+        if not isinstance(message_id, str) or not message_id:
+            raise ValueError("card acceptance needs a message id")
+        if not isinstance(evidence, dict):
+            raise TypeError("card acceptance evidence must be an object")
+        directory = self._card_accepted_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{hashlib.sha256(message_id.encode()).hexdigest()}.json"
+        self._replace(path, json.dumps({"message_id": message_id, "accepted": dict(evidence)}, ensure_ascii=False))
+        self._fsync_dir(directory)
+
+    def apply_card_accepted(self) -> None:
+        """Copy staged acceptance onto the journal line, then drop the stage. Repeating it does not send the card."""
+        directory = self._card_accepted_dir()
+        if not directory.is_dir():
+            return
+        for path in sorted(directory.glob("*.json")):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"invalid card acceptance at {path}") from exc
+            if not isinstance(payload, dict):
+                raise ValueError(f"invalid card acceptance at {path}")
+            message_id, evidence = payload.get("message_id"), payload.get("accepted")
+            if not isinstance(message_id, str) or not isinstance(evidence, dict):
+                raise ValueError(f"invalid card acceptance at {path}")
+            if self.note_card_accepted(message_id, evidence) or message_id in self._delivered:
+                path.unlink()
+        self._fsync_dir(directory)
+
+    def stage_sent_with_cards(self, parent_id: str, cards: Sequence[dict[str, Any]]) -> None:
+        """Write the answer's delivered mark and its card units before taking the journal lock.
+
+        The file is the commit point. A crash while the apply is still waiting for the lock leaves it for the next
+        start, so the answer is not sent again and the cards are not lost.
+        """
+        directory = self._sent_with_cards_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{hashlib.sha256(parent_id.encode()).hexdigest()}.json"
+        self._replace(path, json.dumps({"settle": [parent_id], "cards": list(cards)}, ensure_ascii=False))
+        self._fsync_dir(directory)
+
+    def _append_complete(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        """Append complete envelopes in one replace, so a crash cannot leave a torn journal line."""
+        if not envelopes:
+            return
+        existing = self._journal_path.read_text(encoding="utf-8") if self._journal_path.exists() else ""
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        self._replace(self._journal_path, existing + "".join(
+            json.dumps(envelope.to_dict(), ensure_ascii=False) + "\n" for envelope in envelopes))
+        for _envelope in envelopes:
+            WRITES.record("append")
+
+    def apply_sent_with_cards(self) -> None:
+        """Append any card units the intent names that are not in the journal yet, fsync the parent's delivered mark,
+        then drop the intent. Repeating it does not append a card twice.
+
+        A torn trailing line from a crash during an earlier append is removed first, and only when this intent still
+        owes a card. The cards that are missing are then written together, so this apply itself cannot tear a line.
+        """
+        self.repair_partial_card_append()
+        directory = self._sent_with_cards_dir()
+        if not directory.is_dir():
+            return
+        present = {raw["message_id"] for _, raw in self._entries()} if self._journal_path.exists() else set()
+        for path in sorted(directory.glob("*.json")):
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError(f"invalid sent-with-cards intent at {path}")
+            cards, settle = payload.get("cards"), payload.get("settle")
+            if not isinstance(cards, list) or not isinstance(settle, list):
+                raise ValueError(f"invalid sent-with-cards intent at {path}")
+            missing: list[MessageEnvelope] = []
+            for card in cards:
+                if not isinstance(card, dict) or not isinstance(card.get("message_id"), str):
+                    raise ValueError(f"invalid sent-with-cards card at {path}")
+                if card["message_id"] in present:
+                    continue
+                missing.append(MessageEnvelope.from_dict(card))
+                present.add(card["message_id"])
+            self._append_complete(missing)
+            self._mark_durable([item for item in settle if isinstance(item, str) and item])
+            path.unlink()
+        self._fsync_dir(directory)
+
+    def _mark_durable(self, message_ids: Sequence[str]) -> None:
+        """Append ids to delivered.txt and fsync before they count as delivered. ``mark_delivered_many`` does not."""
+        pending = [message_id for message_id in message_ids if message_id not in self._delivered]
+        if not pending:
+            return
+        fd = os.open(self._delivered_path(), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+        try:
+            for message_id in pending:
+                os.write(fd, (message_id + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self._delivered.update(pending)
+        WRITES.record("delivered")
+
+    def _fsync_dir(self, directory: Path) -> None:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def note_card_accepted(self, message_id: str, evidence: dict[str, Any]) -> bool:
+        """Record that the platform accepted this card unit, on its journal line. False when the unit is not stored."""
+        if not isinstance(evidence, dict):
+            raise TypeError("card acceptance evidence must be an object")
+        entries = self._entries()
+        found = False
+        for _, raw in entries:
+            if raw["message_id"] != message_id:
+                continue
+            follow = raw.get("metadata", {}).get("card_follow_up")
+            if isinstance(follow, dict):
+                follow["accepted"] = dict(evidence)
+                found = True
+        if found:
+            self._replace(self._journal_path, "".join(json.dumps(raw, ensure_ascii=False) + "\n"
+                                                     for _, raw in entries))
+        return found
+
     def compact(self) -> None:
         """Remove delivered entries only after validating the complete journal."""
         if not self._journal_path.exists():
@@ -355,7 +552,14 @@ class MessageBus:
         re-run work for tasks that were stopped when the server restarted.
         """
         journal = self._journal
+        # A torn card line must be repaired before transition validates the journal, or startup never reaches the
+        # intent and the outbound queue does not open.
+        await self._journal_io(journal.repair_partial_card_append)
         await journal.run_exclusive(journal.transition)
+        # An intent staged before a crash has the answer's mark and its card units. Apply it before the scan, so the
+        # answer is not queued again and the cards are. Staged acceptance is applied after the card lines exist.
+        await self._journal_io(journal.apply_sent_with_cards)
+        await self._journal_io(journal.apply_card_accepted)
         replay: list[MessageEnvelope] = []
         dropped = 0
         for envelope in await journal.run_exclusive(journal.undelivered):
@@ -404,6 +608,62 @@ class MessageBus:
                 await self._deliver(envelope, journaled=True)
         else:
             await self._deliver(envelope)
+
+    async def remember_for_replay(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        """Append envelopes the next start replays, without queueing them for this process.
+
+        An empty list returns without waiting. The appends share one journal lock so a compaction cannot drop a line
+        that is still being written; they do not take the delivered-mark lock.
+        """
+        kept = [envelope for envelope in envelopes if _journaled(envelope)]
+        if not kept:
+            return
+        async with self._journal_lock:
+            for envelope in kept:
+                await self._journal_io(self._journal.append, envelope)
+
+    async def commit_sent_with_cards(self, parent_id: str, cards: Sequence[MessageEnvelope]) -> None:
+        """Make the answer's delivered mark and its card units durable together.
+
+        The intent is staged before the journal lock. A stop while the apply waits does not cancel that apply, and a
+        crash at the same wait leaves the intent for the next start. A stage that fails leaves the answer unmarked.
+        """
+        payloads = [envelope.to_dict() for envelope in cards if _journaled(envelope)]
+        if not payloads:
+            self.settle_soon([parent_id])
+            return
+
+        async def commit() -> None:
+            try:
+                await self._journal_io(self._journal.stage_sent_with_cards, parent_id, payloads)
+                async with self._journal_lock:
+                    await self._journal_io(self._journal.apply_sent_with_cards)
+            except Exception:
+                logger.warning("could not commit a delivered answer with its cards; a restart sends the answer again",
+                               exc_info=True)
+                raise
+
+        task = asyncio.get_running_loop().create_task(commit())
+        self._settling.add(task)
+        task.add_done_callback(self._settling.discard)
+        await asyncio.shield(task)
+
+    async def note_card_accepted(self, message_id: str, evidence: dict[str, Any]) -> None:
+        """Durably record that a card unit was accepted, serialized with append and compaction.
+
+        The acceptance file is written before the journal lock, and that write is not cancelled with the caller.
+        The lock wait after it is cancellable. A stop there leaves the file; shutdown or the next start copies it
+        onto the journal line, and the card is not sent again. The plain-text fallback uses this same wait.
+        """
+        async def stage() -> None:
+            await self._journal_io(self._journal.stage_card_accepted, message_id, evidence)
+
+        task = asyncio.get_running_loop().create_task(stage())
+        self._settling.add(task)
+        task.add_done_callback(self._settling.discard)
+        await asyncio.shield(task)
+        async with self._journal_lock:
+            await self._journal_io(self._journal.apply_card_accepted)
 
     async def _deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> None:
         msg_type = envelope.message_type.value if isinstance(envelope.message_type, MessageType) else envelope.message_type
@@ -533,14 +793,22 @@ class MessageBus:
         return q.qsize() if q else 0
 
     async def shutdown(self) -> None:
-        """Graceful shutdown: compact journal."""
+        """Graceful shutdown: finish delivered marks, apply any staged card commit, then compact the journal.
+
+        The waits run before the journal lock. A commit task takes that lock to apply, so waiting for it while the
+        lock is held would deadlock.
+        """
+        pending = tuple(task for task in tuple(self._settling) if not task.done())
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         async with self._journal_lock:
             try:
                 # A barrier is required even before start: channels can publish
                 # during startup, and cancelled publishers may still be writing.
                 await self._journal_io(lambda: None)
-                if self._settling:
-                    await asyncio.gather(*self._settling, return_exceptions=True)
+                await self._journal_io(self._journal.repair_partial_card_append)
+                await self._journal_io(self._journal.apply_sent_with_cards)
+                await self._journal_io(self._journal.apply_card_accepted)
                 if self._started:
                     await self._journal.run_exclusive(self._journal.compact)
                 self._started = False

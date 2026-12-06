@@ -63,13 +63,35 @@ async def get(id: int, *, pool: asyncpg.Pool | None = None) -> dict[str, Any] | 
 
 
 async def replace_rejected_body(id: int, body: Mapping[str, Any], *, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
-    """Replace one explicitly refused payload; possible or completed delivery is immutable."""
+    """Replace one explicitly refused payload and start a new delivery deadline.
+
+    The platform refused this body, so nothing was delivered. ``created_at`` is refreshed in the same update that
+    makes the row pending. A sent, uncertain, or otherwise-failed row is left unchanged.
+    """
     pool = pool or get_pool()
     await pool.execute("""
         UPDATE channel_outbox SET body=$2::jsonb, state='pending', next_attempt_at=now(),
-          error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL
+          attempts=0, created_at=now(),
+          error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL
         WHERE id=$1 AND state='failed' AND error_class='rejected' AND body<>$2::jsonb
         """, id, json.dumps(body))
+    row = await get(id, pool=pool)
+    assert row is not None
+    return row
+
+
+async def reopen_rejected(id: int, *, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
+    """Try a definitively rejected row again, with the same body and key. A sent or uncertain row is not reopened.
+
+    ``created_at`` is the start of the current delivery deadline. The platform refused this row, so nothing was
+    delivered, and the retry gets a new deadline instead of expiring the one that already ran out.
+    """
+    pool = pool or get_pool()
+    await pool.execute("""
+        UPDATE channel_outbox SET state='pending', next_attempt_at=now(), attempts=0, created_at=now(),
+          error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL
+        WHERE id=$1 AND state='failed' AND error_class='rejected'
+        """, id)
     row = await get(id, pool=pool)
     assert row is not None
     return row

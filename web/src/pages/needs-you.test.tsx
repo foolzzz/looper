@@ -141,18 +141,24 @@ describe("Needs you page", () => {
   });
 
   it("keeps catchup items alongside message-stream alerts", async () => {
-    vi.mocked(fetchAttention).mockResolvedValue({ read_at: "2026-11-22T12:00:00Z", total: 2, sections: [
-      { kind: "deliveries", state: "ok", count: 2, error: null, items: [
+    vi.mocked(fetchAttention).mockResolvedValue({ read_at: "2026-11-22T12:00:00Z", total: 3, sections: [
+      { kind: "deliveries", state: "ok", count: 3, error: null, items: [
         { key: "lark_catchup:synthetic", title: "Synthetic dropped window", context: "Lark", since: null,
           href: "#settings/channels", ref: null, facts: { source: "catchup", channel: "lark", fix: "Check catch-up" } },
         { key: "message-stream:1", title: "登录需处理", context: "synthetic-source", since: null,
           href: "#messages?collection=synthetic-source", ref: null,
           facts: { source: "message_stream", kind: "auth", fix: "核对绑定身份和登录" } },
+        { key: "delivery:cards:sess:msg", title: "1 cards not delivered", context: "", since: null,
+          href: "#chat", ref: null,
+          facts: { source: "cards", cards_undelivered: 1, channel: "telegram",
+            fix: "The answer was delivered. The missing cards are sent again after a restart." } },
       ] },
     ] });
     await render();
     expect(host.textContent).toContain("Lark catch-up dropped");
     expect(host.textContent).toContain("Check catch-up");
+    expect(host.textContent).toContain("Cards not delivered");
+    expect(host.textContent).toContain("1 cards not delivered");
     expect(host.textContent).toContain("消息流采集/对账需处理");
     expect(host.textContent).toContain("核对绑定身份和登录");
     expect(host.textContent).toContain("投递结果未知的通知不会自动重发");
@@ -358,15 +364,20 @@ describe("Needs you actions", () => {
         facts: { source: "subscription", channel: "lark" } }),
       attentionItem({ key: "message-stream:1", title: "采集要处理",
         facts: { source: "message_stream", kind: "auth" } }),
+      attentionItem({ key: "delivery:cards:sess:msg", title: "1 cards not delivered",
+        facts: { source: "cards", cards_undelivered: 1, channel: "telegram" } }),
     ])]);
     const section = host.querySelector('section[aria-label="Messages that may not have arrived"]')!;
     expect(section.textContent).toContain(CHECKED_COPY);
     const rows = section.querySelectorAll(":scope > ul > li, ul > li");
     const push = Array.from(rows).find((row) => row.textContent?.includes("Push may be missing"))!;
     const stream = Array.from(rows).find((row) => row.textContent?.includes("采集要处理"))!;
+    const cards = Array.from(rows).find((row) => row.textContent?.includes("1 cards not delivered"))!;
     expect(buttonNamed(push, "已核对")).toBeTruthy();
     expect(Array.from(push.querySelectorAll("button"), (node) => node.textContent)).not.toContain("知道了");
     expect(buttonNamed(stream, "知道了")).toBeTruthy();
+    expect(buttonNamed(cards, "知道了")).toBeTruthy();
+    expect(Array.from(cards.querySelectorAll("button"), (node) => node.textContent)).not.toContain("已核对");
     vi.mocked(callV1).mockResolvedValue({ count: 1, acknowledged: [], not_ackable: [], not_found: [] });
     await act(async () => { buttonNamed(push, "已核对").click(); });
     expect(callV1).toHaveBeenCalledWith("/api/v1/attention/ack", { keys: ["delivery:subscription:1"] });

@@ -40,3 +40,7 @@ window a chat still owes from a failed listing), within a bounded age, and
 hands each message to the same handler as a live event, once (see the Lark
 section of `agent-system.md`). The bot long-connection transport has no
 catch-up; messages sent to it during the restart gap can still be lost.
+
+An outbound card's own recovery, including a stop after the platform accepts
+it and a refused send that is tried again, is recorded in
+[Outbound card recovery](outbound-card-recovery.md).

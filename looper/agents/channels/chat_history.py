@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db import chat as db_chat
+from ...db.connection import PoolNotInitializedError
 from ..message import MessageEnvelope
 from .. import chat_attachments
 from .base import DeliveryFailure, DeliveryReceipt
@@ -56,3 +57,48 @@ async def record_reply(channel: str, envelope: MessageEnvelope, receipt: Deliver
                                            delivery_error=error, manager_session=record.get("manager_session"))
     except Exception:
         logger.warning("could not store a %s answer in %s", channel, record["session_id"], exc_info=True)
+
+
+def _missing_mask(indexes: list[int]) -> int:
+    """One bit per missing card index. Indexes past 30 do not fit the integer column and are left out."""
+    mask = 0
+    for index in indexes:
+        if 0 <= index < 31:
+            mask |= 1 << index
+    return mask
+
+
+async def note_cards_undelivered(envelope: MessageEnvelope, indexes: list[int]) -> None:
+    """Record which cards of a delivered answer did not go out, on the same chat row. The column is a bitset, never
+    text in the body. A storage failure is logged, never raised."""
+    record: Any = envelope.metadata.get(CHAT_RECORD)
+    mask = _missing_mask(indexes)
+    if mask <= 0 or not isinstance(record, dict) or not record.get("session_id") or not record.get("message_id"):
+        return
+    try:
+        await db_chat.set_cards_undelivered(record["session_id"], record["message_id"], mask)
+    except Exception:
+        logger.warning("could not note undelivered cards on %s", record.get("session_id"), exc_info=True)
+
+
+async def reconcile_delivered_card(follow: dict[str, Any]) -> bool:
+    """A replayed card arrived: clear its index on the parent's missing-card bitset. Clearing it again is a no-op.
+
+    True when there is nothing to clear or the clear landed. A storage failure is logged and returns False, never
+    raised, so the caller can leave the card unmarked and try the clear again.
+    """
+    record: Any = follow.get("record")
+    index = follow.get("index")
+    if not isinstance(record, dict) or not isinstance(index, int):
+        return True
+    if not record.get("session_id") or not record.get("message_id"):
+        return True
+    try:
+        await db_chat.clear_delivered_card(record["session_id"], record["message_id"], index)
+    except PoolNotInitializedError:
+        # This process has no chat database, so the missing-card bit was never stored.
+        return True
+    except Exception:
+        logger.warning("could not clear delivered card %s on %s", index, record.get("session_id"), exc_info=True)
+        return False
+    return True

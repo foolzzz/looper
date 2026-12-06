@@ -106,6 +106,50 @@ async def save_channel_message(
                            pool=conn)
 
 
+async def set_cards_undelivered(session_id: str, message_id: str, missing: int, *,
+                               pool: asyncpg.Pool | None = None) -> None:
+    """Bitset of card indexes that did not go out (bit ``i`` is card ``i``). Zero stores nothing.
+
+    Readers show how many bits are set. Clearing one index is idempotent (``clear_delivered_card``).
+    """
+    if missing <= 0:
+        return
+    await (pool or get_pool()).execute(
+        "UPDATE chat_messages SET cards_undelivered = $3 WHERE session_id = $1 AND message_id = $2",
+        session_id, message_id, missing)
+
+
+async def clear_delivered_card(session_id: str, message_id: str, index: int, *,
+                              pool: asyncpg.Pool | None = None) -> None:
+    """Clear card ``index`` from the missing-card bitset. A second clear of the same index changes nothing."""
+    if index < 0 or index >= 31:
+        return
+    await (pool or get_pool()).execute(
+        """
+        UPDATE chat_messages
+        SET cards_undelivered = NULLIF(cards_undelivered & ~(1 << $3), 0)
+        WHERE session_id = $1 AND message_id = $2
+          AND cards_undelivered IS NOT NULL
+          AND (cards_undelivered & (1 << $3)) <> 0
+        """,
+        session_id, message_id, index)
+
+
+async def cards_undelivered_since(since: datetime, *, limit: int,
+                                  pool: asyncpg.Pool | None = None) -> list[dict[str, Any]]:
+    """Answers in ``since`` whose text went out and whose cards did not, oldest first."""
+    rows = await (pool or get_pool()).fetch(
+        """
+        SELECT session_id, message_id, channel, cards_undelivered, created_at
+        FROM chat_messages
+        WHERE cards_undelivered > 0 AND created_at >= $1
+        ORDER BY created_at
+        LIMIT $2
+        """,
+        since, limit)
+    return [dict(row) for row in rows]
+
+
 async def list_messages(
     session_id: str,
     *,

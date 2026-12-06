@@ -71,6 +71,7 @@ const LEDGER_KINDS: Record<string, string> = { pending: "to-do", decision: "deci
 const DELIVERY_SOURCES: Record<string, string> = {
   subscription: "Subscription push", intent: "Intent message", task_end: "Task end notice",
   catchup: "Lark catch-up dropped",
+  cards: "Cards not delivered",
   message_stream: "消息流采集/对账需处理",
   message_default_on: "默认开启的消息抽取开始花费",
 };
@@ -154,10 +155,11 @@ function ackCount(section: AttentionSection): number {
   return section.acknowledged_count ?? section.acknowledged?.length ?? 0;
 }
 
-/** Single deliveries say 「已核对」. Catch-up gaps and message-stream alerts say 「知道了」. Both only stop the reminder. */
+/** Single deliveries say 「已核对」. Catch-up gaps, missing cards and message-stream alerts say 「知道了」. Both only stop the reminder. */
 function ackLabel(kind: AttentionKind, item: AttentionItem): string | null {
   if (!ACKABLE.has(kind)) return null;
-  if (kind === "deliveries" && item.facts.source !== "catchup" && item.facts.source !== "message_stream") return "已核对";
+  if (kind === "deliveries" && item.facts.source !== "catchup" && item.facts.source !== "message_stream"
+      && item.facts.source !== "cards") return "已核对";
   return "知道了";
 }
 

@@ -17,7 +17,8 @@ The sections, in this order (``KINDS``):
 - ``ledger``: the ledger's own open items that wait for the user (a to-do, a decision to confirm, anything overdue),
   while the ledger is on;
 - ``deliveries``: messages of the last ``DELIVERY_WINDOW`` that may not have arrived (``uncertain``: never sent
-  again, so the operator checks), persisted dropped Lark catch-up windows, and the stored notice that message leads
+  again, so the operator checks), persisted dropped Lark catch-up windows, answers whose text went out while some
+  cards did not (``cards_undelivered`` on the chat row), and the stored notice that message leads
   or intents started paid extraction because their switch defaults to on (``message_parts.default_on_notice``);
 - ``cost``: pending spend holds, while the cost guard enforces limits;
 - ``failure_holds``: environment and breaker holds, while failure handling is in act mode;
@@ -277,15 +278,32 @@ async def _default_on_items() -> list[dict[str, Any]]:
             for row in await message_parts.notices()]
 
 
+def _cards_item(row: Mapping[str, Any]) -> dict[str, Any]:
+    """One answer whose text was delivered and whose cards were not. The count is a fact, not words in a body."""
+    count = int(row["cards_undelivered"]).bit_count()
+    return _item(f"delivery:cards:{row['session_id']}:{row['message_id']}", f"{count} cards not delivered",
+                 since=row["created_at"], href="#chat", source="cards", channel=_channel_type(row.get("channel")),
+                 cards_undelivered=count,
+                 fix="The answer was delivered. The missing cards are sent again after a restart.")
+
+
+async def _card_gap_items() -> list[dict[str, Any]]:
+    from ..db import chat as db_chat
+
+    since = datetime.now(timezone.utc) - DELIVERY_WINDOW
+    return [_cards_item(row) for row in await db_chat.cards_undelivered_since(since, limit=200)]
+
+
 async def _deliveries(_: Any, limit: int = SHOWN) -> Read:
     since = datetime.now(timezone.utc) - DELIVERY_WINDOW
     rows, count = (await store.uncertain_deliveries(since, limit, rules_on=True)
                    if await leads_model.rules_enabled() else await store.uncertain_deliveries(since, limit))
     catchup = await _catchup_items()
+    cards = await _card_gap_items()
     notices = await _default_on_items()
     source_items, source_count = await _source_stream_items(limit)
-    return ([*catchup, *notices, *source_items, *(_delivery_item(row) for row in rows)][:limit],
-            count + len(catchup) + len(notices) + source_count)
+    return ([*catchup, *cards, *notices, *source_items, *(_delivery_item(row) for row in rows)][:limit],
+            count + len(catchup) + len(cards) + len(notices) + source_count)
 
 
 def _reminder_item(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -462,7 +480,8 @@ async def _earliest_deliveries(_: Any) -> dict[str, Any] | None:
            if await leads_model.rules_enabled() else await store.earliest_uncertain_delivery(since))
     source = await earliest_active(since=since)
     return _oldest([*([] if row is None else [_delivery_item(row)]), *await _catchup_items(),
-                    *await _default_on_items(), *([] if source is None else [source])])
+                    *await _card_gap_items(), *await _default_on_items(),
+                    *([] if source is None else [source])])
 
 
 async def _failure_holds(_: Any) -> Read:
@@ -627,7 +646,7 @@ _ALERTS = {"failures": "连续失败告警", "stale": "太久没成功", "deadli
            "unanswered": "没人回，已自动暂停"}
 _LEDGER_KINDS = {"pending": "待办", "decision": "待确认的决定", "work_item": "在做的事"}
 _DELIVERY_SOURCES = {"subscription": "订阅推送", "intent": "意图消息", "task_end": "任务结束通知", "catchup": "飞书消息补收失败",
-                     "intent_rule": "规则执行通知", "message_stream": "消息流采集/对账需处理"}
+                     "intent_rule": "规则执行通知", "message_stream": "消息流采集/对账需处理", "cards": "卡片未送达"}
 _HINTS = {"gates": "发 /gates 看编号，再用 /gate N <回答> 回答。",
           "confirmations": "在提问的那个聊天里回复「确认」，或回复别的放弃。",
           "cost": "回复「继续 {ref} <新上限美元>」提高上限并继续，或「停 {ref}」。",
@@ -703,6 +722,8 @@ def _line(kind: str, item: Mapping[str, Any], now: datetime) -> str:
         return (f"- 【{context}】{title}（原因 {_plain(facts['reason'])}"
                 + (f"，已等 {waited}" if waited else "")
                 + "）；可用 host_admission.release 立即放行")
+    if kind == "deliveries" and facts["source"] == "cards":
+        return f"- {_DELIVERY_SOURCES['cards']}：{title}。{_plain(facts['fix'])}"
     if kind == "deliveries" and facts["source"] == "catchup":
         return f"- {_DELIVERY_SOURCES['catchup']}：{title}。{_plain(facts['fix'])}"
     if kind == "deliveries" and facts["source"] == "message_stream":
