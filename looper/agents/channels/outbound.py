@@ -37,6 +37,9 @@ BREAKER_WINDOW = 30
 BREAKER_OPEN = 60
 BREAKER_RECHECK_SECONDS = 1
 SEND_WAIT_SECONDS = 30
+# Lark stores this key as the message uuid. The platform treats one uuid as the
+# same send for one hour; recovery retries a stamped Lark row only while its
+# timestamp is strictly inside that window.
 KEYED_DEDUPE_WINDOW = 3600
 MAX_BACKOFF = 60
 DELIVERY_DEADLINE = 900
@@ -429,6 +432,11 @@ class Outbox:
         self._recovery_task: asyncio.Task | None = None
         self._workers: set[asyncio.Task] = set()
         self._waiters: dict[int, asyncio.Future] = {}
+        # Commits that must wake the scanner even if send() is cancelled after they land.
+        self._rejected_updates: set[asyncio.Task] = set()
+        # Claims whose delivery task has not entered _deliver. A cancel before that
+        # coroutine starts never runs its handler, so the scanner releases them.
+        self._unentered: dict[asyncio.Task, dict] = {}
 
     async def start_if_needed(self):
         # Off only gates new inserts; persisted work keeps its delivery promise.
@@ -469,6 +477,32 @@ class Outbox:
             future.cancel()
         self._waiters.clear()
 
+    async def _wake_if_pending(self, call):
+        row = await call()
+        # send() can be cancelled in the await that follows this commit. The wake has to happen
+        # in this task, which send() shields, or an already idle scanner never sees the row.
+        if row['state'] not in {'sent', 'failed', 'uncertain'}:
+            self._wake.set()
+        return row
+
+    def _commit_finished(self, task: asyncio.Task) -> None:
+        self._rejected_updates.discard(task)
+        if not task.cancelled():
+            # A caller that already left still needs the error retrieved.
+            task.exception()
+
+    async def _commit_rejected_update(self, call, *, failure_log: str):
+        task = asyncio.create_task(self._wake_if_pending(call))
+        self._rejected_updates.add(task)
+        task.add_done_callback(self._commit_finished)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(failure_log, exc_info=True)
+            return None
+
     async def _call(self, row):
         if self.startup_gate is not None:
             # Insert failures can reach this call without going through the scanner.
@@ -499,7 +533,8 @@ class Outbox:
                            outcome=PostOutcome.REJECTED if row.get('error_class') == ErrorClass.REJECTED
                            else PostOutcome.UNKNOWN)
 
-    async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False, wait_for_terminal: bool = False):
+    async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False,
+                   retry_rejected: bool = False, wait_for_terminal: bool = False):
         if WriteKind(kind) not in {WriteKind.SEND, WriteKind.REPLY}:
             raise ValueError('outbox only accepts sends and replies')
         OutboxSource(source)
@@ -515,8 +550,10 @@ class Outbox:
             if wait_for_terminal:
                 logger.exception('could not persist an outbox answer; keeping it in the journal')
                 return PostReceipt(False, pending=True)
-            if replace_rejected:
-                # A fallback requires proof that this row's preceding payload was refused.
+            if replace_rejected or retry_rejected:
+                # Neither path may call the platform without a row this call could read. A replacement needs
+                # proof the previous payload was refused. A retry that cannot read the row may be looking at
+                # a send that already completed.
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery')
             self.gateway.counters.db_fallbacks += 1
             logger.warning('outbound outbox insert failed; sending directly through gateway', exc_info=True)
@@ -530,10 +567,30 @@ class Outbox:
                                    outcome=PostOutcome.REJECTED if error_class == ErrorClass.REJECTED
                                    else PostOutcome.UNKNOWN)
         if replace_rejected:
-            try:
-                row = await self.db.replace_rejected_body(row['id'], body)
-            except Exception:
-                logger.warning('outbound rejected body replacement failed; delivery remains unknown', exc_info=True)
+            refused = row
+            row = await self._commit_rejected_update(
+                lambda: self.db.replace_rejected_body(refused['id'], body),
+                failure_log='outbound rejected body replacement failed; delivery remains unknown')
+            if row is None:
+                return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery',
+                                   pending=wait_for_terminal)
+        # A replay may try a definitive rejection again. A sent or uncertain row still deduplicates.
+        if retry_rejected and row['state'] == 'failed' and row.get('error_class') == ErrorClass.REJECTED:
+            refused = row
+
+            async def retry_refused():
+                # A different body becomes pending in the same update that starts a new deadline. An unchanged
+                # body goes through reopen, which refreshes that deadline itself.
+                current = refused
+                if current.get('body') != body:
+                    current = await self.db.replace_rejected_body(current['id'], body)
+                if current['state'] == 'failed' and current.get('error_class') == ErrorClass.REJECTED:
+                    current = await self.db.reopen_rejected(current['id'])
+                return current
+
+            row = await self._commit_rejected_update(
+                retry_refused, failure_log='outbound rejected reopen failed; delivery remains unknown')
+            if row is None:
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery',
                                    pending=wait_for_terminal)
         if row['state'] in {'sent', 'failed', 'uncertain'}:
@@ -593,6 +650,7 @@ class Outbox:
                     row['attempts'] += 1
                     task = asyncio.create_task(self._deliver(row))
                     self._workers.add(task)
+                    self._unentered[task] = row
                     task.add_done_callback(self._finished)
                 at = await self.db.next_attempt(self.channel_id, delivery_deadline=DELIVERY_DEADLINE)
                 if self.gateway.breaker.probe_in_flight:
@@ -609,9 +667,26 @@ class Outbox:
 
     def _finished(self, task):
         self._workers.discard(task)
+        row = self._unentered.pop(task, None)
+        if row is not None and not row.get('deliver_entered'):
+            # Cancelled before the first line of _deliver. That handler cannot
+            # release the claim, and the row would block its chat while this
+            # scanner is still running.
+            rescue = asyncio.create_task(self._release_stranded_claim(row))
+            self._workers.add(rescue)
+            rescue.add_done_callback(self._rescue_finished)
         if not task.cancelled() and task.exception():
             logger.error('outbound delivery state write failed', exc_info=task.exception())
         self._wake.set()
+
+    def _rescue_finished(self, task):
+        self._workers.discard(task)
+        if not task.cancelled() and task.exception():
+            logger.error('outbound claim release failed before the platform call', exc_info=task.exception())
+        self._wake.set()
+
+    async def _release_stranded_claim(self, row):
+        await self._release_unsent_claim(row)
 
     async def _persist(self, call, *, timeout=None):
         try:
@@ -660,10 +735,28 @@ class Outbox:
         if reason := self._expiry(row, attempting=True):
             raise DeliveryExpired(reason)
         remaining = DELIVERY_DEADLINE - (self.clock() - row.get('created_at', self.clock())).total_seconds()
-        async with asyncio.timeout(max(0, remaining)):
+
+        async def call_platform():
+            # Set only once the transport coroutine is entered. A cancel before that is not a delivery.
+            row['transport_entered'] = True
             return await self._call(row)
 
+        async with asyncio.timeout(max(0, remaining)):
+            return await call_platform()
+
+    async def _release_unsent_claim(self, row):
+        try:
+            async with asyncio.timeout(STATE_WRITE_TIMEOUT):
+                await self.db.release_before_transport(
+                    row['id'], self.clock(), clear_timestamp=bool(row.get('release_clears_timestamp')))
+        except Exception:
+            logger.warning('outbound claim release failed before the platform call', exc_info=True)
+
     async def _deliver(self, row):
+        # Set before any await. A task cancelled earlier never runs this line.
+        row['deliver_entered'] = True
+        # Captured before this attempt's timestamp write. An older timestamp must survive a cancel.
+        row['release_clears_timestamp'] = row.get('first_possible_at') is None
         breaker = self.gateway.breaker
         if breaker.state != 'closed' and breaker.open_until > self.gateway.clock():
             await self._persist(lambda: self.db.defer_unsent(row['id'], self.clock() + timedelta(
@@ -671,6 +764,10 @@ class Outbox:
             return
         try:
             external_id = await self.gateway.write(row['kind'], lambda: self._attempt(row), keyed=True, retry=False)
+        except asyncio.CancelledError:
+            if not row.get('transport_entered'):
+                await self._release_unsent_claim(row)
+            raise
         except StateWriteUnavailable:
             # No platform call happened. Defer outside the shared app slot even if
             # the database also remains unavailable for this state write.

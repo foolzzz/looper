@@ -63,13 +63,35 @@ async def get(id: int, *, pool: asyncpg.Pool | None = None) -> dict[str, Any] | 
 
 
 async def replace_rejected_body(id: int, body: Mapping[str, Any], *, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
-    """Replace one explicitly refused payload; possible or completed delivery is immutable."""
+    """Replace one explicitly refused payload and start a new delivery deadline.
+
+    The platform refused this body, so nothing was delivered. ``created_at`` moves in the same update that makes
+    the row pending. A sent, uncertain, or otherwise-failed row is left unchanged.
+    """
     pool = pool or get_pool()
     await pool.execute("""
         UPDATE channel_outbox SET body=$2::jsonb, state='pending', next_attempt_at=now(),
-          error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL
+          attempts=0, created_at=now(),
+          error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL
         WHERE id=$1 AND state='failed' AND error_class='rejected' AND body<>$2::jsonb
         """, id, json.dumps(body))
+    row = await get(id, pool=pool)
+    assert row is not None
+    return row
+
+
+async def reopen_rejected(id: int, *, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
+    """Try a definitively rejected row again, with the same body and key.
+
+    ``created_at`` is the start of the delivery deadline. The platform refused this row, so nothing was delivered,
+    and the retry gets a new deadline instead of the one that already ran out. A sent or uncertain row is not reopened.
+    """
+    pool = pool or get_pool()
+    await pool.execute("""
+        UPDATE channel_outbox SET state='pending', next_attempt_at=now(), attempts=0, created_at=now(),
+          error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL
+        WHERE id=$1 AND state='failed' AND error_class='rejected'
+        """, id)
     row = await get(id, pool=pool)
     assert row is not None
     return row
@@ -131,17 +153,36 @@ async def mark_attempted(id: int, now: datetime, *, pool: asyncpg.Pool | None = 
 
 
 async def recover(channel_id: str, now: datetime, keyed_window: float, *, pool: asyncpg.Pool | None = None) -> None:
+    """A claim with no attempt timestamp has not reached the platform, so it returns to pending.
+
+    A stored timestamp means the call may have started. Lark retries that row on the same key
+    while the dedupe window holds. Telegram, and a Lark row outside the window, become uncertain.
+    """
     await (pool or get_pool()).execute("""
         UPDATE channel_outbox SET
-          state=CASE WHEN $4 AND (first_possible_at IS NULL OR first_possible_at > $3)
+          state=CASE WHEN first_possible_at IS NULL OR ($4 AND first_possible_at > $3)
                      THEN 'pending' ELSE 'uncertain' END,
           next_attempt_at=$2, claim_token=NULL,
-          terminal_at=CASE WHEN $4 AND (first_possible_at IS NULL OR first_possible_at > $3)
+          terminal_at=CASE WHEN first_possible_at IS NULL OR ($4 AND first_possible_at > $3)
                            THEN NULL ELSE $2::timestamptz END,
-          error_class='unknown', error='interrupted while sending'
+          error_class=CASE WHEN first_possible_at IS NULL THEN error_class ELSE 'unknown' END,
+          error=CASE WHEN first_possible_at IS NULL THEN error ELSE 'interrupted while sending' END,
+          attempts=CASE WHEN first_possible_at IS NULL AND state='sending'
+                        THEN greatest(attempts - 1, 0) ELSE attempts END
         WHERE channel_id=$1 AND (state='sending' OR
             (state='pending' AND first_possible_at IS NOT NULL AND (NOT $4 OR first_possible_at <= $3)))
         """, channel_id, now, now-timedelta(seconds=keyed_window), keyed_window > 0)
+
+
+async def release_before_transport(id: int, at: datetime, *, clear_timestamp: bool = False,
+                                   pool: asyncpg.Pool | None = None) -> None:
+    """The worker stopped before the platform call. Drop the claim, not a previous attempt's timestamp."""
+    await (pool or get_pool()).execute("""
+        UPDATE channel_outbox SET state='pending', next_attempt_at=$2, claim_token=NULL,
+          first_possible_at=CASE WHEN $3 THEN NULL ELSE first_possible_at END,
+          attempts=CASE WHEN state='sending' THEN greatest(attempts - 1, 0) ELSE attempts END
+        WHERE id=$1 AND state='sending'
+        """, id, at, clear_timestamp)
 
 
 async def counts(channel_id: str, *, pool: asyncpg.Pool | None = None) -> dict[str, int]:

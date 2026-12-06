@@ -119,7 +119,7 @@ def _run(tmp_path: Path, provider: ProviderSpec = LOGIN, prompt: str = "PROMPT")
     profile = ResolvedAgentProfile("agent-codex-login", "codex/login",
         RuntimeSpec("rt-codex", "codex", "codex", "", CODEX.capabilities), model.id,
         resolved_model=ResolvedModel(model, provider, endpoint))
-    launch = Launch(AgentSettings(profile=profile))
+    launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
     command = CODEX.run_command("codex", cwd=tmp_path, prompt_file=SystemPrompt(prompt).write_file(tmp_path / "rt"),
                                 launch=launch)
     return launch, command

@@ -15,7 +15,7 @@ from looper.agents.runtimes import ADAPTERS
 from looper.agents.runtimes.claude_code import ClaudeCodeRuntime
 from looper.agents.tiers import worker
 from tests.run_handle_support import ScriptedRun
-from tests.worker_preparation_support import _configured_pool, _item
+from tests.worker_preparation_support import _baseline_launch, _configured_pool, _item
 
 
 BASELINE_SHA = "0a8b16d112752ff09e5701cabb91767c022d19c1"
@@ -57,7 +57,7 @@ def test_worker_off_launch_matches_main_bytes(tmp_path, monkeypatch, agent_db):
                       if isinstance(node, ast.ClassDef) and node.name == "WorkerPool")
     method = next(node for node in definition.body
                   if isinstance(node, ast.AsyncFunctionDef) and node.name == "_prepare")
-    namespace = dict(vars(worker))
+    namespace = dict(vars(worker), Launch=_baseline_launch)
     exec(compile(ast.Module(body=[method], type_ignores=[]), "main-worker-prepare", "exec"), namespace)
     project = {"id": "project-subagents", "agent_room": "off", "subagents": "off"}
     pool = _configured_pool(tmp_path, monkeypatch, project)

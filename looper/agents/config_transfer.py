@@ -156,6 +156,7 @@ class Change:
     fields: tuple[str, ...] = ()
     reason: str = ""
     code: str = ""
+    reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -202,7 +203,8 @@ class Plan:
             "changes": [{"section": c.section, "key": c.key, "action": c.action.value,
                          **({"fields": list(c.fields)} if c.fields else {}),
                          **({"reason": c.reason} if c.reason else {}),
-                         **({"code": c.code} if c.code else {})}
+                         **({"code": c.code} if c.code else {}),
+                         **({"reasons": list(c.reasons)} if c.reasons else {})}
                         for c in self.changes if c.action is not Action.UNCHANGED],
             "need_secret": [{"section": n.section, "key": n.key, "names": list(n.names),
                              **({"target": {"kind": n.target[0], "id": n.target[1]}}
@@ -601,15 +603,20 @@ async def export_chunks(
     if scheduler := await stored_scheduler_settings(conn):  # only a stored setting is carried
         head["settings"]["scheduler"] = scheduler
     from ..db import system_settings as db_settings
-    from . import card_actions, persona
+    from . import card_actions, persona, process_confinement
 
     system_settings = {}
     if system := await persona.export_value(conn):  # unset or unreadable: the key stays absent
         system_settings[persona.PERSONA_KEY] = system
     if await conn.fetchval("SELECT to_regclass('system_settings') IS NOT NULL"):
-        stored = await db_settings.get_settings([card_actions.ENABLED_KEY], pool=conn)
+        stored = await db_settings.get_settings(
+            [card_actions.ENABLED_KEY, process_confinement.MODE_KEY], pool=conn)
         if stored.get(card_actions.ENABLED_KEY) in ("true", "false"):
             system_settings[card_actions.ENABLED_KEY] = stored[card_actions.ENABLED_KEY] == "true"
+        # An unstored mode is the built-in default. Leaving it out keeps a round trip importable.
+        mode = stored.get(process_confinement.MODE_KEY)
+        if mode in ("enforced", "off"):
+            system_settings[process_confinement.MODE_KEY] = mode
     if system_settings:
         head["settings"]["system"] = system_settings
         summary.counts["settings.system"] = len(system_settings)
@@ -668,7 +675,10 @@ async def export_chunks(
                        if project.get("ladder_strong_profile") else {})
                     | ({"ladder_repeat": project["ladder_repeat"]}
                        if project.get("ladder_repeat") is not None else {})
-                    if project.get("ladder") == "on" else {}),
+                    if project.get("ladder") == "on" else {}) | (
+                    {"sandbox_exemption": project["sandbox_exemption"],
+                     "sandbox_exemption_reason": project["sandbox_exemption_reason"]}
+                    if project.get("sandbox_exemption") == "exempt" else {}),
                 **({"skill_proposals": project["skill_proposals"]} if project.get("skill_proposals") else {}),
                 "layers": [layer_entry(r, include_secrets=include_secrets) for r in layers if r["project_id"] == project["id"]],
                 "knowledge": [document_entry(r) for r in documents[project["id"]]],
@@ -1359,8 +1369,8 @@ class _Importer:
         return [entry for entry in entries if key(entry) not in duplicates]
 
     def record(self, section: str, key: str, action: Action, fields: Sequence[str] = (), reason: str = "",
-               code: str = "") -> None:
-        self.plan.changes.append(Change(section, key, action, tuple(fields), reason, code))
+               code: str = "", reasons: Sequence[str] = ()) -> None:
+        self.plan.changes.append(Change(section, key, action, tuple(fields), reason, code, tuple(reasons)))
 
     def outcome(self, section: str, key: str, current: Any, changed: Sequence[str]) -> Action:
         action = Action.ADDED if current is None else Action.CHANGED if changed else Action.UNCHANGED
@@ -1658,15 +1668,17 @@ class _Importer:
 
     async def model_use_overrides(self, pins: Mapping[str, Any]) -> None:
         from ..db import model_use_profiles
-        from .model_uses import CONSULT, selection_incompatibilities
+        from .model_uses import REGISTRY, selection_incompatibilities
 
+        by_id = {use.id: use for use in REGISTRY}
         for use_id, name in pins.items():
             section = "model_use_overrides"
-            if use_id != CONSULT.id:
+            use = by_id.get(use_id)
+            if use is None or not use.independent:
                 self.record(section, use_id, Action.SKIPPED, reason="the use has no independent profile setting")
                 continue
             if self.client:
-                self.record(section, use_id, Action.SKIPPED, reason="consult settings require operator identity",
+                self.record(section, use_id, Action.SKIPPED, reason=f"{use_id} settings require operator identity",
                             code="operator_only")
                 continue
             if not isinstance(name, str) or name in self.blocked_profiles or name not in self.profiles:
@@ -1676,9 +1688,10 @@ class _Importer:
             provider = self.providers[spec.provider.name][1]
             spec = replace(spec, resolved_model=replace(spec.resolved_model, provider=provider))
             # An export may omit secrets; launch checks their presence on the destination.
-            if reasons := selection_incompatibilities(CONSULT, spec):
-                self.record(section, use_id, Action.SKIPPED, reason=", ".join(reason.value for reason in reasons),
-                            code="incompatible_profile")
+            if reasons := selection_incompatibilities(use, spec):
+                codes = tuple(reason.value for reason in reasons)
+                self.record(section, use_id, Action.SKIPPED, reason=", ".join(codes),
+                            code="incompatible_profile", reasons=codes)
                 continue
             current = None
             if await self.conn.fetchval("SELECT to_regclass('model_use_profile_overrides') IS NOT NULL"):
@@ -1933,7 +1946,30 @@ class _Importer:
                         else:
                             await self.conn.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2) "
                                 "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", key, new)
-        for name in sorted(set(entry) - {"manager.persona", key}):
+        from .process_confinement import MODE_KEY, import_refusal
+
+        if MODE_KEY in entry:
+            value = entry[MODE_KEY]
+            reason = import_refusal("mode", value)
+            # The refusal is its own statement so removing it stores a weakening mode.
+            if reason is not None:
+                self.record("settings.system", MODE_KEY, Action.SKIPPED, reason=reason)
+            if reason is None and (value in ("enforced", "off") or value is None):
+                current = (await self.conn.fetchval("SELECT value FROM system_settings WHERE key=$1", MODE_KEY)
+                           if await self.conn.fetchval("SELECT to_regclass('system_settings') IS NOT NULL") else None)
+                new = None if value is None else value
+                if current is not None or new is not None:
+                    action = self.outcome("settings.system", MODE_KEY, current, () if current == new else (MODE_KEY,))
+                    if self.apply and action in (Action.ADDED, Action.CHANGED):
+                        if new is None:
+                            await self.conn.execute("DELETE FROM system_settings WHERE key=$1", MODE_KEY)
+                        else:
+                            await self.conn.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2) "
+                                "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", MODE_KEY, new)
+            if reason is None and value not in ("enforced", "off") and value is not None:
+                self.record("settings.system", MODE_KEY, Action.SKIPPED,
+                            reason="process confinement mode must be enforced, off, or null")
+        for name in sorted(set(entry) - {"manager.persona", key, MODE_KEY}):
             self.record("settings.system", name, Action.SKIPPED, reason="unknown system setting")
 
     async def chat(self, entry: Any) -> None:
@@ -2257,6 +2293,9 @@ class _Importer:
         closeout_set = False
         closeout: str | None = None
         ladder_settings: dict[str, Any] = {}
+        sandbox_action: str | None = None
+        sandbox_reason: str | None = None
+        sandbox_skip = ""
         try:
             entry = _mapping(entry, "a project")
             try:
@@ -2283,6 +2322,25 @@ class _Importer:
                         execution_raw["ladder_strong_profile"])
                 if "ladder_repeat" in execution_raw:
                     ladder_settings["ladder_repeat"] = ladder_repeat(execution_raw["ladder_repeat"])
+                if "sandbox_exemption" in execution_raw:
+                    from .process_confinement import import_refusal
+
+                    raw_exemption = execution_raw.get("sandbox_exemption")
+                    refusal = import_refusal("exemption", raw_exemption)
+                    # The refusal is its own statement so removing it stores the exemption.
+                    if refusal is not None:
+                        sandbox_skip = refusal
+                    if refusal is None and raw_exemption is None:
+                        sandbox_action = "clear"
+                    if refusal is None and raw_exemption == "exempt":
+                        raw_reason = execution_raw.get("sandbox_exemption_reason")
+                        if (not isinstance(raw_reason, str) or not raw_reason.strip()
+                                or len(raw_reason.strip()) > 200):
+                            raise ValueError("sandbox exemption reason must be 1 to 200 characters")
+                        sandbox_action = "exempt"
+                        sandbox_reason = raw_reason.strip()
+                    if refusal is None and raw_exemption not in (None, "exempt"):
+                        raise ValueError("sandbox_exemption must be exempt or null")
             except ValueError as exc:
                 raise _Skip(str(exc)) from None
             if name.lower() in self.seen_projects:
@@ -2298,6 +2356,14 @@ class _Importer:
         except _Skip as exc:
             self.record("projects", str(raw_name), Action.SKIPPED, reason=str(exc))
             return None
+        if sandbox_skip:
+            self.record("projects", f"{name} sandbox_exemption", Action.SKIPPED, reason=sandbox_skip)
+        if sandbox_action == "clear":
+            values["sandbox_exemption"] = None
+            values["sandbox_exemption_reason"] = None
+        elif sandbox_action == "exempt":
+            values["sandbox_exemption"] = "exempt"
+            values["sandbox_exemption_reason"] = sandbox_reason
         row = self.target.projects.get(name.lower())
         if "acceptance_checks" in entry.get("execution", {}):
             values["acceptance_checks"] = acceptance
@@ -2339,6 +2405,12 @@ class _Importer:
                                     for index, column in enumerate(ladder_settings, start=2))
             await self.conn.execute(
                 f"UPDATE projects SET {assignments} WHERE id = $1", project_id, *ladder_settings.values())
+        if self.apply and action in (Action.ADDED, Action.CHANGED) and sandbox_action is not None:
+            await self.conn.execute(
+                "UPDATE projects SET sandbox_exemption = $2, sandbox_exemption_reason = $3, "
+                "sandbox_exemption_updated_at = now() WHERE id = $1",
+                project_id, "exempt" if sandbox_action == "exempt" else None,
+                sandbox_reason if sandbox_action == "exempt" else None)
         self.project_ids[name.lower()] = project_id
         self.project_values[project_id] = {**(row or {}), "id": project_id, "name": name, **values}
         from .project_execution import ProjectExecution
