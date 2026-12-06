@@ -298,6 +298,17 @@ async def recent_conversations(
     return [{"session_id": session_id, "messages": items} for session_id, items in conversations.items()]
 
 
+async def latest_main_web_thread(pool: asyncpg.Pool | asyncpg.Connection) -> str | None:
+    """The newest dashboard thread in the default Manager's main session."""
+    return await pool.fetchval(
+        "SELECT m.session_id FROM chat_messages m LEFT JOIN chat_threads t USING (session_id) "
+        "WHERE m.channel = 'web' AND NOT starts_with(m.session_id, $1) "
+        "AND NOT starts_with(m.session_id, $2) AND NOT starts_with(m.session_id, 'op-') "
+        "AND t.client_id IS NULL AND coalesce(t.manager_id, 'manager') = 'manager' "
+        "GROUP BY m.session_id ORDER BY max(m.created_at) DESC, max(m.id) DESC LIMIT 1",
+        PLANNER_THREAD_PREFIX, TASK_THREAD_PREFIX)
+
+
 async def thread_owner(session_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str | None:
     """The Manager a chat thread belongs to; None for a thread without a row (the default Manager's)."""
     pool = pool or get_pool()

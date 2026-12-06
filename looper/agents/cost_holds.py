@@ -55,7 +55,7 @@ async def initialize(*, pool=None):
 
 async def resume_unanswered_questions(*, pool=None):
     """Send questions that were stored but never delivered. A timeout leaves ``asked_at`` null, so a restart retries."""
-    from .gate_service import named_dashboard_chat
+    from .gate_service import task_dashboard_chat
 
     pool = pool or get_pool()
     rows = await pool.fetch(
@@ -67,7 +67,7 @@ async def resume_unanswered_questions(*, pool=None):
         try:
             if row['reason'] == 'unanswered':
                 await _unanswered_question(dict(row), pool=pool)
-            elif await named_dashboard_chat(row['scope_ref'], pool=pool):
+            elif await task_dashboard_chat(row['scope_ref'], pool=pool):
                 await _question(dict(row), pool=pool)
         except Exception:
             logger.exception('cannot resume unanswered question %s', row['id'])
@@ -128,13 +128,15 @@ async def _schedule_name(row) -> str:
 
 async def _send_hold(row, text, *, urgency, dedupe_key, source_ref=None, proactive_dedupe=None, pool=None) -> bool:
     from . import chat_settings, proactive_delivery as delivery
-    from .gate_service import dashboard_target, named_dashboard_chat
+    from .gate_service import dashboard_target, main_dashboard_chat, task_dashboard_chat
     from .turn_metrics import ProactiveSource, proactive_send
 
     if _sender is None:
         return False
-    named = await named_dashboard_chat(row['scope_ref'], pool=pool) if row['scope'] == 'task' else None
-    target = named or await dashboard_target()
+    dashboard_thread = await task_dashboard_chat(row['scope_ref'], pool=pool) if row['scope'] == 'task' else None
+    target = dashboard_thread or await dashboard_target()
+    if target is None and row['scope'] != 'task':
+        target = await main_dashboard_chat(pool=pool)
     if target is None:
         return False
     if chat_settings.delivery_enabled():
@@ -151,7 +153,7 @@ async def _send_hold(row, text, *, urgency, dedupe_key, source_ref=None, proacti
                                    group=target.target.group)
     if not sent:
         logger.warning('cannot send spend hold %s: %s', dedupe_key, error)
-    elif named is not None:
+    elif dashboard_thread is not None:
         await (pool or get_pool()).execute(
             "UPDATE cost_holds SET asked_at = COALESCE(asked_at, now()) WHERE id = $1", row['id'])
     return bool(sent)

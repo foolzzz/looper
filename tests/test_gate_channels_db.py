@@ -112,15 +112,17 @@ def _lark_reply(text: str, *, reply_to: str | None = None, root_id: str | None =
                                   payload={"text": text, "channel_context": context})
 
 
-def test_named_dashboard_gate_is_saved_once_in_its_tasks_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("named_task", [False, True])
+def test_dashboard_gate_is_saved_once_in_its_tasks_thread(monkeypatch: pytest.MonkeyPatch, named_task: bool) -> None:
     async def test(pool: Any) -> None:
         from looper.agents.channels.web import WebChannelAdapter
         from looper.agents.gate_courier import GateCourier
         from looper.db import operator_sessions
 
+        named = "op-" + "a" * 32
+        await operator_sessions.create("manager", named, "Deployment", "deployment", None, limit=20)
         await _task_with_gate(pool, origin="channel-web")
-        thread = "op-" + "a" * 32
-        await operator_sessions.create("manager", thread, "Deployment", "deployment", None, limit=20)
+        thread = named if named_task else "session-main"
         await pool.execute("UPDATE tasks SET origin_thread=$1 WHERE id='task-a'", thread)
         web = WebChannelAdapter()
         posted = []

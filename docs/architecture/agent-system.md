@@ -157,10 +157,15 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   `/new` resets the open session. The existing main conversation remains
   available, and named sessions work with source routing off. Named sessions
   share the Manager's resident cap with its other sessions.
-  A task started in a named conversation sends its completion, gate notices
-  and task budget question to that conversation. The delivery uses the
-  recorded task origin, independent of which conversation the operator has
-  open. Scheduled briefs still go to their configured operator destinations.
+  Once the operator has created a named session, new dashboard chat tasks
+  send their completion, gate notices and task budget question to the
+  conversation that started them. The delivery uses the recorded task
+  origin, independent of which conversation the operator has open.
+  Scheduled briefs and global budget questions keep their configured
+  destinations. After the operator opens a named session, a brief or global
+  budget question without a configured destination goes to the most recent
+  dashboard thread of main, when available. A brief already sent that day
+  keeps its delivery when the dashboard thread or configured bot changes.
   The main session's recent-conversation brief skips named histories.
   With operator credentials, the generated CLI provides `manager-sessions`
   for creation and management and `operator-chat send` and

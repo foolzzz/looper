@@ -47,7 +47,7 @@ from .supervisor import cancel_tasks
 from ..db import user_gates as db_user_gates
 from . import card_actions, chat_settings, proactive_delivery as delivery, turn_metrics
 from .channels.base import PostReceipt
-from .gate_service import GateChat, _offered, dashboard_target, gate_chat, named_dashboard_chat
+from .gate_service import GateChat, _offered, dashboard_target, gate_chat, task_dashboard_chat
 from .links import task_link
 from .task_notice import NAME_CHARS, task_link_line
 from .user_gates import RETRY_WAIT_SEC, GateState, MessageKind
@@ -223,10 +223,10 @@ class GateCourier:
 
     async def _handle(self, row: Mapping[str, Any], dashboard: GateChat | None) -> bool:
         """Post one message and note what that did; False when it waits for its next try."""
-        named = (await named_dashboard_chat(row["task_id"]) if row.get("origin_channel_id") == "channel-web"
-                 else None)
-        chat = named or gate_chat(_task_columns(row), dashboard)
-        if named is None and row.get("schedule_id") and chat is not None:
+        dashboard_thread = (await task_dashboard_chat(row["task_id"])
+                            if row.get("origin_channel_id") == "channel-web" else None)
+        chat = dashboard_thread or gate_chat(_task_columns(row), dashboard)
+        if dashboard_thread is None and row.get("schedule_id") and chat is not None:
             from .schedules import notify_targets
 
             if not _offered(chat, await notify_targets()):
@@ -265,7 +265,7 @@ class GateCourier:
                                         channel=chat.channel_type, channel_id=chat.channel_id, chat=chat.target.id,
                                         # Dashboard replies use the task page or /gate, so only native
                                         # channel replies need a persisted external message binding.
-                                        external_ids=receipt.external_ids if named is None else ())
+                                        external_ids=receipt.external_ids if dashboard_thread is None else ())
         if decided is not None:
             await db_deliveries.record_receipt(key, "sent" if receipt.success else "rejected",
                                                receipt.external_ids[0] if receipt.external_ids else None)

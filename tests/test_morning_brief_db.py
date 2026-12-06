@@ -115,6 +115,38 @@ async def _rows(pool: Any) -> list[dict[str, Any]]:
         "SELECT local_date, channel_id, chat, status, attempts FROM morning_briefs ORDER BY channel_id, chat")]
 
 
+@pytest.mark.parametrize("bot_first", [False, True])
+def test_an_unaddressed_brief_uses_main_without_duplicating_an_existing_delivery(monkeypatch, bot_first):
+    from looper.db import chat, operator_sessions
+
+    async def test(pool):
+        await _zone(pool)
+        await _operator(pool, enabled=bot_first)
+        await chat.save_message(session_id="session-main", message_id="main", role="user", content="Main")
+        monkeypatch.setattr(attention, "collect", _collect(_summary("error", "Needs a check")))
+        channel = _Channel()
+        service = _service(channel, MONDAY)
+        await service.run_once()
+        assert len(channel.posts) == int(bot_first)
+
+        named = "op-" + "b" * 32
+        await operator_sessions.create("manager", named, "Other work", "other work", None, limit=20)
+        await chat.save_message(session_id=named, message_id="named", role="user", content="Named")
+        await _operator(pool, enabled=False)
+        await service.run_once()
+        (delivery,) = channel.posts
+        assert (delivery["channel_id"], delivery["to"]) == (
+            ("channel-lark", OP) if bot_first else ("channel-web", "session-main"))
+
+        await chat.save_message(session_id="session-newer", message_id="newer", role="user", content="Newer")
+        if not bot_first:
+            await _operator(pool)
+        await _service(channel, MONDAY).run_once()
+        assert channel.posts == [delivery]
+
+    run_with_channel_configs(test, monkeypatch)
+
+
 @pytest.mark.parametrize("state", ["uncertain", "failed", "missed"])
 @pytest.mark.parametrize("attention_on", [True, False])
 @pytest.mark.parametrize("schedule_fold", [False, True])

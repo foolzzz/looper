@@ -26,13 +26,20 @@ async def get(manager_id: str, thread_id: str, *,
 
 async def task_thread(task_id: str, *,
                       pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str | None:
-    """The named dashboard thread recorded when the task was created, including archived threads."""
+    """The originating dashboard thread of a task started after named sessions were in use."""
     pool = pool or get_pool()
     return await pool.fetchval(
-        "SELECT s.thread_id FROM tasks t JOIN operator_sessions s "
-        "ON s.manager_id = t.manager_id AND s.thread_id = t.origin_thread "
-        "WHERE t.id = $1 AND t.origin_channel_id = 'channel-web' AND t.client_id IS NULL",
+        "SELECT t.origin_thread FROM tasks t WHERE t.id = $1 AND t.manager_id = 'manager' "
+        "AND t.origin_channel_id = 'channel-web' AND t.client_id IS NULL "
+        "AND EXISTS (SELECT 1 FROM operator_sessions s WHERE s.manager_id = t.manager_id "
+        "AND s.created_at <= t.created_at)",
         task_id)
+
+
+async def in_use(*, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> bool:
+    """Whether the operator has opened named sessions for the default Manager."""
+    return await (pool or get_pool()).fetchval(
+        "SELECT EXISTS (SELECT 1 FROM operator_sessions WHERE manager_id = 'manager')")
 
 
 class SessionNotFound(LookupError):

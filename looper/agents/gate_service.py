@@ -115,10 +115,21 @@ def gate_chat(task: Mapping[str, Any], dashboard: GateChat | None) -> GateChat |
     return dashboard
 
 
-async def named_dashboard_chat(task_id: str, *, pool=None) -> GateChat | None:
+async def task_dashboard_chat(task_id: str, *, pool=None) -> GateChat | None:
     from ..db import operator_sessions
 
     thread = await operator_sessions.task_thread(task_id, pool=pool)
+    return GateChat("web", NotifyTarget(TargetKind.CHAT, thread)) if thread else None
+
+
+async def main_dashboard_chat(*, pool=None) -> GateChat | None:
+    from ..db import chat, operator_sessions
+    from ..db.connection import get_pool
+
+    db = pool or get_pool()
+    if not await operator_sessions.in_use(pool=db):
+        return None
+    thread = await chat.latest_main_web_thread(db)
     return GateChat("web", NotifyTarget(TargetKind.CHAT, thread)) if thread else None
 
 
@@ -201,8 +212,8 @@ async def task_gate_chat(task: Mapping[str, Any] | None) -> GateChat | None:
     if task is None:
         return None
     if task.get("origin_channel_id") == "channel-web":
-        if named := await named_dashboard_chat(task["id"]):
-            return named
+        if dashboard_thread := await task_dashboard_chat(task["id"]):
+            return dashboard_thread
     if task.get("schedule_id"):
         from .schedules import notify_targets
 
