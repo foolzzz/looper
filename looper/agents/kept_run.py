@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import looper
-from . import keeper, output_gate, proc_tree, thread_spawn
+from . import keeper, output_gate, proc_tree, thread_spawn, worker_confinement
 from .agent_settings import AgentType
 from .keeper.client import KeeperClient, KeeperGone
 from .keeper.protocol import ErrorCode, KeeperError, MAX_STDIN_BYTES, Stream
@@ -298,11 +299,13 @@ class KeptProcess:
 
 class KeptRun:
     def __init__(self, runtime, command, *, launch, cwd, session_dir, label, run_dir,
-                 runtime_root, epoch, on_stale: Callable[[str], None], grant: dict | None = None):
+                 runtime_root, epoch, on_stale: Callable[[str], None], grant: dict | None = None,
+                 prompt_file: Path | None = None, project_id: str | None = None):
         from looper import components
 
         self._runtime, self._command, self._launch = runtime, command, launch
         self._cwd, self._session_dir, self._label = cwd, session_dir, label
+        self._prompt_file, self._project_id = prompt_file, project_id
         self.run_dir, self._runtime_root = Path(run_dir), Path(runtime_root)
         self._epoch, self._on_stale = epoch, on_stale
         self._grant = grant
@@ -333,6 +336,12 @@ class KeptRun:
     @property
     def command(self):
         return self._command
+
+    @property
+    def launch_record(self):
+        if record := self.manifest.get("process_confinement"):
+            return {"process_confinement": record}
+        return {}
 
     @property
     def pid(self):
@@ -478,6 +487,13 @@ class KeptRun:
         self._check_launch()
         created = False
         try:
+            confined = await worker_confinement.prepare(
+                self.command, runtime_root=self._runtime_root, project_id=self._project_id,
+                cwd=self._cwd, launch=self._launch, env=self._launch.environment(),
+                prompt_file=self._prompt_file, session_dir=self._session_dir)
+            self._check_launch()
+            if confined.record:
+                self.manifest["process_confinement"] = confined.record
             self.run_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.run_dir.mkdir(mode=0o700)
             created = True
@@ -488,11 +504,26 @@ class KeptRun:
             fd = os.open(self.run_dir / keeper.LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 spawned = asyncio.get_running_loop().time()
-                self._keeper_process = await thread_spawn.start(
-                    *keeper.boot_argv(sys.executable, Path(looper.__file__).resolve().parent.parent,
-                                      self.run_dir, self._runtime_root, str(self._cwd), self.command),
-                    env=self._launch.environment(), stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL, stderr=fd, cwd=self.run_dir, start_new_session=True)
+                with contextlib.ExitStack() as stack:
+                    environment = worker_confinement.launcher_environment(confined)
+                    child_env_fd = None
+                    inherited_fds = {}
+                    if confined.record and confined.record["mode"] == "enforced":
+                        # The keeper runs on the host. Hand the runtime environment to its child
+                        # separately so the runtime's variables never configure the keeper itself.
+                        source = stack.enter_context(tempfile.TemporaryFile(dir=self.run_dir))
+                        source.write(json.dumps(environment).encode("utf-8"))
+                        source.seek(0)
+                        child_env_fd = source.fileno()
+                        inherited_fds["pass_fds"] = (child_env_fd,)
+                        environment = {"PATH": os.defpath}
+                    self._keeper_process = await thread_spawn.start(
+                        *keeper.boot_argv(sys.executable, Path(looper.__file__).resolve().parent.parent,
+                                          self.run_dir, self._runtime_root, str(self._cwd), confined.argv,
+                                          child_env_fd=child_env_fd),
+                        env=environment, stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL, stderr=fd, cwd=self.run_dir, start_new_session=True,
+                        **inherited_fds)
             finally:
                 os.close(fd)
             deadline = spawned + KEEPER_START_TIMEOUT_S

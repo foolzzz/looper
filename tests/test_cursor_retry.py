@@ -217,6 +217,40 @@ def test_worker_cursor_retry_requires_progress_in_failed_attempt(
     assert all(not Path(call["tmpdir"]).exists() for call in invocations)
 
 
+def test_worker_cursor_retry_stops_when_confinement_is_refused(tmp_path, monkeypatch, agent_db: Any):
+    from looper.agents.process_confinement import ConfinementError, ConfinementReason
+
+    launch, calls = _stand_in(tmp_path, monkeypatch, "once")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=launch.settings))
+    _worker_row(monkeypatch, {"system_prompt": "ROLE", "timeout_seconds": 15, "max_turns": 0})
+    work = tmp_path / "work"
+    work.mkdir()
+    root = tmp_path / "runtime"
+    scopes = []
+
+    async def prepare(command, *, env, runtime_root, project_id, **kwargs):
+        scopes.append((runtime_root, project_id))
+        if len(scopes) == 2:
+            raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED, "Synthetic preflight rejected")
+        return SimpleNamespace(argv=["/usr/bin/env", *command], environment=env,
+                               record={"mode": "enforced", "reason": "ok"})
+
+    monkeypatch.setattr(worker.worker_confinement, "prepare", prepare)
+
+    async def run():
+        pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=root)
+        monkeypatch.setattr(pool, "_task_project",
+                            AsyncMock(return_value={"id": "project", "name": "Project", "work_dir": str(work)}))
+        async with asyncio.timeout(30):
+            return await pool._execute(_step_envelope(work, verify=False))
+
+    result = asyncio.run(run())
+    assert scopes == [(root, "project"), (root, "project")]
+    assert len(calls.read_text().splitlines()) == 1
+    assert result["process_confinement"]["reason"] == "preflight_failed"
+    assert agent_db.finish_record.await_count == 1
+
+
 @pytest.mark.parametrize(("mode", "wrapped", "attempts"), [
     ("once", False, 2), ("no-chat", False, 2), ("twice", False, 2),
     ("other", False, 1), ("result", False, 1), ("signal", False, 1),

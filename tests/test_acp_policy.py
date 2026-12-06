@@ -556,12 +556,14 @@ def test_proxy_preflight_checks_every_proxy_with_credentials(configured, reposit
         assert "synthetic" not in str(error.value)
 
 
-def test_process_confinement_adds_read_denials_to_the_existing_acp_profile(configured, tmp_path):
-    blocked = tmp_path / "credentials"
+def test_process_confinement_extends_the_existing_acp_profile(configured, tmp_path):
+    blocked, project = tmp_path / "credentials", tmp_path / "project"
+    rules = (f'(deny file-read* (subpath "{blocked}"))\n'
+             f'(allow file-write* (subpath "{project}"))')
     original = acp_policy._profile(tmp_path, configured)
-    profile = acp_policy._profile(tmp_path, configured, read_denials=(blocked,))
-    assert profile.startswith(original + "\n")
-    assert f'(deny file-read* (subpath "{blocked}"))' in profile
+    profile = acp_policy._profile(tmp_path, configured, process_rules=rules)
+    assert profile.startswith(original + "\n" + rules + "\n")
+    assert profile.splitlines()[-1].startswith("(deny file-write* (require-not ")
 
 
 @pytest.mark.installed
@@ -578,8 +580,10 @@ def test_process_confinement_uses_the_existing_acp_seatbelt(configured, reposito
     denied, allowed = private / "synthetic-config.toml", repository / "ordinary.txt"
     denied.write_text("synthetic")
     allowed.write_text("ordinary")
+    rules = (f'(deny file-read* (subpath "{private}"))\n'
+             f'(allow file-write* (subpath "{repository}"))')
     policy = asyncio.run(acp_policy.prepare_policy(["grok", "agent", "stdio"], cwd=repository,
-                                                  config_dir=configured, read_denials=(private,)))
+                                                  config_dir=configured, process_rules=rules))
     try:
         code = """import errno, pathlib, sys
 denied, allowed = map(pathlib.Path, sys.argv[1:])
@@ -590,9 +594,88 @@ except PermissionError as exc:
     assert exc.errno == errno.EPERM
 else:
     raise AssertionError('confined ACP can read the synthetic protected file')
+try:
+    allowed.write_text('attempted write')
+except PermissionError as exc:
+    assert exc.errno == errno.EPERM
+else:
+    raise AssertionError('the outer profile must preserve the ACP write boundary')
 """
         result = subprocess.run(policy.wrap([sys.executable, "-I", "-c", code, str(denied), str(allowed)]),
                                 env=policy.environment(os.environ), capture_output=True, text=True, timeout=5)
         assert result.returncode == 0, result.stderr
     finally:
         policy.cleanup()
+
+
+@pytest.mark.parametrize("case", ["seatbelt", "bubblewrap", "invalid_profile", "preflight_failure"])
+def test_acp_launch_uses_one_combined_process_profile(configured, repository, monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from looper.agents import acp_reviewer_settings, process_confinement
+    from looper.agents.agent_settings import AgentSettings, AgentType, Launch
+    from looper.agents.process_confinement import ConfinementError
+    from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
+    from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind
+    from looper.agents.tiers import worker
+    from tests.runtime_model_helpers import resolved_profile
+
+    command = ["grok", "agent", "stdio"]
+    snapshot = acp_reviewer_settings.AcpReviewerSettings(
+        True, tuple(command), "review-model", "Review account", str(configured), ())
+    provider = LegacyProviderSpec("prov-acp", "Review account", AuthKind.OAUTH,
+                                  frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
+    runtime = ADAPTERS["acp"]
+    profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
+                               runtime.capabilities), provider, "review-model")
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot)
+    safeguard = '(deny file-read* (subpath "/synthetic/private"))'
+    seatbelt = "/usr/bin/sandbox-exec"
+    mechanism = "linux-bwrap-fs" if case == "bubblewrap" else "macos-seatbelt"
+    rendered = "invalid profile" if case == "invalid_profile" else f"(version 1)\n(allow default)\n{safeguard}"
+    prefix = ["/usr/bin/bwrap", "--"] if case == "bubblewrap" else [seatbelt, "-p", rendered]
+    plan = SimpleNamespace(argv=prefix + command, environment={}, record={
+        "mode": "enforced", "reason": "ok", "mechanism": mechanism})
+    monkeypatch.setattr(process_confinement, "wrap", AsyncMock(return_value=plan), raising=False)
+    monkeypatch.setattr(acp_reviewer_settings, "read", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(None, None)))
+
+    async def prepare_policy(command, *, process_rules, **kwargs):
+        if case == "preflight_failure":
+            raise acp_policy.PolicyError(acp_policy.ConfigCheck(
+                acp_policy.PolicyReason.WRITE_POLICY_UNAVAILABLE, "Synthetic combined policy rejected"))
+        profile = acp_policy._profile(configured, configured, process_rules=process_rules)
+        return SimpleNamespace(wrap=lambda: [seatbelt, "-p", profile, *command],
+                               environment=lambda _: {}, record={"reason": "ok"}, cleanup=lambda: None)
+
+    def capture(*argv, **kwargs):
+        assert case == "seatbelt"
+        assert argv[:2] == (seatbelt, "-p")
+        assert argv[3:] == tuple(command)
+        assert argv[2].count("(version 1)") == 1
+        assert safeguard in argv[2]
+        raise OSError("synthetic spawn stopped")
+
+    spawn = AsyncMock(side_effect=capture)
+    monkeypatch.setattr(acp_policy, "prepare_policy", prepare_policy)
+    monkeypatch.setattr(worker.proc_tree, "spawn", spawn)
+    handle = worker.ProcessRun(runtime, command, launch=launch, cwd=repository, session_dir=None,
+                               label="reviewer", runtime_root=repository.parent / "runtime")
+
+    async def exercise():
+        try:
+            with pytest.raises(ConfinementError) as refusal:
+                await handle.launch()
+            return refusal.value.reason.value
+        finally:
+            await handle.end()
+
+    reason = asyncio.run(exercise())
+    if case == "seatbelt":
+        spawn.assert_awaited_once()
+        assert handle.launch_record["acp_write_policy"]["reason"] == "ok"
+        assert reason == "sandbox_unavailable"
+    else:
+        spawn.assert_not_awaited()
+        assert reason == ("confinement_conflict" if case == "bubblewrap" else "preflight_failed")
