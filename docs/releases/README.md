@@ -133,8 +133,11 @@ the candidate ref is that accepted image, tagged locally as
 Nothing in a pull request builds or pushes this image. `packages: write`
 is only on the jobs that push an image or move a tag: the release `image`
 job (build or reattach), the `promote` job when `latest` moves, and the
-bootstrap `push` job. The release `image-reuse` and `promote-keep` jobs,
-and the bootstrap `reuse` job, stay on `packages: read`. A wheel-only
+bootstrap `push` job. The release `image-reuse`, `image-plan` and
+`promote-keep` jobs, and the bootstrap `reuse` job, stay on
+`packages: read`. `image-plan` is the only job that emits the first
+move-or-keep plan, after build, reattach or reuse. `promote` consumes
+that plan and reads the registry again before it logs in. A wheel-only
 publication uses a contents-only token.
 
 ## One-time bootstrap

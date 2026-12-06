@@ -363,7 +363,6 @@ jobs:
       cancel-in-progress: false
     outputs:
       digest: ${{ steps.digest.outputs.digest }}
-      promote: ${{ steps.promote_plan.outputs.promote }}
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       VERSION: ${{ needs.classify.outputs.version }}
@@ -803,6 +802,7 @@ jobs:
               "event": os.environ["GITHUB_EVENT_NAME"],
               "ref": "refs/tags/" + os.environ["TAG"],
               "execution_ref": os.environ["GITHUB_REF"],
+              "execution_sha": os.environ["GITHUB_SHA"],
               "platforms": {
                   name: item["digest"] for name, item in accepted["platforms"].items()
               },
@@ -867,14 +867,6 @@ jobs:
             --reference "$TAG" \
             --expected-digest "$DIGEST"
 
-      - name: Plan whether the mutable tag may move
-        id: promote_plan
-        run: >-
-          python3 release-tools/scripts/release/image_release.py decide-latest
-          --state "$RUNNER_TEMP/after.json"
-          --candidate "$VERSION"
-          --github-output "$GITHUB_OUTPUT"
-
   image-reuse:
     name: Reuse the recorded image
     needs: [classify, decide, prepare]
@@ -895,10 +887,8 @@ jobs:
       cancel-in-progress: false
     outputs:
       digest: ${{ steps.digest.outputs.digest }}
-      promote: ${{ steps.promote_plan.outputs.promote }}
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
-      VERSION: ${{ needs.classify.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1007,16 +997,8 @@ jobs:
             --reference "$TAG" \
             --expected-digest "$DIGEST"
 
-      - name: Plan whether the mutable tag may move
-        id: promote_plan
-        run: >-
-          python3 release-tools/scripts/release/image_release.py decide-latest
-          --state "$RUNNER_TEMP/after.json"
-          --candidate "$VERSION"
-          --github-output "$GITHUB_OUTPUT"
-
-  publish:
-    name: Verify and publish the release
+  image-plan:
+    name: Plan whether the mutable tag may move
     needs: [classify, image, image-reuse]
     if: >-
       always() &&
@@ -1028,6 +1010,53 @@ jobs:
       needs.image-reuse.result != 'failure' &&
       needs.image-reuse.result != 'cancelled'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: ghcr-looper-image
+      cancel-in-progress: false
+    outputs:
+      promote: ${{ steps.promote_plan.outputs.promote }}
+      digest: ${{ needs.image.outputs.digest || needs.image-reuse.outputs.digest }}
+    env:
+      VERSION: ${{ needs.classify.outputs.version }}
+    steps:
+      - name: Checkout the workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Read the package after the image is published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/after.json"
+
+      - name: Plan whether the mutable tag may move
+        id: promote_plan
+        run: >-
+          python3 scripts/release/image_release.py decide-latest
+          --state "$RUNNER_TEMP/after.json"
+          --candidate "$VERSION"
+          --github-output "$GITHUB_OUTPUT"
+
+  publish:
+    name: Verify and publish the release
+    needs: [classify, image, image-reuse, image-plan]
+    if: >-
+      always() &&
+      needs.classify.result == 'success' &&
+      needs.classify.outputs.image_release == 'true' &&
+      (needs.image.result == 'success' || needs.image-reuse.result == 'success') &&
+      needs.image.result != 'failure' &&
+      needs.image.result != 'cancelled' &&
+      needs.image-reuse.result != 'failure' &&
+      needs.image-reuse.result != 'cancelled' &&
+      needs.image-plan.result == 'success'
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
@@ -1036,7 +1065,7 @@ jobs:
       cancel-in-progress: false
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
-      PROMOTE: ${{ needs.image.outputs.promote || needs.image-reuse.outputs.promote }}
+      PROMOTE: ${{ needs.image-plan.outputs.promote }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
@@ -1117,14 +1146,14 @@ jobs:
 
   promote:
     name: Move the mutable image tag
-    needs: [classify, image, image-reuse, publish]
+    needs: [classify, image-plan, publish]
     if: >-
       always() &&
       needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
       needs.publish.result == 'success' &&
-      (needs.image.result == 'success' || needs.image-reuse.result == 'success') &&
-      (needs.image.outputs.promote == 'move' || needs.image-reuse.outputs.promote == 'move')
+      needs.image-plan.result == 'success' &&
+      needs.image-plan.outputs.promote == 'move'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1136,7 +1165,7 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       VERSION: ${{ needs.classify.outputs.version }}
-      DIGEST: ${{ needs.image.outputs.digest || needs.image-reuse.outputs.digest }}
+      DIGEST: ${{ needs.image-plan.outputs.digest }}
     steps:
       - name: Checkout the workflow revision
         uses: actions/checkout@v7
@@ -1181,14 +1210,14 @@ jobs:
 
   promote-keep:
     name: Leave the mutable image tag where it is
-    needs: [classify, image, image-reuse, publish]
+    needs: [classify, image-plan, publish]
     if: >-
       always() &&
       needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
       needs.publish.result == 'success' &&
-      (needs.image.result == 'success' || needs.image-reuse.result == 'success') &&
-      (needs.image.outputs.promote == 'keep' || needs.image-reuse.outputs.promote == 'keep')
+      needs.image-plan.result == 'success' &&
+      needs.image-plan.outputs.promote == 'keep'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

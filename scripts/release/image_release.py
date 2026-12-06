@@ -219,7 +219,7 @@ class RecordSource:
     ``ref`` and ``revision`` are the release target: a full ref and the
     40-character commit it must name. ``dispatch_ref`` is the full ref of a
     workflow_dispatch from the default branch. That run's execution ref is
-    not the target ref.
+    the full ref it wrote into the publication record, not the target ref.
     """
 
     workflow: str
@@ -959,14 +959,27 @@ def record_source(
     return RecordSource(workflow, chosen, full_ref, revision, dispatch)
 
 
-def _ref_matches(expected: str, candidates: list[str]) -> bool:
-    """True when ``expected`` is the run's only full ref.
+def _ref_short_name(full_ref: str) -> str:
+    if full_ref.startswith("refs/heads/"):
+        return full_ref[len("refs/heads/") :]
+    if full_ref.startswith("refs/tags/"):
+        return full_ref[len("refs/tags/") :]
+    raise ReleaseFailure("guard", "publication record ref must be a full git ref")
 
-    A branch and a tag that share a short name are not the same ref, even
-    when both point at the same commit.
+
+def _ambiguous_branch_and_tag(candidates: list[str]) -> bool:
+    """True when one short name is currently both a branch and a tag at this commit.
+
+    That pair is not evidence of the ref the run executed. The publication
+    record is. This only refuses the ambiguous case.
     """
-    same = [item for item in candidates if item == expected and item.startswith("refs/")]
-    return len(candidates) == 1 and len(same) == 1
+    kinds = set()
+    for item in candidates:
+        if item.startswith("refs/heads/"):
+            kinds.add("heads")
+        elif item.startswith("refs/tags/"):
+            kinds.add("tags")
+    return kinds == {"heads", "tags"}
 
 
 def _candidate_refs(name: str) -> list[str]:
@@ -1032,20 +1045,76 @@ def _refuse_moved_target(
         raise ReleaseFailure("guard", "release target ref points at another commit")
 
 
-def _run_accepted(run: Mapping[str, object], source: RecordSource, candidates: list[str]) -> bool:
+def _run_could_match(run: Mapping[str, object], source: RecordSource) -> bool:
+    """Coarse identity from the stored run. It does not choose the execution ref.
+
+    A release dispatch runs on the default branch while its target is the tag,
+    so that run's commit may differ from the tag. The archive proves which
+    full ref executed.
+    """
     if str(run.get("path") or "") != source.workflow:
         return False
-    if str(run.get("event") or "") not in source.events:
+    event = str(run.get("event") or "")
+    if event not in source.events:
         return False
-    if _ref_matches(source.ref, candidates):
-        return str(run.get("head_sha") or "") == source.revision
-    # workflow_dispatch from the default branch executes on that branch.
-    # Its target tag and commit are checked on their own.
-    return (
-        source.ref.startswith("refs/tags/")
-        and _ref_matches(source.dispatch_ref, candidates)
-        and str(run.get("event") or "") == "workflow_dispatch"
-    )
+    head_sha = str(run.get("head_sha") or "")
+    head_branch = str(run.get("head_branch") or "")
+    if not _SHA.fullmatch(head_sha) or not head_branch:
+        return False
+    if event == "workflow_dispatch" and source.ref.startswith("refs/tags/"):
+        return head_branch == _ref_short_name(source.dispatch_ref)
+    return head_branch == _ref_short_name(source.ref) and head_sha == source.revision
+
+
+def _required_text(data: Mapping[str, object], key: str) -> str:
+    value = data.get(key)
+    if key not in data or not isinstance(value, str) or not value.strip():
+        raise ReleaseFailure("guard", f"recorded publication {key} is missing")
+    return value
+
+
+def _required_sha_field(data: Mapping[str, object], key: str) -> str:
+    value = _required_text(data, key)
+    if not _SHA.fullmatch(value):
+        raise ReleaseFailure("guard", f"recorded publication {key} must be the full commit SHA")
+    return value
+
+
+def _required_ref_field(data: Mapping[str, object], key: str) -> str:
+    return _require_full_ref(_required_text(data, key))
+
+
+def _expected_execution_ref(run: Mapping[str, object], source: RecordSource) -> str:
+    if str(run.get("event") or "") == "workflow_dispatch" and source.ref.startswith("refs/tags/"):
+        return source.dispatch_ref
+    return source.ref
+
+
+def _accept_recorded_execution_ref(
+    data: Mapping[str, object],
+    run: Mapping[str, object],
+    source: RecordSource,
+) -> None:
+    """Require the full execution ref the publishing run wrote into the archive.
+
+    The commits the branch and tag names point at today are not that evidence.
+    A later push on the default branch must not drop a dispatch that recorded
+    its own ref and SHA.
+    """
+    value = data.get("execution_ref")
+    if "execution_ref" not in data or not isinstance(value, str) or not value.strip():
+        raise ReleaseFailure("guard", "recorded publication execution ref is missing")
+    recorded = _require_full_ref(value)
+    if _ref_short_name(recorded) != str(run.get("head_branch") or ""):
+        raise ReleaseFailure(
+            "guard",
+            "recorded publication execution ref does not match the workflow run",
+        )
+    if recorded != _expected_execution_ref(run, source):
+        raise ReleaseFailure(
+            "guard",
+            "recorded publication execution ref does not match the workflow run",
+        )
 
 
 def _anonymous_archive_headers() -> dict[str, str]:
@@ -1134,7 +1203,11 @@ def _workflow_run(transport: Transport, headers: Mapping[str, str], run_id: int)
     return payload
 
 
-def _publication_bytes(archive_bytes: bytes, source: RecordSource, execution_ref: str) -> tuple[bytes, str]:
+def _publication_bytes(
+    archive_bytes: bytes,
+    source: RecordSource,
+    run: Mapping[str, object],
+) -> tuple[bytes, str]:
     try:
         with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
             names = [
@@ -1153,14 +1226,22 @@ def _publication_bytes(archive_bytes: bytes, source: RecordSource, execution_ref
         raise ReleaseFailure("query", "recorded publication is not JSON") from exc
     if not isinstance(data, dict):
         raise ReleaseFailure("query", "recorded publication is not an object")
-    if "revision" in data and str(data.get("revision") or "") != source.revision:
-        raise ReleaseFailure("guard", "recorded publication revision does not match the target revision")
-    if "ref" in data and str(data.get("ref") or "") != source.ref:
+    ref = _required_ref_field(data, "ref")
+    revision = _required_sha_field(data, "revision")
+    execution_sha = _required_sha_field(data, "execution_sha")
+    event = _required_text(data, "event")
+    workflow = _required_text(data, "workflow")
+    if ref != source.ref:
         raise ReleaseFailure("guard", "recorded publication ref does not match the target ref")
-    if "execution_ref" in data and str(data.get("execution_ref") or "") != execution_ref:
-        raise ReleaseFailure("guard", "recorded publication execution ref does not match the workflow run")
-    if "workflow" in data and str(data.get("workflow") or "") != source.workflow:
+    if revision != source.revision:
+        raise ReleaseFailure("guard", "recorded publication revision does not match the target revision")
+    if execution_sha != str(run.get("head_sha") or ""):
+        raise ReleaseFailure("guard", "recorded publication execution sha does not match the workflow run")
+    if workflow != source.workflow or workflow != str(run.get("path") or ""):
         raise ReleaseFailure("guard", "recorded publication names another workflow")
+    if event != str(run.get("event") or "") or event not in source.events:
+        raise ReleaseFailure("guard", "recorded publication event does not match the workflow run")
+    _accept_recorded_execution_ref(data, run, source)
     digest = str(data.get("index") or data.get("digest") or "").strip()
     stored = publication if publication.endswith(b"\n") else publication + b"\n"
     return stored, digest
@@ -1175,11 +1256,13 @@ def fetch_recorded_publication(
 ) -> RecordedPublication:
     """Copy the newest accepted publication artifact into ``output``.
 
-    A record counts only when its workflow run used ``source.workflow``, one
-    of ``source.events``, ``source.ref`` and ``source.revision``. Missing,
-    expired and lookup failure stay distinct: missing returns an empty
-    outcome, and the other two raise. A same-name artifact from another
-    workflow is refused.
+    A record counts only when its workflow run used ``source.workflow`` and
+    one of ``source.events``, and the archive that run wrote carries the
+    target ref, the target commit, and the full execution ref and SHA.
+    Those fields are required. The current branch tip is not a substitute.
+    Missing, expired and lookup failure stay distinct: missing returns an
+    empty outcome, and the other two raise. A same-name artifact from
+    another workflow is refused.
     """
     if not token:
         raise ReleaseFailure("auth", "GH_TOKEN is empty")
@@ -1195,7 +1278,7 @@ def fetch_recorded_publication(
     ref_cache: dict[str, str | None] = {}
     _refuse_moved_target(transport, headers, source, ref_cache)
     artifacts = _artifact_pages(transport, url, headers)
-    fresh_matches: list[tuple[dict, str]] = []
+    fresh_matches: list[tuple[dict, dict]] = []
     fresh_foreign: list[tuple[dict, dict]] = []
     expired_matches: list[dict] = []
     expired_foreign: list[dict] = []
@@ -1207,6 +1290,8 @@ def fetch_recorded_publication(
         if not isinstance(run_id, int):
             raise ReleaseFailure("query", "recorded artifact has no workflow run")
         run = _workflow_run(transport, headers, run_id)
+        # Current tips only refuse a short name that is both a branch and a
+        # tag. They never supply the execution ref.
         candidates = _refs_at_commit(
             transport,
             headers,
@@ -1214,19 +1299,19 @@ def fetch_recorded_publication(
             str(run.get("head_sha") or ""),
             ref_cache,
         )
-        accepted = _run_accepted(run, source, candidates)
+        accepted = _run_could_match(run, source) and not _ambiguous_branch_and_tag(candidates)
         expired = item.get("expired") is True
         if accepted and expired:
             expired_matches.append(item)
         elif accepted:
-            fresh_matches.append((item, candidates[0]))
+            fresh_matches.append((item, run))
         elif expired:
             expired_foreign.append(item)
         else:
             fresh_foreign.append((item, run))
     if fresh_matches:
         fresh_matches.sort(key=lambda item: str(item[0].get("created_at") or ""))
-        chosen, execution_ref = fresh_matches[-1]
+        chosen, chosen_run = fresh_matches[-1]
     elif fresh_foreign:
         _run = fresh_foreign[0][1]
         if str(_run.get("path") or "") != source.workflow:
@@ -1247,7 +1332,7 @@ def fetch_recorded_publication(
     publication, digest = _publication_bytes(
         _download_artifact_zip(transport, artifact_id, headers),
         source,
-        execution_ref,
+        chosen_run,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(publication)

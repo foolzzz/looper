@@ -498,9 +498,22 @@ def test_a_visibility_gate_rerun_reuses_the_recorded_digest_without_building() -
     assert first.digest == ""
 
 
-def _publication_zip(digest: str, **fields: str) -> bytes:
+def _publication_zip(digest: str, **fields: object) -> bytes:
     buffer = io.BytesIO()
-    payload = {"index": digest, **fields}
+    payload: dict[str, object] = {
+        "index": digest,
+        "revision": _REVISION,
+        "ref": "refs/tags/v2.15.64",
+        "execution_ref": "refs/tags/v2.15.64",
+        "execution_sha": _REVISION,
+        "event": "push",
+        "workflow": ".github/workflows/release.yml",
+    }
+    for key, value in fields.items():
+        if value is None:
+            payload.pop(key, None)
+        else:
+            payload[key] = value
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("publication.json", json.dumps(payload))
     return buffer.getvalue()
@@ -712,6 +725,9 @@ def test_a_dispatch_from_the_default_branch_targets_the_tag_commit(tmp_path: Pat
         revision=_REVISION,
         ref="refs/tags/v2.15.64",
         execution_ref="refs/heads/main",
+        execution_sha="b" * 40,
+        event="workflow_dispatch",
+        workflow=".github/workflows/release.yml",
     )
 
     def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
@@ -738,6 +754,119 @@ def test_a_dispatch_from_the_default_branch_targets_the_tag_commit(tmp_path: Pat
     )
     assert found.outcome == "found"
     assert found.digest == DIGEST_A
+
+
+def test_a_record_without_an_execution_ref_is_refused(tmp_path: Path) -> None:
+    """The archive must carry the execution ref. A current branch tip is not enough."""
+    name = "looper-image-digest-v2.15.64"
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if method == "GET" and url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(200, _run_payload())
+        if url.endswith("/artifacts/4/zip"):
+            return _http(200, _publication_zip(DIGEST_A, execution_ref=None))
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(ScriptedTransport(respond), tmp_path)
+    assert caught.value.kind == "guard"
+    assert "execution ref" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"execution_ref": ""},
+        {"execution_ref": "v2.15.64"},
+        {"ref": None},
+        {"revision": None},
+        {"revision": "abc"},
+        {"execution_sha": None},
+    ],
+)
+def test_a_publication_record_with_a_missing_or_malformed_identity_is_refused(
+    tmp_path: Path,
+    fields: dict,
+) -> None:
+    name = "looper-image-digest-v2.15.64"
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if method == "GET" and url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(200, _run_payload())
+        if url.endswith("/artifacts/4/zip"):
+            return _http(200, _publication_zip(DIGEST_A, **fields))
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(ScriptedTransport(respond), tmp_path)
+    assert caught.value.kind == "guard"
+
+
+def test_an_older_dispatch_is_accepted_after_the_default_branch_moves(tmp_path: Path) -> None:
+    """A recorded dispatch stays valid after the default branch points elsewhere."""
+    name = "looper-image-digest-v2.15.64"
+    old_sha = "b" * 40
+    archive = _publication_zip(
+        DIGEST_A,
+        revision=_REVISION,
+        ref="refs/tags/v2.15.64",
+        execution_ref="refs/heads/main",
+        execution_sha=old_sha,
+        event="workflow_dispatch",
+        workflow=".github/workflows/release.yml",
+    )
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if method == "GET" and url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(
+                200,
+                _run_payload(event="workflow_dispatch", head_branch="main", head_sha=old_sha),
+            )
+        if url.endswith("/artifacts/4/zip"):
+            return _http(200, archive)
+        raise AssertionError(url)
+
+    found = _fetch(
+        ScriptedTransport(respond),
+        tmp_path,
+        refs={
+            "refs/heads/main": "c" * 40,
+            "refs/tags/main": None,
+            "refs/heads/v2.15.64": None,
+            "refs/tags/v2.15.64": _REVISION,
+        },
+    )
+    assert found.outcome == "found"
+    assert found.digest == DIGEST_A
+
+
+def test_a_recorded_target_commit_that_differs_from_the_tag_is_refused(tmp_path: Path) -> None:
+    name = "looper-image-digest-v2.15.64"
+    archive = _publication_zip(DIGEST_A, revision="d" * 40)
+
+    def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if method == "GET" and url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(200, _run_payload())
+        if url.endswith("/artifacts/4/zip"):
+            return _http(200, archive)
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(
+            ScriptedTransport(respond),
+            tmp_path,
+            refs={"refs/tags/v2.15.64": _REVISION, "refs/heads/v2.15.64": None},
+        )
+    assert caught.value.kind == "guard"
+    assert "revision" in str(caught.value)
 
 
 def test_a_target_tag_at_another_commit_is_refused(tmp_path: Path) -> None:
@@ -772,8 +901,9 @@ def test_a_target_tag_at_another_commit_is_refused(tmp_path: Path) -> None:
 
 
 def test_fetch_record_reads_the_newest_publication(tmp_path: Path) -> None:
-    older = _publication_zip(DIGEST_B)
-    newer = _publication_zip(DIGEST_A)
+    fields = {"ref": "refs/tags/v2.15.65", "execution_ref": "refs/tags/v2.15.65"}
+    older = _publication_zip(DIGEST_B, **fields)
+    newer = _publication_zip(DIGEST_A, **fields)
     name = "looper-image-digest-v2.15.65"
 
     def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
@@ -1418,11 +1548,12 @@ def test_release_image_gate_uses_the_shared_lock_and_the_upgrade_script() -> Non
         "prepare",
         "image",
         "image-reuse",
+        "image-plan",
         "publish",
         "promote",
         "promote-keep",
     }
-    for name in ("image", "image-reuse", "publish", "promote", "promote-keep"):
+    for name in ("image", "image-reuse", "image-plan", "publish", "promote", "promote-keep"):
         assert doc["jobs"][name]["concurrency"]["group"] == "ghcr-looper-image"
         assert doc["jobs"][name]["concurrency"]["cancel-in-progress"] is False
     assert doc["jobs"]["release"]["concurrency"]["group"] == "release-${{ inputs.tag || github.ref_name }}"
@@ -1514,25 +1645,76 @@ def test_fetch_record_callers_pass_full_refs() -> None:
         assert '--ref "refs/tags/${TAG}"' in run
         assert "--dispatch-ref" in run
         assert "github.ref_name" not in run
+    record_runs = [
+        str(step.get("run") or "")
+        for job in release["jobs"].values()
+        for step in job.get("steps", [])
+        if "execution_ref" in str(step.get("run") or "")
+    ]
+    assert len(record_runs) == 1
+    assert "GITHUB_REF" in record_runs[0]
+    assert "GITHUB_SHA" in record_runs[0]
+    assert "execution_sha" in record_runs[0]
+    bootstrap_records = [
+        str(step.get("run") or "")
+        for job in bootstrap["jobs"].values()
+        for step in job.get("steps", [])
+        if "execution_ref" in str(step.get("run") or "")
+    ]
+    assert len(bootstrap_records) == 1
+    assert "execution_sha" in bootstrap_records[0]
+    assert "GITHUB_SHA" in bootstrap_records[0]
     for run in bootstrap_calls:
         assert '--ref "${{ github.ref }}"' in run
         assert "github.ref_name" not in run
 
 
-def test_promote_rechecks_the_registry_before_logging_in() -> None:
-    """The reuse decision stays in the read-only job, and promote logs in only after a re-check."""
+def test_the_initial_plan_comes_from_the_read_only_job() -> None:
+    """Build, reattach and reuse all take the first move/keep plan from one read-only job."""
     doc = _workflow(WORKFLOWS / "release.yml")
-    reuse = doc["jobs"]["image-reuse"]
-    assert reuse["permissions"]["packages"] == "read"
-    reuse_plan = [step for step in reuse["steps"] if "decide-latest" in str(step.get("run", ""))]
-    assert [step.get("id") for step in reuse_plan] == ["promote_plan"]
-    assert "promote_plan.outputs.promote" in str(reuse["outputs"]["promote"])
+    plan = doc["jobs"]["image-plan"]
+    assert plan["permissions"] == {"contents": "read", "packages": "read"}
+    assert _needs(plan) == {"classify", "image", "image-reuse"}
+    assert "needs.image.result == 'success'" in plan["if"]
+    assert "needs.image-reuse.result == 'success'" in plan["if"]
+    assert [step.get("id") for step in plan["steps"] if "decide-latest" in str(step.get("run", ""))] == [
+        "promote_plan"
+    ]
+    assert plan["outputs"]["promote"] == "${{ steps.promote_plan.outputs.promote }}"
+    for path in ("image", "image-reuse"):
+        job = doc["jobs"][path]
+        assert "promote" not in job.get("outputs", {})
+        assert "decide-latest" not in json.dumps(job.get("steps", []))
+    assert "needs.decide.outputs.action == 'build'" in doc["jobs"]["image"]["if"]
+    assert "needs.decide.outputs.action == 'reattach'" in doc["jobs"]["image"]["if"]
+    assert "needs.decide.outputs.action == 'reuse'" in doc["jobs"]["image-reuse"]["if"]
+    promote = doc["jobs"]["promote"]
+    assert _needs(promote) == {"classify", "image-plan", "publish"}
+    assert "needs.image-plan.outputs.promote == 'move'" in promote["if"]
+    assert "needs.image.outputs" not in promote["if"]
+    assert "needs.image-reuse.outputs" not in promote["if"]
+    keep = doc["jobs"]["promote-keep"]
+    assert "needs.image-plan.outputs.promote == 'keep'" in keep["if"]
+    assert "needs.image.outputs" not in keep["if"]
+    assert "needs.image-reuse.outputs" not in keep["if"]
+    assert doc["jobs"]["publish"]["env"]["PROMOTE"] == "${{ needs.image-plan.outputs.promote }}"
+    for name, job in doc["jobs"].items():
+        permissions = job.get("permissions")
+        if _grants_packages_write(permissions):
+            assert "promote" not in job.get("outputs", {}), name
+            rendered = json.dumps(job.get("outputs", {}))
+            assert "move" not in rendered and "keep" not in rendered, name
+
+
+def test_promote_rechecks_the_registry_before_logging_in() -> None:
+    """Promote logs in only after a fresh read still says to move."""
+    doc = _workflow(WORKFLOWS / "release.yml")
     promote = doc["jobs"]["promote"]
     assert promote["permissions"] == {"contents": "read", "packages": "write"}
-    assert "needs.image-reuse.outputs.promote == 'move'" in promote["if"]
+    assert "needs.image-plan.outputs.promote == 'move'" in promote["if"]
     keep = doc["jobs"]["promote-keep"]
     assert keep["permissions"] == {"contents": "read", "packages": "read"}
-    assert "needs.image-reuse.outputs.promote == 'keep'" in keep["if"]
+    assert "needs.image-plan.outputs.promote == 'keep'" in keep["if"]
     steps = promote["steps"]
     checkout = steps[0]
     assert checkout["uses"] == "actions/checkout@v7"

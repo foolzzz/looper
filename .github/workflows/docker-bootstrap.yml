@@ -398,6 +398,7 @@ jobs:
                       "event": os.environ["GITHUB_EVENT_NAME"],
                       "ref": os.environ["GITHUB_REF"],
                       "execution_ref": os.environ["GITHUB_REF"],
+                      "execution_sha": os.environ["GITHUB_SHA"],
                   }
               ),
               encoding="utf-8",
