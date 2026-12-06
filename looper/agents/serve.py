@@ -1688,39 +1688,44 @@ async def _run_agent_system_watched(
                 raise
 
             # Its first pass handles the fires missed while the server was down.
-            for start_step in (
-                scheduler.start,
-                gate_reminders.start,
-                # Check due waits only after the task router and HTTP API are ready.
-                wait_service.start,
-                # Once every Manager started (and recovered its own turns): the chats' completion events, as they come due.
-                completion_service.start,
-                # Sources that are off (the default) cost one query per tick.
-                source_service.start,
-                intent_rule_service.start,
-                intent_push_service.start,
-                memory_writer.start,
-                lambda: memory_drafter.start(dsn),
-                # off ticks and terminal callbacks only check the in-memory switch
-                lambda: memory_retro_service.start(dsn),
-                memory_push_service.start,
-                # idle while reminders are off
-                reminder_service.start,
-            ):
-                await start_step()
-                check_stop()
+            await scheduler.start()
+            check_stop()
+            await gate_reminders.start()
+            check_stop()
+            # Check due waits only after the task router and HTTP API are ready.
+            await wait_service.start()
+            check_stop()
+            # Once every Manager started (and recovered its own turns): the chats' completion events, as they come due.
+            await completion_service.start()
+            check_stop()
+            # Sources that are off (the default) cost one query per tick.
+            await source_service.start()
+            check_stop()
+            await intent_rule_service.start()
+            check_stop()
+            await intent_push_service.start()
+            check_stop()
+            await memory_writer.start()
+            check_stop()
+            await memory_drafter.start(dsn)
+            check_stop()
+            await memory_retro_service.start(dsn)  # off ticks and terminal callbacks only check the in-memory switch
+            check_stop()
+            await memory_push_service.start()
+            check_stop()
+            await reminder_service.start()  # idle while reminders are off
+            check_stop()
             triage_background.configure(registry.post)
-            for start_step in (
-                idle_check_service.start,
-                # idle while the morning brief is off
-                morning_brief_service.start,
-                metrics_alert_service.start,
-                # idle while the ledger is off
-                ledger_reconciler.start,
-                gate_courier.start,
-            ):
-                await start_step()
-                check_stop()
+            await idle_check_service.start()
+            check_stop()
+            await morning_brief_service.start()  # idle while the morning brief is off
+            check_stop()
+            await metrics_alert_service.start()
+            check_stop()
+            await ledger_reconciler.start()  # idle while the ledger is off
+            check_stop()
+            await gate_courier.start()
+            check_stop()
 
             logger.info(
                 "agent system running on http://%s:%d (channels=%s)",
