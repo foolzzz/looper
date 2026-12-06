@@ -1118,6 +1118,7 @@ async def _run_agent_system_watched(
     memory_push_service: MemoryPushService | None = None
     mode = ShutdownMode.END_RUNS
     startup_signal_previous: list[tuple[int, Any]] = []
+    running_signals: set[signal.Signals] = set()
     drain = DrainState()  # Drain is never stored across starts.
     loop = asyncio.get_running_loop()
     startup_task = asyncio.current_task()
@@ -1150,6 +1151,10 @@ async def _run_agent_system_watched(
     def check_starting() -> None:
         if stop_event.is_set():
             raise asyncio.CancelledError
+
+    def stop_callback(sig: int, *, during_startup: bool) -> Callable[[], None]:
+        return stop_signal_handler(stop_event, exit_now=fence.exit,
+                                   prepare_stop=lambda: prepare_stop(sig, during_startup=during_startup))
 
     async def start_phase(action: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         check_starting()
@@ -1265,10 +1270,7 @@ async def _run_agent_system_watched(
 
     try:
         def receive_stop(signum: int, _frame: Any) -> None:
-            during_startup = starting
-            loop.call_soon_threadsafe(stop_signal_handler(
-                stop_event, exit_now=fence.exit,
-                prepare_stop=lambda: prepare_stop(signum, during_startup=during_startup)))
+            loop.call_soon_threadsafe(stop_callback(signum, during_startup=starting))
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             startup_signal_previous.append((sig, signal.getsignal(sig)))
@@ -1846,6 +1848,10 @@ async def _run_agent_system_watched(
         from .channels.down_alerts import Monitor
         channel_checks = asyncio.create_task(Monitor(registry).run(), name="channel-health")
         starting = False
+        # Replace the startup handler directly, without restoring the process disposition between handlers.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop_callback(sig, during_startup=False))
+            running_signals.add(sig)
         await stop_event.wait()
 
     except asyncio.CancelledError:
@@ -1868,6 +1874,8 @@ async def _run_agent_system_watched(
             if shutdown_timer is not None:
                 shutdown_timer.cancel()
             for sig, previous in startup_signal_previous:
+                if sig in running_signals:
+                    loop.remove_signal_handler(sig)
                 signal.signal(sig, previous)
 
 
