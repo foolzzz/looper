@@ -180,6 +180,15 @@ def _pause_before(monkeypatch, module, name):
 _ABANDONED: list = []
 
 
+def _release_killed_connections(pool):
+    """A suspended kill still owns any connection it had checked out.
+
+    ``Pool.close`` waits for that connection. Ending it here does not run the
+    delivery handler, and the next test opens its own pool.
+    """
+    pool.terminate()
+
+
 def _abandon_outbox(box):
     """Drop a live outbox the way a process kill would.
 
@@ -332,6 +341,7 @@ def test_state2_kill_sends_once_when_no_attempt_was_stored(monkeypatch):
                 await task
             if fresh is not None:
                 await fresh.stop()
+            _release_killed_connections(pool)
 
     run_db(check, monkeypatch, timeout=8)
 
@@ -482,6 +492,7 @@ def test_stop3_kill_returns_an_unattempted_claim_to_pending(monkeypatch):
                 await task
             if restarted is not None:
                 await restarted.stop()
+            _release_killed_connections(pool)
 
     run_db(check, monkeypatch, timeout=8)
 
@@ -644,6 +655,7 @@ def test_stop4_kill_is_uncertain_for_telegram_and_keyed_for_lark(monkeypatch):
             await tg.stop()
             await lk.stop()
             await old.stop()
+            _release_killed_connections(pool)
 
     run_db(check, monkeypatch, timeout=12)
 
