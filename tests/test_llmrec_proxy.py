@@ -292,7 +292,7 @@ def test_recording_preserves_launch_tls_trust(tmp_path, monkeypatch, private_ca,
                 profile = builtin_resolved_profile()
                 target = upstream.base_url if network == 'direct' else upstream.base_url.replace(
                     '127.0.0.1', 'model.example.invalid')
-                monkeypatch.setattr(type(Launch().runtime), 'llmrec_upstream', lambda self, launch: target)
+                monkeypatch.setattr(type(Launch(use_id="task_manager").runtime), 'llmrec_upstream', lambda self, launch: target)
                 network_env = {} if network == 'direct' else {
                     'HTTPS_PROXY': f'{network.split("-")[0]}://127.0.0.1:{server.sockets[0].getsockname()[1]}'}
                 launch_env = tuple({**network_env, variable: str(directory if variable == 'SSL_CERT_DIR' else cert)}.items())
@@ -301,9 +301,9 @@ def test_recording_preserves_launch_tls_trust(tmp_path, monkeypatch, private_ca,
                     resolved = profile.resolved_model
                     trusted_profile = replace(profile, resolved_model=replace(
                         resolved, provider=replace(resolved.provider, env=launch_env)))
-                launch = Launch(AgentSettings(profile=trusted_profile, env=launch_env if source == 'role' else ()))
+                launch = Launch(AgentSettings(profile=trusted_profile, env=launch_env if source == 'role' else ()), use_id="task_manager")
                 trusted = await control.attach(launch, agent_id='worker-test', task_id=None)
-                untrusted = await control.attach(Launch(AgentSettings(profile=profile, env=tuple(network_env.items()))),
+                untrusted = await control.attach(Launch(AgentSettings(profile=profile, env=tuple(network_env.items())), use_id="task_manager"),
                                                  agent_id='reviewer-test', task_id=None)
                 # The independent proxy's environment must not override either route's trust.
                 monkeypatch.setenv('NODE_EXTRA_CA_CERTS', str(cert))
@@ -368,7 +368,7 @@ def test_recording_uses_launch_proxy_not_server_proxy(tmp_path, monkeypatch, sou
             if source == 'provider':
                 resolved = profile.resolved_model
                 profile = replace(profile, resolved_model=replace(resolved, provider=replace(resolved.provider, env=proxy_env)))
-            launch = Launch(AgentSettings(profile=profile, env=proxy_env if source == 'role' else ()))
+            launch = Launch(AgentSettings(profile=profile, env=proxy_env if source == 'role' else ()), use_id="task_manager")
             monkeypatch.setattr(type(launch.runtime), 'llmrec_upstream', lambda self, launch: f'{scheme}://model.example.invalid:1')
             control = ProxyControl(tmp_path, '', enabled=True, include_oauth=True)
             async def healthy(**kwargs):

@@ -261,6 +261,7 @@ class SubscriptionRuns:
         reference = {"kind": "subscription_window", "schedule_id": schedule["id"], "run_id": run_id,
                      "from_seq": stream["from_seq"], "to_seq": stream["to_seq"], "events": len(picked["rows"])}
         result = model_call.processor_result(await model_call.call(model_call.ProcessorCall(
+            use_id="processor.subscription",
             owner=schedule["id"], instructions=schedule["requirement"], input_text=text, input_ref=reference,
             quiet_word=sub["quiet_word"], budget_usd=schedule["run_budget_usd"], timeout_s=float(timeout),
             runtime_root=self._runtime_root, claude_bin=self._claude_bin, project_id=schedule["project_id"],

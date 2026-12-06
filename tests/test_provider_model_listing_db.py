@@ -145,7 +145,7 @@ def test_anthropic_saved_url_is_used_by_runs_and_listing(tmp_path, monkeypatch, 
             profile = (await profile_registry.create_profile({"name": "Saved profile",
                 "runtime_id": "rt-claude-code", "model_id": model["model_id"]}))["profile"]
             await agent_setting_layers.put_layer("role", "worker", None, {"profile_id": profile["profile_id"]})
-            assert Launch(await load_agent_settings("worker")).environment()["ANTHROPIC_BASE_URL"] == expected
+            assert Launch(await load_agent_settings("worker"), use_id="task_manager").environment()["ANTHROPIC_BASE_URL"] == expected
             requests = []
 
             def answer(request):
