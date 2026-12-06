@@ -461,6 +461,7 @@ class Outbox:
 
     async def _call(self, row):
         body = dict(row['body'])
+        body.pop('answer_preview', None)
         body.update(idempotency_key=row['idempotency_key'], return_id=True)
         if row['kind'] == 'reply':
             return await self.transport.reply(row['reply_to'], **body)
@@ -485,7 +486,7 @@ class Outbox:
                            outcome=PostOutcome.REJECTED if row.get('error_class') == ErrorClass.REJECTED
                            else PostOutcome.UNKNOWN)
 
-    async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False):
+    async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False, wait_for_terminal: bool = False):
         if WriteKind(kind) not in {WriteKind.SEND, WriteKind.REPLY}:
             raise ValueError('outbox only accepts sends and replies')
         OutboxSource(source)
@@ -498,6 +499,9 @@ class Outbox:
         try:
             row = await self.db.insert_or_get(row)
         except Exception:
+            if wait_for_terminal:
+                logger.exception('could not persist an outbox answer; keeping it in the journal')
+                return PostReceipt(False, pending=True)
             if replace_rejected:
                 # A fallback requires proof that this row's preceding payload was refused.
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery')
@@ -517,7 +521,8 @@ class Outbox:
                 row = await self.db.replace_rejected_body(row['id'], body)
             except Exception:
                 logger.warning('outbound rejected body replacement failed; delivery remains unknown', exc_info=True)
-                return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery')
+                return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery',
+                                   pending=wait_for_terminal)
         if row['state'] in {'sent', 'failed', 'uncertain'}:
             return self._receipt(row)
         future = self._waiters.setdefault(row['id'], asyncio.get_running_loop().create_future())
@@ -525,10 +530,18 @@ class Outbox:
         if self._task is None:
             await self.start()
         # One read closes insert/register and startup-recovery races.
-        current = await self.db.get(row['id'])
+        try:
+            current = await self.db.get(row['id'])
+        except Exception:
+            if not wait_for_terminal:
+                raise
+            logger.exception('could not read the answer outbox row; keeping it in the journal')
+            return PostReceipt(False, pending=True)
         if current['state'] in {'sent', 'failed', 'uncertain'} and not future.done():
             future.set_result(self._receipt(current))
             self._waiters.pop(row['id'], None)
+        if wait_for_terminal:
+            return await asyncio.shield(future)
         try:
             return await asyncio.wait_for(asyncio.shield(future), SEND_WAIT_SECONDS)
         except asyncio.TimeoutError:

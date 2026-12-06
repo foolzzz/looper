@@ -46,6 +46,7 @@ from ..task_notice import Notice, NotifyTarget, TargetKind, split_message
 from .. import task_notice_delivery
 from ..ops.leads import for_group
 from .allowlist import SenderAllowlist
+from .answer_delivery import DirectAnswer, answer_uses_outbox, first_line
 from .. import card_actions, chat_attachments, chat_commands, chat_settings
 from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
 from .chat_history import record_reply
@@ -443,10 +444,10 @@ class TelegramChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=redact(str(exc)), outcome=_post_outcome(exc))
         return PostReceipt(True, external_ids=(external_id,))
 
-    async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
-        return await task_notice_delivery.send(envelope, self._deliver)
+    async def deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> DeliveryReceipt:
+        return await task_notice_delivery.send(envelope, lambda item: self._deliver(item, journaled=journaled))
 
-    async def _deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
+    async def _deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> DeliveryReceipt:
         """Show a phase on the message's status line, send task progress or a task's end notice as a message of
         its own, or send the answer to the Telegram user who wrote and close its status line."""
         paths = envelope.metadata.get("attachment_paths", [])
@@ -522,9 +523,11 @@ class TelegramChannelAdapter(ChannelAdapter):
         text, cards = card_actions.shown(text, envelope.metadata.get("cards"))
         if text:
             await store_envelope_body(self.channel_id, envelope, text, chat=str(chat_id), group=chat_id < 0)
-        receipt = (await self._send_answer(chat_id, text, message_id=envelope.message_id) if text
+        receipt = (await self._send_answer(chat_id, text, message_id=envelope.message_id,
+                                           journal=envelope if journaled else None) if text
                    else DeliveryReceipt(channel="telegram", success=True))
-        for i, card in enumerate(cards):
+        body = receipt
+        for i, card in enumerate(cards if body.success and not body.pending else ()):
             gated = chat_settings.outbound_enabled()
             key = derived_key(self.channel_id, f"card:{envelope.message_id}", i) if gated else None
             sent = await self.post_card(NotifyTarget(TargetKind.CHAT, str(chat_id)), card, idempotency_key=key)
@@ -536,7 +539,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             if not text:
                 receipt = self._delivery_receipt(sent)
         if not envelope.payload.get("autonomous"):
-            await self._status.finish(corr_id, error=envelope.payload.get("error"))
+            await self._status.finish(corr_id, error=envelope.payload.get("error"),
+                                      send_failed=not body.success)
         return receipt
 
     async def _send_status(self, chat_id: str, text: str) -> str | None:
@@ -592,11 +596,12 @@ class TelegramChannelAdapter(ChannelAdapter):
         return DeliveryReceipt(channel='telegram', success=receipt.success,
                                external_id=receipt.external_ids[-1] if receipt.external_ids else None,
                                error=redact(receipt.error) if receipt.error else None,
-                               outcome=outcome)
+                               outcome=outcome, pending=receipt.pending)
 
     async def _outbox_messages(self, chat: str, text: str, *, key: str | None = None,
                                message_id: str | None = None, reply_to: int | None = None,
-                               source: OutboxSource, formatted: bool = False) -> PostReceipt:
+                               source: OutboxSource, formatted: bool = False,
+                               wait_for_terminal: bool = False) -> PostReceipt:
         from telegram.constants import ParseMode
 
         assert self._channel_outbox is not None
@@ -613,12 +618,15 @@ class TelegramChannelAdapter(ChannelAdapter):
                 body['parse_mode'] = ParseMode.MARKDOWN_V2
             if reply_to is not None and i == 0:
                 body.update(reply_to_message_id=reply_to, allow_sending_without_reply=True)
-            receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source)
+            opts = {"wait_for_terminal": True} if wait_for_terminal else {}
+            if wait_for_terminal:
+                body["answer_preview"] = first_line(text)
+            receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source, **opts)
             if formatted and receipt.result == PostOutcome.REJECTED:
                 body.pop('parse_mode')
                 formatted = False  # nor the rest: half of a message rendered as Markdown could hide what it quotes
                 receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source,
-                                                         replace_rejected=True)
+                                                         replace_rejected=True, **opts)
             sent.extend(receipt.external_ids)
             if not receipt.success:
                 # Any part already handed over may be in the chat, so the whole message is not asked again.
@@ -628,14 +636,35 @@ class TelegramChannelAdapter(ChannelAdapter):
         return PostReceipt(True, external_ids=tuple(sent))
 
     async def _send_answer(self, chat_id: int, text: str, *, message_id: str | None = None,
-                           source: OutboxSource = OutboxSource.ANSWER) -> DeliveryReceipt:
+                           source: OutboxSource = OutboxSource.ANSWER,
+                           journal: MessageEnvelope | None = None) -> DeliveryReceipt:
         """Send ``text`` as Markdown, or as plain text when Telegram cannot parse it."""
         import telegram
 
         text = self._redact(text)
-        if chat_settings.outbound_enabled():
+        use_outbox = chat_settings.outbound_enabled()
+        if journal is not None:
+            use_outbox = await answer_uses_outbox(self._bus, journal, use_outbox)
+        if use_outbox:
             return self._delivery_receipt(await self._outbox_messages(
-                str(chat_id), text, message_id=message_id, source=source, formatted=True))
+                str(chat_id), text, message_id=message_id, source=source, formatted=True,
+                wait_for_terminal=journal is not None))
+        if journal is not None:
+            from .telegram_request import classify_write_only
+
+            answer = DirectAnswer(self._bus, journal, "telegram", str(chat_id), text)
+            receipt = DeliveryReceipt("telegram", True)
+            for part, chunk in enumerate(self._split_message(text, max_len=4000)):
+                async def send(formatted: bool) -> str:
+                    options = {"parse_mode": telegram.constants.ParseMode.MARKDOWN_V2} if formatted else {}
+                    with classify_write_only():
+                        message = await self._app.bot.send_message(chat_id=chat_id, text=chunk, **options)
+                    return str(message.message_id)
+
+                receipt = await answer.send_part(part, send, formatted=True)
+                if not receipt.success or receipt.pending:
+                    break
+            return await answer.complete(receipt)
         try:
             bot = self._app.bot
             # Split long messages (Telegram limit: 4096 chars)
@@ -939,11 +968,12 @@ class TelegramChannelAdapter(ChannelAdapter):
                 if not self._running:
                     break
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
-                receipt = await self.deliver(envelope)
+                receipt = await self.deliver(envelope, journaled=True)
                 self.record_envelope_delivery(envelope, receipt)
                 # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
                 # landing in them must not leave the sent message undelivered, or a restart would send it again.
-                settle_sent(self._bus, envelope)
+                if not receipt.pending:
+                    settle_sent(self._bus, envelope)
                 if envelope.metadata.get("proactive"):
                     route = envelope.metadata.get("reply_route")
                     route = route if isinstance(route, dict) else {}

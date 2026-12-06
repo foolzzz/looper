@@ -251,6 +251,12 @@ _DELIVERY_HREF = {"subscription": "#schedules/{ref}", "intent": "#intents", "tas
 
 
 def _delivery_item(row: Mapping[str, Any]) -> dict[str, Any]:
+    if row["source"] == "answer_send":
+        state = "发送结果未知" if row["reason"] == "uncertain" else "发送失败"
+        return _item(f"delivery:answer_send:{row['key']}",
+                     f"{row['channel']} · {row['ref']} · {state} · {row['title']}", since=row["at"],
+                     source="answer_send", channel=_channel_type(row["channel"]), chat=row["ref"],
+                     state=row["reason"])
     if row["source"] == "intent_rule":
         task = row["ref"] if row["ref"] and row["ref"].startswith("task-") else None
         return _item(f"delivery:intent_rule:{row['key']}", row["title"], since=row["at"],
@@ -627,7 +633,8 @@ _ALERTS = {"failures": "连续失败告警", "stale": "太久没成功", "deadli
            "unanswered": "没人回，已自动暂停"}
 _LEDGER_KINDS = {"pending": "待办", "decision": "待确认的决定", "work_item": "在做的事"}
 _DELIVERY_SOURCES = {"subscription": "订阅推送", "intent": "意图消息", "task_end": "任务结束通知", "catchup": "飞书消息补收失败",
-                     "intent_rule": "规则执行通知", "message_stream": "消息流采集/对账需处理"}
+                     "intent_rule": "规则执行通知", "message_stream": "消息流采集/对账需处理",
+                     "answer_send": "回复投递"}
 _HINTS = {"gates": "发 /gates 看编号，再用 /gate N <回答> 回答。",
           "confirmations": "在提问的那个聊天里回复「确认」，或回复别的放弃。",
           "cost": "回复「继续 {ref} <新上限美元>」提高上限并继续，或「停 {ref}」。",
