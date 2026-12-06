@@ -390,20 +390,20 @@ def _parent(brief: Brief) -> SpawnParent:
 
 async def _ask(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *, runtime_root: Path, claude_bin: str,
                timeout_s: float, deadline: float | None = None) -> Ended:
-    """One round of the advisor over ``request``, the consult ``asking``."""
-    advisor_profile_id = row.get("profile_id")
-    if advisor_profile_id is None:
-        from ..db import tasks as db_tasks
-        from .advisor_profile import allows_advice
+    """One round of the advisor over ``request``, the consult ``asking``.
 
-        task = await db_tasks.get_task(brief.task_id)
-        if task is not None and not allows_advice(task.get("advisor_profile_state")):
-            return await _end(row, SpawnState.FAILED, failure="unavailable",
-                              detail=f"the task's advisor profile is {task.get('advisor_profile_state')}")
+    Task advisor state is checked when a new consult opens (``open_consult``); an already-open consult
+    without a snapshotted ``profile_id`` (pre-upgrade / legacy) stays on its original role -> built-in path
+    even if the task's advisor state changes before a later round.
+    """
+    advisor_profile_id = row.get("profile_id")
     try:
         settings = await load_agent_settings(AgentType.ADVISOR, profile_id=advisor_profile_id, wait=True)
     except SettingsError as exc:
         return await _end(row, SpawnState.FAILED, failure="unavailable", detail=str(exc))
+    if settings.error or settings.profile_error:
+        return await _end(row, SpawnState.FAILED, failure="unavailable",
+                          detail=settings.profile_error or settings.error or "advisor profile unavailable")
     config = await _role(AgentType.ADVISOR, ADVISOR_ROLE_PROMPT)
     if not config.enabled:
         return await _end(row, SpawnState.FAILED, failure="unavailable",

@@ -207,6 +207,29 @@ async def compatible_profiles_catalog(
     return result, restricted
 
 
+def check_advisor_profile_compatibility(
+    role: AgentType,
+    name: str,
+    profile: AgentProfile | None,
+    *,
+    allowed_ids: frozenset[str] | None = None,
+    present: frozenset[str] | None = None,
+) -> None:
+    """Validate ``profile`` compatibility for ``role``; raise typed ``OpError`` on failure.
+
+    Shared by ``validate_advisor_profile`` (operator API, task writes, Planner tool) and ``config_transfer``
+    project-default import so every write path enforces the exact same compatibility rules.
+    """
+    reasons = incompatibilities_for(role, profile, allowed_ids=allowed_ids, present=present)
+    if reasons:
+        code = ErrorCode.FORBIDDEN if reasons == ("not_allowed",) else ErrorCode.INVALID
+        raise OpError(
+            code,
+            f"Agent Profile {name!r} cannot run {role.value}: {', '.join(reasons)}",
+            details={"reason": "incompatible_profile", "reasons": list(reasons)},
+        )
+
+
 async def validate_advisor_profile(
     role: AgentType,
     wanted: str,
@@ -230,14 +253,9 @@ async def validate_advisor_profile(
     profile = _parse_profile(match)
     present = await db_profiles.api_keys_set(pool=pool)
     allowed_ids, _ = await _allowed_ids_for_project(project_id, pool=pool) if for_planner else (None, False)
-    reasons = incompatibilities_for(role, profile, allowed_ids=allowed_ids, present=present)
-    if reasons:
-        code = ErrorCode.FORBIDDEN if reasons == ("not_allowed",) else ErrorCode.INVALID
-        raise OpError(
-            code,
-            f"Agent Profile {match['name']!r} cannot run {role.value}: {', '.join(reasons)}",
-            details={"reason": "incompatible_profile", "reasons": list(reasons)},
-        )
+    check_advisor_profile_compatibility(
+        role, str(match["name"]), profile, allowed_ids=allowed_ids, present=present,
+    )
     assert profile is not None
     return match, profile
 
@@ -245,27 +263,101 @@ async def validate_advisor_profile(
 async def resolve_default_advisor(
     project: Mapping[str, Any] | None, *, pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any]:
-    """Visible default chain for a new task's advisor: project default -> role layer -> built-in fable."""
+    """Visible default chain for a new task's advisor: project default -> role layer -> built-in fable.
+
+    Preserves typed binding/compatibility failures instead of falling through to another layer or returning
+    a fallback profile ID that would launch a different model.
+    """
+    present = await db_profiles.api_keys_set(pool=pool)
     project_default_id = (project or {}).get("advisor_default_profile_id")
     if project_default_id:
         row = await db_profiles.get_profile(project_default_id, pool=pool)
-        profile = _parse_profile(row) if row is not None else None
-        if profile is not None:
+        if row is None:
             return {
-                "profile_id": profile.id,
+                "profile_id": None,
+                "name": str(project_default_id),
+                "source": "project",
+                "profile": None,
+                "usd_per_million_tokens": {"input": None, "output": None},
+                "error": f"project default advisor Agent Profile {project_default_id!r} no longer exists",
+                "reasons": ["unknown_profile"],
+            }
+        profile = _parse_profile(row)
+        if profile is None:
+            display = str(row.get("name") or project_default_id)
+            return {
+                "profile_id": None,
+                "name": display,
+                "source": "project",
+                "profile": None,
+                "usd_per_million_tokens": {"input": None, "output": None},
+                "error": f"project default advisor Agent Profile {display!r} has an invalid binding",
+                "reasons": [Incompatibility.BINDING_INVALID.value],
+            }
+        reasons = incompatibilities_for(AgentType.ADVISOR, profile, present=present)
+        if reasons:
+            return {
+                "profile_id": None,
                 "name": profile.name,
                 "source": "project",
                 "profile": _profile_summary(profile),
                 "usd_per_million_tokens": _price_view(profile),
+                "error": f"project default advisor Agent Profile {profile.name!r} cannot run advisor: {', '.join(reasons)}",
+                "reasons": list(reasons),
             }
+        return {
+            "profile_id": profile.id,
+            "name": profile.name,
+            "source": "project",
+            "profile": _profile_summary(profile),
+            "usd_per_million_tokens": _price_view(profile),
+            "error": None,
+            "reasons": [],
+        }
+
     settings = await load_agent_settings(AgentType.ADVISOR, static=True)
     source = "role" if settings.profile_source is Layer.ROLE else "builtin"
+    if settings.error:
+        return {
+            "profile_id": None,
+            "name": None,
+            "source": source,
+            "profile": None,
+            "usd_per_million_tokens": {"input": None, "output": None},
+            "error": settings.error,
+            "reasons": [Incompatibility.BINDING_INVALID.value],
+        }
+    if settings.profile_error:
+        resolved = isinstance(settings.profile, ResolvedAgentProfile)
+        incompat = list(incompatibilities_for(AgentType.ADVISOR, settings.profile, present=present)) if resolved else []
+        return {
+            "profile_id": None,
+            "name": settings.profile.name,
+            "source": source,
+            "profile": _profile_summary(settings.profile) if resolved else None,
+            "usd_per_million_tokens": _price_view(settings.profile) if resolved else {"input": None, "output": None},
+            "error": settings.profile_error,
+            "reasons": incompat or [Incompatibility.BINDING_INVALID.value],
+        }
+    reasons = incompatibilities_for(AgentType.ADVISOR, settings.profile, present=present)
+    if reasons:
+        return {
+            "profile_id": None,
+            "name": settings.profile.name,
+            "source": source,
+            "profile": _profile_summary(settings.profile),
+            "usd_per_million_tokens": _price_view(settings.profile),
+            "error": f"{source} default advisor Agent Profile {settings.profile.name!r} cannot run advisor: {', '.join(reasons)}",
+            "reasons": list(reasons),
+        }
     return {
         "profile_id": settings.profile.id,
         "name": settings.profile.name,
         "source": source,
         "profile": _profile_summary(settings.profile),
         "usd_per_million_tokens": _price_view(settings.profile),
+        "error": None,
+        "reasons": [],
     }
 
 
@@ -292,6 +384,29 @@ async def prepare_task_advisor_on_create(
         )
     match, _ = await validate_advisor_profile(AgentType.ADVISOR, wanted, for_planner=False, pool=pool)
     return AdvisorProfileState.USER.value, str(match["id"])
+
+
+async def initial_task_advisor_fields(
+    project: Mapping[str, Any] | None = None,
+    *,
+    project_id: str | None = None,
+    advisor_profile_id: str | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, str]:
+    """Shared task-creation initializer for ``tasks.advisor_profile_state`` / ``advisor_profile_id``.
+
+    Used by every production task-creation path (``projects.create_task_core``, ``Scheduler._create_task``,
+    and ``TaskRouter._handle_task_request``) so new tasks in advisor-enabled projects never land with legacy ``NULL``.
+    """
+    if project is None and project_id:
+        project = await db_projects.get_project(project_id, pool=pool)
+    state, profile_id = await prepare_task_advisor_on_create(project, advisor_profile_id, pool=pool)
+    fields: dict[str, str] = {}
+    if state is not None:
+        fields["advisor_profile_state"] = state
+    if profile_id is not None:
+        fields["advisor_profile_id"] = profile_id
+    return fields
 
 
 async def set_task_advisor_profile(
@@ -605,6 +720,16 @@ async def snapshot_profiles_for_consult(
     elif state == AdvisorProfileState.DEFAULTED.value:
         project = await db_projects.get_project(task["project_id"], pool=pool) if task.get("project_id") else None
         default = await resolve_default_advisor(project, pool=pool)
+        if default.get("error") or not default.get("profile_id"):
+            raise OpError(
+                ErrorCode.CONFLICT,
+                default.get("error") or f"default advisor profile ({default.get('source')}) is unavailable",
+                details={
+                    "reason": "advisor_default_unavailable",
+                    "source": default.get("source"),
+                    "reasons": list(default.get("reasons") or ()),
+                },
+            )
         advisor_id = default["profile_id"]
     else:
         raise OpError(
@@ -689,6 +814,7 @@ async def planner_advisor_init_read(
             "profile_id": suggested["profile_id"],
             "name": suggested["name"],
             "source": suggested["source"],
+            **({"error": suggested["error"], "reasons": suggested["reasons"]} if suggested.get("error") else {}),
             "note": "Suggestion only, not active until you choose it with looper_task_advisor_init.",
         },
         "note": (
@@ -713,24 +839,56 @@ async def task_advisor_view(
     reason = task.get("advisor_profile_reason")
     stored_id = task.get("advisor_profile_id")
     default = await resolve_default_advisor(project, pool=pool)
+    present = await db_profiles.api_keys_set(pool=pool)
 
     effective_profile: dict[str, Any] | None = None
+    effective_error: str | None = None
+    effective_reasons: list[str] = []
     source: str | None = None
     if state is None:
         # Pre-upgrade legacy task: role -> built-in fable (never project default).
         settings = await load_agent_settings(AgentType.ADVISOR, static=True)
-        effective_profile = _profile_summary(settings.profile)
         source = "role" if settings.profile_source is Layer.ROLE else "builtin"
+        if settings.error:
+            effective_profile = None
+            effective_error = settings.error
+            effective_reasons = [Incompatibility.BINDING_INVALID.value]
+        elif settings.profile_error:
+            resolved = isinstance(settings.profile, ResolvedAgentProfile)
+            effective_profile = _profile_summary(settings.profile) if resolved else None
+            effective_error = settings.profile_error
+            effective_reasons = (
+                list(incompatibilities_for(AgentType.ADVISOR, settings.profile, present=present)) if resolved else []
+            ) or [Incompatibility.BINDING_INVALID.value]
+        else:
+            effective_profile = _profile_summary(settings.profile)
+            incompat = list(incompatibilities_for(AgentType.ADVISOR, settings.profile, present=present))
+            if incompat:
+                effective_error = f"{source} advisor Agent Profile {settings.profile.name!r} cannot run advisor: {', '.join(incompat)}"
+                effective_reasons = incompat
     elif state in (AdvisorProfileState.PLANNER.value, AdvisorProfileState.USER.value):
+        source = state
         if stored_id:
             row = await db_profiles.get_profile(stored_id, pool=pool)
-            parsed = _parse_profile(row) if row is not None else None
-            if parsed is not None:
-                effective_profile = _profile_summary(parsed)
-        source = state
+            if row is None:
+                effective_error = f"advisor Agent Profile {stored_id!r} no longer exists"
+                effective_reasons = ["unknown_profile"]
+            else:
+                parsed = _parse_profile(row)
+                if parsed is None:
+                    effective_error = f"advisor Agent Profile {row.get('name') or stored_id!r} has an invalid binding"
+                    effective_reasons = [Incompatibility.BINDING_INVALID.value]
+                else:
+                    effective_profile = _profile_summary(parsed)
+                    incompat = list(incompatibilities_for(AgentType.ADVISOR, parsed, present=present))
+                    if incompat:
+                        effective_error = f"advisor Agent Profile {parsed.name!r} cannot run advisor: {', '.join(incompat)}"
+                        effective_reasons = incompat
     elif state == AdvisorProfileState.DEFAULTED.value:
         effective_profile = default["profile"]
         source = default["source"]
+        effective_error = default["error"]
+        effective_reasons = list(default["reasons"])
     else:
         effective_profile = None
         source = state  # "pending" or "off"
@@ -759,8 +917,12 @@ async def task_advisor_view(
         "legacy": state is None,
         "profile": effective_profile,
         "source": source,
+        "error": effective_error,
+        "reasons": effective_reasons,
         "default_profile": default["profile"],
         "default_source": default["source"],
+        "default_error": default["error"],
+        "default_reasons": list(default["reasons"]),
         "compatible_profiles": [
             {"profile_id": item["profile_id"], "name": item["name"],
              "compatible": item["compatible"], "reasons": item["reasons"]}

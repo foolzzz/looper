@@ -1459,23 +1459,32 @@ class PlannerAgent:
     async def _planned(self, plan: TaskPlan, reply: Any, changes: Any, envelope: MessageEnvelope) -> None:
         """Start executing the plan of a PLAN reply."""
         assert self._bus is not None
+        finalized: dict[str, Any] | None = None
+        after_write: Callable[[Any], Any] | None = None
         if self._execution.advisor_on:
-            from ..advisor_profile import AdvisorProfileState, finalize_unset_advisor_profile
+            from .. import advisor_profile
 
-            if await self._refresh_advisor_state() == AdvisorProfileState.PENDING.value:
-                last_rejected = self._ops.last_advisor_rejected(self._task_id) if self._ops is not None else None
-                finalized = await finalize_unset_advisor_profile(self._task_id, last_rejected=last_rejected)
-                if finalized is not None:
-                    await self._activity(
-                        "phase",
-                        f"Advisor profile not initialized by Planner: state={finalized['state']} "
-                        f"({finalized['code']}): {finalized['reason']}"[:500],
-                        category=db_activity.ActivityCategory.PROGRESS,
-                    )
-                await self._refresh_advisor_state()
+            last_rejected = self._ops.last_advisor_rejected(self._task_id) if self._ops is not None else None
+
+            async def _finalize_advisor(conn: Any) -> None:
+                nonlocal finalized
+                finalized = await advisor_profile.finalize_unset_advisor_profile(
+                    self._task_id, last_rejected=last_rejected, pool=conn,
+                )
+
+            after_write = _finalize_advisor
         steps = self._add_steps(plan, reply.steps)
         plan.status = "executing"
-        await self._save(plan, *steps, plan_row=True)
+        saved = await self._save(plan, *steps, plan_row=True, after_write=after_write)
+        if self._execution.advisor_on:
+            if saved and finalized is not None:
+                await self._activity(
+                    "phase",
+                    f"Advisor profile not initialized by Planner: state={finalized['state']} "
+                    f"({finalized['code']}): {finalized['reason']}"[:500],
+                    category=db_activity.ActivityCategory.PROGRESS,
+                )
+            await self._refresh_advisor_state()
         await self._mark_delivered(changes)
         await update_task_phase(self._task_id, "executing")
         await self._activity("phase", f"Plan created: {len(steps)} step(s): {self._describe(plan, steps)}", category=db_activity.ActivityCategory.PROGRESS)
@@ -7439,7 +7448,8 @@ class PlannerAgent:
         self, plan: TaskPlan, *steps: PlanStep, plan_row: bool = False, entries: Sequence[JournalEntry] = (),
         gate_messages: Sequence[Mapping[str, Any]] = (),
         expect: Mapping[str, Sequence[str]] | None = None,
-    ) -> None:
+        after_write: Callable[[Any], Any] | None = None,
+    ) -> bool:
         """Save ``steps`` (a gate step with its gate, a wait step with its wait), with ``plan_row`` the plan's own
         state, the journal ``entries`` (added to the plan's journal first) and the messages a gate's discussion
         gets, in one transaction.
@@ -7472,18 +7482,22 @@ class PlannerAgent:
             if expect is not None and step.step_id in expect:
                 row["expect"] = list(expect[step.step_id])
             wait_rows.append(row)
+        saved = True
         try:
             await db_plans.save(self._task_id, plan=plan.row() if plan_row else None,
                                 steps=[_step_row(step) for step in unique],
                                 journal=[entry.row() for entry in entries],
                                 **({"gates": gates} if gates else {}),
                                 **({"gate_messages": list(gate_messages)} if gate_messages else {}),
-                                **({"waits": wait_rows} if wait_rows else {}))
+                                **({"waits": wait_rows} if wait_rows else {}),
+                                **({"after_write": after_write} if after_write is not None else {}))
         except Exception:
+            saved = False
             logger.exception("failed to save the plan of task %s", self._task_id)
         skipped = [step.label for step in unique if step.status == "skipped" and step.kind == "work"]
         if skipped:
             await attempts.close_attempts(self._task_id, decision=attempts.Decision.SKIP, step_keys=skipped)
+        return saved
 
     async def _claim_schedule_session(self, plan: TaskPlan) -> None:
         """Only a new non-parallel schedule plan borrows the stored conversation."""

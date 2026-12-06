@@ -438,6 +438,11 @@ class TaskRouter:
         # creates it once.
         task_id = payload.get("task_id") or f"task-{uuid.uuid4().hex[:12]}"
         try:
+            from ..advisor_profile import initial_task_advisor_fields
+
+            advisor_fields = await initial_task_advisor_fields(
+                project_id=project_id, advisor_profile_id=payload.get("advisor_profile_id"),
+            )
             await db_tasks.create_task(
                 task_id=task_id,
                 requirement=payload.get("requirement", ""),
@@ -450,6 +455,7 @@ class TaskRouter:
                 chat_id=payload.get("chat_id") or None,
                 original_user_text=payload.get("original_user_text") or None,
                 title=payload.get("title"),
+                **advisor_fields,
             )
         except Exception:
             logger.exception("failed to persist task %s", task_id)

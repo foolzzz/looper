@@ -165,12 +165,13 @@ def test_planner_init_sets_profile_snapshots_consult_and_user_wins(monkeypatch: 
         assert body["result"]["agents"]["advisor"]["state"] == "user"
         assert body["result"]["agents"]["advisor"]["profile"]["profile_id"] == "agent-claude-code-sonnet-5-5"
 
-        # Planner attempt to overwrite user choice is refused with forbidden and leaves row untouched.
+        # Planner attempt to overwrite user choice is refused with forbidden (user_pinned) and leaves row untouched.
         refused = await ops.call(
             header, "looper_task_advisor_init",
             {"profile_id": "claude-code/fable-5-2", "reason": "try overwrite"},
         )
         assert refused["status"] == "error" and refused["error"]["code"] == "forbidden"
+        assert refused["error"]["details"]["reason"] == "user_pinned"
         assert (await db_tasks.get_task(task_id))["advisor_profile_id"] == "agent-claude-code-sonnet-5-5"
         assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "user"
 
@@ -344,11 +345,19 @@ def test_unset_plan_finalization_both_policies_and_decline_and_advise_refusal(
         assert fin_a is not None and fin_a["state"] == "off" and fin_a["code"] == "incompatible"
         agent_off = PlannerAgent(task_id=t_off, runtime_root=tmp_path)
         plan_off = TaskPlan("p2", "g2", "req", str(tmp_path), project_id=proj["id"],
+                            status="executing",
                             steps=[PlanStep("s-crit", 0, "Critical work", key="s1", difficulty="critical")])
         agent_off._plan = plan_off
         await agent_off._refresh_project(plan_off)
         assert await agent_off._advice_offer(plan_off, plan_off.steps[0]) is None
+        reached: list[str] = []
+
+        async def _unexpected_checkpoint(plan_arg: Any, step_arg: Any) -> None:
+            reached.append(step_arg.step_id)
+
+        monkeypatch.setattr(agent_off, "_checkpoint", _unexpected_checkpoint)
         await agent_off._checkpoints(plan_off)
+        assert reached == []
         assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", t_off) == 0
         checked_off = await agent_off._asking(plan_off, None, lambda text: parse_plan(text, advisor=True, advise=True))
         with pytest.raises(ProtocolError, match="advisor_off"):
@@ -491,6 +500,15 @@ def test_entry_point_refusals_advisor_off_import_and_start_over(
             assert "looper_task_advisor_init" not in [t["name"] for t in await ops_off.listing(hdr_off)]
             assert (await ops_off.call(hdr_off, "looper_task_advisor_init", {}))["error"]["code"] == "forbidden"
 
+            # Task created pending while advisor is on, then project turns advisor off -> tool unlisted & forbidden.
+            proj_flip = await _make_project(pool, tmp_path, name="FlipProj", advisor="on")
+            tid_flip = await _make_task(pool, tmp_path, proj_flip["id"])
+            assert (await db_tasks.get_task(tid_flip))["advisor_profile_state"] == "pending"
+            await pool.execute("UPDATE projects SET advisor = 'off' WHERE id = $1", proj_flip["id"])
+            ops_flip, hdr_flip = _planner_ops(tid_flip)
+            assert "looper_task_advisor_init" not in [t["name"] for t in await ops_flip.listing(hdr_flip)]
+            assert (await ops_flip.call(hdr_flip, "looper_task_advisor_init", {}))["error"]["code"] == "forbidden"
+
             # Create with user choice in on project -> state 'user', tool unlisted.
             st_u, created_u = await call("tasks.create", {
                 "project_id": proj_on["id"], "requirement": "User task", "advisor_profile_id": "claude-code/opus",
@@ -589,5 +607,394 @@ def test_entry_point_refusals_advisor_off_import_and_start_over(
             await config_transfer.run_import(conn, exported2, apply=True)
         restored = await pool.fetchval("SELECT advisor_default_profile_id FROM projects WHERE id = $1", proj_on["id"])
         assert restored == "agent-claude-code-opus"
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_all_task_creation_entry_points_initialize_advisor_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Blocker 1: projects.create_task_core, Scheduler._create_task, and TaskRouter._handle_task_request
+    all initialize advisor_profile_state identically (pending when advisor=on, NULL when advisor=off),
+    so new tasks from every entry point expose looper_task_advisor_init to the Planner."""
+    from datetime import datetime, timezone
+
+    from looper.agents import projects as service
+    from looper.agents.message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS
+    from looper.agents.scheduler import Firing, Scheduler, Trigger
+    from looper.agents.tiers.task import TaskRouter
+    from looper.db import schedules as db_schedules, tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj_on = await _make_project(pool, tmp_path, name="AllEntryOn", advisor="on")
+        proj_off = await _make_project(pool, tmp_path, name="AllEntryOff", advisor="off")
+
+        # 1) projects.create_task_core
+        t_proj_on = (await service.create_task_core({"project_id": proj_on["id"], "requirement": "Core on"}))["task_id"]
+        t_proj_off = (await service.create_task_core({"project_id": proj_off["id"], "requirement": "Core off"}))["task_id"]
+        assert (await db_tasks.get_task(t_proj_on))["advisor_profile_state"] == "pending"
+        assert (await db_tasks.get_task(t_proj_off))["advisor_profile_state"] is None
+
+        # 2) Scheduler._create_task
+        sched_fields = {
+            "name": "Daily", "cron": "0 9 * * *", "timezone": "UTC",
+            "requirement": "Run scheduled job", "work_dir": str(tmp_path),
+            "enabled": True, "overlap": "skip", "notify": "never",
+            "kind": "agent", "manager_id": "manager",
+        }
+        sid_on = await db_schedules.create_schedule(pool, project_id=proj_on["id"], fields=sched_fields, profiles={})
+        sid_off = await db_schedules.create_schedule(pool, project_id=proj_off["id"], fields=sched_fields, profiles={})
+        scheduler = Scheduler(bus=SimpleNamespace(), runtime_root=tmp_path)
+        now = datetime.now(timezone.utc)
+        firing = Firing(Trigger.MANUAL, now)
+        async with pool.acquire() as conn, conn.transaction():
+            sched_on = await db_schedules.get_schedule(sid_on, pool=conn)
+            sched_off = await db_schedules.get_schedule(sid_off, pool=conn)
+            t_sched_on, _ = await scheduler._create_task(conn, sched_on, firing, run_id=None, gate_output=None, carried=[])
+            t_sched_off, _ = await scheduler._create_task(conn, sched_off, firing, run_id=None, gate_output=None, carried=[])
+        assert t_sched_on and (await db_tasks.get_task(t_sched_on))["advisor_profile_state"] == "pending"
+        assert t_sched_off and (await db_tasks.get_task(t_sched_off))["advisor_profile_state"] is None
+
+        # 3) TaskRouter._handle_task_request
+        router = TaskRouter(runtime_root=tmp_path)
+        env_on = MessageEnvelope.create(
+            source="manager", target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_REQUEST,
+            payload={"task_id": "task-router-on", "project_id": proj_on["id"],
+                     "requirement": "Bus on", "work_dir": str(tmp_path)},
+        )
+        env_off = MessageEnvelope.create(
+            source="manager", target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_REQUEST,
+            payload={"task_id": "task-router-off", "project_id": proj_off["id"],
+                     "requirement": "Bus off", "work_dir": str(tmp_path)},
+        )
+        await router._handle_task_request(env_on)
+        await router._handle_task_request(env_off)
+        assert (await db_tasks.get_task("task-router-on"))["advisor_profile_state"] == "pending"
+        assert (await db_tasks.get_task("task-router-off"))["advisor_profile_state"] is None
+
+        # Planner gets looper_task_advisor_init on every advisor-on entry point, never on advisor-off.
+        for tid in (t_proj_on, t_sched_on, "task-router-on"):
+            ops, hdr = _planner_ops(tid)
+            assert "looper_task_advisor_init" in [t["name"] for t in await ops.listing(hdr)]
+        for tid in (t_proj_off, t_sched_off, "task-router-off"):
+            ops, hdr = _planner_ops(tid)
+            assert "looper_task_advisor_init" not in [t["name"] for t in await ops.listing(hdr)]
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_defaulted_resolution_preserves_failure_and_never_starts_wrong_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Blocker 2:
+    - An unresolvable or incompatible project default does NOT fall through to the role/built-in layer.
+    - A role/built-in static resolution error keeps its error instead of snapshotting a fallback ID (e.g. opus).
+    - task_advisor_view surfaces typed incompatibility/error details on the task page.
+    - open_consult refuses with typed OpError and never starts a different model."""
+    from looper.agents import advisor, advisor_profile
+    from looper.agents.agent_settings import AgentSettings, AgentType, Layer
+    from looper.agents.ops import OpError
+    from looper.agents.profile_registry import builtin_resolved_profile
+    from looper.db import projects as db_projects, tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, name="DefFailProj", advisor="on")
+        task_id = await _make_task(pool, tmp_path, proj["id"])
+        await advisor_profile.finalize_unset_advisor_profile(task_id)
+
+        # Case A1: Project default points to an unresolvable/missing profile -> must NOT fall through to role/built-in!
+        default_missing = await advisor_profile.resolve_default_advisor(
+            {**proj, "advisor_default_profile_id": "agent-deleted-default"},
+        )
+        assert default_missing["source"] == "project"
+        assert default_missing["profile_id"] is None
+        assert default_missing["error"] and "agent-deleted-default" in default_missing["error"]
+        assert "unknown_profile" in default_missing["reasons"]
+
+        # Case A2: Project default points to a real DB profile whose provider later became disabled / unpriced ->
+        # must NOT fall through to built-in fable and must surface typed incompatibility on task page & open_consult!
+        rt_claude = await pool.fetchval("SELECT id FROM agent_runtimes WHERE type = 'claude-code' LIMIT 1")
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type, enabled) "
+            "VALUES ('prov-def-bad', 'DefBad', 'api_key', 'custom', false)"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('prov-def-bad', 'anthropic-messages', 'https://api.example.test')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name) "
+            "VALUES ('model-def-bad', 'prov-def-bad', 'anthropic-messages', 'def-bad-model')"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('agent-def-bad', 'def/bad', $1, 'model-def-bad')", rt_claude
+        )
+        await pool.execute(
+            "UPDATE projects SET advisor_default_profile_id = 'agent-def-bad' WHERE id = $1", proj["id"],
+        )
+        proj_row = await db_projects.get_project(proj["id"])
+        default_a = await advisor_profile.resolve_default_advisor(proj_row)
+        assert default_a["source"] == "project"
+        assert default_a["profile_id"] is None
+        assert default_a["error"] and "def/bad" in default_a["error"]
+        assert "provider_disabled" in default_a["reasons"]
+
+        view_a = await advisor_profile.task_advisor_view(await db_tasks.get_task(task_id), proj_row)
+        assert view_a["source"] == "project"
+        assert view_a["error"] and "provider_disabled" in view_a["reasons"]
+        assert view_a["default_error"] and "provider_disabled" in view_a["default_reasons"]
+
+        with pytest.raises(OpError) as exc_a:
+            await advisor.open_consult(advisor.Brief(task_id, None, 1, advisor.Source.OPTIONAL), budget_usd=1.0)
+        assert exc_a.value.details and exc_a.value.details.get("source") == "project"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", task_id) == 0
+
+        # Case B: Project default is cleared; built-in fable-5-2 is deleted -> must keep error and NOT snapshot/start opus!
+        await pool.execute("UPDATE projects SET advisor_default_profile_id = NULL WHERE id = $1", proj["id"])
+        await pool.execute("DELETE FROM agent_profiles WHERE id = 'agent-claude-code-fable-5-2'")
+        proj_row_b = await db_projects.get_project(proj["id"])
+        default_b = await advisor_profile.resolve_default_advisor(proj_row_b)
+        assert default_b["source"] == "builtin"
+        assert default_b["profile_id"] is None
+        assert default_b["error"] and "missing" in default_b["error"]
+        assert default_b["reasons"]
+
+        view_b = await advisor_profile.task_advisor_view(await db_tasks.get_task(task_id), proj_row_b)
+        assert view_b["error"] and "missing" in view_b["error"]
+        assert view_b["default_error"] and view_b["default_reasons"]
+
+        with pytest.raises(OpError) as exc_b:
+            await advisor.open_consult(advisor.Brief(task_id, None, 1, advisor.Source.OPTIONAL), budget_usd=1.0)
+        assert exc_b.value.details and exc_b.value.details.get("source") == "builtin"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", task_id) == 0
+
+        # Case C: Static settings error returning builtin_resolved_profile() (opus) -> must NOT snapshot or launch opus!
+        async def _broken_settings(role: Any, **kwargs: Any) -> AgentSettings:
+            return AgentSettings(
+                profile=builtin_resolved_profile(),
+                profile_source=Layer.ROLE,
+                error="cannot read the agent settings (RuntimeError)",
+            )
+
+        monkeypatch.setattr(advisor_profile, "load_agent_settings", _broken_settings)
+        default_c = await advisor_profile.resolve_default_advisor(proj_row_b)
+        assert default_c["profile_id"] is None and default_c["profile"] is None
+        assert default_c["error"] and "cannot read the agent settings" in default_c["error"]
+        with pytest.raises(OpError):
+            await advisor.open_consult(advisor.Brief(task_id, None, 1, advisor.Source.OPTIONAL), budget_usd=1.0)
+        assert _seen(tmp_path) == []
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_legacy_open_consult_second_turn_survives_task_state_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Blocker 3: A pre-upgrade consult already opened with NULL snapshot stays on its original
+    resolution path across a second turn even if the task later changes advisor state (e.g. to off/pending),
+    while opening a NEW consult is still refused in off/pending."""
+    from looper.agents import advisor
+    from looper.agents.ops import OpError
+    from looper.db import agent_spawns, llm_records
+
+    two_turn_stand_in = r'''
+import json, os, sys
+turn = json.loads(sys.stdin.readline())["message"]["content"]
+system = open(sys.argv[sys.argv.index("--system-prompt-file") + 1]).read()
+judge = "You check a request" in system
+model = sys.argv[sys.argv.index("--model") + 1]
+canonical = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "fable": "claude-fable-5-2"}.get(model, model)
+with open(os.environ["ADVISOR_TP_SEEN"], "a") as seen:
+    seen.write(json.dumps({"as": "judge" if judge else "advisor", "model": model}) + "\n")
+def emit(event):
+    print(json.dumps(event), flush=True)
+emit({"type": "system", "subtype": "init", "session_id": "s", "model": canonical, "tools": [], "mcp_servers": []})
+if judge:
+    text, cost = json.dumps({"standalone": True, "leaks": [], "answerable": 0.9, "missing": []}), 0.001
+else:
+    counter = os.environ["ADVISOR_TP_SEEN"] + ".n"
+    n = int(open(counter).read()) if os.path.exists(counter) else 0
+    open(counter, "w").write(str(n + 1))
+    if n == 0:
+        text = json.dumps({"status": "needs_info", "answers": [],
+                           "needs_info": [{"id": "n1", "question": "What is the hit rate?", "why": "sizing"}]})
+    else:
+        text = json.dumps({
+            "status": "answered",
+            "answers": [{"question_id": "q1", "conclusion": "Second turn succeeded.", "basis": ["data"], "confidence": "high"}],
+            "next_steps": [{"id": "s1", "action": "deploy", "verify": "ok"}],
+        })
+    cost = 0.04
+usage = {"input_tokens": 20, "output_tokens": 8, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+emit({"type": "assistant", "session_id": "s", "message": {"id": "m", "role": "assistant", "model": canonical,
+      "content": [{"type": "text", "text": text}], "usage": usage}})
+emit({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": "s",
+      "stop_reason": "end_turn", "total_cost_usd": cost, "usage": usage, "modelUsage": {canonical: {"costUSD": cost}}})
+'''
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, name="LegacyTurnProj", advisor="on")
+        legacy_id = await _make_task(pool, tmp_path, proj["id"], legacy=True)
+        await pool.execute("INSERT INTO task_steps (id, task_id, step_index, step_key, instruction) "
+                           "VALUES ('s-leg2', $1, 0, 's1', 'Work')", legacy_id)
+        planner_rec = await llm_records.start_record(agent_id=f"planner-{legacy_id}", task_id=legacy_id)
+        spawn = await advisor.open_consult(
+            advisor.Brief(legacy_id, "s-leg2", 1, advisor.Source.OPTIONAL, planner_rec), budget_usd=1.0,
+        )
+        assert (await agent_spawns.get(spawn))["profile_id"] is None
+
+        claude_bin = fake_claude(tmp_path / "claude-2turn", two_turn_stand_in)
+        r1 = await advisor.submit(spawn, _request(), runtime_root=tmp_path / "rt", claude_bin=claude_bin)
+        assert r1.state.value == "needs_info"
+
+        # Task's advisor state changes AFTER consult opened (to off, and even pending):
+        await pool.execute(
+            "UPDATE tasks SET advisor_profile_state = 'off', advisor_profile_id = NULL, "
+            "advisor_profile_code = 'declined' WHERE id = $1", legacy_id,
+        )
+
+        # Second turn on the ALREADY-OPEN legacy consult MUST succeed on its original resolution path (fable-5-2)!
+        r2 = await advisor.submit(spawn, _request(), runtime_root=tmp_path / "rt", claude_bin=claude_bin)
+        assert r2.state.value == "answered", r2
+        adv_runs = [item for item in _seen(tmp_path) if item["as"] == "advisor"]
+        assert len(adv_runs) == 2 and all(r["model"] == "claude-fable-5-2" for r in adv_runs)
+
+        # A NEW consult opened now while the task is off MUST be refused!
+        with pytest.raises(OpError):
+            await advisor.open_consult(
+                advisor.Brief(legacy_id, "s-leg2", 2, advisor.Source.OPTIONAL, planner_rec), budget_usd=1.0,
+            )
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_config_import_validates_project_advisor_default_compatibility(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Blocker 4: config_transfer project advisor_default_profile import enforces the same compatibility
+    checks as advisor_project_default.update, skipping incompatible defaults without writing them."""
+    from looper.agents import config_transfer
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, name="ImportCompatProj", advisor="on")
+        rt_claude = await pool.fetchval("SELECT id FROM agent_runtimes WHERE type = 'claude-code' LIMIT 1")
+        # Create an incompatible unpriced API-key profile (fails price_blocks_cap).
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type) "
+            "VALUES ('prov-imp-bad', 'ImpBad', 'api_key', 'custom')"
+        )
+        await pool.execute("INSERT INTO llm_provider_secrets (provider_id, api_key) VALUES ('prov-imp-bad', 'sk-imp')")
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('prov-imp-bad', 'anthropic-messages', 'https://api.example.test')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name) "
+            "VALUES ('model-imp-bad', 'prov-imp-bad', 'anthropic-messages', 'imp-bad-model')"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('agent-imp-bad', 'imp/bad-unpriced', $1, 'model-imp-bad')", rt_claude
+        )
+
+        # Operator API rejects it.
+        async with v1_api(tmp_path, pool) as call:
+            st, _ = await call("advisor_project_default.update", {
+                "project_id": proj["id"], "profile_id": "imp/bad-unpriced",
+            })
+            assert st == 400
+
+        # Config import with the same incompatible profile as advisor_default_profile must ALSO reject/skip it!
+        async with pool.acquire() as conn:
+            chunks = [c async for c in config_transfer.export_chunks(conn, include_projects=True, include_secrets=False)]
+        exported = json.loads("".join(chunks))
+        target_proj = next(p for p in exported["projects"] if p["name"] == "ImportCompatProj")
+        target_proj["execution"]["advisor_default_profile"] = "imp/bad-unpriced"
+
+        async with pool.acquire() as conn:
+            preview = await config_transfer.run_import(conn, exported, apply=False)
+            applied = await config_transfer.run_import(conn, exported, apply=True)
+        skipped_preview = [e for e in preview.changes if e.section == "projects" and e.key == "ImportCompatProj"]
+        assert skipped_preview and skipped_preview[0].action is config_transfer.Action.SKIPPED
+        assert "price_blocks_cap" in (skipped_preview[0].reason or "")
+        skipped_apply = [e for e in applied.changes if e.section == "projects" and e.key == "ImportCompatProj"]
+        assert skipped_apply and skipped_apply[0].action is config_transfer.Action.SKIPPED
+        stored = await pool.fetchval("SELECT advisor_default_profile_id FROM projects WHERE id = $1", proj["id"])
+        assert stored is None
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_plan_save_failure_rolls_back_advisor_finalization_for_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Blocker 5: Planner's unset advisor finalization and plan save commit atomically as ONE transaction.
+    If saving the plan fails, advisor_profile_state remains 'pending' so a restarted Planner still gets
+    looper_task_advisor_init; once save succeeds, both plan and finalized state persist together."""
+    from looper.agents import advisor_profile
+    from looper.agents.message import MessageEnvelope, MessageType
+    from looper.agents.tiers.planner import PlannerAgent, TaskPlan
+    from looper.agents.tiers.planner_protocol import PlanReply, StepSpec
+    from looper.db import plans as db_plans, tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, name="AtomicPlanProj", advisor="on")
+        task_id = await _make_task(pool, tmp_path, proj["id"])
+        assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "pending"
+
+        async def _noop_async(*args: Any, **kwargs: Any) -> None:
+            return None
+
+        agent = PlannerAgent(task_id=task_id, runtime_root=tmp_path)
+        agent._bus = SimpleNamespace(publish=_noop_async)
+        monkeypatch.setattr(agent, "_dispatch_ready", _noop_async)
+        monkeypatch.setattr(agent, "_report_progress", _noop_async)
+        plan = TaskPlan("plan-1", "goal-1", "req", str(tmp_path), project_id=proj["id"])
+        agent._plan = plan
+        await agent._refresh_project(plan)
+        reply = PlanReply(steps=(StepSpec(id="s1", instruction="Write output", depends_on=(), review=False,
+                                          acceptance_criteria=("output exists",)),))
+        env = MessageEnvelope.create(source="router", target=agent.agent_address, message_type=MessageType.TASK_REQUEST, payload={})
+
+        # 1) Plan write fails -> NO plan saved AND advisor_profile_state stays 'pending'!
+        orig_write = db_plans.write
+
+        async def _failing_write(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("simulated plan write failure")
+
+        empty_changes = SimpleNamespace(empty=True)
+        monkeypatch.setattr(db_plans, "write", _failing_write)
+        await agent._planned(plan, reply, empty_changes, env)
+        assert await db_plans.load(task_id) is None
+        assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "pending"
+
+        # Restarted Planner still sees looper_task_advisor_init!
+        ops, hdr = _planner_ops(task_id)
+        assert "looper_task_advisor_init" in [t["name"] for t in await ops.listing(hdr)]
+
+        # 2) Finalize fails after plan write inside the same transaction -> plan write ALSO rolls back!
+        monkeypatch.setattr(db_plans, "write", orig_write)
+        orig_finalize = advisor_profile.finalize_unset_advisor_profile
+
+        async def _failing_finalize(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("simulated finalize failure")
+
+        monkeypatch.setattr(advisor_profile, "finalize_unset_advisor_profile", _failing_finalize)
+        plan2 = TaskPlan("plan-2", "goal-1", "req", str(tmp_path), project_id=proj["id"])
+        agent._plan = plan2
+        await agent._planned(plan2, reply, empty_changes, env)
+        assert await db_plans.load(task_id) is None
+        assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "pending"
+
+        # 3) Recovery: when both succeed, BOTH plan and defaulted advisor state commit together!
+        monkeypatch.setattr(advisor_profile, "finalize_unset_advisor_profile", orig_finalize)
+        plan3 = TaskPlan("plan-3", "goal-1", "req", str(tmp_path), project_id=proj["id"])
+        agent._plan = plan3
+        await agent._planned(plan3, reply, empty_changes, env)
+        loaded = await db_plans.load(task_id)
+        assert loaded is not None and loaded["plan"]["plan_id"] == "plan-3"
+        row = await db_tasks.get_task(task_id)
+        assert (row["advisor_profile_state"], row["advisor_profile_code"]) == ("defaulted", "not_chosen")
 
     run_db(test, monkeypatch, setup=_seed)

@@ -1316,6 +1316,9 @@ class Scheduler:
             snapshot = effective.template.snapshot(effective.values, effective.roles)
             snapshot["inputs"] = [{**asdict(item), "value": effective.values.get(item.key, "")}
                                   for item in effective.template.inputs]
+        from .advisor_profile import initial_task_advisor_fields
+
+        advisor_fields = await initial_task_advisor_fields(project_id=schedule["project_id"], pool=conn)
         await db_tasks.create_task(
             task_id=task_id, requirement=requirement, project_id=schedule["project_id"],
             work_dir=effective.work_dir, status=db_tasks.READY, schedule_id=schedule["id"],
@@ -1323,6 +1326,7 @@ class Scheduler:
             workspace_dir=effective.work_dir, workspace_mode=effective.workspace_mode,
             manager_id=schedule["manager_id"],
             template=snapshot,
+            **advisor_fields,
         )
         if effective.profiles:
             await db_layers.set_profile_overrides(conn, task_id, effective.profiles)

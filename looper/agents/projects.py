@@ -633,12 +633,12 @@ async def create_task_core(
                                          project_mode=ProjectExecution.from_row(project).task_mode, visible_to=visible_to,
                                          task_filter=task_filter,
                                          **({"pool": conn} if conn is not None else {}))
-        from .advisor_profile import prepare_task_advisor_on_create
+        from .advisor_profile import initial_task_advisor_fields
         from .ops import OpError
 
         try:
-            advisor_state, advisor_pid = await prepare_task_advisor_on_create(
-                project, data.get("advisor_profile_id"), pool=conn,
+            advisor_fields = await initial_task_advisor_fields(
+                project, advisor_profile_id=data.get("advisor_profile_id"), pool=conn,
             )
         except OpError as exc:
             raise RequestError(HTTP_400, str(exc)) from None
@@ -653,8 +653,7 @@ async def create_task_core(
             "workspace_mode": workspace["mode"],
             "workspace_base": workspace["base"],
             "title": db_tasks.task_title(data.get("title")),
-            **({"advisor_profile_state": advisor_state} if advisor_state is not None else {}),
-            **({"advisor_profile_id": advisor_pid} if advisor_pid is not None else {}),
+            **advisor_fields,
             **(task_fields or {}),
         }
         selected_profiles, selected_roles = dict(profiles or {}), list(roles)

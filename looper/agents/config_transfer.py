@@ -2255,10 +2255,21 @@ class _Importer:
                     elif not isinstance(raw_default, str):
                         raise ValueError("advisor_default_profile must be an Agent Profile's name or null")
                     else:
-                        found = self.profiles.get(raw_default)
-                        if found is None:
+                        self._check_acp_reference(raw_default)
+                        if raw_default in self.blocked_profiles or raw_default not in self.profiles:
                             raise ValueError(f"advisor_default_profile names no Agent Profile: {raw_default!r}")
-                        advisor_default_id, _ = found
+                        advisor_default_id, advisor_spec = self.profiles[raw_default]
+                        from .advisor_profile import check_advisor_profile_compatibility
+                        from .agent_settings import AgentType
+                        from .ops import OpError
+
+                        present = frozenset(pid for pid, pspec in self.providers.values() if pspec.api_key)
+                        try:
+                            check_advisor_profile_compatibility(
+                                AgentType.ADVISOR, raw_default, advisor_spec, present=present,
+                            )
+                        except OpError as exc:
+                            raise ValueError(str(exc)) from None
             except ValueError as exc:
                 raise _Skip(str(exc)) from None
             if name.lower() in self.seen_projects:

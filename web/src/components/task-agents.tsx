@@ -345,6 +345,7 @@ const ADVISOR_REASON_LABELS: Record<string, string> = {
   provider_disabled: "provider disabled / Provider 已停用",
   api_key_missing: "API key missing / 缺少 API Key",
   binding_invalid: "invalid binding / 绑定配置无效",
+  unknown_profile: "profile missing / Profile 不存在",
 };
 
 const ADVISOR_CODE_LABELS: Record<string, string> = {
@@ -448,6 +449,15 @@ function TaskAdvisorRow({
           {advisor.reason && (
             <p className="text-xs text-muted-foreground">
               Reason / 原因：{advisor.reason}
+            </p>
+          )}
+          {(advisor.error || (advisor.reasons && advisor.reasons.length > 0)) && (
+            <p role="alert" data-task-advisor-error="true" className="text-xs text-destructive">
+              Unavailable / 不可用：
+              {advisor.reasons && advisor.reasons.length > 0
+                ? advisor.reasons.map((r) => ADVISOR_REASON_LABELS[r] ?? r).join(", ")
+                : null}
+              {advisor.error ? `${advisor.reasons?.length ? " — " : ""}${advisor.error}` : null}
             </p>
           )}
           {editable && (

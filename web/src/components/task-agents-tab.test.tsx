@@ -199,6 +199,13 @@ describe("TaskAgentsTab", () => {
       { label: "user", patch: { state: "user", source: "user" }, expectText: "用户设置" },
       { label: "off", patch: { state: "off", profile: null, source: "off", code: "declined", reason: "none fits" }, expectText: "declined" },
       { label: "defaulted", patch: { state: "defaulted", source: "builtin", code: "not_chosen" }, expectText: "not_chosen" },
+      { label: "defaulted-incompatible", patch: {
+        state: "defaulted", source: "project", code: "not_chosen", default_source: "project",
+        error: "project default advisor Agent Profile 'def/bad' cannot run advisor: provider_disabled",
+        reasons: ["provider_disabled"],
+        default_error: "project default advisor Agent Profile 'def/bad' cannot run advisor: provider_disabled",
+        default_reasons: ["provider_disabled"],
+      }, expectText: "Provider 已停用" },
       { label: "legacy", patch: { state: null, legacy: true, source: "builtin" }, expectText: "升级前任务" },
     ];
     for (const item of cases) {

@@ -2599,8 +2599,12 @@ export interface TaskAdvisorView {
   legacy: boolean;
   profile: EffectiveProfile | null;
   source: string | null;
+  error?: string | null;
+  reasons?: string[];
   default_profile: EffectiveProfile | null;
   default_source: "project" | "role" | "builtin" | null;
+  default_error?: string | null;
+  default_reasons?: string[];
   compatible_profiles: TaskAdvisorCompatibleProfile[];
   advice_check: TaskAdviceCheckView;
 }
