@@ -49,17 +49,22 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
 }
 
 
-def _every_tool() -> dict[str, Tool]:
-    """Every tool any agent of Looper is given: each ``Tool`` the ops modules hold, alone or in a tuple."""
+def _declared_tools() -> Iterator[Tool]:
+    """Each tool declaration the ops modules hold, including variants with the same name."""
     import looper.agents.ops as ops
 
-    found: dict[str, Tool] = {}
     for info in pkgutil.iter_modules(ops.__path__):
         module = importlib.import_module(f"{ops.__name__}.{info.name}")
         for value in vars(module).values():
             for tool in value if isinstance(value, (tuple, list)) else (value,):
                 if isinstance(tool, Tool):
-                    found.setdefault(tool.name, tool)
+                    yield tool
+
+
+def _every_tool() -> dict[str, Tool]:
+    found: dict[str, Tool] = {}
+    for tool in _declared_tools():
+        found.setdefault(tool.name, tool)
     return found
 
 
@@ -76,12 +81,12 @@ def _arrays_without_items(node: Any, path: str = "$") -> Iterator[str]:
 
 
 def test_model_tool_arrays_declare_items() -> None:
-    missing = [
-        f"{name} {path}"
-        for name, tool in sorted(_every_tool().items())
+    missing = {
+        f"{tool.name} {path}"
+        for tool in _declared_tools()
         for path in _arrays_without_items(tool.listing()["inputSchema"])
-    ]
-    assert not missing, "Array schemas missing items:\n" + "\n".join(missing)
+    }
+    assert not missing, "Array schemas missing items:\n" + "\n".join(sorted(missing))
 
 
 def test_every_tool_of_every_agent_declares_its_level_and_the_table_is_the_rfcs() -> None:
