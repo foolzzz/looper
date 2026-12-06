@@ -15,9 +15,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
+from typing import BinaryIO
 
 import looper
-from . import keeper, output_gate, proc_tree, thread_spawn, worker_confinement
+from . import file_io, keeper, output_gate, proc_tree, thread_spawn, worker_confinement
 from .agent_settings import AgentType
 from .keeper.client import KeeperClient, KeeperGone
 from .keeper.protocol import ErrorCode, KeeperError, MAX_STDIN_BYTES, Stream
@@ -40,6 +41,31 @@ def _keeper_log_tail(path: Path) -> str:
             return source.read().decode("utf-8", errors="replace")
     except OSError as exc:
         return f"<unreadable: {exc}>"
+
+
+def _write_child_environment(directory: Path, environment: dict[str, str]) -> BinaryIO:
+    source = tempfile.TemporaryFile(dir=directory)
+    try:
+        source.write(json.dumps(environment).encode("utf-8"))
+        source.seek(0)
+        return source
+    except BaseException:
+        source.close()
+        raise
+
+
+async def _child_environment_source(directory: Path, environment: dict[str, str]) -> BinaryIO:
+    creating = asyncio.create_task(file_io.run(_write_child_environment, directory, environment))
+    try:
+        return await asyncio.shield(creating)
+    except asyncio.CancelledError:
+        # Finish the file operation before launch cleanup can remove its directory.
+        while not creating.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait((creating,))
+        if not creating.cancelled() and creating.exception() is None:
+            creating.result().close()
+        raise
 
 
 class KeptRunState(StrEnum):
@@ -514,9 +540,8 @@ class KeptRun:
                     if confined.record and confined.record["mode"] == "enforced":
                         # The keeper runs on the host. Hand the runtime environment to its child
                         # separately so the runtime's variables never configure the keeper itself.
-                        source = stack.enter_context(tempfile.TemporaryFile(dir=self.run_dir))
-                        source.write(json.dumps(environment).encode("utf-8"))
-                        source.seek(0)
+                        source = stack.enter_context(await _child_environment_source(self.run_dir, environment))
+                        self._check_launch()
                         descriptor = source.fileno()
                         boot_options["child_env_fd"] = descriptor
                         inherited_fds["pass_fds"] = (descriptor,)

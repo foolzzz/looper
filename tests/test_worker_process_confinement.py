@@ -214,6 +214,74 @@ def test_worker_and_keeper_spawn_with_the_prepared_argv(monkeypatch, tmp_path, k
         assert handle.manifest["process_confinement"] == decision
 
 
+@pytest.mark.parametrize("stop", ["cancel", "fence"])
+def test_keeper_stops_while_preparing_the_confined_environment(monkeypatch, tmp_path, stop):
+    _fake_seatbelt(monkeypatch)
+    spawn = AsyncMock(side_effect=AssertionError("keeper started after a stop"))
+    handle = _run(monkeypatch, tmp_path, True, ["synthetic-runtime"], spawn, enforced=True)
+    prepare_started, complete_prepare = asyncio.Event(), asyncio.Event()
+    file_io = kept_run.file_io.run
+    sources = []
+    fenced = False
+    monkeypatch.setattr(kept_run.proc_tree, "spawns_fenced", lambda: fenced)
+
+    async def prepare(*args):
+        source = await file_io(*args)
+        sources.append(source)
+        prepare_started.set()
+        await complete_prepare.wait()
+        return source
+
+    monkeypatch.setattr(kept_run.file_io, "run", prepare)
+
+    async def exercise():
+        nonlocal fenced
+        task = asyncio.create_task(handle.launch())
+        try:
+            async with asyncio.timeout(5):
+                await prepare_started.wait()
+                if stop == "cancel":
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done()
+                    expected = asyncio.CancelledError
+                else:
+                    fenced = True
+                    expected = worker.RunStartError
+                complete_prepare.set()
+                with pytest.raises(expected):
+                    await task
+        finally:
+            complete_prepare.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await handle.end()
+
+    asyncio.run(exercise())
+    spawn.assert_not_awaited()
+    source, = sources
+    assert source.closed
+    if stop == "cancel":
+        assert not handle.run_dir.exists()
+
+
+def test_keeper_refuses_spawn_when_child_environment_cannot_be_written(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    _fake_seatbelt(monkeypatch)
+    spawn = AsyncMock(side_effect=AssertionError("keeper started without its child environment"))
+    handle = _run(monkeypatch, tmp_path, True, ["synthetic-runtime"], spawn, enforced=True)
+    source = Mock()
+    source.write.side_effect = OSError("synthetic environment write failed")
+    monkeypatch.setattr(kept_run.tempfile, "TemporaryFile", Mock(return_value=source))
+
+    refusal = asyncio.run(_start_refused(handle, process_confinement.ConfinementError))
+
+    assert refusal.reason is process_confinement.ConfinementReason.SANDBOX_UNAVAILABLE
+    spawn.assert_not_awaited()
+    source.close.assert_called_once_with()
+    assert not handle.run_dir.exists()
+
+
 @pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
 @pytest.mark.parametrize("case, expected", [
     ("missing_prefix", "sandbox_unavailable"),
