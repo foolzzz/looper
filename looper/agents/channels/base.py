@@ -49,6 +49,7 @@ class DeliveryReceipt:
     error: str | None = None
     failure: DeliveryFailure | None = None  # when not ``success``: why, if not SEND_FAILED
     outcome: PostOutcome | None = None
+    pending: bool = False
 
     @property
     def result(self) -> PostOutcome:
@@ -131,6 +132,7 @@ class PostReceipt:
     parent_gone: bool = False
     # Set by an adapter that can tell a refusal from a lost answer; a failure that says nothing is ``UNKNOWN``.
     outcome: PostOutcome | None = None
+    pending: bool = False
 
     @property
     def result(self) -> PostOutcome:

@@ -25,6 +25,9 @@ from tests.launch_test_support import launch_use_id
 
 @pytest.fixture(autouse=True)
 def _isolated_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from looper.db import model_use_profiles
+
+    monkeypatch.setattr(model_use_profiles, "selected", AsyncMock(return_value=None))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
