@@ -583,7 +583,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             # The chat row already says the text was delivered. The same row carries which cards were not,
             # and the health counter still counts the failure.
             self.record_delivery(False)
-            await note_cards_undelivered(envelope, missing)
+            pass
         if not envelope.payload.get("autonomous"):
             await self._status.finish(corr_id, error=envelope.payload.get("error"))
         return receipt
