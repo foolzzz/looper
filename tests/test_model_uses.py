@@ -547,6 +547,7 @@ def test_coco_consult_and_a_turned_off_role_are_listed_as_not_evaluated() -> Non
         ((profile.id, profile.name, profile),), ())
     assert "consulted" not in (view["problem"] or "")
     assert "runnable" not in view
+    assert "consult_fork_unsupported" in view["compatible_profiles"][0]["reasons"]
 
 
 def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_present() -> None:

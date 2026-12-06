@@ -130,6 +130,8 @@ def test_consult_can_pin_the_inherited_profile_and_clear_its_own_choice(monkeypa
         assert await _role_rows(pool) == [("worker", _SONNET)]
         assert after["reviewer"] == before["reviewer"]
         assert after["processor.subscription"] == before["processor.subscription"]
+        replaced = await _call("model_uses.set", {"use_id": "consult", "profile_id": _HAIKU})
+        assert replaced["use"]["override_profile_id"] == _HAIKU
         await pool.execute("INSERT INTO model_use_profile_overrides VALUES ('synthetic-sibling', $1)", _SONNET)
         for _ in range(2):
             cleared = await _call("model_uses.clear", {"use_id": "consult"})
@@ -266,6 +268,9 @@ def test_consult_pin_config_round_trip_and_client_refusal(monkeypatch) -> None:
             client = await config_transfer.run_import(conn, portable, apply=True, client=True)
             assert any(change.code == "operator_only" for change in client.changes)
             assert await model_use_profiles.selected("consult") is None
+            handoff = {"format": data["format"], "model_use_overrides": {"manager.handoff": name}}
+            plan = await config_transfer.run_import(conn, handoff, apply=True)
+            assert plan.writes == 0 and await model_use_profiles.selected("manager.handoff") is None
             assert await profile_registry.delete_profile(source_id)
             portable["profiles"] = [entry for entry in data["profiles"] if entry["name"] == name]
             preview = await config_transfer.run_import(conn, portable, apply=False)

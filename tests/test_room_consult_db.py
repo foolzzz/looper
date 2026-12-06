@@ -768,11 +768,14 @@ def test_a_question_the_consult_left_unanswered_goes_to_the_planner_and_the_answ
     run_db(test, monkeypatch)
 
 
-@pytest.mark.parametrize("pin", [None, "agent-claude-code-haiku-5-5"])
+@pytest.mark.parametrize(("pin", "can_review"), [
+    (None, True), ("agent-claude-code-haiku-5-5", True), ("agent-claude-code-haiku-5-5", False),
+])
 def test_a_reviewer_seat_is_consulted_only_by_the_planner(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pin: str | None,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pin: str | None, can_review: bool,
 ) -> None:
     from looper.agents.ops import OpError
+    from looper.agents.runtimes import ResultShape, adapter
 
     monkeypatch.setenv("SEEN", str(tmp_path / "seen.jsonl"))
 
@@ -782,6 +785,8 @@ def test_a_reviewer_seat_is_consulted_only_by_the_planner(
             from looper.agents.model_use_settings import set_use
 
             await set_use("consult", pin, operator=True)
+        if not can_review:
+            monkeypatch.setattr(adapter("claude-code"), "result_shapes", frozenset({ResultShape.WORK_RUN}))
         (tmp_path / "work").mkdir()
         await pool.execute("UPDATE tasks SET work_dir = $1", str(tmp_path / "work"))
         await pool.execute("UPDATE task_steps SET status = 'verified', reviewer_id = 'reviewer-1' WHERE id = 'step-s1'")
@@ -795,6 +800,10 @@ def test_a_reviewer_seat_is_consulted_only_by_the_planner(
             await room.post("task-r", FE, kind="question", body="did I pass?", to=["reviewer@s1"])
         await room.post("task-r", PLANNER, kind="question", body="what did you check?", to=["reviewer@s1"])
         consult = await _settled(pool)
+        if not can_review:
+            assert (consult["state"], consult["fallback_reason"]) == ("fallback", "runtime_cannot")
+            assert not (tmp_path / "seen.jsonl").exists()
+            return
         assert consult["state"] == "answered"
         argv = json.loads((tmp_path / "seen.jsonl").read_text().splitlines()[0])["argv"]
         assert argv[argv.index("--model") + 1] == ("claude-haiku-5-5" if pin else "opus")
@@ -809,10 +818,16 @@ def test_a_reviewer_seat_is_consulted_only_by_the_planner(
     ("provider", "another runtime or provider"),
     ("fork", "consult_fork_unsupported"),
     ("read_only", "read_only_not_enforced"),
+    ("settings", "cannot read the agent settings"),
+    ("login", "synthetic login expired"),
 ])
 def test_consult_checks_the_pin_again_at_launch(monkeypatch, tmp_path, change, detail) -> None:
+    from unittest.mock import AsyncMock
+
+    from looper.agents import agent_settings
     from looper.agents.model_use_settings import set_use
     from looper.agents.runtimes import ReadOnly, adapter
+    from looper.db import agent_setting_layers
 
     async def test(pool: Any) -> None:
         await _room_task(pool)
@@ -824,6 +839,10 @@ def test_consult_checks_the_pin_again_at_launch(monkeypatch, tmp_path, change, d
             monkeypatch.setattr(runtime, "can_fork_consult", False)
         if change == "read_only":
             monkeypatch.setattr(runtime, "read_only", ReadOnly.CHECK)
+        if change == "settings":
+            monkeypatch.setattr(agent_setting_layers, "list_layers", AsyncMock(side_effect=OSError))
+        if change == "login":
+            monkeypatch.setattr(agent_settings, "_login_problem", AsyncMock(return_value=detail))
         room = RoomService(batch_seconds=0)
         service = _service(tmp_path, room, _Pool({"worker-2": "running"}))
         try:
@@ -1217,7 +1236,7 @@ def test_a_consult_stops_if_its_seat_restarts_during_the_session_copy(
                 nonlocal calls
                 assert (task_id, run) == ("task-r", "worker-1")
                 calls += 1
-                return {**record, "id": pinned if calls == 1 else pinned + 1}
+                return {**record, "id": pinned if pin or calls == 1 else pinned + 1}
 
             monkeypatch.setattr(consult.db_room, "latest_run", latest)
             if pin:
@@ -1765,6 +1784,13 @@ def test_dsh_consult_uses_the_pinned_model_and_its_current_price(monkeypatch, tm
         await pool.execute(
             "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
             "VALUES ('synthetic-pin', 'Synthetic consult', 'synthetic-dsh', $1)", model)
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, name, protocol) "
+            "VALUES ('synthetic-unpriced', $1, 'synthetic-seat-model', 'anthropic-messages')", provider)
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('synthetic-seat', 'Synthetic worker', 'synthetic-dsh', 'synthetic-unpriced')")
+        await set_use("worker", "synthetic-seat")
         await set_use("consult", "synthetic-pin", operator=True)
         if lose_price:
             await pool.execute("UPDATE llm_models SET output_usd_per_mtok = NULL WHERE id = $1", model)
