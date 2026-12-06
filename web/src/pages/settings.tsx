@@ -21,6 +21,7 @@ import { SchedulerSection } from "@/components/scheduler-settings";
 import { MemorySettingsSection } from "@/components/memory-settings";
 import { VaultSettingsSection } from "@/components/vault-settings";
 import { SecuritySettingsSection } from "@/components/security-settings";
+import { ProcessConfinementSettings } from "@/components/process-confinement-settings";
 import { OutboundReviewAudit } from "@/components/outbound-review-audit";
 import {
   AGENT_PROFILE,
@@ -91,7 +92,10 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "catalog" && <CatalogCard />}
       {page === "channels" && <ChannelsSection />}
       {page === "chat" && <><ChatSettingsSection /><MorningBriefSettingsSection /></>}
-      {page === "security" && (inner === "audit" ? <OutboundReviewAudit /> : <SecuritySettingsSection />)}
+      {page === "security" && (inner === "audit" ? <OutboundReviewAudit /> : <>
+        <SecuritySettingsSection />
+        <ProcessConfinementSettings />
+      </>)}
       {page === "cost" && <CostGuardSettingsSection />}
       {page === "scheduler" && <SchedulerSection />}
       {page === "vault" && <><VaultSettingsSection /><MemorySettingsSection /></>}
