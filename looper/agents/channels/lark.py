@@ -457,6 +457,9 @@ class LarkChannelAdapter(ChannelAdapter):
                 return DeliveryReceipt(channel=self.channel_type, success=False, error="a notice without a Lark target")
             text = for_group(notice.text) if notice.target.group else notice.text
             await store_envelope_body(self.channel_id, envelope, text)
+            progress = ReplyProgress(self._bus, envelope)
+            if progress.tracking:
+                return await self._send_notice(notice.target, text, progress=progress, **receipt_kwargs)
             return await self._send_notice(notice.target, text, **receipt_kwargs)
         corr_id = envelope.correlation_id
         chat_id = self._correlation_chat.get(corr_id)
@@ -516,18 +519,30 @@ class LarkChannelAdapter(ChannelAdapter):
                                       group=corr_id in self._group_message)
         receipt = DeliveryReceipt(channel=self.channel_type, success=True)
         progress = ReplyProgress(self._bus, envelope)
-        if text and not progress.resumed("text") and corr_id in self._group_message:
-            receipt = await self._send_reply(corr_id, text, **receipt_kwargs)
-        elif text and not progress.resumed("text"):
-            receipt = await self._send_message(chat_id, text, **receipt_kwargs)
-        if text and receipt.success:
-            progress.sent("text")
+        if text:
+            if progress.resumed("text"):
+                self._transport.skip_message_part()
+            else:
+                if corr_id in self._group_message:
+                    receipt = await self._send_reply(corr_id, text, **receipt_kwargs)
+                else:
+                    receipt = await self._send_message(chat_id, text, **receipt_kwargs)
+                if receipt.success:
+                    progress.sent("text")
         all_sent = receipt.success
         for i, card in enumerate(cards):
             part = f"card:{i}"
             if progress.resumed(part):
+                if progress.resumed(f"{part}:text"):
+                    self._transport.skip_message_part()
                 continue
-            sent = await self._answer_card(corr_id, chat_id, card, on_sent=lambda: progress.sent(part))
+
+            def record_card(fallback: bool) -> None:
+                progress.sent(part)
+                if fallback:
+                    progress.sent(f"{part}:text")
+
+            sent = await self._answer_card(corr_id, chat_id, card, on_sent=record_card)
             all_sent = all_sent and sent.success
             if not text:
                 receipt = sent
@@ -574,7 +589,7 @@ class LarkChannelAdapter(ChannelAdapter):
         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
 
     async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card, *,
-                           on_sent: Callable[[], None]) -> DeliveryReceipt:
+                           on_sent: Callable[[bool], None]) -> DeliveryReceipt:
         """Send a card a reply carries where the reply went (under the group message it answers); its text alone
         when the card cannot be sent, so the user can still answer it by typing."""
         assert self._cards is not None
@@ -592,9 +607,9 @@ class LarkChannelAdapter(ChannelAdapter):
             else:
                 receipt = await self._send_message(chat_id, card.text)
             if receipt.success:
-                on_sent()
+                on_sent(True)
             return receipt
-        on_sent()
+        on_sent(False)
         await card_actions.bind(card, *sent)
         return DeliveryReceipt(channel=self.channel_type, success=True)
 
@@ -726,7 +741,8 @@ class LarkChannelAdapter(ChannelAdapter):
         return await self._transport.send(chat_id=target.id, markdown=body, idempotency_key=idempotency_key,
                                           return_id=return_id)
 
-    async def _send_notice(self, target: NotifyTarget, text: str, *, return_id: bool = False) -> DeliveryReceipt:
+    async def _send_notice(self, target: NotifyTarget, text: str, *, return_id: bool = False,
+                           progress: ReplyProgress | None = None) -> DeliveryReceipt:
         """Send a task's end notice as Markdown, like an answer: to a user in a direct message, or to a group chat
         @-mentioning the requester."""
         try:
@@ -738,10 +754,17 @@ class LarkChannelAdapter(ChannelAdapter):
             # A group notice carries the whole summary: several messages in order, the first @-mentioning the
             # requester. A part that fails ends the notice; the parts before it are not sent again.
             parts = split_message(rendered) if target.group else [rendered]
+            message_id = None
             for number, part in enumerate(parts):
+                key = f"notice:{number}"
+                if progress is not None and progress.resumed(key):
+                    self._transport.skip_message_part()
+                    continue
                 send = self._send_target(target if number == 0 else replace(target, mention=None), part,
                                          **({"return_id": True} if return_id else {}))
                 message_id = await self._metrics_id(send) if return_id else await send
+                if progress is not None:
+                    progress.sent(key)
         except LarkCliError as exc:
             logger.warning("%s: a task's end notice to %s failed%s: %s", self.channel_id, target.id,
                            f" at part {number + 1} of {len(parts)}" if len(parts) > 1 else "", exc)

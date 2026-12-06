@@ -771,6 +771,12 @@ class GatedLarkTransport:
             raise OutboundDeliveryError(receipt)
         return receipt.external_ids[0] if body.get("return_id") and receipt.external_ids else None
 
+    def skip_message_part(self) -> None:
+        """Keep the next outbox key in position when the journal already recorded a send."""
+        scope = self._scope.get()
+        if scope is not None and self._enabled() and self.outbox is not None:
+            scope.part += 1
+
     async def send(self, **kwargs: Any) -> str | None:
         return await self._message("send", kwargs)
 

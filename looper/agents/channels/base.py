@@ -42,6 +42,10 @@ class ReplyProgress:
     def resumed(self, part: str) -> bool:
         return part in self._resumed
 
+    @property
+    def tracking(self) -> bool:
+        return self._record is not None or bool(self._resumed)
+
     def sent(self, part: str) -> None:
         if self._record is not None:
             self._record(self._message_id, part)

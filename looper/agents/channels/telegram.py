@@ -468,19 +468,28 @@ class TelegramChannelAdapter(ChannelAdapter):
             await store_envelope_body(self.channel_id, envelope,
                                       for_group(notice.text) if notice is not None and notice.target.group
                                       else str(envelope.payload.get("text") or ""))
+            progress = ReplyProgress(self._bus, envelope)
+            tracking: dict[str, Any] = {"progress": progress} if progress.tracking else {}
             if notice is None or not notice.target.group:
                 return await self._send_answer(chat, str(envelope.payload.get("text") or ""),
-                                               message_id=envelope.message_id, source=OutboxSource.NOTICE)
+                                               message_id=envelope.message_id, source=OutboxSource.NOTICE, **tracking)
             # A group's notice carries the whole summary: several messages in order. A part that fails ends the
             # notice; the parts before it are not sent again.
             parts = split_message(for_group(notice.text))
+            receipt = DeliveryReceipt(channel="telegram", success=True)
             for number, part in enumerate(parts):
+                key = f"notice:{number}"
+                if progress.resumed(key):
+                    continue
+                if progress.tracking:
+                    tracking["part"] = key
                 receipt = await self._send_answer(chat, part, message_id=f'{envelope.message_id}:{number}',
-                                                  source=OutboxSource.NOTICE)
+                                                  source=OutboxSource.NOTICE, **tracking)
                 if not receipt.success:
                     logger.warning("%s: part %d of %d of a task's end notice to %s failed: %s", self._channel_id,
                                    number + 1, len(parts), chat, receipt.error)
                     return receipt
+                progress.sent(key)
             return receipt
         corr_id = envelope.correlation_id
         chat_id = self._correlation_chat.get(corr_id)

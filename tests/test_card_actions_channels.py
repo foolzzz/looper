@@ -142,18 +142,31 @@ def test_telegram_a_reply_sends_its_card_with_an_inline_keyboard(tmp_path: Path)
 @pytest.mark.parametrize(("channel", "body", "interrupt_at"), [
     ("lark_bot", "text", 1), ("telegram", "text", 1), ("telegram", "split", 1), ("telegram", "split", 2),
     ("lark_bot", "cards", 1), ("telegram", "cards", 1),
+    ("telegram", "notice", 1), ("telegram", "group-notice", 1), ("lark_bot", "group-notice", 1),
+    ("lark_bot", "gated-group-notice", 1),
 ])
 def test_startup_stop_resumes_unsent_reply_parts(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str, body: str, interrupt_at: int) -> None:
     """Use real adapter delivery, cancel a transport call before it sends, then replay the journal."""
     from looper.agents import chat_settings
-    from looper.agents.channels.base import settle_sent
+    from looper.agents.channels.base import PostReceipt, settle_sent
+    from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind, split_message
 
-    monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+    gated = body == "gated-group-notice"
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", gated)
     monkeypatch.setattr(card_actions, "bind", AsyncMock())
     chat = "99" if channel == "telegram" else "oc_dm"
     envelope = _reply(f"channel-{channel}", chat, [CARD.to_dict()])
-    if body == "cards":
+    if body in {"notice", "group-notice", "gated-group-notice"}:
+        chunk = "x" * 4000
+        text = f"{chunk}y"
+        group = body != "notice"
+        notice = Notice(NotifyChannel(channel), NotifyTarget(TargetKind.CHAT, chat, group=group), text,
+                        channel_id=f"channel-{channel}")
+        envelope = MessageEnvelope.create(source=envelope.source, target=envelope.target,
+                                          message_type=MessageType.CHAT_NOTICE, payload=notice.payload())
+        expected = split_message(text) if group else [chunk, "y"]
+    elif body == "cards":
         second = card_actions.Card("Another card", (card_actions.Button("Confirm", "another:confirm"),))
         envelope.metadata["cards"].append(second.to_dict())
         envelope.payload["text"] = f"{BLOCK}\n\n{second.text}"
@@ -169,6 +182,7 @@ def test_startup_stop_resumes_unsent_reply_parts(
 
     async def main() -> None:
         sends = []
+        accepted_keys: set[str] = set()
         reached = asyncio.Event()
 
         async def record(value: str) -> None:
@@ -189,6 +203,12 @@ def test_startup_stop_resumes_unsent_reply_parts(
             await record(content["body"]["elements"][0]["content"])
             return "om_card"
 
+        async def lark_outbox(kind, chat, payload, reply_to, key, source) -> PostReceipt:
+            if key not in accepted_keys:
+                await record(payload["markdown"])
+                accepted_keys.add(key)
+            return PostReceipt(True, external_ids=("om_text",))
+
         def adapter_for(bus: MessageBus) -> Any:
             if channel == "telegram":
                 adapter, bot = _telegram(tmp_path)
@@ -198,6 +218,8 @@ def test_startup_stop_resumes_unsent_reply_parts(
                     allowlist=SenderAllowlist("channel-lark_bot", frozenset({ASKER})),
                     runtime_root=tmp_path, channel_type="lark_bot",
                     transport=SimpleNamespace(send=lark_send, send_card=lark_card))
+                if gated:
+                    adapter._transport.outbox = SimpleNamespace(send=lark_outbox)
             adapter._bus = bus
             return adapter
 
