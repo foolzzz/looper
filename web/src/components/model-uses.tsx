@@ -1,3 +1,4 @@
+import { ModelModes } from "@/components/model-modes";
 import { useCallback, useEffect, useId, useState } from "react";
 import {
   AlertCircle,
@@ -878,6 +879,7 @@ export function ModelUsesSection() {
 
   return (
     <div className="max-w-5xl space-y-5">
+      <ModelModes uses={items} revision={revision} locked={locked} onApplied={reload} />
       <div className="flex flex-col gap-3 rounded-lg border border-border bg-card px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 space-y-1 text-xs">
           <div className="flex flex-wrap items-center gap-2">

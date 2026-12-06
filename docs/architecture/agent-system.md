@@ -6399,11 +6399,59 @@ with 3 plugins and 104 skills, the first request of a minimal `--print` run
 on Opus went from 15,674 to 29,114 tokens (`/context`: skills 2.1k → 10k
 tokens, plugin hook context 3.8k).
 
+### Model modes
+
+Settings → Model uses displays the selected mode, deviations from its assignments,
+and compatibility reasons. Operators can copy either built-in mode, create and
+edit custom modes, or save the current assignments. The generated
+`loopercli model-modes` commands provide the same operations.
+
+A switch checks the full target and applies its role-layer Profile assignments
+in one transaction. If it affects subscription confirmations, running steps,
+or existing overrides, the response requests a single acknowledgement with
+those counts. Running steps keep their starting Profile and stored overrides
+continue to apply.
+
+The built-in `claude` mode uses the built-in role defaults. The `deepseek` mode
+looks up the `dsh/deepseek-v4-pro` and `dsh/deepseek-flash` Profiles by name.
+The DSH runner uses the DeepSeek Anthropic Messages endpoint and a provider with
+an empty environment list. Complete all four catalog prices for each model
+before switching. The built-in price table gives these values in USD per million
+tokens.
+
+| Catalog model | Input | Output | Cache read | Cache write |
+| --- | ---: | ---: | ---: | ---: |
+| `deepseek-v4-pro[1m]` | 1.32 | 3.96 | 0.044 | 1.32 |
+| `deepseek-flash[1m]` | 0.30 | 1.20 | 0.006 | 0.30 |
+
+#### Explicit profile choices while a mode is active
+
+An explicitly activated mode supplies global defaults. Each new run whose
+resolved Profile differs from the mode's assignment for that use is marked
+**Outside the mode** in the run list, task runs, and the latest runs on Model uses.
+The nullable `mode_selection` in `runs.list`, `runs.get`, and `runs.for_task`
+stores the mode and use IDs, assigned and chosen Profile IDs, source (Planner,
+role, operator, or user), and runtime and provider differences. Existing
+runs and installations without an explicitly activated mode have no marker.
+
+Strict policy is off for each mode until an operator enables it. Use
+`model_modes.update` with `key` and `strict`, or use the equivalent generated
+`loopercli model-modes update` command or the Model uses page. An explicit
+out-of-mode choice by an agent is refused with `outside_model_mode` and the
+allowed Profile for that use. The service saves refusals in
+`model_mode_refusals` before returning the error. An operator's own API or
+dashboard choice and a user's own selection can still diverge and are marked
+when they run. The separate cross-runtime fallback policy governs fallback.
+
 ### Moving the configuration: export and import
 
 `loopercli config export <file>` and `loopercli config import <file>`
 (`looper/agents/config_transfer.py`) move an installation's agent configuration
-through one JSON file. Every export is `format: looper-config/v4`. The registry sections are
+through one JSON file. Exports use `looper-config/v5`, and imports also accept `looper-config/v4`.
+The `modes` section carries custom mode names, assignments by Profile name,
+and the selected mode name. It carries no credentials or environment values.
+Importing mode definitions does not apply their assignments to global model uses.
+The registry sections are
 `runtimes`, `providers` (account settings and endpoints keyed by protocol),
 `models` (settings keyed by provider name, exact model name and protocol), and
 `profiles` (runtime name and a composite `model` reference). Built-ins exist
@@ -6461,8 +6509,7 @@ and an API key before any run. Its unknown model prices are deliberately null.
 
 Any other `format` is refused before a destination is read or an import is
 staged: import the old file on v2.13.165, upgrade that installation and
-database, then export v4 with this release. v2.13.165 may export v3, so
-exporting again there does not produce v4. A disposable v2.13.165 installation
+database, then export v5 with this release. A disposable v2.13.165 installation
 can do the import. A layer `model` or `effort`, and a provider `protocols`,
 `base_url` or `models`, are retired fields and stop the import before it
 writes. Unknown top-level fields are refused the same way. Role and task

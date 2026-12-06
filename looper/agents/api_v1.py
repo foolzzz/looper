@@ -226,13 +226,21 @@ _CONFIG_PROPERTIES = {
         "model": _object({"provider": _STR, "name": _STR, "protocol": {"const": "openai-chat", "type": "string"}}, closed=True)},
         closed=True))}, [], closed=True),
 }
-CONFIG_DOCUMENT = _object({**_CONFIG_PROPERTIES, "format": {**_STR, "const": "looper-config/v4"},
+_CONFIG_MODES = _object({
+    "active": _NULL_STR,
+    "custom": _array(_object({
+        "name": _STR, "assignments": {"type": "object", "additionalProperties": _NULL_STR},
+    }, ["name", "assignments"], closed=True)),
+}, closed=True)
+CONFIG_DOCUMENT = _object({**_CONFIG_PROPERTIES, "format": {**_STR, "const": "looper-config/v5"},
+                           "modes": _CONFIG_MODES,
                            "managers": _array(MANAGER_CONFIG), "channels": _array(BOT_CONFIG)},
                           ["format"], closed=True)
 # Imports may overlay an existing template; exports still require its complete identity.
 _IMPORT_MANAGERS = _array(_manager_config({**TEMPLATE_CONFIG, "required": ["key"]}))
 CONFIG_IMPORT_DOCUMENT = {
-    **CONFIG_DOCUMENT, "properties": {**CONFIG_DOCUMENT["properties"], "managers": _IMPORT_MANAGERS},
+    **CONFIG_DOCUMENT, "properties": {**CONFIG_DOCUMENT["properties"], "managers": _IMPORT_MANAGERS,
+                                     "format": {**_STR, "enum": ["looper-config/v4", "looper-config/v5"]}},
 }
 
 RESULTS: dict[str, dict[str, Any]] = {

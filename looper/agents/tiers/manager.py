@@ -3549,7 +3549,8 @@ class ManagerAgent:
             async with db_connection.transaction() as conn:
                 await self._write_session_state(conn)
                 if main:  # the profile chosen for the session is main's
-                    await db_agent_sessions.select_profile(self.agent_id, chosen, pool=conn)
+                    await db_agent_sessions.select_profile(self.agent_id, chosen, pool=conn,
+                        **({"operator": True} if chosen is not None else {}))
         except Exception as exc:
             # Nothing is dropped: the next message resumes the saved session in a new process.
             session.session_id, self._session_totals, self._clean_start = previous
@@ -3727,7 +3728,8 @@ class ManagerAgent:
             return SessionProfileResult(Effect.CURRENT, profile_id, name, previous,
                                         PROFILE_CURRENT_REPLY.format(name=name))
         try:
-            await db_agent_sessions.select_profile(self.agent_id, profile_id)
+            await db_agent_sessions.select_profile(self.agent_id, profile_id,
+                **({"operator": True} if via == "api" and profile_id is not None else {}))
         except Exception:
             logger.exception("%s: could not save the Agent Profile chosen for its session", self._log)
             raise

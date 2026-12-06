@@ -2934,7 +2934,7 @@
         },
         {
           "name": "looper_config_export",
-          "description": "Export looper-config/v4 (profiles, providers, settings, channels, skills, MCP, and scenario Manager definitions and task templates when any exist) to a file on this machine, never with secrets; include_projects adds each project and its schedules.",
+          "description": "Export looper-config/v5 (profiles, providers, settings, channels, skills, MCP, and scenario Manager definitions and task templates when any exist) to a file on this machine, never with secrets; include_projects adds each project and its schedules.",
           "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -4150,7 +4150,7 @@
         },
         {
           "name": "looper_config_export",
-          "description": "Export looper-config/v4 (profiles, providers, settings, channels, skills, MCP, and scenario Manager definitions and task templates when any exist) to a file on this machine, never with secrets; include_projects adds each project and its schedules.",
+          "description": "Export looper-config/v5 (profiles, providers, settings, channels, skills, MCP, and scenario Manager definitions and task templates when any exist) to a file on this machine, never with secrets; include_projects adds each project and its schedules.",
           "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -5366,7 +5366,7 @@
         },
         {
           "name": "looper_config_export",
-          "description": "Export looper-config/v4 (profiles, providers, settings, channels, skills, MCP, and scenario Manager definitions and task templates when any exist) to a file on this machine, never with secrets; include_projects adds each project and its schedules.",
+          "description": "Export looper-config/v5 (profiles, providers, settings, channels, skills, MCP, and scenario Manager definitions and task templates when any exist) to a file on this machine, never with secrets; include_projects adds each project and its schedules.",
           "inputSchema": {
             "type": "object",
             "additionalProperties": false,

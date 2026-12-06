@@ -684,11 +684,11 @@ async def _catalog() -> tuple[tuple[str, str, AgentProfile | None], ...]:
     return tuple(found)
 
 
-async def _stored_overrides() -> tuple[StoredOverride, ...]:
+async def _stored_overrides(*, pool=None) -> tuple[StoredOverride, ...]:
     """Stored selections, including planner choices a project's allow-list would drop at launch."""
     from ..db.connection import get_pool
 
-    pool = get_pool()
+    pool = pool or get_pool()
     rows: list[StoredOverride] = []
     for record in await pool.fetch(
             "SELECT scope, role, project_id FROM agent_setting_layers "

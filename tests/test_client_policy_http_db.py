@@ -305,3 +305,12 @@ def test_a_clients_catalog_upload_is_refused_by_the_policy_before_the_catalog_se
             assert status == 200 and seen == [sorted(body)], (status, answer)
 
     run_db(run, monkeypatch, timeout=60)
+
+
+@pytest.mark.parametrize("action", ["create", "update", "delete", "copy", "switch", "save_current"])
+def test_model_mode_writes_are_operator_only(tmp_path, monkeypatch, action):
+    async def check(pool):
+        async with _api(tmp_path, pool) as (call, _):
+            status, answer = await call(f"model_modes.{action}", client=True)
+            _refused(status, answer, "operator identity is required")
+    run_db(check, monkeypatch)
