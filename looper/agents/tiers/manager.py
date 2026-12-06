@@ -2116,7 +2116,12 @@ class ManagerAgent:
                 token.settle(ReplyOutcome.FAILED)
                 return Prepared(turn=turn, tools_problem=problem)
             token.check()  # asked while the turn was prepared: the model is never started
+            session = self._session_now()
+            session.background_generation += 1
             stopped_note, self._stopped_notes = "\n".join(self._stopped_notes), []
+            side_note = ""
+            if not restricted and session.side_run_notes:
+                side_note, session.side_run_notes = "\n\n".join(session.side_run_notes), []
             # Turns run one at a time; a stop while this one waits for its turn ends it.
             await token.step("turn_lock", self._turn_lock.acquire())
             if token.times is not None:
@@ -2127,7 +2132,7 @@ class ManagerAgent:
                 cost_manager.begin_turn(turn)  # the reader began the tools; this task now owns the turn context
             waiting = (self.ops.begin_turn(turn, binding=token.binding, session_key=self._session_now().key)
                        if self.ops is not None and not self._mid_turn.native_started(token) else "")
-            ask = Ask(text, "\n".join(part for part in (waiting, gate.note, stopped_note) if part), turn,
+            ask = Ask(text, "\n".join(part for part in (waiting, gate.note, stopped_note, side_note) if part), turn,
                       quoted=quoted, stop_notice=stopped_note, activity=tuple(activity),
                       activity_cursor=activity_cursor)
         else:
@@ -3557,6 +3562,8 @@ class ManagerAgent:
             return previous[0], exc
         self._pending_switch = self._pending_handoff = None
         self._stopped_notes = []
+        session.side_run_notes = []
+        session.background_generation += 1
         if main and self.agent_id == DEFAULT_MANAGER_ID:
             try:  # a clean new session holds no profile; a failed write keeps the group turns out of main
                 await operator_profile.clear_main_holds()
