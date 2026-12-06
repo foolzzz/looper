@@ -15,6 +15,7 @@ from looper.agents.model_uses import (
     Group,
     Incompatibility,
     Requirement,
+    SettingScope,
     SideEffect,
     StoredOverride,
     assemble_use,
@@ -55,7 +56,8 @@ _REQUIRES = {
     "planner": frozenset({Requirement.RESIDENT_SESSION}),
     "worker": frozenset(), "reviewer": frozenset(),
     "consult": frozenset({Requirement.READ_ONLY_ENFORCED}),
-    "explorer": frozenset({Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED}),
+    "explorer": frozenset({Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED,
+                           Requirement.CLI_COMMAND}),
     "task_manager": frozenset({Requirement.CLAUDE_CODE_SANDBOX}),
     "processor.subscription": _NO_TOOLS, "processor.extraction": _NO_TOOLS,
     "processor.intent_recognition": _NO_TOOLS, "processor.leads_backfill": _NO_TOOLS,
@@ -82,6 +84,7 @@ _FOLLOWS = {
     "gate": Follows.PLANNER,
 }
 _SIDE_EFFECTS = {
+    "consult": frozenset({SideEffect.OPERATOR_ONLY}),
     "worker": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
     "reviewer": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
     "processor.subscription": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
@@ -230,6 +233,23 @@ def test_a_profile_error_is_the_problem() -> None:
     assert view["no_default"] is True and "runnable" not in view and view["problem"] == message
     assert (view["profile"]["name"], view["profile"]["model"], view["profile"]["effort"]) == (
         "claude-code/opus", "opus", None)
+
+
+def test_explorer_dsh_compatibility_follows_the_active_launch_mode(monkeypatch) -> None:
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from tests.runtime_model_helpers import dsh_explorer_profile
+
+    profile = dsh_explorer_profile()
+    catalog = ((profile.id, profile.name, profile),)
+    settings = _installed(profile, AgentType.EXPLORER, AgentType.WORKER)
+    explorer = _BY_ID["explorer"]
+    assert assemble_use(explorer, settings, catalog, ())["compatible_profiles"][0]["compatible"]
+    monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
+    view = assemble_use(explorer, settings, catalog, ())
+    assert "runtime_lacks_cli_command" in view["problem"]
+    assert view["compatible_profiles"] == [{"profile_id": profile.id, "name": profile.name,
+                                            "compatible": False, "reasons": ["runtime_lacks_cli_command"]}]
+    assert assemble_use(_BY_ID["worker"], settings, catalog, ())["compatible_profiles"][0]["compatible"]
 
 
 def test_incompatibility_reasons_are_typed() -> None:
@@ -545,6 +565,7 @@ def test_coco_consult_and_a_turned_off_role_are_listed_as_not_evaluated() -> Non
         ((profile.id, profile.name, profile),), ())
     assert "consulted" not in (view["problem"] or "")
     assert "runnable" not in view
+    assert "consult_fork_unsupported" in view["compatible_profiles"][0]["reasons"]
 
 
 def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_present() -> None:
@@ -754,15 +775,16 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
             ("processor", {"profile_id": "stub-profile"})]
         monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
 
-        derived = [use for use in REGISTRY if use.follows is not None]
-        assert {use.id for use in derived} == {"manager.background", "manager.handoff", "consult", "gate"}
+        derived = [use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW]
+        assert {use.id for use in derived} == {"manager.background", "manager.handoff", "gate"}
         for use in derived:
             for write in (lambda: model_use_settings.set_use(use.id, "stub-profile"),
                           lambda: model_use_settings.clear_use(use.id)):
                 with pytest.raises(OpError) as caught:
                     await write()
                 assert caught.value.code is ErrorCode.INVALID
-                assert caught.value.details == {"reason": "follows_other_use"}
+                reason = "requires_previous_session_author" if use.id == "manager.handoff" else "follows_other_use"
+                assert caught.value.details == {"reason": reason}
 
         with pytest.raises(OpError) as unknown:
             await model_use_settings.set_use("not-a-use", "stub-profile")
@@ -799,19 +821,22 @@ def test_every_use_is_either_derived_or_reports_typed_incompatibility() -> None:
 
 
 def test_the_real_registry_partitions_into_switchable_and_derived_uses() -> None:
-    """Every follows-free use is reachable through the set/clear entry points; every derived use is refused."""
+    """The registry distinguishes role settings, independent pins and read-only followers."""
     from looper.agents import model_use_settings
     from looper.agents.ops import OpError
 
-    switchable = tuple(use for use in REGISTRY if use.follows is None)
-    derived = tuple(use for use in REGISTRY if use.follows is not None)
-    assert switchable and derived and len(switchable) + len(derived) == len(REGISTRY)
-    for use in switchable:
+    role = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.ROLE)
+    independent = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.USE)
+    derived = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW)
+    assert (len(role), len(independent), len(derived)) == (16, 1, 3)
+    assert [use.id for use in independent] == ["consult"]
+    for use in (*role, *independent):
         assert model_use_settings._settable(use.id) is use
     for use in derived:
         with pytest.raises(OpError) as caught:
             model_use_settings._settable(use.id)
-        assert caught.value.details == {"reason": "follows_other_use"}
+        reason = "requires_previous_session_author" if use.id == "manager.handoff" else "follows_other_use"
+        assert caught.value.details == {"reason": reason}
 
 
 def test_the_generated_web_fixture_matches_the_real_registry() -> None:
@@ -831,14 +856,14 @@ def test_the_generated_web_fixture_matches_the_real_registry() -> None:
     # Every switchable id is pinned with its role/group and a null follows target, one line each.
     for use in switchable:
         line = (f'{{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", '
-                f"follows: null }},")
+                f'follows: null, setting_scope: "{use.setting_scope.value}" }},')
         assert line in rendered
     assert rendered.count("follows: null") == len(switchable)
     # Every derived use keeps its typed follows target.
     for use in REGISTRY:
         if use.follows is not None:
             line = (f'{{ id: "{use.id}", role: "{use.role.value}", group: "{use.group.value}", '
-                    f'follows: "{use.follows.value}" }},')
+                    f'follows: "{use.follows.value}", setting_scope: "{use.setting_scope.value}" }},')
             assert line in rendered
     # The snapshot carries one line per registry row in registry order.
     assert rendered.count("{ id: ") == len(REGISTRY)

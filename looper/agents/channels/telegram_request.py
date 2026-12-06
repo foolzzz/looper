@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import StrEnum
 from typing import Any
@@ -39,6 +40,15 @@ WRITE_METHODS = {
 # Outbox already owns the gateway slot and persisted retry schedule. Classify
 # its HTTP attempt here, without acquiring the same slot a second time.
 outbox_attempt: ContextVar[bool] = ContextVar('telegram_outbox_attempt', default=False)
+
+
+@contextmanager
+def classify_write_only():
+    token = outbox_attempt.set(True)
+    try:
+        yield
+    finally:
+        outbox_attempt.reset(token)
 
 
 class TelegramWriteError(TelegramError):
@@ -104,9 +114,6 @@ class TelegramOutboxTransport:
         self.bot = bot
 
     async def send(self, *, idempotency_key: str, return_id: bool, **body) -> str:
-        token = outbox_attempt.set(True)
-        try:
+        with classify_write_only():
             message = await self.bot().send_message(**body)
             return str(message.message_id)
-        finally:
-            outbox_attempt.reset(token)

@@ -1,0 +1,53 @@
+# Deny everything by default; allow only the inputs the Dockerfile copies or reads.
+*
+
+# Build metadata and dashboard staging script
+!pyproject.toml
+!setup.py
+!README.md
+!LICENSE
+!NOTICE
+!LICENSE-MIT
+!scripts/stage-dashboard.sh
+
+# Application, runners, and web dashboard source trees
+!looper/
+!runners/
+!web/
+
+# Re-exclude VCS metadata, secrets, credentials, local state, caches, and build outputs recursively
+**/.git
+**/.env*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jks
+**/id_rsa*
+**/id_ed25519*
+**/credentials.json
+**/sign-in-credentials
+**/operator-token
+**/operator-password
+**/.netrc
+**/.npmrc
+**/.pypirc
+**/.looper
+**/.loopx
+**/.local
+**/.venv
+**/node_modules
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.tsbuildinfo
+**/*.egg-info
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.dump
+**/*.sql.gz
+**/.DS_Store
+web/dist
+looper/web/dashboard
+looper/.runtime-fingerprint
