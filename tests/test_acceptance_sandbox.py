@@ -171,6 +171,7 @@ def test_root_opens_a_netns_without_a_user_namespace(tmp_path, monkeypatch):
     assert asyncio.run(sandbox.local_prefix(tmp_path, {})) == ("/usr/bin/unshare", "-n", "--")
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox-exec enforcement")
 def test_passthrough_launcher_is_rejected_without_an_external_connect(tmp_path, monkeypatch):
     executable = tmp_path / "sandbox-exec"
@@ -181,6 +182,7 @@ def test_passthrough_launcher_is_rejected_without_an_external_connect(tmp_path, 
     assert asyncio.run(sandbox.local_prefix(tmp_path, child_env.inherited())) is None
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox-exec enforcement")
 def test_real_macos_profile_blocks_network_and_descendants_but_allows_file_io(tmp_path):

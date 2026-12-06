@@ -6408,6 +6408,12 @@ through one JSON file. Every export is `format: looper-config/v4`. The registry 
 `models` (settings keyed by provider name, exact model name and protocol), and
 `profiles` (runtime name and a composite `model` reference). Built-ins exist
 everywhere and are not exported. Registry database ids are never portable references.
+When Consult has a pinned Agent Profile, the optional top-level
+`model_use_overrides` maps `consult` to the Profile's portable name.
+Operator imports resolve the name in the destination and validate the candidate.
+The destination can fill in omitted credentials before the first consult.
+An omitted field preserves the destination's current pin. Older readers reject
+the unknown top-level field.
 `settings` carries the system/role layers, role prompts, timeouts and enabled
 flags; `channels`, global `installs` and `catalog` carry their existing content.
 In v4, `managers` carries immutable full ids, definitions, idle timeout,
@@ -10142,10 +10148,14 @@ before.
   outside it (another path or the home directory) is neither prevented nor
   detected. The checkout and fork are removed even when preparing or running
   the consult fails. Claude Code ignores `fork_dir`: it keeps the fork in its
-  own session store, like every Claude Code session, and Looper leaves it
-  there, since Looper never changes anything in Claude Code's own directory.
-  Its answers
-  are posted as the seat (`via` `consult`, `cc_planner`); its final state,
+  own session store, like every Claude Code session.
+  An operator can pin a Profile for Consult through `model_uses.set`.
+  The runtime and provider must match the finished source session. Each launch
+  validates the actual Worker or Reviewer, the fork and read-only support, and
+  the selected binding's pricing. An invalid selection routes the questions to
+  the Planner. Clearing the pin restores the seat's current Profile.
+  Consult answers are posted as the seat (`via` `consult`, `cc_planner`).
+  Its final state,
   answers and unanswered questions' escalations and notices are stored in
   one transaction, with notifications after commit. A refused state change
   stores nothing, so finishing again cannot post the answers twice. If the
@@ -11669,8 +11679,8 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
 | `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. `update_role` for `task_manager` refuses a profile that is not Claude Code at save time with `details.reason` `not_claude_code` and writes nothing. |
 | `/api/v1/model_uses/list` | POST | `model_uses.list`. The result also carries `operator`, true only when the caller holds the operator identity; the `uses` payload is identical for every caller, so a non-operator dashboard can lock its write controls on load instead of waiting for a 403, and an API client still reads the full list. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. While routing or the operator profile makes a platform-tools-only session possible, the Manager row also lists a conditional `PLATFORM_TOOLS` requirement and, for a runtime whose adapter lacks that launch mode, the typed `restricted_sessions_unsupported` problem; the row is unchanged when no restricted session can occur. |
-| `/api/v1/model_uses/set` | POST | `model_uses.set`. Sets the global (role-layer) Agent Profile of one use through `agent_settings.update_role`, the same write Settings → Roles makes. Refusals are typed in `details.reason`: `unknown_use`, `follows_other_use` (manager.background, manager.handoff, consult and gate have no setting of their own), `unknown_profile`, `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer, so a profile has to run all four. `outbound_check` needs the operator. A change that would make confirmed subscriptions stale (processor, and the leads check for extractions that check items) answers `needs_acknowledgement` with `affected_subscriptions` and writes nothing until `acknowledge_invalidation` is true. `task_manager` takes Claude Code profiles only. Runs already started keep the profile they started with. The restricted-session check is advisory, never a refusal: while such sessions are possible and the chosen runtime lacks the platform-tools mode, the response carries a typed `warnings` entry (`reason` `restricted_sessions_unsupported`, with a message and fixes). |
-| `/api/v1/model_uses/clear` | POST | `model_uses.clear`. Removes the use's role-layer choice, with the same refusals, operator requirement and acknowledgement as `model_uses.set`. A use with no built-in profile (`memory_retro`) then shows its `problem` and does not run. |
+| `/api/v1/model_uses/set` | POST | `model_uses.set` pins a Consult Profile or updates the use's role layer through `agent_settings.update_role`. Consult and `outbound_check` require operator identity. Typed refusal reasons include `unknown_use`, `follows_other_use`, `requires_previous_session_author`, `unknown_profile` and `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer. A change that would invalidate confirmed subscriptions answers `needs_acknowledgement` with `affected_subscriptions` and writes only after `acknowledge_invalidation` is true. Runs already started keep their Profile. Manager selections can carry the advisory `restricted_sessions_unsupported` warning with a message and fixes. |
+| `/api/v1/model_uses/clear` | POST | `model_uses.clear` removes a Consult pin or the use's role-layer choice. The operator requirements, refusal reasons and acknowledgement match `model_uses.set`. A cleared Consult follows its seat again. `memory_retro` requires an explicit Profile. |
 | `/api/v1/models/{get,add_many}` | POST | `models.{get,add_many}` |
 | `/api/v1/profiles/{create,update,delete,prompt_preview}` | POST | `profiles.{create,update,delete,prompt_preview}` |
 | `/api/v1/project_knowledge/{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` | POST | `project_knowledge.{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` |
@@ -12437,7 +12447,11 @@ implementation supplies it and is retested.
   attachment paths, including filenames with spaces and Unicode. Dashboard
   turns with attachments show the final answer without streaming text deltas,
   so a path split across chunks cannot escape redaction. With `channels.outbound.enabled` off (the default),
-  Lark and Telegram retain their original calls and write no new outbox rows. Settings → Chat reads and updates
+  Lark and Telegram send answers directly. A definite pre-send failure or rate limit retries within the outbox
+  limits. An exhausted retryable answer stays unsettled with a terminal checkpoint. The journal records
+  completed Telegram chunks so replay resumes from the next chunk. An unkeyed send whose outcome is unknown
+  is surfaced as uncertain. Failed answers close any open status line with a send failure and record a
+  terminal row for Needs you. Successful direct sends create no outbox rows. Settings → Chat reads and updates
   `outbound_enabled` through the separate operator-only `outbound_gateway.get/update` operations; the existing
   `chat_settings` response fields, accepted writes and Manager tools remain unchanged. Gateway updates are
   high-risk operations with confirmation for callers that require it; null restores each field's default.
@@ -12463,13 +12477,16 @@ implementation supplies it and is retested.
   retries; a database failure releases the app's shared slot and defers the unsent row without spending a retry
   or tripping the platform breaker. A successful send retries its state write independently without another
   platform call; claim tokens make a lost claim acknowledgement safe to retry. Restart recovery reuses the same
-  key within the window. Callers wait at most 30 seconds for a receipt,
-  while queued work continues, including after the switch is turned off. Startup also recovers unfinished
+  key within the window. Journaled answer bodies, including text sent after a rejected card, wait for a final receipt before closing
+  the status line. Only success settles the answer. A terminal failure checkpoint keeps replay from sending again. Other callers wait at most 30 seconds for a receipt. Queued work continues after the switch is
+  turned off. Failed and uncertain answer rows appear in Needs you, where the operator can acknowledge them.
+  Startup also recovers unfinished
   rows with the switch off in a background task with a 30-second probe/recovery deadline; unavailability adds no warning
   and cannot block legacy startup, receiving or catch-up. An empty disabled outbox performs no recovery writes. Waiters share in-process
   completion futures; the scanner sleeps until the earliest unblocked retry or new work. Notifications can
-  carry a caller-supplied event key to deduplicate retries. An insert failure logs a warning and falls back to the gateway. Status
-  edits and reactions use the gateway alone; Telegram's first status message uses the outbox.
+  carry a caller-supplied event key to deduplicate retries. A failed insert leaves a journaled answer
+  unsettled for replay. Other calls fall back to the gateway. Status edits and reactions use the gateway
+  alone; Telegram's first status message uses the outbox.
   Housekeeping retains sent rows for seven days and other rows
   for thirty. The CLI mapping for real HTTP 429 remains unverified on the real platform. Dashboard metrics
   follow separately; the standalone probe remains independent.
@@ -12478,7 +12495,7 @@ implementation supplies it and is retested.
   | --- | --- |
   | Non-polling `GatedRequest(HTTPXRequest)` | `sendMessage`, `editMessageText`, `setMessageReaction`, `sendDocument`, `sendPhoto`, `sendChatAction`, `setMyCommands` and `answerCallbackQuery` use the gateway, with limits shared by bot identity. Edits use `chat_id:message_id`. Reads and durable `PollingRequest` bypass it. |
   | Answers, notices, progress, command replies, posts, cards and notifications | Each chunk enters the outbox. Envelope ids derive stable per-chunk keys; caller keys win for posts and notifications. A rejected formatted chunk or card can replace only its own row's body with plain text. Earlier chunks are retained. The existing MarkdownV2 format stays in use; the same outbox rule covers HTML bodies. |
-  | Lost responses and restart | Telegram has no platform idempotency key: unknown attempts become `uncertain`, and every row left `sending` after a crash becomes `uncertain`, without resending. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; other 4xx responses are rejected. |
+  | Lost responses and restart | Telegram has no platform idempotency key. An unknown attempt, and a `sending` row that already has an attempt timestamp, becomes `uncertain` and is not resent. A `sending` row with no attempt timestamp has not reached the platform: recovery returns it to pending and the next start sends it once. A graceful stop or a cancellation after the timestamp but before the platform call also sends once. A delivery task cancelled before it starts is released by the scanner that is still running, and that row is sent once; a cancel after the platform has accepted the call is not released. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; other 4xx responses are rejected. |
 
   Telegram uses the same configurable per-bot limits; there are no hardcoded per-chat caps.
   The [official FAQ](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)

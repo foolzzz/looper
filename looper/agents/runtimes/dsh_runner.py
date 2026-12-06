@@ -74,6 +74,7 @@ def _prompt_text(looper_prompt: str, launch: Launch, *, cwd: str | Path | None =
 class DshRunnerRuntime(DshRuntime):
     room_push = RoomPush.RUNNER
     hosts_runs = platform_tools_in_process = can_interrupt = True
+    tool_run_command = False
     isolation_id = "dsh-runner/v1"
     caps_turn_requests = True
     # A routed Manager session (``Access.PLATFORM_TOOLS``) runs with no built-in tool: see ``_descriptor``.
