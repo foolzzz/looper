@@ -1,0 +1,166 @@
+# RFC 0001: Model Uses Are Configurable
+
+- **Status:** Accepted
+- **Date:** 2026-12-05
+
+## 1. Rule and Model-Use Categories
+
+Every product-path model invocation in Looper MUST be registered as a use point in `looper.agents.model_uses.REGISTRY` (`looper/agents/model_uses.py`).
+
+Registered use points fall into two categories with distinct configuration scopes:
+
+### (a) Built-in use points
+
+Built-in use points are the model calls that drive Looper's own operation: `manager`, `manager.background`, `manager.handoff`, `planner`, `worker`, `reviewer`, `consult`, `explorer`, `task_manager`, `processor.subscription`, `processor.extraction`, `processor.intent_recognition`, `processor.leads_backfill`, `leads_check`, `outbound_check`, `memory_draft`, `memory_retro`, and `gate` (18 use points).
+
+All configurability requirements in this RFC apply to every built-in use point:
+
+- An operator MUST be able to switch every built-in use point (subject only to the explicit non-switchable exceptions in Section 4) to any compatible Agent Profile on any supported runtime (including Claude Code, DSH, Codex, Pi, OMP, Grok, and the in-process API runtime).
+- Global configuration MUST work through `model_uses.set` and `model_uses.clear` (HTTP v1 API and generated `loopercli model-uses set/clear` commands) and through the dashboard **Settings → Model uses** page.
+- **Settings → Model uses** MUST show each use point's effective Agent Profile, source layer (`builtin`, `system`, `role`, or follows target), compatibility list, fallback chain, and any active static problem or advisory warning.
+
+### (b) Platform-feature use points
+
+Platform-feature use points are optional platform capabilities that users enable and configure per task rather than core system plumbing. Today this category consists of `advisor` and its companion request validator `advice_check` (2 use points):
+
+- **Why `advice_check` belongs with `advisor`:** In `looper/agents/advisor.py`, every advisor consult passes through format validation, code linting, and the `advice_check` judge before an `advisor` round may run; `advice_check` is never invoked outside an `advisor` consult. Grouping `advice_check` in category (b) keeps its configuration lifecycle aligned with `advisor` while preserving a separate use id so a lighter judge profile can be selected independently of the advisor profile.
+- **Task-layer configuration:** Platform-feature use points are configured at the **task layer** and are visible and editable on the **Task** page. Global (`role` / `system`) and `project` layers serve only as fallback defaults when the task has no explicit selection; the UI MUST label which layer supplied the active profile.
+- **Planner initialization and user precedence:** For each task, the task's Planner selects and writes the initial task-layer `advisor` profile during planning initialization. The user may change that selection on the task at any time afterward; a user-set value ALWAYS takes precedence, and the Planner MUST NOT overwrite a user selection. The UI MUST distinguish `planner-initialized` from `user-set` (and from inherited `project` / `role` / `builtin` defaults when unset).
+- **Transitional default behavior:** Until task-layer configuration and Planner initialization are implemented (tracked in Section 10), default behavior stays unchanged: when unset, `advisor` continues to resolve to its current built-in profile (`claude-code/fable-5-2`, effort `high`), and `advice_check` resolves to `claude-code/sonnet-5-5`.
+
+## 2. Prohibitions
+
+The following are prohibited in product execution paths (`looper/`):
+
+1. **Hardcoding a model name or runtime** at a call site instead of resolving through an Agent Profile.
+2. **Bypassing Agent Profile resolution** to invoke an LLM provider SDK (`anthropic`, `openai`), an HTTP model endpoint, or a runtime CLI directly.
+3. **Silent fallback** to a different runtime, provider account, or model. Any fallback MUST be explicit, visible in `model_uses.list` and **Settings → Model uses**, recorded with typed metadata (`looper/agents/fallback_policy.py`), and gated by `model_uses.cross_runtime_fallback` (`allow` or `refuse`, failing closed when unreadable or invalid).
+4. **Adding a model call without registering its use point** in `looper.agents.model_uses.REGISTRY` (or mapping it to an existing registered use point).
+
+## 3. Defaults
+
+Configurability MUST NOT change defaults.
+
+- An installation that does not configure a new setting or use point keeps its existing behavior, prompts, tool lists, and launch command lines unchanged.
+- Any intentional change to a built-in default Agent Profile MUST be proposed and reviewed explicitly and documented in the release notes.
+
+## 4. Follows-Type Use Points and Non-Switchable Exceptions
+
+Use points that currently carry a `follows` relationship (`manager.background`, `manager.handoff`, `consult`, `gate`) MUST also support independent configuration unless they satisfy the strict exception criteria below.
+
+- When a follows-type use point has no independent override set, it follows its parent target and **Settings → Model uses** MUST display `follows <target>`.
+- **Criteria for a non-switchable exception:** A use point may be declared non-switchable ONLY when running it on an independent profile is structurally impossible or contradictory for that turn's lifecycle — specifically when the turn MUST execute inside an already-open resident session's in-flight context immediately before that session closes, so starting a different profile would destroy the state the turn exists to hand off.
+- Every non-switchable use point MUST:
+  1. Be refused by `model_uses.set` and `model_uses.clear` with a typed reason code (currently `follows_other_use`) and surface that typed reason in **Settings → Model uses**; and
+  2. Be listed in the Non-Switchable Exceptions table below with an explicit rationale.
+
+### Non-Switchable Exceptions
+
+| Use ID | Follows | Typed Refusal Reason | Rationale |
+| --- | --- | --- | --- |
+| `manager.handoff` | `previous_session` | `follows_other_use` | Executed as the closing turn of the outgoing resident Manager session immediately before switching to a new Agent Profile. It must run inside that outgoing session using the outgoing profile to preserve its in-flight conversation context; an independent profile cannot perform that handoff. |
+
+`manager.background` (`follows manager`), `consult` (`follows seat`), and `gate` (`follows planner`) do NOT meet the inherent-impossibility criterion. They are currently refused with `follows_other_use` only as temporary implementation gaps tracked in Section 10.
+
+## 5. Capability Matching
+
+Every use point in `REGISTRY` declares its static requirements (`Requirement`: `NO_TOOLS`, `RESIDENT_SESSION`, `READ_ONLY_ENFORCED`, `CLAUDE_CODE_SANDBOX`, `NOT_GATEWAY_TRANSLATED`, plus the conditional `PLATFORM_TOOLS` requirement for `manager` when restricted sessions are possible).
+
+- `looper.agents.model_uses.incompatibilities()` evaluates every candidate Agent Profile against both role capabilities and use-point requirements and returns typed `Incompatibility` codes (`runtime_lacks_no_tools`, `runtime_lacks_resident_session`, `read_only_not_enforced`, `not_claude_code`, `sandbox_required_runtime_unsupported`, `gateway_translated`, `runtime_lacks_role_capabilities`, `runtime_excludes_role`, `runtime_unknown`, `binding_invalid`, `provider_disabled`, `api_key_missing`, `price_blocks_cap`, and advisory `restricted_sessions_unsupported`).
+- **Settings → Model uses** MUST render incompatible profiles as disabled choices alongside their typed incompatibility reason(s).
+- `model_uses.set` MUST refuse incompatible profiles at save time (`400 invalid`, `reason: incompatible_profile`, `reasons: [...]`); Looper MUST NOT accept an incompatible profile and defer failure to runtime.
+
+## 6. Modes (Preset and Custom Profile Bundles)
+
+A **mode** is a named assignment of Agent Profiles covering all **built-in use points** (category (a)). Switching modes lets an operator move the entire set of built-in use points in a single action and switch cleanly back without editing each use point one by one.
+
+- **Built-in read-only modes:**
+  - **`claude` mode (baseline):** The code-level built-in profile baseline (`BUILTIN_PROFILE` and `BUILTIN_ROLE_PROFILES` in `looper/agents/profile_registry.py`, pinned in `tests/test_model_uses.py::_BUILTIN`). Individual installations may still hold their own global `system` or `role` overrides; the appendix below records only the repository's built-in baseline, never any installation-specific configuration.
+  - **`deepseek` mode:** All built-in use points run DeepSeek models through the **DSH** runtime (`dsh`, runner adapter) with complete four-field model catalog pricing (`input_usd_per_mtok`, `output_usd_per_mtok`, `cache_read_usd_per_mtok`, `cache_write_usd_per_mtok`) so spend-cap validation (`price_blocks_cap`) passes on every no-tools, spawned, explorer, and consult use point.
+- **Custom modes:** Operators MUST be able to create, save, edit, delete, and switch to custom modes (custom profile assignments over built-in use points). Built-in modes (`claude`, `deepseek`) are read-only and cannot be edited or deleted (operators may clone them into a custom mode).
+- **Whole-group switching contract:** Switching to a mode validates every target built-in use point for compatibility before applying, surfaces side-effect acknowledgements (such as `INVALIDATES_SUBSCRIPTIONS`) explicitly, applies all built-in assignments atomically, and supports switching back to `claude` mode or any other mode. Platform-feature use points (category (b)) retain their task-layer configuration unless the operator explicitly changes their fallback defaults.
+
+## 7. Scope: Product Paths vs. Evals, Scripts, and Tests
+
+- **Product execution paths (`looper/`):** Governed strictly by `REGISTRY` and enforced by the static checks in Section 9.
+- **Non-product tooling (`evals/`, `scripts/`, `tests/`):** Model calls in evaluation harnesses, helper scripts, and tests are NOT `REGISTRY` use points, but they MUST accept a profile or model parameter (such as `--agent`, `--register-agent`, `--profile`, or `--model`) and MUST NOT hardcode model names or runtime-specific model assertions. Existing gaps in `evals/` are tracked in Section 10.
+
+## 8. Development and Review Checklist
+
+Both PR authors and reviewers MUST verify every applicable item when adding or changing a model invocation:
+
+- [ ] **Registered:** The call maps to a use point in `looper.agents.model_uses.REGISTRY` with accurate `role`, `group`, `purpose`, `requires`, `follows`, and `side_effects`.
+- [ ] **Categorized:** Built-in use points (category (a)) are globally switchable; platform-feature use points (category (b)) support task-layer configuration with explicit source-layer display.
+- [ ] **Switchable:** Settable and clearable through `model_uses.set` and `model_uses.clear` (API and CLI), or documented in Section 4's Non-Switchable Exceptions table with a typed refusal reason.
+- [ ] **Visible in UI:** Rendered in **Settings → Model uses** (effective profile, source layer, compatibility reasons, fallback chain, problems/warnings), with `web/src/components/model-uses.registry.generated.ts` regenerated via `scripts/generate_model_uses_web_fixture.py`.
+- [ ] **No hardcoding or bypass:** No hardcoded model name or runtime; no direct LLM SDK or CLI invocation bypassing `AgentProfile` resolution and `Launch`.
+- [ ] **No silent fallback:** Any fallback is explicit, visible, typed, and governed by `model_uses.cross_runtime_fallback`.
+- [ ] **Capabilities declared:** `requires` and `incompatibilities()` prevent saving incompatible profiles instead of failing at runtime.
+- [ ] **Defaults preserved:** Unconfigured installations keep existing behavior unchanged (or an intentional default change is documented for release notes).
+- [ ] **Tests and gap table updated:** Enforcement tests pass (`tests/test_model_uses.py`, `tests/test_model_launch_ratchet.py`, `tests/test_model_use_launch_sites.py`, `web/src/components/model-uses.test.tsx`), and any closed gap is updated in Section 10 in the same PR.
+
+## 9. Enforcement Tests
+
+The rules in this RFC are enforced by four complementary test layers:
+
+1. **Registry and partition tests (`tests/test_model_uses.py`, `tests/test_model_uses_db.py`, `tests/test_model_uses_set_db.py`):**
+   - `test_every_agent_type_is_registered_or_listed_as_not_calling_a_model` guarantees every `AgentType` is either in `REGISTRY` or explicitly listed in `DOES_NOT_CALL_MODEL`.
+   - `test_the_real_registry_partitions_into_switchable_and_derived_uses` verifies the exact partition between switchable (`model_uses.set`/`clear`) and `follows` use points.
+   - `test_every_use_is_either_derived_or_reports_typed_incompatibility` and `test_an_unset_installation_keeps_todays_builtin_profile` pin typed incompatibility codes and built-in defaults.
+2. **Frontend fixture drift and UI tests (`tests/test_model_uses.py`, `web/src/components/model-uses.test.tsx`):**
+   - `test_the_generated_web_fixture_matches_the_real_registry` fails whenever `REGISTRY` changes without regenerating `web/src/components/model-uses.registry.generated.ts`.
+   - `web/src/components/model-uses.test.tsx` verifies dashboard rendering, disabled incompatible profile options with typed reasons, and write controls.
+3. **High-level model-launch seam ratchet (`tests/test_model_launch_ratchet.py`, `tests/model_launch_sites.py`, `tests/fixtures/model_launch_baseline.txt`):**
+   - AST-scans `looper/` for calls to `load_agent_settings`, `fallback_settings`, `processor.run`, `spawn`, `run_child`, `model_call.call`, and `single_run.run_once`, failing on any unmapped call site or stale baseline entry.
+4. **Lower-level launch, runtime-command, and SDK static check (`tests/test_model_use_launch_sites.py`):**
+   - AST-scans `looper/` for every `Launch(...)` construction, every `RuntimeAdapter` command-builder reference (`consult_command`, `resident_command`, `operator_resident_command`, `run_command`, `steer_command`) outside `looper/agents/runtimes/`, and every direct `anthropic`/`openai` SDK import (including `importlib.import_module`).
+   - Every discovered site MUST either map to valid `REGISTRY` use id(s) (with static `AgentType.<X>` arguments verified against those uses' roles) or appear in the test file's explicit exemption tables (`EXEMPT_LAUNCH_SITES`, `EXEMPT_COMMAND_SITES`, `EXEMPT_SDK_IMPORTS`) with a non-empty reason.
+   - Adding an unregistered launch call, command reference, or direct SDK import turns the test red. The test file includes positive controls, negative controls across all entry points, and mutation verification.
+
+## 10. Known Gaps
+
+When a gap below is resolved, update this table in the same pull request.
+
+| Gap | Impact | Tracking |
+| --- | --- | --- |
+| **Settings → Model uses inline write controls** | Previously read-only; operators could not switch use points directly from the page. | Closed on `main` (#2147; supersedes #2146) |
+| **Follows-type use points cannot be configured independently (`manager.background`, `consult`, `gate`)** | `model_use_settings._settable` refuses all `follows` uses with `follows_other_use`; operators cannot override idle Manager turns, room consults, or gate replies separately from their parent use. (`manager.handoff` remains an intentional exception per Section 4.) | TBD |
+| **Processor use points share a single `processor` role layer** | Setting or clearing any one of `processor.subscription`, `processor.extraction`, `processor.intent_recognition`, or `processor.leads_backfill` changes all four together rather than per purpose. | TBD |
+| **`memory_retro` has no built-in default profile** | `memory_retro` (`no_default=True`) refuses to run (`Layer.BUILTIN`) until an operator explicitly assigns a profile on its role layer. | TBD |
+| **Platform-feature (`advisor`, `advice_check`) task-layer configuration and Planner initialization** | Both roles resolve only from the `role` layer today (no project or task layer; `advisor_fallback_profile` is unused in phase 1). Task-page controls, Planner initialization at task start, user-override precedence, and distinct source-layer display (`planner-initialized` vs. `user-set`) are not yet implemented. | TBD |
+| **Mode definitions and whole-group mode switching (`claude`, `deepseek`, custom modes)** | Operators cannot yet switch all built-in use points between read-only `claude` and `deepseek` modes in one action, nor create, save, edit, delete, and apply custom modes. | TBD |
+| **`task_manager` on DSH runtime & non-hosted `Launch(role=None)`** | Switching `task_manager` to DSH requires the DSH runner adapter (`task_manager_launch = True`, merged in #2092) and `task_manager_direct_sandbox = not_required` (otherwise refused with `sandbox_required_runtime_unsupported`; the DSH CLI transport still reports `not_claude_code`). Separately, the Claude Code non-hosted path in `looper/agents/tiers/task_manager.py` still constructs `Launch(..., role=None)` instead of `role=AgentType.TASK_MANAGER` (exempted in `tests/test_model_use_launch_sites.py`). | TBD |
+| **DSH provider API key provisioning and complete catalog pricing for `deepseek` mode** | Running all built-in uses on DSH with DeepSeek requires consistent provider API key delivery across DSH launch paths and all four catalog price fields populated; missing any price field blocks 12 no-tools, spawned, explorer, and consult use points with `price_blocks_cap`. Fix direction: ensure DSH launch paths reliably bind configured provider credentials and ship complete four-field catalog pricing for DeepSeek presets. | TBD |
+| **Runtime credential isolation under sandboxed shells** | Across multiple runtimes, provider API keys passed in process environments or credential files either remain readable from agent shells or conflict with OS sandbox read-deny policies (`looper/agents/task_manager_sandbox.py`). Fix direction: isolate provider credentials outside the sandboxed agent environment/filesystem (e.g., via a host-side proxy or credential broker) so sandboxed shells cannot read API keys while all runtimes stay operable. | TBD |
+| **Implicit `background_model` channel is not visible as a model use** | `CatalogModel.background_model` (`looper/agents/profile_registry.py`, `looper/agents/runtimes/claude_code.py`, `looper/agents/llmrec/control.py`) routes runtime-internal side requests (titles, summaries, quick subagents) implicitly from the active profile's catalog entry and is neither surfaced nor configurable on **Settings → Model uses**. | TBD |
+| **Hardcoded model assertions and missing profile flags in `evals/`** | `evals/processor/memory_retro.py` (real mode) hardcodes a model assertion to `{"claude-haiku-5-5", "claude-sonnet-5-5"}`. `evals/prompt_regression/task_manager_eval.py` accepts `--claude-bin` only (no `--profile`/`--agent`/`--model`). `evals/assistant_experience.py`, `evals/lark_group.py`, `evals/prompt_regression/triage_eval.py`, and `evals/prompt_regression/worker_interrupted.py` accept `--model` for Claude Code only without `--agent`/`--register-agent`. `evals/dsh_density.py` restricts `--model` to `('deepseek-flash', 'deepseek-v4-pro')`. *(Verified non-gap: `evals/advisor_compare.py` is an offline dry-run cost estimator that makes no model calls; `--advisor-model` and `--judge-model` are CLI flags, though `Sizes.worker_model` has no CLI flag.)* | TBD |
+
+## Appendix: Mode Baseline and Target Assignment Table
+
+The table below lists all 20 registered use points in `looper.agents.model_uses.REGISTRY`.
+
+- **`claude` mode (code built-in baseline):** Exact defaults resolved by an unconfigured installation (`tests/test_model_uses.py::_BUILTIN`). Installations may override any layer globally; this table documents repository defaults only.
+- **`deepseek` mode (target assignment):** Target DeepSeek profiles running on the **DSH** runtime (`dsh`, runner adapter) with all four catalog price fields populated (`input_usd_per_mtok`, `output_usd_per_mtok`, `cache_read_usd_per_mtok`, `cache_write_usd_per_mtok`). Heavy reasoning/coding/conversation uses target `dsh/deepseek-v4-pro`; lightweight verification/exploration/drafting uses target `dsh/deepseek-flash`.
+
+| Use ID | Category | Role | Group | Follows | Requires | `claude` mode (built-in baseline) | `deepseek` mode (DSH target) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `manager` | Built-in | `manager` | `conversation` | — | `RESIDENT_SESSION` *(+ conditional `PLATFORM_TOOLS`)* | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
+| `manager.background` | Built-in | `manager` | `conversation` | `manager` | `RESIDENT_SESSION` | `claude-code/opus` (`opus`) | `dsh/deepseek-flash` *(or follows `manager`)* |
+| `manager.handoff` | Built-in *(exception)* | `manager` | `conversation` | `previous_session` | `RESIDENT_SESSION` | Follows outgoing session (`claude-code/opus` when unset) | Follows outgoing session *(non-switchable exception)* |
+| `planner` | Built-in | `planner` | `task_execution` | — | `RESIDENT_SESSION` | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
+| `worker` | Built-in | `worker` | `task_execution` | — | — | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
+| `reviewer` | Built-in | `reviewer` | `task_execution` | — | — | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
+| `consult` | Built-in | `worker` *(seat: worker/reviewer)* | `task_execution` | `seat` | `READ_ONLY_ENFORCED` | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` *(or follows seat)* |
+| `explorer` | Built-in | `explorer` | `task_execution` | — | `READ_ONLY_ENFORCED`, `NOT_GATEWAY_TRANSLATED` | `claude-code/sonnet-5-5` (`claude-sonnet-5-5`) | `dsh/deepseek-flash` |
+| `task_manager` | Built-in | `task_manager` | `task_execution` | — | `CLAUDE_CODE_SANDBOX` *(when direct sandbox is `required`)* | `claude-code/sonnet-5-5` (`claude-sonnet-5-5`) | `dsh/deepseek-v4-pro` *(DSH runner)* |
+| `gate` | Built-in | `planner` | `task_execution` | `planner` | `RESIDENT_SESSION` | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` *(or follows `planner`)* |
+| `processor.subscription` | Built-in | `processor` | `message_processing` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
+| `processor.extraction` | Built-in | `processor` | `message_processing` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
+| `processor.intent_recognition` | Built-in | `processor` | `message_processing` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
+| `processor.leads_backfill` | Built-in | `processor` | `message_processing` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
+| `leads_check` | Built-in | `leads_check` | `message_processing` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/haiku-5-5` (`claude-haiku-5-5`) | `dsh/deepseek-flash` |
+| `outbound_check` | Built-in | `outbound_check` | `review_advice` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/sonnet-5-5` (`claude-sonnet-5-5`) | `dsh/deepseek-flash` |
+| `memory_draft` | Built-in | `memory_draft` | `memory` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/sonnet-5-5` (`claude-sonnet-5-5`) | `dsh/deepseek-flash` |
+| `memory_retro` | Built-in | `memory_retro` | `memory` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/opus` *(`no_default=True`; refuses to run until explicitly set)* | `dsh/deepseek-v4-pro` |
+| `advisor` | Platform feature *(task-scoped)* | `advisor` | `review_advice` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | Task-scoped; transitional built-in fallback `claude-code/fable-5-2` (`claude-fable-5-2`, effort `high`) | Task-scoped *(Planner-initialized / user-set; optional global fallback `dsh/deepseek-v4-pro`)* |
+| `advice_check` | Platform feature *(task-scoped)* | `advice_check` | `review_advice` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | Task-scoped; transitional built-in fallback `claude-code/sonnet-5-5` (`claude-sonnet-5-5`) | Task-scoped *(optional global fallback `dsh/deepseek-flash`)* |
