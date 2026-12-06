@@ -887,7 +887,7 @@ async def _config_export(call: Call) -> dict[str, Any]:
 # --- The tools ---
 
 _PROJECT = {"type": "string", "minLength": 1, "description": "The project's name."}
-_ROLES = {"type": "array", "description": "Of manager (global only), planner, worker, reviewer; default all."}
+_ROLES = {"type": "array", "items": {"type": "string"}, "description": "Of manager (global only), planner, worker, reviewer; default all."}
 
 _PROTOCOL = {"type": "string", "enum": [p.value for p in ApiProtocol]}
 _PROVIDER_ENDPOINT = {
