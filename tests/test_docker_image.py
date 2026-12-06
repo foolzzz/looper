@@ -348,7 +348,7 @@ def test_clean_oci_image_passes_both_scans_and_reports_size(clean_oci: Path, tmp
     ("aws_access_key", "aws = AKIA" + "0123456789ABCDEF"),
     ("pem_private_key", "-----BEGIN RSA PRIVATE KEY-----\nabc\n"),
     ("credential_url", "https://deploy:s3cr3tp4ss@registry.example.com/simple"),
-    ("local_path_macos", "/Users/developer/work/looper"),
+    ("local_path_macos", "/Users/example/work/looper"),
     ("local_path_linux_home", "/home/runner/work/looper/looper"),
     ("local_path_windows", r"C:\Users\developer\looper"),
 ])
@@ -368,13 +368,13 @@ def test_secrets_and_paths_positive_controls_fire_in_app_layer(
 
 @pytest.mark.parametrize("where,kwargs,expected_rule", [
     ("env", {"env": ["LEAK=ghp_" + "Z9y8X7w6V5" * 4]}, "github_token"),
-    ("label", {"labels": {"org.example.build_dir": "/Users/dev/src/looper"}}, "local_path_macos"),
+    ("label", {"labels": {"org.example.build_dir": "/Users/example/src/looper"}}, "local_path_macos"),
     ("history_created_by", {"extra_history": ["RUN echo /home/ci-runner/workspace"]}, "local_path_linux_home"),
     ("history_comment", {"extra_history": [{"created_by": "RUN true", "comment": "ghp_" + "A1b2C3d4E5" * 4, "empty_layer": True}]}, "github_token"),
     ("manifest_annotation", {"manifest_annotations": {"org.example.secret": "ghp_" + "B2c3D4e5F6" * 4}}, "github_token"),
     ("index_annotation", {"index_annotations": {"org.example.secret": "sk-" + "abcdef1234567890ABCD"}, "nested_index": True}, "api_key_sk"),
-    ("descriptor_annotation", {"descriptor_annotations": {"org.example.path": "/Users/dev/looper"}, "nested_index": True}, "local_path_macos"),
-    ("config_working_dir", {"extra_config": {"WorkingDir": "/Users/dev/work/looper"}}, "local_path_macos"),
+    ("descriptor_annotation", {"descriptor_annotations": {"org.example.path": "/Users/example/looper"}, "nested_index": True}, "local_path_macos"),
+    ("config_working_dir", {"extra_config": {"WorkingDir": "/Users/example/work/looper"}}, "local_path_macos"),
     ("config_author", {"extra_top_config": {"author": "ci <ghp_" + "C3d4E5f6G7" * 4 + ">"}}, "github_token"),
     (
         "in_toto_statement_local_path",
@@ -385,7 +385,7 @@ def test_secrets_and_paths_positive_controls_fire_in_app_layer(
                 json.dumps({
                     "_type": "https://in-toto.io/Statement/v0.1",
                     "predicateType": "https://slsa.dev/provenance/v0.2",
-                    "predicate": {"invocation": {"configSource": {"uri": "file:///Users/dev/work/looper"}}},
+                    "predicate": {"invocation": {"configSource": {"uri": "file:///Users/example/work/looper"}}},
                 }).encode("utf-8"),
             )],
         },
@@ -420,7 +420,7 @@ def test_secrets_and_paths_positive_controls_fire_in_app_layer(
             "nested_extra_config": {
                 "architecture": "arm64",
                 "os": "linux",
-                "config": {"Labels": {"org.example.src": "/Users/dev/nested-looper"}},
+                "config": {"Labels": {"org.example.src": "/Users/example/nested-looper"}},
             },
         },
         "local_path_macos",
@@ -508,7 +508,7 @@ def test_non_git_dot_and_suffix_names_are_not_flagged(tmp_path: Path, safe_path:
 
 
 def test_non_json_media_type_blobs_are_not_parsed_as_metadata(tmp_path: Path) -> None:
-    opaque_json_like = json.dumps({"path": "/Users/dev/opaque", "env": "GITHUB_TOKEN=abc"}).encode("utf-8")
+    opaque_json_like = json.dumps({"path": "/Users/example/opaque", "env": "GITHUB_TOKEN=abc"}).encode("utf-8")
     oci = _make_oci_tar(
         tmp_path / "opaque.oci.tar",
         layers=_clean_layers(),
