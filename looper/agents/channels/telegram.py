@@ -523,7 +523,7 @@ class TelegramChannelAdapter(ChannelAdapter):
 
         follow = card_followups.follow_up(envelope)
         if follow is not None:
-            return await self._deliver_card_unit(envelope, follow, chat_id, on_sent=on_sent)
+            return DeliveryReceipt(channel=self.channel_type, success=True)
 
         text = self._format_reply(envelope)
         if not text:
