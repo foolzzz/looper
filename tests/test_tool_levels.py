@@ -223,6 +223,8 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "message_collection.run_now": MACHINE,  # starts a local read-only collector CLI
     "tasks.changes": MACHINE,  # reads a local task repository with read-only git commands
     "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
+    "process_confinement.update": MACHINE,  # stores the operator confinement switch; launches nothing
+    "project_sandbox.update": MACHINE,  # stores a project's confinement exemption; launches nothing
 }
 
 

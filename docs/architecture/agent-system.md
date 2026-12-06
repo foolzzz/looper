@@ -12447,7 +12447,11 @@ implementation supplies it and is retested.
   attachment paths, including filenames with spaces and Unicode. Dashboard
   turns with attachments show the final answer without streaming text deltas,
   so a path split across chunks cannot escape redaction. With `channels.outbound.enabled` off (the default),
-  Lark and Telegram retain their original calls and write no new outbox rows. Settings → Chat reads and updates
+  Lark and Telegram send answers directly. A definite pre-send failure or rate limit retries within the outbox
+  limits. An exhausted retryable answer stays unsettled with a terminal checkpoint. The journal records
+  completed Telegram chunks so replay resumes from the next chunk. An unkeyed send whose outcome is unknown
+  is surfaced as uncertain. Failed answers close any open status line with a send failure and record a
+  terminal row for Needs you. Successful direct sends create no outbox rows. Settings → Chat reads and updates
   `outbound_enabled` through the separate operator-only `outbound_gateway.get/update` operations; the existing
   `chat_settings` response fields, accepted writes and Manager tools remain unchanged. Gateway updates are
   high-risk operations with confirmation for callers that require it; null restores each field's default.
@@ -12473,13 +12477,16 @@ implementation supplies it and is retested.
   retries; a database failure releases the app's shared slot and defers the unsent row without spending a retry
   or tripping the platform breaker. A successful send retries its state write independently without another
   platform call; claim tokens make a lost claim acknowledgement safe to retry. Restart recovery reuses the same
-  key within the window. Callers wait at most 30 seconds for a receipt,
-  while queued work continues, including after the switch is turned off. Startup also recovers unfinished
+  key within the window. Journaled answer bodies, including text sent after a rejected card, wait for a final receipt before closing
+  the status line. Only success settles the answer. A terminal failure checkpoint keeps replay from sending again. Other callers wait at most 30 seconds for a receipt. Queued work continues after the switch is
+  turned off. Failed and uncertain answer rows appear in Needs you, where the operator can acknowledge them.
+  Startup also recovers unfinished
   rows with the switch off in a background task with a 30-second probe/recovery deadline; unavailability adds no warning
   and cannot block legacy startup, receiving or catch-up. An empty disabled outbox performs no recovery writes. Waiters share in-process
   completion futures; the scanner sleeps until the earliest unblocked retry or new work. Notifications can
-  carry a caller-supplied event key to deduplicate retries. An insert failure logs a warning and falls back to the gateway. Status
-  edits and reactions use the gateway alone; Telegram's first status message uses the outbox.
+  carry a caller-supplied event key to deduplicate retries. A failed insert leaves a journaled answer
+  unsettled for replay. Other calls fall back to the gateway. Status edits and reactions use the gateway
+  alone; Telegram's first status message uses the outbox.
   Housekeeping retains sent rows for seven days and other rows
   for thirty. The CLI mapping for real HTTP 429 remains unverified on the real platform. Dashboard metrics
   follow separately; the standalone probe remains independent.
@@ -12488,7 +12495,7 @@ implementation supplies it and is retested.
   | --- | --- |
   | Non-polling `GatedRequest(HTTPXRequest)` | `sendMessage`, `editMessageText`, `setMessageReaction`, `sendDocument`, `sendPhoto`, `sendChatAction`, `setMyCommands` and `answerCallbackQuery` use the gateway, with limits shared by bot identity. Edits use `chat_id:message_id`. Reads and durable `PollingRequest` bypass it. |
   | Answers, notices, progress, command replies, posts, cards and notifications | Each chunk enters the outbox. Envelope ids derive stable per-chunk keys; caller keys win for posts and notifications. A rejected formatted chunk or card can replace only its own row's body with plain text. Earlier chunks are retained. The existing MarkdownV2 format stays in use; the same outbox rule covers HTML bodies. |
-  | Lost responses and restart | Telegram has no platform idempotency key: unknown attempts become `uncertain`, and every row left `sending` after a crash becomes `uncertain`, without resending. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; other 4xx responses are rejected. |
+  | Lost responses and restart | Telegram has no platform idempotency key. An unknown attempt, and a `sending` row that already has an attempt timestamp, becomes `uncertain` and is not resent. A `sending` row with no attempt timestamp has not reached the platform: recovery returns it to pending and the next start sends it once. A graceful stop or a cancellation after the timestamp but before the platform call also sends once. A delivery task cancelled before it starts is released by the scanner that is still running, and that row is sent once; a cancel after the platform has accepted the call is not released. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; other 4xx responses are rejected. |
 
   Telegram uses the same configurable per-bot limits; there are no hardcoded per-chat caps.
   The [official FAQ](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)
