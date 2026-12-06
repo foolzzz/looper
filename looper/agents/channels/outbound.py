@@ -421,6 +421,8 @@ class Outbox:
         self._recovery_task: asyncio.Task | None = None
         self._workers: set[asyncio.Task] = set()
         self._waiters: dict[int, asyncio.Future] = {}
+        # Commits that must wake the scanner even if send() is cancelled after they land.
+        self._rejected_updates: set[asyncio.Task] = set()
 
     async def start_if_needed(self):
         # Off only gates new inserts; persisted work keeps its delivery promise.
@@ -460,6 +462,32 @@ class Outbox:
         for future in self._waiters.values():
             future.cancel()
         self._waiters.clear()
+
+    async def _wake_if_pending(self, call):
+        row = await call()
+        # send() can be cancelled in the await that follows this commit. The wake has to happen
+        # in this task, which send() shields, or an already idle scanner never sees the row.
+        if row['state'] not in {'sent', 'failed', 'uncertain'}:
+            self._wake.set()
+        return row
+
+    def _commit_finished(self, task: asyncio.Task) -> None:
+        self._rejected_updates.discard(task)
+        if not task.cancelled():
+            # A caller that already left still needs the error retrieved.
+            task.exception()
+
+    async def _commit_rejected_update(self, call, *, failure_log: str):
+        task = asyncio.create_task(self._wake_if_pending(call))
+        self._rejected_updates.add(task)
+        task.add_done_callback(self._commit_finished)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(failure_log, exc_info=True)
+            return None
 
     async def _call(self, row):
         if self.startup_gate is not None:
@@ -504,8 +532,10 @@ class Outbox:
         try:
             row = await self.db.insert_or_get(row)
         except Exception:
-            if replace_rejected:
-                # A fallback requires proof that this row's preceding payload was refused.
+            if replace_rejected or retry_rejected:
+                # Neither path may call the platform without a row this call could read. A replacement needs
+                # proof the previous payload was refused. A retry that cannot read the row may be looking at
+                # a send that already completed.
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery')
             self.gateway.counters.db_fallbacks += 1
             logger.warning('outbound outbox insert failed; sending directly through gateway', exc_info=True)
@@ -519,22 +549,29 @@ class Outbox:
                                    outcome=PostOutcome.REJECTED if error_class == ErrorClass.REJECTED
                                    else PostOutcome.UNKNOWN)
         if replace_rejected:
-            try:
-                row = await self.db.replace_rejected_body(row['id'], body)
-            except Exception:
-                logger.warning('outbound rejected body replacement failed; delivery remains unknown', exc_info=True)
+            refused = row
+            row = await self._commit_rejected_update(
+                lambda: self.db.replace_rejected_body(refused['id'], body),
+                failure_log='outbound rejected body replacement failed; delivery remains unknown')
+            if row is None:
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery')
         # A replay may try a definitive rejection again. A sent or uncertain row still deduplicates.
         if retry_rejected and row['state'] == 'failed' and row.get('error_class') == ErrorClass.REJECTED:
-            try:
+            refused = row
+
+            async def retry_refused():
                 # A different body becomes pending in the same update that starts a new deadline. An unchanged
                 # body goes through reopen, which refreshes that deadline itself.
-                if row.get('body') != body:
-                    row = await self.db.replace_rejected_body(row['id'], body)
-                if row['state'] == 'failed' and row.get('error_class') == ErrorClass.REJECTED:
-                    row = await self.db.reopen_rejected(row['id'])
-            except Exception:
-                logger.warning('outbound rejected reopen failed; delivery remains unknown', exc_info=True)
+                current = refused
+                if current.get('body') != body:
+                    current = await self.db.replace_rejected_body(current['id'], body)
+                if current['state'] == 'failed' and current.get('error_class') == ErrorClass.REJECTED:
+                    current = await self.db.reopen_rejected(current['id'])
+                return current
+
+            row = await self._commit_rejected_update(
+                retry_refused, failure_log='outbound rejected reopen failed; delivery remains unknown')
+            if row is None:
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery')
         if row['state'] in {'sent', 'failed', 'uncertain'}:
             return self._receipt(row)

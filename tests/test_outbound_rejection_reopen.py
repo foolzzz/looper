@@ -8,20 +8,30 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import datetime, timedelta, timezone
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+
+import pytest
 
 from tests.db_support import run_db
 
 DOC = Path(__file__).resolve().parents[1] / "docs" / "architecture" / "outbound-rejection-reopen.md"
 _TEST_ID = re.compile(r"^`(?P<name>test_[a-z0-9_]+)`$")
 _OWNED = {(state, stop) for state in ("15", "16", "17") for stop in ("G", "C", "K")}
+_SCHEMA = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def _cells(text: str) -> dict[tuple[str, str], str]:
-    found = {}
+def _declarations(text: str) -> list[tuple[str, str, str]]:
+    """Every cells-table row, including ones outside this stage and repeated keys.
+
+    The header and the rule row are not declarations. Filtering those out before this list
+    used to hide an extra state and a duplicated cell.
+    """
+    rows = []
     for line in text.splitlines():
         if not line.startswith("| "):
             continue
@@ -29,16 +39,22 @@ def _cells(text: str) -> dict[tuple[str, str], str]:
         if len(parts) != 3:
             continue
         state, stop, evidence = parts
-        if (state, stop) not in _OWNED:
+        if stop not in {"G", "C", "K"} or not state.isdigit():
             continue
-        found[state, stop] = evidence
-    return found
+        rows.append((state, stop, evidence))
+    return rows
 
 
 def test_stop_table_names_a_collected_test_or_a_known_limit():
     """Every owned cell names a test this file collects, or a kill has a written limit."""
     text = DOC.read_text(encoding="utf-8")
-    found = _cells(text)
+    rows = _declarations(text)
+    keys = [(state, stop) for state, stop, _evidence in rows]
+    duplicates = sorted({key for key in keys if keys.count(key) > 1})
+    assert not duplicates, duplicates
+    outside = sorted(key for key in keys if key not in _OWNED)
+    assert not outside, outside
+    found = {(state, stop): evidence for state, stop, evidence in rows}
     assert set(found) == _OWNED
     assert "see #2199" in text and "see #2200" in text
     required = []
@@ -80,12 +96,24 @@ def _box(transport, outbound, clock):
 
 
 class _Transport:
+    """Records the chat, the message body and the idempotency key of each platform call."""
+
     def __init__(self):
         self.calls = []
 
     async def send(self, **kwargs):
-        self.calls.append(kwargs.get("text"))
+        body = {key: value for key, value in kwargs.items()
+                if key not in {"idempotency_key", "return_id", "chat_id", "user_id"}}
+        self.calls.append({
+            "chat": kwargs.get("chat_id", kwargs.get("user_id")),
+            "body": body,
+            "idempotency_key": kwargs.get("idempotency_key"),
+        })
         return "om_card"
+
+
+def _expected(body, *, chat="chat", key="card-key"):
+    return {"chat": chat, "body": body, "idempotency_key": key}
 
 
 async def _refuse(pool, db, *, key, body, created_at):
@@ -124,46 +152,83 @@ def _pause_after(monkeypatch, module, name):
     return entered, release
 
 
-def _stop_gap(monkeypatch, *, same_body, graceful):
-    from looper.db import channel_outbox as db
+async def _start_idle(box):
+    """Start the scanner and wait until it is blocked on its wake, with no worker in flight."""
+    idle = asyncio.Event()
+    wake = box._wake
+    original = wake.wait
 
-    outbound, clock = _clock()
+    async def wait():
+        idle.set()
+        return await original()
+
+    wake.wait = wait
+    await box.start()
+    async with asyncio.timeout(2):
+        await idle.wait()
+    assert box._task is not None and not box._task.done()
+    assert not box._workers
+
+
+async def _until_delivered(db, row_id, transport, body, *, key="card-key", chat="chat"):
+    async with asyncio.timeout(5):
+        while not transport.calls or (await db.get(row_id))["state"] != "sent":
+            await asyncio.sleep(0.02)
+    assert transport.calls == [_expected(body, chat=chat, key=key)]
+    assert (await db.get(row_id))["state"] == "sent"
+
+
+def _bodies(*, same_body):
+    from looper.agents.channels import outbound
+
     old = datetime.now(timezone.utc) - timedelta(seconds=outbound.DELIVERY_DEADLINE + 30)
     body = {"text": "card"}
     sent_body = body if same_body else {"text": "new"}
     pause_on = "reopen_rejected" if same_body else "replace_rejected_body"
+    return old, body, sent_body, pause_on
+
+
+async def _assert_committed(db, row_id, sent_body, old):
+    current = await db.get(row_id)
+    assert current["state"] == "pending" and current["created_at"] > old
+    assert current["attempts"] == 0 and current["terminal_at"] is None
+    assert current["first_possible_at"] is None
+    assert current["body"] == sent_body and current["idempotency_key"] == "card-key"
+
+
+def _graceful_stop(monkeypatch, *, same_body):
+    """Stop a running scanner after the update commits. The next start sends once, with no second send."""
+    from looper.db import channel_outbox as db
+
+    outbound, clock = _clock()
+    old, body, sent_body, pause_on = _bodies(same_body=same_body)
 
     async def check(pool):
         row_id = await _refuse(pool, db, key="card-key", body=body, created_at=old)
-        entered, release = _pause_after(monkeypatch, db, pause_on)
         transport = _Transport()
         box = _box(transport, outbound, clock)
+        await _start_idle(box)
+        entered, release = _pause_after(monkeypatch, db, pause_on)
         restarted = None
         task = asyncio.create_task(box.send(
             "send", "chat", sent_body, None, "card-key", "answer", retry_rejected=True))
         try:
             await _until_entered(task, entered)
-            current = await db.get(row_id)
-            assert current["state"] == "pending" and current["created_at"] > old
-            assert current["attempts"] == 0 and current["terminal_at"] is None
-            assert current["first_possible_at"] is None
-            assert current["body"] == sent_body and current["idempotency_key"] == "card-key"
+            await _assert_committed(db, row_id, sent_body, old)
             assert transport.calls == []
-            if graceful:
-                await box.stop()
+            assert box._task is not None and not box._task.done()
+            await box.stop()
+            assert box._task is None
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+            assert task.cancelled()
             assert transport.calls == []
             assert (await db.get(row_id))["state"] == "pending"
-            follow = _box(transport, outbound, clock) if graceful else box
-            if graceful:
-                restarted = follow
-            receipt = await asyncio.wait_for(follow.send(
-                "send", "chat", sent_body, None, "card-key", "answer"), 5)
-            assert receipt.success and receipt.external_ids == ("om_card",)
-            assert transport.calls == [sent_body["text"]]
-            assert (await db.get(row_id))["state"] == "sent"
+            release.set()
+            restarted = _box(transport, outbound, clock)
+            await restarted.start()
+            await _until_delivered(db, row_id, transport, sent_body)
         finally:
             release.set()
             task.cancel()
@@ -176,20 +241,63 @@ def _stop_gap(monkeypatch, *, same_body, graceful):
     run_db(check, monkeypatch, timeout=8)
 
 
+def _cancel_idle(monkeypatch, *, same_body):
+    """Cancel the caller after the commit. The scanner that was already idle delivers once."""
+    from looper.db import channel_outbox as db
+
+    outbound, clock = _clock()
+    old, body, sent_body, pause_on = _bodies(same_body=same_body)
+
+    async def check(pool):
+        row_id = await _refuse(pool, db, key="card-key", body=body, created_at=old)
+        transport = _Transport()
+        box = _box(transport, outbound, clock)
+        await _start_idle(box)
+        entered, release = _pause_after(monkeypatch, db, pause_on)
+        task = asyncio.create_task(box.send(
+            "send", "chat", sent_body, None, "card-key", "answer", retry_rejected=True))
+        try:
+            await _until_entered(task, entered)
+            await _assert_committed(db, row_id, sent_body, old)
+            assert transport.calls == []
+            assert box._task is not None and not box._task.done()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            assert task.cancelled()
+            assert transport.calls == []
+            assert (await db.get(row_id))["state"] == "pending"
+            release.set()
+            await _until_delivered(db, row_id, transport, sent_body)
+        finally:
+            release.set()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            await box.stop()
+
+    run_db(check, monkeypatch, timeout=8)
+
+
 def test_reopen_graceful_stop_sends_the_refused_body_once(monkeypatch):
-    _stop_gap(monkeypatch, same_body=True, graceful=True)
+    _graceful_stop(monkeypatch, same_body=True)
 
 
 def test_reopen_cancel_sends_the_refused_body_once(monkeypatch):
-    _stop_gap(monkeypatch, same_body=True, graceful=False)
+    _cancel_idle(monkeypatch, same_body=True)
 
 
 def test_replace_graceful_stop_sends_the_new_body_once(monkeypatch):
-    _stop_gap(monkeypatch, same_body=False, graceful=True)
+    _graceful_stop(monkeypatch, same_body=False)
 
 
 def test_replace_cancel_sends_the_new_body_once(monkeypatch):
-    _stop_gap(monkeypatch, same_body=False, graceful=False)
+    _cancel_idle(monkeypatch, same_body=False)
+
+
+@pytest.mark.parametrize("form", ["reopen", "replace"])
+def test_cancel_wakes_an_already_idle_outbox(monkeypatch, form):
+    _cancel_idle(monkeypatch, same_body=form == "reopen")
 
 
 def test_reopening_an_expired_rejection_sends_once_on_the_same_key(monkeypatch):
@@ -205,7 +313,7 @@ def test_reopening_an_expired_rejection_sends_once_on_the_same_key(monkeypatch):
             receipt = await asyncio.wait_for(box.send(
                 "send", "chat", {"text": "card"}, None, "card-key", "answer", retry_rejected=True), 5)
             assert receipt.success and receipt.external_ids == ("om_card",)
-            assert transport.calls == ["card"]
+            assert transport.calls == [_expected({"text": "card"})]
             current = await db.get(row_id)
             assert current["state"] == "sent" and current["idempotency_key"] == "card-key"
             assert current["created_at"] > old and current["attempts"] == 1
@@ -228,7 +336,7 @@ def test_replacing_an_expired_rejected_body_refreshes_the_deadline(monkeypatch):
             receipt = await asyncio.wait_for(box.send(
                 "send", "chat", {"text": "new"}, None, "card-key", "answer", retry_rejected=True), 5)
             assert receipt.success and receipt.external_ids == ("om_card",)
-            assert transport.calls == ["new"]
+            assert transport.calls == [_expected({"text": "new"})]
             current = await db.get(row_id)
             assert current["state"] == "sent" and current["body"] == {"text": "new"}
             assert current["created_at"] > old and current["attempts"] == 1
@@ -267,6 +375,52 @@ def test_reopen_failure_does_not_send(monkeypatch):
     run_db(check, monkeypatch, timeout=8)
 
 
+class _ReadbackFails:
+    """The insert reaches PostgreSQL. The following read of that row raises."""
+
+    def __init__(self, pool):
+        self._pool = pool
+
+    def __getattr__(self, name):
+        return getattr(self._pool, name)
+
+    async def fetchrow(self, query, *args, **kwargs):
+        if isinstance(query, str) and "idempotency_key=$2" in query:
+            raise ConnectionError("readback failed")
+        return await self._pool.fetchrow(query, *args, **kwargs)
+
+
+def test_retry_readback_failure_keeps_sent_row_deduplicated(monkeypatch):
+    """A sent row whose readback raises is not sent again through the direct gateway."""
+    from looper.db import channel_outbox as db
+    from looper.db import connection
+
+    async def check(pool):
+        outbound, clock = _clock()
+        row = await db.insert_or_get(dict(
+            channel_id="stage1", idempotency_key="sent-key", kind="send", chat="chat",
+            body={"text": "sent"}, source="answer"))
+        await db.mark_sent(row["id"], "om_sent")
+        monkeypatch.setattr(connection, "_pool", _ReadbackFails(pool))
+        transport = _Transport()
+        box = _box(transport, outbound, clock)
+        try:
+            receipt = await asyncio.wait_for(box.send(
+                "send", "chat", {"text": "sent"}, None, "sent-key", "answer", retry_rejected=True), 5)
+            assert not receipt.success and receipt.result == outbound.PostOutcome.UNKNOWN
+            assert receipt.error == "cannot verify rejected delivery"
+            assert transport.calls == []
+            assert box.gateway.counters.db_fallbacks == 0
+        finally:
+            monkeypatch.setattr(connection, "_pool", pool)
+            await box.stop()
+        kept = await db.get(row["id"])
+        assert kept["state"] == "sent" and kept["external_id"] == "om_sent"
+        assert kept["body"] == {"text": "sent"}
+
+    run_db(check, monkeypatch, timeout=8)
+
+
 def _pause_terminal(monkeypatch, module, state):
     original = module.insert_or_get
     entered, release = asyncio.Event(), asyncio.Event()
@@ -293,22 +447,28 @@ def test_sent_row_graceful_stop_does_not_send_again(monkeypatch):
             body={"text": "sent"}, source="answer"))
         await db.mark_sent(row["id"], "om_sent")
         await pool.execute("UPDATE channel_outbox SET created_at=$1 WHERE id=$2", old, row["id"])
-        entered, release = _pause_terminal(monkeypatch, db, "sent")
         transport = _Transport()
         box = _box(transport, outbound, clock)
+        await _start_idle(box)
+        entered, release = _pause_terminal(monkeypatch, db, "sent")
         restarted = None
         task = asyncio.create_task(box.send(
             "send", "chat", {"text": "sent"}, None, "sent-key", "answer", retry_rejected=True))
         try:
             await _until_entered(task, entered)
+            assert box._task is not None and not box._task.done()
             await box.stop()
+            assert box._task is None
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+            release.set()
             assert transport.calls == []
             kept = await db.get(row["id"])
             assert kept["state"] == "sent" and kept["created_at"] == old and kept["external_id"] == "om_sent"
             restarted = _box(transport, outbound, clock)
+            await _start_idle(restarted)
+            assert transport.calls == []
             receipt = await asyncio.wait_for(restarted.send(
                 "send", "chat", {"text": "sent"}, None, "sent-key", "answer", retry_rejected=True), 5)
             assert receipt.success and receipt.external_ids == ("om_sent",)
@@ -337,16 +497,19 @@ def test_uncertain_row_cancel_does_not_send_again(monkeypatch):
             body={"text": "maybe"}, source="answer"))
         await db.mark_uncertain(row["id"], "lost")
         await pool.execute("UPDATE channel_outbox SET created_at=$1 WHERE id=$2", old, row["id"])
-        entered, release = _pause_terminal(monkeypatch, db, "uncertain")
         transport = _Transport()
         box = _box(transport, outbound, clock)
+        await _start_idle(box)
+        entered, release = _pause_terminal(monkeypatch, db, "uncertain")
         task = asyncio.create_task(box.send(
             "send", "chat", {"text": "maybe"}, None, "unsure-key", "answer", retry_rejected=True))
         try:
             await _until_entered(task, entered)
+            assert box._task is not None and not box._task.done()
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+            assert task.cancelled()
             assert transport.calls == []
             kept = await db.get(row["id"])
             assert kept["state"] == "uncertain" and kept["created_at"] == old
@@ -396,3 +559,127 @@ def test_terminal_rows_keep_their_body_and_deadline(monkeypatch):
             assert kept["state"] != "pending"
 
     run_db(check, monkeypatch, timeout=8)
+
+
+_EXIT_CHILD = """\
+import asyncio
+import json
+import os
+import sys
+
+import asyncpg
+
+from looper.agents.channels import outbound
+from looper.db import channel_outbox, connection
+
+
+async def main() -> None:
+    schema, marker = sys.argv[1], sys.argv[2]
+    pool = await asyncpg.create_pool(
+        os.environ["LOOPER_TEST_DATABASE_URL"], min_size=1, max_size=2,
+        server_settings={"search_path": schema})
+    connection._pool = pool
+    seen = {}
+    for key in ("exit-sent", "exit-unsure", "exit-other"):
+        row = await channel_outbox.insert_or_get(dict(
+            channel_id="stage1", idempotency_key=key, kind="send", chat="chat",
+            body={"text": key}, source="answer"))
+        seen[key] = row["state"]
+    with open(marker, "w", encoding="utf-8") as handle:
+        json.dump({"states": seen}, handle)
+        handle.flush()
+    box = outbound.Outbox(
+        "stage1", _Quiet(), outbound.Gateway("stage1"), protocol=outbound.OutboundProtocol.TELEGRAM)
+    await box.start()
+    await box.send(
+        "send", "chat", {"text": "exit-sent"}, None, "exit-sent", "answer", retry_rejected=True)
+    await asyncio.Event().wait()
+
+
+class _Quiet:
+    async def send(self, **_kwargs):
+        raise AssertionError("terminal row reached the platform")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+"""
+
+
+def test_terminal_rows_survive_process_exit(monkeypatch, tmp_path):
+    """17 K is a killed process, not a known limit.
+
+    The terminal rows are committed first. A child reads them and is killed. A new scanner
+    started afterwards does not call the platform, and the rows stay as they were.
+    """
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        outbound, clock = _clock()
+        old = datetime.now(timezone.utc) - timedelta(hours=1)
+        made = {}
+        for key, body, marker in (
+            ("exit-sent", {"text": "sent"}, "sent"),
+            ("exit-unsure", {"text": "maybe"}, "uncertain"),
+            ("exit-other", {"text": "other"}, "unknown"),
+        ):
+            row = await db.insert_or_get(dict(
+                channel_id="stage1", idempotency_key=key, kind="send", chat="chat", body=body, source="answer"))
+            if marker == "sent":
+                await db.mark_sent(row["id"], "om_sent")
+            elif marker == "uncertain":
+                await db.mark_uncertain(row["id"], "lost")
+            else:
+                await db.mark_failed(row["id"], "unknown", "lost")
+            await pool.execute("UPDATE channel_outbox SET created_at=$1, attempts=3 WHERE id=$2", old, row["id"])
+            made[key] = row["id"]
+        schema = await pool.fetchval("SELECT current_schema()")
+        assert _SCHEMA.fullmatch(schema), schema
+        script = tmp_path / "exit_child.py"
+        marker = tmp_path / "seen.json"
+        script.write_text(_EXIT_CHILD, encoding="utf-8")
+        root = DOC.parents[2]
+        err_handle = (tmp_path / "child.err").open("w", encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, str(script), schema, str(marker)],
+            cwd=root, stdout=subprocess.DEVNULL, stderr=err_handle)
+        transport = _Transport()
+        box = None
+        try:
+            async with asyncio.timeout(20):
+                while not marker.exists():
+                    if proc.poll() is not None:
+                        raise AssertionError(f"child exited {proc.returncode} before the committed read")
+                    await asyncio.sleep(0.05)
+            seen = json.loads(marker.read_text(encoding="utf-8"))
+            assert seen["states"] == {
+                "exit-sent": "sent", "exit-unsure": "uncertain", "exit-other": "failed"}
+            if proc.poll() is not None:
+                raise AssertionError(f"child exited {proc.returncode} after the committed read")
+            proc.kill()
+            proc.wait(timeout=5)
+            box = _box(transport, outbound, clock)
+            await _start_idle(box)
+            assert transport.calls == []
+            for key, row_id in made.items():
+                kept = await db.get(row_id)
+                assert kept["created_at"] == old and kept["attempts"] == 3
+                assert kept["state"] != "pending"
+                assert kept["body"]["text"] != "replacement"
+                receipt = await asyncio.wait_for(box.send(
+                    "send", "chat", {"text": "replacement"}, None, key, "answer", retry_rejected=True), 5)
+                assert transport.calls == []
+                if key == "exit-sent":
+                    assert receipt.success and receipt.external_ids == ("om_sent",)
+                else:
+                    assert not receipt.success and receipt.result == outbound.PostOutcome.UNKNOWN
+                assert (await db.get(row_id))["created_at"] == old
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            err_handle.close()
+            if box is not None:
+                await box.stop()
+
+    run_db(check, monkeypatch, timeout=30)
