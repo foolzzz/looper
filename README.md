@@ -352,11 +352,11 @@ stay. The upgrader is one conversion after the verified backup. It does not
 replay a historical migration chain.
 
 Old configuration files are imported on v2.13.165, that installation and
-database are upgraded, and this release exports `looper-config/v4`. A
-disposable v2.13.165 installation can do the import. v2.13.165 may export v3;
-exporting again there does not produce v4. This release rejects any other
-format, and it rejects a retired layer `model` or `effort` and a retired
-provider `protocols`, `base_url` or `models`, before it writes. A task
+database are upgraded, and this release exports `looper-config/v5`. A
+disposable v2.13.165 installation can do the import. This release accepts v4
+and v5 and rejects other formats and retired fields before writing. The retired
+fields are layer `model` and `effort`, and provider `protocols`, `base_url`
+and `models`. A task
 comparison accepts `looper-prompt-eval/v2` and `looper-prompt-eval/v3` (a new
 run writes v3); a dialog comparison accepts only `looper-manager-dialogs/v2`.
 
