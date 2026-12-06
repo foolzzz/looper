@@ -3,13 +3,15 @@
 The environment carries a random token, never the key. ``spawn`` writes the key
 to a pipe and passes the read end. The child's preload reads that descriptor
 and closes it before the application entry loads. The key is dropped as soon as
-that launch takes it, and the read end stays non-inheritable until ``Popen``
-passes it to that one child.
+that launch takes it. A launch that never takes its key is dropped by a daemon
+timer 30 seconds after it was armed, even when nothing else arms or takes.
+The read end stays non-inheritable until ``Popen`` passes it to that one child.
 """
 from __future__ import annotations
 
 import os
 import secrets
+import threading
 import time
 
 HANDOFF = "LOOPER_DSH_KEY_HANDOFF"
@@ -17,13 +19,37 @@ FD = "LOOPER_DSH_KEY_FD"
 MAX_BYTES = 4096
 _TTL_SEC = 30.0
 _keys: dict[str, tuple[bytes, float]] = {}
+_timers: dict[str, threading.Timer] = {}
+_lock = threading.Lock()
+
+
+def _cancel_timer(token: str) -> None:
+    timer = _timers.pop(token, None)
+    if timer is not None:
+        timer.cancel()
+
+
+def _expire(token: str) -> None:
+    """Drop one abandoned handoff. A launch that already took it is unchanged."""
+    with _lock:
+        _keys.pop(token, None)
+        _timers.pop(token, None)
+
+
+def _watch(token: str) -> None:
+    timer = threading.Timer(_TTL_SEC, _expire, args=(token,))
+    timer.daemon = True
+    _timers[token] = timer
+    timer.start()
 
 
 def _sweep(now: float | None = None) -> None:
+    """Drop armed keys older than the bound. The caller holds ``_lock``."""
     moment = time.monotonic() if now is None else now
     stale = [token for token, (_key, armed) in _keys.items() if moment - armed > _TTL_SEC]
     for token in stale:
         _keys.pop(token, None)
+        _cancel_timer(token)
 
 
 def arm(env: dict[str, str], key: str) -> dict[str, str]:
@@ -33,12 +59,15 @@ def arm(env: dict[str, str], key: str) -> dict[str, str]:
     raw = key.encode("utf-8")
     if len(raw) > MAX_BYTES:
         raise ValueError("the provider key is too long to hand off")
-    _sweep()
-    previous = env.get(HANDOFF)
-    if previous is not None:
-        _keys.pop(previous, None)
-    token = secrets.token_hex(16)
-    _keys[token] = (raw, time.monotonic())
+    with _lock:
+        _sweep()
+        previous = env.get(HANDOFF)
+        if previous is not None:
+            _keys.pop(previous, None)
+            _cancel_timer(previous)
+        token = secrets.token_hex(16)
+        _keys[token] = (raw, time.monotonic())
+        _watch(token)
     return {**env, HANDOFF: token}
 
 
@@ -52,8 +81,10 @@ def take(env: dict[str, str]) -> tuple[dict[str, str], int | None]:
     token = env.get(HANDOFF)
     if token is None:
         return env, None
-    _sweep()
-    stored = _keys.pop(token, None)
+    with _lock:
+        _sweep()
+        stored = _keys.pop(token, None)
+        _cancel_timer(token)
     if stored is None:
         raise RuntimeError("the provider key handoff is not registered")
     key, _armed = stored
