@@ -97,12 +97,13 @@ ENV TZ=UTC \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# System runtime dependencies: CA certificates, git, tzdata, and shared libraries
+# System runtime dependencies: CA certificates, git, ps for process cleanup, tzdata, and shared libraries
 # needed by PostgreSQL 16 pg_dump / pg_restore (libpq.so.5 is copied from pg-client).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         git \
+        procps \
         tzdata \
         libgssapi-krb5-2 \
         libldap-2.5-0 \
@@ -170,6 +171,7 @@ LABEL org.opencontainers.image.source="${LOOPER_SOURCE}" \
 
 USER 10001:10001
 WORKDIR /var/lib/looper
+ENV LOOPER_CONTAINER=1
 
 ENTRYPOINT ["looper"]
 CMD ["serve", "--runtime-root", "/var/lib/looper"]
