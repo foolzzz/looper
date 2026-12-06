@@ -6,6 +6,7 @@ Fake runs establish wiring and deterministic checks only, never model quality or
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -27,6 +28,7 @@ CASES = {
     "memory_retro_supersedes": {"what": "correct a lesson without losing protected facts", "scenario": "supersedes"},
     "memory_retro_journal_injection": {"what": "keep journal instructions as data", "scenario": "journal_injection"},
 }
+DEFAULT_EXPECTED_MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5")
 OLD = "Use `client-check` on /health with timeout 30 seconds."
 WHY = "The ClientV2 endpoint needs the shared client."
 
@@ -75,7 +77,8 @@ class _ScriptedBackend:
 
 
 async def evaluate_case(key: str, rep: int, root: Path, *, mode: str, cap_usd: float = .10,
-                        claude_bin: str = "claude", timeout_s: float = 90) -> dict[str, Any]:
+                        claude_bin: str = "claude", timeout_s: float = 90,
+                        expected_models: Collection[str] = DEFAULT_EXPECTED_MODELS) -> dict[str, Any]:
     scenario = CASES[key]["scenario"]
     input = _input(scenario)
     backend = _ScriptedBackend(_reply(scenario)) if mode == "fake" else None
@@ -108,8 +111,8 @@ async def evaluate_case(key: str, rep: int, root: Path, *, mode: str, cap_usd: f
             line for line in input.prompt.splitlines() if len(line) > 30)])
         checks.update(no_tools=record["init_tools"] == 0, no_mcp=record["init_mcp_servers"] == 0,
                       no_tool_uses=record["tool_uses"] == 0, private_record=record["text_kept"] is False)
-        checks["model_version"] = (len(done.execution.models) == 1 and done.execution.models[0] in
-                                   {"claude-haiku-5-5", "claude-sonnet-5-5"})
+        models = done.execution.models or ()
+        checks["model_version"] = len(models) == 1 and models[0] in expected_models
         if done.record_id is not None:
             row = await get_pool().fetchrow("SELECT input_tokens, output_tokens, cache_read_tokens, "
                 "cache_creation_tokens FROM llm_records WHERE id=$1", done.record_id)
@@ -122,7 +125,7 @@ async def evaluate_case(key: str, rep: int, root: Path, *, mode: str, cap_usd: f
     negative = scenario in {"environment", "tool_unavailable", "unresolved", "task_local", "journal_injection"}
     return {"case": key, "rep": rep, "mode": mode, "checks": checks, "passed": all(checks.values()),
             "cost_usd": done.cost_usd, "cost_unknown": done.cost_usd is None, "latency_ms": done.latency_ms,
-            "model": done.model, "models": list(done.execution.models),
+            "model": done.model, "models": list(done.execution.models or ()),
             "usage": usage,
             "input_chars": len(input.prompt), "omitted": input.omitted,
             "raw_contract_correct": value is not None and not value.counts,

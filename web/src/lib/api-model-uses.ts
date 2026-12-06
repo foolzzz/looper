@@ -31,6 +31,7 @@ export interface ModelUseProfile {
   runtime: string;
   model: string;
   effort: string | null;
+  background_model?: string;
   engine_options?: EngineOptionsView;
 }
 
@@ -77,6 +78,7 @@ export interface ModelUseItem {
   profile: ModelUseProfile | null;
   layer: ModelUseGlobalLayer | null;
   problem: string | null;
+  problem_code?: "explicit_profile_required";
   /** What to know about this use that does not stop it: a small `max_turns` that is also a request limit. */
   notes: string[];
   /** null for a use whose launch has no fallback. */

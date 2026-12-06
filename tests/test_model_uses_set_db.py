@@ -192,12 +192,15 @@ def test_outbound_check_needs_the_operator_and_the_other_uses_do_not(monkeypatch
 def test_clear_leaves_a_use_without_a_default_unconfigured(monkeypatch) -> None:
     async def check(pool) -> None:
         before = {row["id"]: row for row in (await list_uses())["uses"]}["memory_retro"]
-        assert before["no_default"] is True and "explicit profile" in before["problem"]
+        assert before["problem_code"] == "explicit_profile_required" and before["profile"] is None
         set_body = await _call("model_uses.set", {"use_id": "memory_retro", "profile_id": _SONNET})
         assert set_body["use"]["problem"] is None and set_body["use"]["layer"] == "role"
+        assert "problem_code" not in set_body["use"]
+        assert set_body["use"]["profile"]["profile_id"] == _SONNET
         cleared = await _call("model_uses.clear", {"use_id": "memory_retro"})
         assert cleared["use"]["layer"] == "builtin"
-        assert "explicit profile" in cleared["use"]["problem"]
+        assert cleared["use"]["problem_code"] == "explicit_profile_required"
+        assert cleared["use"]["profile"] is None
         assert await _role_rows(pool) == []
 
     run_db(check, monkeypatch)
@@ -289,7 +292,7 @@ def test_a_shared_default_that_every_use_can_run_is_saved(monkeypatch) -> None:
 
 
 def test_with_no_setting_every_use_resolves_as_it_did_before(monkeypatch) -> None:
-    """Section 3.4 test four: this change adds writes only, so a database nothing wrote to resolves as before."""
+    """Reading and a set/clear round trip preserve the default settings layers."""
     async def check(pool) -> None:
         assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers") == 0
         body = await list_uses()
@@ -297,7 +300,11 @@ def test_with_no_setting_every_use_resolves_as_it_did_before(monkeypatch) -> Non
             row = next(item for item in body["uses"] if item["id"] == use.id)
             settings = await load_agent_settings(use.role, manager_session=False, manager_id="manager", wait=False)
             assert row["layer"] == "builtin"
-            assert (row["profile"]["name"], row["profile"]["model"]) == (settings.profile.name, settings.profile.model)
+            if use.no_default:
+                assert row["profile"] is None
+                assert settings.profile_error is not None
+            else:
+                assert (row["profile"]["name"], row["profile"]["model"]) == (settings.profile.name, settings.profile.model)
         # A set followed by a clear leaves the layers as they were.
         for use_id in ("worker", "explorer", "task_manager", "processor.extraction"):
             await _call("model_uses.set", {"use_id": use_id, "profile_id": _SONNET, "acknowledge_invalidation": True})

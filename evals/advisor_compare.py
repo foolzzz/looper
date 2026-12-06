@@ -100,10 +100,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--abstract-tokens", type=int, default=Sizes.abstract_in)
     run.add_argument("--advisor-model", default=Sizes.advisor_model, help="a model of the built-in price table")
     run.add_argument("--judge-model", default=Sizes.judge_model, help="a model of the built-in price table")
+    run.add_argument("--worker-model", default=Sizes.worker_model, help="a model of the built-in price table")
     run.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     result = estimate(args.problems, args.reps, Sizes(raw_in=args.raw_tokens, abstract_in=args.abstract_tokens,
-                                                      advisor_model=args.advisor_model, judge_model=args.judge_model))
+                                                      advisor_model=args.advisor_model, judge_model=args.judge_model,
+                                                      worker_model=args.worker_model))
     print(json.dumps(result, indent=1) if args.json else _table(result))
     return 0
 

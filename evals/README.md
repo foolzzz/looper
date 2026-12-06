@@ -1608,13 +1608,22 @@ verdicts and does not attribute a difference to the runtime.
 # Wiring only, no spend:
 uv run --extra test python -m evals.advisor_acceptance --pg-url postgresql://postgres:<password>@127.0.0.1:<port>/postgres \
   --claude ~/.local/bin/claude --dsh-agent evals/agents/dsh-deepseek.example.json --dsh-plumbing
-# What the DSH consult costs at the built-in prices (nothing runs); subtract the Worker's retry, which every group pays:
+# What the DSH consult costs at the built-in prices (nothing runs); --worker-model can also change retry pricing:
 uv run python -m evals.advisor_compare estimate --problems 1 --reps 1 --advisor-model deepseek-flash --judge-model deepseek-flash
 # The real-model run (a paid DeepSeek advisor and judge, and Claude for every other role):
 LOOPER_EVAL_API_KEY=... uv run --extra test python -m evals.advisor_acceptance --pg-url postgresql://postgres:<password>@127.0.0.1:<port>/postgres \
   --claude ~/.local/bin/claude --dsh-agent evals/agents/dsh-deepseek.example.json --cases diagnose \
   --total-cap-usd 3 --max-run-usd 1
 ```
+
+## Memory retrospective cases (`evals.processor`)
+
+For real `memory_retro_*` cases, select the role's model with `--profile` or
+`--register-agent` in the disposable eval database. If that runtime reports a
+model ID outside the default comparison set (`claude-haiku-5-5`, `claude-sonnet-5-5`),
+supply `--retro-expected-model MODEL` for each allowed reported ID. This replaces
+the default set. Each run must report exactly one of the expected models.
+The real cases require a total budget. Fake cases use the synthetic backend.
 
 ## Lark group chats (`evals/lark_group.py`)
 

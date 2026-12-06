@@ -185,6 +185,8 @@ function sampleList(): ModelUsesListResult {
         group: "memory",
         requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
         no_default: true,
+        profile: null,
+        problem_code: "explicit_profile_required",
         layer: "builtin",
         problem: "memory_retro requires an explicit profile in Settings → Roles",
       }),
@@ -633,8 +635,10 @@ describe("Settings → 模型使用", () => {
     expect(warning).not.toBeNull();
     expect(warning.textContent).toContain("未配置，不会运行");
     expect(warning.textContent).toContain("memory_retro requires an explicit profile");
+    expect(retro.textContent).toContain("当前无生效 Profile");
 
-    // Now test configured memory_retro on role layer with no problem
+    // A configured profile reads back its catalog's background channel.
+    const { profile } = makeUse({ id: "memory_retro", role: "memory_retro", group: "memory" });
     act(() => root!.unmount());
     root = null;
     host?.remove();
@@ -648,6 +652,7 @@ describe("Settings → 模型使用", () => {
           role: "memory_retro",
           group: "memory",
           no_default: true,
+          profile: { ...profile!, background_model: "synthetic-small-model" },
           layer: "role",
           problem: null,
         }),
@@ -657,6 +662,8 @@ describe("Settings → 模型使用", () => {
     const configuredRow = configured.querySelector('[data-model-use-id="memory_retro"]')!;
     expect(configuredRow.querySelector('[data-unconfigured-warning="true"]')).toBeNull();
     expect(configuredRow.textContent).toContain("静态检查通过");
+    expect(configuredRow.textContent).toContain("后台模型 synthetic-small-model");
+    expect(retro.textContent).not.toContain("后台模型");
   });
 
   it("shows error state and retries fetchModelUses when clicking retry", async () => {

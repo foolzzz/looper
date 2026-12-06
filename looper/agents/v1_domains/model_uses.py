@@ -12,7 +12,7 @@ from ..acp_guards import refuse_client_selection
 from ..model_use_settings import APPLIED, NEEDS_ACKNOWLEDGEMENT, clear_use, operator_only, set_use
 from ..task_manager_runtime import NO_SANDBOX_NOTICE_REASON
 from ..fallback_policy import CROSS_RUNTIME
-from ..model_uses import REGISTRY, Follows, Group, Incompatibility, Requirement, SideEffect, list_uses
+from ..model_uses import REGISTRY, Follows, Group, Incompatibility, Requirement, SideEffect, UseProblem, list_uses
 from .global_settings import PROVIDER_NOTICES
 from .registry import ENGINE_OPTIONS_VIEW
 
@@ -49,6 +49,7 @@ _GLOBAL_LAYER = {"type": ["string", "null"], "enum": [None, Layer.BUILTIN.value,
 _PROFILE = _object({
     "profile_id": _STR, "name": _STR, "runtime": _STR, "model": _STR, "effort": _NULL_STR,
     "engine_options": ENGINE_OPTIONS_VIEW,
+    "background_model": {**_STR, "description": "The bound catalog model's configured background model, if any."},
 }, ["profile_id", "name", "runtime", "model", "effort"], closed=True)
 _PROFILE_OR_NULL = {**_PROFILE, "type": ["object", "null"]}
 _SETTING_WARNING = _object({
@@ -94,6 +95,11 @@ _USE = _object({
     "profile": _PROFILE_OR_NULL,
     "layer": _GLOBAL_LAYER,
     "problem": _PROBLEM,
+    "problem_code": {
+        "type": "string",
+        "enum": [item.value for item in UseProblem],
+        "description": "explicit_profile_required means this use has no built-in profile and none was selected.",
+    },
     "notes": _array(_STR),
     "fallback": _FALLBACK,
     "compatible_profiles": _array(_COMPATIBLE),
