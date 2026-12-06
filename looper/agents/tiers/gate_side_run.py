@@ -236,6 +236,7 @@ async def ask_gate(
         knowledge,
         role=AgentType.PLANNER,
         access=Access.READ_ONLY,
+        use_id="gate",
         read_dirs=tuple(s.workspace.path for s in plan.steps if s.isolated and s.workspace is not None),
     )
     if launch.read_only_mode is ReadOnly.CHECK:

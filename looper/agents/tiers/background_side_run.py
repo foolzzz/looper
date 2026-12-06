@@ -241,7 +241,10 @@ async def run_turn(
             raise TurnStopped()
         context_block = await token.step("side_run_context", _build_context(agent, session, target))
         side_prompt = f"{context_block}\n\n{text}" if context_block else text
-        launch = Launch(override_settings, EMPTY_LIBRARY, role=AgentType.MANAGER, access=Access.READ_ONLY)
+        launch = Launch(
+            override_settings, EMPTY_LIBRARY, role=AgentType.MANAGER, access=Access.READ_ONLY,
+            use_id="manager.background",
+        )
         if launch.read_only_mode is ReadOnly.CHECK:
             state["override_error"] = Incompatibility.READ_ONLY_NOT_ENFORCED.value
             raise OverrideUnavailable(
