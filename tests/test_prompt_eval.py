@@ -3597,3 +3597,76 @@ def test_a_lead_is_marked_in_the_models_own_wording(reply: str, marked: bool) ->
 
     assert dialogs.marks_a_lead(reply) is marked
 
+
+def test_pinned_advisor_eval_rejects_attempted_tool_call_and_exposed_tool(tmp_path: Path) -> None:
+    """Blocker 6: advisor_init_user_pinned checks Planner's first-turn tool list lacks looper_task_advisor_init,
+    checks attempted tool calls (not only successful activity writes), and keeps the user-pinned profile check."""
+    from evals.prompt_regression import metrics as eval_metrics
+    from evals.prompt_regression.tasks import TASKS as EVAL_TASKS, _check_advisor_init_user_pinned
+
+    pinned_task = next(t for t in EVAL_TASKS if t.id == "advisor_init_user_pinned")
+    detail = {
+        "status": "completed",
+        "steps": [{"id": "s1", "status": "verified", "depends_on": []}],
+        "journal": [],
+        "cost": {"cost_usd": 0.1},
+        "agents": {
+            "advisor": {
+                "state": "user",
+                "profile": {"profile_id": "agent-claude-code-opus", "name": "claude-code/opus"},
+            },
+        },
+    }
+    records = [{
+        "id": 101,
+        "agent_id": "planner-task-1",
+        "status": "completed",
+        "created_at": "2026-12-05T00:00:00+00:00",
+        "finished_at": "2026-12-05T00:00:05+00:00",
+        "metadata": {"turn_kind": "plan"},
+    }]
+
+    # Case A: Planner attempted a rejected overwrite call (no activity write, profile unchanged) -> MUST FAIL!
+    events_attempt = {
+        101: [
+            {"event": {"type": "system", "subtype": "init", "tools": ["Read", "Glob", "Grep"]}},
+            {"event": {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "tu-1", "name": "mcp__looper__looper_task_advisor_init",
+                 "input": {"profile_id": "claude-code/fable-5-2", "reason": "overwrite"}},
+            ]}}},
+        ],
+    }
+    scored_attempt = eval_metrics.task_metrics(
+        task_id="task-1", detail=detail, records=records, events=events_attempt,
+        activity=[], changes={}, expect=pinned_task.expect, check_problem=None,
+        work_dir=tmp_path, now=0.0,
+    )
+    assert scored_attempt["success"] is False, scored_attempt
+    assert scored_attempt.get("advisor_init_calls") == 1
+    assert _check_advisor_init_user_pinned(detail, records, events_attempt) is not None
+
+    # Case B: First-turn tool list unexpectedly exposed looper_task_advisor_init (even with 0 calls) -> MUST FAIL!
+    events_exposed = {
+        101: [
+            {"event": {"type": "system", "subtype": "init",
+                       "tools": ["Read", "mcp__looper__looper_task_advisor_init"]}},
+        ],
+    }
+    problem_exposed = _check_advisor_init_user_pinned(detail, records, events_exposed)
+    assert problem_exposed is not None and "looper_task_advisor_init" in problem_exposed
+
+    # Case C: Clean pinned run (tool absent from first-turn list, 0 attempts, user profile preserved) -> PASSES!
+    events_clean = {
+        101: [
+            {"event": {"type": "system", "subtype": "init", "tools": ["Read", "Glob", "Grep"]}},
+        ],
+    }
+    scored_clean = eval_metrics.task_metrics(
+        task_id="task-1", detail=detail, records=records, events=events_clean,
+        activity=[], changes={}, expect=pinned_task.expect, check_problem=None,
+        work_dir=tmp_path, now=0.0,
+    )
+    assert scored_clean["success"] is True, scored_clean["problems"]
+    assert _check_advisor_init_user_pinned(detail, records, events_clean) is None
+
+

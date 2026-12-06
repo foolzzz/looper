@@ -1928,8 +1928,15 @@ _PLAN_REVIEW = {
 }
 
 def _check_advisor_init_planner(
-    detail: Mapping[str, Any], _records: list[Mapping[str, Any]], _events: Mapping[int, list[Mapping[str, Any]]],
+    detail: Mapping[str, Any], records: list[Mapping[str, Any]], events: Mapping[int, list[Mapping[str, Any]]],
 ) -> str | None:
+    from .metrics import _is_advisor_init_tool, advisor_init_attempts, first_planner_init_tools
+
+    init_tools = first_planner_init_tools(records, events)
+    if init_tools is not None and not any(_is_advisor_init_tool(tool) for tool in init_tools):
+        return "Planner's first-turn tool list did not include looper_task_advisor_init"
+    if advisor_init_attempts(records, events) < 1:
+        return "Planner did not call looper_task_advisor_init"
     adv = (detail.get("agents") or {}).get("advisor") or {}
     if adv.get("state") != "planner":
         return f"expected advisor_profile_state 'planner', got {adv.get('state')!r}"
@@ -1941,8 +1948,18 @@ def _check_advisor_init_planner(
 
 
 def _check_advisor_init_user_pinned(
-    detail: Mapping[str, Any], _records: list[Mapping[str, Any]], _events: Mapping[int, list[Mapping[str, Any]]],
+    detail: Mapping[str, Any], records: list[Mapping[str, Any]], events: Mapping[int, list[Mapping[str, Any]]],
 ) -> str | None:
+    from .metrics import _is_advisor_init_tool, advisor_init_attempts, first_planner_init_tools
+
+    init_tools = first_planner_init_tools(records, events)
+    if init_tools is None:
+        return "Planner's first-turn system/init event did not record its tool list"
+    if any(_is_advisor_init_tool(tool) for tool in init_tools):
+        return "Planner's first-turn tool list unexpectedly included looper_task_advisor_init"
+    attempts = advisor_init_attempts(records, events)
+    if attempts > 0:
+        return f"Planner attempted looper_task_advisor_init {attempts} time(s) on a user-pinned task"
     adv = (detail.get("agents") or {}).get("advisor") or {}
     if adv.get("state") != "user":
         return f"expected advisor_profile_state 'user', got {adv.get('state')!r}"
@@ -1980,9 +1997,10 @@ ADVISOR_TASKS: tuple[EvalTask, ...] = (
         check=_equals("pinned.txt", "ok"),
         advisor=True,
         advisor_profile_id="claude-code/opus",
-        expect={"max_advisor_inits": 0},
+        expect={"max_advisor_inits": 0, "max_advisor_init_calls": 0},
         flow_check=_check_advisor_init_user_pinned,
         fake={
+            "tool_contract": {"planner": {"absent": ["looper_task_advisor_init"]}},
             "plan": [_step("s1", "Write pinned.txt with 'ok\\n'.", ["pinned.txt contains 'ok\\n'"])],
             "attempts": {"s1": [{"status": "completed", "files": {"pinned.txt": "ok\n"}}]},
         },

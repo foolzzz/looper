@@ -159,8 +159,11 @@ def _user_text(line: str) -> str:
 
 
 def _answer(session_id: str, text: str, cost: float, *, writes: dict[str, str] | None = None,
-            request_usage: dict[str, Any] | None = None) -> None:
-    _emit({"type": "system", "subtype": "init", "session_id": session_id, "model": "fake"})
+            request_usage: dict[str, Any] | None = None, tools: list[str] | None = None,
+            emit_init: bool = True) -> None:
+    if emit_init:
+        _emit({"type": "system", "subtype": "init", "session_id": session_id, "model": "fake",
+               **({"tools": tools} if tools is not None else {})})
     for name, content in (writes or {}).items():
         path = os.path.join(os.getcwd(), name)
         _emit({"type": "assistant", "session_id": session_id, "message": {"role": "assistant", "content": [
@@ -404,8 +407,10 @@ def _planner(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
     broken = 0
     calls = script.get("planner_calls") or {}
     rpc = _mcp(args) if calls or (script.get("tool_contract") or {}).get("planner") else None
+    listed_tools: list[str] | None = None
     if rpc is not None:
         _check_tools(script, "planner", rpc)
+        listed_tools = [f"mcp__looper__{tool['name']}" for tool in rpc("tools/list", {})["result"]["tools"]]
     retried: dict[str, int] = {}
     rechecked: dict[str, int] = {}
     while (line := stdin.readline()) is not None:
@@ -421,12 +426,22 @@ def _planner(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
                     message = "[PLAN]" + body
         writes = None
         kind = re.match(r"\[(\w+)\]", message)
-        for name, arguments in calls.get(kind.group(1) if kind else "", []):
-            rpc("tools/call", {"name": name, "arguments": arguments})
+        turn_calls = calls.get(kind.group(1) if kind else "", [])
+        emitted_init = False
+        if turn_calls:
+            _emit({"type": "system", "subtype": "init", "session_id": "fake-planner", "model": "fake",
+                   **({"tools": listed_tools} if listed_tools is not None else {})})
+            emitted_init = True
+            for index, (name, arguments) in enumerate(turn_calls):
+                _emit({"type": "assistant", "session_id": "fake-planner", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": f"toolu_{index}_{name}", "name": f"mcp__looper__{name}",
+                     "input": arguments}]}})
+                rpc("tools/call", {"name": name, "arguments": arguments})
         if message.startswith("[PLAN]") and broken < int(script.get("break_first_plan", 0)):
             broken += 1
             cost += PLANNER_TURN_COST
-            _answer("fake-planner", "Here is the plan: s1 creates the file.", cost)
+            _answer("fake-planner", "Here is the plan: s1 creates the file.", cost,
+                    tools=listed_tools, emit_init=not emitted_init)
             continue
         if message.startswith("[PLAN]"):
             reply = {"steps": script["plan"]}
@@ -457,7 +472,8 @@ def _planner(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
         else:
             reply = {"reviews": [], "progress": PROGRESS}
         cost += PLANNER_TURN_COST
-        _answer("fake-planner", "Done.\n\n" + _fenced(reply), cost, writes=writes)
+        _answer("fake-planner", "Done.\n\n" + _fenced(reply), cost, writes=writes,
+                tools=listed_tools, emit_init=not emitted_init)
 
 
 def _write(work_dir: str, files: dict[str, str]) -> None:

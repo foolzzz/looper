@@ -759,6 +759,50 @@ def vault_metrics(git_log: str, task_id: str) -> dict[str, Any]:
             "vault_paths": sorted(paths)}
 
 
+def _is_advisor_init_tool(name: Any) -> bool:
+    text = str(name or "")
+    return text == "looper_task_advisor_init" or text.endswith("__looper_task_advisor_init")
+
+
+def advisor_init_attempts(
+    records: Iterable[Mapping[str, Any]],
+    events: Mapping[int, list[Mapping[str, Any]]],
+) -> int:
+    """Count every Planner ``looper_task_advisor_init`` tool call attempted (succeeded or rejected)."""
+    count = 0
+    for record in records:
+        if role(record) != "planner":
+            continue
+        for row in events.get(int(record["id"]), ()):
+            event = row.get("event", row)
+            message = event.get("message") if isinstance(event, Mapping) else None
+            if not isinstance(event, Mapping) or event.get("type") != "assistant" or not isinstance(message, Mapping):
+                continue
+            for block in message.get("content") or ():
+                if (isinstance(block, Mapping) and block.get("type") == "tool_use"
+                        and _is_advisor_init_tool(block.get("name"))):
+                    count += 1
+    return count
+
+
+def first_planner_init_tools(
+    records: Iterable[Mapping[str, Any]],
+    events: Mapping[int, list[Mapping[str, Any]]],
+) -> list[str] | None:
+    """The ``tools`` list from the Planner's first turn ``system/init`` event, or None if not recorded."""
+    planner_records = sorted((r for r in records if role(r) == "planner"), key=lambda r: int(r["id"]))
+    if not planner_records:
+        return None
+    first_id = int(planner_records[0]["id"])
+    for row in events.get(first_id, ()):
+        event = row.get("event", row)
+        if isinstance(event, Mapping) and event.get("type") == "system" and event.get("subtype") == "init":
+            tools = event.get("tools")
+            if isinstance(tools, list):
+                return [str(tool) for tool in tools]
+    return None
+
+
 def task_metrics(
     *,
     detail: Mapping[str, Any],
@@ -837,8 +881,12 @@ def task_metrics(
     advisor_inits = sum(
         1 for row in activity if "Planner initialized advisor profile:" in str(row.get("summary") or "")
     )
+    advisor_init_calls = advisor_init_attempts(records, events)
     if advisor_inits or "min_advisor_inits" in expect or "max_advisor_inits" in expect:
         observed["advisor_inits"] = advisor_inits
+    if (advisor_init_calls or "min_advisor_init_calls" in expect or "max_advisor_init_calls" in expect
+            or "min_advisor_inits" in expect or "max_advisor_inits" in expect):
+        observed["advisor_init_calls"] = advisor_init_calls
     violations = contract_violation_counts(records, attempts_view)
     status = str(detail.get("status") or "")
     problems = []
