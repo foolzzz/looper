@@ -26,7 +26,7 @@ Platform-feature use points are optional platform capabilities that users enable
 - **Why `advice_check` belongs with `advisor`:** In `looper/agents/advisor.py`, every advisor consult passes through format validation, code linting, and the `advice_check` judge before an `advisor` round may run; `advice_check` is never invoked outside an `advisor` consult. Grouping `advice_check` in category (b) keeps its configuration lifecycle aligned with `advisor` while preserving a separate use id so a lighter judge profile can be selected independently of the advisor profile.
 - **Task-layer configuration:** Platform-feature use points are configured at the **task layer** and are visible and editable on the **Task** page. Global (`role` / `system`) and `project` layers serve only as fallback defaults when the task has no explicit selection; the UI MUST label which layer supplied the active profile.
 - **Planner initialization and user precedence:** For each task, the task's Planner selects and writes the initial task-layer `advisor` profile during planning initialization. The user may change that selection on the task at any time afterward; a user-set value ALWAYS takes precedence, and the Planner MUST NOT overwrite a user selection. The UI MUST distinguish `planner-initialized` from `user-set` (and from inherited `project` / `role` / `builtin` defaults when unset).
-- **Transitional default behavior:** Until task-layer configuration and Planner initialization are implemented (tracked in Section 10), default behavior stays unchanged: when unset, `advisor` continues to resolve to its current built-in profile (`claude-code/fable-5-2`, effort `high`), and `advice_check` resolves to `claude-code/sonnet-5-5`.
+- **Transitional default behavior:** Until task-layer configuration and Planner initialization are implemented (tracked in Section 11), default behavior stays unchanged: when unset, `advisor` continues to resolve to its current built-in profile (`claude-code/fable-5-2`, effort `high`), and `advice_check` resolves to `claude-code/sonnet-5-5`.
 
 ## 2. Prohibitions
 
@@ -60,7 +60,7 @@ Use points that currently carry a `follows` relationship (`manager.background`, 
 | --- | --- | --- | --- |
 | `manager.handoff` | `previous_session` | `follows_other_use` | Executed as the closing turn of the outgoing resident Manager session immediately before switching to a new Agent Profile. It must run inside that outgoing session using the outgoing profile to preserve its in-flight conversation context; an independent profile cannot perform that handoff. |
 
-`manager.background` (`follows manager`), `consult` (`follows seat`), and `gate` (`follows planner`) do NOT meet the inherent-impossibility criterion. They are currently refused with `follows_other_use` only as temporary implementation gaps tracked in Section 10.
+`manager.background` (`follows manager`), `consult` (`follows seat`), and `gate` (`follows planner`) do NOT meet the inherent-impossibility criterion. They are currently refused with `follows_other_use` only as temporary implementation gaps tracked in Section 11.
 
 ## 5. Capability Matching
 
@@ -80,12 +80,40 @@ A **mode** is a named assignment of Agent Profiles covering all **built-in use p
 - **Custom modes:** Operators MUST be able to create, save, edit, delete, and switch to custom modes (custom profile assignments over built-in use points). Built-in modes (`claude`, `deepseek`) are read-only and cannot be edited or deleted (operators may clone them into a custom mode).
 - **Whole-group switching contract:** Switching to a mode validates every target built-in use point for compatibility before applying, surfaces side-effect acknowledgements (such as `INVALIDATES_SUBSCRIPTIONS`) explicitly, applies all built-in assignments atomically, and supports switching back to `claude` mode or any other mode. Platform-feature use points (category (b)) retain their task-layer configuration unless the operator explicitly changes their fallback defaults.
 
-## 7. Scope: Product Paths vs. Evals, Scripts, and Tests
+## 7. Acceptance for `deepseek` Mode
 
-- **Product execution paths (`looper/`):** Governed strictly by `REGISTRY` and enforced by the static checks in Section 9.
-- **Non-product tooling (`evals/`, `scripts/`, `tests/`):** Model calls in evaluation harnesses, helper scripts, and tests are NOT `REGISTRY` use points, but they MUST accept a profile or model parameter (such as `--agent`, `--register-agent`, `--profile`, or `--model`) and MUST NOT hardcode model names or runtime-specific model assertions. Existing gaps in `evals/` are tracked in Section 10.
+Merging code or feature work for `deepseek` mode does **not** constitute acceptance. `deepseek` mode is accepted ONLY when all **Level 1** criteria below pass on a dedicated test installation.
 
-## 8. Development and Review Checklist
+### Test installation
+
+Run acceptance on a separate, isolated test installation with its own runtime root, disposable database, and dedicated port, with no real external messaging channels attached.
+
+### Level 1 — Operational readiness ("runs cleanly")
+
+All six items (a)–(f) MUST pass:
+
+- **(a) Startup, health, and configuration surface:** The test installation starts cleanly, passes its health check, and **Settings → Model uses** displays DeepSeek profiles across all model uses with zero active problems.
+- **(b) Complete end-to-end task run:** One full task completes end-to-end — conversation creates the task → Planner plans → Worker executes → Reviewer reviews → completion turn — including at least one user gate and one `consult` round.
+- **(c) Every `NO_TOOLS` use point:** At least one real, successful model call for each `NO_TOOLS` use point: all four `processor.*` uses (`processor.subscription`, `processor.extraction`, `processor.intent_recognition`, `processor.leads_backfill`), `leads_check`, `advice_check`, `outbound_check`, `memory_draft`, `memory_retro`, and `advisor`.
+- **(d) Specialized execution roles:** At least one real, successful invocation each for `explorer` and `task_manager`.
+- **(e) Zero non-DeepSeek invocations:** Every recorded `llm_records` entry reports an actual DeepSeek model, including implicit side-channel requests such as `CatalogModel.background_model`; the count of non-DeepSeek LLM records MUST be **0**.
+- **(f) 24-hour soak stability:** Continuous operation for 24 hours with no crashes and no stuck steps.
+
+### Level 2 — Quality, cost, latency, and reliability
+
+Evaluated **only after** Level 1 passes in full:
+
+- **Quality:** Pass rate of the existing evaluation suites (`evals/`) under `deepseek` mode compared against `claude` mode.
+- **Cost:** Spend under `deepseek` mode compared against `claude` mode.
+- **Latency:** Turn and task latency distribution.
+- **Reliability:** Failure rate and retry rate.
+
+## 8. Scope: Product Paths vs. Evals, Scripts, and Tests
+
+- **Product execution paths (`looper/`):** Governed strictly by `REGISTRY` and enforced by the static checks in Section 10.
+- **Non-product tooling (`evals/`, `scripts/`, `tests/`):** Model calls in evaluation harnesses, helper scripts, and tests are NOT `REGISTRY` use points, but they MUST accept a profile or model parameter (such as `--agent`, `--register-agent`, `--profile`, or `--model`) and MUST NOT hardcode model names or runtime-specific model assertions. Existing gaps in `evals/` are tracked in Section 11.
+
+## 9. Development and Review Checklist
 
 Both PR authors and reviewers MUST verify every applicable item when adding or changing a model invocation:
 
@@ -97,9 +125,9 @@ Both PR authors and reviewers MUST verify every applicable item when adding or c
 - [ ] **No silent fallback:** Any fallback is explicit, visible, typed, and governed by `model_uses.cross_runtime_fallback`.
 - [ ] **Capabilities declared:** `requires` and `incompatibilities()` prevent saving incompatible profiles instead of failing at runtime.
 - [ ] **Defaults preserved:** Unconfigured installations keep existing behavior unchanged (or an intentional default change is documented for release notes).
-- [ ] **Tests and gap table updated:** Enforcement tests pass (`tests/test_model_uses.py`, `tests/test_model_launch_ratchet.py`, `tests/test_model_use_launch_sites.py`, `web/src/components/model-uses.test.tsx`), and any closed gap is updated in Section 10 in the same PR.
+- [ ] **Tests and gap table updated:** Enforcement tests pass (`tests/test_model_uses.py`, `tests/test_model_launch_ratchet.py`, `tests/test_model_use_launch_sites.py`, `web/src/components/model-uses.test.tsx`), and any closed gap is updated in Section 11 in the same PR.
 
-## 9. Enforcement Tests
+## 10. Enforcement Tests
 
 The rules in this RFC are enforced by four complementary test layers:
 
@@ -113,11 +141,11 @@ The rules in this RFC are enforced by four complementary test layers:
 3. **High-level model-launch seam ratchet (`tests/test_model_launch_ratchet.py`, `tests/model_launch_sites.py`, `tests/fixtures/model_launch_baseline.txt`):**
    - AST-scans `looper/` for calls to `load_agent_settings`, `fallback_settings`, `processor.run`, `spawn`, `run_child`, `model_call.call`, and `single_run.run_once`, failing on any unmapped call site or stale baseline entry.
 4. **Lower-level launch, runtime-command, and SDK static check (`tests/test_model_use_launch_sites.py`):**
-   - AST-scans `looper/` for every `Launch(...)` construction, every `RuntimeAdapter` command-builder reference (`consult_command`, `resident_command`, `operator_resident_command`, `run_command`, `steer_command`) outside `looper/agents/runtimes/`, and every direct `anthropic`/`openai` SDK import (including `importlib.import_module`).
-   - Every discovered site MUST either map to valid `REGISTRY` use id(s) (with static `AgentType.<X>` arguments verified against those uses' roles) or appear in the test file's explicit exemption tables (`EXEMPT_LAUNCH_SITES`, `EXEMPT_COMMAND_SITES`, `EXEMPT_SDK_IMPORTS`) with a non-empty reason.
-   - Adding an unregistered launch call, command reference, or direct SDK import turns the test red. The test file includes positive controls, negative controls across all entry points, and mutation verification.
+   - Matches purely by AST and call structure (no substring heuristics) across `looper/` for every `Launch(...)` construction, every `RuntimeAdapter` command-builder reference (`consult_command`, `resident_command`, `operator_resident_command`, `run_command`, `steer_command`) outside `looper/agents/runtimes/`, and every direct `anthropic`/`openai` SDK import (including `importlib.import_module`).
+   - Every discovered site MUST either map to valid `REGISTRY` use id(s) (with static `AgentType.<X>` arguments verified against those uses' roles) or appear in the test file's short explicit exemption table (`EXEMPTIONS`) with a non-empty reason on every entry.
+   - Adding an unregistered launch call, command reference, or direct SDK import turns the test red. The test file includes positive controls, negative controls across entry points, and mutation verification.
 
-## 10. Known Gaps
+## 11. Known Gaps
 
 When a gap below is resolved, update this table in the same pull request.
 
@@ -139,14 +167,14 @@ When a gap below is resolved, update this table in the same pull request.
 
 The table below lists all 20 registered use points in `looper.agents.model_uses.REGISTRY`.
 
-- **`claude` mode (code built-in baseline):** Exact defaults resolved by an unconfigured installation (`tests/test_model_uses.py::_BUILTIN`). Installations may override any layer globally; this table documents repository defaults only.
+- **`claude` mode (code built-in defaults):** Exact defaults defined in code for an unconfigured installation (`tests/test_model_uses.py::_BUILTIN`). Individual installations may have their own global settings (`system` or `role` layer overrides); this table documents the repository's built-in defaults only.
 - **`deepseek` mode (target assignment):** Target DeepSeek profiles running on the **DSH** runtime (`dsh`, runner adapter) with all four catalog price fields populated (`input_usd_per_mtok`, `output_usd_per_mtok`, `cache_read_usd_per_mtok`, `cache_write_usd_per_mtok`). Heavy reasoning/coding/conversation uses target `dsh/deepseek-v4-pro`; lightweight verification/exploration/drafting uses target `dsh/deepseek-flash`.
 
 | Use ID | Category | Role | Group | Follows | Requires | `claude` mode (built-in baseline) | `deepseek` mode (DSH target) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `manager` | Built-in | `manager` | `conversation` | — | `RESIDENT_SESSION` *(+ conditional `PLATFORM_TOOLS`)* | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
 | `manager.background` | Built-in | `manager` | `conversation` | `manager` | `RESIDENT_SESSION` | `claude-code/opus` (`opus`) | `dsh/deepseek-flash` *(or follows `manager`)* |
-| `manager.handoff` | Built-in *(exception)* | `manager` | `conversation` | `previous_session` | `RESIDENT_SESSION` | Follows outgoing session (`claude-code/opus` when unset) | Follows outgoing session *(non-switchable exception)* |
+| `manager.handoff` | Built-in *(exception)* | `manager` | `conversation` | `previous_session` | `RESIDENT_SESSION` | Follows outgoing session (`claude-code/opus` (`opus`) when unset) | Follows outgoing session *(non-switchable exception)* |
 | `planner` | Built-in | `planner` | `task_execution` | — | `RESIDENT_SESSION` | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
 | `worker` | Built-in | `worker` | `task_execution` | — | — | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
 | `reviewer` | Built-in | `reviewer` | `task_execution` | — | — | `claude-code/opus` (`opus`) | `dsh/deepseek-v4-pro` |
@@ -161,6 +189,6 @@ The table below lists all 20 registered use points in `looper.agents.model_uses.
 | `leads_check` | Built-in | `leads_check` | `message_processing` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/haiku-5-5` (`claude-haiku-5-5`) | `dsh/deepseek-flash` |
 | `outbound_check` | Built-in | `outbound_check` | `review_advice` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/sonnet-5-5` (`claude-sonnet-5-5`) | `dsh/deepseek-flash` |
 | `memory_draft` | Built-in | `memory_draft` | `memory` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/sonnet-5-5` (`claude-sonnet-5-5`) | `dsh/deepseek-flash` |
-| `memory_retro` | Built-in | `memory_retro` | `memory` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/opus` *(`no_default=True`; refuses to run until explicitly set)* | `dsh/deepseek-v4-pro` |
+| `memory_retro` | Built-in | `memory_retro` | `memory` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/opus` (`opus`) *(`no_default=True`; refuses to run until explicitly set)* | `dsh/deepseek-v4-pro` |
 | `advisor` | Platform feature *(task-scoped)* | `advisor` | `review_advice` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | Task-scoped; transitional built-in fallback `claude-code/fable-5-2` (`claude-fable-5-2`, effort `high`) | Task-scoped *(Planner-initialized / user-set; optional global fallback `dsh/deepseek-v4-pro`)* |
 | `advice_check` | Platform feature *(task-scoped)* | `advice_check` | `review_advice` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | Task-scoped; transitional built-in fallback `claude-code/sonnet-5-5` (`claude-sonnet-5-5`) | Task-scoped *(optional global fallback `dsh/deepseek-flash`)* |

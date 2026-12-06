@@ -1,21 +1,14 @@
-"""RFC 0001 static check: every model launch, runtime command and LLM SDK import under looper/
-maps to a registered model use in ``looper.agents.model_uses.REGISTRY`` or carries an explicit
-exemption with a written reason.
+"""RFC 0001 static check: every model launch, runtime command, and LLM SDK import under looper/
+maps to a registered model use in ``looper.agents.model_uses.REGISTRY`` or carries a reasoned
+exemption in ``EXEMPTIONS``.
 
-This check complements ``tests/test_model_launch_ratchet.py`` (which guards the higher-level
-settings and execution seams ``load_agent_settings``, ``processor.run``, ``spawn``, ``run_child``,
-``model_call.call``, ``single_run.run_once`` and ``fallback_settings``) by guarding the lower-level
-boundaries directly:
-
-1. Every ``looper.agents.agent_settings.Launch(...)`` construction under ``looper/`` must pass a
-   ``role=`` that corresponds to mapped ``REGISTRY`` use id(s) (with static ``AgentType.<X>``
-   arguments verified against those uses' roles), or appear in ``EXEMPT_LAUNCH_SITES``.
-2. Every ``RuntimeAdapter`` command-builder reference (``consult_command``, ``resident_command``,
-   ``operator_resident_command``, ``run_command``, ``steer_command``) outside
-   ``looper/agents/runtimes/`` must map to ``REGISTRY`` use id(s) or appear in
-   ``EXEMPT_COMMAND_SITES``.
-3. Every direct import of an LLM provider SDK (``anthropic``, ``openai``) under ``looper/`` must
-   appear in ``EXEMPT_SDK_IMPORTS`` (the in-process API runtime adapters only).
+Complements ``tests/test_model_launch_ratchet.py`` (high-level seams) by guarding lower-level AST
+call/import boundaries directly without substring heuristics:
+1. Every ``Launch(...)`` call under ``looper/`` maps to ``REGISTRY`` use id(s) with a valid role.
+2. Every ``RuntimeAdapter`` command-builder reference outside ``looper/agents/runtimes/`` maps to
+   ``REGISTRY`` use id(s).
+3. Every direct ``anthropic`` / ``openai`` SDK import under ``looper/`` is explicitly exempted
+   (in-process API runtime adapters only).
 """
 
 from __future__ import annotations
@@ -51,6 +44,8 @@ SPAWN_AND_EXPLORER_IDS = (
     "memory_retro",
     "outbound_check",
 )
+MANAGER_IDS = ("manager", "manager.background", "manager.handoff")
+WORKER_REVIEWER_IDS = ("reviewer", "worker")
 
 COMMAND_METHODS = frozenset({
     "consult_command",
@@ -61,191 +56,128 @@ COMMAND_METHODS = frozenset({
 })
 DIRECT_SDK_PACKAGES = frozenset({"anthropic", "openai"})
 
+SiteKey = tuple[str, str, str, int, str]  # (kind, path, enclosing_function, index, target)
+
 
 @dataclass(frozen=True)
-class LaunchSite:
+class Site:
+    kind: str  # "launch" | "command" | "sdk"
     path: str
     function: str
     index: int
-    role_kind: str  # "static", "dynamic", "none", "missing"
+    target: str
+    role_kind: str = ""  # "static" | "dynamic" | "none" | "missing" (launches only)
     static_roles: tuple[str, ...] = ()
 
     @property
-    def key(self) -> tuple[str, str, int]:
-        return (self.path, self.function, self.index)
+    def key(self) -> SiteKey:
+        return (self.kind, self.path, self.function, self.index, self.target)
 
 
 @dataclass(frozen=True)
-class CommandSite:
-    path: str
-    function: str
-    index: int
-    method: str
-
-    @property
-    def key(self) -> tuple[str, str, int, str]:
-        return (self.path, self.function, self.index, self.method)
+class Violation:
+    code: str
+    key: SiteKey
+    detail: str
 
 
-@dataclass(frozen=True)
-class SdkImportSite:
-    path: str
-    function: str
-    index: int
-    sdk: str
-
-    @property
-    def key(self) -> tuple[str, str, int, str]:
-        return (self.path, self.function, self.index, self.sdk)
-
-
-# Mapped Launch(...) call sites: (path, enclosing_function, index) -> tuple of REGISTRY use ids.
-MAPPED_LAUNCH_SITES: dict[tuple[str, str, int], tuple[str, ...]] = {
-    ("looper/agents/consult.py", "ConsultService._consult", 0): ("consult",),
-    ("looper/agents/cost_guard.py", "_schedule_launch", 0): ("planner", "processor.subscription"),
-    ("looper/agents/model_uses.py", "_launch_stop", 0): PROCESSOR_AND_LEADS_IDS,
-    ("looper/agents/model_uses.py", "_launch_stop", 1): SPAWN_AND_EXPLORER_IDS,
-    ("looper/agents/outbound_hook.py", "managers_without_hook", 0): ("manager",),
-    ("looper/agents/processor.py", "_launch", 0): PROCESSOR_AND_LEADS_IDS,
-    ("looper/agents/prompt_preview.py", "preview", 0): ALL_REGISTRY_IDS,
-    ("looper/agents/spawn.py", "run_child", 0): SPAWN_AND_EXPLORER_IDS,
-    ("looper/agents/subagents.py", "SpawnService._admit", 0): ("explorer",),
-    ("looper/agents/subagents.py", "SpawnService._run", 0): ("explorer",),
-    ("looper/agents/subagents.py", "SpawnService._resume_kept", 0): ("explorer",),
-    ("looper/agents/tiers/manager.py", "ManagerAgent._prepare_turn", 0): (
-        "manager",
-        "manager.background",
-        "manager.handoff",
-    ),
-    ("looper/agents/tiers/manager.py", "ManagerAgent._record_new_session", 0): ("manager",),
-    ("looper/agents/tiers/manager.py", "ManagerAgent._record_profile_choice", 0): ("manager",),
-    ("looper/agents/tiers/planner.py", "PlannerAgent._run_turn", 0): ("gate", "planner"),
-    ("looper/agents/tiers/planner_budget.py", "_launch", 0): ("planner", "reviewer", "worker"),
-    ("looper/agents/tiers/task_manager.py", "TaskManagerAgent._configure_hosted", 0): ("task_manager",),
-    ("looper/agents/tiers/worker.py", "WorkerPool.adopt_dir", 0): ("reviewer", "worker"),
-    ("looper/agents/tiers/worker.py", "WorkerPool._prepare", 0): ("reviewer", "worker"),
-    ("looper/agents/tiers/worker.py", "WorkerPool._prepare", 1): ("reviewer", "worker"),
+# Mapped lower-level Launch(...) calls and RuntimeAdapter command references -> REGISTRY use ids.
+MAPPED_SITES: dict[SiteKey, tuple[str, ...]] = {
+    ("launch", "looper/agents/consult.py", "ConsultService._consult", 0, "Launch"): ("consult",),
+    ("launch", "looper/agents/cost_guard.py", "_schedule_launch", 0, "Launch"): ("planner", "processor.subscription"),
+    ("launch", "looper/agents/model_uses.py", "_launch_stop", 0, "Launch"): PROCESSOR_AND_LEADS_IDS,
+    ("launch", "looper/agents/model_uses.py", "_launch_stop", 1, "Launch"): SPAWN_AND_EXPLORER_IDS,
+    ("launch", "looper/agents/outbound_hook.py", "managers_without_hook", 0, "Launch"): ("manager",),
+    ("launch", "looper/agents/processor.py", "_launch", 0, "Launch"): PROCESSOR_AND_LEADS_IDS,
+    ("launch", "looper/agents/prompt_preview.py", "preview", 0, "Launch"): ALL_REGISTRY_IDS,
+    ("launch", "looper/agents/spawn.py", "run_child", 0, "Launch"): SPAWN_AND_EXPLORER_IDS,
+    ("launch", "looper/agents/subagents.py", "SpawnService._admit", 0, "Launch"): ("explorer",),
+    ("launch", "looper/agents/subagents.py", "SpawnService._run", 0, "Launch"): ("explorer",),
+    ("launch", "looper/agents/subagents.py", "SpawnService._resume_kept", 0, "Launch"): ("explorer",),
+    ("launch", "looper/agents/tiers/manager.py", "ManagerAgent._prepare_turn", 0, "Launch"): MANAGER_IDS,
+    ("launch", "looper/agents/tiers/manager.py", "ManagerAgent._record_new_session", 0, "Launch"): ("manager",),
+    ("launch", "looper/agents/tiers/manager.py", "ManagerAgent._record_profile_choice", 0, "Launch"): ("manager",),
+    ("launch", "looper/agents/tiers/planner.py", "PlannerAgent._run_turn", 0, "Launch"): ("gate", "planner"),
+    ("launch", "looper/agents/tiers/planner_budget.py", "_launch", 0, "Launch"): ("planner", "reviewer", "worker"),
+    ("launch", "looper/agents/tiers/task_manager.py", "TaskManagerAgent._configure_hosted", 0, "Launch"): ("task_manager",),
+    ("launch", "looper/agents/tiers/worker.py", "WorkerPool.adopt_dir", 0, "Launch"): WORKER_REVIEWER_IDS,
+    ("launch", "looper/agents/tiers/worker.py", "WorkerPool._prepare", 0, "Launch"): WORKER_REVIEWER_IDS,
+    ("launch", "looper/agents/tiers/worker.py", "WorkerPool._prepare", 1, "Launch"): WORKER_REVIEWER_IDS,
+    ("command", "looper/agents/consult.py", "ConsultService._consult", 0, "consult_command"): ("consult",),
+    ("command", "looper/agents/processor.py", "_run_once", 0, "run_command"): PROCESSOR_AND_LEADS_IDS,
+    ("command", "looper/agents/spawn.py", "run_child", 0, "run_command"): SPAWN_AND_EXPLORER_IDS,
+    ("command", "looper/agents/tiers/manager.py", "ManagerAgent._claude_command", 0, "resident_command"): MANAGER_IDS,
+    ("command", "looper/agents/tiers/manager.py", "ManagerAgent._claude_command", 1, "resident_command"): MANAGER_IDS,
+    ("command", "looper/agents/tiers/planner.py", "PlannerAgent._claude_command", 0, "resident_command"): ("gate", "planner"),
+    ("command", "looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.command_for", 0, "resident_command"): ("task_manager",),
+    ("command", "looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.command_for", 0, "operator_resident_command"): ("task_manager",),
+    ("command", "looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.command_for", 1, "resident_command"): ("task_manager",),
+    ("command", "looper/agents/tiers/worker.py", "WorkerPool._prepare", 0, "steer_command"): WORKER_REVIEWER_IDS,
+    ("command", "looper/agents/tiers/worker.py", "WorkerPool._prepare", 0, "run_command"): WORKER_REVIEWER_IDS,
 }
 
-# Explicit exemptions for Launch(...) call sites that do not pass a registered AgentType role.
-# Every entry requires a concrete, non-empty reason.
-EXEMPT_LAUNCH_SITES: dict[tuple[str, str, int], str] = {
-    ("looper/agents/agent_settings.py", "_check_profile_settings", 0): (
+# Short explicit exemption table. Every entry must carry a concrete, non-empty reason.
+EXEMPTIONS: dict[SiteKey, str] = {
+    ("launch", "looper/agents/agent_settings.py", "_check_profile_settings", 0, "Launch"): (
         "Read-only cost_source probe during profile validation; does not launch a model run."
     ),
-    ("looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.configure", 0): (
-        "Claude Code (non-hosted) task_manager launch whose settings come from "
-        "load_task_manager_settings (AgentType.TASK_MANAGER); role=None preserves APPEND "
-        "system_prompt_mode on this path (tracked as a known gap in RFC 0001)."
+    ("launch", "looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.configure", 0, "Launch"): (
+        "Claude Code non-hosted task_manager launch uses load_task_manager_settings (AgentType.TASK_MANAGER) "
+        "with role=None to preserve APPEND system_prompt_mode (tracked as a Known Gap in RFC 0001)."
     ),
-}
-
-# Mapped RuntimeAdapter command-builder references outside looper/agents/runtimes/.
-MAPPED_COMMAND_SITES: dict[tuple[str, str, int, str], tuple[str, ...]] = {
-    ("looper/agents/consult.py", "ConsultService._consult", 0, "consult_command"): ("consult",),
-    ("looper/agents/processor.py", "_run_once", 0, "run_command"): PROCESSOR_AND_LEADS_IDS,
-    ("looper/agents/spawn.py", "run_child", 0, "run_command"): SPAWN_AND_EXPLORER_IDS,
-    ("looper/agents/tiers/manager.py", "ManagerAgent._claude_command", 0, "resident_command"): (
-        "manager",
-        "manager.background",
-        "manager.handoff",
+    ("sdk", "looper/agents/runtimes/api/messages.py", "MessagesCodec._get_client", 0, "anthropic"): (
+        "In-process Anthropic Messages API runtime adapter invoked behind AgentProfile resolution and Launch."
     ),
-    ("looper/agents/tiers/manager.py", "ManagerAgent._claude_command", 1, "resident_command"): (
-        "manager",
-        "manager.background",
-        "manager.handoff",
-    ),
-    ("looper/agents/tiers/planner.py", "PlannerAgent._claude_command", 0, "resident_command"): (
-        "gate",
-        "planner",
-    ),
-    ("looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.command_for", 0, "resident_command"): (
-        "task_manager",
-    ),
-    ("looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.command_for", 0, "operator_resident_command"): (
-        "task_manager",
-    ),
-    ("looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.command_for", 1, "resident_command"): (
-        "task_manager",
-    ),
-    ("looper/agents/tiers/worker.py", "WorkerPool._prepare", 0, "steer_command"): ("reviewer", "worker"),
-    ("looper/agents/tiers/worker.py", "WorkerPool._prepare", 0, "run_command"): ("reviewer", "worker"),
-}
-
-# Explicit exemptions for RuntimeAdapter command-builder references outside looper/agents/runtimes/.
-EXEMPT_COMMAND_SITES: dict[tuple[str, str, int, str], str] = {}
-
-# Explicit exemptions for direct LLM SDK imports under looper/.
-# Only the in-process API runtime adapters may import provider SDKs directly, because they execute
-# exclusively behind AgentProfile resolution and Launch.
-EXEMPT_SDK_IMPORTS: dict[tuple[str, str, int, str], str] = {
-    ("looper/agents/runtimes/api/messages.py", "MessagesCodec._get_client", 0, "anthropic"): (
-        "In-process Anthropic Messages API runtime adapter invoked through Launch and AgentProfile resolution."
-    ),
-    ("looper/agents/runtimes/api/messages.py", "_Stream.__anext__", 0, "anthropic"): (
+    ("sdk", "looper/agents/runtimes/api/messages.py", "_Stream.__anext__", 0, "anthropic"): (
         "Anthropic SDK exception types inside the in-process Messages API runtime stream adapter."
     ),
-    ("looper/agents/runtimes/api/responses.py", "ResponsesCodec._get_client", 0, "openai"): (
-        "In-process OpenAI Responses API runtime adapter invoked through Launch and AgentProfile resolution."
+    ("sdk", "looper/agents/runtimes/api/responses.py", "ResponsesCodec._get_client", 0, "openai"): (
+        "In-process OpenAI Responses API runtime adapter invoked behind AgentProfile resolution and Launch."
     ),
-    ("looper/agents/runtimes/api/responses.py", "_Stream.__anext__", 0, "openai"): (
+    ("sdk", "looper/agents/runtimes/api/responses.py", "_Stream.__anext__", 0, "openai"): (
         "OpenAI SDK exception types inside the in-process Responses API runtime stream adapter."
     ),
 }
 
-
-def _package_name(rel_path: str) -> str:
-    parts = rel_path.split("/")
-    return ".".join(parts[:-1])
-
-
-def _extract_agent_type_name(node: ast.AST, agent_type_names: frozenset[str]) -> str | None:
-    if (
-        isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id in agent_type_names
-    ):
-        return node.attr
-    return None
-
-
-def _classify_role_arg(node: ast.AST | None, agent_type_names: frozenset[str]) -> tuple[str, tuple[str, ...]]:
-    if node is None:
-        return ("missing", ())
-    if isinstance(node, ast.Constant) and node.value is None:
-        return ("none", ())
-    if (member := _extract_agent_type_name(node, agent_type_names)) is not None:
-        return ("static", (member,))
-    if isinstance(node, ast.IfExp):
-        left = _extract_agent_type_name(node.body, agent_type_names)
-        right = _extract_agent_type_name(node.orelse, agent_type_names)
-        if left is not None and right is not None:
-            return ("static", tuple(sorted({left, right})))
-    return ("dynamic", ())
+_ATTR_BINDINGS = {
+    (("pkg", "looper"), "agents"): ("pkg", "looper.agents"),
+    (("pkg", "looper.agents"), "agent_settings"): ("mod", "looper.agents.agent_settings"),
+    (("mod", "looper.agents.agent_settings"), "Launch"): ("launch", "looper.agents.agent_settings"),
+    (("mod", "looper.agents.agent_settings"), "AgentType"): ("agent_type", "looper.agents.agent_settings"),
+}
+_FROM_BINDINGS = {
+    ("looper.agents.agent_settings", "Launch"): ("launch", "looper.agents.agent_settings"),
+    ("looper.agents.agent_settings", "AgentType"): ("agent_type", "looper.agents.agent_settings"),
+    ("looper.agents", "agent_settings"): ("mod", "looper.agents.agent_settings"),
+    ("importlib", "import_module"): ("import_module", "importlib"),
+}
 
 
 class _SiteScanner(ast.NodeVisitor):
-    """Collect Launch(...) calls, runtime command references and direct LLM SDK imports."""
+    """AST visitor collecting Launch(...) calls, runtime command refs, and direct LLM SDK imports."""
 
     def __init__(self, rel_path: str) -> None:
+        parts = Path(rel_path).parts
         self._rel_path = rel_path
-        self._package = _package_name(rel_path)
-        self._is_agent_settings = rel_path == "looper/agents/agent_settings.py"
-        self._is_runtimes = rel_path.startswith("looper/agents/runtimes/")
-        self._scopes: list[dict[str, tuple[str, str]]] = [{}]
+        self._package = ".".join(parts[:-1])
+        self._is_agent_settings = parts == ("looper", "agents", "agent_settings.py")
+        self._is_runtimes = parts[:3] == ("looper", "agents", "runtimes")
+        root_scope: dict[str, tuple[str, str]] = {}
         if self._is_agent_settings:
-            self._scopes[0]["Launch"] = ("launch", "looper.agents.agent_settings")
-            self._scopes[0]["AgentType"] = ("agent_type", "looper.agents.agent_settings")
+            root_scope["Launch"] = ("launch", "looper.agents.agent_settings")
+            root_scope["AgentType"] = ("agent_type", "looper.agents.agent_settings")
+        self._scopes: list[dict[str, tuple[str, str]]] = [root_scope]
         self._functions: list[str] = []
-        self._launch_counts: dict[str, int] = {}
-        self._cmd_counts: dict[tuple[str, str], int] = {}
-        self._sdk_counts: dict[tuple[str, str], int] = {}
-        self.launches: list[LaunchSite] = []
-        self.commands: list[CommandSite] = []
-        self.sdks: list[SdkImportSite] = []
+        self._counts: dict[tuple[str, str, str], int] = {}
+        self.sites: list[Site] = []
 
-    def _qual(self) -> str:
-        return ".".join(self._functions) if self._functions else "<module>"
+    def _record(
+        self, kind: str, target: str, *, role_kind: str = "", static_roles: tuple[str, ...] = ()
+    ) -> None:
+        qual = ".".join(self._functions) if self._functions else "<module>"
+        index = self._counts.get((kind, qual, target), 0)
+        self._counts[(kind, qual, target)] = index + 1
+        self.sites.append(Site(kind, self._rel_path, qual, index, target, role_kind, static_roles))
 
     def _bind(self, name: str, binding: tuple[str, str]) -> None:
         self._scopes[-1][name] = binding
@@ -256,89 +188,73 @@ class _SiteScanner(ast.NodeVisitor):
                 return scope[name]
         return None
 
-    def _star_has(self, kind: str) -> bool:
-        for scope in reversed(self._scopes):
-            for binding in scope.values():
-                if binding == ("star", kind):
-                    return True
-        return False
+    def _star_imported(self) -> bool:
+        return any(("star", "agent_settings") in scope.values() for scope in self._scopes)
 
-    def _agent_type_names(self) -> frozenset[str]:
-        names: set[str] = set()
-        seen: set[str] = set()
-        for scope in reversed(self._scopes):
-            for name, binding in scope.items():
-                if name in seen:
-                    continue
-                seen.add(name)
-                if binding[0] == "agent_type":
-                    names.add(name)
-        if "AgentType" not in seen and self._star_has("agent_settings"):
-            names.add("AgentType")
-        return frozenset(names)
-
-    def _resolve_module(self, module: str | None, level: int) -> str | None:
-        if level == 0:
-            return module
-        base_parts = self._package.split(".")
-        if module:
-            base_parts = base_parts[: len(base_parts) - (level - 1)]
-            base_parts.extend(module.split("."))
-        elif level > 1:
-            base_parts = base_parts[: len(base_parts) - (level - 1)]
-        return ".".join(part for part in base_parts if part)
-
-    def _is_launch_expr(self, node: ast.AST) -> bool:
+    def _expr_binding(self, node: ast.AST) -> tuple[str, str] | None:
         if isinstance(node, ast.Name):
             binding = self._lookup(node.id)
             if binding is not None:
-                return binding[0] == "launch"
-            return node.id == "Launch" and self._star_has("agent_settings")
-        if isinstance(node, ast.Attribute) and node.attr == "Launch":
-            binding = self._expr_binding(node.value)
-            return binding == ("mod", "looper.agents.agent_settings")
+                return binding
+            if self._star_imported() and node.id in ("Launch", "AgentType"):
+                return _FROM_BINDINGS[("looper.agents.agent_settings", node.id)]
+            return None
+        if isinstance(node, ast.Attribute):
+            return _ATTR_BINDINGS.get((self._expr_binding(node.value), node.attr))
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "getattr"
             and len(node.args) >= 2
             and isinstance(node.args[1], ast.Constant)
-            and node.args[1].value == "Launch"
+            and isinstance(node.args[1].value, str)
         ):
-            return self._expr_binding(node.args[0]) == ("mod", "looper.agents.agent_settings")
-        return False
-
-    def _expr_binding(self, node: ast.AST) -> tuple[str, str] | None:
-        if isinstance(node, ast.Name):
-            return self._lookup(node.id)
-        if isinstance(node, ast.Attribute):
-            if node.attr == "Launch" and self._expr_binding(node.value) == ("mod", "looper.agents.agent_settings"):
-                return ("launch", "looper.agents.agent_settings")
-            if node.attr == "agent_settings" and self._expr_binding(node.value) == ("pkg", "looper.agents"):
-                return ("mod", "looper.agents.agent_settings")
-            if node.attr == "agents" and self._expr_binding(node.value) == ("pkg", "looper"):
-                return ("pkg", "looper.agents")
+            return _ATTR_BINDINGS.get((self._expr_binding(node.args[0]), node.args[1].value))
         return None
 
-    def _record_sdk(self, sdk: str) -> None:
-        qual = self._qual()
-        index = self._sdk_counts.get((qual, sdk), 0)
-        self._sdk_counts[(qual, sdk)] = index + 1
-        self.sdks.append(SdkImportSite(self._rel_path, qual, index, sdk))
+    def _agent_type_member(self, node: ast.AST) -> str | None:
+        if isinstance(node, ast.Attribute) and self._expr_binding(node.value) == (
+            "agent_type",
+            "looper.agents.agent_settings",
+        ):
+            return node.attr
+        return None
+
+    def _classify_role(self, node: ast.AST | None) -> tuple[str, tuple[str, ...]]:
+        if node is None:
+            return ("missing", ())
+        if isinstance(node, ast.Constant) and node.value is None:
+            return ("none", ())
+        if (member := self._agent_type_member(node)) is not None:
+            return ("static", (member,))
+        if isinstance(node, ast.IfExp):
+            left = self._agent_type_member(node.body)
+            right = self._agent_type_member(node.orelse)
+            if left is not None and right is not None:
+                return ("static", tuple(sorted({left, right})))
+        return ("dynamic", ())
+
+    def _resolve_module(self, module: str | None, level: int) -> str | None:
+        if level == 0:
+            return module
+        parts = self._package.split(".")
+        if level > 1:
+            parts = parts[: len(parts) - (level - 1)]
+        if module:
+            parts.extend(module.split("."))
+        return ".".join(part for part in parts if part)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            top = alias.name.split(".")[0]
+            top = alias.name.split(".", 1)[0]
             if top in DIRECT_SDK_PACKAGES:
-                self._record_sdk(top)
+                self._record("sdk", top)
             bound = alias.asname or top
             if alias.name == "looper.agents.agent_settings" and alias.asname:
                 self._bind(bound, ("mod", "looper.agents.agent_settings"))
-            elif alias.name == "looper.agents.agent_settings" and not alias.asname:
-                self._bind("looper", ("pkg", "looper"))
             elif alias.name == "looper.agents" and alias.asname:
                 self._bind(bound, ("pkg", "looper.agents"))
-            elif alias.name == "looper" and not alias.asname:
+            elif top == "looper" and not alias.asname:
                 self._bind("looper", ("pkg", "looper"))
             elif alias.name == "importlib":
                 self._bind(bound, ("importlib", "importlib"))
@@ -349,43 +265,31 @@ class _SiteScanner(ast.NodeVisitor):
         module = self._resolve_module(node.module, node.level or 0)
         if module is None:
             return
-        top = module.split(".")[0]
+        top = module.split(".", 1)[0]
         if (node.level or 0) == 0 and top in DIRECT_SDK_PACKAGES:
-            self._record_sdk(top)
+            self._record("sdk", top)
         for alias in node.names:
-            bound = alias.asname or alias.name
             if alias.name == "*":
                 if module == "looper.agents.agent_settings":
                     self._bind("*", ("star", "agent_settings"))
                 continue
-            if module == "looper.agents.agent_settings" and alias.name == "Launch":
-                self._bind(bound, ("launch", "looper.agents.agent_settings"))
-            elif module == "looper.agents.agent_settings" and alias.name == "AgentType":
-                self._bind(bound, ("agent_type", "looper.agents.agent_settings"))
-            elif module == "looper.agents" and alias.name == "agent_settings":
-                self._bind(bound, ("mod", "looper.agents.agent_settings"))
-            elif module == "importlib" and alias.name == "import_module":
-                self._bind(bound, ("import_module", "importlib"))
-            else:
-                self._bind(bound, ("other", ""))
+            self._bind(alias.asname or alias.name, _FROM_BINDINGS.get((module, alias.name), ("other", "")))
 
     def visit_Assign(self, node: ast.Assign) -> None:
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            binding = self._expr_binding(node.value)
-            self._bind(node.targets[0].id, binding if binding is not None else ("other", ""))
+            self._bind(node.targets[0].id, self._expr_binding(node.value) or ("other", ""))
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if isinstance(node.target, ast.Name) and node.value is not None:
-            binding = self._expr_binding(node.value)
-            self._bind(node.target.id, binding if binding is not None else ("other", ""))
+            self._bind(node.target.id, self._expr_binding(node.value) or ("other", ""))
         self.generic_visit(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         if not (self._is_agent_settings and node.name in ("Launch", "AgentType")):
             self._bind(node.name, ("other", ""))
-        for decorator in node.decorator_list:
-            self.visit(decorator)
+        for dec in node.decorator_list:
+            self.visit(dec)
         self._functions.append(node.name)
         self._scopes.append({})
         for stmt in node.body:
@@ -394,17 +298,14 @@ class _SiteScanner(ast.NodeVisitor):
         self._functions.pop()
 
     def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        for default in (*node.args.defaults, *node.args.kw_defaults):
-            if default is not None:
-                self.visit(default)
-        for decorator in node.decorator_list:
-            self.visit(decorator)
+        for expr in (*node.args.defaults, *node.args.kw_defaults, *node.decorator_list):
+            if expr is not None:
+                self.visit(expr)
         self._bind(node.name, ("other", ""))
-        params = [arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
-        if node.args.vararg is not None:
-            params.append(node.args.vararg.arg)
-        if node.args.kwarg is not None:
-            params.append(node.args.kwarg.arg)
+        params = [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
+        for extra in (node.args.vararg, node.args.kwarg):
+            if extra is not None:
+                params.append(extra.arg)
         self._scopes.append({name: ("other", "") for name in params})
         self._functions.append(node.name)
         for stmt in node.body:
@@ -412,361 +313,262 @@ class _SiteScanner(ast.NodeVisitor):
         self._functions.pop()
         self._scopes.pop()
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._visit_func(node)
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._visit_func(node)
+    visit_FunctionDef = _visit_func
+    visit_AsyncFunctionDef = _visit_func
 
     def visit_Call(self, node: ast.Call) -> None:
-        if self._is_launch_expr(node.func):
-            role_node = None
-            for kw in node.keywords:
-                if kw.arg == "role":
-                    role_node = kw.value
-                    break
+        if self._expr_binding(node.func) == ("launch", "looper.agents.agent_settings"):
+            role_node = next((kw.value for kw in node.keywords if kw.arg == "role"), None)
             if role_node is None and len(node.args) >= 4:
                 role_node = node.args[3]
-            role_kind, static_roles = _classify_role_arg(role_node, self._agent_type_names())
-            qual = self._qual()
-            index = self._launch_counts.get(qual, 0)
-            self._launch_counts[qual] = index + 1
-            self.launches.append(LaunchSite(self._rel_path, qual, index, role_kind, static_roles))
-        elif self._is_import_module_call(node):
-            target = node.args[0]
-            if isinstance(target, ast.Constant) and isinstance(target.value, str):
-                top = target.value.split(".")[0]
-                if top in DIRECT_SDK_PACKAGES:
-                    self._record_sdk(top)
+            role_kind, static_roles = self._classify_role(role_node)
+            self._record("launch", "Launch", role_kind=role_kind, static_roles=static_roles)
+        elif (
+            node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and self._is_import_module(node.func)
+        ):
+            top = node.args[0].value.split(".", 1)[0]
+            if top in DIRECT_SDK_PACKAGES:
+                self._record("sdk", top)
+        elif (
+            not self._is_runtimes
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in COMMAND_METHODS
+        ):
+            self._record("command", node.args[1].value)
         self.generic_visit(node)
 
-    def _is_import_module_call(self, node: ast.Call) -> bool:
-        if not node.args:
-            return False
-        if isinstance(node.func, ast.Name):
-            return self._lookup(node.func.id) == ("import_module", "importlib")
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "import_module":
-            return self._expr_binding(node.func.value) == ("importlib", "importlib")
-        return False
+    def _is_import_module(self, func: ast.AST) -> bool:
+        if isinstance(func, ast.Name):
+            return self._lookup(func.id) == ("import_module", "importlib")
+        return (
+            isinstance(func, ast.Attribute)
+            and func.attr == "import_module"
+            and self._expr_binding(func.value) == ("importlib", "importlib")
+        )
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if not self._is_runtimes and node.attr in COMMAND_METHODS:
-            qual = self._qual()
-            index = self._cmd_counts.get((qual, node.attr), 0)
-            self._cmd_counts[(qual, node.attr)] = index + 1
-            self.commands.append(CommandSite(self._rel_path, qual, index, node.attr))
+            self._record("command", node.attr)
         self.generic_visit(node)
 
 
-def scan_model_sites(package: Path, *, root: Path) -> tuple[list[LaunchSite], list[CommandSite], list[SdkImportSite]]:
-    """Scan ``package`` for Launch(...) calls, runtime command references and direct LLM SDK imports."""
-    launches: list[LaunchSite] = []
-    commands: list[CommandSite] = []
-    sdks: list[SdkImportSite] = []
+def scan_model_sites(package: Path, *, root: Path) -> list[Site]:
+    """Scan ``package`` for Launch(...) calls, runtime command refs, and direct LLM SDK imports."""
+    sites: list[Site] = []
     for path in sorted(package.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
         rel = path.relative_to(root).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
         scanner = _SiteScanner(rel)
-        scanner.visit(tree)
-        launches.extend(scanner.launches)
-        commands.extend(scanner.commands)
-        sdks.extend(scanner.sdks)
-    return launches, commands, sdks
+        scanner.visit(ast.parse(path.read_text(encoding="utf-8"), filename=rel))
+        sites.extend(scanner.sites)
+    return sites
 
 
 def check_sites(
-    launches: list[LaunchSite],
-    commands: list[CommandSite],
-    sdks: list[SdkImportSite],
+    sites: list[Site],
     *,
-    mapped_launches: Mapping[tuple[str, str, int], tuple[str, ...]] = MAPPED_LAUNCH_SITES,
-    exempt_launches: Mapping[tuple[str, str, int], str] = EXEMPT_LAUNCH_SITES,
-    mapped_commands: Mapping[tuple[str, str, int, str], tuple[str, ...]] = MAPPED_COMMAND_SITES,
-    exempt_commands: Mapping[tuple[str, str, int, str], str] = EXEMPT_COMMAND_SITES,
-    exempt_sdks: Mapping[tuple[str, str, int, str], str] = EXEMPT_SDK_IMPORTS,
-) -> list[str]:
-    """Return every RFC 0001 static violation. Empty list means every site is accounted for."""
-    problems: list[str] = []
+    mapped: Mapping[SiteKey, tuple[str, ...]] = MAPPED_SITES,
+    exemptions: Mapping[SiteKey, str] = EXEMPTIONS,
+) -> list[Violation]:
+    """Return every RFC 0001 static violation as a typed Violation."""
+    problems: list[Violation] = []
 
-    # 1. Validate tables themselves: no unknown use ids, no empty reasons, no overlap.
-    for key, uses in mapped_launches.items():
+    for key, uses in mapped.items():
         if not uses:
-            problems.append(f"mapped launch {key}: at least one REGISTRY use id is required")
+            problems.append(Violation("empty_mapping", key, "at least one REGISTRY use id is required"))
         unknown = sorted(set(uses) - REGISTRY_IDS)
         if unknown:
-            problems.append(f"mapped launch {key}: unknown REGISTRY use id(s): {', '.join(unknown)}")
-        if key in exempt_launches:
-            problems.append(f"launch {key}: listed in both MAPPED_LAUNCH_SITES and EXEMPT_LAUNCH_SITES")
-    for key, reason in exempt_launches.items():
+            problems.append(Violation("unknown_use_id", key, f"unknown REGISTRY use id(s): {', '.join(unknown)}"))
+        if key in exemptions:
+            problems.append(Violation("duplicate_mapping", key, "listed in both MAPPED_SITES and EXEMPTIONS"))
+    for key, reason in exemptions.items():
         if not reason or not reason.strip():
-            problems.append(f"exempt launch {key}: exemption requires a non-empty reason")
-    for key, uses in mapped_commands.items():
-        if not uses:
-            problems.append(f"mapped command {key}: at least one REGISTRY use id is required")
-        unknown = sorted(set(uses) - REGISTRY_IDS)
-        if unknown:
-            problems.append(f"mapped command {key}: unknown REGISTRY use id(s): {', '.join(unknown)}")
-        if key in exempt_commands:
-            problems.append(f"command {key}: listed in both MAPPED_COMMAND_SITES and EXEMPT_COMMAND_SITES")
-    for key, reason in exempt_commands.items():
-        if not reason or not reason.strip():
-            problems.append(f"exempt command {key}: exemption requires a non-empty reason")
-    for key, reason in exempt_sdks.items():
-        if not reason or not reason.strip():
-            problems.append(f"exempt sdk import {key}: exemption requires a non-empty reason")
+            problems.append(Violation("empty_exemption_reason", key, "exemption requires a non-empty reason"))
 
-    # 2. Check discovered Launch(...) sites.
-    seen_launches = {site.key for site in launches}
-    for site in launches:
-        if site.key in exempt_launches:
+    seen = {site.key for site in sites}
+    for site in sites:
+        if site.key in exemptions:
             continue
-        if site.key not in mapped_launches:
-            problems.append(
-                f"{site.path}:{site.function}:{site.index}: unregistered Launch(...) call "
-                f"(role={site.role_kind}); map it to a REGISTRY use id or add a reasoned exemption"
-            )
+        if site.kind == "sdk":
+            problems.append(Violation("direct_sdk_import", site.key, f"direct '{site.target}' SDK import"))
+            continue
+        if site.key not in mapped:
+            code = "unregistered_launch" if site.kind == "launch" else "unregistered_command"
+            problems.append(Violation(code, site.key, f"unregistered {site.kind} ({site.target})"))
+            continue
+        if site.kind != "launch":
             continue
         if site.role_kind in ("missing", "none"):
-            problems.append(
-                f"{site.path}:{site.function}:{site.index}: Launch(...) omits role or passes role=None; "
-                "pass a registered AgentType or move it to EXEMPT_LAUNCH_SITES with a reason"
-            )
+            problems.append(Violation("missing_role", site.key, "Launch(...) omits role or passes role=None"))
             continue
         if site.role_kind == "static":
-            mapped_roles = {REGISTRY_BY_ID[uid].role for uid in mapped_launches[site.key] if uid in REGISTRY_BY_ID}
+            mapped_roles = {REGISTRY_BY_ID[uid].role for uid in mapped[site.key] if uid in REGISTRY_BY_ID}
             for member in site.static_roles:
-                try:
-                    agent_type = AgentType[member]
-                except KeyError:
-                    problems.append(
-                        f"{site.path}:{site.function}:{site.index}: unknown AgentType.{member}"
-                    )
-                    continue
-                if agent_type not in mapped_roles:
-                    problems.append(
-                        f"{site.path}:{site.function}:{site.index}: Launch role AgentType.{member} "
-                        f"does not match mapped uses {mapped_launches[site.key]}"
-                    )
-    for key in sorted(set(mapped_launches) - seen_launches):
-        problems.append(f"stale MAPPED_LAUNCH_SITES entry {key}: call site no longer exists")
-    for key in sorted(set(exempt_launches) - seen_launches):
-        problems.append(f"stale EXEMPT_LAUNCH_SITES entry {key}: call site no longer exists")
+                agent_type = AgentType.__members__.get(member)
+                if agent_type is None:
+                    problems.append(Violation("unknown_agent_type", site.key, f"unknown AgentType.{member}"))
+                elif agent_type not in mapped_roles:
+                    problems.append(Violation("role_mismatch", site.key, f"AgentType.{member} not in {mapped[site.key]}"))
 
-    # 3. Check discovered RuntimeAdapter command-builder references outside looper/agents/runtimes/.
-    seen_commands = {site.key for site in commands}
-    for site in commands:
-        if site.key not in mapped_commands and site.key not in exempt_commands:
-            problems.append(
-                f"{site.path}:{site.function}:{site.index}: unregistered runtime .{site.method} reference; "
-                "map it to a REGISTRY use id or add a reasoned exemption"
-            )
-    for key in sorted(set(mapped_commands) - seen_commands):
-        problems.append(f"stale MAPPED_COMMAND_SITES entry {key}: reference no longer exists")
-    for key in sorted(set(exempt_commands) - seen_commands):
-        problems.append(f"stale EXEMPT_COMMAND_SITES entry {key}: reference no longer exists")
-
-    # 4. Check discovered direct LLM SDK imports under looper/.
-    seen_sdks = {site.key for site in sdks}
-    for site in sdks:
-        if site.key not in exempt_sdks:
-            problems.append(
-                f"{site.path}:{site.function}:{site.index}: direct '{site.sdk}' SDK import bypasses "
-                "AgentProfile resolution; route through a runtime adapter or add a reasoned exemption"
-            )
-    for key in sorted(set(exempt_sdks) - seen_sdks):
-        problems.append(f"stale EXEMPT_SDK_IMPORTS entry {key}: import no longer exists")
-
+    for key in sorted(set(mapped) - seen):
+        problems.append(Violation("stale_mapping", key, "mapped site no longer exists"))
+    for key in sorted(set(exemptions) - seen):
+        problems.append(Violation("stale_exemption", key, "exempted site no longer exists"))
     return problems
 
 
-# --- Real-codebase enforcement tests ---
+# --- Real-codebase enforcement ---
 
 
 def test_every_model_launch_command_and_sdk_import_is_registered_or_exempt() -> None:
-    launches, commands, sdks = scan_model_sites(PACKAGE, root=ROOT)
-    assert check_sites(launches, commands, sdks) == []
-    assert len(launches) == len(MAPPED_LAUNCH_SITES) + len(EXEMPT_LAUNCH_SITES)
-    assert len(commands) == len(MAPPED_COMMAND_SITES) + len(EXEMPT_COMMAND_SITES)
-    assert len(sdks) == len(EXEMPT_SDK_IMPORTS)
+    sites = scan_model_sites(PACKAGE, root=ROOT)
+    assert check_sites(sites) == []
+    assert len(sites) == len(MAPPED_SITES) + len(EXEMPTIONS)
 
 
 def test_every_registry_use_is_covered_by_launch_and_command_sites() -> None:
     launch_uses = {
         uid
-        for (path, _fn, _idx), uses in MAPPED_LAUNCH_SITES.items()
-        if path not in ("looper/agents/model_uses.py", "looper/agents/prompt_preview.py")
+        for (kind, path, _fn, _idx, _tgt), uses in MAPPED_SITES.items()
+        if kind == "launch" and path not in ("looper/agents/model_uses.py", "looper/agents/prompt_preview.py")
         for uid in uses
     }
-    command_uses = {uid for uses in MAPPED_COMMAND_SITES.values() for uid in uses}
+    command_uses = {
+        uid for (kind, *_), uses in MAPPED_SITES.items() if kind == "command" for uid in uses
+    }
     assert launch_uses == REGISTRY_IDS
     assert command_uses == REGISTRY_IDS
 
 
-# --- Positive controls ---
+# --- Positive & negative controls ---
 
 
-def test_positive_control_registered_launch_and_unrelated_symbols_pass(tmp_path: Path) -> None:
+def _scan_snippet(tmp_path: Path, filename: str, source: str) -> list[Site]:
     agents = tmp_path / "looper" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "valid.py").write_text(
-        "from looper.agents.agent_settings import AgentType, Launch\n"
-        "\n"
-        "def run_worker(settings):\n"
-        "    launch = Launch(settings, role=AgentType.WORKER)\n"
-        "    return launch.runtime.run_command('bin', launch=launch)\n",
-        encoding="utf-8",
-    )
-    (agents / "decoy.py").write_text(
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / filename).write_text(source, encoding="utf-8")
+    return scan_model_sites(tmp_path / "looper", root=tmp_path)
+
+
+def test_positive_control_registered_launch_and_decoys_pass(tmp_path: Path) -> None:
+    _scan_snippet(
+        tmp_path,
+        "decoy.py",
         "# Launch(settings) and import anthropic in comments are ignored\n"
-        "TEXT = 'import openai; Launch(settings)'\n"
-        "\n"
-        "class Launch:\n"
-        "    pass\n"
-        "\n"
-        "def unrelated():\n"
-        "    return Launch()\n",
-        encoding="utf-8",
+        "TEXT = 'import openai; runtime.run_command()'\n"
+        "class Launch:\n    pass\n"
+        "def unrelated():\n    return Launch()\n",
     )
-    launches, commands, sdks = scan_model_sites(tmp_path / "looper", root=tmp_path)
-    assert launches == [LaunchSite("looper/agents/valid.py", "run_worker", 0, "static", ("WORKER",))]
-    assert commands == [CommandSite("looper/agents/valid.py", "run_worker", 0, "run_command")]
-    assert sdks == []
-    problems = check_sites(
-        launches,
-        commands,
-        sdks,
-        mapped_launches={("looper/agents/valid.py", "run_worker", 0): ("worker",)},
-        exempt_launches={},
-        mapped_commands={("looper/agents/valid.py", "run_worker", 0, "run_command"): ("worker",)},
-        exempt_commands={},
-        exempt_sdks={},
+    sites = _scan_snippet(
+        tmp_path,
+        "valid.py",
+        "from looper.agents.agent_settings import AgentType, Launch\n"
+        "def run_worker(s):\n"
+        "    launch = Launch(s, role=AgentType.WORKER)\n"
+        "    return launch.runtime.run_command('bin', launch=launch)\n",
     )
-    assert problems == []
-
-
-# --- Negative controls across all entry points ---
+    assert [(s.kind, s.function, s.target, s.role_kind, s.static_roles) for s in sites] == [
+        ("launch", "run_worker", "Launch", "static", ("WORKER",)),
+        ("command", "run_worker", "run_command", "", ()),
+    ]
+    assert check_sites(
+        sites,
+        mapped={
+            ("launch", "looper/agents/valid.py", "run_worker", 0, "Launch"): ("worker",),
+            ("command", "looper/agents/valid.py", "run_worker", 0, "run_command"): ("worker",),
+        },
+        exemptions={},
+    ) == []
 
 
 @pytest.mark.parametrize(
     "source",
     [
-        "from looper.agents.agent_settings import AgentType, Launch\n"
-        "def f(s):\n    return Launch(s, role=AgentType.WORKER)\n",
-        "from looper.agents.agent_settings import Launch as L\n"
-        "def f(s):\n    return L(s)\n",
-        "from looper.agents import agent_settings as cfg\n"
-        "def f(s):\n    return cfg.Launch(s)\n",
-        "from . import agent_settings\n"
-        "def f(s):\n    ctor = agent_settings.Launch\n    return ctor(s)\n",
-        "from . import agent_settings\n"
-        "def f(s):\n    return getattr(agent_settings, 'Launch')(s)\n",
-        "def f(s):\n"
-        "    from .agent_settings import *\n"
-        "    return Launch(s)\n",
+        "from looper.agents.agent_settings import AgentType, Launch\ndef f(s):\n    return Launch(s, role=AgentType.WORKER)\n",
+        "from looper.agents.agent_settings import Launch as L\ndef f(s):\n    return L(s)\n",
+        "from looper.agents import agent_settings as cfg\ndef f(s):\n    return cfg.Launch(s)\n",
+        "from . import agent_settings\ndef f(s):\n    ctor = agent_settings.Launch\n    return ctor(s)\n",
+        "from . import agent_settings\ndef f(s):\n    return getattr(agent_settings, 'Launch')(s)\n",
+        "def f(s):\n    from .agent_settings import *\n    return Launch(s)\n",
     ],
     ids=["direct", "aliased", "module-attr", "rebound", "getattr", "star-import"],
 )
-def test_negative_control_unregistered_launch_call_fails(tmp_path: Path, source: str) -> None:
-    agents = tmp_path / "looper" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "rogue.py").write_text(source, encoding="utf-8")
-    launches, commands, sdks = scan_model_sites(tmp_path / "looper", root=tmp_path)
-    assert len(launches) == 1
-    problems = check_sites(
-        launches, commands, sdks,
-        mapped_launches={}, exempt_launches={}, mapped_commands={}, exempt_commands={}, exempt_sdks={},
-    )
-    assert any("unregistered Launch(...) call" in item for item in problems)
+def test_negative_control_unregistered_launch_forms_fail(tmp_path: Path, source: str) -> None:
+    sites = _scan_snippet(tmp_path, "rogue.py", source)
+    assert [(v.code, v.key) for v in check_sites(sites, mapped={}, exemptions={})] == [
+        ("unregistered_launch", ("launch", "looper/agents/rogue.py", "f", 0, "Launch")),
+    ]
 
 
-def test_negative_control_role_none_or_role_mismatch_fails(tmp_path: Path) -> None:
-    agents = tmp_path / "looper" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "bad_roles.py").write_text(
+def test_negative_control_missing_or_mismatched_role_fails(tmp_path: Path) -> None:
+    sites = _scan_snippet(
+        tmp_path,
+        "bad_roles.py",
+        "from looper.agents import agent_settings as cfg\n"
         "from looper.agents.agent_settings import AgentType, Launch\n"
         "def omitted(s):\n    return Launch(s)\n"
         "def explicit_none(s):\n    return Launch(s, role=None)\n"
-        "def wrong_role(s):\n    return Launch(s, role=AgentType.WORKER)\n",
-        encoding="utf-8",
+        "def wrong_role(s):\n    return Launch(s, role=cfg.AgentType.WORKER)\n",
     )
-    launches, commands, sdks = scan_model_sites(tmp_path / "looper", root=tmp_path)
     problems = check_sites(
-        launches,
-        commands,
-        sdks,
-        mapped_launches={
-            ("looper/agents/bad_roles.py", "omitted", 0): ("worker",),
-            ("looper/agents/bad_roles.py", "explicit_none", 0): ("worker",),
-            ("looper/agents/bad_roles.py", "wrong_role", 0): ("planner",),
+        sites,
+        mapped={
+            ("launch", "looper/agents/bad_roles.py", "omitted", 0, "Launch"): ("worker",),
+            ("launch", "looper/agents/bad_roles.py", "explicit_none", 0, "Launch"): ("worker",),
+            ("launch", "looper/agents/bad_roles.py", "wrong_role", 0, "Launch"): ("planner",),
         },
-        exempt_launches={},
-        mapped_commands={},
-        exempt_commands={},
-        exempt_sdks={},
+        exemptions={},
     )
-    assert len(problems) == 3
-    assert any("omitted:0: Launch(...) omits role or passes role=None" in item for item in problems)
-    assert any("explicit_none:0: Launch(...) omits role or passes role=None" in item for item in problems)
-    assert any("wrong_role:0: Launch role AgentType.WORKER does not match mapped uses" in item for item in problems)
+    assert [(v.code, v.key[2]) for v in problems] == [
+        ("missing_role", "omitted"),
+        ("missing_role", "explicit_none"),
+        ("role_mismatch", "wrong_role"),
+    ]
 
 
-@pytest.mark.parametrize("method", sorted(COMMAND_METHODS))
-def test_negative_control_unregistered_runtime_command_fails(tmp_path: Path, method: str) -> None:
-    agents = tmp_path / "looper" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "rogue_cmd.py").write_text(
-        f"def f(runtime):\n    return runtime.{method}('bin')\n",
-        encoding="utf-8",
+def test_negative_control_unregistered_command_and_sdk_imports_fail(tmp_path: Path) -> None:
+    sites = _scan_snippet(
+        tmp_path,
+        "rogue_all.py",
+        "import anthropic\n"
+        "from openai import AsyncOpenAI\n"
+        "import importlib\n"
+        "from importlib import import_module\n"
+        "def f(rt):\n"
+        "    importlib.import_module('anthropic')\n"
+        "    import_module('openai.types')\n"
+        "    fn = rt.run_command\n"
+        "    getattr(rt, 'resident_command')\n"
+        "    return fn, rt.consult_command('bin')\n",
     )
-    launches, commands, sdks = scan_model_sites(tmp_path / "looper", root=tmp_path)
-    problems = check_sites(
-        launches, commands, sdks,
-        mapped_launches={}, exempt_launches={}, mapped_commands={}, exempt_commands={}, exempt_sdks={},
-    )
-    assert any(f"unregistered runtime .{method} reference" in item for item in problems)
+    assert [(v.code, v.key[4]) for v in check_sites(sites, mapped={}, exemptions={})] == [
+        ("direct_sdk_import", "anthropic"),
+        ("direct_sdk_import", "openai"),
+        ("direct_sdk_import", "anthropic"),
+        ("direct_sdk_import", "openai"),
+        ("unregistered_command", "run_command"),
+        ("unregistered_command", "resident_command"),
+        ("unregistered_command", "consult_command"),
+    ]
 
 
-@pytest.mark.parametrize(
-    "source, expected_sdk",
-    [
-        ("import anthropic\n", "anthropic"),
-        ("from anthropic import AsyncAnthropic\n", "anthropic"),
-        ("import openai\n", "openai"),
-        ("from openai import AsyncOpenAI\n", "openai"),
-        ("import importlib\ndef f():\n    return importlib.import_module('anthropic')\n", "anthropic"),
-        ("from importlib import import_module\ndef f():\n    return import_module('openai.types')\n", "openai"),
-    ],
-    ids=["import-anthropic", "from-anthropic", "import-openai", "from-openai", "importlib-anthropic", "importlib-openai"],
-)
-def test_negative_control_direct_sdk_import_fails(tmp_path: Path, source: str, expected_sdk: str) -> None:
-    agents = tmp_path / "looper" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "rogue_sdk.py").write_text(source, encoding="utf-8")
-    launches, commands, sdks = scan_model_sites(tmp_path / "looper", root=tmp_path)
-    problems = check_sites(
-        launches, commands, sdks,
-        mapped_launches={}, exempt_launches={}, mapped_commands={}, exempt_commands={}, exempt_sdks={},
-    )
-    assert any(f"direct '{expected_sdk}' SDK import bypasses AgentProfile resolution" in item for item in problems)
-
-
-def test_negative_control_empty_exemption_reason_and_stale_entries_fail() -> None:
+def test_negative_control_table_hygiene_fails() -> None:
     problems = check_sites(
         [],
-        [],
-        [],
-        mapped_launches={("looper/agents/gone.py", "fn", 0): ("not_a_real_use",)},
-        exempt_launches={("looper/agents/gone.py", "fn2", 0): "   "},
-        mapped_commands={("looper/agents/gone.py", "fn", 0, "run_command"): ("worker",)},
-        exempt_commands={("looper/agents/gone.py", "fn3", 0, "consult_command"): ""},
-        exempt_sdks={("looper/agents/gone.py", "fn4", 0, "anthropic"): ""},
+        mapped={("launch", "looper/agents/gone.py", "fn", 0, "Launch"): ("not_a_real_use",)},
+        exemptions={("sdk", "looper/agents/gone.py", "fn2", 0, "anthropic"): "   "},
     )
-    assert any("unknown REGISTRY use id(s): not_a_real_use" in item for item in problems)
-    assert any("exemption requires a non-empty reason" in item for item in problems)
-    assert any("stale MAPPED_LAUNCH_SITES" in item for item in problems)
-    assert any("stale EXEMPT_LAUNCH_SITES" in item for item in problems)
-    assert any("stale MAPPED_COMMAND_SITES" in item for item in problems)
-    assert any("stale EXEMPT_COMMAND_SITES" in item for item in problems)
-    assert any("stale EXEMPT_SDK_IMPORTS" in item for item in problems)
+    assert {v.code for v in problems} == {
+        "unknown_use_id",
+        "empty_exemption_reason",
+        "stale_mapping",
+        "stale_exemption",
+    }
