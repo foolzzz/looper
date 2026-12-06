@@ -363,7 +363,7 @@ class ConsultService:
             if settings.profile_error:
                 raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.profile_error)
         budget = min(limits.consult_budget_usd, settings.max_budget_usd or limits.consult_budget_usd)
-        launch = Launch(replace(settings, max_budget_usd=budget), role=agent, access=Access.CONSULT)
+        launch = Launch(replace(settings, max_budget_usd=budget), role=agent, access=Access.CONSULT, use_id="consult")
         launch = await llmrec.attach(launch, agent_id=run_id, task_id=task_id)
         from .llmrec.gateway import price_blocks_cap
 
