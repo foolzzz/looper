@@ -229,6 +229,41 @@ def test_bodyless_probe_is_forwarded_and_counted_as_skipped(tmp_path, method, pr
     asyncio.run(bounded())
 
 
+def test_bodyless_model_request_is_counted_as_gap(tmp_path):
+    async def upstream(reader, writer):
+        try:
+            await reader.readuntil(b'\r\n\r\n')
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}')
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def check():
+        async with await asyncio.start_server(upstream, '127.0.0.1', 0) as server:
+            value = route(tmp_path, f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}')
+            proxy = Proxy(tmp_path, sink=Sink())
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    base = f'http://127.0.0.1:{proxy.port}'
+                    assert (await client.post(f'{base}/r/{value.id}/v1/messages')).status_code == 200
+                    async with asyncio.timeout(3):
+                        while True:
+                            health = (await client.get(base + '/llmrec/health')).json()
+                            if sum(health[key] for key in ('recorded', 'gaps', 'dropped', 'skipped')):
+                                break
+                            await asyncio.sleep(0.01)
+                    assert health['gaps'] == 1
+                    assert health['gap_reasons'] == {'unparsable_request': 1}
+                    assert health['skipped'] == 0
+                    assert health['skip_reasons'] == {}
+            finally:
+                await proxy.close(grace_s=0)
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize('source', ['provider', 'role'])
 @pytest.mark.parametrize('variable', ['NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
                                     'SSL_CERT_FILE', 'SSL_CERT_DIR'])

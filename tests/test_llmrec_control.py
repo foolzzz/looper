@@ -130,7 +130,7 @@ def test_self_check_reports_gaps_through_proxy_status(tmp_path, monkeypatch):
     proxy = Proxy(tmp_path, sink=sink)
     owner = control.ProxyControl(tmp_path, '', enabled=True)
     monkeypatch.setattr(owner, '_health', AsyncMock(return_value={
-        **proxy.stats, 'skipped': 2, 'skip_reasons': {'non_model_no_body': 2},
+        **proxy.stats, 'requests': 9, 'skipped': 2, 'skip_reasons': {'non_model_no_body': 2},
     }))
     monkeypatch.setattr(owner, '_state', lambda: {'port': 1234, 'pid': 1})
     monkeypatch.setattr(control, '_control', owner)
@@ -145,7 +145,8 @@ def test_self_check_reports_gaps_through_proxy_status(tmp_path, monkeypatch):
     assert check.status == self_check.WARN
     assert 'gaps=3' in check.detail and 'rejected_by_database' in check.detail
     fresh = Proxy(tmp_path, sink=DbSink(None))
-    monkeypatch.setattr(owner, '_health', AsyncMock(return_value=fresh.stats))
+    monkeypatch.setattr(owner, '_health', AsyncMock(return_value={
+        **fresh.stats, 'requests': 1, 'skipped': 1, 'skip_reasons': {'non_model_no_body': 1}}))
     assert asyncio.run(self_check.llmrec_check()).status == self_check.OK
 
 
