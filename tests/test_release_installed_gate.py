@@ -72,7 +72,7 @@ def test_release_requires_success_at_pr_head(
             {"jobs": [] if job_state is None else [{
                 "name": "unrelated" if job_state == "unrelated" else "installed",
                 "status": "in_progress" if job_state == "in_progress" else "completed",
-                "conclusion": "success" if job_state == "unrelated" else job_state,
+                "conclusion": "success" if job_state in ("unrelated", "in_progress") else job_state,
             }]}
         ],
     }
@@ -98,9 +98,10 @@ def test_release_requires_success_at_pr_head(
                 job_detail = "installed job missing"
             elif job_state == "unavailable":
                 job_detail = "could not read installed jobs"
+            elif job_state == "in_progress":
+                job_detail = "installed job in_progress/success"
             else:
-                job_status = "in_progress" if job_state == "in_progress" else "completed"
-                job_detail = f"installed job {job_status}/{job_state}"
+                job_detail = f"installed job completed/{job_state}"
             assert job_detail in message
     else:
         assert "no run" in message
