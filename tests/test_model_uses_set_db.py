@@ -578,6 +578,87 @@ def test_the_manager_use_warns_but_saves_when_its_runtime_cannot_run_restricted_
     run_db(check, monkeypatch)
 
 
+def test_agy_profile_supports_only_worker_and_reviewer(monkeypatch, tmp_path):
+    from fake_claude import fake_claude
+
+    from looper import loopercli
+    from looper.agents import profile_registry
+    from looper.agents.runtimes import instructions
+    from tests.test_profile_registry_db import _ok, _registry
+
+    executable = fake_claude(tmp_path / "agy", """
+import sys
+assert sys.argv[1] == "--version"
+print("1.5.25")
+""")
+    monkeypatch.setattr(instructions, "_runtime_root", tmp_path / "runtime")
+    monkeypatch.setattr(adapter("agy"), "default_executable", str(executable))
+    monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", str(executable))
+
+    expected = {
+        "manager": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "manager.background": ["runtime_lacks_resident_session", "runtime_lacks_resume", "read_only_not_enforced"],
+        "manager.handoff": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "planner": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "gate": ["runtime_lacks_resident_session", "runtime_lacks_resume", "read_only_not_enforced"],
+        "consult": ["read_only_not_enforced", "consult_fork_unsupported"],
+        "explorer": ["read_only_not_enforced"],
+        "task_manager": ["runtime_lacks_resident_session", "runtime_lacks_resume", "not_claude_code"],
+        **{key: ["runtime_lacks_no_tools"] for key in (
+            "processor.subscription", "processor.extraction", "processor.intent_recognition",
+            "processor.leads_backfill", "leads_check", "advisor", "advice_check",
+            "outbound_check", "memory_draft", "memory_retro")},
+    }
+
+    async def check(pool):
+        await profile_registry._detect(adapter("agy"))
+        registry = await _registry()
+        provider = next(row for row in registry["providers"] if row["provider_id"] == "prov-agy-login")
+        assert (provider["builtin"], provider["vendor_type"], provider["auth"], provider["oauth_runtime_type"]) == (
+            True, "agy-login", "oauth", "agy")
+        assert provider["login"]["state"] == "unknown"
+        assert next(row for row in registry["runtimes"] if row["runtime_id"] == "rt-agy")["version"] == "1.5.25"
+        assert provider["suggested_models"] == []
+        assert not [row for row in registry["models"] if row["provider_id"] == provider["provider_id"]]
+        parser = loopercli.build_parser(api_v1.document())
+        args = parser.parse_args([
+            "models", "create", "--provider", provider["provider_id"],
+            "--name", "operator-selected-model", "--protocol", "openai-responses",
+        ])
+        operation = args._generated
+        assert operation.path == "/api/v1/ops/models/create"
+        model = (await _ok(operation.method, operation.path, loopercli.request_body(args, operation)))["model"]
+        assert all(price["source"] == "unknown" for price in model["prices"].values())
+        # Isolate runtime compatibility from the extra refusal for unpriced capped uses.
+        from looper.agents.profile_registry import PRICE_FIELDS
+        await pool.execute("UPDATE llm_models SET " + ", ".join(f"{field} = 1" for field in PRICE_FIELDS)
+                           + " WHERE id = $1", model["model_id"])
+        args = parser.parse_args([
+            "profiles", "create", "--name", "Agy run", "--runtime-id", "rt-agy", "--model-id", model["model_id"],
+        ])
+        operation = args._generated
+        assert operation.path == "/api/v1/profiles/create"
+        profile = (await _ok(operation.method, operation.path, loopercli.request_body(args, operation)))["profile"]
+        assert set(profile["roles"]) == {"worker", "reviewer"}
+        profile_id = profile["profile_id"]
+        for use in REGISTRY:
+            if use.id in ("worker", "reviewer"):
+                outcome = await _call("model_uses.set", {"use_id": use.id, "profile_id": profile_id})
+                assert outcome["status"] == "applied"
+            elif use.follows is None or use.id in {"manager.background", "gate"}:
+                refused = await _refused("model_uses.set", {"use_id": use.id, "profile_id": profile_id})
+                assert refused.details["reasons"] == expected[use.id]
+        listed = {row["id"]: row for row in (await list_uses())["uses"]}
+        assert set(listed) == set(expected) | {"worker", "reviewer"}
+        for use_id, row in listed.items():
+            option = next(p for p in row["compatible_profiles"] if p["profile_id"] == profile_id)
+            assert option["reasons"] == expected.get(use_id, []), use_id
+            assert option["compatible"] == (use_id not in expected)
+        assert await _role_rows(pool) == [("reviewer", profile_id), ("worker", profile_id)]
+
+    run_db(check, monkeypatch)
+
+
 @pytest.mark.parametrize(("use_id", "parent_use", "parent_role"), [
     ("manager.background", "manager", "manager"),
     ("gate", "planner", "planner"),
