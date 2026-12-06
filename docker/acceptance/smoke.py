@@ -20,6 +20,7 @@ def smoke(stack, image):
     stack.start(image)
     assert stack.exec("id", "-u").stdout.strip() == "10001"
     assert stack.exec("id", "-g").stdout.strip() == "10001"
+    assert stack.exec("ps", "-o", "pid=,lstart=", "-p", "1").stdout.strip()
     assert stack.sql("SELECT count(*) FROM schema_migrations").isdigit()
     assert int(stack.sql("SELECT count(*) FROM schema_migrations")) > 0
     assert stack.sql("SELECT count(*) FROM pg_extension WHERE extname='pg_trgm'") == "1"

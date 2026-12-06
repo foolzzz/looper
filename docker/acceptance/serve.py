@@ -65,7 +65,7 @@ def append(event):
 
 async def register(self, adapter):
     await original_register(self, adapter)
-    if adapter is not self._channels.get("web"):
+    if adapter.channel_type != "web":
         return
     chat_settings.set_outbound_enabled(True)
     bridge.unlink(missing_ok=True)

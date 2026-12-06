@@ -108,6 +108,30 @@ jobs:
           docker/acceptance/upgrade.sh \
             --previous-image looper:compose-previous --candidate-image looper:compose-candidate
 
+      - name: Verify mutation controls for a changed key and absent Compose grace
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'git checkout -- docker/acceptance/fake_agent.py compose.yaml' EXIT
+          sed -i -E 's/^(    key = ).*$/\1os.urandom(24).hex()/' docker/acceptance/fake_agent.py
+          grep -F 'key = os.urandom(24).hex()' docker/acceptance/fake_agent.py
+          if docker/acceptance/upgrade.sh --previous-image looper:compose-previous \
+              --candidate-image looper:compose-candidate > "$RUNNER_TEMP/m1.log" 2>&1; then
+            cat "$RUNNER_TEMP/m1.log"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/m1.log"
+          grep -F 'expected one actual Telegram HTTP send, got 2' "$RUNNER_TEMP/m1.log"
+          git checkout -- docker/acceptance/fake_agent.py
+          sed -i '/^    stop_grace_period:/d' compose.yaml
+          if python3 docker/acceptance/smoke.py --candidate-image looper:compose-candidate \
+              > "$RUNNER_TEMP/m4.log" 2>&1; then
+            cat "$RUNNER_TEMP/m4.log"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/m4.log"
+          grep -F 'expected 30 seconds of configured grace, got' "$RUNNER_TEMP/m4.log"
+
   docker-build-and-verify:
     name: Build and verify amd64 base image
     runs-on: ubuntu-latest

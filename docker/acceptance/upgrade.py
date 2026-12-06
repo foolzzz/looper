@@ -204,7 +204,8 @@ def interruption(previous, candidate, force):
                 verify_interruption(stack, fake, previous, candidate, force)
             except Exception:
                 logs = stack.compose("logs", "--tail", "250", check=False)
-                print(logs.stdout + logs.stderr, flush=True)
+                errors = stack.exec("cat", f"{STATE}/agent-errors.log", check=False)
+                print(logs.stdout + logs.stderr + errors.stdout, flush=True)
                 raise
             finally:
                 stack.close()
@@ -232,6 +233,8 @@ def verify_interruption(stack, fake, previous, candidate, force):
         return [run for run in stack.api("runs/for_task", {"task_id": task})["runs"] if run["role"] == "worker"]
 
     def barrier():
+        if stack.exec("test", "-s", f"{STATE}/agent-errors.log", check=False).returncode == 0:
+            raise AssertionError("the synthetic runtime exited before the send barrier")
         if stack.exec("test", "-f", f"{STATE}/worker-blocked", check=False).returncode:
             return None
         runs = workers()
