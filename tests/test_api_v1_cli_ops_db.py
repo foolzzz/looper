@@ -53,9 +53,11 @@ def test_config_round_trip_matches_dashboard_and_refuses_client_imports(
             assert not new_export.get("managers")
             status, _, again = await request("/api/v1/config/import_preview", {"document": new_export})
             assert status == 200 and again["result"]["plan"]["changes"] == []
+            assert "modes" not in again["result"]["plan"]["counts"]
             status, _, applied = await request("/api/v1/config/import_apply", {"import_id": again["result"]["import_id"]})
             assert status == 200 and applied["result"]["plan"]["applied"]
             assert applied["result"]["plan"]["changes"] == []
+            assert "modes" not in applied["result"]["plan"]["counts"]
             assert await pool.fetchval("SELECT background FROM projects WHERE name='Portable'") == "context"
             # An API client reaches none of it.
             for path, body in (("/api/v1/config/export", {}), ("/api/v1/config/import_preview", {"document": document}),

@@ -10,7 +10,7 @@ from tests.db_support import DSN, run_db, v1_api
 
 
 @pytest.mark.parametrize("supplied", [None, "loopx-config/v1", "looper-config/v1", "looper-config/v2",
-                                      "looper-config/v3", "looper-config/v5", "unknown"])
+                                      "looper-config/v3", "looper-config/v6", "unknown"])
 @pytest.mark.parametrize("path", ["file", "preview", "apply"])
 def test_only_current_format_reaches_destination(supplied, path, tmp_path):
     data = {"format": supplied} if supplied is not None else {}

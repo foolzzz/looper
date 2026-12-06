@@ -15,7 +15,13 @@ def test_save_copy_update_and_delete_preserve_global_profiles(monkeypatch):
         saved = await model_modes.copy_mode("claude", "My Claude")
         assert saved["usable"]
         key = saved["key"]
+        with pytest.raises(OpError) as duplicate:
+            await model_modes.copy_mode("claude", "  MY CLAUDE  ")
+        assert duplicate.value.details["reason"] == "name_conflict"
         assert (await model_modes.update_mode(key, name="My other Claude"))["key"] == key
+        with pytest.raises(OpError) as readonly:
+            await model_modes.update_mode("claude", name="Renamed")
+        assert readonly.value.details["reason"] == "builtin_readonly"
         with pytest.raises(OpError) as error:
             await model_modes.delete_mode("claude")
         assert error.value.details["reason"] == "builtin_readonly"

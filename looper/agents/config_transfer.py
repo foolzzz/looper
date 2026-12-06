@@ -2998,9 +2998,10 @@ async def _import_modes(importer: _Importer, section: Mapping[str, Any]) -> None
             return
         key = mode.key
     previous = await conn.fetchval("SELECT active_key FROM model_mode_state WHERE singleton") if stored else None
-    importer.record("modes", "active", Action.UNCHANGED if key == previous else Action.CHANGED,
-                    () if key == previous else ("active",))
-    if importer.apply and key != previous:
+    if key == previous:
+        return
+    importer.record("modes", "active", Action.CHANGED, ("active",))
+    if importer.apply:
         await model_modes._set_active(conn, key)
 
 

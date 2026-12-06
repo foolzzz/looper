@@ -275,7 +275,7 @@ def test_duplicate_final_actual_app_identity_rejects_atomically(monkeypatch: pyt
 
 
 @pytest.mark.parametrize("version", ["loopx-config/v1", "looper-config/v1", "looper-config/v2", "looper-config/v3",
-                                     None, "looper-config/v5", "unknown"])
+                                     None, "looper-config/v6", "unknown"])
 def test_unsupported_file_formats_require_the_bridge_before_bot_admission(version: str | None, tmp_path: Any) -> None:
     path = tmp_path / "unsupported.json"
     document = _document(_bot())
