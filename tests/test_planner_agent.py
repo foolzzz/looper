@@ -34,6 +34,7 @@ from looper.agents.message import (
     TASK_ROUTER_ADDRESS,
     MessageEnvelope,
     MessageType,
+    RestartMode,
     channel_address,
     planner_address,
 )
@@ -576,6 +577,89 @@ class TestPlanning:
         assert agent_db.update_task_phase.await_args_list[-1].args == ("t1", "failed")
         assert any(line.startswith("Task failed: Planning failed") for line in activity(agent_db))
         assert len(claude.turns()) == 2
+
+    def test_first_plan_save_exhausted(self, planner_claude: Any, agent_db: Any) -> None:
+        attempts: list[list[str]] = []
+
+        async def save(task_id: str, **fields: Any) -> None:
+            if fields["plan"] and fields["plan"]["status"] == "executing":
+                attempts.append([row["id"] for row in fields["steps"]])
+                raise OSError("database unavailable")
+            await agent_db.store.save(task_id, **fields)
+
+        agent_db.save_plan.side_effect = save
+        asyncio.run(agent_db.store.add_supplement("t1", "Include a CLI.", via="chat"))
+        h = drive(planner_claude(plan(step("s1")), decide("accept")), always(WORK_OK))
+
+        assert h.dispatched == []
+        assert not any(e.message_type == MessageType.TASK_ACCEPTED for e in h.statuses)
+        assert h.statuses == [h.final()]
+        assert [call.args[1] for call in agent_db.update_task_phase.await_args_list] == ["planning", "failed"]
+        assert "could not save the plan" in h.final().payload["summary"]
+        assert not asyncio.run(agent_db.store.pending("t1")).empty
+        assert len(attempts) == 3 and attempts[0] == attempts[1] == attempts[2]
+        assert not agent_db.store.steps.get("t1")
+
+    def test_first_plan_save_recovers_on_retry(self, planner_claude: Any, agent_db: Any) -> None:
+        saved_steps: list[list[str]] = []
+        accepted_with_plan: list[bool] = []
+
+        async def save(task_id: str, **fields: Any) -> None:
+            if fields["plan"] and fields["plan"]["status"] == "executing" and any(
+                row["status"] == "pending" for row in fields["steps"]
+            ):
+                saved_steps.append([row["id"] for row in fields["steps"]])
+                if len(saved_steps) == 1:
+                    raise OSError("database temporarily unavailable")
+            await agent_db.store.save(task_id, **fields)
+
+        def accepted(_: MessageEnvelope) -> None:
+            accepted_with_plan.append(
+                agent_db.store.plans["t1"]["status"] == "executing" and bool(agent_db.store.steps.get("t1"))
+            )
+
+        async def scenario(h: Harness) -> None:
+            h.bus.subscribe_topic(MessageType.TASK_ACCEPTED, accepted)
+            await h.start()
+            await h.finished()
+
+        agent_db.save_plan.side_effect = save
+        h = drive(planner_claude(plan(step("s1")), decide("accept")), always(WORK_OK), scenario)
+
+        assert accepted_with_plan == [True]
+        assert h.final().payload["status"] == "completed"
+        assert len(h.dispatched) == 1
+        assert sum(e.message_type == MessageType.TASK_ACCEPTED for e in h.statuses) == 1
+        assert len(saved_steps) == 2 and saved_steps[0] == saved_steps[1]
+
+    def test_retry_after_first_plan_was_never_saved(self, planner_claude: Any, agent_db: Any) -> None:
+        async def unavailable(task_id: str, **fields: Any) -> None:
+            raise OSError("database unavailable")
+
+        claude = planner_claude(plan(step("initial")), plan(step("retried")), decide("accept"))
+        agent_db.save_plan.side_effect = unavailable
+
+        async def scenario(h: Harness) -> None:
+            await h.start()
+            await h.until(lambda: h.final() or h.dispatched)
+            assert h.final() and h.final().payload["status"] == "failed"
+            await h.planner.stop()
+            assert "t1" not in agent_db.store.plans
+            agent_db.save_plan.side_effect = agent_db.store.save
+            h.statuses.clear()
+            h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
+            await h.planner.start(h.bus)
+            await h.bus.publish(MessageEnvelope.create(
+                source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
+                payload={"restart": RestartMode.CONTINUE, "requirement": "build the calc package",
+                         "work_dir": str(h.work_dir), "project_id": "proj-1"},
+                correlation_id="corr-1",
+            ))
+            assert (await h.finished()).payload["status"] == "completed"
+
+        h = drive(claude, always(WORK_OK), scenario)
+        assert [e.payload["instruction"] for e in h.dispatched] == ["do retried"]
+        assert [turn["text"].split()[0] for turn in claude.turns()] == ["[PLAN]", "[PLAN]", "[DECISION]"]
 
     def test_turn_over_the_time_limit_fails_planning(
         self, planner_claude: Any, monkeypatch: pytest.MonkeyPatch,

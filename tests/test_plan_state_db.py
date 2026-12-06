@@ -100,6 +100,7 @@ def test_resumable_tasks_and_restart_cleanup(monkeypatch: pytest.MonkeyPatch) ->
                                              ("task-stopped", "stopped", "executing"),
                                              ("task-unplanned", "running", None),
                                              ("task-planning", "planning", "planning"),
+                                             ("task-no-plan-row", "planning", None),
                                              ("task-gated", "waiting_user", "executing"),
                                              # A wait holds it and its plan is still live, so a start resumes it.
                                              ("task-waits", "waiting", "executing"),
@@ -120,7 +121,7 @@ def test_resumable_tasks_and_restart_cleanup(monkeypatch: pytest.MonkeyPatch) ->
         statuses = {t["id"]: t["status"] for t in await tasks.list_tasks(pool=pool)}
         assert statuses == {"task-live": "running", "task-review": "running", "task-verifying": "verifying",
                             "task-ended": "stopped", "task-stopped": "stopped", "task-unplanned": "stopped",
-                            "task-planning": "stopped", "task-gated": "waiting_user", "task-waits": "waiting",
+                            "task-planning": "stopped", "task-no-plan-row": "stopped", "task-gated": "waiting_user", "task-waits": "waiting",
                             "task-waiting": "pending", "task-restarting": "pending"}
         # Once the agents are up, the TaskRouter resumes the one and starts the other.
         called: list[tuple[str, list[str]]] = []
