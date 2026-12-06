@@ -176,12 +176,18 @@ class TelegramChannelAdapter(ChannelAdapter):
             TypeHandler,
             filters,
         )
-        from telegram import LinkPreviewOptions, Update
+        from telegram import BotCommand, LinkPreviewOptions, Update
         from telegram.request import HTTPXRequest
         from .telegram_request import GatedRequest, TelegramOutboxTransport
 
         self._bus = bus
         self._running = True
+
+        async def register_commands() -> None:
+            try:
+                await self._app.bot.set_my_commands([BotCommand(name, desc) for name, desc in bot_commands()])
+            except Exception:
+                logger.warning("telegram set_my_commands failed", exc_info=True)
 
         add_secret(self._bot_token)  # python-telegram-bot puts it in every request URL and in the Bot's repr
         try:
@@ -210,8 +216,10 @@ class TelegramChannelAdapter(ChannelAdapter):
             self._channel_outbox = Outbox(
                 self.channel_id, TelegramOutboxTransport(lambda: self._app.bot), self._gateway,
                 protocol=OutboundProtocol.TELEGRAM, enabled=chat_settings.outbound_enabled)
+            self._channel_outbox.startup_gate = self.outbound_gate
             self._requests = (PollingRequest(connection_pool_size=1), GatedRequest(
-                self._gateway, enabled=chat_settings.outbound_enabled, connection_pool_size=256))
+                self._gateway, enabled=chat_settings.outbound_enabled, startup_gate=self.outbound_gate,
+                connection_pool_size=256))
             builder.get_updates_request(self._requests[0])
             builder.request(self._requests[1])
             builder.update_queue(self._inbox)
@@ -243,16 +251,13 @@ class TelegramChannelAdapter(ChannelAdapter):
             await self._channel_outbox.start_if_needed()
             await self._inbox.polling_started(int(datetime.now(timezone.utc).timestamp()))
             await self._inbox.replay(self._app.bot)
-            try:
-                from telegram import BotCommand
-
-                await self._app.bot.set_my_commands(
-                    [BotCommand(name, desc) for name, desc in bot_commands()]
-                )
-            except Exception:
-                logger.warning("telegram set_my_commands failed", exc_info=True)
+            defer_commands = self.outbound_gate is not None and not self.outbound_gate.is_open
+            if not defer_commands:
+                await register_commands()
             await self._app.start()
             await self._app.updater.start_polling(drop_pending_updates=False)  # type: ignore[union-attr]
+            if defer_commands:
+                self._app.create_task(register_commands(), name=f"{self.channel_id}.set_commands")
         except BaseException:
             await self.stop()
             raise
