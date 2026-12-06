@@ -85,6 +85,7 @@ from .tiers import triage_background
 from .tiers.manager import DEFAULT_MANAGER_ID, ManagerConfig
 from .tiers.task import TaskRouter
 from .tiers.worker import WorkerConfig, WorkerPool
+from .worker_confinement import Host as WorkerConfinementHost
 
 logger = logging.getLogger(__name__)
 
@@ -1599,7 +1600,8 @@ async def _run_agent_system_watched(
             worker_config = WorkerConfig(claude_bin=claude_bin)
             worker_pool = WorkerPool(config=worker_config, runtime_root=runtime_root, drain=drain,
                                      keeper=KeeperSettings(epoch) if lease is not None else None,
-                                     on_stale=lease.lose if lease is not None else None)
+                                     on_stale=lease.lose if lease is not None else None,
+                                     confinement_host=WorkerConfinementHost(ops.path, ops.database_url, port))
             worker_pool.set_candidates(scan.candidates)
             worker_pool._ended_at_start.update(scan.ended)
             if lease is not None:
@@ -1645,7 +1647,7 @@ async def _run_agent_system_watched(
         # The web adapter is registered long before these bots. Send only after every adapter is registered:
         # a Telegram or Lark question sent earlier is "not running" and stays unsent. The gate is already open.
         # A later unanswered pass retries a send that still fails.
-        cost_holds.configure(platform, sender=registry.notify, dashboard_url=dashboard_url)
+        cost_holds.configure(platform, sender=registry.notify, poster=registry.post, dashboard_url=dashboard_url)
 
         async def recover_cost_questions() -> None:
             # The first unanswered check can retry these same questions. Run recovery
@@ -1979,13 +1981,11 @@ def _pending_advisory_checks() -> list[list[self_check.Check]]:
         (("llmrec", "Model request recording"),), (("gateway", "Local gateway"),),
         (("lark_cli", "Lark channel"),), (("git", "git"),), (("projects_root", "Projects root"),),
         (("process_confinement", "Process confinement"),),
+        (("agy_login", "Agy login"),),
         (("provider_limits", "Provider quotas"),),
     )
     if _exposure_check is not None:
         groups += ((("exposure", "Dashboard sign-in"),),)
-    from .runtimes import agy as agy_runtime
-    if agy_runtime.enabled():
-        groups += ((("agy_login", "Agy login"),),)
     if admission.enabled():
         groups += ((("admission", "Account admission"),),)
     from . import failure_handling, failures
@@ -2024,15 +2024,12 @@ async def _advisory_startup_checks(snapshot: list[dict[str, str]], database: sel
             asyncio.to_thread(self_check.check_lark_cli, lark_enabled),
             asyncio.to_thread(self_check.check_git),
             asyncio.to_thread(self_check.check_projects_root, projects_root),
+            self_check.agy_login_check(),
             self_check.check_process_confinement(database.status == self_check.OK),
             self_check.provider_limit_checks(),
         )
         if _exposure_check is not None:
             probes += (asyncio.sleep(0, _exposure_check),)
-        # Keep the disabled path's checks unchanged; every enabled probe needs its own slots.
-        from .runtimes import agy as agy_runtime
-        if agy_runtime.enabled():
-            probes += (self_check.agy_login_check(),)
         if admission.enabled():
             probes += (self_check.admission_checks(),)
         from . import failure_handling, failures

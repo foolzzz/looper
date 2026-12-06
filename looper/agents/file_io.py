@@ -307,8 +307,12 @@ class FileIO:
         self, path: PathLike, text: str, *, encoding: str = "utf-8", fsync: bool = False, parents: bool = False
     ) -> None:
         """Append ``text`` (no newline translation); ``fsync`` makes it durable before returning."""
+        await self.append_bytes(path, text.encode(encoding), fsync=fsync, parents=parents)
+
+    async def append_bytes(self, path: PathLike, data: bytes, *, fsync: bool = False, parents: bool = False) -> None:
+        """Append raw bytes in call order, preserving line endings and malformed output."""
         p = Path(path)
-        await self.run_ordered(p, _append, p, text.encode(encoding), fsync, parents)
+        await self.run_ordered(p, _append, p, bytes(data), fsync, parents)
 
     async def unlink(self, path: PathLike, *, missing_ok: bool = True) -> None:
         p = Path(path)
@@ -397,4 +401,5 @@ write_bytes_atomic = _default.write_bytes_atomic
 write_text_atomic = _default.write_text_atomic
 write_json_atomic = _default.write_json_atomic
 append_text = _default.append_text
+append_bytes = _default.append_bytes
 unlink = _default.unlink

@@ -41,10 +41,9 @@ def _request(tmp_path: Path, **kwargs):
     return pc.ConfinementRequest(**values)
 
 
-def test_the_only_default_is_off_and_launches_are_not_wrapped():
+def test_default_off_keeps_launches_unwrapped():
     assert pc.DEFAULT_MODE is pc.ConfinementMode.OFF
-    assert pc.APPLIED_TO_LAUNCHES is False
-    assert pc.policy_view()["applied_to_launches"] is False
+    assert pc.policy_view()["applied_to_launches"] is True
     request = pc.ConfinementRequest(mode=pc.ConfinementMode.OFF, runtime_root=Path("/rt"), work_dir=Path("/work"),
                                     home=Path("/home"))
     plan = pc.plan_for(request)
@@ -70,7 +69,22 @@ def test_confined_worker_cannot_read_ops_or_operator_token(tmp_path):
     args = pc.render_bwrap(pc._rules(request))
     assert args[:3] == ("--dev-bind", "/", "/")
     assert "--tmpfs" in args and runtime_real in args
-    assert "/dev/null" in args
+    assert "--unshare-pid" in args and "--proc" in args
+
+
+def test_bwrap_masks_existing_credentials_with_their_mount_type(tmp_path):
+    request = _request(tmp_path)
+    client = request.home / ".config" / "looper"
+    client.mkdir(parents=True)
+    (client / "client.json").write_text("synthetic")
+    credentials = request.home / ".vault-token"
+    credentials.write_text("synthetic")
+    args = pc.render_bwrap(pc._rules(request))
+    client_arg = args.index(str(client.resolve()))
+    token_arg = args.index(str(credentials.resolve()))
+    assert args[client_arg - 1] == "--tmpfs"
+    assert args[token_arg - 2:token_arg] == ("--ro-bind", "/dev/null")
+    assert str(request.home.resolve() / ".loopx") not in args
 
 
 def test_confined_worker_cannot_connect_db_port_loopback_or_lan(tmp_path):
@@ -250,33 +264,13 @@ def _sandbox_applies() -> bool:
     return done.returncode == 0 and done.stdout.strip() == b"ok"
 
 
-def test_the_profile_lets_setuid_ps_leave_the_sandbox(tmp_path):
-    """Every Seatbelt profile allows /bin/ps to exec outside the sandbox. Bubblewrap does not hide it."""
-    request = _request(tmp_path)
-    rule = '(allow process-exec (literal "/bin/ps") (with no-sandbox))'
-    assert pc.SETUID_PS_EXEC == rule
-    assert rule in pc.seatbelt_profile(request)
-    reviewer = pc.seatbelt_profile(_request(tmp_path / "reviewer", role="reviewer", auth="claude-subscription"))
-    assert rule in reviewer
-    bwrap = pc.render_bwrap(pc._rules(request))
-    assert bwrap[:3] == ("--dev-bind", "/", "/")
-    assert "/bin/ps" not in bwrap
-
-
-@pytest.mark.darwin_kernel
-def test_a_confined_launch_can_run_ps(tmp_path):
-    """Run the process-identity command inside a confined launch. Skip off macOS."""
-    if sys.platform != "darwin":
-        pytest.skip("setuid /bin/ps outside Seatbelt applies on macOS only")
-    if not _sandbox_applies():
-        pytest.skip("sandbox-exec cannot apply a profile in this process")
-    request = _request(tmp_path)
-    plan = pc.plan_for(request)
-    assert plan.applied and pc.SETUID_PS_EXEC in plan.profile
-    wrapped = pc.wrap(["ps", "-o", "stat=,lstart=", "-p", str(os.getpid())], plan)
-    done = subprocess.run(wrapped, capture_output=True, timeout=20, check=False, text=True)
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.strip()
+@pytest.mark.parametrize("role", ["worker", "reviewer"])
+def test_seatbelt_keeps_process_inspection_inside_the_boundary(tmp_path, role):
+    profile = pc.seatbelt_profile(_request(tmp_path, role=role))
+    deny = "(deny process-info*)"
+    same = "(allow process-info* (target same-sandbox))"
+    assert profile.index(deny) < profile.index(same)
+    assert "no-sandbox" not in profile
 
 
 def _other_task_file(runtime: Path) -> Path:
@@ -309,6 +303,7 @@ def _probe_read(command: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(command, capture_output=True, timeout=20, check=False, text=True)
 
 
+@pytest.mark.darwin_kernel
 def test_live_seatbelt_can_read_the_prompt_and_not_the_runtime_root(tmp_path):
     """The whole runtime root is unreadable, including a file no other rule names.
 
@@ -336,12 +331,6 @@ def test_live_seatbelt_can_read_the_prompt_and_not_the_runtime_root(tmp_path):
     lines = done.stdout.splitlines()
     assert lines[0] in {f"errno {errno.EPERM}", f"errno {errno.EACCES}"}, done.stdout
     assert lines[1] == "do the task"
-
-
-def test_launch_modules_do_not_reference_process_confinement():
-    root = Path(pc.__file__).parent
-    for relative in ("tiers/worker.py", "kept_run.py", "runtimes/dsh.py", "runtimes/dsh_sdk/worker.py"):
-        assert "process_confinement" not in (root / relative).read_text(encoding="utf-8")
 
 
 def test_operations_are_operator_only_and_absent_from_manager_tools():
@@ -429,8 +418,8 @@ def test_an_invalid_stored_mode_stays_off_without_a_probe(monkeypatch):
 
 
 def _passing_probe_report(**overrides):
-    report = {"allowed_read": True, "denied_read": False, "ps_ok": True, "procargs_denied": True,
-              "procargs_status": "denied", "identity_ok": True}
+    report = {"allowed_read": True, "denied_read": False, "procargs_denied": True,
+              "procargs_status": "denied"}
     report.update(overrides)
     return report
 
@@ -441,6 +430,7 @@ def _capture_probe(monkeypatch, report):
     def fake_run(command, **_kwargs):
         command = [str(part) for part in command]
         captured.append(command)
+        assert Path(command[-2]).read_text(encoding="utf-8") == "confinement probe"
         Path(command[-1]).write_text(json.dumps(report), encoding="utf-8")
         return subprocess.CompletedProcess(command, 0)
 
@@ -473,10 +463,8 @@ def test_prepare_launch_probes_the_generated_profile(tmp_path, monkeypatch):
     runtime = os.path.realpath(request.runtime_root)
     assert f"(deny file-read* (subpath {json.dumps(runtime)}))" in profile
     assert '(deny network-outbound (remote tcp "*:59991"))' in profile
-    assert pc.SETUID_PS_EXEC in profile
-    assert "process_alive" in pc._GENERATED_POLICY_PROBE
-    assert "proc_tree" in pc._GENERATED_POLICY_PROBE
-    assert "kern.procargs" in pc._GENERATED_POLICY_PROBE
+    assert "no-sandbox" not in profile
+    assert '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))' in profile
 
 
 def test_linux_wrapper_uses_the_verified_absolute_bwrap(tmp_path, monkeypatch):
@@ -555,6 +543,59 @@ def test_an_ancestor_or_file_allow_cannot_reopen_a_denied_path(tmp_path):
     login.write_text("{}\n", encoding="utf-8")
     kept = pc.plan_for(_request(tmp_path, auth="codex-login", login_file=login))
     assert kept.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+@pytest.mark.parametrize("field,relative,directory", [
+    ("runtime_homes", ".local/cursor-agent/runs/current", True),
+    ("library_read_dirs", ".local/library/" + "a" * 64, True),
+    ("extra_read_files", ".local/outbound-hook/current.json", False),
+])
+def test_worker_allow_inputs_cannot_reopen_extra_denials(tmp_path, field, relative, directory):
+    _, runtime, *_ = _tree(tmp_path)
+    allowance = runtime / relative
+    if directory:
+        allowance.mkdir(parents=True)
+    else:
+        allowance.parent.mkdir(parents=True)
+        allowance.write_text("synthetic")
+    request = _request(tmp_path, **{field: (allowance,)})
+    assert pc._rules(request).reason is pc.ConfinementReason.OK
+    plan = pc.plan_for(_request(tmp_path, extra_denials=(allowance,), **{field: (allowance,)}))
+    assert plan.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+@pytest.mark.parametrize("field", ["runtime_homes", "library_read_dirs", "extra_read_files", "auth_read_files"])
+def test_worker_grants_cannot_reopen_other_runtime_state(tmp_path, field):
+    _, runtime, *_ = _tree(tmp_path)
+    state = runtime / "backups" / "other.json"
+    state.parent.mkdir()
+    state.write_text("{}")
+    plan = pc.plan_for(_request(tmp_path, **{field: (state,)}))
+    assert plan.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+def test_library_links_must_stay_in_the_selected_library_dirs(tmp_path):
+    _, runtime, *_ = _tree(tmp_path)
+    library = runtime / ".local" / "library"
+    plugin, skill = library / ("a" * 64), library / ("b" * 64)
+    plugin.mkdir(parents=True)
+    skill.mkdir()
+    (plugin / "skill").symlink_to(skill, target_is_directory=True)
+    assert pc._rules(_request(tmp_path, library_read_dirs=(plugin, skill))).reason is pc.ConfinementReason.OK
+    assert pc._rules(_request(tmp_path, library_read_dirs=(plugin,))).reason is (
+        pc.ConfinementReason.PATH_OVERLAP_REFUSED)
+
+
+def test_worker_auth_allow_remains_a_file_exception(tmp_path):
+    home, *_ = _tree(tmp_path)
+    auth_dir = home / ".ttadk"
+    auth_dir.mkdir()
+    auth_file = auth_dir / "auth.json"
+    auth_file.write_text("{}")
+    allowed = _request(tmp_path, extra_denials=(auth_dir,), auth_read_files=(auth_file,))
+    profile = pc.seatbelt_profile(allowed)
+    assert f'(deny file-read* (subpath {json.dumps(str(auth_dir.resolve()))}))' in profile
+    assert f'(allow file-read* (literal {json.dumps(str(auth_file.resolve()))}))' in profile
 
 
 def test_protected_paths_cover_aliases_client_directories_and_container_sockets(tmp_path):
@@ -672,7 +713,7 @@ def test_database_endpoints_follow_client_list_semantics(dsn, ports, socket_mark
 
 
 def test_a_readable_procargs_probe_is_refused(tmp_path, monkeypatch):
-    """The ps exception is refused when the generated profile still allows kern.procargs."""
+    """The generated profile is refused if the child can inspect its parent's argv."""
     monkeypatch.setattr(pc.sys, "platform", "darwin")
     monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
     _capture_probe(monkeypatch, _passing_probe_report(procargs_denied=False, procargs_status="open"))
@@ -915,8 +956,8 @@ def test_procargs_probe_accepts_only_a_permission_denial(tmp_path, monkeypatch):
 
 
 @pytest.mark.darwin_kernel
-def test_confined_profile_runs_process_identity_and_denies_procargs(tmp_path):
-    """Looper's own process-identity checks work under the profile. kern.procargs stays denied."""
+def test_confined_profile_denies_procargs(tmp_path):
+    """The same query succeeds on the host and is denied inside the generated profile."""
     if sys.platform != "darwin":
         pytest.skip("process-identity Seatbelt evidence runs on macOS only")
     if not _sandbox_applies():
@@ -927,25 +968,19 @@ def test_confined_profile_runs_process_identity_and_denies_procargs(tmp_path):
     assert (rc, err) == (0, 0), (rc, err)
     plan = pc.prepare_launch(_request(tmp_path))
     assert plan.applied
-    script = tmp_path / "identity.py"
+    script = tmp_path / "procargs.py"
     script.write_text(
         "import os\n"
-        "from looper.agents import proc_tree\n"
-        "from looper.agents.llmrec import process_alive\n"
         "from looper.agents.process_confinement import procargs_observation, read_kern_procargs2\n"
         "parent = os.getppid()\n"
-        "started = proc_tree._start_time(parent)\n"
-        "alive = process_alive(parent, started or '')\n"
         "rc, err = read_kern_procargs2(parent)\n"
         "status = procargs_observation(rc, err, False)\n"
-        "print('identity', 'ok' if started and alive is True else 'fail')\n"
         "print('procargs', status)\n"
         "print('errno', err)\n",
         encoding="utf-8")
     done = subprocess.run(pc.wrap([sys.executable, str(script)], plan), capture_output=True, timeout=20,
                           check=False, text=True)
     assert done.returncode == 0, done.stderr
-    assert "identity ok" in done.stdout
     assert "procargs denied" in done.stdout
     assert f"errno {errno.EPERM}" in done.stdout or f"errno {errno.EACCES}" in done.stdout
 

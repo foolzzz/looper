@@ -23,6 +23,7 @@ from .agent_settings import (
     SPAWN_ROLES, AgentSettings, AgentType, Launch, Layer, _chain, load_agent_settings,
 )
 from .profile_registry import AgentProfile, RegistryError, ResolvedAgentProfile
+from .runtimes import ReadOnlyNotEnforced
 
 # Every current AgentType calls a model. Morning brief, the status card, reminders, skill proposals,
 # acceptance and command schedules do not, and they are not agent types. An idle check is a manager turn
@@ -87,7 +88,8 @@ class Incompatibility(str, Enum):
 
     RUNTIME_LACKS_NO_TOOLS = "runtime_lacks_no_tools"
     RUNTIME_LACKS_RESIDENT_SESSION = "runtime_lacks_resident_session"
-    READ_ONLY_NOT_ENFORCED = "read_only_not_enforced"
+    RUNTIME_LACKS_RESUME = "runtime_lacks_resume"
+    READ_ONLY_NOT_ENFORCED = ReadOnlyNotEnforced.reason
     RUNTIME_LACKS_CLI_COMMAND = "runtime_lacks_cli_command"
     NOT_CLAUDE_CODE = "not_claude_code"
     SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = "sandbox_required_runtime_unsupported"
@@ -337,7 +339,11 @@ def _role_reasons(profile: AgentProfile, role: AgentType) -> tuple[Incompatibili
             reasons.append(Incompatibility.RUNTIME_LACKS_NO_TOOLS)
         if Capability.RESIDENT_SESSION in missing:
             reasons.append(Incompatibility.RUNTIME_LACKS_RESIDENT_SESSION)
-        if missing - {Capability.NO_TOOLS, Capability.RESIDENT_SESSION}:
+        unreported = missing - {Capability.NO_TOOLS, Capability.RESIDENT_SESSION}
+        if profile.runtime.type == "agy" and Capability.RESUME in unreported:
+            reasons.append(Incompatibility.RUNTIME_LACKS_RESUME)
+            unreported -= {Capability.RESUME}
+        if unreported:
             reasons.append(Incompatibility.RUNTIME_LACKS_ROLE_CAPABILITIES)
     if (role is AgentType.EXPLORER
             and adapter.read_only_for(profile.runtime.capabilities) is ReadOnly.CHECK):

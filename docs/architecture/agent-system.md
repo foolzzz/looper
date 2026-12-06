@@ -136,9 +136,10 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   to its conversation (the resident runtime and its lifecycle lock, the saved
   session, the turn lock and the turn holding it, the turn's research sources,
   what the next turn is told) is one `ManagerSession`
-  (`looper/agents/tiers/manager_session.py`). Every Manager has `main`; by
-  default it is the only one, and a group chat's turns run in the operator's
-  session. [Session routing](#manager-session-routing) gives the default
+  (`looper/agents/tiers/manager_session.py`). Every Manager has `main`, where
+  group chat turns run by default. The dashboard operator can open named
+  conversations alongside the default Manager's existing main conversation.
+  [Session routing](#manager-session-routing) gives the default
   Manager more, and each API client has [a session of its own](#manager-client-sessions) whatever the switch
   says; a scenario Manager can independently opt into one session per group.
   `session_routing.group_isolation` tells a feature that must
@@ -148,6 +149,28 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   [task templates](#task-templates), and can have its own Telegram or Lark bots
   ([Channels](#channels)). What follows holds for each Manager unless it says
   otherwise
+- **Named operator sessions** are available in the default Manager's chat.
+  The switcher opens a session with its own history, runtime context, Agent
+  Profile choice and session budget. The daily budget still applies across
+  sessions. Rename and archive are available in the switcher. Archiving
+  preserves history, and restoring makes the session available to open again.
+  `/new` resets the open session. The existing main conversation remains
+  available, and named sessions work with source routing off. Named sessions
+  share the Manager's resident cap with its other sessions.
+  Once the operator has created a named session, new dashboard chat tasks
+  send their completion, gate notices and task budget question to the
+  conversation that started them. The delivery uses the recorded task
+  origin, independent of which conversation the operator has open.
+  Scheduled briefs and global budget questions keep their configured
+  destinations. After the operator opens a named session, a brief or global
+  budget question without a configured destination goes to the most recent
+  dashboard thread of main, when available. A brief already sent that day
+  keeps its delivery when the dashboard thread or configured bot changes.
+  The main session's recent-conversation brief skips named histories.
+  With operator credentials, the generated CLI provides `manager-sessions`
+  for creation and management and `operator-chat send` and
+  `operator-chat messages` with `--session-id` for the named thread.
+  Lark and Telegram still use their existing chat bindings.
 - <a id="manager-client-sessions"></a>**API client sessions** (always on; no setting): the default Manager runs
   every turn of an API client (a `chat/send` message from a client's token) in a session of that client's own,
   `client:api:<client id>` (`session_routing.client_key`), with session routing on or off. Another client's, and
@@ -379,7 +402,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     process. Starts reserve capacity atomically, including saved-session
     restores; successful, failed and cancelled starts release their reservation.
     The shared setting applies independently to each routed Manager: count
-    its main process, its group/DM processes and starts with a reservation,
+    its main process, its named operator, client and group/DM processes and starts with a reservation,
     never another Manager's residents.
     A session other than main that would start one at the cap stops
     the least recently active idle one other than main; its session id stays
@@ -3411,16 +3434,21 @@ Manager tools.
   `userInfo` contents are never retained or shown. The suggested models
   are `auto`, `gpt-5.3-codex`, `gpt-5.6-sol-high`, `composer-2.5` and
   `gemini-3.7-flash-high`, without built-in prices.
-- **Agy (skeleton)** (`looper/agents/runtimes/agy.py` and `agy_channel.py`,
-  the `agy` CLI, verified against 1.5.22) is off unless the server's
-  environment sets `LOOPER_AGY_RUNTIME`: without it the type is not in
-  `ADAPTERS`, so no runtime row is registered, probed or listed. It serves
-  Worker and Reviewer runs only (`run`, `mcp`, `add_dirs`); read-only and
-  explore launches are refused with a typed reason (`read_only` is `check`:
-  the web tools cannot be turned off and workspace hooks run commands without
-  a permission request). No steering, resident session, resume, mid-turn input, no-tool launch, plugin
-  or cost report. A run is one `agy acp --gemini-dir <private>
-  --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
+- **Agy** (`looper/agents/runtimes/agy.py` and `agy_channel.py`) serves
+  Worker and Reviewer runs. Looper lists the runtime by default and probes
+  the executable when installed. A missing executable appears as **Not installed**
+  in Settings → Agent Runtimes. The built-in **agy-login** OAuth provider uses
+  Agy's own login and starts with an empty model catalog. In LLM Providers,
+  add the exact model ID you use with Agy to the provider's Models list.
+  Create an Agent Profile with this runtime and that model, then select it
+  under Worker or Reviewer in **Model uses**. The registry and save API report
+  typed reasons for the other uses: resident-session and resume support for
+  Manager, Planner and their following uses; enforced read-only access for Explorer and
+  Consult; a no-tool launch for processor and other tool-less uses; and Claude
+  Code support for the task Manager. Explorer admission reports the same
+  `read_only_not_enforced` reason. Agy has no steering, resume, mid-turn input,
+  or plugin support and reports token usage. A run is one `agy acp --gemini-dir <private>
+  --log-file <private>/cli.log --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
   Looper's prompt file and the task as two text parts, the model by
   `session/set_model`, the run's MCP servers and extra directories in
   `session/new` (never in a file). A refusal of the model or of a directory
@@ -3438,48 +3466,34 @@ Manager tools.
   off (`--sandbox` and `--disable-slash-commands` leave them running), so a
   repository that carries them can run arbitrary commands with the operator's
   rights. Looper therefore refuses to start a run when the work directory,
-  an added directory or any parent of them up to the repository root holds
-  `.agents/hooks.json` or `.agents/agents` (symlinks resolved, a dangling
-  link counts); the refusal names the file and the run fails as a refused
+  an added directory, a subdirectory of either, or a parent up to the
+  repository root holds `.agents/hooks.json` or `.agents/agents`. Looper
+  resolves supplied roots, skips Git metadata and directory symlinks during
+  descent, and counts dangling config links. The refusal names the path and
+  the run fails as a refused
   launch, so the Agent Profile has to use another runtime for that
   repository or the file has to go. Without a repository the check stops
   below the operator's `HOME`. `AGENTS.md` and `.agents/skills` still load.
-  **Login:** agy keeps its login in the macOS login keychain, found through
-  `HOME`, so a run keeps the operator's real `HOME`; Looper never reads,
-  copies or passes the token, and never opens a login page. **Login check:**
-  `agy models` (no model call), run with the Profile's absolute executable
-  and never through `PATH`, 10 s timeout, answer cached for 30 s, is the
-  runtime's `login_problem`. Exit 1 with "Please sign in" is signed out: the
-  launch is refused and the `agy_login` check fails, which Needs-you shows
-  under `logins` as "agy 登录失效，请在终端运行 agy 重新登录". A timeout or any
-  other answer is a separate, unknown state (a warning, never reported as
-  signed out). An authentication error during a run (recognised by the CLI's
-  sign-in wording in the error text; no typed code for it is known) makes
-  the login suspect, not refused: the run's error starts with the notice,
-  the failure is typed `login`, the notice shows at once, and the probe cache
-  is dropped, so the next launch asks `agy models` again and the answer
-  decides (signed in: it starts; signed out: the notice). A successful run
-  ends the suspicion. The probe and the usage poll run in a neutral working
-  directory, and the probe subprocess never runs under a lock the server's
-  event loop takes; callers share one probe in flight. The Agent Profile's
-  executable must be an absolute path (a command name is refused when the
-  Profile is checked). The hooks check runs once, when the launch command is
-  built: a hooks file created during a run is seen at the next launch.
-  The check runs only when
-  the runtime is switched on and an Agent Profile uses agy (the provider type
-  for it comes with the Profile form change). **Limits:** after a run,
-  `agy usage --json` is read at most once a minute per server process
-  (`agy_usage`), only while `engine.limit_signals.enabled` is on, and stores
-  the used share, reset time and window length of each quota group's
-  five-hour and weekly windows as `agy_<group>_5h` and `agy_<group>_weekly`.
-  The JSON shape is an assumption until it is confirmed against real output;
-  a different shape, a missing or out-of-range field stores nothing for that
-  window (and logs a debug line), never a made-up value. A 429 JSON-RPC
-  error (code or status) or an error message with rate-limit or quota words
-  fails the run as `rate_limit` (typed for the status, text for the words).
+  Agy's ACP log is directed to `cli.log` with `--log-file`. The private run
+  directory also keeps `stderr.log`, the ACP stdout stream, and outgoing
+  request envelopes without parameters. As with Codex run homes, creation
+  of a new run sweeps homes idle for over a day, removing their logs together.
+  Version detection uses an isolated HOME, Gemini directory and log path
+  under the server runtime root and removes the probe directory on completion.
+  **Login:** Agy runs keep the operator's HOME for the macOS login keychain.
+  Looper learns the login status from ACP successes and authentication errors,
+  which surface in Needs you and the provider view. An operator can retry a
+  run after signing back in. Agy 1.5.25's `models` help does not list an
+  isolated Gemini directory or log option, so Looper skips that login probe.
+  **Limits:** no Agy version currently has a verified model-free quota
+  collector. The Agent Runtimes page shows that quota is unavailable and
+  Looper writes no quota windows for Agy. A 429 JSON-RPC error (code or
+  status) or a rate-limit error message still fails the run as `rate_limit`
+  (typed for the status, text for the words).
   **Sandbox:** a task Manager's shell cannot read `~/.gemini` (sessions,
   MCP configuration with its keys, hooks), `~/Library/Application
-  Support/antigravity` or `~/Library/Keychains` (the login item).
+  Support/antigravity` or `~/Library/Keychains` (the login item). The task
+  Manager sandbox also protects the workspace's auto-loaded `.agents` directory.
   **Permissions:** every permission request is answered by the
   run's access (a read-only gate of `read` and `search` stays in the channel as
   a second line, though no read-only launch reaches it): a full
