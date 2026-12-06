@@ -434,10 +434,15 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     if origin_session is not None:
         row["origin_session"] = origin_session
     if envelope is not None and turn.chat and (turn.channel == "telegram" or is_lark(turn.channel)):
-        route = {"chat_id": turn.chat}
+        route: dict[str, Any] = {"chat_id": turn.chat}
         context = envelope.payload.get("channel_context") or {}
         if is_lark(turn.channel) and isinstance(context.get("message_id"), str) and context["message_id"]:
             route["reply_to"] = context["message_id"]
+            origin_route = envelope.metadata.get("reply_route")
+            if isinstance(origin_route, dict) and isinstance(origin_route.get("reply_in_thread"), bool):
+                route["reply_in_thread"] = origin_route["reply_in_thread"]
+            elif turn.group and isinstance(context.get("thread_id"), str) and context["thread_id"]:
+                route["reply_in_thread"] = True
         row["origin_reply_route"] = route
     if origin == "channel-web" and envelope is not None:
         thread = (envelope.payload.get("channel_context") or {}).get("session_id")

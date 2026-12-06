@@ -47,6 +47,37 @@ def test_task_creation_keeps_progress_destination(monkeypatch, channel, group):
     run_db(run, monkeypatch, timeout=20)
 
 
+@pytest.mark.parametrize("reply_in_thread", [True, False])
+def test_task_creation_preserves_lark_thread_flag(monkeypatch, reply_in_thread):
+    async def run(pool):
+        await projects.create_project(name="calc", work_dir="/w", pool=pool)
+        context = {"chat_id": "oc_group", "chat_type": "group", "message_id": "om_thread_q",
+                   **({"thread_id": "omt_1"} if reply_in_thread else {})}
+        question = MessageEnvelope.create(
+            source=channel_address("lark_bot"), target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
+            payload={"text": "create a task", "channel_context": context},
+            metadata={"origin_channel_id": "channel-lark_bot",
+                      "reply_route": {"chat_id": "oc_group", "reply_to": "om_thread_q",
+                                      "reply_in_thread": reply_in_thread}})
+        ops = ManagerOps(Platform(bus=None, task_router=SimpleNamespace()), url="http://127.0.0.1:9")
+        turn = Turn(channel="lark_bot", chat="oc_group", sender="ou_1", group=True, channel_id="channel-lark_bot",
+                    message_id=question.message_id, envelope=question)
+        ops.begin_turn(turn)
+        try:
+            answer = await ops.call("looper_task_create", {
+                "title": "Progress", "requirement": "finish", "project": "calc"})
+            assert answer["status"] == "ok", answer
+        finally:
+            ops.end_turn(turn)
+        row = await tasks.get_task(answer["result"]["task_id"], pool=pool)
+        expected = {"chat_id": "oc_group", "reply_to": "om_thread_q", "reply_in_thread": reply_in_thread}
+        assert row["origin_reply_route"] == expected
+        restored = Task.from_row(row["id"], row)
+        assert TaskRouter._report_metadata(question, restored)["reply_route"] == expected
+
+    run_db(run, monkeypatch, timeout=20)
+
+
 def test_existing_baseline_upgrades_once_and_preserves_tasks(monkeypatch):
     async def run(pool):
         project = await projects.create_project(name="old", work_dir="/w", pool=pool)

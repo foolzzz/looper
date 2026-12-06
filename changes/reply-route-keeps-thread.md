@@ -1,0 +1,3 @@
+### Fixed
+
+- **Lark thread replies stay in their thread across restarts and cache evictions** ([#2200](https://github.com/foolzzz/looper/issues/2200)): inbound Lark messages now record `reply_in_thread` on their persisted `reply_route` (and task `origin_reply_route` copies keep it), and outbound Lark sends (answers, cards, status lines, task progress, and restart replays) treat the envelope's `reply_route` as authoritative over the in-memory `_correlation_chat`, `_group_message` and `_thread_messages` caches. Envelopes stored without the flag keep the existing cache fallback; answers outside threads are unchanged.

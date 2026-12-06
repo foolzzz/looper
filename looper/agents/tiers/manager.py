@@ -826,11 +826,18 @@ def _reply_route(envelope: MessageEnvelope) -> dict[str, Any]:
         return attachments
     if not origin["chat"] or not (origin["channel"] == "telegram" or is_lark(origin["channel"])):
         return attachments
-    route = {"chat_id": origin["chat"]}
+    route: dict[str, Any] = {"chat_id": origin["chat"]}
     if is_lark(origin["channel"]) and origin["group"]:
-        message_id = envelope.payload["channel_context"].get("message_id")
+        context = envelope.payload.get("channel_context")
+        context = context if isinstance(context, dict) else {}
+        message_id = context.get("message_id")
         if isinstance(message_id, str) and message_id:
             route["reply_to"] = message_id
+            origin_route = envelope.metadata.get("reply_route")
+            if isinstance(origin_route, dict) and isinstance(origin_route.get("reply_in_thread"), bool):
+                route["reply_in_thread"] = origin_route["reply_in_thread"]
+            elif isinstance(context.get("thread_id"), str) and context["thread_id"]:
+                route["reply_in_thread"] = True
     return {**attachments, "reply_route": route}
 
 
