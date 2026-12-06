@@ -111,6 +111,7 @@ const SIDE_EFFECT_LABELS: Record<string, string> = {
 
 const INCOMPATIBILITY_LABELS: Record<string, string> = {
   runtime_lacks_no_tools: "运行时不支持无工具模式",
+  runtime_lacks_resume: "运行时不支持恢复会话",
   runtime_lacks_resident_session: "运行时不支持常驻会话",
   read_only_not_enforced: "运行时无法强制只读",
   runtime_lacks_cli_command: "当前运行模式不提供带工具运行所需的 CLI 启动命令",

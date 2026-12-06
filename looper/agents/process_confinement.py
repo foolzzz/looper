@@ -1,14 +1,13 @@
 """Process confinement policy and profile builder.
 
-The global mode defaults to off. Nothing in this module is applied to a launch:
-``APPLIED_TO_LAUNCHES`` stays false, and a plan is applied only when a caller
-asks ``wrap`` for an enforced, non-exempt request. The named policy values are
-the choices a later change can flip in one place.
+The global mode defaults to off. Worker and Reviewer subprocess launchers
+apply the plan for an enforced, non-exempt request.
 """
 
 from __future__ import annotations
 
 import errno
+import inspect
 import json
 import os
 import shutil
@@ -28,7 +27,7 @@ from .runtimes.channel import RunStartError
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 MODE_KEY = "process_confinement.mode"
 PROFILE_TEMPLATE_VERSION = 1
-APPLIED_TO_LAUNCHES = False
+APPLIED_TO_LAUNCHES = True
 LINUX_TCP_LIMIT = "TCP database ports are not blocked by the kernel"
 _DEFAULT_PORT = 5432
 _SOCKET_DIRS = ("/tmp", "/private/tmp", "/var/run/postgresql", "/private/var/run/postgresql")
@@ -118,9 +117,6 @@ _PROCESS_RULES = (
     '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
     "(deny job-creation)",
 )
-# /bin/ps is setuid. Seatbelt refuses that exec unless the child leaves the sandbox.
-# A confined process identifies other processes with ps, so the profile allows this one binary out.
-SETUID_PS_EXEC = '(allow process-exec (literal "/bin/ps") (with no-sandbox))'
 
 
 class ConfinementError(RunStartError):
@@ -158,6 +154,11 @@ class ConfinementRequest:
     dotenv_path: Path | None = None
     shell_sandbox: bool = False
     docker_host: str | None = None
+    runtime_homes: tuple[Path, ...] = ()
+    library_read_dirs: tuple[Path, ...] = ()
+    extra_read_files: tuple[Path, ...] = ()
+    extra_denials: tuple[Path, ...] = ()
+    auth_read_files: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -524,7 +525,7 @@ _PER_RUN_WORK_PREFIXES = (
     ".local/explorers/",
     ".local/verification/",
 )
-_PER_RUN_HOME_RUNTIMES = frozenset({"codex", "grok", "coco", "cursor"})
+_PER_RUN_HOME_RUNTIMES = frozenset({"codex", "grok", "coco", "cursor", "cursor-agent", "agy", "omp", "pi"})
 
 
 def _has_dotdot(path: str) -> bool:
@@ -582,6 +583,11 @@ def _directory_target(path: str) -> bool | None:
 
 def _is_per_run_home(rel: str) -> bool:
     parts = [part for part in rel.split("/") if part not in ("", ".", "..")]
+    if len(parts) >= 4 and parts[0] == ".local":
+        if parts[1] in ("omp", "pi") and parts[2] == "homes":
+            return True
+        if parts[1:3] == ["pi", "sessions"]:
+            return True
     if (len(parts) >= 4 and parts[0] == ".local" and parts[1] in _PER_RUN_HOME_RUNTIMES
             and parts[2] == "runs"):
         return True
@@ -598,7 +604,7 @@ def _is_per_run_home(rel: str) -> bool:
     return len(parts) >= 3 and parts[0] == "dsh-sdk" and parts[1] == "sessions"
 
 
-def _symlink_inside_escapes(path: str, runtime: str) -> bool:
+def _symlink_inside_escapes(path: str, runtime: str, also_allowed: Sequence[str] = ()) -> bool:
     """True when a symlink inside ``path`` resolves into the runtime root outside ``path``."""
     try:
         real_dir = os.path.realpath(path)
@@ -622,7 +628,8 @@ def _symlink_inside_escapes(path: str, runtime: str) -> bool:
                 return True
             inside_runtime = target == real_runtime or _within(real_runtime, target)
             inside_grant = target == real_dir or _within(real_dir, target)
-            if inside_runtime and not inside_grant:
+            if inside_runtime and not inside_grant and not any(
+                    target == other or _within(other, target) for other in also_allowed):
                 return True
     return False
 
@@ -636,7 +643,7 @@ def _named_grant_problem(path: str, runtime: str, kind: str) -> str | None:
     The same field refuses a target whose type cannot be classified. A target that
     is not there stays a shape check, not a classification failure.
     """
-    if kind in ("prompt", "claude_settings", "mcp"):
+    if kind in ("prompt", "claude_settings", "mcp", "launch_file"):
         directory = _directory_target(path)
         if directory is None:
             return "a single-file grant cannot be classified"
@@ -664,6 +671,15 @@ def _named_grant_problem(path: str, runtime: str, kind: str) -> str | None:
         accepted = _is_per_run_file(rel, ".local/mcp")
     elif kind == "runtime_home":
         accepted = _is_per_run_home(rel)
+    elif kind == "launch_file":
+        accepted = (rel == ".local/cursor-agent/ttadk-bin/agent"
+                    or any(_is_per_run_file(rel, directory) for directory in (
+                        ".local/outbound-hook", ".local/codex/instructions", ".local/coco/instructions",
+                    )))
+    elif kind == "library":
+        parts = rel.split("/")
+        accepted = (len(parts) >= 3 and parts[:2] == [".local", "library"]
+                    and len(parts[2]) == 64 and all(char in "0123456789abcdef" for char in parts[2]))
     else:
         accepted = False
     if not accepted:
@@ -698,6 +714,10 @@ def _rules(request: ConfinementRequest) -> _Rules:
         holes.add("Library/Keychains")
     protected: list[str] = [ops]
     read_only: list[str] = []
+    parent = os.path.dirname(ops)
+    if (Path(parent).name == "ops" and not _contains(runtime, ops, cache)
+            and not (_contains(parent, home, cache) or _contains(parent, work, cache))):
+        protected.append(parent)
     for relative in (".looper", ".loopx"):
         path = _seed(Path(home) / relative)
         if relative == ".looper" and _same_path(path, runtime, cache):
@@ -720,20 +740,23 @@ def _rules(request: ConfinementRequest) -> _Rules:
         protected.append(_seed(request.client_file))
     if request.vault_token_file is not None:
         protected.append(_seed(request.vault_token_file))
-    exceptions: list[str] = []
+    protected.extend(_seed(path) for path in request.extra_denials)
+    auth_files = [_seed(path) for path in request.auth_read_files]
     if request.login_file is not None:
-        exceptions.append(_seed(request.login_file))
-    exceptions.extend(_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_DIRS.get(auth, ()))
-    exceptions.extend(_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_FILES.get(auth, ()))
+        auth_files.append(_seed(request.login_file))
+    auth_files.extend(_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_FILES.get(auth, ()))
+    auth_dirs = [_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_DIRS.get(auth, ())]
     if oauth_keychain:
-        exceptions.append(_seed(Path(home) / "Library" / "Keychains"))
-    allows: list[str] = [work, *(_seed(path) for path in request.read_dirs)]
-    if request.runtime_home is not None:
-        allows.append(_seed(request.runtime_home))
-    for path in (request.prompt_file, request.claude_settings_file, request.mcp_config, request.login_file):
-        if path is not None:
-            allows.append(_seed(path))
-    allows.extend(exceptions)
+        auth_dirs.append(_seed(Path(home) / "Library" / "Keychains"))
+    exceptions = (*auth_dirs, *auth_files)
+    runtime_homes = tuple(_seed(path) for path in (request.runtime_home, *request.runtime_homes)
+                          if path is not None)
+    read_dirs = [_seed(path) for path in (*request.read_dirs, *request.library_read_dirs)]
+    library_dirs = tuple(_real(path) for path in request.library_read_dirs)
+    literal_reads = [_seed(path) for path in
+                     (request.prompt_file, request.claude_settings_file, request.mcp_config, *request.extra_read_files)
+                     if path is not None]
+    allows = (*runtime_homes, *read_dirs, *literal_reads, *exceptions)
 
     def overlap(extra: Sequence[str] = ()) -> str | None:
         if WORK_DIR_OVERLAP_POLICY is not WorkDirOverlapPolicy.REFUSE:
@@ -750,13 +773,18 @@ def _rules(request: ConfinementRequest) -> _Rules:
             (request.prompt_file, "prompt"),
             (request.claude_settings_file, "claude_settings"),
             (request.mcp_config, "mcp"),
-            (request.runtime_home, "runtime_home"),
+            *((path, "runtime_home") for path in (request.runtime_home, *request.runtime_homes)),
+            *((path, "launch_file") for path in request.extra_read_files),
+            *((path, "library") for path in request.library_read_dirs),
         ):
             if path is None:
                 continue
             grant = _named_grant_problem(os.fspath(path), runtime, kind)
             if grant:
                 return grant
+        for directory in library_dirs:
+            if _symlink_inside_escapes(directory, runtime, library_dirs):
+                return "a library symlink points into protected runtime state"
         # Built-in auth directories, login files (the request's and the built-in ones)
         # and the Keychain exception are ordinary grants. Check each resolved path.
         for path in exceptions:
@@ -769,11 +797,11 @@ def _rules(request: ConfinementRequest) -> _Rules:
         if _reopens(work, covered, exceptions, cache):
             return "the working directory overlaps a credential path the policy denies"
         for path in allows:
-            if path != work and _reopens(path, covered, exceptions, cache):
+            if _reopens(path, covered, exceptions, cache):
                 return "an allow reopens a path the policy denies"
-        if request.runtime_home is not None:
-            runtime_home = _seed(request.runtime_home)
-            if (not _contains(runtime, runtime_home, cache) or _contains(ops, runtime_home, cache)
+        for runtime_home in runtime_homes:
+            if (_same_path(runtime, runtime_home, cache) or not _contains(runtime, runtime_home, cache)
+                    or _contains(ops, runtime_home, cache)
                     or _contains(runtime_home, ops, cache)):
                 return "the run directory overlaps operator state"
         return None
@@ -801,31 +829,18 @@ def _rules(request: ConfinementRequest) -> _Rules:
             return _Rules(exc.reason, exc.detail)
     read_denies = list(_expand((*protected, *read_only), cache))
     write_denies = list(_expand(protected, cache))
-    read_allows = [_seed(work)]
-    write_allows = [_seed(work)]
-    if request.runtime_home is not None:
-        read_allows.append(_seed(request.runtime_home))
-        write_allows.append(_seed(request.runtime_home))
-    read_allows.extend(_seed(path) for path in request.read_dirs)
-    literal_reads: list[str] = []
-    for path in (request.prompt_file, request.claude_settings_file, request.mcp_config):
-        if path is not None:
-            literal_reads.append(_seed(path))
-    exception_reads = [item for item in exceptions if not _looks_like_file(item)]
-    exception_literals = [item for item in exceptions if _looks_like_file(item)]
-    if oauth_keychain:
-        read_allows.append(_seed(Path(home) / "Library" / "Keychains"))
     # A directory hole is an allow. A file hole stays a literal so it does not reopen the parent.
-    read_allows.extend(exception_reads)
-    literal_reads.extend(exception_literals)
+    write_allows = [work, *runtime_homes]
+    read_allows = [*write_allows, *read_dirs, *auth_dirs]
+    literal_reads.extend(auth_files)
     unix = tuple(dict.fromkeys(socket_paths))
     return _Rules(
         ConfinementReason.OK, "", runtime, tuple(extra_ports), unix,
         tuple(dict.fromkeys(read_denies)), tuple(dict.fromkeys(write_denies)),
         tuple(dict.fromkeys(_expand(read_allows, cache))), tuple(dict.fromkeys(_expand(write_allows, cache))),
         tuple(dict.fromkeys(_expand(literal_reads, cache))),
-        tuple(dict.fromkeys(_expand(exception_reads, cache))),
-        tuple(dict.fromkeys(_expand(exception_literals, cache))),
+        _expand(auth_dirs, cache),
+        _expand(auth_files, cache),
     )
 
 
@@ -834,10 +849,10 @@ def render_seatbelt(rules: _Rules) -> str:
     if rules.reason is not ConfinementReason.OK:
         raise ConfinementError(rules.reason, rules.detail)
     lines = ["(version 1)", "(allow default)", *runtime_root_read_denies(rules.runtime_root),
-             *runtime_root_write_denies(rules.runtime_root),
-             "(allow file-read-metadata (vnode-type DIRECTORY))"]
+             *runtime_root_write_denies(rules.runtime_root)]
     for path in rules.read_denies:
         lines.append(f"(deny file-read* (subpath {_q(path)}))")
+    lines.append("(allow file-read-metadata (vnode-type DIRECTORY))")
     for path in rules.write_denies:
         lines.append(f"(deny file-write* (subpath {_q(path)}))")
     for path in rules.read_allows:
@@ -857,7 +872,6 @@ def render_seatbelt(rules: _Rules) -> str:
     lines.extend(database_tcp_denies(rules.tcp_ports))
     lines.extend(unix_socket_denies(rules.unix_sockets))
     lines.extend(_PROCESS_RULES)
-    lines.append(SETUID_PS_EXEC)
     return "\n".join(lines) + "\n"
 
 
@@ -953,7 +967,7 @@ def render_bwrap(rules: _Rules) -> tuple[str, ...]:
         raise ConfinementError(rules.reason, rules.detail)
     if LINUX_STRATEGY is not LinuxStrategy.BWRAP_FILESYSTEM:
         raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, "linux confinement strategy is not bubblewrap")
-    args = ["--dev-bind", "/", "/", "--tmpfs", rules.runtime_root]
+    args = ["--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--tmpfs", rules.runtime_root]
     for path in rules.write_allows:
         if os.path.exists(path):
             args.extend(["--bind", path, path])
@@ -1022,45 +1036,32 @@ def wrap(command: Sequence[str], plan: ConfinementPlan) -> list[str]:
     raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, plan.detail)
 
 
-# Launch preparation runs this under the generated profile. It must import looper's own
-# process-identity helpers and must keep kern.procargs denied.
+# Launch preparation runs this under the generated profile. Process identity queries
+# remain on the host, so the probe only checks the child's protected reads and process-info boundary.
 _GENERATED_POLICY_PROBE = """
 import json, os, sys
 allowed, denied, report = sys.argv[1:4]
 def readable(path):
     try:
-        open(path, "rb").read(32)
+        if os.path.isdir(path):
+            with os.scandir(path) as entries:
+                next(entries, None)
+        else:
+            with open(path, "rb") as source:
+                source.read(1)
         return True
     except OSError:
         return False
-ps_ok = False
-identity_ok = False
 procargs_status = "skipped"
-procargs_denied = False
-try:
-    from looper.agents.llmrec import process_alive
-    from looper.agents import proc_tree
-    parent = os.getppid()
-    started = proc_tree._start_time(parent)
-    alive = process_alive(parent, started or "")
-    identity_ok = bool(started) and alive is True
-    ps_ok = identity_ok
-except Exception:
-    ps_ok = False
-    identity_ok = False
 if sys.platform == "darwin":
     try:
-        # kern.procargs (KERN_PROCARGS2) is denied only by EPERM or EACCES.
-        from looper.agents.process_confinement import procargs_observation, read_kern_procargs2
         rc, err = read_kern_procargs2(os.getppid())
         procargs_status = procargs_observation(rc, err, False)
     except Exception:
         procargs_status = "failed"
-    procargs_denied = procargs_status == "denied"
-open(report, "w").write(json.dumps({
-    "allowed_read": readable(allowed), "denied_read": readable(denied),
-    "ps_ok": ps_ok, "procargs_denied": procargs_denied, "procargs_status": procargs_status,
-    "identity_ok": identity_ok}))
+with open(report, "w") as result:
+    json.dump({"allowed_read": readable(allowed), "denied_read": readable(denied),
+               "procargs_denied": procargs_status == "denied", "procargs_status": procargs_status}, result)
 """
 
 
@@ -1098,7 +1099,10 @@ def read_kern_procargs2(pid: int) -> tuple[int, int]:
 
 
 def _probe_command(plan: ConfinementPlan, allowed: str, denied: str, report: str) -> list[str]:
-    payload = [sys.executable, "-c", _GENERATED_POLICY_PROBE, allowed, denied, report]
+    # Share the control's query and classifier without importing application dependencies in the child.
+    script = "\n".join(("import errno", inspect.getsource(read_kern_procargs2),
+                        inspect.getsource(procargs_observation), _GENERATED_POLICY_PROBE))
+    payload = [sys.executable, "-I", "-S", "-c", script, allowed, denied, report]
     if plan.mechanism == "macos-seatbelt":
         return [plan.launcher or SANDBOX_EXEC, "-p", plan.profile, *payload]
     if plan.mechanism == "linux-bwrap-fs":
@@ -1115,9 +1119,7 @@ def _probe_passed(mechanism: str, observed: object) -> bool:
         return False
     if mechanism != "macos-seatbelt":
         return True
-    return (observed.get("ps_ok") is True and observed.get("procargs_denied") is True
-            and observed.get("procargs_status") == "denied"
-            and observed.get("identity_ok") is True)
+    return observed.get("procargs_denied") is True and observed.get("procargs_status") == "denied"
 
 
 def prepare_launch(request: ConfinementRequest) -> ConfinementPlan:
@@ -1132,23 +1134,21 @@ def prepare_launch(request: ConfinementRequest) -> ConfinementPlan:
     if not plan.applied:
         raise ConfinementError(plan.reason, plan.detail)
     allowed = os.fspath(request.prompt_file or request.work_dir)
-    denied = os.fspath(Path(request.runtime_root) / "ops" / "operator-token")
-    with tempfile.TemporaryDirectory(prefix="looper-confinement-") as directory:
-        report = os.path.join(directory, "report.json")
-        command = _probe_command(plan, allowed, denied, report)
-        try:
+    try:
+        with (tempfile.TemporaryDirectory(prefix="looper-confinement-") as directory,
+              tempfile.TemporaryDirectory(prefix=".confinement-check-", dir=request.runtime_root) as protected):
+            denied = Path(protected).resolve() / "read-check"
+            denied.write_text("confinement probe", encoding="utf-8")
+            report = os.path.join(directory, "report.json")
+            command = _probe_command(plan, allowed, str(denied), report)
             done = subprocess.run(command, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED,
-                                   "the generated profile was refused") from exc
-        if done.returncode != 0 or not os.path.isfile(report):
-            raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED,
-                                   f"the generated profile was refused (exit {done.returncode})")
-        try:
+            if done.returncode != 0 or not os.path.isfile(report):
+                raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED,
+                                       f"the generated profile was refused (exit {done.returncode})")
             observed = json.loads(Path(report).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED,
-                                   "the generated profile failed its controls") from exc
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED,
+                               "the generated profile failed its controls") from exc
     if not _probe_passed(plan.mechanism, observed):
         raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED, "the generated profile failed its controls")
     return plan

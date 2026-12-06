@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '23 7 * * *'
   workflow_dispatch:
+  pull_request:
 
 permissions:
   contents: read
@@ -14,6 +15,7 @@ concurrency:
 
 jobs:
   installed:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/release-'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
     services:
@@ -48,6 +50,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || '' }}
       - name: Fetch the required database bridge source
         run: |
           git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
@@ -89,6 +92,7 @@ jobs:
         run: scripts/stage-dashboard.sh
       - name: Verify the staged dashboard exists
         run: test -f looper/web/dashboard/index.html
+      - uses: ./.github/actions/prepare-bubblewrap
       - name: Run installed tests against local stand-ins
         run: timeout 1800 uv run --no-sync python -m pytest -q -n auto -m installed -rs --durations=25 --junitxml=installed-results.xml
       - name: Report unverified paths

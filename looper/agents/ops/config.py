@@ -887,7 +887,7 @@ async def _config_export(call: Call) -> dict[str, Any]:
 # --- The tools ---
 
 _PROJECT = {"type": "string", "minLength": 1, "description": "The project's name."}
-_ROLES = {"type": "array", "description": "Of manager (global only), planner, worker, reviewer; default all."}
+_ROLES = {"type": "array", "items": {"type": "string"}, "description": "Of manager (global only), planner, worker, reviewer; default all."}
 
 _PROTOCOL = {"type": "string", "enum": [p.value for p in ApiProtocol]}
 _PROVIDER_ENDPOINT = {
@@ -977,7 +977,7 @@ TOOLS: tuple[Tool, ...] = (
                 "action": {"type": "string", "enum": ["list", "register", "update"]},
                 "provider": {"type": "string", "minLength": 1, "description": "Account id or name (update)."},
                 "name": {"type": "string", "minLength": 1},
-                "vendor_type": {"type": "string", "enum": [v.value for v in VendorType if v.value != "acp-command"]},
+                "vendor_type": {"type": "string", "enum": [v.value for v in VendorType if v not in (VendorType.ACP_COMMAND, VendorType.AGY_LOGIN)]},
                 # Structured arrays are checked by the shared HTTP registry, beyond check_arguments' subset.
                 "endpoints": {"oneOf": [{"type": "array", "items": _PROVIDER_ENDPOINT}]},
                 "env": {"oneOf": [{"type": "array", "items": {

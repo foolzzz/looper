@@ -273,7 +273,7 @@ def test_runtime_bill_survives_an_unknown_subagent_estimate(
     # Admission observations are INFO; only pricing/guard warnings indicate an unverifiable cap.
     cost_loggers = {pricing.__name__, cost_guard.__name__}
     launch = Launch(AgentSettings(profile=with_model_name(builtin_resolved_profile(), main_model)),
-                    role=AgentType.MANAGER)
+                    role=AgentType.MANAGER, use_id="manager")
     config = Config(mode=Mode.ENFORCE if cap_owner == 'guard' else Mode.OBSERVE,
                     daily_equivalent_usd=4)
     guard = cost_guard.Guard(config, clock=lambda: datetime(2026, 11, 23, tzinfo=timezone.utc))

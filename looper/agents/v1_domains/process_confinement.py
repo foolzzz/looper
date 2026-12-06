@@ -1,6 +1,6 @@
 """Operator-only process-confinement mode and per-project exemption.
 
-The mode is stored and reported. This version does not apply it to a launch.
+The mode governs new Worker and Reviewer subprocess launches.
 """
 from ...db import projects, system_settings
 from ...db.connection import get_pool
@@ -27,14 +27,14 @@ RESULTS = {}
 OPERATIONS = (
     Operation("process_confinement.get", "POST", "/api/v1/process_confinement/get",
               "Read the process confinement mode.",
-              "Read the process confinement mode. Off is the default, and launches are not confined in this version. "
+              "Read the process confinement mode. Off is the default. "
               "The result includes the mode source, the host mechanism, and project exemptions.",
               _object({}, closed=True), _MODE_VIEW, risk="read", operator_only=True,
               level=ActionLevel.INSIDE),
     Operation("process_confinement.update", "POST", "/api/v1/process_confinement/update",
               "Store the process confinement mode.",
               "Store the process confinement mode. Off is the default and leaves launches unchanged. "
-              "Enforced is stored for a later release that applies the host policy. Null restores the built-in default.",
+              "Enforced applies the host policy to new Worker and Reviewer subprocesses. Null restores the default.",
               _object({"mode": _NULL_MODE}, closed=True), _MODE_VIEW, risk="high", confirms=True, operator_only=True,
               level=ActionLevel.MACHINE),
     Operation("project_sandbox.get", "POST", "/api/v1/project_sandbox/get",
@@ -96,8 +96,8 @@ async def impact(server, operation, arguments, principal, headers):
     if operation.operation_id == "process_confinement.update":
         mode = arguments.get("mode")
         shown = "the built-in default" if mode is None else mode
-        return (f"Store process confinement mode {shown}? The default is off, and this version does not confine "
-                "launches.")
+        return (f"Store process confinement mode {shown}? This setting affects new Worker and Reviewer "
+                "subprocesses. The default is off.")
     if operation.operation_id == "project_sandbox.update":
         project_id = arguments["project_id"]
         if arguments.get("exemption") is None:

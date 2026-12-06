@@ -24,7 +24,7 @@ def _launch(runtime, vendor, auth, model, **prices):
     resolved = ResolvedModel(spec, provider, endpoint)
     profile = ResolvedAgentProfile("profile", "Profile", RuntimeSpec("runtime", runtime, runtime, runtime),
                                    spec.id, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 @pytest.mark.parametrize(("runtime", "agent_id", "group", "reported"), [

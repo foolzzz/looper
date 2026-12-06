@@ -83,13 +83,14 @@ class DshRunnerRuntime(DshRuntime):
     # startup); the CLI path (``DshRuntime``) neither declares the result shape nor the launch.
     result_shapes = DshRuntime.result_shapes | {ResultShape.TASK_MANAGER_TURNS}
     task_manager_launch = True
+    can_side_run = True
 
     def __init__(self, supervisor: RunnerSupervisor | None, *, dsh: Path | None,
                  unavailable: str | None = None):
         self.supervisor, self.dsh, self.unavailable = supervisor, dsh, unavailable
 
     def environment(self, launch: Launch) -> dict[str, str]:
-        # A tool-less launch is the CLI path's, whichever role it is for: the runner pool hosts tool-bearing runs.
+        # A tool-less launch keeps the CLI command. The key omission lives in that command's environment.
         if launch.no_tools or launch.role not in _ROLES:
             return super().environment(launch)
         try:
@@ -166,7 +167,7 @@ class DshRunnerRuntime(DshRuntime):
     def run_command(self, executable: str, **kwargs) -> list[str]:
         launch = kwargs.get("launch")
         if launch is not None and launch.no_tools:
-            return super().run_command(executable, **kwargs)  # never hosted: the CLI path's tool-less launch
+            return super().run_command(executable, **kwargs)
         raise RuntimeUnsupported(_NO_CLI)
 
     def steer_command(self, executable: str, **kwargs) -> list[str]:

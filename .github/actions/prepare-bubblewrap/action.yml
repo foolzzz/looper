@@ -1,0 +1,81 @@
+name: Prepare the Linux bubblewrap host
+description: Configure AppArmor and mount targets for the confinement tests
+runs:
+  using: composite
+  steps:
+    - name: Install bubblewrap and allow its user namespace
+      shell: bash
+      run: |
+        set -euo pipefail
+        . /etc/os-release
+        echo "os=${ID}-${VERSION_ID}"
+        echo "sysctl-before=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo missing)"
+        echo "bwrap-before=$(command -v bwrap || true)"
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes bubblewrap
+        if [[ -u /usr/bin/bwrap ]]; then
+          echo "refusing setuid bubblewrap"
+          exit 1
+        fi
+        stat -c 'bwrap-mode %a %n' /usr/bin/bwrap
+        echo "bwrap profiles before load:"
+        find /etc/apparmor.d /usr/share/apparmor -iname '*bwrap*' -print 2>/dev/null || true
+        # bwrap-userns-restrict also attaches to /usr/bin/bwrap. Unload it
+        # before loading the userns-only profile, or AppArmor rejects both.
+        if [[ -f /etc/apparmor.d/bwrap-userns-restrict ]]; then
+          sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          sudo mkdir -p /etc/apparmor.d/disable
+          sudo ln -sfn /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/bwrap-userns-restrict
+        fi
+        abi_line='abi <abi/4.0>,'
+        if [[ -f /etc/apparmor.d/bwrap-userns-restrict ]]; then
+          found=$(grep -m1 '^abi ' /etc/apparmor.d/bwrap-userns-restrict || true)
+          if [[ -n "${found}" ]]; then abi_line="${found}"; fi
+        fi
+        sudo tee /etc/apparmor.d/bwrap >/dev/null <<EOF
+        ${abi_line}
+        include <tunables/global>
+
+        profile bwrap /usr/bin/bwrap flags=(unconfined) {
+          userns,
+        }
+        EOF
+        echo "loading /etc/apparmor.d/bwrap"
+        sudo apparmor_parser -r /etc/apparmor.d/bwrap
+        echo "sysctl-after=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo missing)"
+        # /var/run -> /run is absolute. During bwrap setup, / is the setup
+        # tmpfs, so mkdir of a dest under /var/run looks for /run there and
+        # fails with ENOENT. A real directory bind-mounted from /run keeps
+        # the walk inside the new root.
+        echo "var-run-before=$(stat -c '%F %N' /var/run)"
+        if [[ -L /var/run ]]; then
+          # mount --move is rejected here: the runner's / is a shared
+          # subtree. Replace the symlink, then bind /run onto the new
+          # directory in place.
+          sudo rm /var/run
+          sudo mkdir /var/run
+          sudo mount --bind /run /var/run
+        fi
+        if [[ -L /var/run ]]; then
+          echo "var-run is still a symlink"
+          exit 1
+        fi
+        # The generated plans mask sockets for the Worker and policy test ports.
+        # Create missing mount targets and preserve any runner-managed sockets.
+        sudo mkdir -p /var/run/postgresql
+        for target in /var/run/postgresql/.s.PGSQL.{5432,59991} /var/run/docker.sock /run/docker.sock; do
+          if [[ ! -e "${target}" ]]; then
+            sudo install -m 0666 /dev/null "${target}"
+          fi
+        done
+        echo "var-run-after=$(stat -c '%F %N' /var/run)"
+        echo "pg-after=$(stat -c '%F %N' /var/run/postgresql)"
+        echo "pg-sock=$(stat -c '%a %U %n' /var/run/postgresql/.s.PGSQL.59991)"
+        echo "docker-sock=$(stat -c '%a %U %n' /var/run/docker.sock)"
+
+    - name: Positive control
+      shell: bash
+      run: |
+        set -euo pipefail
+        bwrap --version
+        bwrap --ro-bind / / true

@@ -177,15 +177,25 @@ def test_a_browser_request_and_a_wrong_host_are_refused(gateway):
     assert upstream.requests == []
 
 
-def test_usage_is_attributed_to_the_session_that_made_the_request(gateway):
+def test_usage_is_attributed_to_the_session_that_made_the_request(gateway, monkeypatch):
+    # The client can read the full response before the gateway settles its usage.
+    settled = threading.Semaphore(0)
+    settle = gateway._settle
+
+    def settle_and_signal(grant, sniffer, response):
+        settle(grant, sniffer, response)
+        settled.release()
+
+    monkeypatch.setattr(gateway, "_settle", settle_and_signal)
     with MessagesServer([Reply(["a"], usage={"input": 100, "output": 7, "cache_read": 3, "cache_write": 1}),
                          Reply(["b"], usage={"input": 40, "output": 9}),
                          Reply(["c"], usage={"input": 5, "output": 2})]) as upstream:
         first = _register(gateway, upstream, "s1")
         second = _register(gateway, upstream, "s2")
-        assert _post(first).status_code == 200
-        assert _post(second).status_code == 200
-        assert _post(first).status_code == 200
+        for grant in (first, second, first):
+            assert _post(grant).status_code == 200
+    for _ in range(3):
+        assert settled.acquire(timeout=5), "gateway did not settle an accepted request"
     one, two = gateway.usage("s1"), gateway.usage("s2")
     assert (one["requests"], one["completed"], one["input_tokens"], one["output_tokens"]) == (2, 2, 105, 9)
     assert (one["cache_read_tokens"], one["cache_write_tokens"]) == (3, 1)

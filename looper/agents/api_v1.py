@@ -161,7 +161,7 @@ _PLAN = _object({
     "applied": _BOOL, "counts": {"type": "object", "additionalProperties":
         _object(dict.fromkeys(("added", "changed", "unchanged", "skipped"), _INT), closed=True)},
     "changes": _array(_object({"section": _STR, "key": _STR, "action": {"type": "string", "enum": ["added", "changed", "skipped"]},
-                               "fields": _array(_STR), "reason": _STR, "code": _STR},
+                               "fields": _array(_STR), "reason": _STR, "code": _STR, "reasons": _array(_STR)},
                               ["section", "key", "action"])),
     "need_secret": _array(_object({"section": _STR, "key": _STR, "names": _array(_STR),
                                    "target": _object({"kind": {"type": "string", "enum": ["provider", "mcp", "channel"]}, "id": _STR})},

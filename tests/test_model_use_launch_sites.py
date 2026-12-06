@@ -8,7 +8,7 @@ boundaries directly without substring heuristics or scope/alias analysis:
 1. Module-level ``Launch`` boundary: any module under ``looper/`` whose AST references ``Launch``
    (import, star import of ``agent_settings``, attribute ``x.Launch``, name ``Launch``,
    ``class Launch``, or ``getattr(..., "Launch")``) must either own registered/exempted
-   ``Launch`` call sites or be listed in ``TYPE_ONLY_LAUNCH_MODULES`` with a reason.
+   ``Launch`` call sites, define the class, or be listed in ``TYPE_ONLY_LAUNCH_MODULES`` with a reason.
    In ``TYPE_ONLY_LAUNCH_MODULES``, ``from ... import Launch`` is allowed only in annotation-only
    positions (module top-level under ``from __future__ import annotations``, or direct statements
    inside top-level ``if TYPE_CHECKING:``); runtime-scope imports fail as
@@ -40,14 +40,14 @@ from pathlib import Path
 import pytest
 
 from looper.agents.agent_settings import AgentType
-from looper.agents.model_uses import REGISTRY
+from looper.agents.model_uses import LAUNCH_ROLES, REGISTRY
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "looper"
+LAUNCH_DEFINITION_MODULE = "looper/agents/agent_settings.py"
 
 REGISTRY_BY_ID = {use.id: use for use in REGISTRY}
 REGISTRY_IDS = frozenset(REGISTRY_BY_ID)
-ALL_REGISTRY_IDS = tuple(use.id for use in REGISTRY)
 PROCESSOR_AND_LEADS_IDS = (
     "leads_check",
     "processor.extraction",
@@ -114,17 +114,20 @@ MAPPED_SITES: dict[SiteKey, tuple[str, ...]] = {
     ("launch", "looper/agents/model_uses.py", "_launch_stop", 0, "Launch"): PROCESSOR_AND_LEADS_IDS,
     ("launch", "looper/agents/model_uses.py", "_launch_stop", 1, "Launch"): SPAWN_AND_EXPLORER_IDS,
     ("launch", "looper/agents/outbound_hook.py", "managers_without_hook", 0, "Launch"): ("manager",),
-    ("launch", "looper/agents/processor.py", "_launch", 0, "Launch"): PROCESSOR_AND_LEADS_IDS,
-    ("launch", "looper/agents/prompt_preview.py", "preview", 0, "Launch"): ALL_REGISTRY_IDS,
+    ("launch", "looper/agents/processor.py", "_launch", 0, "Launch"): (*PROCESSOR_AND_LEADS_IDS, "processor.profile_check"),
+    ("launch", "looper/agents/prompt_preview.py", "preview", 0, "Launch"): ("prompt_preview",),
     ("launch", "looper/agents/spawn.py", "run_child", 0, "Launch"): SPAWN_AND_EXPLORER_IDS,
     ("launch", "looper/agents/subagents.py", "SpawnService._admit", 0, "Launch"): ("explorer",),
     ("launch", "looper/agents/subagents.py", "SpawnService._run", 0, "Launch"): ("explorer",),
     ("launch", "looper/agents/subagents.py", "SpawnService._resume_kept", 0, "Launch"): ("explorer",),
+    ("launch", "looper/agents/tiers/background_side_run.py", "run_turn", 0, "Launch"): ("manager.background",),
+    ("launch", "looper/agents/tiers/gate_side_run.py", "ask_gate", 0, "Launch"): ("gate",),
     ("launch", "looper/agents/tiers/manager.py", "ManagerAgent._prepare_turn", 0, "Launch"): MANAGER_IDS,
     ("launch", "looper/agents/tiers/manager.py", "ManagerAgent._record_new_session", 0, "Launch"): ("manager",),
     ("launch", "looper/agents/tiers/manager.py", "ManagerAgent._record_profile_choice", 0, "Launch"): ("manager",),
     ("launch", "looper/agents/tiers/planner.py", "PlannerAgent._run_turn", 0, "Launch"): ("gate", "planner"),
     ("launch", "looper/agents/tiers/planner_budget.py", "_launch", 0, "Launch"): ("planner", "reviewer", "worker"),
+    ("launch", "looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.configure", 0, "Launch"): ("task_manager",),
     ("launch", "looper/agents/tiers/task_manager.py", "TaskManagerAgent._configure_hosted", 0, "Launch"): ("task_manager",),
     ("launch", "looper/agents/tiers/worker.py", "WorkerPool.adopt_dir", 0, "Launch"): WORKER_REVIEWER_IDS,
     ("launch", "looper/agents/tiers/worker.py", "WorkerPool._prepare", 0, "Launch"): WORKER_REVIEWER_IDS,
@@ -132,6 +135,7 @@ MAPPED_SITES: dict[SiteKey, tuple[str, ...]] = {
     ("command", "looper/agents/consult.py", "ConsultService._consult", 0, "consult_command"): ("consult",),
     ("command", "looper/agents/processor.py", "_run_once", 0, "run_command"): PROCESSOR_AND_LEADS_IDS,
     ("command", "looper/agents/spawn.py", "run_child", 0, "run_command"): SPAWN_AND_EXPLORER_IDS,
+    ("command", "looper/agents/tiers/background_side_run.py", "run_turn", 0, "resident_command"): ("manager.background",),
     ("command", "looper/agents/tiers/manager.py", "ManagerAgent._claude_command", 0, "resident_command"): MANAGER_IDS,
     ("command", "looper/agents/tiers/manager.py", "ManagerAgent._claude_command", 1, "resident_command"): MANAGER_IDS,
     ("command", "looper/agents/tiers/planner.py", "PlannerAgent._claude_command", 0, "resident_command"): ("gate", "planner"),
@@ -144,13 +148,6 @@ MAPPED_SITES: dict[SiteKey, tuple[str, ...]] = {
 
 # Explicit per-site exemption table. Every entry must carry a concrete, non-empty reason.
 EXEMPTIONS: dict[SiteKey, str] = {
-    ("launch", "looper/agents/agent_settings.py", "_check_profile_settings", 0, "Launch"): (
-        "Read-only cost_source probe during profile validation; does not launch a model run."
-    ),
-    ("launch", "looper/agents/tiers/task_manager.py", "TaskManagerAgent._prepare.configure", 0, "Launch"): (
-        "Claude Code non-hosted task_manager launch uses load_task_manager_settings (AgentType.TASK_MANAGER) "
-        "with role=None to preserve APPEND system_prompt_mode (tracked as a Known Gap in RFC 0001)."
-    ),
     ("sdk", "looper/agents/runtimes/api/messages.py", "MessagesCodec._get_client", 0, "anthropic"): (
         "In-process Anthropic Messages API runtime adapter invoked behind AgentProfile resolution and Launch."
     ),
@@ -196,6 +193,7 @@ TYPE_ONLY_LAUNCH_MODULES: dict[str, str] = {
     "looper/agents/task_manager_safety.py": _HELPER_TYPE_ONLY_REASON,
     "looper/agents/tiers/manager_budget.py": _HELPER_TYPE_ONLY_REASON,
     "looper/agents/tiers/manager_session.py": _HELPER_TYPE_ONLY_REASON,
+    "looper/agents/worker_confinement.py": _HELPER_TYPE_ONLY_REASON,
 }
 
 
@@ -571,7 +569,7 @@ def check_sites(
     for key, uses in mapped.items():
         if not uses:
             problems.append(Violation("empty_mapping", key, "at least one REGISTRY use id is required"))
-        unknown = sorted(set(uses) - REGISTRY_IDS)
+        unknown = sorted(set(uses) - LAUNCH_ROLES.keys())
         if unknown:
             problems.append(Violation("unknown_use_id", key, f"unknown REGISTRY use id(s): {', '.join(unknown)}"))
         if key in exemptions:
@@ -590,7 +588,7 @@ def check_sites(
         if path in call_site_launch_modules:
             problems.append(Violation("duplicate_mapping", key, "listed in both call-site Launch tables and TYPE_ONLY_LAUNCH_MODULES"))
 
-    authorized_launch_modules = call_site_launch_modules | set(type_only_modules)
+    authorized_launch_modules = call_site_launch_modules | set(type_only_modules) | {LAUNCH_DEFINITION_MODULE}
     for path in sorted(scan.launch_modules - authorized_launch_modules):
         problems.append(
             Violation(
@@ -632,11 +630,11 @@ def check_sites(
             continue
         if site.kind != "launch":
             continue
-        if site.role_kind in ("missing", "none"):
+        mapped_roles = {role for use in mapped[site.key] for role in LAUNCH_ROLES.get(use, ())}
+        if site.role_kind in ("missing", "none") and not (site.role_kind == "none" and None in mapped_roles):
             problems.append(Violation("missing_role", site.key, "Launch(...) omits role or passes role=None"))
             continue
         if site.role_kind == "static":
-            mapped_roles = {REGISTRY_BY_ID[uid].role for uid in mapped[site.key] if uid in REGISTRY_BY_ID}
             for member in site.static_roles:
                 agent_type = AgentType.__members__.get(member)
                 if agent_type is None:
@@ -668,7 +666,7 @@ def test_every_model_launch_command_and_sdk_import_is_registered_or_exempt() -> 
     assert len(scan.sites) == len(MAPPED_SITES) + len(EXEMPTIONS)
     expected_modules = {
         path for (kind, path, *_) in (*MAPPED_SITES, *EXEMPTIONS) if kind == "launch"
-    } | set(TYPE_ONLY_LAUNCH_MODULES)
+    } | set(TYPE_ONLY_LAUNCH_MODULES) | {LAUNCH_DEFINITION_MODULE}
     assert scan.launch_modules == expected_modules
 
 
@@ -682,7 +680,7 @@ def test_every_registry_use_is_covered_by_launch_and_command_sites() -> None:
     command_uses = {
         uid for (kind, *_), uses in MAPPED_SITES.items() if kind == "command" for uid in uses
     }
-    assert launch_uses == REGISTRY_IDS
+    assert launch_uses & REGISTRY_IDS == REGISTRY_IDS
     assert command_uses == REGISTRY_IDS
 
 

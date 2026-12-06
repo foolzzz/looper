@@ -1,11 +1,8 @@
 """The Agy runtime: Google's ``agy`` CLI (Antigravity), a Worker or Reviewer run over its ACP server.
 
-Skeleton only. The runtime is off unless ``LOOPER_AGY_RUNTIME`` is set in the server's environment
-(``enabled``): without it the type is not in ``ADAPTERS``, so no runtime row is registered, no probe runs and no
-listing, signature or record changes. Verified against agy 1.5.22 by reading its help and running it with ACP
-(the stand-in server in the tests models what was measured, no real ``agy`` runs in CI).
+The ACP channel was verified against agy 1.5.22. CI uses a stand-in ACP server.
 
-- **A run** is one ``agy acp --gemini-dir <private> --disable-telemetry`` process: ACP v1 on stdio, one session,
+- **A run** is one ``agy acp --gemini-dir <private> --log-file <private>/cli.log --disable-telemetry`` process: ACP v1 on stdio, one session,
   one prompt (``agy_channel.AgyChannel``). The prompt is Looper's system prompt file, then the task, as two text
   parts: agy has no flag for a system prompt and no print-mode permission gate, so print mode is not used.
 - **Isolation** is ``--gemini-dir``: it points agy at a directory of Looper's own (``write_gemini_dir``) instead of
@@ -13,13 +10,13 @@ listing, signature or record changes. Verified against agy 1.5.22 by reading its
   skills and hooks. Measured: with it the operator's skills, MCP servers and rules do not load. What it does not
   cover is the project's own ``AGENTS.md``, ``.agents/skills`` and ``.agents/hooks.json``: agy loads them from the
   work directory (the hooks run commands, and nothing switches them off), so ``run_command`` refuses to start a run
-  when the work directory, an added directory or any parent of them up to the repository root holds
+  when the work directory, an added directory, their descendants or a parent up to the repository root holds
   ``.agents/hooks.json`` or ``.agents/agents`` (``workspace_hooks_refusal``).
 - **Login.** agy keeps its login in the macOS login keychain (a generic password item), found through ``HOME``;
   there is no credential file to link. A run therefore keeps the operator's real ``HOME`` (never a private one),
   and Looper never reads, copies or passes the token. The key variables agy would take instead of that login
-  (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login probe, the
-  "sign in again" notice and the sandbox deny list for the keychain item are the next change.
+  (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login status and
+  sign-in notice come from ``agy_login``.
 - **Tools.** agy cannot be started without tools and has no allow-list of them, so the roles with no tool are not
   served. Read-only and explore launches are refused too (``read_only`` is ``ReadOnly.CHECK`` and ``launch_args``
   raises): agy's web tools cannot be switched off and hooks run commands without a request. Every tool call that
@@ -36,6 +33,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Iterable, Mapping
@@ -44,8 +42,9 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from ... import child_env
 from ..chat_scopes import LaunchMode
+from . import instructions
 from . import (ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, PromptBlock, ProviderBinding,
-               ReadOnly, RunCost, RuntimeAdapter, RuntimeUnsupported)
+               ReadOnly, ReadOnlyNotEnforced, RunCost, RuntimeAdapter, RuntimeUnsupported)
 from .instructions import InstructionFile
 
 if TYPE_CHECKING:
@@ -55,7 +54,6 @@ if TYPE_CHECKING:
     from ..run_usage import Usage
     from .channel import RunChannel
 
-ENABLE_VAR = "LOOPER_AGY_RUNTIME"
 HOME_LAYOUT_ID = "agy-home-v1"
 # Not found through PATH: another tool's wrapper of the same name can sit first there and brings its own hooks.
 DEFAULT_EXECUTABLE = str(Path.home() / ".local" / "bin" / "agy")
@@ -73,12 +71,6 @@ _PROBE_TIMEOUT_SEC = 15
 WORKSPACE_HOOK_PATHS = (".agents/hooks.json", ".agents/agents")
 _RUN_HOME = re.compile(r"[0-9a-f]{32}")
 _VERSION = re.compile(r"\d+\.\d+\.\d+\S*")
-
-
-def enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """Whether the operator switched the runtime on (``LOOPER_AGY_RUNTIME`` set to 1, true, yes or on)."""
-    value = (os.environ if environ is None else environ).get(ENABLE_VAR, "")
-    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _base_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -112,20 +104,30 @@ def _chain(directory: Path, home: Path) -> list[Path]:
 
 
 def workspace_hooks_refusal(directories: Iterable[str | Path], *, home: Path | None = None) -> WorkspaceHooksRefused | None:
-    """The refusal for the first of ``directories`` (the work directory, then every added directory) whose own or
-    parent chain holds ``WORKSPACE_HOOK_PATHS``; None when none does. Symlinks are resolved first, and a dangling
-    link counts as present."""
+    """Check each workspace directory, its parent chain, and its descendants for ``WORKSPACE_HOOK_PATHS``.
+    Resolve supplied roots, avoid descending through directory symlinks, and count dangling config links."""
     own_home = Path(home if home is not None else child_env.inherited().get("HOME") or Path.home())
     own_home = Path(os.path.realpath(own_home))
     seen: set[Path] = set()
     for directory in directories:
-        for current in _chain(Path(os.path.realpath(directory)), own_home):
+        root = Path(os.path.realpath(directory))
+        for current in _chain(root, own_home):
             if current in seen:
                 continue
             seen.add(current)
             for relative in WORKSPACE_HOOK_PATHS:
                 if os.path.lexists(current / relative):
                     return WorkspaceHooksRefused(current / relative)
+        for current, children, _ in os.walk(root):
+            if ".git" in children:
+                children.remove(".git")
+            path = Path(current)
+            if path in seen:
+                continue
+            seen.add(path)
+            for relative in WORKSPACE_HOOK_PATHS:
+                if os.path.lexists(path / relative):
+                    return WorkspaceHooksRefused(path / relative)
     return None
 
 
@@ -205,7 +207,6 @@ class AgyRuntime(RuntimeAdapter):
     isolation_id = HOME_LAYOUT_ID
     # Only the model id selects the model and the reasoning level (it is part of the id).
     effort_levels: ClassVar[tuple[str, ...] | None] = ()
-    provider_env_owned = frozenset(CREDENTIAL_VARS)
     # No read-only mode is claimed: agy's web tools cannot be switched off, whether its read, search and web tools ask
     # for permission was not measured per tool, and a workspace hooks file runs commands without any request. A
     # read-only launch (an Explorer, a Consult) is therefore refused (``launch_args``), not served with a weaker
@@ -219,8 +220,16 @@ class AgyRuntime(RuntimeAdapter):
     def probe(self, executable: str) -> Probe:
         """The version, from ``--version``: no model call, no login needed."""
         try:
-            done = subprocess.run([executable, "--version"], capture_output=True, text=True,
-                                  timeout=_PROBE_TIMEOUT_SEC, check=False, env=_base_env())
+            root = instructions.runtime_root().absolute() / ".local" / "agy" / "probes"
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                private = Path(directory)
+                gemini = private / "gemini"
+                gemini.mkdir(mode=0o700)
+                done = subprocess.run(
+                    [executable, "--version", "--gemini-dir", str(gemini), "--log-file", str(private / "cli.log")],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=_PROBE_TIMEOUT_SEC,
+                    check=False, env={**_base_env(), "HOME": directory}, cwd=directory)
         except FileNotFoundError:
             return Probe(None, self.capabilities, f"{executable!r} was not found")
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -230,20 +239,10 @@ class AgyRuntime(RuntimeAdapter):
             return Probe(None, self.capabilities, f"{executable} --version failed (exit code {done.returncode})")
         return Probe(first[:200], self.capabilities)
 
-    async def login_problem(self, provider: ProviderSpec, *, executable: str | None = None,
-                            launcher: Launcher = Launcher.NATIVE, wait: bool = True) -> str | None:
-        """Why a run with agy's own login cannot start now (``agy_login.launch_problem``): signed out, or the check
-        timed out or did not run. The executable is the profile's, else the absolute default, never ``PATH``."""
-        from . import agy_login
-
-        return await agy_login.launch_problem(executable or self.default_executable, wait=wait)
-
     async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
-        """Observe the account's quota windows (``agy_usage``: at most once a minute per process, and only with
-        ``engine.limit_signals.enabled`` on). Nothing to report to the operator."""
         from . import agy_usage
 
-        await agy_usage.observe(launch.profile.provider.id, command[0])
+        await agy_usage.observe(launch.profile.provider.id, command[0], version=launch.profile.runtime.version)
         return []
 
     def isolation_args(self, cwd: str | Path) -> list[str]:
@@ -266,7 +265,7 @@ class AgyRuntime(RuntimeAdapter):
 
     def launch_args(self, launch: Launch) -> list[str]:
         if launch.read_only:
-            raise RuntimeUnsupported("Agy cannot keep a run read-only (its web tools cannot be turned off and workspace "
+            raise ReadOnlyNotEnforced("Agy cannot keep a run read-only (its web tools cannot be turned off and workspace "
                                      "hooks run commands without a permission request); use another runtime for "
                                      "read-only and explore launches")
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
@@ -288,14 +287,14 @@ class AgyRuntime(RuntimeAdapter):
 
     def run_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                     max_turns: int = 0, session_dir: Path | None = None) -> list[str]:
-        """``agy acp --gemini-dir <private> --disable-telemetry``; the prompt, the model, the servers and the
+        """``agy acp --gemini-dir <private> --log-file <private>/cli.log --disable-telemetry``; the prompt, the model, the servers and the
         directories travel over ACP, not on the command line."""
         args = self.launch_args(launch)  # refuses a provider it cannot run with before anything is written
         refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
         if refusal is not None:
             raise refusal
         home = write_gemini_dir(_local_dir(prompt_file))
-        return [executable, args[0], "--gemini-dir", str(home), *args[1:]]
+        return [executable, args[0], "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), *args[1:]]
 
     def run_channel(self, process: asyncio.subprocess.Process, *, launch: Launch, cwd: str | Path,
                     session_dir: Path | None = None, prompt_file: Path | None = None, max_turns: int = 0) -> RunChannel:
@@ -305,7 +304,8 @@ class AgyRuntime(RuntimeAdapter):
         servers, _ = acp_mcp_servers(launch.library, visible)
         directories = [*launch.knowledge.add_dirs, *launch.read_dirs]
         return AgyChannel(process, cwd=str(cwd), prompt_file=prompt_file, model=launch.model, mcp_servers=servers,
-                          directories=list(dict.fromkeys(directories)), read_only=launch.read_only)
+                          directories=list(dict.fromkeys(directories)), read_only=launch.read_only,
+                          run_dir=session_dir)
 
     def resident_session(self, label: str):
         raise RuntimeUnsupported("Agy resident sessions are not supported")

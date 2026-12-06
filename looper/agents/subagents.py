@@ -27,7 +27,7 @@ from . import admission, git_jail, spawn
 from .agent_settings import Access, AgentType, Launch, load_agent_settings
 from .model_uses import Incompatibility, cli_command_problem
 from .run_usage import CostStatus, cost_status
-from .runtimes import ReadOnly
+from .runtimes import ReadOnly, ReadOnlyNotEnforced
 from .spawn import ChildFailure, ChildResult, ChildRun, MIN_RUN_USD, SpawnKind, SpawnParent
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,7 @@ class RefusalReason(StrEnum):
     BRIEF = "brief"
     SCOPE = "scope"
     PROFILE = "profile"
+    READ_ONLY_NOT_ENFORCED = ReadOnlyNotEnforced.reason
     NO_CHECKOUT = "no_checkout"
     LIMIT_RUN = "limit_run"
     LIMIT_TASK = "limit_task"
@@ -198,15 +199,15 @@ class SpawnService:
             raise Refused(problem, "Explorer requires a runtime with a CLI command for tool-bearing runs")
         mode = None
         try:
-            launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
+            launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
             if settings.error or settings.profile_error:
                 raise ValueError(settings.error or settings.profile_error)
             mode = launch.read_only_mode
-            if mode is ReadOnly.CHECK:
-                raise ValueError("runtime cannot enforce read-only exploration")
             if mode is ReadOnly.TOOLS:
                 from .explorer_checkout import repository
                 await asyncio.to_thread(repository, caller.work_dir)
+        except ReadOnlyNotEnforced as exc:
+            raise Refused(RefusalReason.READ_ONLY_NOT_ENFORCED, str(exc)) from exc
         except Exception as exc:
             reason = RefusalReason.NO_CHECKOUT if mode is ReadOnly.TOOLS else RefusalReason.PROFILE
             raise Refused(reason, str(exc)) from exc
@@ -298,7 +299,7 @@ class SpawnService:
                 return failed or await agent_spawns.get(spawn_id, pool=self.pool)
             knowledge = await load_knowledge(self.runtime_root, project, str(directory),
                                              notes=ProjectExecution.from_row(project).notes_on)
-            launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
+            launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
             if launch.read_only_mode is ReadOnly.TOOLS:
                 git_jail.add_workspace_root(self.runtime_root)
                 checkout = await asyncio.to_thread(explorer_checkout.prepare, directory,
@@ -310,7 +311,7 @@ class SpawnService:
             child = ChildRun(SpawnKind.EXPLORER, system,
                 f"Spawned by {row['spawner']} to investigate {row['brief']['goal']}.\n" + json.dumps(row["brief"], ensure_ascii=False),
                 timeout_s=role.get("timeout_seconds") or EXPLORER_TIMEOUT_SEC,
-                max_turns=role.get("max_turns") or EXPLORER_MAX_TURNS,
+                max_turns=role.get("max_turns") or EXPLORER_MAX_TURNS, use_id="explorer",
                 role=AgentType.EXPLORER)
             self._homes[spawn_id] = child.agent_id
             if admission.enabled():
@@ -407,12 +408,13 @@ class SpawnService:
             await self.cancel(spawn_id, reason=CancelReason.SERVER)
             raise
         except Exception as exc:
+            detail = f"{exc.reason}: {exc}" if isinstance(exc, ReadOnlyNotEnforced) else str(exc)
             logger.warning("explorer %s could not start or finish", spawn_id, exc_info=True)
             current = await agent_spawns.get(spawn_id, pool=self.pool)
             if current["state"] == "queued":
                 return await agent_spawns.move(spawn_id, SpawnState.FAILED,
                     expect=SpawnState(current["state"]), failure_class="environment",
-                    failure_cause="start_failure", detail=str(exc)[:1000], pool=self.pool)
+                    failure_cause="start_failure", detail=detail[:1000], pool=self.pool)
             if current["state"] == "asking":
                 await self._end_process(current)
                 await agent_spawns.move(spawn_id, SpawnState.FINISHING, expect=SpawnState.ASKING,
@@ -605,7 +607,7 @@ class SpawnService:
             settings = await load_agent_settings(AgentType.EXPLORER, project_id, row["task_id"],
                                                  step_id=row["step_id"], profile_id=row["profile_id"])
             launch = Launch(replace(settings, max_budget_usd=row["budget_usd"]),
-                            role=AgentType.EXPLORER, access=Access.EXPLORE)
+                            role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
             if not launch.runtime.keepable or launch.runtime.hosts_runs:
                 return False
             saved = manifest.get("launch") or {}

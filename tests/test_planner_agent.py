@@ -41,6 +41,7 @@ from looper.agents.message import (
 from looper.agents.tiers.planner import PlannerAgent
 from looper.agents.tiers.planner_protocol import DEFAULT_STEP_RETRIES, reply_contract
 from looper.agents.tiers.task import TaskRouter
+from tests.launch_test_support import launch_use_id
 
 WEB = channel_address("web")
 # The reply contract of a task whose project never set user_gates: gates on, by default.
@@ -100,7 +101,7 @@ def _exchange_binds_caps(agent_db, monkeypatch, tmp_path, read_only, expected_ca
             AgentSettings(max_budget_usd=2), AgentSettings(max_budget_usd=1)]))
         monkeypatch.setattr(agent, "_read_execution", AsyncMock(return_value=ProjectExecution(task_budget_usd=8)))
         monkeypatch.setattr(module.db_llm_records, "task_costs", AsyncMock(return_value={"cap-task": {"cost_usd": 3}}))
-        launch = Launch(AgentSettings(), role=module.AgentType.PLANNER)
+        launch = Launch(AgentSettings(), role=module.AgentType.PLANNER, use_id=launch_use_id(module.AgentType.PLANNER))
         process = module._Process([], None, module.SystemPrompt("Inspect"), launch)
         assert await agent._exchange("Inspect", process, 2) == "Inspected"
         assert isinstance(agent._claude.set_turn_tools.call_args.args[0], PlannerTurnTools)

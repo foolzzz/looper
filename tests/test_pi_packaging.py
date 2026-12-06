@@ -450,7 +450,8 @@ profile = ResolvedAgentProfile('pi-test', 'pi-test', RuntimeSpec('rt-pi', 'pi', 
 config = root / 'mcp.json'
 config.write_text(json.dumps({'mcpServers': {'looper': {'env': {
     'LOOPER_AGENT_URL': url, 'LOOPER_AGENT_TOKEN': 'scoped-test-token'}}}}))
-launch = Launch(AgentSettings(profile=profile), AgentLibrary(mcp_config=str(config) if bound == 'yes' else None))
+launch = Launch(AgentSettings(profile=profile), AgentLibrary(mcp_config=str(config) if bound == 'yes' else None),
+                use_id='task_manager')
 runtime = PiRuntime()
 method = runtime.steer_command if mode == 'rpc' else runtime.run_command
 command = method(executable, cwd=root, prompt_file=prompt, launch=launch)
