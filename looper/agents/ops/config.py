@@ -1031,7 +1031,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="looper_config_export",
-        description="Export looper-config/v4 (profiles, providers, settings, channels, skills, MCP, and scenario "
+        description="Export looper-config/v5 (profiles, providers, settings, channels, skills, MCP, and scenario "
                     "Manager definitions and task templates when any exist) to a file on "
                     "this machine, never with secrets; include_projects adds each project and its schedules.",
         schema={"type": "object", "additionalProperties": False,
