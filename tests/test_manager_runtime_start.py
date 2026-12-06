@@ -25,10 +25,21 @@ from tests.test_runner_supervisor import runners as runners  # shared subprocess
 @pytest.mark.parametrize("times_out", [False, True], ids=["cold-start", "timeout"])
 def test_runner_first_turn_start_budget(agent_db, runners, tmp_path, monkeypatch, caplog, kind, times_out):
     monkeypatch.setattr(m, "RUNTIME_START_SECONDS", 1, raising=False)
-    monkeypatch.setattr(m, "RUNNER_START_SECONDS", 1 if times_out else 5, raising=False)
+    # The fake runner blocks inside initialize on a file gate instead of sleeping for a fixed
+    # delay: the test observes an explicit "initialize reached" event, so it never races the
+    # runner's wall clock. Success carries a budget far above the handoff and releases the gate;
+    # the timeout case keeps the gate shut, and its deadline stays well above process spawn on a
+    # loaded runner, so it can only fire while the runner is provably blocked on that gate.
+    runner_budget = 10 if times_out else 30
+    monkeypatch.setattr(m, "RUNNER_START_SECONDS", runner_budget, raising=False)
+
+    async def wait_until(found):
+        async with asyncio.timeout(25):
+            while not found():
+                await asyncio.sleep(0.01)
 
     async def exercise():
-        async with runners(kinds=(kind,), slow_initialize=2) as (owner, processes):
+        async with runners(kinds=(kind,), initialize_gate=True) as (owner, processes):
             runtime = (PiRunnerRuntime(owner, pi=None) if kind == "pi"
                        else DshRunnerRuntime(owner, dsh=None))
             monkeypatch.setitem(ADAPTERS, kind, runtime)
@@ -48,12 +59,18 @@ def test_runner_first_turn_start_budget(agent_db, runners, tmp_path, monkeypatch
 
             # Only model inference is replaced; spawn, initialize and session/new use the real bridge.
             monkeypatch.setattr(session, "run_turn", answer)
+            handling = asyncio.create_task(manager._handle(_web("hello")))
             try:
-                await manager._handle(_web("hello"))
-                (reply,) = _replies(queue)
+                # The marker exists only after the process spawned and its initialize RPC arrived.
+                await wait_until(lambda: list(tmp_path.glob("runners/*/initialize-held")))
                 assert len(processes) == 1
+                if not times_out:
+                    held = next(tmp_path.glob("runners/*/initialize-held"))
+                    (held.parent / "initialize-go").write_text("1")
+                await handling
+                (reply,) = _replies(queue)
                 if times_out:
-                    cause = f"{runtime.label} did not start within 1 s"
+                    cause = f"{runtime.label} did not start within {runner_budget:g} s"
                     opt_out = f'[runtimes] {kind} = "cli" in the ops file; restart Looper'
                     assert cause in reply["error"] and opt_out in reply["error"]
                     assert f"{kind} runner" in reply["error"].lower()
@@ -66,10 +83,20 @@ def test_runner_first_turn_start_budget(agent_db, runners, tmp_path, monkeypatch
                                 (session._lease._generation.directory / "requests.jsonl").read_text().splitlines()]
                     assert [request["method"] for request in requests] == ["initialize", "session/new"]
             finally:
+                # Release every blocked runner so teardown never waits on a live gate.
+                for held in tmp_path.glob("runners/*/initialize-held"):
+                    go = held.parent / "initialize-go"
+                    if not go.exists():
+                        go.write_text("1")
+                if not handling.done():
+                    handling.cancel()
+                    await asyncio.gather(handling, return_exceptions=True)
                 await manager.stop()
                 await bus.shutdown()
 
-    asyncio.run(asyncio.wait_for(exercise(), 20))
+    # The timeout branch parks on the gate for the full runner budget before its reply; give the
+    # whole exercise room for that deadline plus spawn and teardown on a loaded runner.
+    asyncio.run(asyncio.wait_for(exercise(), 45))
 
 
 def test_cli_first_turn_keeps_its_start_budget(agent_db, tmp_path, monkeypatch, caplog):
