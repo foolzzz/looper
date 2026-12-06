@@ -57,7 +57,8 @@ _REQUIRES = {
     "planner": frozenset({Requirement.RESIDENT_SESSION}),
     "worker": frozenset(), "reviewer": frozenset(),
     "consult": frozenset({Requirement.READ_ONLY_ENFORCED}),
-    "explorer": frozenset({Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED}),
+    "explorer": frozenset({Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED,
+                           Requirement.CLI_COMMAND}),
     "task_manager": frozenset({Requirement.CLAUDE_CODE_SANDBOX}),
     "processor.subscription": _NO_TOOLS, "processor.extraction": _NO_TOOLS,
     "processor.intent_recognition": _NO_TOOLS, "processor.leads_backfill": _NO_TOOLS,
@@ -233,6 +234,23 @@ def test_a_profile_error_is_the_problem() -> None:
     assert view["no_default"] is True and "runnable" not in view and view["problem"] == message
     assert (view["profile"]["name"], view["profile"]["model"], view["profile"]["effort"]) == (
         "claude-code/opus", "opus", None)
+
+
+def test_explorer_dsh_compatibility_follows_the_active_launch_mode(monkeypatch) -> None:
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from tests.runtime_model_helpers import dsh_explorer_profile
+
+    profile = dsh_explorer_profile()
+    catalog = ((profile.id, profile.name, profile),)
+    settings = _installed(profile, AgentType.EXPLORER, AgentType.WORKER)
+    explorer = _BY_ID["explorer"]
+    assert assemble_use(explorer, settings, catalog, ())["compatible_profiles"][0]["compatible"]
+    monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
+    view = assemble_use(explorer, settings, catalog, ())
+    assert "runtime_lacks_cli_command" in view["problem"]
+    assert view["compatible_profiles"] == [{"profile_id": profile.id, "name": profile.name,
+                                            "compatible": False, "reasons": ["runtime_lacks_cli_command"]}]
+    assert assemble_use(_BY_ID["worker"], settings, catalog, ())["compatible_profiles"][0]["compatible"]
 
 
 def test_incompatibility_reasons_are_typed() -> None:

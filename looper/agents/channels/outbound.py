@@ -37,6 +37,9 @@ BREAKER_WINDOW = 30
 BREAKER_OPEN = 60
 BREAKER_RECHECK_SECONDS = 1
 SEND_WAIT_SECONDS = 30
+# Lark stores this key as the message uuid. The platform treats one uuid as the
+# same send for one hour; recovery retries a stamped Lark row only while its
+# timestamp is strictly inside that window.
 KEYED_DEDUPE_WINDOW = 3600
 MAX_BACKOFF = 60
 DELIVERY_DEADLINE = 900
@@ -429,6 +432,9 @@ class Outbox:
         self._recovery_task: asyncio.Task | None = None
         self._workers: set[asyncio.Task] = set()
         self._waiters: dict[int, asyncio.Future] = {}
+        # Claims whose delivery task has not entered _deliver. A cancel before that
+        # coroutine starts never runs its handler, so the scanner releases them.
+        self._unentered: dict[asyncio.Task, dict] = {}
 
     async def start_if_needed(self):
         # Off only gates new inserts; persisted work keeps its delivery promise.
@@ -593,6 +599,7 @@ class Outbox:
                     row['attempts'] += 1
                     task = asyncio.create_task(self._deliver(row))
                     self._workers.add(task)
+                    self._unentered[task] = row
                     task.add_done_callback(self._finished)
                 at = await self.db.next_attempt(self.channel_id, delivery_deadline=DELIVERY_DEADLINE)
                 if self.gateway.breaker.probe_in_flight:
@@ -609,9 +616,26 @@ class Outbox:
 
     def _finished(self, task):
         self._workers.discard(task)
+        row = self._unentered.pop(task, None)
+        if row is not None and not row.get('deliver_entered'):
+            # Cancelled before the first line of _deliver. That handler cannot
+            # release the claim, and the row would block its chat while this
+            # scanner is still running.
+            rescue = asyncio.create_task(self._release_stranded_claim(row))
+            self._workers.add(rescue)
+            rescue.add_done_callback(self._rescue_finished)
         if not task.cancelled() and task.exception():
             logger.error('outbound delivery state write failed', exc_info=task.exception())
         self._wake.set()
+
+    def _rescue_finished(self, task):
+        self._workers.discard(task)
+        if not task.cancelled() and task.exception():
+            logger.error('outbound claim release failed before the platform call', exc_info=task.exception())
+        self._wake.set()
+
+    async def _release_stranded_claim(self, row):
+        await self._release_unsent_claim(row)
 
     async def _persist(self, call, *, timeout=None):
         try:
@@ -660,10 +684,28 @@ class Outbox:
         if reason := self._expiry(row, attempting=True):
             raise DeliveryExpired(reason)
         remaining = DELIVERY_DEADLINE - (self.clock() - row.get('created_at', self.clock())).total_seconds()
-        async with asyncio.timeout(max(0, remaining)):
+
+        async def call_platform():
+            # Set only once the transport coroutine is entered. A cancel before that is not a delivery.
+            row['transport_entered'] = True
             return await self._call(row)
 
+        async with asyncio.timeout(max(0, remaining)):
+            return await call_platform()
+
+    async def _release_unsent_claim(self, row):
+        try:
+            async with asyncio.timeout(STATE_WRITE_TIMEOUT):
+                await self.db.release_before_transport(
+                    row['id'], self.clock(), clear_timestamp=bool(row.get('release_clears_timestamp')))
+        except Exception:
+            logger.warning('outbound claim release failed before the platform call', exc_info=True)
+
     async def _deliver(self, row):
+        # Set before any await. A task cancelled earlier never runs this line.
+        row['deliver_entered'] = True
+        # Captured before this attempt's timestamp write. An older timestamp must survive a cancel.
+        row['release_clears_timestamp'] = row.get('first_possible_at') is None
         breaker = self.gateway.breaker
         if breaker.state != 'closed' and breaker.open_until > self.gateway.clock():
             await self._persist(lambda: self.db.defer_unsent(row['id'], self.clock() + timedelta(
@@ -671,6 +713,10 @@ class Outbox:
             return
         try:
             external_id = await self.gateway.write(row['kind'], lambda: self._attempt(row), keyed=True, retry=False)
+        except asyncio.CancelledError:
+            if not row.get('transport_entered'):
+                await self._release_unsent_claim(row)
+            raise
         except StateWriteUnavailable:
             # No platform call happened. Defer outside the shared app slot even if
             # the database also remains unavailable for this state write.
