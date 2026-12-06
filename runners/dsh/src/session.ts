@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, stat, realpath, readdir, rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { addSecret, diagnostic, onShutdown, RpcError, scrub } from '../../common/rpc.ts';
+import { addSecretForms, diagnostic, onShutdown, RpcError, scrub } from '../../common/rpc.ts';
 import { stripKeyEnv } from './key-env.ts';
 import { consultDefaults, ctx, dsh, environment } from './sdk.ts';
 import { cancelTurn, onEvent, type Turn } from './turn.ts';
@@ -59,7 +59,7 @@ async function directory(path: unknown, noLink = false): Promise<boolean> {
 async function validate(params: Record<string, any>): Promise<{ roots: string[]; ephemeral: boolean }> {
   const provider = params.provider, prompt = params.system_prompt, tools = params.tools, limits = params.limits;
   // Even a rejected credential must be scrubbed before any SDK work or diagnostic.
-  if (typeof provider?.api_key === 'string') addSecret(provider.api_key);
+  if (typeof provider?.api_key === 'string') addSecretForms(provider.api_key);
   if (!nonempty(params.session_key) || !/^[A-Za-z0-9_-]+$/.test(params.session_key)
       || !['manager', 'planner', 'worker', 'reviewer', 'task_manager'].includes(params.role)
       // Looper's platform tools are the only tools beyond the built-ins: no session loads an MCP server.

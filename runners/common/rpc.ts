@@ -41,6 +41,11 @@ export function secretForms(secret: string): string[] {
 }
 
 export function addSecret(secret: string): void {
+  if (secret) secrets.add(secret);
+}
+
+/** Every echoed form. DSH calls this; other runners keep {@link addSecret}. */
+export function addSecretForms(secret: string): void {
   for (const form of secretForms(secret)) secrets.add(form);
 }
 export function scrub(text: string): string {

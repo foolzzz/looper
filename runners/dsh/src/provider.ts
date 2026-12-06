@@ -6,10 +6,16 @@ import { ctx, dsh } from './sdk.ts';
 import { sessions, type Session } from './session.ts';
 import { settle, type Turn } from './turn.ts';
 
+/** The host calls the stream hook uses. A test replaces these without installing the provider. */
+export const host = { request, update, diagnostic };
+
 type Attempt = { sent: boolean; bodyDone: boolean; messageStop: boolean;
   status?: number; retryAfterMs?: number; terminalUsage?: any; onSent: () => void };
 const attempts = new Map<string, Attempt>();
 const owners = new WeakMap<object, string>();
+// cordis 4.1 allows next() once per dispatch. A retry re-enters llm.stream with a
+// copy of the options; the copy passes straight through this hook to the adapter.
+const reentries = new WeakSet<object>();
 let installed = false, counter = 0;
 
 type ProviderFailure = { code: string; message: string; providerRetryAfterMs?: number };
@@ -132,10 +138,10 @@ export function installProvider(): void {
     const attempt = attempts.get(owners.get(message.request)!);
     if (attempt) attempt.bodyDone = true;
   });
-  // cordis 4.1 allows next() once per dispatch. A retry re-enters llm.stream with a
-  // copy of the options; the copy passes straight through this hook to the adapter.
-  const reentries = new WeakSet<object>();
-  ctx!.on('llm/stream', function (this: any, options: any, next: () => AsyncIterable<any>) { const self = this; return (async function* () {
+  ctx!.on('llm/stream', openProviderStream);
+}
+
+export function openProviderStream(this: any, options: any, next: () => AsyncIterable<any>) { const self = this; return (async function* () {
     const llm = self;
     if (reentries.has(options)) { yield* next(); return; }
     const record = sessions.get(options.sessionId), turn = record?.turn;
@@ -143,7 +149,7 @@ export function installProvider(): void {
         || options.provider !== record.route
         || !(dsh.llm.isAgentLoopRequest(options) || options.purpose === 'compaction')
         || record.activeRequest !== null || turn.authorizations.size) {
-      diagnostic(`usage_unattributed session_id=${options.sessionId ?? 'none'}`);
+      host.diagnostic(`usage_unattributed session_id=${options.sessionId ?? 'none'}`);
       yield finish('error', 'Looper refused a model request it cannot attribute', 'LOOPER_UNATTRIBUTED');
       return;
     }
@@ -158,7 +164,7 @@ export function installProvider(): void {
         && s.dshId !== null && options.messages.some((message: any) => message.id === s.dshId)) : [];
       const afterRequest = turn.lastRequestId, afterToolBatch = turn.afterToolBatch;
       let expired = false;
-      const pending = request('budget/authorize', { session_id: record.id, trace_id: turn.trace,
+      const pending = host.request('budget/authorize', { session_id: record.id, trace_id: turn.trace,
         request_id: id, kind, provider: record.accountId, model: record.model,
         estimated_input_tokens: Math.ceil(JSON.stringify([options.messages, options.tools ?? []]).length / 4),
         max_output_tokens: options.maxTokens ?? dsh.deepseek.DEFAULT_MAX_TOKENS ?? 32000 }).then((authorization: any) => {
@@ -205,7 +211,7 @@ export function installProvider(): void {
         for (const s of steers) {
           if (s.applied || s.dropped) continue;
           s.applied = true;
-          void update(record.id, turn.trace, 'steer_applied', { message_id: s.message_id,
+          void host.update(record.id, turn.trace, 'steer_applied', { message_id: s.message_id,
             after_request_id: afterRequest, after_tool_batch: afterToolBatch, new_turn: false });
         }
       } };
@@ -222,7 +228,7 @@ export function installProvider(): void {
         for await (const chunk of source) {
           if (['block-start', 'text-delta', 'reasoning-delta', 'tool-call-delta', 'block-end'].includes(chunk.type)) modelOutput = true;
           if (chunk.type === 'text-delta' && kind === 'turn' && !turn.settled) {
-            void update(record.id, turn.trace, 'text_delta', { text: chunk.text });
+            void host.update(record.id, turn.trace, 'text_delta', { text: chunk.text });
           }
           if (chunk.type === 'usage' && validUsage(chunk.usage)) usage = { ...chunk.usage };
           if (chunk.type === 'finish') {
@@ -253,7 +259,7 @@ export function installProvider(): void {
           if (attempt.terminalUsage === undefined) missing.push('terminal_usage');
           if (!successful) missing.push('successful_finish');
           if (!successful && !attempt.bodyDone) missing.push('body_drained_on_error');
-          diagnostic(`usage_incomplete request_id=${id} status=${status} missing=${missing.join(',')}`
+          host.diagnostic(`usage_incomplete request_id=${id} status=${status} missing=${missing.join(',')}`
             + ` message_stop=${attempt.messageStop} terminal_usage=${attempt.terminalUsage !== undefined}`
             + ` body_done=${attempt.bodyDone}`);
         }
@@ -272,7 +278,7 @@ export function installProvider(): void {
         const local = Math.ceil(1000 * 2 ** (number - 1) * (1 + Math.random() * .2));
         const retryAfter = failure.providerRetryAfterMs ?? attempt.retryAfterMs ?? 0;
         const delay = Math.max(local, Math.min(30000, retryAfter));
-        diagnostic(`provider_retry request_id=${id} status=${attempt.status ?? 'none'}`
+        host.diagnostic(`provider_retry request_id=${id} status=${attempt.status ?? 'none'}`
           + ` code=${retryCodes.has(failure.code as RetryCode) ? failure.code : 'OTHER'} attempt=${number} delay_ms=${delay}`);
         if (await waitForRetry(turn, delay, options.signal)) continue;
         yield finish('aborted', 'request aborted', 'LOOPER_CANCELLED');
@@ -285,8 +291,8 @@ export function installProvider(): void {
       }
       return;
     }
-  })(); });
-}
+  })(); }
+
 
 export function endRequest(record: Session, turn: Turn, id: string, status: string,
     complete: boolean, usage?: any): void {
@@ -297,7 +303,7 @@ export function endRequest(record: Session, turn: Turn, id: string, status: stri
   turn.lastRequestId = id;
   turn.ended++;
   turn.complete &&= complete;
-  void update(record.id, turn.trace, 'request_end', { request_id: id, request_kind: kind,
+  void host.update(record.id, turn.trace, 'request_end', { request_id: id, request_kind: kind,
     model: record.model, status, input_uncached: usage?.inputTokens ?? 0, output: usage?.outputTokens ?? 0,
     cache_read: usage?.cacheReadTokens ?? 0, cache_write: usage?.cacheWriteTokens ?? 0,
     reasoning: usage?.reasoningTokens ?? null, complete });

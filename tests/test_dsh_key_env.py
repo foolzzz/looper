@@ -11,9 +11,13 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import secrets
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -23,7 +27,7 @@ from urllib.parse import quote
 import pytest
 
 from looper import child_env
-from looper.agents import proc_tree
+from looper.agents import dsh_key_handoff, proc_tree
 from looper.agents.agent_settings import Access, AgentType
 from looper.agents.runtimes import dsh, dsh_runner
 from tests.test_dsh_no_tools import _command, _run_launch, _tool_less
@@ -214,15 +218,24 @@ def test_provider_key_is_read_from_an_fd_before_the_next_module(tmp_path):
     probe.write_text(
         "const fs = require('node:fs');\n"
         "const crypto = require('node:crypto');\n"
+        "const { spawnSync } = require('node:child_process');\n"
         "const fd = globalThis[Symbol.for('looper.dsh.providerKeyFd')];\n"
         "const value = globalThis[Symbol.for('looper.dsh.providerKey')];\n"
         "let code = '';\n"
         "try { fs.readFileSync(fd); } catch (error) { code = error && error.code || ''; }\n"
+        "let grandchild = '';\n"
+        "try {\n"
+        "  const result = spawnSync(process.execPath, ['-e',\n"
+        "    'const fs=require(\"node:fs\"); try { process.stdout.write(fs.readFileSync(3)); } catch (error) { process.stdout.write(\"ERR:\" + (error && error.code || \"\")); }'\n"
+        "  ], { stdio: ['inherit', 'inherit', 'inherit', fd] });\n"
+        "  grandchild = result.error ? String(result.error.code || '') : 'started';\n"
+        "} catch (error) { grandchild = error && error.code || ''; }\n"
         "const names = ['DEEPSEEK_API_KEY', 'LOOPER_DSH_KEY_FD', 'LOOPER_DSH_KEY_HANDOFF', 'LOOPER_DSH_KEY_FILE'];\n"
         "fs.writeFileSync(process.env.LOOPER_DSH_PROBE_RESULT, JSON.stringify({\n"
         "  hash: typeof value === 'string' ? crypto.createHash('sha256').update(value).digest('hex') : '',\n"
         "  closed: code === 'EBADF',\n"
         "  leakedName: names.some(name => Object.prototype.hasOwnProperty.call(process.env, name)),\n"
+        "  grandchild,\n"
         "}));\n"
     )
 
@@ -240,8 +253,11 @@ def test_provider_key_is_read_from_an_fd_before_the_next_module(tmp_path):
     assert report["hash"] == hashlib.sha256(key.encode()).hexdigest()
     assert report["closed"] is True
     assert report["leakedName"] is False
+    assert key not in report["grandchild"]
+    assert "EBADF" in report["grandchild"] or report["grandchild"].startswith("ERR")
     assert key not in marker.read_text(encoding="utf-8") and key not in output
     assert list(tmp_path.rglob("provider-key")) == []
+    assert dsh_key_handoff._keys == {}
 
 
 def _strings(value) -> list[str]:
@@ -395,13 +411,221 @@ def test_tool_less_bootstrap_takes_the_key_before_it_loads_packages(tmp_path):
     assert key not in done.stdout and key not in done.stderr
 
 
+def _node(args: list[str], *, timeout: float = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+
+
 def test_runner_strips_provider_key_names():
     """The session composition and the bash dispatch each apply the name filter, and the first runner error is scrubbed."""
     root = Path(__file__).resolve().parents[1]
-    done = subprocess.run(
+    done = _node(
         ["node", "--experimental-strip-types", "--test",
          str(root / "runners" / "dsh" / "key-env.test.ts"),
-         str(root / "runners" / "dsh" / "failure.test.ts")],
-        capture_output=True, text=True, timeout=30, check=False,
+         str(root / "runners" / "dsh" / "failure.test.ts"),
+         str(root / "runners" / "dsh" / "provider-failure.test.ts")],
+        timeout=60,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+    # Its own process: an earlier DSH registration must not change what a raw registration scrubs.
+    scope = _node(
+        ["node", "--experimental-strip-types", "--test",
+         str(root / "runners" / "common" / "secret-scope.test.ts")],
+    )
+    assert scope.returncode == 0, scope.stdout + scope.stderr
+    boundary = root / "runners" / "dsh" / "key-env-boundary.ts"
+    for mode in ("session", "bash"):
+        ran = _node(["node", "--experimental-strip-types", str(boundary), mode], timeout=30)
+        assert ran.returncode == 0, mode + "\n" + ran.stdout + ran.stderr
+
+
+def _blob(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _assert_clean(blob: str, key: str) -> None:
+    prefix = key[:64]
+    assert prefix not in blob
+    assert key not in blob
+    assert json.dumps(key)[1:-1] not in blob
+    for form in _forms(key):
+        if form == key or len(form) >= 8:
+            assert form not in blob, form
+
+
+def test_cli_first_error_is_projected_before_the_recorder_stores_it(tmp_path, agent_db):
+    """The recorder stores the projected event, and the returned result is that same projection."""
+    from looper.agents.claude_cli import ClaudeRunRecorder
+    from looper.agents.single_run import run_once
+
+    key = "DUMMY-DSH-KEY-" + ("Abcdefghij" * 8) + 'a+b/c="'
+    assert len(key) > 64
+    launch = _with_key(_tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR), key)
+    cwd = tmp_path / "cwd"
+    command = _command(tmp_path, launch, cwd=cwd, runtime=dsh.DshRuntime())
+    index = 1
+    while index < len(command) and "=" in command[index]:
+        index += 1
+    payload = tmp_path / "upstream.jsonl"
+    rows = [
+        {"type": key, key: "nested", "message": f"auth failed {key}",
+         "detail": base64.b64encode(key.encode()).decode("ascii"),
+         "authorization": f"Bearer {key}", "url": quote(key, safe=""),
+         "escaped": json.dumps(key)[1:-1]},
+        {"type": "status", "phase": "turn_end", "reason": {
+            "kind": "error", key: "cause",
+            "error": {"message": key, "code": "AUTH", "status": 401,
+                      "leak": quote(key, safe="-_.!~*'()")},
+        }},
+    ]
+    payload.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    executable = Path(command[index])
+    executable.write_text("#!/bin/sh\ncat >/dev/null\ncat " + shlex.quote(str(payload)) + "\n")
+    executable.chmod(0o755)
+
+    async def exercise():
+        recorder = ClaudeRunRecorder(
+            agent_id="advisor", task_id=None, command=command, cwd=str(cwd),
+            input_text="probe", launch=launch,
+        )
+        async with recorder:
+            async with asyncio.timeout(20):
+                return await run_once(
+                    recorder, command, cwd=str(cwd), prompt="probe", launch=launch,
+                    timeout=15, what="the advisor", label="advisor",
+                )
+
+    finished = asyncio.run(exercise())
+    stored = [event for call in agent_db.append_events.await_args_list for _seq, event in call.args[1]]
+    assert stored, "the recorder stored no event"
+    stored_blob = _blob(stored)
+    assert "[redacted]" in stored_blob
+    _assert_clean(stored_blob, key)
+    assert any(event.get("event_type") == "[redacted]" for event in stored if isinstance(event, dict))
+    returned = _blob({"result": finished.result, "error": agent_db.finish_record.call_args.kwargs.get("error")})
+    _assert_clean(returned, key)
+    assert "[redacted]" in returned
+
+
+def test_runner_fallback_delivers_the_key_only_through_the_descriptor(tmp_path):
+    """The default runner's tool-less command is armed by Launch.environment and read from the descriptor."""
+    key = "DUMMY-DSH-KEY-" + secrets.token_hex(8)
+    probe = "probe-visible-" + secrets.token_hex(4)
+    launch = _with_key(_tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR), key)
+    runner = dsh_runner.DshRunnerRuntime(None, dsh=None)
+    cwd = tmp_path / "cwd"
+    command = _command(tmp_path, launch, cwd=cwd, runtime=runner)
+    index = 1
+    while index < len(command) and "=" in command[index]:
+        index += 1
+    executable = Path(command[index])
+    dump = tmp_path / "child-environ.txt"
+    received = tmp_path / "child-key.txt"
+    executable.write_text(
+        "#!/bin/sh\n"
+        'env > "$LOOPER_DSH_ENV_DUMP"\n'
+        'if [ -n "$LOOPER_DSH_KEY_FD" ]; then\n'
+        '  dd bs=4096 count=1 <&"$LOOPER_DSH_KEY_FD" > "$LOOPER_DSH_KEY_OUT" 2>/dev/null || true\n'
+        "fi\n"
+        "exec sleep 30\n"
+    )
+    executable.chmod(0o755)
+    env = {**launch.environment(), _PROBE: probe, "LOOPER_DSH_ENV_DUMP": str(dump), "LOOPER_DSH_KEY_OUT": str(received)}
+    assert dsh_key_handoff.HANDOFF in env
+    assert key not in _blob(env)
+    assert dsh.KEY_ENV not in env
+
+    async def launch_once():
+        process = await proc_tree.spawn(*command, env=env)
+        try:
+            deadline = time.monotonic() + 3
+            recorded = ""
+            while time.monotonic() < deadline:
+                if dump.is_file() and received.is_file():
+                    recorded = dump.read_text(encoding="utf-8", errors="replace")
+                    if probe in recorded and received.stat().st_size:
+                        break
+                await asyncio.sleep(0.05)
+            visible = "\n".join(_listed_environment(pid) for pid in _pids(process.pid))
+            assert probe in recorded, "the child did not record its environment"
+            assert received.read_text(encoding="utf-8") == key
+            if key in recorded or key in visible:
+                raise AssertionError("provider key was in a no-tools child environment")
+            if "DEEPSEEK_API_KEY=" in recorded:
+                raise AssertionError("provider key variable was in a no-tools child environment")
+            assert "LOOPER_DSH_KEY_HANDOFF=" not in recorded
+            assert key not in "\n".join(command)
+        finally:
+            await proc_tree.end(process, label="dsh descriptor probe")
+
+    asyncio.run(launch_once())
+    assert dsh_key_handoff._keys == {}
+
+
+def test_handoff_descriptor_is_not_inheritable_for_any_other_spawn():
+    """A concurrent spawn that does not pass the descriptor cannot read the key."""
+    key = "DUMMY-DSH-KEY-inherit"
+    env = dsh_key_handoff.arm({}, key)
+    child, fd = dsh_key_handoff.take(env)
+    assert fd is not None
+    try:
+        assert os.get_inheritable(fd) is False
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             "import os,sys\n"
+             "fd=int(os.environ['FD'])\n"
+             "try:\n"
+             "    sys.stdout.buffer.write(os.read(fd, 4096))\n"
+             "except OSError:\n"
+             "    sys.stdout.buffer.write(b'ERR')\n"],
+            env={"FD": str(fd), "PATH": os.environ.get("PATH", "")},
+            close_fds=False, capture_output=True, timeout=5, check=False,
+        )
+        assert key.encode() not in probe.stdout
+        assert b"ERR" in probe.stdout
+    finally:
+        os.close(fd)
+    assert dsh_key_handoff._keys == {}
+
+
+def test_handoff_write_rejects_an_oversized_key_without_blocking():
+    """An oversized key is refused before a write can block the caller."""
+    token = "oversized-handoff"
+    dsh_key_handoff._keys[token] = (b"x" * (dsh_key_handoff.MAX_BYTES + 80_000), time.monotonic())
+
+    def _alarm(_signum, _frame):
+        raise TimeoutError("handoff write blocked")
+
+    previous = signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(2)
+    try:
+        with pytest.raises(RuntimeError):
+            dsh_key_handoff.take({dsh_key_handoff.HANDOFF: token})
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+        dsh_key_handoff._keys.pop(token, None)
+    assert token not in dsh_key_handoff._keys
+    with pytest.raises(ValueError):
+        dsh_key_handoff.arm({}, "y" * (dsh_key_handoff.MAX_BYTES + 1))
+
+
+def test_handoff_key_lives_only_for_that_launch():
+    """Taking one launch drops its key. A second armed launch stays until it is taken. A stale one is forgotten."""
+    first = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-first")
+    second = dsh_key_handoff.arm(first, "DUMMY-DSH-KEY-second")
+    assert first[dsh_key_handoff.HANDOFF] not in dsh_key_handoff._keys
+    stale = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-stale")
+    stale_token = stale[dsh_key_handoff.HANDOFF]
+    raw, _armed = dsh_key_handoff._keys[stale_token]
+    dsh_key_handoff._keys[stale_token] = (raw, time.monotonic() - 31)
+    fresh = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-fresh")
+    assert stale_token not in dsh_key_handoff._keys
+    _child, fd = dsh_key_handoff.take(second)
+    assert fd is not None
+    os.close(fd)
+    assert second[dsh_key_handoff.HANDOFF] not in dsh_key_handoff._keys
+    assert fresh[dsh_key_handoff.HANDOFF] in dsh_key_handoff._keys
+    _child, fd = dsh_key_handoff.take(fresh)
+    assert fd is not None
+    os.close(fd)
+    assert dsh_key_handoff._keys == {}

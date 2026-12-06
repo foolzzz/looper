@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { addSecret } from '../common/rpc.ts';
+import { addSecretForms } from '../common/rpc.ts';
 import { projectTerminalError, settledError } from './src/failure.ts';
 
 const key = 'DUMMY-DSH-KEY-a+b/c="';
-addSecret(key);
+addSecretForms(key);
 
 function forms(secret: string): string[] {
   const raw = Buffer.from(secret, 'utf8');
@@ -47,4 +47,36 @@ test('the first runner failure drops the key, its encodings, and every other fie
   for (const form of forms(key)) assert.equal(storedBlob.includes(form), false, form);
   assert.equal(stored.kind, 'PROVIDER_AUTH');
   assert.equal('detail' in stored, false);
+});
+
+test('a non-string field and an outer field are dropped, not copied through', () => {
+  const chunk = projectTerminalError({
+    type: 'finish',
+    echoed: key,
+    reason: {
+      kind: 'error',
+      echoed: `Bearer ${key}`,
+      failure: {
+        message: { leak: key },
+        code: 'AUTH',
+        status: key,
+        providerRetryAfterMs: `x-api-key:${key}`,
+        name: 401,
+      },
+    },
+  }, 1);
+  const blob = JSON.stringify(chunk);
+  for (const form of forms(key)) assert.equal(blob.includes(form), false, form);
+  assert.equal('echoed' in chunk, false);
+  assert.equal('echoed' in chunk.reason, false);
+  assert.equal(chunk.reason.failure.code, 'AUTH');
+  assert.equal('status' in chunk.reason.failure, false);
+  assert.equal('providerRetryAfterMs' in chunk.reason.failure, false);
+  assert.equal('name' in chunk.reason.failure, false);
+  assert.equal(chunk.reason.failure.message, '');
+  const missing = projectTerminalError({ type: 'finish', echoed: key, reason: { kind: 'error', echoed: key } }, 1);
+  assert.equal(JSON.stringify(missing).includes(key), false);
+  assert.equal('echoed' in missing, false);
+  const settled = settledError({ kind: { leak: key }, message: { leak: key } });
+  assert.deepEqual(settled, { kind: '', message: '' });
 });

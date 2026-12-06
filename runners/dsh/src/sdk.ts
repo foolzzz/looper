@@ -22,6 +22,10 @@ export type Dsh = {
   persistence: { SessionPersistenceNotFoundError: new (...args: any[]) => Error; SessionAlreadyOwnedError: new (...args: any[]) => Error };
 };
 export let dsh: Dsh;
+export function bindRuntime(next: { dsh?: Dsh; ctx?: Context }): void {
+  if (next.dsh !== undefined) dsh = next.dsh;
+  if (next.ctx !== undefined) ctx = next.ctx;
+}
 type Context = { agents: any; llm: any; sessionPersistence: any; tools: any; systemPrompt: any;
   on: (...args: any[]) => any;
   fiber: { dispose: () => Promise<void> } };
