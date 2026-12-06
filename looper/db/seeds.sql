@@ -60,10 +60,6 @@ BEGIN
     INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url)
     VALUES ('prov-agy-login', 'openai-responses', '')
     ON CONFLICT (provider_id, protocol) DO NOTHING;
-
-    INSERT INTO llm_models (id, provider_id, name, protocol, catalog_order, builtin)
-    VALUES ('model-476bbdb1-baa9-52ab-a40c-4a5660d91097', 'prov-agy-login', 'gemini-4-neon-low', 'openai-responses', 0, true)
-    ON CONFLICT (provider_id, name, protocol) DO NOTHING;
 END $$;
 
 DO $$

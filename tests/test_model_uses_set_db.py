@@ -554,7 +554,7 @@ def test_agy_profile_supports_only_worker_and_reviewer(monkeypatch, tmp_path):
 
     executable = fake_claude(tmp_path / "agy", """
 import sys
-print("1.5.22" if sys.argv[1:] == ["--version"] else "gemini-4-neon-low")
+print("1.5.22" if sys.argv[1:] == ["--version"] else "operator-selected-model")
 """)
     monkeypatch.setattr(adapter("agy"), "default_executable", str(executable))
     monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", str(executable))
@@ -565,7 +565,7 @@ print("1.5.22" if sys.argv[1:] == ["--version"] else "gemini-4-neon-low")
         "manager.handoff": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
         "planner": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
         "gate": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
-        "consult": ["read_only_not_enforced"],
+        "consult": ["read_only_not_enforced", "consult_fork_unsupported"],
         "explorer": ["read_only_not_enforced"],
         "task_manager": ["runtime_lacks_resident_session", "runtime_lacks_resume", "not_claude_code"],
         **{key: ["runtime_lacks_no_tools"] for key in (
@@ -581,14 +581,22 @@ print("1.5.22" if sys.argv[1:] == ["--version"] else "gemini-4-neon-low")
         assert (provider["builtin"], provider["vendor_type"], provider["auth"], provider["oauth_runtime_type"]) == (
             True, "agy-login", "oauth", "agy")
         assert provider["login"]["state"] == "logged_in"
-        [model] = [row for row in registry["models"] if row["provider_id"] == provider["provider_id"]]
-        assert model["name"] in provider["suggested_models"]
+        assert provider["suggested_models"] == []
+        assert not [row for row in registry["models"] if row["provider_id"] == provider["provider_id"]]
+        parser = loopercli.build_parser(api_v1.document())
+        args = parser.parse_args([
+            "models", "create", "--provider", provider["provider_id"],
+            "--name", "operator-selected-model", "--protocol", "openai-responses",
+        ])
+        operation = args._generated
+        assert operation.path == "/api/v1/ops/models/create"
+        model = (await _ok(operation.method, operation.path, loopercli.request_body(args, operation)))["model"]
         assert all(price["source"] == "unknown" for price in model["prices"].values())
         # Isolate runtime compatibility from the extra refusal for unpriced capped uses.
         from looper.agents.profile_registry import PRICE_FIELDS
         await pool.execute("UPDATE llm_models SET " + ", ".join(f"{field} = 1" for field in PRICE_FIELDS)
                            + " WHERE id = $1", model["model_id"])
-        args = loopercli.build_parser(api_v1.document()).parse_args([
+        args = parser.parse_args([
             "profiles", "create", "--name", "Agy run", "--runtime-id", "rt-agy", "--model-id", model["model_id"],
         ])
         operation = args._generated

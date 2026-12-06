@@ -3415,10 +3415,9 @@ Manager tools.
   Worker and Reviewer runs. Looper lists the runtime by default and probes
   the executable when installed. A missing executable appears as **Not installed**
   in Settings → Agent Runtimes. The built-in **agy-login** OAuth provider uses
-  Agy's own login. Its initial model suggestion, `gemini-4-neon-low`, is the
-  model ID exercised in the 1.5.22 ACP verification and has no built-in price.
-  Agy 1.5.25 advertises the same launch flags over stdio. Create an Agent Profile
-  with this runtime and a saved model from the login provider, then select it
+  Agy's own login and starts with an empty model catalog. In LLM Providers,
+  add the exact model ID you use with Agy to the provider's Models list.
+  Create an Agent Profile with this runtime and that model, then select it
   under Worker or Reviewer in **Model uses**. The registry and save API report
   typed reasons for the other uses: resident-session and resume support for
   Manager, Planner and their following uses; enforced read-only access for Explorer and
@@ -3444,9 +3443,11 @@ Manager tools.
   off (`--sandbox` and `--disable-slash-commands` leave them running), so a
   repository that carries them can run arbitrary commands with the operator's
   rights. Looper therefore refuses to start a run when the work directory,
-  an added directory or any parent of them up to the repository root holds
-  `.agents/hooks.json` or `.agents/agents` (symlinks resolved, a dangling
-  link counts); the refusal names the file and the run fails as a refused
+  an added directory, a subdirectory of either, or a parent up to the
+  repository root holds `.agents/hooks.json` or `.agents/agents`. Looper
+  resolves supplied roots, skips Git metadata and directory symlinks during
+  descent, and counts dangling config links. The refusal names the path and
+  the run fails as a refused
   launch, so the Agent Profile has to use another runtime for that
   repository or the file has to go. Without a repository the check stops
   below the operator's `HOME`. `AGENTS.md` and `.agents/skills` still load.

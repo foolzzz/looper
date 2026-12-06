@@ -321,9 +321,11 @@ def _role_reasons(profile: AgentProfile, role: AgentType) -> tuple[Incompatibili
             reasons.append(Incompatibility.RUNTIME_LACKS_NO_TOOLS)
         if Capability.RESIDENT_SESSION in missing:
             reasons.append(Incompatibility.RUNTIME_LACKS_RESIDENT_SESSION)
-        if Capability.RESUME in missing:
+        unreported = missing - {Capability.NO_TOOLS, Capability.RESIDENT_SESSION}
+        if profile.runtime.type == "agy" and Capability.RESUME in unreported:
             reasons.append(Incompatibility.RUNTIME_LACKS_RESUME)
-        if missing - {Capability.NO_TOOLS, Capability.RESIDENT_SESSION, Capability.RESUME}:
+            unreported -= {Capability.RESUME}
+        if unreported:
             reasons.append(Incompatibility.RUNTIME_LACKS_ROLE_CAPABILITIES)
     if (role is AgentType.EXPLORER
             and adapter.read_only_for(profile.runtime.capabilities) is ReadOnly.CHECK):

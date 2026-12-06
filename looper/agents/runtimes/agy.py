@@ -10,7 +10,7 @@ The ACP channel was verified against agy 1.5.22. CI uses a stand-in ACP server.
   skills and hooks. Measured: with it the operator's skills, MCP servers and rules do not load. What it does not
   cover is the project's own ``AGENTS.md``, ``.agents/skills`` and ``.agents/hooks.json``: agy loads them from the
   work directory (the hooks run commands, and nothing switches them off), so ``run_command`` refuses to start a run
-  when the work directory, an added directory or any parent of them up to the repository root holds
+  when the work directory, an added directory, their descendants or a parent up to the repository root holds
   ``.agents/hooks.json`` or ``.agents/agents`` (``workspace_hooks_refusal``).
 - **Login.** agy keeps its login in the macOS login keychain (a generic password item), found through ``HOME``;
   there is no credential file to link. A run therefore keeps the operator's real ``HOME`` (never a private one),
@@ -102,20 +102,30 @@ def _chain(directory: Path, home: Path) -> list[Path]:
 
 
 def workspace_hooks_refusal(directories: Iterable[str | Path], *, home: Path | None = None) -> WorkspaceHooksRefused | None:
-    """The refusal for the first of ``directories`` (the work directory, then every added directory) whose own or
-    parent chain holds ``WORKSPACE_HOOK_PATHS``; None when none does. Symlinks are resolved first, and a dangling
-    link counts as present."""
+    """Check each workspace directory, its parent chain, and its descendants for ``WORKSPACE_HOOK_PATHS``.
+    Resolve supplied roots, avoid descending through directory symlinks, and count dangling config links."""
     own_home = Path(home if home is not None else child_env.inherited().get("HOME") or Path.home())
     own_home = Path(os.path.realpath(own_home))
     seen: set[Path] = set()
     for directory in directories:
-        for current in _chain(Path(os.path.realpath(directory)), own_home):
+        root = Path(os.path.realpath(directory))
+        for current in _chain(root, own_home):
             if current in seen:
                 continue
             seen.add(current)
             for relative in WORKSPACE_HOOK_PATHS:
                 if os.path.lexists(current / relative):
                     return WorkspaceHooksRefused(current / relative)
+        for current, children, _ in os.walk(root):
+            if ".git" in children:
+                children.remove(".git")
+            path = Path(current)
+            if path in seen:
+                continue
+            seen.add(path)
+            for relative in WORKSPACE_HOOK_PATHS:
+                if os.path.lexists(path / relative):
+                    return WorkspaceHooksRefused(path / relative)
     return None
 
 
@@ -192,7 +202,6 @@ class AgyRuntime(RuntimeAdapter):
     # Pairing only, as for Cursor and Grok: the CLI owns its model transport.
     protocols = frozenset({ApiProtocol.OPENAI_RESPONSES})
     auth_kinds = frozenset({AuthKind.OAUTH})
-    login_models = ("gemini-4-neon-low",)
     isolation_id = HOME_LAYOUT_ID
     # Only the model id selects the model and the reasoning level (it is part of the id).
     effort_levels: ClassVar[tuple[str, ...] | None] = ()

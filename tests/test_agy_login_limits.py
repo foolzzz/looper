@@ -627,6 +627,20 @@ def test_hooks_in_the_work_directory_refuse_the_launch_and_name_the_file(tmp_pat
     assert not (tmp_path / "runtime" / ".local" / "agy").exists()  # refused before anything was written
 
 
+@pytest.mark.parametrize("entry", ["cwd", "add", "read"])
+def test_nested_workspace_hooks_refuse_the_launch_and_name_the_file(tmp_path, home, entry):
+    repo = _repo(home / "repo")
+    directory = repo if entry == "cwd" else _repo(home / "other")
+    relative = ".agents/agents/example.md" if entry == "read" else ".agents/hooks.json"
+    config = _hooks(directory / "sub", relative)
+    refused_path = config.parent if entry == "read" else config
+    kwargs = {} if entry == "cwd" else {entry: (str(directory),)}
+    with pytest.raises(WorkspaceHooksRefused) as caught:
+        _command(tmp_path, repo, **kwargs)
+    assert caught.value.path == refused_path.resolve()
+    assert str(refused_path.resolve()) in str(caught.value)
+
+
 def test_agent_definitions_refuse_like_hooks(tmp_path, home):
     repo = _repo(home / "repo")
     (repo / ".agents" / "agents").mkdir(parents=True)

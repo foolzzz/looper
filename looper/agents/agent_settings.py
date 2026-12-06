@@ -1092,10 +1092,11 @@ class Launch:
             object.__setattr__(self, "settings", replace(self.settings, profile=replace(
                 profile, engine_options=engine_options.strip(options))))
         if self.explore:
-            from .runtimes import ReadOnlyNotEnforced
+            from .runtimes import ReadOnlyNotEnforced, RuntimeUnsupported
 
             if self.read_only_mode is ReadOnly.CHECK:
-                raise ReadOnlyNotEnforced(f"{self.runtime.label} cannot launch a read-only explorer")
+                error = ReadOnlyNotEnforced if profile.runtime.type == "agy" else RuntimeUnsupported
+                raise error(f"{self.runtime.label} cannot launch a read-only explorer")
             # Explorer authority is independent of the parent's catalog and mounts.
             object.__setattr__(self, "library", EMPTY_LIBRARY)
             object.__setattr__(self, "knowledge", replace(self.knowledge, add_dirs=()))
