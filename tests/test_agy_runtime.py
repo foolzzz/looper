@@ -11,12 +11,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from looper import child_env
-from looper.agents import proc_tree
+from looper.agents import proc_tree, worker_confinement
 from looper.agents.agent_settings import Access, AgentSettings, AgentType, Launch
 from looper.agents.knowledge import AgentKnowledge
 from looper.agents.library import AgentLibrary
@@ -506,6 +508,44 @@ def test_probe_reads_the_version_inside_the_service_runtime_root(tmp_path, monke
     assert args[2:] == [str(home / "gemini"), "--log-file", str(home / "cli.log")]
     assert not home.exists()
     assert AGY.probe(str(tmp_path / "missing")).error
+
+
+@pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER], ids=["worker", "reviewer"])
+def test_agy_process_run_spawns_with_confinement_and_private_stderr(monkeypatch, tmp_path, user_home, role):
+    from looper.agents.tiers.worker import ProcessRun
+
+    prompt = tmp_path / ".local" / "prompts" / "contract.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("contract")
+    launch = _launch(role=role)
+    command = AGY.run_command("synthetic-agy", cwd=tmp_path, prompt_file=prompt, launch=launch)
+    stderr_path = Path(command[command.index("--gemini-dir") + 1]) / "stderr.log"
+    raw_environment = {"PATH": os.defpath, "LD_PRELOAD": "synthetic.so"}
+    plan = worker_confinement.LaunchPlan(
+        ["synthetic-confinement", *command], {"PATH": os.defpath}, {"mode": "enforced"})
+    prepare = AsyncMock(return_value=plan)
+    monkeypatch.setattr(Launch, "environment", lambda self: raw_environment)
+    monkeypatch.setattr(worker_confinement, "prepare", prepare)
+
+    async def record_spawn(*argv, stderr, **kwargs):
+        assert getattr(stderr, "name", None) == str(stderr_path)
+        stderr.write(b"startup diagnostic\n")
+        return SimpleNamespace()
+
+    spawn = AsyncMock(side_effect=record_spawn)
+    monkeypatch.setattr(proc_tree, "spawn", spawn)
+    handle = ProcessRun(AGY, command, launch=launch, cwd=tmp_path, session_dir=None,
+                        prompt_file=prompt, label="confined Agy")
+    asyncio.run(handle.launch())
+
+    spawn.assert_awaited_once()
+    assert spawn.await_args.args == tuple(plan.argv)
+    assert spawn.await_args.kwargs["env"] == plan.environment
+    prepare.assert_awaited_once()
+    assert prepare.await_args.args == (command,)
+    assert prepare.await_args.kwargs["launch"].role is role
+    assert prepare.await_args.kwargs["env"] == raw_environment
+    assert stderr_path.read_bytes() == b"startup diagnostic\n"
 
 
 def test_failed_process_run_keeps_acp_output_and_stderr_until_run_cleanup(tmp_path):
