@@ -1053,6 +1053,53 @@ async def _database_facts(dsn: str, command: OpsConfig | None = None) -> _Databa
         await conn.close()
 
 
+async def check_process_confinement(database_ok: bool, database_url: str = "") -> Check:
+    """The global process-confinement switch. Off is the default and does not probe the host sandbox.
+
+    A failed host is reported and does not stop ``looper serve``. The fix text names ``looper doctor``.
+    """
+    label = "Process confinement"
+    if not database_ok:
+        return Check("process_confinement", label, SKIP, "not checked: database unavailable")
+    from ..db import system_settings
+    from ..db.connection import PoolNotInitializedError, get_pool
+    from .process_confinement import DEFAULT_MODE, MODE_KEY, ConfinementMode, host_status
+
+    try:
+        try:
+            pool = get_pool()
+        except PoolNotInitializedError:
+            pool = None
+        if pool is not None:
+            stored = await system_settings.get_settings([MODE_KEY], pool=pool)
+        elif database_url:
+            import asyncpg
+
+            conn = await asyncpg.connect(database_url, timeout=_DATABASE_TIMEOUT_SECONDS)
+            try:
+                stored = await system_settings.get_settings([MODE_KEY], pool=conn)
+            finally:
+                await conn.close()
+        else:
+            return Check("process_confinement", label, SKIP, "not checked: database unavailable")
+    except Exception:
+        return Check("process_confinement", label, SKIP, "not checked: database unavailable")
+    raw = stored.get(MODE_KEY)
+    invalid = raw is not None and raw not in ("enforced", "off")
+    mode = DEFAULT_MODE if raw is None or invalid else ConfinementMode(raw)
+    if mode is not ConfinementMode.ENFORCED:
+        detail = "the stored mode is invalid; the switch is off" if invalid else "the switch is off"
+        return Check("process_confinement", label, OK, detail)
+    status = host_status(enforced=True)
+    detail = status["detail"]
+    if status["self_check"] != "ok":
+        logger.error("SELF-CHECK FAIL %s: %s", label, detail)
+        return Check("process_confinement", label, FAIL, detail, "run looper doctor")
+    if status["mechanism"] == "linux-bwrap-fs":
+        return Check("process_confinement", label, WARN, detail)
+    return Check("process_confinement", label, OK, detail)
+
+
 async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: bool = False) -> list[Check]:
     """Every check with the ops settings ``ops``, reading only what it can: the channel settings and the schema state
     need the database. ``command``: the checks run for ``looper doctor``, not inside ``looper serve``."""
@@ -1080,7 +1127,8 @@ async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: boo
             check_lark_cli(facts.lark_enabled),
             pg_dump, git, check_projects_root(ops.projects_root),
             await check_step_worktrees(facts.worktree_projects),
-            *(await provider_limit_checks_for_database(ops.database_url) if database.status == OK else [])]
+            *(await provider_limit_checks_for_database(ops.database_url) if database.status == OK else []),
+            await check_process_confinement(database.status == OK, ops.database_url)]
 
 
 def format_checks(checks: list[Check]) -> str:

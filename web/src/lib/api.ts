@@ -308,6 +308,9 @@ export interface Project extends ProjectExecution {
   skill_proposals?: "on";
   /** Omitted while off. Ended tasks propose memories instead of writing vault notes. */
   memory_closeout?: "on";
+  /** Present only while the project is exempt from process confinement. */
+  sandbox_exemption?: "exempt";
+  sandbox_exemption_reason?: string;
 }
 
 export interface ChatSendResponse {
@@ -1361,6 +1364,23 @@ export async function updateAcceptanceChecks(projectId: string, mode: Acceptance
     { project_id: projectId, acceptance_checks: mode });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   notifyProjectsChanged();
+  return result;
+}
+
+export type SandboxExemptionValue = "exempt" | null;
+export interface SandboxExemptionSettings {
+  project_id: string;
+  exemption: SandboxExemptionValue;
+  reason: string | null;
+}
+
+/** Operator-only. A 202 is returned for the caller to confirm; a completed save refreshes project badges. */
+export async function updateSandboxExemption(
+  projectId: string, exemption: SandboxExemptionValue, reason: string | null,
+): Promise<SandboxExemptionSettings | V1PendingConfirmation> {
+  const result = await callV1<SandboxExemptionSettings>("/api/v1/project_sandbox/update",
+    { project_id: projectId, exemption, reason });
+  if (!("status" in result)) notifyProjectsChanged();
   return result;
 }
 

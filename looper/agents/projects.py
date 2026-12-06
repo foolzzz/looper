@@ -157,6 +157,10 @@ def project_view(row: dict[str, Any], *, include_knowledge_dir: bool = False) ->
         **({"skill_proposals": row["skill_proposals"]} if row.get("skill_proposals") else {}),
         # Omitted while off. Operator-only; not an agent-writable execution field.
         **({"memory_closeout": "on"} if row.get("memory_closeout") == "on" else {}),
+        # Omitted unless this project is exempt from process confinement.
+        **({"sandbox_exemption": row["sandbox_exemption"],
+            "sandbox_exemption_reason": row["sandbox_exemption_reason"]}
+           if row.get("sandbox_exemption") else {}),
     }
 
 

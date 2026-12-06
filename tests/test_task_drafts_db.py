@@ -362,7 +362,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # The escalation ladder's project settings: operator-only, no Manager tool.
         "ladder_settings.get", "ladder_settings.update",
         # Host-level heavy-work admission: operator-only, no Manager tool.
-        "host_admission.get", "host_admission.update", "host_admission.release"}
+        "host_admission.get", "host_admission.update", "host_admission.release",
+        # Process confinement is stored only. These operations do not confine a launch and have no Manager tool.
+        "process_confinement.get", "process_confinement.update",
+        "project_sandbox.get", "project_sandbox.update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
