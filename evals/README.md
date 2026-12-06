@@ -480,7 +480,7 @@ last has a default in `run`, `dialogs`, `resident-profile` and the operator-logi
 
 ### Real mode: the effect, on demand
 
-Runs real Claude Code (`haiku` by default; `--agent` or `--register-agent` choose another
+Runs real Claude Code (`claude-haiku-4-5-20251001` by default; `--agent` or `--register-agent` choose another
 runtime and model) and costs money. Real mode needs the `claude` CLI on PATH only when a Claude Code agent
 runs, and refuses to start without it then; the other runtimes' executables and logins are found by the
 eval's server, which says what is missing. Every Claude Code
@@ -513,7 +513,7 @@ uv run --extra test python -m evals.prompt_regression run --mode real \
   --pg-url postgresql://postgres:postgres@127.0.0.1:5432/postgres
 ```
 
-Options: `--model` (default `haiku`: every role runs Claude Code with its own login and this
+Options: `--model` (default `claude-haiku-4-5-20251001`: every role runs Claude Code with its own login and this
 model, the Agent Profile `claude-code/<model>`; ignored with `--agent` or `--register-agent`), `--agent <name>` (every role
 runs this Agent Profile instead: one registered in the eval's new database,
 such as the built-in `claude-code/opus`; the run records it as `agent`),
@@ -907,7 +907,7 @@ authorized candidate measurement ceilings before running these commands;
 they are not measured release caps. No numeric full-dialog cap is recommended
 until each tier completes. Do not extrapolate from the committed 24-dialog
 reports: at clean commit `c9ac42d5c562306259203790cb23766d9abed34f`,
-`dialogs-real-haiku.json` covers 72 rows / $4.226970 and
+`dialogs-real-claude-haiku-4-5-20251001.json` covers 72 rows / $4.226970 and
 `dialogs-real-opus.json` covers 72 rows / $8.426588 (other roles on haiku).
 Neither measures the current 119-dialog selection; no Sonnet dialog report exists.
 After each full real candidate run, verify all 119 IDs at reps 1–3, no cap stop,
@@ -1378,7 +1378,7 @@ model's rate limit, so keep `--task-timeout` generous on a busy host.
 
 Each compares with the committed baseline of its model, or with a run of the
 base branch via `--baseline`. Update the model's committed baseline
-(`baselines/real-haiku.json`, `real-sonnet.json` or `real-opus.json`; for the
+(`baselines/real-claude-haiku-4-5-20251001.json`, `real-sonnet.json` or `real-opus.json`; for the
 dialogs, `dialogs-real-<model>.json` by the Manager's model) when an intended
 change moves the numbers, from a run with `--reps 3`; it holds numbers only,
 never transcripts or local paths (a dialog keeps each turn's tool calls and

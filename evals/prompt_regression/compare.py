@@ -11,7 +11,7 @@ total when it has tasks the base lacks. A cell that changed shows ``base → new
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .runner import EvalError, Outcome
@@ -312,11 +312,62 @@ def _ran(group: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     return [row for row in group if outcome(row) != SKIPPED]
 
 
+def _role_models(groups: Mapping[str, list[Mapping[str, Any]]], task_ids: Iterable[str]) -> dict[str, set[str]]:
+    """Resolved model names recorded per role across non-skipped rows of ``task_ids``."""
+    by_role: dict[str, set[str]] = {}
+    for task_id in task_ids:
+        for row in groups.get(task_id, ()):
+            if outcome(row) == SKIPPED:
+                continue
+            models = row.get("models")
+            if not isinstance(models, Mapping):
+                continue
+            for role, names in models.items():
+                if isinstance(names, str):
+                    items = [names] if names else []
+                elif isinstance(names, Iterable):
+                    items = [name for name in names if isinstance(name, str) and name]
+                else:
+                    continue
+                if items:
+                    by_role.setdefault(str(role), set()).update(items)
+    return by_role
+
+
+def _model_diff(new_groups: Mapping[str, list[Mapping[str, Any]]],
+                base_groups: Mapping[str, list[Mapping[str, Any]]]) -> str | None:
+    """When shared cases ran different resolved models for a role, name the difference; else None."""
+    shared = [task_id for task_id in new_groups if task_id in base_groups]
+    if not shared:
+        return None
+    before, after = _role_models(base_groups, shared), _role_models(new_groups, shared)
+    compared_roles = sorted(before.keys() & after.keys())
+    diffs: dict[str, tuple[str, str]] = {}
+    for role in compared_roles:
+        old_set, new_set = before[role], after[role]
+        if old_set == new_set:
+            continue
+        removed, added = sorted(old_set - new_set), sorted(new_set - old_set)
+        old_text = ", ".join(removed if removed and added else sorted(old_set))
+        new_text = ", ".join(added if removed and added else sorted(new_set))
+        diffs[role] = (old_text, new_text)
+    if not diffs:
+        return None
+    pairs = set(diffs.values())
+    if len(pairs) == 1 and len(diffs) == len(compared_roles):
+        old_text, new_text = next(iter(pairs))
+        return f"model differs: {old_text} → {new_text}"
+    parts = ", ".join(f"{role}: {old_text} → {new_text}" for role, (old_text, new_text) in diffs.items())
+    return f"model differs: {parts}"
+
+
 def _regression_notes(new: Mapping[str, Any], base: Mapping[str, Any]) -> list[str]:
     """Markers a person judges. They name a difference; they do not decide the run."""
     if "dialogs" in new:
         return []
     new_groups, base_groups = _by_id(new), _by_id(base)
+    if _model_diff(new_groups, base_groups) is not None:
+        return []
     shared = [task_id for task_id in new_groups if task_id in base_groups]
     lines = []
     if shared:
@@ -378,13 +429,17 @@ def markdown(new: Mapping[str, Any], base: Mapping[str, Any] | None = None) -> s
     dialogs = "dialogs" in new
     columns = _DIALOG_COLUMNS if dialogs else _TASK_COLUMNS
     title = "Manager dialogs" if dialogs else "Prompt eval"
-    lines = [f"{title}: {_label(new)} (no earlier run to compare with)" if base is None
-             else f"{title}: {_label(base)} → {_label(new)}", ""]
+    new_groups = _by_id(new)
+    base_groups = _by_id(base) if base is not None else {}
+    if base is None:
+        header = f"{title}: {_label(new)} (no earlier run to compare with)"
+    else:
+        diff = _model_diff(new_groups, base_groups)
+        header = f"{title}: {_label(base)} → {_label(new)}" + (f" ({diff})" if diff else "")
+    lines = [header, ""]
     kind = "dialog" if dialogs else "task"
     lines.append(f"| {kind} | " + " | ".join(name for name, _ in columns) + " |")
     lines.append("|---" * (len(columns) + 1) + "|")
-    new_groups = _by_id(new)
-    base_groups = _by_id(base) if base is not None else {}
     for task_id, group in new_groups.items():
         cells = _changed(_cells(base_groups.get(task_id), columns), _cells(group, columns) or [])
         lines.append(f"| {task_id} | " + " | ".join(cells) + " |")

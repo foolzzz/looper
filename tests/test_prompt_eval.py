@@ -1806,13 +1806,14 @@ def test_release_dialog_tiers_cover_default_selection_without_unmeasured_caps() 
 
     tiers = [(args, entry, text) for args, entry, text in _release_commands() if args.command == "dialogs"]
     assert len(tiers) == 3
-    assert {args.manager_model or args.model for args, _, _ in tiers} == {"haiku", "sonnet", "opus"}
+    assert {args.manager_model or args.model for args, _, _ in tiers} == {cli.DEFAULT_REAL_MODEL, "sonnet", "opus"}
+    cap_prefix = {cli.DEFAULT_REAL_MODEL: "HAIKU", "sonnet": "SONNET", "opus": "OPUS"}
     for args, entry, text in tiers:
         selected = dialogs.select(args.dialogs.split(",") if args.dialogs else None)
         assert args.dialogs is None and args.reps == 3
         assert f"all {len(selected)} dialogs" in entry
         model = args.manager_model or args.model
-        assert f"--total-cap-usd ${model.upper()}_DIALOG_CAP_USD" in " ".join(text.split())
+        assert f"--total-cap-usd ${cap_prefix[model]}_DIALOG_CAP_USD" in " ".join(text.split())
         assert args.case_budget_usd > 0 and args.max_budget_usd > 0
     readme = (Path(__file__).resolve().parents[1] / "evals/README.md").read_text()
     assert f"complete {len(dialogs.select(None))}-dialog cost measurement is blocked" in readme
@@ -1854,6 +1855,64 @@ def test_the_base_is_the_committed_baseline_unless_another_is_named(tmp_path: Pa
     # Dialogs are compared by the Manager's model.
     assert base(None, model="opus", dialogs=True)[1] == "dialogs-real-opus.json"
     assert base("previous", model="haiku", dialogs=True)[1] == "20261016T110000Z-dialogs-real.json"
+
+
+def test_default_real_model_is_pinned_and_matches_committed_baselines() -> None:
+    assert cli._parser().parse_args(["run", "--mode", "real"]).model == cli.DEFAULT_REAL_MODEL
+    assert cli._parser().parse_args(["dialogs", "--mode", "real"]).model == cli.DEFAULT_REAL_MODEL
+    assert runner.baseline_path(mode="real", model=cli.DEFAULT_REAL_MODEL, dialogs=False).is_file()
+    assert runner.baseline_path(mode="real", model=cli.DEFAULT_REAL_MODEL, dialogs=True).is_file()
+    assert not runner.baseline_path(mode="real", model="haiku", dialogs=False).is_file()
+
+
+def test_compare_flags_resolved_model_mismatch_and_suppresses_regression_labels() -> None:
+    def row(outcome: str, models: dict[str, list[str]], *, cost: float = 0.05) -> dict[str, Any]:
+        return {
+            "id": "room_interface", "outcome": outcome, "success": outcome == "pass",
+            "cost_usd": cost, "attempts": 1, "first_pass_steps": 1, "accepted_steps": 1, "models": models,
+        }
+
+    base = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "c9ac42d5c"},
+        "tasks": [
+            row("pass", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+            row("pass", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+        ],
+    }
+    moved = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "68f2e550a"},
+        "tasks": [
+            row("fail", {"planner": ["claude-haiku-5-5"], "worker": ["claude-haiku-5-5"]}, cost=0.20),
+            row("fail", {"planner": ["claude-haiku-5-5"], "worker": ["claude-haiku-5-5"]}, cost=0.20),
+        ],
+    }
+    diff_table = compare.markdown(moved, base)
+    assert "model differs: claude-haiku-4-5-20251001 → claude-haiku-5-5" in diff_table.splitlines()[0]
+    assert "- 用例回退" not in diff_table
+    assert "- 回退" not in diff_table
+    assert "- 代价回退" not in diff_table
+
+    same_model_fail = {
+        **moved,
+        "tasks": [
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+        ],
+    }
+    same_table = compare.markdown(same_model_fail, base)
+    assert "model differs:" not in same_table.splitlines()[0]
+    assert "- 用例回退: room_interface" in same_table
+
+    role_only = {
+        **moved,
+        "tasks": [
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-5-5"]}),
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-5-5"]}),
+        ],
+    }
+    assert "model differs: worker: claude-haiku-4-5-20251001 → claude-haiku-5-5" in compare.markdown(
+        role_only, base
+    ).splitlines()[0]
 
 
 # --- The spending cap -----------------------------------------------------------------------------------
