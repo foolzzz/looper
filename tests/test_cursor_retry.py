@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -249,6 +251,48 @@ def test_worker_cursor_retry_stops_when_confinement_is_refused(tmp_path, monkeyp
     assert len(calls.read_text().splitlines()) == 1
     assert result["process_confinement"]["reason"] == "preflight_failed"
     assert agent_db.finish_record.await_count == 1
+
+
+@pytest.mark.installed
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt required")
+def test_worker_cursor_retry_passes_live_confinement_preflight(tmp_path, monkeypatch, agent_db):
+    from looper.agents import process_confinement, worker_confinement
+
+    probe = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                           capture_output=True, text=True, timeout=5)
+    if probe.returncode and "Operation not permitted" in probe.stderr:
+        pytest.skip("Seatbelt cannot be applied inside the current sandbox")
+    assert probe.returncode == 0, probe.stderr
+    launch, calls = _stand_in(tmp_path, monkeypatch, "once")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=launch.settings))
+    _worker_row(monkeypatch, {"system_prompt": "ROLE", "timeout_seconds": 15, "max_turns": 0})
+    monkeypatch.setattr(worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}))
+    monkeypatch.setattr(worker_confinement.vault, "sandbox_denials",
+                        AsyncMock(return_value=worker_confinement.vault.SandboxDenials()))
+    work = tmp_path / "work"
+    work.mkdir()
+    root = tmp_path / "runtime"
+    host = worker_confinement.Host(root / "ops" / "server.toml", "postgresql://localhost:5432/synthetic", 8000)
+    preflight = process_confinement.preflight
+    results = []
+
+    def check(**kwargs):
+        result = preflight(**kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(process_confinement, "preflight", check)
+
+    async def run():
+        pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=root, confinement_host=host)
+        async with asyncio.timeout(30):
+            return await pool._execute(_step_envelope(work, verify=False))
+
+    assert asyncio.run(run())["status"] == "completed"
+    assert results == [True, True]
+    first, retry = (json.loads(line) for line in calls.read_text().splitlines())
+    assert retry["argv"] == first["argv"] + ["--resume", "chat-retry"]
 
 
 @pytest.mark.parametrize(("mode", "wrapped", "attempts"), [

@@ -59,6 +59,15 @@ async def _selection(host: Host | None, project_id: str | None) -> tuple[Confine
                                f"The confinement policy could not be read ({type(exc).__name__}).") from exc
 
 
+async def hosted_exemption(host: Host | None, project_id: str | None) -> str | None:
+    """Check the policy before calling an in-process runner factory."""
+    mode, exemption = await _selection(host, project_id)
+    if mode is ConfinementMode.ENFORCED and exemption is None:
+        raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE,
+                               "Hosted runs cannot apply the required process confinement.")
+    return exemption
+
+
 def _assignments(command: list[str]) -> dict[str, str]:
     paths: dict[str, str] = {}
     if command[:1] == ["env"]:

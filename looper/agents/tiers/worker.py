@@ -2670,6 +2670,25 @@ class WorkerPool:
         session_dir = run_session_dir(self._runtime_root, runtime.type, parent_task_id, worker_id) \
             if seat is not None else None
         run_command = runtime.steer_command if launch.steers else runtime.run_command
+        if hosted:
+            from ..process_confinement import ConfinementError
+
+            try:
+                exemption = await worker_confinement.hosted_exemption(self._confinement_host, project_id)
+            except ConfinementError as exc:
+                if lesson_delivery:
+                    await db_lesson_injection.abandon_injection(lesson_delivery["id"])
+                error, record = await self._confinement_refusal_activity(parent_task_id, worker_id, exc)
+                result = _verify_failed(error) if is_verify else _work_failed(error)
+                return await self._control_failure(
+                    {**result, "process_confinement": record}, failures.Failure(failures.FailureCause.PROFILE),
+                    provider_id=launch.profile.provider.id)
+            if exemption is not None and parent_task_id:
+                record = {"mode": "exempt", "reason": "exempt", "detail": exemption}
+                await self._activity(parent_task_id, worker_id, "phase",
+                                     f"Process confinement exempt: {exemption}"[:500],
+                                     metadata={"process_confinement": record},
+                                     category=db_activity.ActivityCategory.PROGRESS)
         try:
             if hosted:
                 handle = runtime.hosted_run(
@@ -3013,20 +3032,25 @@ class WorkerPool:
                                   exc: ConfinementError) -> dict[str, Any]:
         ctx.fallback_reason = None
         ctx.run_failure = None
-        detail = safe_error(redact(str(exc))) or "The process could not be confined."
-        reason = exc.reason.value.lower()
-        record = {"mode": "enforced", "reason": reason, "detail": detail}
-        error = f"Process confinement refused [{reason}]: {detail} Check looper doctor."
+        error, record = await self._confinement_refusal_activity(ctx.parent_task_id, ctx.worker_id, exc)
         await recorder.annotate({**getattr(ctx.handle, "launch_record", {}), "process_confinement": record})
-        if ctx.parent_task_id:
-            await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error[:500],
-                                 metadata={"process_confinement": record},
-                                 category=db_activity.ActivityCategory.PROGRESS)
         await recorder.finish(output_text=None, result_event=None, error=error,
                               outcome=RunOutcome.RUN_FAILED.value,
                               failure=failures.Failure(failures.FailureCause.PROFILE))
         result = _verify_failed(error) if ctx.is_verify else _work_failed(error)
         return {**result, "process_confinement": record}
+
+    async def _confinement_refusal_activity(self, task_id: str, worker_id: str,
+                                           exc: ConfinementError) -> tuple[str, dict[str, str]]:
+        detail = safe_error(redact(str(exc))) or "The process could not be confined."
+        reason = exc.reason.value.lower()
+        record = {"mode": "enforced", "reason": reason, "detail": detail}
+        error = f"Process confinement refused [{reason}]: {detail} Check looper doctor."
+        if task_id:
+            await self._activity(task_id, worker_id, "error", error[:500],
+                                 metadata={"process_confinement": record},
+                                 category=db_activity.ActivityCategory.PROGRESS)
+        return error, record
 
     async def _execute_once(self, ctx: RunContext, fallbacks: list[dict[str, str]]) -> dict[str, Any]:
         worker_id, parent_task_id, work_dir, prompt = ctx.worker_id, ctx.parent_task_id, ctx.work_dir, ctx.prompt
@@ -3199,7 +3223,6 @@ class WorkerPool:
         attempt_stderr: list[str] = []
         resume_session_id: str | None = None
         restarted = False
-        saw_output_event = False
 
         async def _end_run() -> None:
             nonlocal ended
@@ -3283,9 +3306,8 @@ class WorkerPool:
 
         async def _read_stream() -> None:
             nonlocal result_event, finished, last_result, replay_events
-            nonlocal waiting, waiting_turn, waiting_deadline, repairs, saw_output_event
+            nonlocal waiting, waiting_turn, waiting_deadline, repairs
             async for event in channel.events():
-                saw_output_event = True
                 model_event = runtime.is_model_event(event)
                 ctx.model_events += int(model_event)
                 # Replayed output cannot confirm a delivery left uncertain by a host crash.
@@ -3536,7 +3558,6 @@ class WorkerPool:
             deadline = time.monotonic() + remaining if run_timeout > 0 else None
             while True:
                 attempt_model_events = ctx.model_events
-                saw_output_event = False
                 try:
                     if start is ConsumeStart.NEW:
                         if isinstance(channel, CursorChannel) and resume_session_id:
@@ -3701,15 +3722,6 @@ class WorkerPool:
                           and ((type(result_event.get("num_turns")) is int and result_event["num_turns"] == 0)
                                or (isinstance(runtime, CodexRuntime) and "num_turns" not in result_event)))
         launch_ended_without_result = not launch.exit_code_reliable and result_event is None
-        confinement = getattr(handle, "launch_record", {}).get("process_confinement", {})
-        if (return_code != 0 or launch_ended_without_result) and not saw_output_event \
-                and confinement.get("mode") == "enforced":
-            from ..process_confinement import ConfinementError, ConfinementReason
-
-            await _end_run()
-            return await self._confinement_refused(ctx, recorder, ConfinementError(
-                ConfinementReason.SANDBOX_UNAVAILABLE,
-                f"The confined process exited before confirming startup (exit {return_code})."))
         if ((return_code != 0 or launch_refused or launch_ended_without_result)
                 and runtime.first_event_known and ctx.model_events == 0
                 and not result_ok and runtime.budget_error(result_event) is None):

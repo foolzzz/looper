@@ -566,27 +566,51 @@ def test_process_confinement_extends_the_existing_acp_profile(configured, tmp_pa
     assert profile.splitlines()[-1].startswith("(deny file-write* (require-not ")
 
 
+def _acp_launch(command, configured):
+    from looper.agents import acp_reviewer_settings
+    from looper.agents.agent_settings import AgentSettings, AgentType, Launch
+    from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
+    from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind
+    from tests.runtime_model_helpers import resolved_profile
+
+    snapshot = acp_reviewer_settings.AcpReviewerSettings(
+        True, tuple(command), "review-model", "Review account", str(configured), ())
+    provider = LegacyProviderSpec("prov-acp", "Review account", AuthKind.OAUTH,
+                                  frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
+    runtime = ADAPTERS["acp"]
+    profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
+                               runtime.capabilities), provider, "review-model")
+    return Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot)
+
+
 @pytest.mark.installed
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt required")
-def test_process_confinement_uses_the_existing_acp_seatbelt(configured, repository, tmp_path):
+def test_process_confinement_uses_the_existing_acp_seatbelt(configured, repository, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fake_claude import fake_claude
+    from looper.agents import acp_reviewer_settings, process_confinement, worker_confinement
+    from looper.agents.tiers import worker
+
     sandbox = "/usr/bin/sandbox-exec"
     probe = subprocess.run([sandbox, "-p", "(version 1)(allow default)", "/usr/bin/true"],
                            capture_output=True, text=True, timeout=5)
     if probe.returncode == 71 and "Operation not permitted" in probe.stderr:
         pytest.skip("Seatbelt cannot be applied inside the current sandbox")
     assert probe.returncode == 0, probe.stderr
-    private = tmp_path / "private"
-    private.mkdir()
+    root = tmp_path / "runtime"
+    private = root / "ops"
+    private.mkdir(parents=True)
     denied, allowed = private / "synthetic-config.toml", repository / "ordinary.txt"
     denied.write_text("synthetic")
     allowed.write_text("ordinary")
-    rules = (f'(deny file-read* (subpath "{private}"))\n'
-             f'(allow file-write* (subpath "{repository}"))')
-    policy = asyncio.run(acp_policy.prepare_policy(["grok", "agent", "stdio"], cwd=repository,
-                                                  config_dir=configured, process_rules=rules))
-    try:
-        code = """import errno, pathlib, sys
-denied, allowed = map(pathlib.Path, sys.argv[1:])
+    operator = tmp_path / "operator"
+    operator.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: operator))
+    monkeypatch.setattr(worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}))
+    code = f"""import errno, pathlib, subprocess, sys
+denied, allowed = pathlib.Path({str(denied)!r}), pathlib.Path({str(allowed)!r})
 assert allowed.read_text() == 'ordinary'
 try:
     denied.read_text()
@@ -600,12 +624,30 @@ except PermissionError as exc:
     assert exc.errno == errno.EPERM
 else:
     raise AssertionError('the outer profile must preserve the ACP write boundary')
+if sys.argv[1:] == ['agent', 'stdio']:
+    subprocess.run([sys.executable, '-I', sys.argv[0] + '.py'], check=True)
+print('checked', flush=True)
 """
-        result = subprocess.run(policy.wrap([sys.executable, "-I", "-c", code, str(denied), str(allowed)]),
-                                env=policy.environment(os.environ), capture_output=True, text=True, timeout=5)
-        assert result.returncode == 0, result.stderr
-    finally:
-        policy.cleanup()
+    command = [fake_claude(tmp_path / "grok", code), "agent", "stdio"]
+    launch = _acp_launch(command, configured)
+    monkeypatch.setattr(acp_reviewer_settings, "read", AsyncMock(return_value=launch.acp_reviewer))
+    monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(None, None)))
+    host = worker_confinement.Host(denied, "postgresql://localhost:5432/synthetic", 8000)
+    handle = worker.ProcessRun(launch.runtime, command, launch=launch, cwd=repository, session_dir=None,
+                               label="reviewer", runtime_root=root, confinement_host=host)
+
+    async def exercise():
+        try:
+            async with asyncio.timeout(15):
+                await handle.launch()
+                assert handle.launch_record["process_confinement"]["mode"] == "enforced"
+                stdout, stderr = await handle.process.communicate()
+                assert await handle.wait() == 0, stderr.decode()
+                assert stdout.splitlines() == [b"checked", b"checked"]
+        finally:
+            await handle.end()
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("case", ["seatbelt", "bubblewrap", "invalid_profile", "preflight_failure"])
@@ -614,22 +656,11 @@ def test_acp_launch_uses_one_combined_process_profile(configured, repository, mo
     from unittest.mock import AsyncMock
 
     from looper.agents import acp_reviewer_settings, worker_confinement
-    from looper.agents.agent_settings import AgentSettings, AgentType, Launch
     from looper.agents.process_confinement import ConfinementError
-    from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
-    from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind
     from looper.agents.tiers import worker
-    from tests.runtime_model_helpers import resolved_profile
 
     command = ["grok", "agent", "stdio"]
-    snapshot = acp_reviewer_settings.AcpReviewerSettings(
-        True, tuple(command), "review-model", "Review account", str(configured), ())
-    provider = LegacyProviderSpec("prov-acp", "Review account", AuthKind.OAUTH,
-                                  frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
-    runtime = ADAPTERS["acp"]
-    profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
-                               runtime.capabilities), provider, "review-model")
-    launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot)
+    launch = _acp_launch(command, configured)
     safeguard = '(deny file-read* (subpath "/synthetic/private"))'
     seatbelt = "/usr/bin/sandbox-exec"
     mechanism = "linux-bwrap-fs" if case == "bubblewrap" else "macos-seatbelt"
@@ -638,7 +669,7 @@ def test_acp_launch_uses_one_combined_process_profile(configured, repository, mo
     plan = worker_confinement.LaunchPlan(prefix + command, {}, {
         "mode": "enforced", "reason": "ok", "mechanism": mechanism}, rendered)
     monkeypatch.setattr(worker_confinement, "prepare", AsyncMock(return_value=plan))
-    monkeypatch.setattr(acp_reviewer_settings, "read", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(acp_reviewer_settings, "read", AsyncMock(return_value=launch.acp_reviewer))
     monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(None, None)))
 
     async def prepare_policy(command, *, process_rules, **kwargs):
@@ -660,7 +691,7 @@ def test_acp_launch_uses_one_combined_process_profile(configured, repository, mo
     spawn = AsyncMock(side_effect=capture)
     monkeypatch.setattr(acp_policy, "prepare_policy", prepare_policy)
     monkeypatch.setattr(worker.proc_tree, "spawn", spawn)
-    handle = worker.ProcessRun(runtime, command, launch=launch, cwd=repository, session_dir=None,
+    handle = worker.ProcessRun(launch.runtime, command, launch=launch, cwd=repository, session_dir=None,
                                label="reviewer", runtime_root=repository.parent / "runtime")
 
     async def exercise():

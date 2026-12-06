@@ -249,7 +249,7 @@ def test_required_confinement_invariants_refuse_before_spawn(monkeypatch, tmp_pa
     spawn.assert_not_awaited()
 
 
-def test_confined_launch_exit_before_a_model_event_cannot_fall_back(monkeypatch, tmp_path):
+def test_confined_runtime_early_exit_can_fall_back(monkeypatch, tmp_path):
     from unittest.mock import Mock
 
     async def no_events():
@@ -270,11 +270,9 @@ def test_confined_launch_exit_before_a_model_event_cannot_fall_back(monkeypatch,
                             ["synthetic-runtime"], handle)
     result = asyncio.run(pool._consume_once(ctx, handle, recorder, start=worker.ConsumeStart.NEW))
 
-    assert ctx.fallback_reason is None
-    assert ctx.run_failure is None
-    assert result["process_confinement"]["reason"] == "sandbox_unavailable"
-    assert recorder.finish.await_args.kwargs["failure"].cls is failures.FailureClass.ENVIRONMENT
-    handle.end.assert_awaited_once()
+    assert ctx.fallback_reason.startswith("exited before any model event:")
+    assert ctx.run_failure is worker.attempts.RunFailure.CRASH
+    assert "process_confinement" not in result
 
 
 def test_process_confinement_exemption_is_recorded(monkeypatch, tmp_path):
@@ -304,6 +302,7 @@ def test_process_confinement_exemption_is_recorded(monkeypatch, tmp_path):
 def test_worker_and_kept_run_cannot_read_protected_fixture(monkeypatch, kept):
     """Run an inert CLI under the exact launcher argv the spawn path receives."""
     from pathlib import Path
+    import os
     import shutil
     import subprocess
     import sys
@@ -353,7 +352,8 @@ for target in protected:
     except (PermissionError, FileNotFoundError):
         continue
     raise AssertionError('unexpectedly readable synthetic fixture')
-print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'denied'}), flush=True)
+import os
+print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'denied', 'probe_pid': os.getpid()}), flush=True)
 """
         argv = [sys.executable, "-I", "-c", code, *(str(path) for path in (control, mcp, prompt, *private))]
 
@@ -374,10 +374,22 @@ print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'denied'}), 
             try:
                 async with asyncio.timeout(15):
                     await handle.launch()
+                    if kept and sys.platform == "darwin":
+                        # The probe is blocked on stdin while the keeper publishes host identities.
+                        state = kept_run.keeper.read_json(handle.run_dir / kept_run.keeper.STATE)
+                        assert state["child_pid"] == handle.pid
+                        for pid, start in ((state["keeper_pid"], state["keeper_started"]),
+                                           (state["child_pid"], state["child_started"])):
+                            identity = subprocess.check_output(
+                                ["/bin/ps", "-o", "lstart=", "-p", str(pid)], text=True,
+                                env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, timeout=5)
+                            identity = " ".join(identity.split())
+                            assert identity and start == identity
                     await handle.channel.start("synthetic input")
                     events = [event async for event in handle.channel.events()]
                     assert await handle.wait() == 0
-                    assert any(event.get("result") == "denied" for event in events)
+                    assert any(event.get("result") == "denied" and event["probe_pid"] == handle.pid
+                               for event in events)
             finally:
                 await handle.end()
 

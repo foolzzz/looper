@@ -203,6 +203,54 @@ def test_hosted_run_completes_without_a_process(tmp_path: Path, monkeypatch: pyt
     asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
+@pytest.mark.parametrize(("setting_error", "reason"), [
+    (None, "sandbox_unavailable"),
+    (RuntimeError("policy lookup failed"), "policy_unreadable"),
+])
+def test_confinement_refuses_hosted_run_before_factory(tmp_path, monkeypatch, agent_db, setting_error, reason):
+    from looper.agents import process_confinement
+
+    monkeypatch.setattr(worker.worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}, side_effect=setting_error))
+    fallback = AsyncMock()
+    monkeypatch.setattr(WorkerPool, "_fallback_profile", fallback)
+    run = ScriptedRun(_events())
+
+    async def scenario():
+        async with _pool(tmp_path, monkeypatch, run) as (pool, calls, results):
+            await _finish(pool, tmp_path)
+            assert results[0].payload["status"] == "failed"
+            assert results[0].payload["process_confinement"]["reason"] == reason
+            assert not calls
+            assert run.launch_calls == 0
+            fallback.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_exempt_hosted_project_can_run(tmp_path, monkeypatch, agent_db):
+    from looper.agents import process_confinement
+
+    monkeypatch.setattr(worker.worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}))
+    monkeypatch.setattr(WorkerPool, "_task_project", AsyncMock(return_value={
+        "id": "project", "name": "Project", "work_dir": str(tmp_path)}))
+    lookup = AsyncMock(return_value={"sandbox_exemption": "exempt", "sandbox_exemption_reason": "External runner"})
+    monkeypatch.setattr(worker.worker_confinement.projects, "get_project", lookup)
+    run = ScriptedRun(_events())
+
+    async def scenario():
+        async with _pool(tmp_path, monkeypatch, run) as (pool, calls, results):
+            await _finish(pool, tmp_path)
+            assert results[0].payload["status"] == "completed"
+            lookup.assert_awaited_once_with("project")
+            assert len(calls) == run.launch_calls == 1
+            assert any(call.kwargs["metadata"].get("process_confinement", {}).get("mode") == "exempt"
+                       for call in agent_db.insert_activity.await_args_list if call.kwargs.get("metadata"))
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("review", [False, True])
 @pytest.mark.parametrize("task_id", ["t1", ""])
 def test_run_lifecycle_logs_name_the_task_and_step(tmp_path, monkeypatch, agent_db, caplog, review, task_id):
