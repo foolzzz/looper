@@ -6,7 +6,8 @@ import { useStartupChecks } from "@/lib/use-startup-checks";
 const LOGIN_CHECKS = ["codex_login", "coco_login", "grok_login", "cursor_login", "ttadk"];
 
 const shown = (c: SelfCheck) =>
-  (c.id.startsWith("claude_") || c.id.startsWith("channel_down:") || LOGIN_CHECKS.includes(c.id)) && c.status === "fail";
+  (c.id.startsWith("claude_") || c.id.startsWith("channel_down:") || LOGIN_CHECKS.includes(c.id)
+    || c.id === "process_confinement") && c.status === "fail";
 
 /** Says, on every page, when the server started without the Claude Code CLI or its login, or when a runtime
  * login or launcher an Agent Profile uses cannot run, or a channel has a sustained outage. */
@@ -27,6 +28,8 @@ export function ClaudeCheckBanner() {
               <>To fix: {c.fix}</>
             ) : LOGIN_CHECKS.includes(c.id) ? (
               <>Agent Profiles with the {c.label} cannot run until this is fixed. To fix: {c.fix}.</>
+            ) : c.id === "process_confinement" ? (
+              <>The host cannot enforce process confinement. To fix: run <code className="font-mono text-xs">looper doctor</code>.</>
             ) : (
               <>
                 Agents cannot run until this is fixed. To fix: {c.fix}; then restart{" "}
