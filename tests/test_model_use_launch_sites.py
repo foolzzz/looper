@@ -193,6 +193,7 @@ TYPE_ONLY_LAUNCH_MODULES: dict[str, str] = {
     "looper/agents/task_manager_safety.py": _HELPER_TYPE_ONLY_REASON,
     "looper/agents/tiers/manager_budget.py": _HELPER_TYPE_ONLY_REASON,
     "looper/agents/tiers/manager_session.py": _HELPER_TYPE_ONLY_REASON,
+    "looper/agents/worker_confinement.py": _HELPER_TYPE_ONLY_REASON,
 }
 
 
