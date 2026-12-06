@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -104,6 +105,20 @@ def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def _no_tools_secrets(launch: Launch | None) -> tuple[str, ...]:
+    """The provider key a tool-less stream must scrub. A launch with tools is left alone."""
+    if launch is None or not launch.no_tools:
+        return ()
+    key = launch.profile.provider.api_key
+    return (key,) if isinstance(key, str) and key else ()
+
+
+def _tool_less_node_options() -> str:
+    """The only Node option of a tool-less run: read the inherited key before the application loads."""
+    preload = Path(__file__).with_name("dsh_key_fd.cjs").resolve()
+    return "--require " + shlex.quote(str(preload))
+
+
 @dataclass
 class DshStream:
     """Project headless JSONL, withholding the result until EOF and a verified process exit.
@@ -121,6 +136,7 @@ class DshStream:
     require_session: bool = False
     root_only: bool = False  # Only for a consult or tool-less run launched with auxiliary model calls disabled.
     no_tools: bool = False  # A tool-less run: any tool call is an error, whatever the configuration did.
+    secrets: tuple[str, ...] = ()  # Tool-less provider keys. Empty leaves every event byte-identical.
     usage: Usage = field(default_factory=Usage, init=False)
     _steps: set[tuple[int, int]] = field(default_factory=set, init=False)
     _open_steps: set[tuple[int, int] | None] = field(default_factory=set, init=False)
@@ -185,17 +201,33 @@ class DshStream:
     def _bounded(self, text: str) -> str:
         return text.encode("utf-8", errors="replace")[:self._DIAGNOSTIC_BYTES].decode("utf-8", errors="ignore")
 
+    def _redact(self, text: str) -> str:
+        """Scrub before the text is stored or yielded. No secret leaves the text unchanged."""
+        if not self.secrets or not text:
+            return text
+        from ..secret_text import scrub_text
+
+        return scrub_text(text, self.secrets)
+
+    def _redact_value(self, value: dict[str, Any]) -> dict[str, Any]:
+        if not self.secrets:
+            return value
+        from ..secret_text import scrub_value
+
+        scrubbed = scrub_value(value, self.secrets)
+        return scrubbed if isinstance(scrubbed, dict) else value
+
     def _error(self, message: str) -> None:
         self._startup_rejected = False
         if len(self._errors) < self._DIAGNOSTIC_LIMIT:
-            self._errors.append(self._bounded(message))
+            self._errors.append(self._bounded(self._redact(message)))
 
     def _diagnostic(self, raw: Mapping[str, Any], *, limited: bool = False) -> list[dict[str, Any]]:
         if limited:
             if self._diagnostics >= self._DIAGNOSTIC_LIMIT:
                 return []
             self._diagnostics += 1
-        text = json.dumps(raw, ensure_ascii=False)
+        text = self._redact(json.dumps(raw, ensure_ascii=False))
         preview = self._bounded(text)
         return [{"type": "system", "subtype": "dsh_event", **self._base(),
                  "event_type": str(raw.get("type"))[:64], "event": preview,
@@ -264,7 +296,8 @@ class DshStream:
                 self._reason = None
             elif phase == "turn_end":
                 reason = raw.get("reason")
-                self._reason = dict(reason) if isinstance(reason, Mapping) else None
+                copied = dict(reason) if isinstance(reason, Mapping) else None
+                self._reason = self._redact_value(copied) if copied is not None else None
             elif phase == "step_start":
                 key = self._step_key(raw)
                 if key not in self._steps:
@@ -583,7 +616,8 @@ class DshRuntime(RuntimeAdapter):
         assert process.stdout is not None
         return DshStream(model=model, process=process, require_session=True,
                          root_only=launch is not None and _root_only(launch),
-                         no_tools=launch is not None and launch.no_tools).events(process.stdout)
+                         no_tools=launch is not None and launch.no_tools,
+                         secrets=_no_tools_secrets(launch)).events(process.stdout)
 
     def tool_summary(self, tool_name: str, tool_input: dict[str, Any]) -> str:
         # Headless may report malformed tool input as a string; never let activity rendering kill the run.
@@ -791,7 +825,8 @@ class DshChannel:
 
     def __init__(self, runtime: DshRuntime, process: asyncio.subprocess.Process, *, launch: Launch) -> None:
         self._runtime, self._process = runtime, process
-        self._stream = DshStream(model=launch.model, root_only=_root_only(launch), no_tools=launch.no_tools)
+        self._stream = DshStream(model=launch.model, root_only=_root_only(launch), no_tools=launch.no_tools,
+                                 secrets=_no_tools_secrets(launch))
         self._spend = RunSpend(launch.price, launch.model, launch.max_budget_usd)
         self._session_lock = None
 
@@ -1451,11 +1486,22 @@ def _launch_environment(launch: Launch) -> dict[str, str]:
     _web_search(launch)
     binding = bind_provider(launch.profile.provider, launch.model, launch.effort)
     visible = _external_environment({**child_env.inherited(), **dict(launch.env)})
+    binding_env = dict(binding.env)
     if launch.no_tools:
-        visible = {k: v for k, v in visible.items() if k not in _TOOL_LESS_UNSET_ENV}
+        # One guard for every tool-less launch, CLI and runner. The key is not an environment variable;
+        # Node's own options cannot name anything except the preload that reads the inherited descriptor.
+        visible = {name: value for name, value in visible.items()
+                   if name not in _TOOL_LESS_UNSET_ENV and name not in (KEY_ENV, "NODE_OPTIONS")}
+        binding_env.pop(KEY_ENV, None)
+        binding_env.pop("NODE_OPTIONS", None)
     mcp = _mcp(launch)
-    return {**{k: v for k, v in visible.items() if k not in binding.unset}, **dict(binding.env),
-            **(mcp.env if mcp else {})}
+    env = {**{name: value for name, value in visible.items() if name not in binding.unset}, **binding_env,
+           **(mcp.env if mcp else {})}
+    if launch.no_tools:
+        env.pop(KEY_ENV, None)
+        env.pop("NODE_OPTIONS", None)
+        env["NODE_OPTIONS"] = _tool_less_node_options()
+    return env
 
 
 def _private_dir(directory: Path, *, root: Path) -> None:

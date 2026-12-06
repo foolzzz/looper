@@ -9,8 +9,42 @@ export class RpcError extends Error {
   constructor(code: number, message: string) { super(message); this.code = code; }
 }
 const secrets = new Set<string>();
-export function addSecret(secret: string): void { if (secret) secrets.add(secret); }
+
+function encodeURIComponentForm(secret: string): string {
+  return encodeURIComponent(secret);
+}
+
+export function secretForms(secret: string): string[] {
+  if (!secret) return [];
+  const forms = new Set<string>([secret]);
+  const raw = Buffer.from(secret, 'utf8');
+  for (const encoded of [raw.toString('base64'), raw.toString('base64url')]) {
+    forms.add(encoded);
+    forms.add(encoded.replace(/=+$/, ''));
+  }
+  const uri = encodeURIComponentForm(secret);
+  forms.add(uri);
+  forms.add(uri.replace(/[!'()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`));
+  const url = raw.toString('base64url');
+  forms.add(url);
+  forms.add(url + '='.repeat((4 - (url.length % 4)) % 4));
+  forms.add(JSON.stringify(secret).slice(1, -1));
+  for (const form of [...forms]) {
+    forms.add(`Bearer ${form}`);
+    forms.add(`bearer ${form}`);
+    forms.add(`Authorization: Bearer ${form}`);
+    forms.add(`x-api-key: ${form}`);
+    forms.add(`x-api-key:${form}`);
+  }
+  return [...forms].filter(form => form && (form === secret || form.length >= 8))
+    .sort((a, b) => b.length - a.length);
+}
+
+export function addSecret(secret: string): void {
+  for (const form of secretForms(secret)) secrets.add(form);
+}
 export function scrub(text: string): string {
+  if (!text || secrets.size === 0) return text;
   for (const secret of [...secrets].sort((a, b) => b.length - a.length)) text = text.replaceAll(secret, '[redacted]');
   return text;
 }

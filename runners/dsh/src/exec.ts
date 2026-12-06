@@ -8,6 +8,10 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Session } from './session.ts';
 
+export function bashDispatchEnv(record: { env: Record<string, string>; home: string }): Record<string, string> {
+  return { ...stripKeyEnv(record.env), HOME: record.home };
+}
+
 const TOOL_DEADLINES = JSON.parse(readFileSync(new URL('./tool-deadlines.json', import.meta.url), 'utf8'));
 const KILL_GRACE_MS = 2000, DRAIN_MS = 500;
 const executors = new WeakMap<Session, Set<ChildProcess>>();
@@ -212,7 +216,7 @@ export function registerBash(record: Session, createExecutor: () => ChildProcess
           if (pid !== undefined) signalGroup(pid, 'SIGKILL');
           finish({}, new Error('bash executor stopped'));
         });
-        child.send({ cwd, env: { ...stripKeyEnv(record.env), HOME: record.home }, command: args.command }, error => {
+        child.send({ cwd, env: bashDispatchEnv(record), command: args.command }, error => {
           if (error && !stopping) finish({}, error);
         });
         if (exec.signal.aborted) abort();

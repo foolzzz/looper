@@ -9,6 +9,10 @@ import { cancelTurn, onEvent, type Turn } from './turn.ts';
 import { killProcesses, pathGuard, registerBash } from './exec.ts';
 import type { Registration } from './tools.ts';
 
+export function sessionEnvironment(env: Record<string, string>): Record<string, string> {
+  return stripKeyEnv(env);
+}
+
 export type Session = {
   id: string; key: string; role: string; cwd: string; roots: string[]; env: Record<string, string>;
   home: string; limits: { tool_timeout_s: number; max_requests_per_turn: number };
@@ -102,7 +106,7 @@ export function getSession(params: Record<string, unknown>): Session {
 }
 export function newSession(params: Record<string, any>): Promise<object> { return compose(params, false); }
 export function loadSession(params: Record<string, any>): Promise<object> { return compose(params, true); }
-async function compose(params: Record<string, any>, resumed: boolean): Promise<object> {
+export async function compose(params: Record<string, any>, resumed: boolean): Promise<object> {
   const validated = await validate(params);
   if (resumed && 'fork_from' in params) throw new RpcError(-32602, 'cannot load a fork');
   if (resumed && !nonempty(params.session_id)) throw new RpcError(-32602, 'invalid session id');
@@ -118,7 +122,7 @@ async function compose(params: Record<string, any>, resumed: boolean): Promise<o
   if (resumed) loading.add(params.session_id);
   const provider = params.provider, wireModel = provider.model.replace(/\[1m\]$/, '');
   const record: Session = { id: resumed ? params.session_id : randomUUID(), key: params.session_key,
-    role: params.role, cwd: params.cwd, ...validated, env: stripKeyEnv(params.env), home: params.home,
+    role: params.role, cwd: params.cwd, ...validated, env: sessionEnvironment(params.env), home: params.home,
     limits: { ...params.limits }, accountId: provider.account_id, model: provider.model, wireModel,
     route: 'looper-' + params.session_key, routeOwner: undefined, handle: undefined, agent: undefined,
     agentCtx: undefined, builtin: [...params.tools.builtin], readOnly: params.tools.read_only,

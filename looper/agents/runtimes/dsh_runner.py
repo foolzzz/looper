@@ -56,9 +56,6 @@ _PROVIDER_ENV = ("the DSH runner cannot apply a provider's environment variables
 SESSION_CAP = 32
 _DSH_PACKAGE = "@deepseek-ai/dsh"
 _DSH_VERSION = "0.2.2-rc.5"
-# The tool-less CLI launch reads the prompt from stdin and the shared spawn takes no extra descriptor, so the
-# provider key is a 0600 file named only by this path. The bootstrap reads it and deletes it before the request.
-_KEY_FILE_ENV = "LOOPER_DSH_KEY_FILE"
 
 
 def _prompt_text(looper_prompt: str, launch: Launch, *, cwd: str | Path | None = None) -> str:
@@ -91,12 +88,8 @@ class DshRunnerRuntime(DshRuntime):
         self.supervisor, self.dsh, self.unavailable = supervisor, dsh, unavailable
 
     def environment(self, launch: Launch) -> dict[str, str]:
-        # A tool-less launch keeps the CLI command. Its provider key is not a child environment variable.
-        if launch.no_tools:
-            env = super().environment(launch)
-            env.pop(dsh.KEY_ENV, None)
-            return env
-        if launch.role not in _ROLES:
+        # A tool-less launch keeps the CLI command. The key omission lives in that command's environment.
+        if launch.no_tools or launch.role not in _ROLES:
             return super().environment(launch)
         try:
             provider = launch.profile.provider
@@ -172,7 +165,7 @@ class DshRunnerRuntime(DshRuntime):
     def run_command(self, executable: str, **kwargs) -> list[str]:
         launch = kwargs.get("launch")
         if launch is not None and launch.no_tools:
-            return _key_file_command(super().run_command(executable, **kwargs), launch)
+            return super().run_command(executable, **kwargs)
         raise RuntimeUnsupported(_NO_CLI)
 
     def steer_command(self, executable: str, **kwargs) -> list[str]:
@@ -243,24 +236,6 @@ class DshRunnerRuntime(DshRuntime):
         if skipped:
             record["runtime_catalog"] = {"runtime": "dsh", "skipped": skipped}
         return record
-
-
-def _key_file_command(command: list[str], launch: Launch) -> list[str]:
-    """Append the provider-key file to a tool-less CLI command. The value stays out of the argument list."""
-    key = launch.profile.provider.api_key
-    if not isinstance(key, str) or not key:
-        raise RuntimeUnsupported("a tool-less DSH run needs a provider API key")
-    index, home = 1, None
-    while index < len(command) and "=" in command[index]:
-        name, value = command[index].split("=", 1)
-        if name == "DSH_HOME":
-            home = Path(value)
-        index += 1
-    if home is None or not home.is_absolute() or key in str(home):
-        raise RuntimeUnsupported("a tool-less DSH run has no private home for its provider key")
-    path = home / "provider-key"
-    dsh._write_private(path, key)
-    return [*command[:index], f"{_KEY_FILE_ENV}={path}", *command[index:]]
 
 
 def _opt_out(cause: str) -> str:

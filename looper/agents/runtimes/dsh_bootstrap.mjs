@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import childProcess from 'node:child_process';
 import dgram from 'node:dgram';
 import net from 'node:net';
@@ -7,29 +7,28 @@ import workerThreads from 'node:worker_threads';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
-// A tool-less runner launch names this path and nothing else. Absent on the explicit CLI path, which still
-// binds DEEPSEEK_API_KEY itself and must not have that variable removed.
-export const PROVIDER_KEY_FILE_ENV = 'LOOPER_DSH_KEY_FILE';
+// The preload reads the inherited descriptor into this symbol before any application module loads.
+const PROVIDER_KEY_SYMBOL = Symbol.for('looper.dsh.providerKey');
 const PROVIDER_KEY_ENV = 'DEEPSEEK_API_KEY';
+const PROVIDER_KEY_FD_ENV = 'LOOPER_DSH_KEY_FD';
+const PROVIDER_KEY_FILE_ENV = 'LOOPER_DSH_KEY_FILE';
 
-export function takeProviderKeyFile(env = process.env, read = readFileSync, remove = unlinkSync) {
-  const path = env[PROVIDER_KEY_FILE_ENV];
-  if (path === undefined) return undefined;
-  delete env[PROVIDER_KEY_FILE_ENV];
+export function takeProviderKey(env = process.env) {
   delete env[PROVIDER_KEY_ENV];
-  if (typeof path !== 'string' || path === '') throw new Error('the provider key file was not named');
-  let value = '';
-  try {
-    value = read(path, 'utf8');
-  } finally {
-    try { remove(path); } catch { /* already removed */ }
-  }
-  if (typeof value !== 'string' || value.trim() === '') throw new Error('the provider key file was empty');
+  delete env[PROVIDER_KEY_FD_ENV];
+  delete env[PROVIDER_KEY_FILE_ENV];
+  const value = globalThis[PROVIDER_KEY_SYMBOL];
+  delete globalThis[PROVIDER_KEY_SYMBOL];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim() === '') throw new Error('the provider key was empty');
   return value.trim();
 }
 
 // The required runner is the single startup boundary for Looper's contributions.
 export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [], connect = [], maxTokens = null }) {
+  // Before the headless packages load. A tool-less run has no key in its environment.
+  const providerKey = noTools ? takeProviderKey() : undefined;
+  if (noTools && providerKey === undefined) throw new Error('the provider key was not handed off');
   const require = createRequire(realpathSync(executable));
   const load = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
   const runner = await load('dsh-headless');
@@ -38,9 +37,6 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
     throw new Error('Unsupported DSH headless exports: expected Config, inject and apply');
   }
   if (noTools) {
-    // Read and delete the key file before any other work, including a launch that is about to be refused.
-    // The credentials service below is what the model adapter asks; the key is never copied into the environment.
-    const providerKey = takeProviderKeyFile();
     // A tool-less run: no MCP client, every execution refused, one model request, and Looper's text as the
     // only system section. A launch that still carries a server is a bug upstream: refuse it, never ignore it.
     if (mcp.length) throw new Error('A tool-less DSH run cannot have MCP servers');

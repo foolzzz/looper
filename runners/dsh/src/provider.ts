@@ -1,6 +1,7 @@
 /** Authorize each attributed stream before dispatch, reconcile it after durable output. */
 import { subscribe } from 'node:diagnostics_channel';
-import { diagnostic, request, scrub, update } from '../../common/rpc.ts';
+import { diagnostic, request, update } from '../../common/rpc.ts';
+import { projectTerminalError } from './failure.ts';
 import { ctx, dsh } from './sdk.ts';
 import { sessions, type Session } from './session.ts';
 import { settle, type Turn } from './turn.ts';
@@ -279,13 +280,7 @@ export function installProvider(): void {
       }
       yield* buffered;
       if (terminalChunk) {
-        if (terminal === 'error') {
-          const suffix = number > 1 ? ` (after ${number} attempts)` : '';
-          const message = scrub(terminalChunk.reason.failure.message).replace(/[\r\n]+/g, ' ');
-          terminalChunk = { ...terminalChunk,
-            reason: { ...terminalChunk.reason, failure: { ...terminalChunk.reason.failure,
-              message: message.slice(0, 512 - suffix.length) + suffix } } };
-        }
+        if (terminal === 'error') terminalChunk = projectTerminalError(terminalChunk, number);
         yield terminalChunk;
       }
       return;
