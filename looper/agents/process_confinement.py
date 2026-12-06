@@ -651,7 +651,8 @@ def _listen(family: int, address: str | tuple) -> socket.socket:
 def _run_preflight(mechanism: str, executable: str) -> bool:
     try:
         with tempfile.TemporaryDirectory(prefix="looper-confinement-") as directory:
-            root = Path(directory)
+            # Seatbelt matches the resolved path. On macOS, temp dirs live under /var, a symlink to /private/var.
+            root = Path(directory).resolve()
             denied_dir = root / "denied"
             denied_dir.mkdir()
             denied = denied_dir / "secret"
