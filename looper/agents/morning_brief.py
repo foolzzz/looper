@@ -51,6 +51,7 @@ from .operator_identity import OPERATOR_KEY, operator_dm_target
 from .proactive_delivery import ChatKind, Delivery, DeliveryKind, DeliveryState, Outcome, Urgency
 from .reminders import target
 from .subscriptions import strip_mentions
+from .task_notice import NotifyTarget, TargetKind
 
 logger = logging.getLogger(__name__)
 
@@ -556,9 +557,9 @@ class MorningBriefService:
             return
         external: str | None = None
         try:
+            destination = NotifyTarget(TargetKind.WEB_SESSION, chat) if channel_id == WEB_CHANNEL_ID else target(chat)
             with turn_metrics.proactive_send(turn_metrics.ProactiveSource.MORNING_BRIEF, dedupe_key=key):
-                receipt = await self._registry.post(
-                    channel_id, target(chat), text, idempotency_key=key)
+                receipt = await self._registry.post(channel_id, destination, text, idempotency_key=key)
             outcome, error = receipt.result, receipt.error
             external = receipt.external_ids[0] if receipt.external_ids else None
         except Exception as exc:

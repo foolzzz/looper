@@ -1467,7 +1467,7 @@ async def _run_agent_system_watched(
                              stop_chat=fleet.stop_chat, startup=startup)
         from . import cost_alerts, cost_holds
         cost_alerts.configure(registry.notify, dashboard_url=dashboard_url)
-        cost_holds.configure(platform, sender=registry.notify, dashboard_url=dashboard_url)
+        cost_holds.configure(platform, sender=registry.notify, poster=registry.post, dashboard_url=dashboard_url)
 
         async def recover_cost_questions() -> None:
             # The first unanswered check can retry these same questions. Run recovery

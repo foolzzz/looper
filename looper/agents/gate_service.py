@@ -119,7 +119,7 @@ async def task_dashboard_chat(task_id: str, *, pool=None) -> GateChat | None:
     from ..db import operator_sessions
 
     thread = await operator_sessions.task_thread(task_id, pool=pool)
-    return GateChat("web", NotifyTarget(TargetKind.CHAT, thread)) if thread else None
+    return GateChat("web", NotifyTarget(TargetKind.WEB_SESSION, thread)) if thread else None
 
 
 async def main_dashboard_chat(*, pool=None) -> GateChat | None:
@@ -130,7 +130,7 @@ async def main_dashboard_chat(*, pool=None) -> GateChat | None:
     if not await operator_sessions.in_use(pool=db):
         return None
     thread = await chat.latest_main_web_thread(db)
-    return GateChat("web", NotifyTarget(TargetKind.CHAT, thread)) if thread else None
+    return GateChat("web", NotifyTarget(TargetKind.WEB_SESSION, thread)) if thread else None
 
 
 def _dashboard_chat(raw: Any) -> GateChat | None:

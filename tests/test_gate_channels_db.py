@@ -136,7 +136,8 @@ def test_dashboard_gate_is_saved_once_in_its_tasks_thread(monkeypatch: pytest.Mo
         assert await courier.run_once() == 0
         ((channel, target, text, kwargs),) = posted
         assert (channel, target) == ("channel-web", thread)
-        await web.post(NotifyTarget(TargetKind.CHAT, thread), text, **kwargs)
+        receipt = await web.post(NotifyTarget(TargetKind.WEB_SESSION, thread), text, **kwargs)
+        assert receipt.success
         rows = await pool.fetch("SELECT session_id, content FROM chat_messages")
         assert [tuple(row) for row in rows] == [(thread, text)]
         assert "Which database?" in text

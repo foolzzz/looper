@@ -137,6 +137,7 @@ def test_an_unaddressed_brief_uses_main_without_duplicating_an_existing_delivery
         (delivery,) = channel.posts
         assert (delivery["channel_id"], delivery["to"]) == (
             ("channel-lark", OP) if bot_first else ("channel-web", "session-main"))
+        assert delivery["kind"] == ("user" if bot_first else "web_session")
 
         await chat.save_message(session_id="session-newer", message_id="newer", role="user", content="Newer")
         if not bot_first:

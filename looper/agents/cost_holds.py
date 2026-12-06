@@ -8,6 +8,7 @@ from enum import Enum
 
 from ..db import cost_holds as store, tasks as db_tasks
 from ..db.connection import get_pool
+from .completion_events import WEB_CHANNEL_ID
 from .message import AgentAddress, MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS, planner_address
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ class HoldScope(str, Enum):
     SCHEDULE = "schedule"
 _platform = None
 _sender = None
+_poster = None
 _dashboard_url = ''
 
 
@@ -73,18 +75,18 @@ async def resume_unanswered_questions(*, pool=None):
             logger.exception('cannot resume unanswered question %s', row['id'])
 
 
-def configure(platform=None, *, sender=None, dashboard_url=''):
-    global _platform, _sender, _dashboard_url
-    _platform, _sender, _dashboard_url = platform, sender, dashboard_url
+def configure(platform=None, *, sender=None, poster=None, dashboard_url=''):
+    global _platform, _sender, _poster, _dashboard_url
+    _platform, _sender, _poster, _dashboard_url = platform, sender, poster, dashboard_url
 
 
-async def deliver_unsent_questions(platform=None, *, sender=None, dashboard_url='', pool=None):
+async def deliver_unsent_questions(platform=None, *, sender=None, poster=None, dashboard_url='', pool=None):
     """Install the sender, then send questions a restart left with ``asked_at`` null.
 
     A send that times out or finds the channel not running leaves ``asked_at`` null,
     so a later pass retries it.
     """
-    configure(platform, sender=sender, dashboard_url=dashboard_url)
+    configure(platform, sender=sender, poster=poster, dashboard_url=dashboard_url)
     await resume_unanswered_questions(pool=pool)
 
 
@@ -149,8 +151,12 @@ async def _send_hold(row, text, *, urgency, dedupe_key, source_ref=None, proacti
             return False
     with proactive_send(ProactiveSource.ADVISOR_ALERT,
                         row['scope_ref'] if row['scope'] == 'task' else None, dedupe_key=proactive_dedupe):
-        sent, error = await _sender(target.channel_id, target.target.id, text, idempotency_key=dedupe_key,
-                                   group=target.target.group)
+        if target.channel_id == WEB_CHANNEL_ID:
+            receipt = await _poster(target.channel_id, target.target, text, idempotency_key=dedupe_key)
+            sent, error = receipt.success, receipt.error
+        else:
+            sent, error = await _sender(target.channel_id, target.target.id, text, idempotency_key=dedupe_key,
+                                       group=target.target.group)
     if not sent:
         logger.warning('cannot send spend hold %s: %s', dedupe_key, error)
     elif dashboard_thread is not None:
