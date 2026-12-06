@@ -2689,6 +2689,10 @@ class ClaudeRunRecorder:
                 metadata = {"model_reported": self._model_reported, **(metadata or {})}
             if self._model_display:
                 metadata = {"model_display": self._model_display, **(metadata or {})}
+            launch_model = self._launch.model if self._launch is not None else None
+            if self._model and launch_model and self._model != launch_model:
+                logger.info("%s: runtime init model %r differs from launch model %r for record %s",
+                            self._agent_id, self._model, launch_model, self._record_id)
             fields = {
                 "status": status.value,
                 "output_text": output_text,
@@ -2702,7 +2706,7 @@ class ClaudeRunRecorder:
                 "context_tokens": self._context_tokens,
                 "compactions": self._compactions,
                 "duration_ms": int((_clock() - self._started) * 1000),
-                "model": self._model,
+                "model": self._model or launch_model,
                 "error": error,
                 "outcome": outcome,
                 **({"metadata": metadata} if metadata else {}),
