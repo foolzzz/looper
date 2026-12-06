@@ -76,10 +76,14 @@ async def replace_rejected_body(id: int, body: Mapping[str, Any], *, pool: async
 
 
 async def reopen_rejected(id: int, *, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
-    """Try a definitively rejected row again, with the same body and key. A sent or uncertain row is not reopened."""
+    """Try a definitively rejected row again, with the same body and key. A sent or uncertain row is not reopened.
+
+    ``created_at`` is the start of the current delivery deadline. The platform refused this row, so nothing was
+    delivered, and the retry gets a new deadline instead of expiring the one that already ran out.
+    """
     pool = pool or get_pool()
     await pool.execute("""
-        UPDATE channel_outbox SET state='pending', next_attempt_at=now(), attempts=0,
+        UPDATE channel_outbox SET state='pending', next_attempt_at=now(), attempts=0, created_at=now(),
           error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL
         WHERE id=$1 AND state='failed' AND error_class='rejected'
         """, id)

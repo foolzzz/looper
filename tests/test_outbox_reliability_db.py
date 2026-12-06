@@ -87,6 +87,49 @@ def test_sent_state_failure_retries_only_persistence_and_releases_chat(monkeypat
     run_db(check, monkeypatch)
 
 
+def test_reopening_an_expired_rejection_sends_once_on_the_same_key(monkeypatch):
+    """A rejected row was never delivered. Reopening it keeps its idempotency key and gets a new delivery deadline,
+    so a row older than the deadline is not failed again before the transport is called. A sent row is not reopened."""
+    from looper.agents.channels import outbound
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        now = datetime.now(timezone.utc)
+        rejected = await db.insert_or_get(dict(channel_id='app', idempotency_key='card-key', kind='send',
+                                               chat='chat', body={'text': 'card'}, source='post'))
+        await db.mark_failed(rejected['id'], 'rejected', 'refused')
+        sent = await db.insert_or_get(dict(channel_id='app', idempotency_key='sent-key', kind='send',
+                                           chat='chat', body={'text': 'sent'}, source='post'))
+        await db.mark_sent(sent['id'], 'om_sent')
+        old = now - timedelta(seconds=outbound.DELIVERY_DEADLINE + 30)
+        await pool.execute('UPDATE channel_outbox SET created_at=$1 WHERE id = ANY($2::bigint[])',
+                           old, [rejected['id'], sent['id']])
+        calls: list[str] = []
+
+        class Transport:
+            async def send(self, **kwargs):
+                calls.append(kwargs['idempotency_key'])
+                return 'om_card'
+
+        box = outbound.Outbox('app', Transport(), outbound.Gateway('app'),
+                              protocol=outbound.OutboundProtocol.TELEGRAM)
+        try:
+            replayed = await asyncio.wait_for(
+                box.send('send', 'chat', {'text': 'card'}, None, 'card-key', 'post', retry_rejected=True), 5)
+            kept = await asyncio.wait_for(
+                box.send('send', 'chat', {'text': 'sent'}, None, 'sent-key', 'post', retry_rejected=True), 5)
+            assert replayed.success and replayed.external_ids == ('om_card',)
+            assert calls == ['card-key']
+            reopened = await db.get(rejected['id'])
+            assert reopened['idempotency_key'] == 'card-key' and reopened['state'] == 'sent'
+            assert reopened['created_at'] > old
+            assert kept.success and kept.external_ids == ('om_sent',)
+            assert (await db.get(sent['id']))['created_at'] == old
+        finally:
+            await box.stop()
+    run_db(check, monkeypatch)
+
+
 def test_total_deadline_releases_unsent_chat_head(monkeypatch, fixed_clock):
     from looper.agents.channels import outbound
     from looper.db import channel_outbox as db

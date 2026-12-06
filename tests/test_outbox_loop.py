@@ -82,6 +82,7 @@ class Database:
         row = self.rows[id]
         if row['state'] == 'failed' and row.get('error_class') == 'rejected':
             row.update(state='pending', next_attempt_at=datetime.now(timezone.utc), attempts=0,
+                       created_at=datetime.now(timezone.utc),
                        error_class=None, error=None, first_possible_at=None, claim_token=None, terminal_at=None)
         return dict(row)
 
