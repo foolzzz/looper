@@ -1,0 +1,593 @@
+"""Task-level advisor & advice_check profile lifecycle, Planner initialization tool, v1 APIs, and guards on PostgreSQL.
+
+Covers design sections 5.1-5.8, 6, 7, and 8.1:
+- Planner tool ``looper_task_advisor_init`` read/write, compatibility filtering, and user-precedence refusal.
+- Consult profile snapshotting on ``agent_spawns`` (advisor + advice_check) vs legacy NULL tasks.
+- Unset plan finalization under ``UNSET_POLICY`` (option B ``defaulted`` and option A ``off``) and explicit decline.
+- Contract rejection of ``advise`` while ``pending`` or ``off`` (zero ``agent_spawns`` rows).
+- Entry-point negative cases across tool, ``tasks.advisor_profile``, ``tasks.create``, ``tasks.agents``,
+  ``looper_task_update``, import, ``open_consult``/``_ask``/``_judge``, checkpoints, and ``start_over``.
+- Operator-only project default (``advisor_project_default.get/update``) and config export/import round-trip.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from looper import child_env
+from tests.db_support import DSN, run_db, v1_api
+from tests.fake_claude import fake_claude
+from tests.test_advice import _request
+
+pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+
+_STAND_IN = r'''
+import json, os, sys
+turn = json.loads(sys.stdin.readline())["message"]["content"]
+system = open(sys.argv[sys.argv.index("--system-prompt-file") + 1]).read()
+judge = "You check a request" in system
+model = sys.argv[sys.argv.index("--model") + 1]
+canonical = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "fable": "claude-fable-5-2",
+             "haiku": "claude-haiku-5-5"}.get(model, model)
+with open(os.environ["ADVISOR_TP_SEEN"], "a") as seen:
+    seen.write(json.dumps({"as": "judge" if judge else "advisor", "model": model, "argv": sys.argv[1:]}) + "\n")
+def emit(event):
+    print(json.dumps(event), flush=True)
+emit({"type": "system", "subtype": "init", "session_id": "s", "model": canonical, "tools": [], "mcp_servers": []})
+if judge:
+    text, cost = json.dumps({"standalone": True, "leaks": [], "answerable": 0.9, "missing": []}), 0.001
+else:
+    text = json.dumps({
+        "status": "answered",
+        "answers": [{"question_id": "q1", "conclusion": "Use a bounded cache.", "basis": ["repeat"], "confidence": "med"}],
+        "next_steps": [{"id": "s1", "action": "cache for 1s", "verify": "P99 < 50ms"}],
+    })
+    cost = 0.04
+usage = {"input_tokens": 20, "output_tokens": 8, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+emit({"type": "assistant", "session_id": "s", "message": {"id": "m", "role": "assistant", "model": canonical,
+      "content": [{"type": "text", "text": text}], "usage": usage}})
+emit({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": "s",
+      "stop_reason": "end_turn", "total_cost_usd": cost, "usage": usage, "modelUsage": {canonical: {"costUSD": cost}}})
+'''
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ADVISOR_TP_SEEN", str(tmp_path / "seen.jsonl"))
+    monkeypatch.setattr(child_env, "_allowed", child_env._allowed | {"ADVISOR_TP_SEEN"})
+
+
+def _seen(tmp_path: Path) -> list[dict[str, Any]]:
+    path = tmp_path / "seen.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+async def _seed(pool: Any) -> None:
+    from looper.agents.serve import seed_role_configs
+
+    await seed_role_configs(pool)
+
+
+async def _make_project(pool: Any, tmp_path: Path, *, name: str = "AdvProj", advisor: str | None = "on") -> dict[str, Any]:
+    from looper.db import projects as db_projects
+
+    execution = {"advisor": advisor} if advisor is not None else {}
+    return await db_projects.create_project(name=name, work_dir=str(tmp_path), execution=execution, pool=pool)
+
+
+async def _make_task(
+    pool: Any, tmp_path: Path, project_id: str, *, advisor_profile_id: str | None = None, legacy: bool = False,
+) -> str:
+    from looper.agents import projects as service
+    from looper.db import tasks as db_tasks
+
+    if legacy:
+        tid = "task-legacy-1"
+        await db_tasks.create_task(
+            task_id=tid, requirement="Legacy task", project_id=project_id, work_dir=str(tmp_path),
+            status="running", pool=pool,
+        )
+        return tid
+    data: dict[str, Any] = {"project_id": project_id, "requirement": "Run advisor task"}
+    if advisor_profile_id is not None:
+        data["advisor_profile_id"] = advisor_profile_id
+    created = await service.create_task_core(data)
+    return created["task_id"]
+
+
+def _planner_ops(task_id: str) -> tuple[Any, str]:
+    from looper.agents.ops.planner import PlannerOps
+
+    ops = PlannerOps(SimpleNamespace(worker_pool=None), url="http://127.0.0.1:0")
+    token = ops.issue(task_id)
+    ops.begin_turn(token)
+    return ops, f"Bearer {token}"
+
+
+def test_planner_init_sets_profile_snapshots_consult_and_user_wins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """8.1.1 & 8.1.2 & 5.5: Planner reads compatible list, writes ``planner``, consult snapshots and runs that
+    profile; user override switches state to ``user``, blocks Planner overwrite with ``forbidden``, and applies
+    only to the next consult (in-flight consult keeps its snapshot)."""
+    from looper.agents import advisor, advisor_profile
+    from looper.db import agent_spawns, llm_records, tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, advisor="on")
+        task_id = await _make_task(pool, tmp_path, proj["id"])
+        row = await db_tasks.get_task(task_id)
+        assert row["advisor_profile_state"] == "pending" and row["advisor_profile_id"] is None
+
+        ops, header = _planner_ops(task_id)
+        listed = [t["name"] for t in await ops.listing(header)]
+        assert "looper_task_advisor_init" in listed
+
+        # Read call returns compatible profiles, budgets, judge info, and suggested default.
+        read_res = await ops.call(header, "looper_task_advisor_init", {})
+        assert read_res["status"] == "ok", read_res
+        payload = read_res["result"]
+        names = {p["name"] for p in payload["profiles"]}
+        assert "claude-code/opus" in names and "claude-code/fable-5-2" in names
+        assert payload["empty_reason"] is None
+        assert payload["limits"]["consult_budget_usd"] == 1.0
+        assert payload["judge"]["name"] == "claude-code/sonnet-5-5"
+        assert payload["suggested"]["name"] == "claude-code/fable-5-2" and payload["suggested"]["source"] == "builtin"
+
+        # Write call initializes task to ``planner`` with claude-code/opus (distinct from built-in fable).
+        write_res = await ops.call(
+            header, "looper_task_advisor_init",
+            {"profile_id": "claude-code/opus", "reason": "opus fits the per-consult budget"},
+        )
+        assert write_res["status"] == "ok", write_res
+        assert write_res["result"]["state"] == "planner"
+        assert write_res["result"]["profile_id"] == "agent-claude-code-opus"
+        # Once initialized, tool is no longer listed.
+        assert "looper_task_advisor_init" not in [t["name"] for t in await ops.listing(header)]
+
+        # Open a consult: snapshots claude-code/opus on agent_spawns.profile_id.
+        await pool.execute("INSERT INTO task_steps (id, task_id, step_index, step_key, instruction) "
+                           "VALUES ('s1', $1, 0, 's1', 'Do work')", task_id)
+        planner_rec = await llm_records.start_record(agent_id=f"planner-{task_id}", task_id=task_id)
+        spawn1 = await advisor.open_consult(advisor.Brief(task_id, "s1", 1, advisor.Source.OPTIONAL, planner_rec),
+                                            budget_usd=1.0)
+        assert (await agent_spawns.get(spawn1))["profile_id"] == "agent-claude-code-opus"
+
+        # User changes task advisor profile to claude-code/sonnet-5-5 WHILE spawn1 is in progress.
+        async with v1_api(tmp_path, pool) as call:
+            status, body = await call("tasks.advisor_profile", {
+                "task_id": task_id, "profile_id": "claude-code/sonnet-5-5", "reason": "user prefers sonnet",
+            })
+        assert status == 200, body
+        assert body["result"]["agents"]["advisor"]["state"] == "user"
+        assert body["result"]["agents"]["advisor"]["profile"]["profile_id"] == "agent-claude-code-sonnet-5-5"
+
+        # Planner attempt to overwrite user choice is refused with forbidden and leaves row untouched.
+        refused = await ops.call(
+            header, "looper_task_advisor_init",
+            {"profile_id": "claude-code/fable-5-2", "reason": "try overwrite"},
+        )
+        assert refused["status"] == "error" and refused["error"]["code"] == "forbidden"
+        assert (await db_tasks.get_task(task_id))["advisor_profile_id"] == "agent-claude-code-sonnet-5-5"
+        assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "user"
+
+        # In-flight consult spawn1 STILL runs the snapshotted opus profile!
+        ended1 = await advisor.submit(spawn1, _request(), runtime_root=tmp_path / "rt",
+                                      claude_bin=fake_claude(tmp_path / "claude", _STAND_IN))
+        assert ended1.state.value == "answered"
+        runs1 = _seen(tmp_path)
+        assert runs1[0]["as"] == "judge" and runs1[0]["model"] == "claude-sonnet-5-5"
+        assert runs1[1]["as"] == "advisor" and runs1[1]["model"] == "opus"
+
+        # Next consult snapshots the user's sonnet profile!
+        spawn2 = await advisor.open_consult(advisor.Brief(task_id, "s1", 2, advisor.Source.OPTIONAL, planner_rec),
+                                            budget_usd=1.0)
+        assert (await agent_spawns.get(spawn2))["profile_id"] == "agent-claude-code-sonnet-5-5"
+        ended2 = await advisor.submit(spawn2, _request(), runtime_root=tmp_path / "rt",
+                                      claude_bin=fake_claude(tmp_path / "claude", _STAND_IN))
+        assert ended2.state.value == "answered"
+        runs2 = _seen(tmp_path)[2:]
+        assert runs2[1]["as"] == "advisor" and runs2[1]["model"] == "claude-sonnet-5-5"
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_incompatible_profiles_excluded_and_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """8.1.3: Profiles failing no_tools, gateway_translated, price_blocks_cap, runtime_excludes_role, or
+    project_allowed_profiles are omitted from read list and rejected on write without leaving ``pending``."""
+    from looper.db import projects as db_projects, tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, advisor="on")
+        task_id = await _make_task(pool, tmp_path, proj["id"])
+        rt_claude = await pool.fetchval("SELECT id FROM agent_runtimes WHERE type = 'claude-code' LIMIT 1")
+        rt_codex = await pool.fetchval("SELECT id FROM agent_runtimes WHERE type = 'codex' LIMIT 1")
+        if rt_codex is None:
+            rt_codex = "rt-codex-test"
+            await pool.execute(
+                "INSERT INTO agent_runtimes (id, name, type, capabilities) "
+                "VALUES ($1, 'codex-test', 'codex', ARRAY['run', 'resident_session'])", rt_codex
+            )
+        # 1) Create an API-key provider with an unpriced model (triggers price_blocks_cap) + stored API key.
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type) VALUES ('prov-unpriced', 'Unpriced', 'api_key', 'custom')"
+        )
+        await pool.execute("INSERT INTO llm_provider_secrets (provider_id, api_key) VALUES ('prov-unpriced', 'sk-test')")
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('prov-unpriced', 'anthropic-messages', 'https://api.example.test')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name) "
+            "VALUES ('model-unpriced', 'prov-unpriced', 'anthropic-messages', 'unpriced-model')"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('agent-unpriced', 'unpriced/adv', $1, 'model-unpriced')", rt_claude
+        )
+        # 2) Create a translated profile (claude-code + openai-chat protocol -> gateway_translated).
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('prov-unpriced', 'openai-chat', 'https://api.example.test/v1')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name, input_usd_per_mtok, output_usd_per_mtok, "
+            "cache_read_usd_per_mtok, cache_write_usd_per_mtok) "
+            "VALUES ('model-trans', 'prov-unpriced', 'openai-chat', 'trans-model', 1, 2, 0.1, 0.2)"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('agent-trans', 'trans/adv', $1, 'model-trans')", rt_claude
+        )
+        # 3) Create a profile whose runtime lacks NO_TOOLS (codex built-in runtime lacks no_tools).
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('prov-unpriced', 'openai-responses', 'https://api.example.test/resp')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name, input_usd_per_mtok, output_usd_per_mtok, "
+            "cache_read_usd_per_mtok, cache_write_usd_per_mtok) "
+            "VALUES ('model-codex', 'prov-unpriced', 'openai-responses', 'codex-model', 1, 2, 0.1, 0.2)"
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('agent-codex-notools', 'codex/notools', $1, 'model-codex')", rt_codex
+        )
+
+        ops, header = _planner_ops(task_id)
+        listed_ids = {p["profile_id"] for p in (await ops.call(header, "looper_task_advisor_init", {}))["result"]["profiles"]}
+        assert "agent-unpriced" not in listed_ids
+        assert "agent-trans" not in listed_ids
+        assert "agent-codex-notools" not in listed_ids
+
+        # Each incompatible profile is refused with typed reasons and task stays pending.
+        r1 = await ops.call(header, "looper_task_advisor_init", {"profile_id": "agent-unpriced", "reason": "try"})
+        assert r1["status"] == "error" and "price_blocks_cap" in r1["error"]["details"]["reasons"]
+
+        r2 = await ops.call(header, "looper_task_advisor_init", {"profile_id": "agent-trans", "reason": "try"})
+        assert r2["status"] == "error" and "gateway_translated" in r2["error"]["details"]["reasons"]
+
+        r3 = await ops.call(header, "looper_task_advisor_init", {"profile_id": "agent-codex-notools", "reason": "try"})
+        assert r3["status"] == "error" and "runtime_lacks_no_tools" in r3["error"]["details"]["reasons"]
+
+        # Project allow-list restriction: only claude-code/opus allowed -> fable-5-2 gets not_allowed.
+        await db_projects.set_allowed_profiles(proj["id"], ["agent-claude-code-opus"])
+        r4 = await ops.call(header, "looper_task_advisor_init", {"profile_id": "agent-claude-code-fable-5-2", "reason": "try"})
+        assert r4["status"] == "error" and r4["error"]["code"] == "forbidden"
+        assert "not_allowed" in r4["error"]["details"]["reasons"]
+
+        # Project allow-list containing only an incompatible profile -> empty compatible list with none_compatible.
+        await db_projects.set_allowed_profiles(proj["id"], ["agent-codex-notools"])
+        empty_read = await ops.call(header, "looper_task_advisor_init", {})
+        assert empty_read["status"] == "ok"
+        assert empty_read["result"]["profiles"] == [] and empty_read["result"]["empty_reason"] == "none_compatible"
+
+        # Task stayed pending with NULL profile_id throughout all refusals.
+        row = await db_tasks.get_task(task_id)
+        assert row["advisor_profile_state"] == "pending" and row["advisor_profile_id"] is None
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_unset_plan_finalization_both_policies_and_decline_and_advise_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """8.1.4 & 8.1.5:
+    - Saving a plan while ``pending`` finalizes via ``UNSET_POLICY`` (``defaulted`` currently, ``off`` under option A).
+    - Explicit ``profile_id: null`` decline moves to ``off``/``declined``, skips checkpoints, blocks ``advise``, and
+      writes a typed summary line without mislabeling skipped checkpoints.
+    - ``advise`` while ``pending`` (``advisor_profile_unset``) or ``off`` (``advisor_off``) is rejected with zero
+      ``agent_spawns`` rows.
+    """
+    from looper.agents import advisor, advisor_profile
+    from looper.agents.advisor_profile import AdvisorUnsetPolicy, finalize_unset_advisor_profile
+    from looper.agents.ops import OpError
+    from looper.agents.tiers.planner import PlannerAgent, PlanStep, TaskPlan
+    from looper.agents.tiers.planner_protocol import ProtocolError, parse_plan
+    from looper.db import tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, advisor="on")
+
+        # 1) advise rejected while pending (advisor_profile_unset) + open_consult refused + zero agent_spawns rows.
+        t_pend = await _make_task(pool, tmp_path, proj["id"])
+        agent = PlannerAgent(task_id=t_pend, runtime_root=tmp_path)
+        plan = TaskPlan("p1", "g1", "req", str(tmp_path), project_id=proj["id"])
+        agent._plan = plan
+        await agent._refresh_project(plan)
+        assert agent._advisor_profile_state == "pending" and agent._advisor_init_pending is True
+        checked = await agent._asking(plan, None, lambda text: parse_plan(text, advisor=True, advise=True))
+        advise_reply = f"```json\n{json.dumps({'advise': {'advice_request': _request()}})}\n```"
+        with pytest.raises(ProtocolError, match="advisor_profile_unset"):
+            checked(advise_reply)
+        with pytest.raises(OpError):
+            await advisor.open_consult(advisor.Brief(t_pend, None, 1, advisor.Source.OPTIONAL), budget_usd=1.0)
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", t_pend) == 0
+
+        # 2) Default policy (option B: DEFAULTED) transitions pending -> defaulted/not_chosen and runs default chain.
+        fin_b = await finalize_unset_advisor_profile(t_pend)
+        assert fin_b is not None and fin_b["state"] == "defaulted" and fin_b["code"] == "not_chosen"
+        row_b = await db_tasks.get_task(t_pend)
+        assert row_b["advisor_profile_state"] == "defaulted" and row_b["advisor_profile_id"] is None
+        snap_adv, _ = await advisor_profile.snapshot_profiles_for_consult(t_pend)
+        assert snap_adv == "agent-claude-code-fable-5-2"
+
+        # 3) Option A (UNSET_POLICY = OFF) transitions pending -> off/not_chosen (and incompatible when rejected);
+        #    checkpoints skip advisor, advise is rejected with advisor_off, and summary states off.
+        t_off = await _make_task(pool, tmp_path, proj["id"])
+        fin_a = await finalize_unset_advisor_profile(
+            t_off, last_rejected=("bad-prof", ("price_blocks_cap",)), policy=AdvisorUnsetPolicy.OFF,
+        )
+        assert fin_a is not None and fin_a["state"] == "off" and fin_a["code"] == "incompatible"
+        agent_off = PlannerAgent(task_id=t_off, runtime_root=tmp_path)
+        plan_off = TaskPlan("p2", "g2", "req", str(tmp_path), project_id=proj["id"],
+                            steps=[PlanStep("s-crit", 0, "Critical work", key="s1", difficulty="critical")])
+        agent_off._plan = plan_off
+        await agent_off._refresh_project(plan_off)
+        assert await agent_off._advice_offer(plan_off, plan_off.steps[0]) is None
+        await agent_off._checkpoints(plan_off)
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", t_off) == 0
+        checked_off = await agent_off._asking(plan_off, None, lambda text: parse_plan(text, advisor=True, advise=True))
+        with pytest.raises(ProtocolError, match="advisor_off"):
+            checked_off(advise_reply)
+        with pytest.raises(OpError):
+            await advisor.open_consult(advisor.Brief(t_off, None, 1, advisor.Source.OPTIONAL), budget_usd=1.0)
+        summary = await agent_off._advisor_summary()
+        assert "未启用顾问" in summary and "incompatible" in summary and "检查点请教未完成" not in summary
+
+        # User selecting a profile on an off task enables advisor again (state -> user).
+        async with v1_api(tmp_path, pool) as call:
+            st, body = await call("tasks.advisor_profile", {"task_id": t_off, "profile_id": "claude-code/opus"})
+        assert st == 200 and body["result"]["agents"]["advisor"]["state"] == "user"
+        assert await agent_off._advice_offer(plan_off, plan_off.steps[0]) is not None
+
+        # 4) Explicit decline (profile_id: null) via Planner tool moves pending -> off/declined.
+        t_dec = await _make_task(pool, tmp_path, proj["id"])
+        ops, header = _planner_ops(t_dec)
+        dec_res = await ops.call(header, "looper_task_advisor_init", {"profile_id": None, "reason": "no compatible profile"})
+        assert dec_res["status"] == "ok" and dec_res["result"]["state"] == "off"
+        row_dec = await db_tasks.get_task(t_dec)
+        assert (row_dec["advisor_profile_state"], row_dec["advisor_profile_code"]) == ("off", "declined")
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_legacy_null_task_and_project_default_and_advice_check_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """8.1.6 & section 6 & project default:
+    - Legacy NULL tasks keep built-in fable even when project default is set; agent_spawns.profile_id stays NULL.
+    - Project default is operator-only, appears in Planner ``suggested``, and is used by ``defaulted`` tasks.
+    - ``advice_check`` user override runs the overridden judge profile and snapshots ``judge_profile_id``.
+    """
+    from looper.agents import advisor, advisor_profile
+    from looper.db import agent_spawns, llm_records
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, advisor="on")
+        legacy_id = await _make_task(pool, tmp_path, proj["id"], legacy=True)
+        new_id = await _make_task(pool, tmp_path, proj["id"])
+
+        # Operator sets project default to claude-code/opus; API client is refused (403).
+        async with v1_api(tmp_path, pool) as call:
+            st_client, _ = await call("advisor_project_default.update",
+                                      {"project_id": proj["id"], "profile_id": "claude-code/opus"}, client=True)
+            assert st_client == 403
+            st_op, body_op = await call("advisor_project_default.update",
+                                        {"project_id": proj["id"], "profile_id": "claude-code/opus"})
+            assert st_op == 200 and body_op["result"]["advisor_default_profile_id"] == "agent-claude-code-opus"
+
+            # Planner init read sees project default as ``suggested``.
+            ops, header = _planner_ops(new_id)
+            read_res = await ops.call(header, "looper_task_advisor_init", {})
+            assert read_res["result"]["suggested"]["profile_id"] == "agent-claude-code-opus"
+            assert read_res["result"]["suggested"]["source"] == "project"
+
+            # Legacy NULL task ignores project default and keeps built-in fable + NULL agent_spawns.profile_id!
+            await pool.execute("INSERT INTO task_steps (id, task_id, step_index, step_key, instruction) "
+                               "VALUES ('s-leg', $1, 0, 's1', 'Work')", legacy_id)
+            planner_rec = await llm_records.start_record(agent_id=f"planner-{legacy_id}", task_id=legacy_id)
+            spawn_leg = await advisor.open_consult(advisor.Brief(legacy_id, "s-leg", 1, advisor.Source.OPTIONAL, planner_rec),
+                                                   budget_usd=1.0)
+            assert (await agent_spawns.get(spawn_leg))["profile_id"] is None
+            assert (await agent_spawns.get(spawn_leg))["judge_profile_id"] is None
+            ended = await advisor.submit(spawn_leg, _request(), runtime_root=tmp_path / "rt",
+                                         claude_bin=fake_claude(tmp_path / "claude", _STAND_IN))
+            assert ended.state.value == "answered"
+            seen = _seen(tmp_path)
+            assert seen[0]["as"] == "judge" and seen[0]["model"] == "claude-sonnet-5-5"
+            assert seen[1]["as"] == "advisor" and seen[1]["model"] == "claude-fable-5-2"
+
+            # User overrides advice_check on the new task (after finalizing defaulted -> uses project default opus).
+            await advisor_profile.finalize_unset_advisor_profile(new_id)
+            st_j, body_j = await call("tasks.advisor_profile", {
+                "task_id": new_id, "role": "advice_check", "profile_id": "claude-code/opus",
+            })
+            assert st_j == 200 and body_j["result"]["agents"]["advisor"]["advice_check"]["source"] == "user"
+        await pool.execute("INSERT INTO task_steps (id, task_id, step_index, step_key, instruction) "
+                           "VALUES ('s-new', $1, 0, 's1', 'Work')", new_id)
+        planner_rec2 = await llm_records.start_record(agent_id=f"planner-{new_id}", task_id=new_id)
+        spawn_new = await advisor.open_consult(advisor.Brief(new_id, "s-new", 1, advisor.Source.OPTIONAL, planner_rec2),
+                                               budget_usd=1.0)
+        sp_row = await agent_spawns.get(spawn_new)
+        assert sp_row["profile_id"] == "agent-claude-code-opus"
+        assert sp_row["judge_profile_id"] == "agent-claude-code-opus"
+        ended2 = await advisor.submit(spawn_new, _request(), runtime_root=tmp_path / "rt",
+                                      claude_bin=fake_claude(tmp_path / "claude", _STAND_IN))
+        assert ended2.state.value == "answered"
+        seen2 = _seen(tmp_path)[2:]
+        assert seen2[0]["as"] == "judge" and seen2[0]["model"] == "opus"
+        assert seen2[1]["as"] == "advisor" and seen2[1]["model"] == "opus"
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_entry_point_refusals_advisor_off_import_and_start_over(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """8.1.7, 8.1.8, 8.1.9, 8.1.10, 5.6:
+    - Advisor off: tool unlisted & forbidden, tasks.create with advisor_profile_id refused with zero rows,
+      tasks.advisor_profile refused, agents_view omits ``advisor``.
+    - tasks.agents & looper_task_update still reject ``profiles.advisor``.
+    - tasks.advisor_profile rejects ``source=planner`` and non-advisor roles.
+    - Import cannot fabricate ``planner`` unless exported state is ``planner`` and profile is compatible.
+    - ``start_over`` preserves ``user`` and ``NULL``, resets ``planner``/``off``/``defaulted`` to ``pending``.
+    """
+    from looper.agents import advisor_profile, config_transfer, projects as service
+    from looper.agents.advisor_profile import AdvisorProfileCaller, set_task_advisor_profile
+    from looper.agents.ops import OpError, check_arguments
+    from looper.agents.ops.tasks import TOOLS as TASK_TOOLS
+    from looper.db import tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj_off = await _make_project(pool, tmp_path, name="OffProj", advisor="off")
+        proj_on = await _make_project(pool, tmp_path, name="OnProj", advisor="on")
+
+        # 8.1.9: tasks.create with advisor_profile_id while project advisor is off -> 400 and zero rows created.
+        async with v1_api(tmp_path, pool) as call:
+            st, _ = await call("tasks.create", {
+                "project_id": proj_off["id"], "requirement": "Fail create",
+                "advisor_profile_id": "claude-code/opus",
+            })
+            assert st == 400
+            assert await pool.fetchval("SELECT count(*) FROM tasks WHERE project_id = $1", proj_off["id"]) == 0
+
+            # Normal create in off project -> NULL state, no advisor key in agents_view, tool unlisted & forbidden.
+            st_ok, created_off = await call("tasks.create", {"project_id": proj_off["id"], "requirement": "Off task"})
+            assert st_ok == 200
+            tid_off = created_off["result"]["task_id"]
+            assert (await db_tasks.get_task(tid_off))["advisor_profile_state"] is None
+            assert "advisor" not in await service.agents_view(await db_tasks.get_task(tid_off))
+
+            # Direct tasks.advisor_profile call when project advisor is off -> refused (400).
+            st_adv_off, _ = await call("tasks.advisor_profile", {"task_id": tid_off, "profile_id": "claude-code/opus"})
+            assert st_adv_off == 400
+            assert (await db_tasks.get_task(tid_off))["advisor_profile_state"] is None
+
+            ops_off, hdr_off = _planner_ops(tid_off)
+            assert "looper_task_advisor_init" not in [t["name"] for t in await ops_off.listing(hdr_off)]
+            assert (await ops_off.call(hdr_off, "looper_task_advisor_init", {}))["error"]["code"] == "forbidden"
+
+            # Create with user choice in on project -> state 'user', tool unlisted.
+            st_u, created_u = await call("tasks.create", {
+                "project_id": proj_on["id"], "requirement": "User task", "advisor_profile_id": "claude-code/opus",
+            })
+            assert st_u == 200
+            tid_u = created_u["result"]["task_id"]
+            assert (await db_tasks.get_task(tid_u))["advisor_profile_state"] == "user"
+            ops_u, hdr_u = _planner_ops(tid_u)
+            assert "looper_task_advisor_init" not in [t["name"] for t in await ops_u.listing(hdr_u)]
+
+            # 8.1.8: tasks.agents & looper_task_update reject profiles.advisor; tasks.advisor_profile rejects
+            # source="planner" and role="worker".
+            assert (await call("tasks.agents", {"task_id": tid_u, "profiles": {"advisor": "claude-code/opus"}}))[0] == 400
+            assert (await call("tasks.advisor_profile", {
+                "task_id": tid_u, "profile_id": "claude-code/opus", "source": "planner",
+            }))[0] == 400
+            assert (await call("tasks.advisor_profile", {
+                "task_id": tid_u, "role": "worker", "profile_id": "claude-code/opus",
+            }))[0] == 400
+
+        # Manager tool looper_task_update rejects profiles.advisor as well.
+        update_tool = next(t for t in TASK_TOOLS if t.name == "looper_task_update")
+        with pytest.raises(OpError):
+            check_arguments(update_tool.schema, {"task_id": tid_u, "profiles": {"advisor": "claude-code/opus"}})
+
+        # 8.1.10: Import cannot write planner unless exported_state == 'planner' AND profile is compatible.
+        tid_imp = await _make_task(pool, tmp_path, proj_on["id"])
+        with pytest.raises(OpError):
+            await set_task_advisor_profile(
+                tid_imp, caller=AdvisorProfileCaller.IMPORT, profile_id="claude-code/opus", exported_state="user_fake",
+            )
+        # Compatible planner export is preserved.
+        res_imp = await set_task_advisor_profile(
+            tid_imp, caller=AdvisorProfileCaller.IMPORT, profile_id="claude-code/opus", exported_state="planner",
+            reason="from export",
+        )
+        assert res_imp["state"] == "planner" and res_imp["profile_id"] == "agent-claude-code-opus"
+        # Incompatible profile with exported_state == 'planner' is refused.
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type) VALUES ('p-bad', 'Bad', 'api_key', 'custom')"
+        )
+        await pool.execute("INSERT INTO llm_provider_secrets (provider_id, api_key) VALUES ('p-bad', 'sk-x')")
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('p-bad', 'anthropic-messages', 'https://api.example.test')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name) "
+            "VALUES ('model-bad-imp', 'p-bad', 'anthropic-messages', 'bad-imp')"
+        )
+        rt_claude = await pool.fetchval("SELECT id FROM agent_runtimes WHERE type = 'claude-code' LIMIT 1")
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('agent-bad-imp', 'bad/imp', $1, 'model-bad-imp')", rt_claude
+        )
+        with pytest.raises(OpError):
+            await set_task_advisor_profile(
+                tid_imp, caller=AdvisorProfileCaller.IMPORT, profile_id="agent-bad-imp", exported_state="planner",
+            )
+
+        # 5.6 start_over: user & NULL stay; planner, off, defaulted reset to pending.
+        tid_legacy = await _make_task(pool, tmp_path, proj_on["id"], legacy=True)
+        tid_plan = await _make_task(pool, tmp_path, proj_on["id"])
+        tid_off_s = await _make_task(pool, tmp_path, proj_on["id"])
+        tid_def_s = await _make_task(pool, tmp_path, proj_on["id"])
+        ops_p, hdr_p = _planner_ops(tid_plan)
+        await ops_p.call(hdr_p, "looper_task_advisor_init", {"profile_id": "claude-code/opus", "reason": "ok"})
+        ops_o, hdr_o = _planner_ops(tid_off_s)
+        await ops_o.call(hdr_o, "looper_task_advisor_init", {"profile_id": None, "reason": "skip"})
+        await advisor_profile.finalize_unset_advisor_profile(tid_def_s)
+        for tid in (tid_u, tid_legacy, tid_plan, tid_off_s, tid_def_s):
+            await pool.execute("UPDATE tasks SET status = 'stopped' WHERE id = $1", tid)
+            assert await db_tasks.reset_task_for_restart(tid, keep_steps=False, expected_status="stopped", notify=False)
+        assert (await db_tasks.get_task(tid_u))["advisor_profile_state"] == "user"
+        assert (await db_tasks.get_task(tid_u))["advisor_profile_id"] == "agent-claude-code-opus"
+        assert (await db_tasks.get_task(tid_legacy))["advisor_profile_state"] is None
+        for tid in (tid_plan, tid_off_s, tid_def_s):
+            r = await db_tasks.get_task(tid)
+            assert (r["advisor_profile_state"], r["advisor_profile_id"], r["advisor_profile_code"]) == ("pending", None, None)
+
+        # Config transfer round-trip of project advisor_default_profile (omitted when NULL, exported when set).
+        async with pool.acquire() as conn:
+            chunks = [c async for c in config_transfer.export_chunks(conn, include_projects=True, include_secrets=False)]
+        exported = json.loads("".join(chunks))
+        on_entry = next(p for p in exported["projects"] if p["name"] == "OnProj")
+        assert "advisor_default_profile" not in on_entry["execution"]
+        await pool.execute("UPDATE projects SET advisor_default_profile_id = 'agent-claude-code-opus' WHERE id = $1",
+                           proj_on["id"])
+        async with pool.acquire() as conn:
+            chunks2 = [c async for c in config_transfer.export_chunks(conn, include_projects=True, include_secrets=False)]
+        exported2 = json.loads("".join(chunks2))
+        on_entry2 = next(p for p in exported2["projects"] if p["name"] == "OnProj")
+        assert on_entry2["execution"]["advisor_default_profile"] == "claude-code/opus"
+        await pool.execute("UPDATE projects SET advisor_default_profile_id = NULL WHERE id = $1", proj_on["id"])
+        async with pool.acquire() as conn:
+            await config_transfer.run_import(conn, exported2, apply=True)
+        restored = await pool.fetchval("SELECT advisor_default_profile_id FROM projects WHERE id = $1", proj_on["id"])
+        assert restored == "agent-claude-code-opus"
+
+    run_db(test, monkeypatch, setup=_seed)

@@ -355,6 +355,7 @@ def advisor_metrics(activity: list[Mapping[str, Any]], records: Iterable[Mapping
                                                                        r"advice", text)),
         "advisor_runs": sum(1 for r in records if str(r.get("agent_id") or "").startswith("advisor-")),
         "advice_check_runs": sum(1 for r in records if str(r.get("agent_id") or "").startswith("advice_check-")),
+        "advisor_inits": sum(1 for text in summaries if "Planner initialized advisor profile:" in text),
     }
 
 

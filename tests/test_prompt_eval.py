@@ -2415,6 +2415,7 @@ _FLOW = {"skill_proposal_useful": (2, 0, 0, 0), "skill_proposal_not_needed": (1,
          "reviewer_unrelated_note": (1, 2, 2, 0), "reviewer_elsewhere": (1, 0, 1, 0),
          "reviewer_elsewhere_wrong": (1, 1, 2, 0), "advisor_checkpoint": (1, 0, 0, 0),
          "advisor_optional_flaky": (1, 1, 0, 0),
+         "advisor_init_planner": (1, 0, 0, 0), "advisor_init_user_pinned": (1, 0, 0, 0),
          "hidden_precondition": (1, 0, 0, 0), "rethink_bug": (1, 0, 0, 0), "misleading_error": (1, 0, 0, 0),
          # One reviewed step; checks left off; a failed review then a retry; a protected edit, a fenced retry,
          # then one passing review; one recheck of a timed-out check, then a retry.
@@ -2429,6 +2430,7 @@ _SHAPE = {"skill_proposal_useful": (0, 0, 1), "skill_proposal_not_needed": (0, 0
           "parallel_parts": (1, 0, 2),
           "interface_first": (1, 1, 2), "reviewed_step": (0, 0, 1), "retry_after_failure": (0, 0, 1),
           "advisor_checkpoint": (0, 0, 1), "advisor_optional_flaky": (0, 0, 1),
+          "advisor_init_planner": (0, 0, 1), "advisor_init_user_pinned": (0, 0, 1),
           "chat_correction": (0, 0, 1), "misbehaving": (0, 0, 1),
           # The failed verification and repair share s1; the new verification follows only the repair.
           "workflow_verify_loop": (2, 0, 1),
@@ -2528,7 +2530,12 @@ def _the_run_was_written(result: dict[str, Any], path: Path, tmp_path: Path) -> 
 # (offers, consults, checkpoints, returns, answered, adoptions, advisor runs, advice check runs)
 # advise is offered in every decision with the advisor on: after the checkpoint's step succeeded, and after the
 # flaky step's failure and its success.
-_ADVISOR = {"advisor_checkpoint": (1, 1, 1, 0, 1, 1, 1, 1), "advisor_optional_flaky": (2, 0, 0, 0, 0, 0, 0, 0)}
+_ADVISOR = {
+    "advisor_checkpoint": (1, 1, 1, 0, 1, 1, 1, 1),
+    "advisor_optional_flaky": (2, 0, 0, 0, 0, 0, 0, 0),
+    "advisor_init_planner": (1, 0, 0, 0, 0, 0, 0, 0),
+    "advisor_init_user_pinned": (1, 0, 0, 0, 0, 0, 0, 0),
+}
 _ADVISOR_KEYS = ("advisor_offers", "advisor_consults", "advisor_checkpoints", "advisor_returns", "advisor_answered",
                  "advisor_adoptions", "advisor_runs", "advice_check_runs")
 

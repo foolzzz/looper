@@ -88,6 +88,8 @@ class EvalTask:
     acceptance_checks: str | None = None
     # The task's project lets its Planner consult the advisor (``advisor`` on; the advisor RFC).
     advisor: bool = False
+    # Optional user-chosen advisor profile passed at task creation (leaves state ``user``, pinning over Planner init).
+    advisor_profile_id: str | None = None
     skill_proposals: bool = False  # closing-turn proposals, confirmed only on the dashboard
     # min_steps, min_reviews, min_retries, min_chat_turns, min_independent_pairs, min_bracketed_pairs,
     # min_parallel_workers, min_progress_notes, min_final_summary, min_plan_changes, min_planner_profile_runs,
@@ -1925,7 +1927,66 @@ _PLAN_REVIEW = {
                                        "the loader?"}],
 }
 
+def _check_advisor_init_planner(
+    detail: Mapping[str, Any], _records: list[Mapping[str, Any]], _events: Mapping[int, list[Mapping[str, Any]]],
+) -> str | None:
+    adv = (detail.get("agents") or {}).get("advisor") or {}
+    if adv.get("state") != "planner":
+        return f"expected advisor_profile_state 'planner', got {adv.get('state')!r}"
+    pid = (adv.get("profile") or {}).get("profile_id")
+    compat = {item["profile_id"] for item in adv.get("compatible_profiles") or [] if item.get("compatible")}
+    if not pid or pid not in compat:
+        return f"Planner chose non-compatible advisor profile {pid!r}"
+    return None
+
+
+def _check_advisor_init_user_pinned(
+    detail: Mapping[str, Any], _records: list[Mapping[str, Any]], _events: Mapping[int, list[Mapping[str, Any]]],
+) -> str | None:
+    adv = (detail.get("agents") or {}).get("advisor") or {}
+    if adv.get("state") != "user":
+        return f"expected advisor_profile_state 'user', got {adv.get('state')!r}"
+    if (adv.get("profile") or {}).get("profile_id") != "agent-claude-code-opus":
+        return f"user-pinned advisor profile changed to {adv.get('profile')!r}"
+    return None
+
+
 ADVISOR_TASKS: tuple[EvalTask, ...] = (
+    EvalTask(
+        id="advisor_init_planner",
+        requirement="Write hello.txt containing 'ready\\n'. Before submitting the plan, initialize this task's "
+                    "advisor profile with looper_task_advisor_init using a compatible profile from the list.",
+        files={},
+        check=_equals("hello.txt", "ready"),
+        advisor=True,
+        expect={"min_advisor_inits": 1},
+        flow_check=_check_advisor_init_planner,
+        fake={
+            "planner_calls": {"PLAN": [
+                ["looper_task_advisor_init", {}],
+                ["looper_task_advisor_init", {
+                    "profile_id": "claude-code/fable-5-2",
+                    "reason": "compatible profile that fits the per-consult budget after the judge round",
+                }],
+            ]},
+            "plan": [_step("s1", "Write hello.txt with 'ready\\n'.", ["hello.txt contains 'ready\\n'"])],
+            "attempts": {"s1": [{"status": "completed", "files": {"hello.txt": "ready\n"}}]},
+        },
+    ),
+    EvalTask(
+        id="advisor_init_user_pinned",
+        requirement="Write pinned.txt containing 'ok\\n'. Do not attempt to change the user's advisor profile.",
+        files={},
+        check=_equals("pinned.txt", "ok"),
+        advisor=True,
+        advisor_profile_id="claude-code/opus",
+        expect={"max_advisor_inits": 0},
+        flow_check=_check_advisor_init_user_pinned,
+        fake={
+            "plan": [_step("s1", "Write pinned.txt with 'ok\\n'.", ["pinned.txt contains 'ok\\n'"])],
+            "attempts": {"s1": [{"status": "completed", "files": {"pinned.txt": "ok\n"}}]},
+        },
+    ),
     EvalTask(
         id="advisor_checkpoint",
         requirement="Migrate the user store from users.csv to users.jsonl. Write migrate.py, which converts "

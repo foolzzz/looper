@@ -894,7 +894,10 @@ def run_task(
                                for item in definition["roles"]]
         api.post("/api/v1/workflows/put", definition)
         workflow = {"workflow": definition["key"]}
-    created = api.post("/api/v1/tasks/create", {"requirement": task.requirement, "project": project, **workflow})["result"]
+    create_body = {"requirement": task.requirement, "project": project, **workflow}
+    if task.advisor_profile_id is not None:
+        create_body["advisor_profile_id"] = task.advisor_profile_id
+    created = api.post("/api/v1/tasks/create", create_body)["result"]
     task_id = created["task_id"]
     # Older harness doubles returned only task_id. That shape is enough unless a case below configures the project.
     project_id = created.get("project_id")
