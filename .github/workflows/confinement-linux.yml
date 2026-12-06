@@ -1,11 +1,13 @@
 name: Linux confinement
 
 # Proves the generated bubblewrap plan on a GitHub-hosted Linux runner.
-# ubuntu-latest is Ubuntu 26.04 (actions/runner-images). That image does not
-# install bubblewrap. Ubuntu keeps kernel.apparmor_restrict_unprivileged_userns=1
-# and allows a user namespace only for a binary with an AppArmor profile that
-# grants userns. This job installs the distribution bubblewrap (not setuid) and
-# loads that profile. It does not set the sysctl to 0.
+# ubuntu-latest is Ubuntu 26.04. A run on this repository showed bubblewrap
+# 0.11.1 already installed, mode 755 (not setuid), and
+# kernel.apparmor_restrict_unprivileged_userns=1. The image's
+# bwrap-userns-restrict profile lets `bwrap --ro-bind / / true` exit 0 and then
+# drops every capability from the program bwrap runs, which refuses the
+# generated-plan probe. This job disables that profile and loads one that
+# grants userns to /usr/bin/bwrap only. It does not set the sysctl to 0.
 on:
   pull_request:
     paths:
@@ -53,35 +55,28 @@ jobs:
           stat -c 'bwrap-mode %a %n' /usr/bin/bwrap
           echo "bwrap profiles before load:"
           find /etc/apparmor.d /usr/share/apparmor -iname '*bwrap*' -print 2>/dev/null || true
-          # One profile may attach to /usr/bin/bwrap. Prefer the profile Ubuntu
-          # ships (enabled on 26.04, extra-only on 24.04). Write the small
-          # unconfined userns profile only when the image has neither.
+          # bwrap-userns-restrict also attaches to /usr/bin/bwrap. Unload it
+          # before loading the userns-only profile, or AppArmor rejects both.
           if [[ -f /etc/apparmor.d/bwrap-userns-restrict ]]; then
-            profile=/etc/apparmor.d/bwrap-userns-restrict
-          elif [[ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]]; then
-            sudo install -m 0644 \
-              /usr/share/apparmor/extra-profiles/bwrap-userns-restrict \
-              /etc/apparmor.d/bwrap-userns-restrict
-            profile=/etc/apparmor.d/bwrap-userns-restrict
-          else
-            sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
-          abi <abi/4.0>,
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+            sudo mkdir -p /etc/apparmor.d/disable
+            sudo ln -sfn /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/bwrap-userns-restrict
+          fi
+          abi_line='abi <abi/4.0>,'
+          if [[ -f /etc/apparmor.d/bwrap-userns-restrict ]]; then
+            found=$(grep -m1 '^abi ' /etc/apparmor.d/bwrap-userns-restrict || true)
+            if [[ -n "${found}" ]]; then abi_line="${found}"; fi
+          fi
+          sudo tee /etc/apparmor.d/bwrap >/dev/null <<EOF
+          ${abi_line}
           include <tunables/global>
 
           profile bwrap /usr/bin/bwrap flags=(unconfined) {
             userns,
           }
           EOF
-            profile=/etc/apparmor.d/bwrap
-          fi
-          if [[ -e /etc/apparmor.d/disable/bwrap-userns-restrict ]]; then
-            sudo rm /etc/apparmor.d/disable/bwrap-userns-restrict
-          fi
-          if [[ -e /etc/apparmor.d/disable/bwrap ]]; then
-            sudo rm /etc/apparmor.d/disable/bwrap
-          fi
-          echo "loading ${profile}"
-          sudo apparmor_parser -r "${profile}"
+          echo "loading /etc/apparmor.d/bwrap"
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
           echo "sysctl-after=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo missing)"
 
       - name: Positive control
@@ -97,6 +92,32 @@ jobs:
           uv run --extra test python -m pytest -q -rs \
             --junitxml=confinement-junit.xml -o junit_family=xunit1 \
             tests/test_process_confinement.py || rc=$?
+          if [[ "${rc}" -ne 0 ]]; then
+            uv run --extra test python - <<'PY' || true
+          import subprocess, sys, tempfile
+          from pathlib import Path
+          from looper.agents import process_confinement as pc
+          root = Path(tempfile.mkdtemp(prefix="bwrap-diag-"))
+          home, runtime, work = root / "home", root / "runtime", root / "work"
+          ops = runtime / "ops"
+          for path in (home, work, ops):
+              path.mkdir(parents=True)
+          prompt = work / "prompt.txt"
+          prompt.write_text("do the task\n", encoding="utf-8")
+          (ops / "operator-token").write_text("secret\n", encoding="utf-8")
+          request = pc.ConfinementRequest(
+              mode=pc.ConfinementMode.ENFORCED, runtime_root=runtime, work_dir=work, home=home,
+              database_url="postgresql://postgres@127.0.0.1:59991/app", ops_path=ops,
+              prompt_file=prompt, role="worker", auth="claude-api-key")
+          plan = pc.plan_for(request)
+          print("diag applied", plan.applied, "launcher", plan.launcher)
+          report = Path(tempfile.mkdtemp(prefix="bwrap-report-")) / "report.json"
+          command = pc._probe_command(plan, str(prompt), str(ops / "operator-token"), str(report))
+          done = subprocess.run(command, capture_output=True, timeout=20)
+          print("diag-exit", done.returncode)
+          sys.stdout.buffer.write(b"diag-stderr:\n" + done.stderr)
+          PY
+          fi
           python - <<'PY'
           import sys
           import xml.etree.ElementTree as ET
