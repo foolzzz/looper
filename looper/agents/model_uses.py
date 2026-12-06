@@ -36,6 +36,7 @@ class Group(str, Enum):
     CONVERSATION = "conversation"
     TASK_EXECUTION = "task_execution"
     MESSAGE_PROCESSING = "message_processing"
+    PLATFORM_FEATURE = "platform_feature"
     REVIEW_ADVICE = "review_advice"
     MEMORY = "memory"
 
@@ -167,10 +168,11 @@ REGISTRY: tuple[ModelUse, ...] = (
          "Checks what an extraction found, with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
          side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
-    _use("advisor", AgentType.ADVISOR, Group.REVIEW_ADVICE,
-         "Advises another run, with no tools.", Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED),
-    _use("advice_check", AgentType.ADVICE_CHECK, Group.REVIEW_ADVICE,
-         "Checks advice another run would follow, with no tools.",
+    _use("advisor", AgentType.ADVISOR, Group.PLATFORM_FEATURE,
+         "Platform feature configured per task (Planner-initialized, user-overridable); this row is the global default.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED),
+    _use("advice_check", AgentType.ADVICE_CHECK, Group.PLATFORM_FEATURE,
+         "Platform feature check for advisor requests (user-overridable per task, not Planner-initialized); this row is the global default.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED),
     _use("outbound_check", AgentType.OUTBOUND_CHECK, Group.REVIEW_ADVICE,
          "Checks an outbound action before it is sent.",
@@ -241,6 +243,11 @@ def _matches(role: AgentType, row: StoredOverride) -> bool:
     # A schedule stores a profile for planner, worker and reviewer and copies it onto the task. Resolution
     # applies that layer only for the processor, so the count is not ``profile_override_layers``.
     if row.layer is Layer.SCHEDULE:
+        return row.role == role.value
+    # Platform-feature task and project defaults live on tasks/projects without adding them to legacy ``_chain``.
+    if role is AgentType.ADVISOR and row.layer in (Layer.TASK, Layer.ROLE_PROJECT):
+        return row.role == role.value
+    if role is AgentType.ADVICE_CHECK and row.layer is Layer.TASK:
         return row.role == role.value
     if row.layer not in profile_override_layers(role):
         return False
@@ -710,6 +717,15 @@ async def _stored_overrides() -> tuple[StoredOverride, ...]:
     for record in await pool.fetch(
             "SELECT agent_id FROM agent_sessions WHERE selected_profile_id IS NOT NULL"):
         rows.append(StoredOverride(Layer.SESSION, AgentType.MANAGER.value, record["agent_id"]))
+    for record in await pool.fetch(
+            "SELECT id FROM tasks WHERE advisor_profile_state IN ('planner', 'user') AND advisor_profile_id IS NOT NULL"):
+        rows.append(StoredOverride(Layer.TASK, AgentType.ADVISOR.value, record["id"]))
+    for record in await pool.fetch(
+            "SELECT id FROM tasks WHERE advice_check_profile_id IS NOT NULL"):
+        rows.append(StoredOverride(Layer.TASK, AgentType.ADVICE_CHECK.value, record["id"]))
+    for record in await pool.fetch(
+            "SELECT id FROM projects WHERE advisor_default_profile_id IS NOT NULL"):
+        rows.append(StoredOverride(Layer.ROLE_PROJECT, AgentType.ADVISOR.value, record["id"]))
     return tuple(rows)
 
 

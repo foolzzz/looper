@@ -1027,6 +1027,8 @@ class PlannerAgent:
         self._last_record_id: int | None = None
         self._checkpointed: set[str] = set()  # the steps whose checkpoint consult this Planner started
         self._consults: dict[int, _Consult] = {}  # the consults of the advisor going now, by agent_spawns id
+        self._advisor_profile_state: str | None = None
+        self._advisor_init_pending: bool = False
         # The Planner's own platform tools (``ops.planner.PlannerOps``), and the token they know it by while it runs;
         # without them it has none.
         self._ops = ops
@@ -1365,14 +1367,20 @@ class PlannerAgent:
         if problem:
             await self._fail_plan(plan, reason=f"Planning failed: {problem}")
             return
-        spend = await self._advice_offer(plan, None)
+        await self._refresh_advisor_state()
+        spend = await self._advice_offer(plan, None, allow_pending=True)
         offer: list[str] = []
+        if self._advisor_init_pending:
+            offer.append(
+                "Before you submit your plan (or ask the advisor), call looper_task_advisor_init with {} to inspect "
+                "compatible advisor profiles, then call it again with profile_id and reason."
+            )
         if spend is not None:
             from .planner_advice import offer_lines
 
-            offer = [*offer_lines(spend, [], plan=True), "",
-                     "Local material for a request (it stays here; restate it, do not copy it):",
-                     self._plan_material(plan)]
+            offer += [*offer_lines(spend, [], plan=True), "",
+                      "Local material for a request (it stays here; restate it, do not copy it):",
+                      self._plan_material(plan)]
         try:
             reply = await self._ask(TurnKind.PLAN, self._plan_message(plan, [*await self._template_lines(plan), *offer]),
                                     await self._asking(plan, None, self._plan_parser(advise=spend is not None)))
@@ -1451,6 +1459,19 @@ class PlannerAgent:
     async def _planned(self, plan: TaskPlan, reply: Any, changes: Any, envelope: MessageEnvelope) -> None:
         """Start executing the plan of a PLAN reply."""
         assert self._bus is not None
+        if self._execution.advisor_on:
+            from ..advisor_profile import finalize_unset_advisor_profile
+
+            last_rejected = self._ops.last_advisor_rejected(self._task_id) if self._ops is not None else None
+            finalized = await finalize_unset_advisor_profile(self._task_id, last_rejected=last_rejected)
+            if finalized is not None:
+                await self._activity(
+                    "phase",
+                    f"Advisor profile not initialized by Planner: state={finalized['state']} "
+                    f"({finalized['code']}): {finalized['reason']}"[:500],
+                    category=db_activity.ActivityCategory.PROGRESS,
+                )
+            await self._refresh_advisor_state()
         steps = self._add_steps(plan, reply.steps)
         plan.status = "executing"
         await self._save(plan, *steps, plan_row=True)
@@ -1596,9 +1617,32 @@ class PlannerAgent:
     # plan, before there is one), and its outcome comes back as an ``advice`` event (``_consult_event``), whose
     # turn sends a request back, answers the advisor's questions, or decides with the answer or without it.
 
+    async def _refresh_advisor_state(self) -> str | None:
+        """Read the task's current ``advisor_profile_state`` when project advisor is on; None when off."""
+        if not self._execution.advisor_on:
+            self._advisor_profile_state = None
+            self._advisor_init_pending = False
+            return None
+        from ..advisor_profile import AdvisorProfileState
+
+        try:
+            task = await db_tasks.get_task(self._task_id)
+        except Exception:
+            logger.warning("planner %s cannot read its task's advisor profile state", self.agent_id, exc_info=True)
+            return self._advisor_profile_state
+        state = task.get("advisor_profile_state") if task is not None else None
+        self._advisor_profile_state = state
+        self._advisor_init_pending = state == AdvisorProfileState.PENDING.value
+        return state
+
     async def _checkpoints(self, plan: TaskPlan) -> None:
         """Before the first Worker of each ready critical work step starts, its plan is reviewed by the advisor."""
         from ...db import agent_spawns
+        from ..advisor_profile import allows_advice
+
+        await self._refresh_advisor_state()
+        if not allows_advice(self._advisor_profile_state):
+            return
 
         for step in plan.ready_steps(isolate_steps=self._execution.isolate_steps):
             if (step.difficulty != "critical" or step.gate is not None or step.wait is not None or step.reviews
@@ -1642,13 +1686,18 @@ class PlannerAgent:
                         reviewer=step.reviewer_id or "", review_outcome=str(result.get("verify_passed", "")),
                         instruction=digest("\n".join([step.instruction, *step.acceptance_criteria])))
 
-    async def _advice_offer(self, plan: TaskPlan, step: PlanStep | None) -> Any:
+    async def _advice_offer(self, plan: TaskPlan, step: PlanStep | None, *, allow_pending: bool = False) -> Any:
         """What a consult about ``step`` (None: the plan) may spend, when the Planner may ask for one now; None when
-        advise is not offered: the advisor off, a consult going about it, its last one failed with nothing new
-        known since (the RFC, section 12.2), or a limit the project set reached."""
+        advise is not offered: the advisor off, the task's advisor profile disabled (or pending outside [PLAN]),
+        a consult going about it, its last one failed with nothing new known since (the RFC, section 12.2), or a
+        limit the project set reached."""
         from ...db import agent_spawns
+        from ..advisor_profile import AdvisorProfileState, allows_advice
 
         if not self._execution.advisor_on:
+            return None
+        state = await self._refresh_advisor_state()
+        if not allows_advice(state) and not (allow_pending and state == AdvisorProfileState.PENDING.value):
             return None
         scope = step.step_id if step else None
         if any(c.step_id == scope for c in self._consults.values()):
@@ -1672,11 +1721,23 @@ class PlannerAgent:
                  if await agent_spawns.asked(self._task_id, scope, kind=kind, evidence=evidence)}
 
         def checked(text: str) -> Any:
+            from ..advisor_profile import AdvisorProfileState
+
             reply = parse(text)
             request = getattr(reply, "advice_request", None)
-            if isinstance(request, Mapping) and request.get("kind") in asked:
-                raise ProtocolError(f"you asked the advisor a {request['kind']} about this already, and nothing new "
-                                    "is known since: decide without it, or ask once something new is known")
+            if isinstance(request, Mapping):
+                if self._advisor_profile_state == AdvisorProfileState.PENDING.value:
+                    raise ProtocolError(
+                        "advisor_profile_unset: call looper_task_advisor_init to choose a compatible advisor "
+                        "profile before asking the advisor"
+                    )
+                if self._advisor_profile_state == AdvisorProfileState.OFF.value:
+                    raise ProtocolError(
+                        "advisor_off: the advisor is disabled for this task; plan or decide without advise"
+                    )
+                if request.get("kind") in asked:
+                    raise ProtocolError(f"you asked the advisor a {request['kind']} about this already, and nothing new "
+                                        "is known since: decide without it, or ask once something new is known")
             return reply
 
         return checked
@@ -5186,6 +5247,7 @@ class PlannerAgent:
         async with skill_proposal_sources.plan_message(self, kind, message) as message:
             reply = await run(message)
             await self._read_roles()  # a role the turn defined counts for its reply
+            await self._refresh_advisor_state()
             try:
                 parsed = parse(reply)
                 await self._apply_lesson_references(parsed)
@@ -5198,6 +5260,7 @@ class PlannerAgent:
                     f"Answer the same request again. End with exactly one ```json block in the {kind.value} shape."
                 )
                 await self._read_roles()
+                await self._refresh_advisor_state()
                 try:
                     parsed = parse(reply)
                     await self._apply_lesson_references(parsed)
@@ -6383,7 +6446,8 @@ class PlannerAgent:
                                     advisor=self._execution.advisor_on, acceptance_checks=self._execution.acceptance_checks)
             + ("\n" + self._ops.guide_for(roles=self._execution.roles_on, room=self._room is not None,
                                          vault=planner_guide(self._vault) if self._vault else "",
-                                         subagents=self._execution.subagents_on)
+                                         subagents=self._execution.subagents_on,
+                                         advisor_init=self._advisor_init_pending)
                if self._ops else ""),
             knowledge=knowledge,
         )
@@ -6829,17 +6893,25 @@ class PlannerAgent:
 
     async def _advisor_summary(self) -> str:
         """The task's consults of the advisor, as a line for its summary (``advisor_advice.summary_line``); empty
-        without the advisor or a consult."""
+        without the advisor or a consult. When the task's advisor state is ``off``, returns a typed line stating
+        why without mislabeling skipped checkpoints as failed."""
         if not self._execution.advisor_on:
             return ""
         from ...db import advisor_advice
+        from ..advisor_profile import AdvisorProfileState, off_summary_line
 
+        lines: list[str] = []
         try:
+            task = await db_tasks.get_task(self._task_id)
+            if task is not None and task.get("advisor_profile_state") == AdvisorProfileState.OFF.value:
+                lines.append(off_summary_line(task.get("advisor_profile_code"), task.get("advisor_profile_reason")))
             line = await advisor_advice.summary_line(self._task_id)
+            if line:
+                lines.append(line)
         except Exception:
             logger.warning("task %s: cannot read its consults for its summary", self._task_id, exc_info=True)
             return ""
-        return f"\n\n{advisor_advice.SUMMARY_HEADING}\n{line}" if line else ""
+        return f"\n\n{advisor_advice.SUMMARY_HEADING}\n" + "\n".join(lines) if lines else ""
 
     async def _cap_reached(self) -> float | None:
         """The task's cap once spent, or None when under it or its cost cannot be read."""
@@ -7129,6 +7201,7 @@ class PlannerAgent:
         self._skill_proposals = project.get("skill_proposals") == "on"
         self._workflow = project.get("task_workflow")
         self._execution = ProjectExecution.from_row(project).overlaid(self._workflow)
+        await self._refresh_advisor_state()
         self._template = project.get("task_template")
         self._scheduled = project.get("task_schedule_id") is not None
         self._schedule_id = project.get("task_schedule_id")
@@ -7150,6 +7223,7 @@ class PlannerAgent:
         if project is not None:
             self._workflow = project.get("task_workflow")
             self._execution = ProjectExecution.from_row(project).overlaid(self._workflow)
+        await self._refresh_advisor_state()
         return self._execution
 
     # --- The task's spend cap ---

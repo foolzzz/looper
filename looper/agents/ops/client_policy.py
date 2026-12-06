@@ -158,6 +158,7 @@ _LATER_PLAIN = {
     # a task's requirement, configuration, roles and the rest beyond own-task input and control
     "task_update": "a task's requirement, title, directory or profiles",
     "tasks.requirement_update": "a task's requirement", "tasks.configure": "a task's configuration",
+    "tasks.advisor_profile": "a task's advisor profile",
     "tasks.role_update": "a task's role", "tasks.move": "a task's project", "tasks.continue": "a task's continuation",
     "tasks.delete": "a task", "waits.resume": "a task's wait", "waits.cancel": "a task's wait",
     # schedules other than the Planner session reset

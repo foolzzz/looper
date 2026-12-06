@@ -357,6 +357,9 @@ _PROFILE_SELECTIONS = (
     "SELECT planner_profile_id FROM manager_task_templates", "SELECT worker_profile_id FROM manager_task_templates",
     "SELECT reviewer_profile_id FROM manager_task_templates",
     "SELECT profile_id FROM project_allowed_profiles",
+    "SELECT advisor_profile_id FROM tasks",
+    "SELECT advice_check_profile_id FROM tasks",
+    "SELECT advisor_default_profile_id FROM projects",
 )
 # Workflow presets name profiles in ``profiles`` (role -> profile) and in each custom role's ``profile_id``.
 _WORKFLOW_SELECTIONS = (
@@ -464,9 +467,18 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
         "array_position(ARRAY['manager', 'planner', 'worker', 'reviewer'], l.role)", profile_id,
     )
     tasks = await pool.fetch(
-        "SELECT o.profile_id, count(DISTINCT o.task_id) AS n FROM task_profile_overrides o "
-        "JOIN tasks k ON k.id = o.task_id WHERE ($1::text IS NULL OR o.profile_id = $1) "
-        "AND ($2::text IS NULL OR k.manager_id = $2) GROUP BY o.profile_id", profile_id, manager_id,
+        "SELECT profile_id, count(DISTINCT task_id) AS n FROM ("
+        "  SELECT o.profile_id, o.task_id FROM task_profile_overrides o JOIN tasks k ON k.id = o.task_id "
+        "   WHERE ($1::text IS NULL OR o.profile_id = $1) AND ($2::text IS NULL OR k.manager_id = $2) "
+        "  UNION "
+        "  SELECT k.advisor_profile_id AS profile_id, k.id AS task_id FROM tasks k "
+        "   WHERE k.advisor_profile_id IS NOT NULL "
+        "     AND ($1::text IS NULL OR k.advisor_profile_id = $1) AND ($2::text IS NULL OR k.manager_id = $2) "
+        "  UNION "
+        "  SELECT k.advice_check_profile_id AS profile_id, k.id AS task_id FROM tasks k "
+        "   WHERE k.advice_check_profile_id IS NOT NULL "
+        "     AND ($1::text IS NULL OR k.advice_check_profile_id = $1) AND ($2::text IS NULL OR k.manager_id = $2)"
+        ") refs GROUP BY profile_id", profile_id, manager_id,
     )
     allowed = await pool.fetch(
         "SELECT l.profile_id, p.name FROM project_allowed_profiles l JOIN projects p ON p.id = l.project_id "

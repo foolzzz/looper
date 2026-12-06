@@ -133,7 +133,8 @@ def _row(record: asyncpg.Record | None) -> dict[str, Any] | None:
 async def create(*, kind: str, task_id: str, step_id: str | None, parent_record_id: int | None,
                  brief: Mapping[str, Any], inputs: Mapping[str, Any], budget_usd: float,
                  state: SpawnState = SpawnState.DRAFTING, idempotency_key: str | None = None,
-                 spawner: str | None = None, profile_id: str | None = None, delivery: str | None = None,
+                 spawner: str | None = None, profile_id: str | None = None, judge_profile_id: str | None = None,
+                 delivery: str | None = None,
                  parent_spend_known: bool | None = None, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
     """A new row for a run ``parent_record_id`` starts in task ``task_id``, in ``state`` (an unfinished one)."""
     if kind not in KINDS:
@@ -149,11 +150,12 @@ async def create(*, kind: str, task_id: str, step_id: str | None, parent_record_
     pool = pool or get_pool()
     row = await pool.fetchrow(
         """INSERT INTO agent_spawns (kind, task_id, step_id, parent_record_id, brief, inputs, budget_usd, state,
-                                     rounds, idempotency_key, spawner, profile_id, delivery, parent_spend_known)
-           VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *""",
+                                     rounds, idempotency_key, spawner, profile_id, judge_profile_id, delivery,
+                                     parent_spend_known)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *""",
         kind, task_id, step_id, parent_record_id, json.dumps(dict(brief)), json.dumps(dict(inputs)), budget_usd,
-        state.value, 1 if state is SpawnState.ASKING else 0, idempotency_key, spawner, profile_id, delivery,
-        parent_spend_known)
+        state.value, 1 if state is SpawnState.ASKING else 0, idempotency_key, spawner, profile_id, judge_profile_id,
+        delivery, parent_spend_known)
     return _row(row)  # type: ignore[return-value]
 
 

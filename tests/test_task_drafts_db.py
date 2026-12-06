@@ -362,7 +362,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # The escalation ladder's project settings: operator-only, no Manager tool.
         "ladder_settings.get", "ladder_settings.update",
         # Host-level heavy-work admission: operator-only, no Manager tool.
-        "host_admission.get", "host_admission.update", "host_admission.release"}
+        "host_admission.get", "host_admission.update", "host_admission.release",
+        # Task-level advisor/advice_check profile and operator-only project default.
+        "tasks.advisor_profile", "advisor_project_default.get", "advisor_project_default.update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

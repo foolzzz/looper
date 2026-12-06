@@ -118,6 +118,7 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     "looper_gates": _gates,
     # A task's Planner's
     "looper_task_profiles": INSIDE, "looper_task_roles": INSIDE, "looper_task_profile_set": INSIDE,
+    "looper_task_advisor_init": INSIDE,
     "looper_task_role_set": INSIDE,
     "looper_task_concurrency": ORIGIN,  # a fixed notice goes to the chat the task came from
     # A step's run's room, inside its task

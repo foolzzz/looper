@@ -660,7 +660,10 @@ async def export_chunks(
                        if project.get("ladder_strong_profile") else {})
                     | ({"ladder_repeat": project["ladder_repeat"]}
                        if project.get("ladder_repeat") is not None else {})
-                    if project.get("ladder") == "on" else {}),
+                    if project.get("ladder") == "on" else {}) | (
+                    {"advisor_default_profile": profile_names.get(project["advisor_default_profile_id"],
+                                                                  project["advisor_default_profile_id"])}
+                    if project.get("advisor_default_profile_id") else {}),
                 **({"skill_proposals": project["skill_proposals"]} if project.get("skill_proposals") else {}),
                 "layers": [layer_entry(r, include_secrets=include_secrets) for r in layers if r["project_id"] == project["id"]],
                 "knowledge": [document_entry(r) for r in documents[project["id"]]],
@@ -2243,6 +2246,19 @@ class _Importer:
                         execution_raw["ladder_strong_profile"])
                 if "ladder_repeat" in execution_raw:
                     ladder_settings["ladder_repeat"] = ladder_repeat(execution_raw["ladder_repeat"])
+                advisor_default_set = "advisor_default_profile" in execution_raw
+                advisor_default_id: str | None = None
+                if advisor_default_set:
+                    raw_default = execution_raw.get("advisor_default_profile")
+                    if raw_default is None or raw_default == "":
+                        advisor_default_id = None
+                    elif not isinstance(raw_default, str):
+                        raise ValueError("advisor_default_profile must be an Agent Profile's name or null")
+                    else:
+                        found = self.profiles.get(raw_default)
+                        if found is None:
+                            raise ValueError(f"advisor_default_profile names no Agent Profile: {raw_default!r}")
+                        advisor_default_id, _ = found
             except ValueError as exc:
                 raise _Skip(str(exc)) from None
             if name.lower() in self.seen_projects:
@@ -2265,6 +2281,8 @@ class _Importer:
             values["memory_closeout"] = closeout
         # Join before the outcome check so an import whose only change is a ladder setting is not seen as a no-op.
         values.update(ladder_settings)
+        if advisor_default_set:
+            values["advisor_default_profile_id"] = advisor_default_id
         if row is None:
             try:
                 values["work_dir"] = project_work_dir(entry.get("work_dir", ""))
@@ -2299,6 +2317,10 @@ class _Importer:
                                     for index, column in enumerate(ladder_settings, start=2))
             await self.conn.execute(
                 f"UPDATE projects SET {assignments} WHERE id = $1", project_id, *ladder_settings.values())
+        if self.apply and action in (Action.ADDED, Action.CHANGED) and advisor_default_set:
+            await self.conn.execute(
+                "UPDATE projects SET advisor_default_profile_id = $2 WHERE id = $1",
+                project_id, advisor_default_id)
         self.project_ids[name.lower()] = project_id
         self.project_values[project_id] = {**(row or {}), "id": project_id, "name": name, **values}
         from .project_execution import ProjectExecution

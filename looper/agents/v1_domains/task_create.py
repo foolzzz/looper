@@ -68,6 +68,7 @@ REQUEST = {**_object({
     "work_dir": _STR, "config": {"type": "object"}, "goal_id": _STR, "workflow": _STR,
     "profile_overrides": _object({role: _STR
                                   for role in projects.TASK_PROFILE_ROLES}, [], closed=True),
+    "advisor_profile_id": {"type": ["string", "null"], "minLength": 1},
     "workspace_mode": WORKSPACE_MODE, "base": {"type": "string", "maxLength": projects.BASE_MAX_CHARS}},
     ["requirement"], closed=True), "oneOf": [{"required": ["project_id"]}, {"required": ["project"]}]}
 RESULTS = {}
@@ -121,6 +122,10 @@ async def _impact(arguments):
     if not new_project and not workflow:
         return None
     await answered(projects._profile_overrides(arguments.get("profile_overrides")))
+    if arguments.get("advisor_profile_id"):
+        from ..advisor_profile import prepare_task_advisor_on_create
+
+        await prepare_task_advisor_on_create(execution.view(), arguments.get("advisor_profile_id"))
     default_dir = fields.get("work_dir", "")
     root = projects.projects_root()
     if not default_dir and root and not (arguments.get("work_dir") or "").strip():
