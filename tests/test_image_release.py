@@ -235,9 +235,16 @@ def test_ubuntu_latest_is_not_the_mutable_tag() -> None:
 def test_locked_wheel_baseline_matches_the_published_asset() -> None:
     baseline = _baseline()
     assert baseline.first_image_version == (2, 15, 64)
-    assert baseline.wheel_version == (2, 15, 62)
-    assert baseline.sha256 == "19f833aa7b73687c2d0ac317cc7be3db069f85043e2575f7fc1bf09473c64d90"
-    assert baseline.url.endswith("/v2.15.62/looper-2.15.62-py3-none-any.whl")
+    assert baseline.wheel_version == (2, 15, 63)
+    assert baseline.sha256 == "298f05eb4557ace19ead5b8eb3a9e45986d24e185356548149e419ecea0e7be1"
+    assert baseline.url.endswith("/v2.15.63/looper-2.15.63-py3-none-any.whl")
+    chosen = _select(
+        "2.15.64",
+        _state(releases=[((2, 15, 62), False, False), ((2, 15, 63), False, False)]),
+    )
+    assert chosen.source == "wheel"
+    assert chosen.wheel_version == "2.15.63"
+    assert chosen.wheel_sha256 == baseline.sha256
 
 
 def test_versions_before_the_first_image_stay_wheel_only() -> None:
@@ -275,18 +282,30 @@ def test_counterexample_bootstrap_tag_is_not_the_first_image_predecessor() -> No
             ((2, 15, 62), False, False),
             ((2, 15, 63), True, False),
             ((2, 15, 63), False, True),
+            ((2, 15, 63), False, False),
         ],
     )
     chosen = _select("2.15.64", state)
     assert chosen.source == "wheel"
-    assert chosen.wheel_version == "2.15.62"
+    assert chosen.wheel_version == "2.15.63"
     assert chosen.wheel_sha256 == _baseline().sha256
 
 
 def test_a_newer_public_release_below_the_first_image_rejects_the_locked_wheel() -> None:
     state = _state(releases=[((2, 15, 62), False, False), ((2, 15, 63), False, False)])
+    stale = image_release.Baseline(
+        (2, 15, 64),
+        (2, 15, 62),
+        "https://github.com/foolzzz/looper/releases/download/v2.15.62/looper-2.15.62-py3-none-any.whl",
+        "19f833aa7b73687c2d0ac317cc7be3db069f85043e2575f7fc1bf09473c64d90",
+    )
     with pytest.raises(image_release.ReleaseFailure) as caught:
-        _select("2.15.64", state)
+        image_release.select_predecessor(
+            candidate="2.15.64",
+            state=state,
+            baseline_source="wheel",
+            baseline=stale,
+        )
     assert caught.value.kind == "predecessor"
     assert "2.15.63" in str(caught.value)
 
@@ -464,11 +483,62 @@ def test_a_visibility_gate_rerun_reuses_the_recorded_digest_without_building() -
     assert first.digest == ""
 
 
-def _publication_zip(digest: str) -> bytes:
+def _publication_zip(digest: str, **fields: str) -> bytes:
     buffer = io.BytesIO()
+    payload = {"index": digest, **fields}
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("publication.json", json.dumps({"index": digest}))
+        archive.writestr("publication.json", json.dumps(payload))
     return buffer.getvalue()
+
+
+_REVISION = "a" * 40
+
+
+def _record_source(**overrides: object) -> image_release.RecordSource:
+    values: dict[str, object] = {
+        "workflow": ".github/workflows/release.yml",
+        "events": ["push", "workflow_dispatch"],
+        "ref": "v2.15.64",
+        "revision": _REVISION,
+    }
+    values.update(overrides)
+    return image_release.record_source(
+        workflow=str(values["workflow"]),
+        events=list(values["events"]),  # type: ignore[arg-type]
+        ref=str(values["ref"]),
+        revision=str(values["revision"]),
+    )
+
+
+def _artifact(artifact_id: int, name: str, *, expired: bool = False, created_at: str = "2026-12-06T00:00:00Z", run_id: int = 9) -> dict:
+    return {
+        "id": artifact_id,
+        "name": name,
+        "expired": expired,
+        "created_at": created_at,
+        "workflow_run": {"id": run_id, "head_sha": _REVISION, "head_branch": "v2.15.64"},
+    }
+
+
+def _run_payload(**overrides: object) -> dict:
+    payload: dict[str, object] = {
+        "path": ".github/workflows/release.yml",
+        "event": "push",
+        "head_sha": _REVISION,
+        "head_branch": "v2.15.64",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _fetch(transport: ScriptedTransport, tmp_path: Path, name: str = "looper-image-digest-v2.15.64", **source: object):
+    return image_release.fetch_recorded_publication(
+        transport,
+        "token",
+        name,
+        tmp_path / "publication.json",
+        _record_source(**source),
+    )
 
 
 def test_a_missing_digest_artifact_is_empty_and_a_permission_error_is_not(tmp_path: Path) -> None:
@@ -477,47 +547,107 @@ def test_a_missing_digest_artifact_is_empty_and_a_permission_error_is_not(tmp_pa
         return _http(200, {"artifacts": []})
 
     output = tmp_path / "publication.json"
-    found = image_release.fetch_recorded_publication(
-        ScriptedTransport(empty), "token", "looper-image-digest-v2.15.64", output
-    )
-    assert found == ""
+    found = _fetch(ScriptedTransport(empty), tmp_path)
+    assert found.outcome == "missing"
+    assert found.digest == ""
     assert not output.exists()
 
     def denied(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
         return _http(403, {"message": "no"})
 
     with pytest.raises(image_release.ReleaseFailure) as caught:
-        image_release.fetch_recorded_publication(
-            ScriptedTransport(denied), "token", "looper-image-digest-v2.15.64", output
-        )
+        _fetch(ScriptedTransport(denied), tmp_path)
     assert caught.value.kind == "permission"
+
+
+def test_an_expired_publication_record_is_not_treated_as_missing(tmp_path: Path) -> None:
+    name = "looper-image-digest-v2.15.64"
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, expired=True, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(200, _run_payload())
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(ScriptedTransport(respond), tmp_path)
+    assert caught.value.kind == "expired"
+
+
+def test_a_workflow_run_lookup_failure_is_not_a_missing_record(tmp_path: Path) -> None:
+    name = "looper-image-digest-v2.15.64"
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(500, {"message": "unavailable"})
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(ScriptedTransport(respond), tmp_path)
+    assert caught.value.kind == "query"
+
+
+def test_a_same_name_record_from_another_workflow_is_refused(tmp_path: Path) -> None:
+    name = "looper-image-digest-v2.15.64"
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(200, _run_payload(path=".github/workflows/other.yml"))
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(ScriptedTransport(respond), tmp_path)
+    assert caught.value.kind == "guard"
+    assert "another workflow" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"event": "pull_request"},
+        {"head_branch": "main"},
+        {"head_sha": "b" * 40},
+    ],
+)
+def test_a_record_from_the_wrong_event_ref_or_revision_is_refused(tmp_path: Path, mismatch: dict) -> None:
+    name = "looper-image-digest-v2.15.64"
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(4, name, run_id=4)]})
+        if url.endswith("/actions/runs/4"):
+            return _http(200, _run_payload(**mismatch))
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(ScriptedTransport(respond), tmp_path)
+    assert caught.value.kind == "guard"
+    assert "event, ref or revision" in str(caught.value)
 
 
 def test_fetch_record_reads_the_newest_publication(tmp_path: Path) -> None:
     older = _publication_zip(DIGEST_B)
     newer = _publication_zip(DIGEST_A)
+    name = "looper-image-digest-v2.15.65"
 
     def respond(method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
-        if method == "GET" and url.endswith("/actions/artifacts?name=looper-image-digest-v2.15.65&per_page=100"):
+        if method == "GET" and url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
             return _http(
                 200,
                 {
                     "artifacts": [
-                        {
-                            "id": 1,
-                            "name": "looper-image-digest-v2.15.65",
-                            "expired": False,
-                            "created_at": "2026-12-01T00:00:00Z",
-                        },
-                        {
-                            "id": 2,
-                            "name": "looper-image-digest-v2.15.65",
-                            "expired": False,
-                            "created_at": "2026-12-06T00:00:00Z",
-                        },
+                        _artifact(1, name, created_at="2026-12-01T00:00:00Z", run_id=1),
+                        _artifact(2, name, created_at="2026-12-06T00:00:00Z", run_id=2),
                     ]
                 },
             )
+        if url.endswith("/actions/runs/1") or url.endswith("/actions/runs/2"):
+            return _http(200, _run_payload(head_branch="v2.15.65"))
         if url.endswith("/artifacts/2/zip"):
             return _http(200, newer)
         if url.endswith("/artifacts/1/zip"):
@@ -525,11 +655,140 @@ def test_fetch_record_reads_the_newest_publication(tmp_path: Path) -> None:
         raise AssertionError(url)
 
     output = tmp_path / "publication.json"
-    found = image_release.fetch_recorded_publication(
-        ScriptedTransport(respond), "token", "looper-image-digest-v2.15.65", output
-    )
-    assert found == DIGEST_A
+    found = _fetch(ScriptedTransport(respond), tmp_path, name, ref="v2.15.65")
+    assert found.outcome == "found"
+    assert found.digest == DIGEST_A
     assert json.loads(output.read_text(encoding="utf-8"))["index"] == DIGEST_A
+
+
+def test_a_redirected_artifact_download_does_not_send_the_token(tmp_path: Path) -> None:
+    name = "looper-image-digest-v2.15.64"
+    archive = _publication_zip(DIGEST_A)
+    storage: list[dict[str, str]] = []
+
+    def respond(_method: str, url: str, headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            assert headers["authorization"] == "Bearer token"
+            return _http(200, {"artifacts": [_artifact(9, name)]})
+        if url.endswith("/actions/runs/9"):
+            assert headers["authorization"] == "Bearer token"
+            return _http(200, _run_payload())
+        if url.endswith("/artifacts/9/zip"):
+            assert headers["authorization"] == "Bearer token"
+            return _http(302, b"", {"location": "https://objects.example/archive.zip"})
+        if url == "https://objects.example/archive.zip":
+            storage.append(headers)
+            return _http(200, archive)
+        raise AssertionError(url)
+
+    found = _fetch(ScriptedTransport(respond), tmp_path)
+    assert found.digest == DIGEST_A
+    assert storage and "authorization" not in storage[0]
+    assert "cookie" not in storage[0]
+    assert not any(key.startswith("x-github-") for key in storage[0])
+
+
+def test_an_artifact_redirect_off_https_is_refused(tmp_path: Path) -> None:
+    name = "looper-image-digest-v2.15.64"
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith(f"/actions/artifacts?name={name}&per_page=100"):
+            return _http(200, {"artifacts": [_artifact(9, name)]})
+        if url.endswith("/actions/runs/9"):
+            return _http(200, _run_payload())
+        if url.endswith("/artifacts/9/zip"):
+            return _http(302, b"", {"location": "http://objects.example/archive.zip"})
+        raise AssertionError(url)
+
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _fetch(ScriptedTransport(respond), tmp_path)
+    assert "HTTPS" in str(caught.value)
+
+
+def test_urllib_transport_does_not_follow_a_redirect_to_another_host() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Redirect(BaseHTTPRequestHandler):
+        location = ""
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", type(self).location)
+            self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    class Storage(BaseHTTPRequestHandler):
+        seen: list[str] = []
+
+        def do_GET(self) -> None:  # noqa: N802
+            type(self).seen.append(self.headers.get("Authorization", ""))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"zip")
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    redirect = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    storage = ThreadingHTTPServer(("127.0.0.1", 0), Storage)
+    Redirect.location = f"http://127.0.0.1:{storage.server_port}/archive"
+    Storage.seen = []
+    threads = [
+        threading.Thread(target=redirect.serve_forever, daemon=True),
+        threading.Thread(target=storage.serve_forever, daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        result = image_release.UrllibTransport(timeout=5).send(
+            "GET",
+            f"http://127.0.0.1:{redirect.server_port}/repos/foolzzz/looper/actions/artifacts/9/zip",
+            {"Authorization": "Bearer secret-token"},
+        )
+    finally:
+        redirect.shutdown()
+        storage.shutdown()
+    assert result.status == 302
+    assert result.headers["location"].startswith("http://127.0.0.1:")
+    assert Storage.seen == []
+
+
+def test_an_existing_tag_without_a_record_is_refused() -> None:
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        image_release.publication_plan(existing_digest=DIGEST_A, recorded_digest="")
+    assert caught.value.kind == "missing"
+    assert "refusing to reuse" in str(caught.value)
+    with pytest.raises(image_release.ReleaseFailure) as expired:
+        image_release.publication_plan(existing_digest=DIGEST_A, recorded_digest=None)
+    assert expired.value.kind == "missing"
+
+
+def test_a_tag_that_appears_before_the_lock_is_not_overwritten() -> None:
+    with pytest.raises(image_release.ReleaseFailure) as missing:
+        image_release.confirm_locked_publication(
+            decided="build",
+            existing_digest=DIGEST_A,
+            recorded_digest="",
+        )
+    assert "queued" in str(missing.value)
+    with pytest.raises(image_release.ReleaseFailure) as matched:
+        image_release.confirm_locked_publication(
+            decided="build",
+            existing_digest=DIGEST_A,
+            recorded_digest=DIGEST_A,
+        )
+    assert "queued" in str(matched.value)
+    build = image_release.confirm_locked_publication(decided="build", existing_digest=None, recorded_digest=None)
+    assert build.action == "build"
+    reuse = image_release.confirm_locked_publication(
+        decided="reuse",
+        existing_digest=DIGEST_A,
+        recorded_digest=DIGEST_A,
+    )
+    assert reuse.action == "reuse"
 
 
 def test_a_tag_pointing_at_other_content_is_refused_before_a_rebuild() -> None:
@@ -944,6 +1203,13 @@ def test_publication_is_decided_before_a_rebuild() -> None:
     assert "actions/cache" not in bootstrap_text
     assert "fetch-record" in release_text
     assert "fetch-record" in bootstrap_text
+    assert "--workflow .github/workflows/release.yml" in release_text
+    assert "--workflow .github/workflows/docker-bootstrap.yml" in bootstrap_text
+    assert "--event push" in release_text
+    assert "--event workflow_dispatch" in release_text
+    assert "--revision" in release_text
+    assert "confirm-publication" in release_text
+    assert "confirm-publication" in bootstrap_text
     assert "looper-image-digest-" in release_text
     assert "looper-bootstrap-digest-" in bootstrap_text
 
@@ -983,6 +1249,15 @@ def test_bootstrap_build_job_has_read_only_contents() -> None:
         "packages": "write",
         "actions": "write",
     }
+    assert "action != 'reuse'" in doc["jobs"]["push"]["if"]
+    assert "always()" in doc["jobs"]["push"]["if"]
+    assert doc["jobs"]["reuse"]["permissions"] == {
+        "contents": "read",
+        "packages": "read",
+        "actions": "read",
+    }
+    assert "action == 'reuse'" in doc["jobs"]["reuse"]["if"]
+    assert "confirm-publication" in json.dumps(doc["jobs"]["reuse"]["steps"])
     text = (WORKFLOWS / "docker-bootstrap.yml").read_text(encoding="utf-8")
     assert "pull_request:" not in text
     assert "admin-instructions" in text
@@ -1001,18 +1276,62 @@ def test_release_image_gate_uses_the_shared_lock_and_the_upgrade_script() -> Non
         "decide",
         "prepare",
         "image",
+        "image-reuse",
         "publish",
         "promote",
+        "promote-keep",
     }
-    for name in ("image", "publish", "promote"):
+    for name in ("image", "image-reuse", "publish", "promote", "promote-keep"):
         assert doc["jobs"][name]["concurrency"]["group"] == "ghcr-looper-image"
         assert doc["jobs"][name]["concurrency"]["cancel-in-progress"] is False
     assert doc["jobs"]["release"]["concurrency"]["group"] == "release-${{ inputs.tag || github.ref_name }}"
     assert doc["jobs"]["prepare"]["permissions"] == {"contents": "read"}
-    assert doc["jobs"]["image"]["permissions"]["contents"] == "read"
-    assert doc["jobs"]["image"]["permissions"]["packages"] == "write"
+    assert doc["jobs"]["image"]["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+        "actions": "write",
+    }
+    assert "action == 'build'" in doc["jobs"]["image"]["if"]
+    assert "action == 'reattach'" in doc["jobs"]["image"]["if"]
+    assert doc["jobs"]["image-reuse"]["permissions"] == {
+        "contents": "read",
+        "packages": "read",
+        "actions": "read",
+    }
+    assert "action == 'reuse'" in doc["jobs"]["image-reuse"]["if"]
     assert doc["jobs"]["publish"]["permissions"] == {"contents": "write"}
     assert doc["jobs"]["promote"]["permissions"] == {"contents": "read", "packages": "write"}
+    assert "promote == 'move'" in doc["jobs"]["promote"]["if"]
+    assert doc["jobs"]["promote-keep"]["permissions"] == {"contents": "read", "packages": "read"}
+    assert "promote == 'keep'" in doc["jobs"]["promote-keep"]["if"]
+    assert "always()" in doc["jobs"]["publish"]["if"]
+    assert "always()" in doc["jobs"]["promote"]["if"]
+    assert "always()" in doc["jobs"]["promote-keep"]["if"]
+    image_bind = next(
+        step
+        for step in doc["jobs"]["image"]["steps"]
+        if step.get("name") == "Bind the recorded index before reusing it"
+    )
+    assert image_bind["if"] == "needs.decide.outputs.action != 'build'"
+    assert "if [ -f" not in image_bind["run"]
+    assert "[ -f recorded-image/publication.json ]" in image_bind["run"]
+    reuse_bind = next(
+        step
+        for step in doc["jobs"]["image-reuse"]["steps"]
+        if step.get("name") == "Bind the recorded index before reusing it"
+    )
+    assert "if" not in reuse_bind
+    assert "if [ -f" not in reuse_bind["run"]
+    assert "[ -f recorded-image/publication.json ]" in reuse_bind["run"]
+    for job_name in ("image", "image-reuse"):
+        assert any("confirm-publication" in str(step.get("run", "")) for step in doc["jobs"][job_name]["steps"])
+    decide_resolve = next(
+        step
+        for step in doc["jobs"]["decide"]["steps"]
+        if step.get("name") == "Resolve the tagged revision"
+    )
+    assert "git fetch" not in decide_resolve["run"]
+    assert "gh api" in decide_resolve["run"]
     assert "docker/acceptance/upgrade.sh" in text
     assert '--previous-image "$PREVIOUS_IMAGE"' in text
     assert "--candidate-image looper:candidate" in text

@@ -91,7 +91,11 @@ so every release carries one, built from its tag. Users upgrade by running
 A failed run can be repeated for the same tag from the Actions tab
 (`workflow_dispatch` with the tag). A rerun reuses an image digest that was
 already verified and refuses a version tag that would point at a different
-digest. It does not turn a published release back into a draft.
+digest. A version tag that already exists without that verified record is
+refused, not reused and not overwritten. The decision is checked again
+after the registry lock is held, so a tag that appeared while the attempt
+was queued is not overwritten. It does not turn a published release back
+into a draft.
 
 ## Image release, from v2.15.64
 
@@ -109,15 +113,15 @@ the compose setup.
 
 The first image release does not pull a previous GHCR image. Its upgrade
 acceptance installs the locked previous public wheel,
-[v2.15.62](https://github.com/foolzzz/looper/releases/tag/v2.15.62), through
-the image's runtime target. v2.15.63 was not a public release when that
-pair was fixed. If a newer public release exists below v2.15.64, the job
-fails until `scripts/release/first_image_baseline.json` is updated to that
-wheel's URL and SHA-256. From v2.15.65 on, the job pulls the previous
-formal image by digest. A bootstrap tag, `latest`, the candidate tag, and
-a release that only has a wheel are not that previous image. If the
-registry query fails, or the expected previous image is missing, the job
-fails instead of treating the release as the first one.
+[v2.15.63](https://github.com/foolzzz/looper/releases/tag/v2.15.63), through
+the image's runtime target. v2.15.64 is the first image release. If a newer
+public release exists below v2.15.64, the job fails until
+`scripts/release/first_image_baseline.json` is updated to that wheel's URL
+and SHA-256. From v2.15.65 on, the job pulls the previous formal image by
+digest. A bootstrap tag, `latest`, the candidate tag, and a release that
+only has a wheel are not that previous image. If the registry query fails,
+or the expected previous image is missing, the job fails instead of
+treating the release as the first one.
 
 The upgrade acceptance calls
 `docker/acceptance/upgrade.sh --previous-image <ref> --candidate-image <ref>`
@@ -127,9 +131,11 @@ the candidate ref is that accepted image, tagged locally as
 `ghcr.io/foolzzz/looper@sha256:…` afterwards.
 
 Nothing in a pull request builds or pushes this image. `packages: write`
-is only on the registry push and on the `latest` promotion, plus the
-bootstrap workflow's push job. A wheel-only publication uses a
-contents-only token.
+is only on the jobs that push an image or move a tag: the release `image`
+job (build or reattach), the `promote` job when `latest` moves, and the
+bootstrap `push` job. The release `image-reuse` and `promote-keep` jobs,
+and the bootstrap `reuse` job, stay on `packages: read`. A wheel-only
+publication uses a contents-only token.
 
 ## One-time bootstrap
 

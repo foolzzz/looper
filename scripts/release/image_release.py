@@ -25,7 +25,7 @@ import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 REPOSITORY = "foolzzz/looper"
 OWNER = "foolzzz"
@@ -81,7 +81,11 @@ _ATTESTATION = "attestation-manifest"
 
 
 class ReleaseFailure(Exception):
-    """A release or bootstrap check failed. ``kind`` is auth, permission, query, network, missing, private, digest, predecessor or guard."""
+    """A release or bootstrap check failed.
+
+    ``kind`` is auth, permission, query, network, missing, expired, private,
+    digest, predecessor or guard.
+    """
 
     def __init__(self, kind: str, message: str) -> None:
         self.kind = kind
@@ -108,9 +112,26 @@ class Transport:
         raise NotImplementedError
 
 
+class _RedirectRefused(urllib.request.HTTPRedirectHandler):
+    """Return a redirect to the caller. Never request the Location target."""
+
+    def http_error_302(self, req, fp, code, msg, headers):  # noqa: ARG002
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 class UrllibTransport(Transport):
+    """HTTP that does not follow redirects.
+
+    An authenticated GitHub response must not be replayed, header included,
+    against the host named by Location. Callers fetch that URL themselves
+    and only when they have removed credentials.
+    """
+
     def __init__(self, timeout: float = 60) -> None:
         self.timeout = timeout
+        self._opener = urllib.request.build_opener(_RedirectRefused())
 
     def send(
         self,
@@ -121,7 +142,7 @@ class UrllibTransport(Transport):
     ) -> HttpResult:
         request = urllib.request.Request(url, data=body, method=method, headers=dict(headers))
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 raw_headers = {key.lower(): value for key, value in response.headers.items()}
                 return HttpResult(response.status, raw_headers, response.read())
         except urllib.error.HTTPError as exc:
@@ -181,10 +202,43 @@ class PublicationPlan:
     ``build`` means the version tag and the recorded digest are both absent.
     ``reuse`` means the tag already points at the recorded digest.
     ``reattach`` means the recorded digest is known and the tag is absent.
+    A tag with no verified record is a refusal, not ``reuse``.
     """
 
     action: str
     digest: str = ""
+
+
+@dataclass(frozen=True)
+class RecordSource:
+    """The only workflow run that may supply a publication record."""
+
+    workflow: str
+    events: frozenset[str]
+    ref: str
+    revision: str
+
+
+@dataclass(frozen=True)
+class RecordedPublication:
+    """A provenance-checked record, or a typed absence.
+
+    ``found`` carries the index digest. ``missing`` means no artifact of this
+    name exists. An expired match and a lookup failure are raised instead,
+    so a caller cannot treat them as permission to build.
+    """
+
+    outcome: str
+    digest: str = ""
+
+
+_RELEASE_WORKFLOW = ".github/workflows/release.yml"
+_BOOTSTRAP_WORKFLOW = ".github/workflows/docker-bootstrap.yml"
+_WORKFLOW_EVENTS = {
+    _RELEASE_WORKFLOW: frozenset({"push", "workflow_dispatch"}),
+    _BOOTSTRAP_WORKFLOW: frozenset({"workflow_dispatch"}),
+}
+_REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 
 
 @dataclass(frozen=True)
@@ -577,17 +631,55 @@ def publication_plan(*, existing_digest: str | None, recorded_digest: str | None
 
     A rerun whose version tag already points at the digest recorded by the
     original run reuses that digest and must not build. A tag that points at
-    any other digest is refused. The version tag is not created here.
+    any other digest is refused. A tag with no verified record is refused
+    too: reuse requires that record, and the release must not skip the
+    acceptance binding or overwrite the tag. The version tag is not created
+    here.
     """
     existing = _optional_digest(existing_digest, "existing tag digest")
     recorded = _optional_digest(recorded_digest, "recorded digest")
+    if existing is not None and recorded is None:
+        raise ReleaseFailure(
+            "missing",
+            "version tag exists but there is no verified publication record; refusing to reuse or overwrite it",
+        )
     if existing is not None and recorded is not None and existing != recorded:
         raise ReleaseFailure("digest", "version tag already points at another digest")
-    if existing is not None:
+    if existing is not None and recorded is not None:
         return PublicationPlan("reuse", existing)
     if recorded is not None:
         return PublicationPlan("reattach", recorded)
     return PublicationPlan("build", "")
+
+
+def confirm_locked_publication(
+    *,
+    decided: str,
+    existing_digest: str | None,
+    recorded_digest: str | None,
+) -> PublicationPlan:
+    """Re-check a decision against the registry after the write lock is held.
+
+    The decision outside the lock is stale. A version tag that appeared
+    while this attempt was queued must not be overwritten, including when
+    the new tag's digest happens to match a build that has not been accepted
+    yet.
+    """
+    if decided not in {"build", "reuse", "reattach"}:
+        raise ReleaseFailure("query", f"unknown publication decision {decided!r}")
+    existing = _optional_digest(existing_digest, "existing tag digest")
+    if decided == "build" and existing is not None:
+        raise ReleaseFailure(
+            "digest",
+            "version tag appeared while this attempt was queued; refusing to overwrite it",
+        )
+    plan = publication_plan(existing_digest=existing_digest, recorded_digest=recorded_digest)
+    if plan.action != decided:
+        raise ReleaseFailure(
+            "digest",
+            f"publication decision changed from {decided} to {plan.action} inside the lock; refusing to continue",
+        )
+    return plan
 
 
 def _descriptor_digest(item: Mapping[str, object], label: str) -> str:
@@ -823,58 +915,140 @@ def accepted_digests(payload: Mapping[str, object]) -> dict[str, str]:
     return digests
 
 
-def fetch_recorded_publication(
-    transport: Transport,
-    token: str,
-    name: str,
-    output: Path,
-) -> str:
-    """Copy the newest publication artifact into ``output``.
-
-    An empty result means no record exists yet. A query, permission or
-    network failure is not an empty record: the caller must not build.
-    """
-    if not token:
-        raise ReleaseFailure("auth", "GH_TOKEN is empty")
-    if _RECORD_NAME.fullmatch(name) is None:
-        raise ReleaseFailure("guard", "refusing an artifact name outside the fixed prefix")
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {token}",
-        "User-Agent": "looper-release",
-        "X-GitHub-Api-Version": API_VERSION,
-    }
-    url = f"{API}/repos/{REPOSITORY}/actions/artifacts?name={quote(name)}&per_page=100"
-    status, _response_headers, payload = _get_json(transport, url, headers)
-    if status != 200:
-        kind, message = _error_kind_for_status(
-            status, json.dumps(payload).encode() if payload is not None else b""
+def record_source(*, workflow: str, events: list[str], ref: str, revision: str) -> RecordSource:
+    """Refuse a lookup that is not pinned to the release or bootstrap workflow."""
+    allowed = _WORKFLOW_EVENTS.get(workflow)
+    if allowed is None:
+        raise ReleaseFailure(
+            "guard",
+            "publication records are accepted only from the release or bootstrap workflow",
         )
-        raise ReleaseFailure(kind, message or "artifact list failed")
-    if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
-        raise ReleaseFailure("query", "artifact list is not an object")
-    fresh = [
-        item
-        for item in payload["artifacts"]
-        if isinstance(item, dict) and item.get("expired") is not True and item.get("name") == name
-    ]
-    if not fresh:
-        return ""
-    fresh.sort(key=lambda item: str(item.get("created_at") or ""))
-    chosen = fresh[-1]
-    artifact_id = chosen.get("id")
-    if not isinstance(artifact_id, int):
-        raise ReleaseFailure("query", "recorded artifact has no id")
-    downloaded = transport.send(
-        "GET",
-        f"{API}/repos/{REPOSITORY}/actions/artifacts/{artifact_id}/zip",
-        headers,
-    )
+    chosen = frozenset(events)
+    if not chosen or not chosen <= allowed:
+        raise ReleaseFailure("guard", "publication record event is not one this workflow runs")
+    if not ref.strip():
+        raise ReleaseFailure("guard", "publication record ref is empty")
+    if not _SHA.fullmatch(revision or ""):
+        raise ReleaseFailure("guard", "publication record revision must be the full commit SHA")
+    return RecordSource(workflow, chosen, ref.strip(), revision)
+
+
+def _ref_names(ref: str) -> set[str]:
+    text = ref.strip()
+    names = {text}
+    for prefix in ("refs/heads/", "refs/tags/"):
+        if text.startswith(prefix):
+            names.add(text[len(prefix) :])
+        else:
+            names.add(prefix + text)
+    return names
+
+
+def _ref_matches(expected: str, head_branch: str) -> bool:
+    if not head_branch.strip():
+        return False
+    return bool(_ref_names(expected) & _ref_names(head_branch))
+
+
+def _run_accepted(run: Mapping[str, object], source: RecordSource) -> bool:
+    if str(run.get("path") or "") != source.workflow:
+        return False
+    if str(run.get("event") or "") not in source.events:
+        return False
+    if str(run.get("head_sha") or "") != source.revision:
+        return False
+    return _ref_matches(source.ref, str(run.get("head_branch") or ""))
+
+
+def _anonymous_archive_headers() -> dict[str, str]:
+    """Headers for a signed archive URL. No token, cookie, or GitHub credential."""
+    return {"Accept": "application/octet-stream", "User-Agent": "looper-release"}
+
+
+def _follow_without_credentials(
+    transport: Transport,
+    result: HttpResult,
+    source_url: str,
+    _authenticated_headers: Mapping[str, str],
+) -> bytes:
+    """Fetch redirect targets over HTTPS without the caller's credentials.
+
+    ``_authenticated_headers`` is the GitHub API request. It stays on that
+    request: the archive host receives ``_anonymous_archive_headers()`` only.
+    """
+    current = source_url
+    for _ in range(3):
+        location = _header(result.headers, "location")
+        if not location:
+            raise ReleaseFailure("query", "artifact redirect has no location")
+        target = urljoin(current, location)
+        parts = urlsplit(target)
+        if parts.scheme != "https" or not parts.hostname:
+            raise ReleaseFailure("query", "artifact redirect target is not HTTPS")
+        result = transport.send("GET", target, _anonymous_archive_headers())
+        if result.status == 200:
+            return result.body
+        if result.status not in _REDIRECT_STATUS:
+            kind, message = _error_kind_for_status(result.status, result.body)
+            raise ReleaseFailure(kind, message or "artifact download failed")
+        current = target
+    raise ReleaseFailure("query", "artifact redirect did not finish")
+
+
+def _download_artifact_zip(
+    transport: Transport,
+    artifact_id: int,
+    headers: Mapping[str, str],
+) -> bytes:
+    """Download one artifact. The token is sent only to the GitHub API URL."""
+    api_url = f"{API}/repos/{REPOSITORY}/actions/artifacts/{artifact_id}/zip"
+    if urlsplit(api_url).hostname != urlsplit(API).hostname:
+        raise ReleaseFailure("guard", "refusing to send the artifact token off the GitHub API")
+    downloaded = transport.send("GET", api_url, headers)
+    if downloaded.status in _REDIRECT_STATUS:
+        return _follow_without_credentials(transport, downloaded, api_url, headers)
     if downloaded.status != 200:
         kind, message = _error_kind_for_status(downloaded.status, downloaded.body)
         raise ReleaseFailure(kind, message or "artifact download failed")
+    return downloaded.body
+
+
+def _artifact_pages(transport: Transport, url: str, headers: Mapping[str, str]) -> list:
+    found: list = []
+    allowed_prefix = f"{API}/repos/{REPOSITORY}/actions/artifacts"
+    for _ in range(30):
+        status, response_headers, payload = _get_json(transport, url, headers)
+        if status != 200:
+            body = json.dumps(payload).encode() if payload is not None else b""
+            kind, message = _error_kind_for_status(status, body)
+            raise ReleaseFailure(kind, message or "artifact list failed")
+        if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
+            raise ReleaseFailure("query", "artifact list is not an object")
+        found.extend(payload["artifacts"])
+        url = _next_link(response_headers, allowed_prefix) or ""
+        if not url:
+            return found
+    raise ReleaseFailure("query", "artifact list pagination did not finish")
+
+
+def _workflow_run(transport: Transport, headers: Mapping[str, str], run_id: int) -> dict:
+    status, _response_headers, payload = _get_json(
+        transport,
+        f"{API}/repos/{REPOSITORY}/actions/runs/{run_id}",
+        headers,
+    )
+    if status != 200:
+        body = json.dumps(payload).encode() if payload is not None else b""
+        kind, message = _error_kind_for_status(status, body)
+        raise ReleaseFailure(kind, message or "workflow run lookup failed")
+    if not isinstance(payload, dict):
+        raise ReleaseFailure("query", "workflow run is not an object")
+    return payload
+
+
+def _publication_bytes(archive_bytes: bytes, source: RecordSource) -> tuple[bytes, str]:
     try:
-        with zipfile.ZipFile(io.BytesIO(downloaded.body)) as archive:
+        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
             names = [
                 item
                 for item in archive.namelist()
@@ -891,9 +1065,88 @@ def fetch_recorded_publication(
         raise ReleaseFailure("query", "recorded publication is not JSON") from exc
     if not isinstance(data, dict):
         raise ReleaseFailure("query", "recorded publication is not an object")
+    if "revision" in data and str(data.get("revision") or "") != source.revision:
+        raise ReleaseFailure("guard", "recorded publication revision does not match the target revision")
+    if "workflow" in data and str(data.get("workflow") or "") != source.workflow:
+        raise ReleaseFailure("guard", "recorded publication names another workflow")
+    digest = str(data.get("index") or data.get("digest") or "").strip()
+    stored = publication if publication.endswith(b"\n") else publication + b"\n"
+    return stored, digest
+
+
+def fetch_recorded_publication(
+    transport: Transport,
+    token: str,
+    name: str,
+    output: Path,
+    source: RecordSource,
+) -> RecordedPublication:
+    """Copy the newest accepted publication artifact into ``output``.
+
+    A record counts only when its workflow run used ``source.workflow``, one
+    of ``source.events``, ``source.ref`` and ``source.revision``. Missing,
+    expired and lookup failure stay distinct: missing returns an empty
+    outcome, and the other two raise. A same-name artifact from another
+    workflow is refused.
+    """
+    if not token:
+        raise ReleaseFailure("auth", "GH_TOKEN is empty")
+    if _RECORD_NAME.fullmatch(name) is None:
+        raise ReleaseFailure("guard", "refusing an artifact name outside the fixed prefix")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "looper-release",
+        "X-GitHub-Api-Version": API_VERSION,
+    }
+    url = f"{API}/repos/{REPOSITORY}/actions/artifacts?name={quote(name)}&per_page=100"
+    artifacts = _artifact_pages(transport, url, headers)
+    fresh_matches: list[dict] = []
+    fresh_foreign: list[tuple[dict, dict]] = []
+    expired_matches: list[dict] = []
+    expired_foreign: list[dict] = []
+    for item in artifacts:
+        if not isinstance(item, dict) or item.get("name") != name:
+            continue
+        workflow_run = item.get("workflow_run")
+        run_id = workflow_run.get("id") if isinstance(workflow_run, dict) else None
+        if not isinstance(run_id, int):
+            raise ReleaseFailure("query", "recorded artifact has no workflow run")
+        run = _workflow_run(transport, headers, run_id)
+        accepted = _run_accepted(run, source)
+        expired = item.get("expired") is True
+        if accepted and expired:
+            expired_matches.append(item)
+        elif accepted:
+            fresh_matches.append(item)
+        elif expired:
+            expired_foreign.append(item)
+        else:
+            fresh_foreign.append((item, run))
+    if fresh_matches:
+        fresh_matches.sort(key=lambda item: str(item.get("created_at") or ""))
+        chosen = fresh_matches[-1]
+    elif fresh_foreign:
+        _run = fresh_foreign[0][1]
+        if str(_run.get("path") or "") != source.workflow:
+            raise ReleaseFailure("guard", "refusing a publication record uploaded by another workflow")
+        raise ReleaseFailure(
+            "guard",
+            "refusing a publication record from a different event, ref or revision",
+        )
+    elif expired_matches:
+        raise ReleaseFailure("expired", "the publication record for this revision has expired")
+    elif expired_foreign:
+        raise ReleaseFailure("guard", "refusing a publication record uploaded by another workflow")
+    else:
+        return RecordedPublication("missing", "")
+    artifact_id = chosen.get("id")
+    if not isinstance(artifact_id, int):
+        raise ReleaseFailure("query", "recorded artifact has no id")
+    publication, digest = _publication_bytes(_download_artifact_zip(transport, artifact_id, headers), source)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(publication if publication.endswith(b"\n") else publication + b"\n")
-    return str(data.get("index") or data.get("digest") or "").strip()
+    output.write_bytes(publication)
+    return RecordedPublication("found", digest)
 
 
 def load_recorded_digest(path: Path | None) -> str:
@@ -1286,6 +1539,17 @@ def main(argv: list[str] | None = None) -> int:
     recorded = sub.add_parser("fetch-record")
     recorded.add_argument("--name", required=True)
     recorded.add_argument("--output", required=True, type=Path)
+    recorded.add_argument("--workflow", required=True)
+    recorded.add_argument("--event", action="append", required=True)
+    recorded.add_argument("--ref", required=True)
+    recorded.add_argument("--revision", required=True)
+
+    confirm = sub.add_parser("confirm-publication")
+    confirm.add_argument("--state", required=True, type=Path)
+    confirm.add_argument("--tag", required=True)
+    confirm.add_argument("--recorded", type=Path)
+    confirm.add_argument("--decided", required=True)
+    confirm.add_argument("--github-output")
 
     bind = sub.add_parser("bind-accepted")
     bind.add_argument("--index", required=True, type=Path)
@@ -1413,9 +1677,28 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if args.command == "fetch-record":
         found = fetch_recorded_publication(
-            UrllibTransport(), os.environ.get("GH_TOKEN", ""), args.name, args.output
+            UrllibTransport(),
+            os.environ.get("GH_TOKEN", ""),
+            args.name,
+            args.output,
+            record_source(
+                workflow=args.workflow,
+                events=list(args.event),
+                ref=args.ref,
+                revision=args.revision,
+            ),
         )
-        print("recorded digest" if found else "no recorded digest")
+        print("recorded digest" if found.outcome == "found" else "no recorded digest")
+        return 0
+    if args.command == "confirm-publication":
+        state = _load_state_file(args.state)
+        plan = confirm_locked_publication(
+            decided=args.decided,
+            existing_digest=existing_digest(state, args.tag),
+            recorded_digest=load_recorded_digest(args.recorded),
+        )
+        _write_output(args.github_output, {"action": plan.action, "digest": plan.digest})
+        print(f"publication action={plan.action}")
         return 0
     if args.command == "bind-accepted":
         index = json.loads(args.index.read_text(encoding="utf-8"))

@@ -167,13 +167,30 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Resolve the tagged revision
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          revision="$(gh api --jq .sha "repos/foolzzz/looper/commits/${TAG}")"
+          printf '%s\n' "$revision" | grep -Eq '^[0-9a-f]{40}$'
+          echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+
       - name: Restore the recorded image digest
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          python3 scripts/release/image_release.py fetch-record
-          --name "looper-image-digest-${TAG}"
-          --output recorded-image/publication.json
+          REVISION: ${{ steps.revision.outputs.revision }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/image_release.py fetch-record \
+            --name "looper-image-digest-${TAG}" \
+            --output recorded-image/publication.json \
+            --workflow .github/workflows/release.yml \
+            --event push \
+            --event workflow_dispatch \
+            --ref "$TAG" \
+            --revision "$REVISION"
 
       - name: Read the package
         env:
@@ -331,7 +348,8 @@ jobs:
       needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
       needs.decide.result == 'success' &&
-      needs.prepare.result == 'success'
+      needs.prepare.result == 'success' &&
+      (needs.decide.outputs.action == 'build' || needs.decide.outputs.action == 'reattach')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -368,13 +386,39 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Resolve the tagged revision
+        id: revision
+        run: |
+          set -euo pipefail
+          echo "revision=$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Restore the recorded image digest
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          python3 release-tools/scripts/release/image_release.py fetch-record
-          --name "looper-image-digest-${TAG}"
-          --output recorded-image/publication.json
+          REVISION: ${{ steps.revision.outputs.revision }}
+        run: |
+          set -euo pipefail
+          python3 release-tools/scripts/release/image_release.py fetch-record \
+            --name "looper-image-digest-${TAG}" \
+            --output recorded-image/publication.json \
+            --workflow .github/workflows/release.yml \
+            --event push \
+            --event workflow_dispatch \
+            --ref "$TAG" \
+            --revision "$REVISION"
+
+      - name: Re-check the version tag inside the lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECIDED: ${{ needs.decide.outputs.action }}
+        run: |
+          set -euo pipefail
+          python3 release-tools/scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/locked.json"
+          python3 release-tools/scripts/release/image_release.py confirm-publication \
+            --state "$RUNNER_TEMP/locked.json" \
+            --tag "$TAG" \
+            --recorded recorded-image/publication.json \
+            --decided "$DECIDED"
 
       - name: Set up QEMU
         if: needs.decide.outputs.action == 'build'
@@ -413,12 +457,25 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$DIGEST" ]
-          if [ -f recorded-image/publication.json ]; then
-            docker buildx imagetools inspect --raw "ghcr.io/foolzzz/looper@${DIGEST}" > "$RUNNER_TEMP/recorded-index.json"
-            python3 release-tools/scripts/release/image_release.py bind-accepted \
-              --index "$RUNNER_TEMP/recorded-index.json" \
-              --accepted recorded-image/publication.json
-          fi
+          [ -f recorded-image/publication.json ]
+          docker buildx imagetools inspect --raw "ghcr.io/foolzzz/looper@${DIGEST}" > "$RUNNER_TEMP/recorded-index.json"
+          python3 release-tools/scripts/release/image_release.py bind-accepted \
+            --index "$RUNNER_TEMP/recorded-index.json" \
+            --accepted recorded-image/publication.json
+
+      - name: Re-check the version tag before reattaching it
+        if: needs.decide.outputs.action == 'reattach'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECIDED: reattach
+        run: |
+          set -euo pipefail
+          python3 release-tools/scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/assign.json"
+          python3 release-tools/scripts/release/image_release.py confirm-publication \
+            --state "$RUNNER_TEMP/assign.json" \
+            --tag "$TAG" \
+            --recorded recorded-image/publication.json \
+            --decided "$DECIDED"
 
       - name: Point the version tag at the recorded digest
         if: needs.decide.outputs.action == 'reattach'
@@ -699,11 +756,26 @@ jobs:
           --index "$RUNNER_TEMP/index.json"
           --accepted "$RUNNER_TEMP/accepted.json"
 
+      - name: Re-check the version tag before assigning it
+        if: needs.decide.outputs.action == 'build'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECIDED: build
+        run: |
+          set -euo pipefail
+          python3 release-tools/scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/assign.json"
+          python3 release-tools/scripts/release/image_release.py confirm-publication \
+            --state "$RUNNER_TEMP/assign.json" \
+            --tag "$TAG" \
+            --recorded recorded-image/publication.json \
+            --decided "$DECIDED"
+
       - name: Point the version tag at the accepted index
         if: needs.decide.outputs.action == 'build'
         id: publish_index
         env:
           GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.revision.outputs.revision }}
         run: |
           set -euo pipefail
           digest="$(python3 release-tools/scripts/release/image_release.py publish-index \
@@ -722,6 +794,10 @@ jobs:
           )
           record = {
               "index": os.environ["DIGEST"],
+              "revision": os.environ["REVISION"],
+              "workflow": ".github/workflows/release.yml",
+              "event": os.environ["GITHUB_EVENT_NAME"],
+              "ref": os.environ["TAG"],
               "platforms": {
                   name: item["digest"] for name, item in accepted["platforms"].items()
               },
@@ -794,10 +870,156 @@ jobs:
           --candidate "$VERSION"
           --github-output "$GITHUB_OUTPUT"
 
+  image-reuse:
+    name: Reuse the recorded image
+    needs: [classify, decide, prepare]
+    if: >-
+      needs.classify.result == 'success' &&
+      needs.classify.outputs.image_release == 'true' &&
+      needs.decide.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.decide.outputs.action == 'reuse'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    concurrency:
+      group: ghcr-looper-image
+      cancel-in-progress: false
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+      promote: ${{ steps.promote_plan.outputs.promote }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      VERSION: ${{ needs.classify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout the workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tools
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Resolve the tagged revision
+        id: revision
+        run: |
+          set -euo pipefail
+          echo "revision=$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the recorded image digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.revision.outputs.revision }}
+        run: |
+          set -euo pipefail
+          python3 release-tools/scripts/release/image_release.py fetch-record \
+            --name "looper-image-digest-${TAG}" \
+            --output recorded-image/publication.json \
+            --workflow .github/workflows/release.yml \
+            --event push \
+            --event workflow_dispatch \
+            --ref "$TAG" \
+            --revision "$REVISION"
+
+      - name: Re-check the version tag inside the lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 release-tools/scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/locked.json"
+          python3 release-tools/scripts/release/image_release.py confirm-publication \
+            --state "$RUNNER_TEMP/locked.json" \
+            --tag "$TAG" \
+            --recorded recorded-image/publication.json \
+            --decided reuse
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Bind the recorded index before reusing it
+        env:
+          DIGEST: ${{ needs.decide.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ]
+          [ -f recorded-image/publication.json ]
+          docker buildx imagetools inspect --raw "ghcr.io/foolzzz/looper@${DIGEST}" > "$RUNNER_TEMP/recorded-index.json"
+          python3 release-tools/scripts/release/image_release.py bind-accepted \
+            --index "$RUNNER_TEMP/recorded-index.json" \
+            --accepted recorded-image/publication.json
+
+      - name: Remember the digest this attempt publishes
+        id: digest
+        env:
+          RECORDED_DIGEST: ${{ needs.decide.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$RECORDED_DIGEST" ]
+          echo "digest=${RECORDED_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Read the package after the version tag is known
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 release-tools/scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/after.json"
+
+      - name: Require a public package before the release continues
+        run: >-
+          python3 release-tools/scripts/release/image_release.py decide-visibility
+          --state "$RUNNER_TEMP/after.json"
+          --phase after
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Pull the version index without logging in
+        env:
+          GH_TOKEN: ""
+          GITHUB_TOKEN: ""
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python3 release-tools/scripts/release/image_release.py anonymous-pull \
+            --reference "$TAG" \
+            --expected-digest "$DIGEST"
+
+      - name: Plan whether the mutable tag may move
+        id: promote_plan
+        run: >-
+          python3 release-tools/scripts/release/image_release.py decide-latest
+          --state "$RUNNER_TEMP/after.json"
+          --candidate "$VERSION"
+          --github-output "$GITHUB_OUTPUT"
+
   publish:
     name: Verify and publish the release
-    needs: [classify, image]
-    if: needs.classify.outputs.image_release == 'true' && needs.image.result == 'success'
+    needs: [classify, image, image-reuse]
+    if: >-
+      always() &&
+      needs.classify.result == 'success' &&
+      needs.classify.outputs.image_release == 'true' &&
+      (needs.image.result == 'success' || needs.image-reuse.result == 'success') &&
+      needs.image.result != 'failure' &&
+      needs.image.result != 'cancelled' &&
+      needs.image-reuse.result != 'failure' &&
+      needs.image-reuse.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -807,7 +1029,7 @@ jobs:
       cancel-in-progress: false
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
-      PROMOTE: ${{ needs.image.outputs.promote }}
+      PROMOTE: ${{ needs.image.outputs.promote || needs.image-reuse.outputs.promote }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
@@ -888,11 +1110,14 @@ jobs:
 
   promote:
     name: Move the mutable image tag
-    needs: [classify, image, publish]
+    needs: [classify, image, image-reuse, publish]
     if: >-
+      always() &&
+      needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
-      needs.image.result == 'success' &&
-      needs.publish.result == 'success'
+      needs.publish.result == 'success' &&
+      (needs.image.result == 'success' || needs.image-reuse.result == 'success') &&
+      (needs.image.outputs.promote == 'move' || needs.image-reuse.outputs.promote == 'move')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -904,7 +1129,7 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       VERSION: ${{ needs.classify.outputs.version }}
-      DIGEST: ${{ needs.image.outputs.digest }}
+      DIGEST: ${{ needs.image.outputs.digest || needs.image-reuse.outputs.digest }}
     steps:
       - name: Checkout the workflow revision
         uses: actions/checkout@v7
@@ -946,6 +1171,53 @@ jobs:
               ;;
             *)
               echo "::error::refusing to move the mutable tag without a plan"
+              exit 1
+              ;;
+          esac
+
+  promote-keep:
+    name: Leave the mutable image tag where it is
+    needs: [classify, image, image-reuse, publish]
+    if: >-
+      always() &&
+      needs.classify.result == 'success' &&
+      needs.classify.outputs.image_release == 'true' &&
+      needs.publish.result == 'success' &&
+      (needs.image.result == 'success' || needs.image-reuse.result == 'success') &&
+      (needs.image.outputs.promote == 'keep' || needs.image-reuse.outputs.promote == 'keep')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: ghcr-looper-image
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.classify.outputs.version }}
+    steps:
+      - name: Checkout the workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Read the package before leaving the mutable tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/promote.json"
+
+      - name: Keep the mutable tag
+        run: |
+          set -euo pipefail
+          promote="$(python3 scripts/release/image_release.py decide-latest \
+            --state "$RUNNER_TEMP/promote.json" \
+            --candidate "$VERSION")"
+          case "$promote" in
+            *promote=keep*) ;;
+            *)
+              echo "::error::refusing to leave the mutable tag without a keep plan"
               exit 1
               ;;
           esac

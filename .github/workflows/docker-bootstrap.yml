@@ -71,10 +71,15 @@ jobs:
       - name: Restore the recorded bootstrap digest
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          python3 scripts/release/image_release.py fetch-record
-          --name "looper-bootstrap-digest-${{ github.run_id }}"
-          --output recorded-image/publication.json
+        run: |
+          set -euo pipefail
+          python3 scripts/release/image_release.py fetch-record \
+            --name "looper-bootstrap-digest-${{ github.run_id }}" \
+            --output recorded-image/publication.json \
+            --workflow .github/workflows/docker-bootstrap.yml \
+            --event workflow_dispatch \
+            --ref "${{ github.ref_name }}" \
+            --revision "${{ github.sha }}"
 
       - name: Read the package
         env:
@@ -208,8 +213,12 @@ jobs:
     name: Push the bootstrap tag
     needs: [guard, decide, build]
     if: >-
+      always() &&
       needs.guard.result == 'success' &&
       needs.decide.result == 'success' &&
+      needs.decide.outputs.action != 'reuse' &&
+      needs.build.result != 'failure' &&
+      needs.build.result != 'cancelled' &&
       (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -305,6 +314,12 @@ jobs:
           cache-from: type=gha,scope=docker-bootstrap-runtime
           cache-to: type=gha,mode=max,scope=docker-bootstrap-runtime
 
+      - name: Re-read the package before assigning the tag
+        if: needs.decide.outputs.action == 'build'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/assign.json"
+
       - name: Reuse the tag or refuse a different digest
         if: needs.decide.outputs.action == 'build'
         id: tag
@@ -315,7 +330,7 @@ jobs:
           set -euo pipefail
           [ -n "$DIGEST" ]
           python3 scripts/release/image_release.py decide-tag \
-            --state "$RUNNER_TEMP/before.json" \
+            --state "$RUNNER_TEMP/assign.json" \
             --tag "$BOOTSTRAP_TAG" \
             --built-digest "$DIGEST" \
             --github-output "$GITHUB_OUTPUT"
@@ -329,6 +344,26 @@ jobs:
           docker buildx imagetools create \
             --tag "ghcr.io/foolzzz/looper:${BOOTSTRAP_TAG}" \
             "ghcr.io/foolzzz/looper@${DIGEST}"
+
+      - name: Re-check the bootstrap tag before reattaching it
+        if: needs.decide.outputs.action == 'reattach'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/image_release.py fetch-record \
+            --name "looper-bootstrap-digest-${{ github.run_id }}" \
+            --output recorded-image/publication.json \
+            --workflow .github/workflows/docker-bootstrap.yml \
+            --event workflow_dispatch \
+            --ref "${{ github.ref_name }}" \
+            --revision "${{ github.sha }}"
+          python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/assign.json"
+          python3 scripts/release/image_release.py confirm-publication \
+            --state "$RUNNER_TEMP/assign.json" \
+            --tag "$BOOTSTRAP_TAG" \
+            --recorded recorded-image/publication.json \
+            --decided reattach
 
       - name: Point the bootstrap tag at the recorded digest
         if: needs.decide.outputs.action == 'reattach'
@@ -355,7 +390,16 @@ jobs:
           from pathlib import Path
 
           Path("recorded-image", "publication.json").write_text(
-              json.dumps({"index": os.environ["DIGEST"]}), encoding="utf-8"
+              json.dumps(
+                  {
+                      "index": os.environ["DIGEST"],
+                      "revision": os.environ["GITHUB_SHA"],
+                      "workflow": ".github/workflows/docker-bootstrap.yml",
+                      "event": os.environ["GITHUB_EVENT_NAME"],
+                      "ref": os.environ["GITHUB_REF_NAME"],
+                  }
+              ),
+              encoding="utf-8",
           )
           PY
 
@@ -390,6 +434,68 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$DIGEST" ]
+          python3 scripts/release/image_release.py admin-instructions \
+            --digest "$DIGEST" \
+            --tag "$BOOTSTRAP_TAG" \
+            --subject "Bootstrap image" >> "$GITHUB_STEP_SUMMARY"
+
+  reuse:
+    name: Reuse the recorded bootstrap image
+    needs: [guard, decide]
+    if: >-
+      needs.guard.result == 'success' &&
+      needs.decide.result == 'success' &&
+      needs.decide.outputs.action == 'reuse'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    env:
+      RECORDED_DIGEST: ${{ needs.decide.outputs.digest }}
+      BOOTSTRAP_TAG: bootstrap-${{ github.run_id }}
+    steps:
+      - name: Checkout the dispatched commit
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Refuse a repository or tag outside the fixed names
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REPOSITORY" = "foolzzz/looper" ]
+          case "$BOOTSTRAP_TAG" in
+            bootstrap-[0-9]*) ;;
+            *) echo "::error::refusing a tag outside the bootstrap- prefix"; exit 1 ;;
+          esac
+
+      - name: Re-check the bootstrap tag inside the lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/image_release.py fetch-record \
+            --name "looper-bootstrap-digest-${{ github.run_id }}" \
+            --output recorded-image/publication.json \
+            --workflow .github/workflows/docker-bootstrap.yml \
+            --event workflow_dispatch \
+            --ref "${{ github.ref_name }}" \
+            --revision "${{ github.sha }}"
+          python3 scripts/release/image_release.py fetch-state --output "$RUNNER_TEMP/locked.json"
+          python3 scripts/release/image_release.py confirm-publication \
+            --state "$RUNNER_TEMP/locked.json" \
+            --tag "$BOOTSTRAP_TAG" \
+            --recorded recorded-image/publication.json \
+            --decided reuse
+
+      - name: Write the digest and the package settings path
+        env:
+          DIGEST: ${{ needs.decide.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ]
+          [ -f recorded-image/publication.json ]
           python3 scripts/release/image_release.py admin-instructions \
             --digest "$DIGEST" \
             --tag "$BOOTSTRAP_TAG" \
