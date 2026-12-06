@@ -92,6 +92,7 @@ jobs:
         run: scripts/stage-dashboard.sh
       - name: Verify the staged dashboard exists
         run: test -f looper/web/dashboard/index.html
+      - uses: ./.github/actions/prepare-bubblewrap
       - name: Run installed tests against local stand-ins
         run: timeout 1800 uv run --no-sync python -m pytest -q -n auto -m installed -rs --durations=25 --junitxml=installed-results.xml
       - name: Report unverified paths
