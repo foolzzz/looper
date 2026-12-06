@@ -393,13 +393,17 @@ def test_per_use_override_inherits_pins_same_profile_persists_and_clears(
         assert by_id[other_use]["override_source"] is None
         assert by_id["processor.subscription"]["layer"] == "builtin"
 
-        # 4. Idempotent clear restores live following of parent.
+        # 4. Clearing one override leaves the other override intact; clear is idempotent and restores live following.
+        await _call("model_uses.set", {"use_id": other_use, "profile_id": _SONNET})
         cleared = await _call("model_uses.clear", {"use_id": use_id})
         assert cleared["status"] == "applied" and cleared["use"]["override_source"] is None
         assert cleared["use"]["layer"] == "role" and cleared["use"]["profile"]["profile_id"] == _HAIKU
+        assert await pool.fetchval("SELECT profile_id FROM model_use_overrides WHERE use_id = $1", other_use) == _SONNET
         cleared_again = await _call("model_uses.clear", {"use_id": use_id})
         assert cleared_again["status"] == "applied" and cleared_again["use"]["override_source"] is None
         assert await pool.fetchval("SELECT count(*) FROM model_use_overrides WHERE use_id = $1", use_id) == 0
+        await _call("model_uses.clear", {"use_id": other_use})
+        assert await pool.fetchval("SELECT count(*) FROM model_use_overrides") == 0
 
     run_db(check, monkeypatch)
 
