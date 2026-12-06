@@ -144,5 +144,12 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
                               allowlist=allowlist, on_rejected=on_rejected, bot_open_id=bot_open_id, bot_app_id=config["app_id"], backoff=True,
                               channel_id=channel_id, manager_id=manager_id, manager_running=manager_running,
                               resolve_chat=resolve_chat, stop_chat=stop_chat)
-    transport.on_card = adapter._card_action
+    async def card_response(event: dict[str, Any]) -> dict[str, Any] | None:
+        response = await adapter._card_action(event)
+        if response is not None and adapter.outbound_gate is not None:
+            # The stream can still acknowledge receipt at its protocol deadline.
+            await adapter.outbound_gate.wait(f"{adapter.channel_id}.card_response")
+        return response
+
+    transport.on_card = card_response
     return adapter

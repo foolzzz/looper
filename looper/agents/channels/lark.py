@@ -50,7 +50,7 @@ from . import lark_cli, lark_content, lark_quote
 from .lark_cli import MESSAGE_GONE_CODES, RECEIVE_EVENT, LarkCliError, LarkCliOutputError, mention
 from .lark_transport import (
     _CONSUMER_STOP_GRACE_SEC, DEFAULT_MAX_EVENT_BYTES, OVERSIZED_EVENT, CliTransport, LarkTransport,
-    LarkTransportKind, GatedLarkTransport,
+    LarkTransportKind, GatedLarkTransport, StartupLarkWrites,
 )
 from .lark_inbox import CatchupDropReason, LarkInbox, history_event
 from .lark_quote import QuoteKind, QuoteRead, QuoteRef
@@ -348,6 +348,14 @@ class LarkChannelAdapter(ChannelAdapter):
         if not self._transport.available():
             logger.warning("%s not started: its transport is unavailable", self.channel_id)
             return
+
+        if self.outbound_gate is not None:
+            writes = StartupLarkWrites(self._transport.inner, self.outbound_gate, self.channel_id)
+            self._transport.startup_writes = writes
+            self._channel_outbox.transport = writes
+            self._channel_outbox.startup_gate = self.outbound_gate
+            if self._cards is not None:
+                self._cards._transport = writes
 
         if self.channel_type == "lark":
             self._inbox = await LarkInbox.open(bus.runtime_root / ".local" / "lark" / self.channel_id / "inbox.sqlite3")

@@ -48,13 +48,16 @@ class TelegramWriteError(TelegramError):
 
 
 class GatedRequest(HTTPXRequest):
-    def __init__(self, gateway, *, enabled, inner=None, **kwargs):
+    def __init__(self, gateway, *, enabled, inner=None, startup_gate=None, **kwargs):
         super().__init__(**kwargs)
         self.gateway, self.enabled, self.inner = gateway, enabled, inner
+        self.startup_gate = startup_gate
 
     async def do_request(self, url: str, **kwargs: Any) -> tuple[int, bytes]:
         raw = self.inner or super().do_request
         method = url.rsplit('/', 1)[-1]
+        if method in WRITE_METHODS and self.startup_gate is not None:
+            await self.startup_gate.wait(f"{self.gateway.channel_id}.{method}")
         if method not in WRITE_METHODS or not (self.enabled() or outbox_attempt.get()):
             return await raw(url=url, **kwargs)
 

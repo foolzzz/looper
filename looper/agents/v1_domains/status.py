@@ -40,7 +40,12 @@ _CHANNELS["additionalProperties"] = _object({
                         "unhandled": _array(_CATCHUP_RECORD)},
                         ["pending", "dropped", "windows"]),
 }, ["channel_id", "channel_type", "channel", "healthy", "catchup"])
+_OUTBOUND_STARTUP_GATE = _object({
+    "open": _BOOL, "held_sends": _INT, "waited_seconds": {"type": ["number", "null"]},
+    "fallback_count": _INT, "fallback_caller": _NULL_STR,
+})
 _STATUS = _object({
+    "outbound_startup_gate": _OUTBOUND_STARTUP_GATE,
     "startup_steps": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
     "drain": DRAIN,
     "keepers": _object({"mode": {"const": "on"}, "attached": _INT, "candidates_at_start": _INT,
@@ -71,6 +76,7 @@ _COMPLETION = {"type": ["object", "null"], "properties": {
                  "failing", "checked_at", "cost_status", "unpriced_runs"], "additionalProperties": False}
 _HEALTH = _object({
     "status": {"const": "ok"}, "version": _STR, "pid": _INT, "started_at": _STR, "now": _STR,
+    "outbound_startup_gate": _OUTBOUND_STARTUP_GATE,
     "completion": _COMPLETION,
     "scheduler": _object({
         "running": _BOOL, "tick_seconds": {"type": ["number", "null"]},
@@ -97,6 +103,7 @@ async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "system.health":
         return {
             "completion": completion_service.health(),
+            **server.outbound_startup_status(),
             "status": "ok", "version": __version__, "pid": os.getpid(),
             "started_at": server._started_at.isoformat(), "now": datetime.now(timezone.utc).isoformat(),
             "scheduler": server._scheduler.health() if server._scheduler else {

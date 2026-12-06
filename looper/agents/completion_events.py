@@ -582,7 +582,8 @@ async def deliver_notices(bus: Any, *, ids: Sequence[int] | None = None, now: da
 
 async def fall_back(bus: Any, source: AgentAddress, *, reason: str, batch: uuid.UUID | None = None,
                     target: Target | None = None, states: Sequence[str] = ("pending",),
-                    record_id: int | None = None, rejected: bool = False) -> list[dict[str, Any]]:
+                    record_id: int | None = None, rejected: bool = False,
+                    defer_notice: bool = False) -> list[dict[str, Any]]:
     """Move the events (of ``batch``, or the chat ``target``'s in ``states``) to ``fallback`` and send their
     notices; the events moved. ``rejected``: the batch's reply was refused by its channel (not sent)."""
     rows = await store.fall_back(reason=reason, batch=batch, target=target.key if target is not None else None,
@@ -590,6 +591,6 @@ async def fall_back(bus: Any, source: AgentAddress, *, reason: str, batch: uuid.
                                  rejected=rejected)
     for row in rows:
         logger.info("completion fallback id=%s reason=%s", row["id"], reason)
-    if rows:
+    if rows and not defer_notice:
         await deliver_notices(bus, ids=[row["id"] for row in rows])
     return rows

@@ -28,6 +28,7 @@ from .proactive import store_body
 from .chat_routing import RouteDecision, RoutingSnapshot, load_snapshot
 from .lark_quote import QuoteRead, QuoteReader, QuoteRef, QuoteUnavailable
 from .startup import ChannelStartState, transient
+from .startup_gate import OutboundStartupGate
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +36,9 @@ logger = logging.getLogger(__name__)
 class ChannelRegistry:
     """Manages channel adapter lifecycle."""
 
-    def __init__(self, bus: MessageBus) -> None:
+    def __init__(self, bus: MessageBus, *, outbound_gate: OutboundStartupGate | None = None) -> None:
         self._bus = bus
+        self.outbound_gate = outbound_gate
         self._channels: dict[str, ChannelAdapter] = {}
         self._routing: dict[str, RoutingSnapshot] = {}
         self._mutation_locks: dict[str, asyncio.Lock] = {}
@@ -70,7 +72,7 @@ class ChannelRegistry:
                  "detail": f"{state['state']}: {state['last_error'] or ''}; next attempt: {state['next_attempt_at']}",
                  "fix": "Check Settings → Channels and the channel's credentials or transport."}
                 for channel_id, state in self._starts.items() if state["state"] != "running"] + self.down_checks \
-            + self.catchup_checks()
+            + self.catchup_checks() + (self.outbound_gate.checks() if self.outbound_gate else [])
 
     def catchup_checks(self) -> list[dict[str, str]]:
         checks = []
@@ -177,6 +179,7 @@ class ChannelRegistry:
                 adapter._resolve_chat = self.resolve_chat
         self._channels[adapter.channel_id] = adapter
         adapter.delivery_observer = lambda success: self.record_delivery(adapter.channel_id, success)
+        adapter.outbound_gate = self.outbound_gate
         await adapter.start(self._bus)
         logger.info("channel %s (%s) registered", adapter.channel_id, adapter.channel_type)
 
