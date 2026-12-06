@@ -524,6 +524,10 @@ class TelegramChannelAdapter(ChannelAdapter):
             await store_envelope_body(self.channel_id, envelope, text, chat=str(chat_id), group=chat_id < 0)
         receipt = (await self._send_answer(chat_id, text, message_id=envelope.message_id) if text
                    else DeliveryReceipt(channel="telegram", success=True))
+        note = None if self._bus is None else getattr(self._bus, "note_send_returned", None)
+        if text and receipt.success and note is not None:
+            # Before the card sends and the status-line await: a stop there must not replay a reply already sent.
+            note(envelope.message_id)
         for i, card in enumerate(cards):
             gated = chat_settings.outbound_enabled()
             key = derived_key(self.channel_id, f"card:{envelope.message_id}", i) if gated else None

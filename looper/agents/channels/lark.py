@@ -519,6 +519,10 @@ class LarkChannelAdapter(ChannelAdapter):
             receipt = await self._send_reply(corr_id, text, **receipt_kwargs)
         elif text:
             receipt = await self._send_message(chat_id, text, **receipt_kwargs)
+        note = None if self._bus is None else getattr(self._bus, "note_send_returned", None)
+        if text and receipt.success and note is not None:
+            # Before the card sends and the status-line await: a stop there must not replay a reply already sent.
+            note(envelope.message_id)
         for card in cards:
             sent = await self._answer_card(corr_id, chat_id, card)
             if not text:

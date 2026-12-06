@@ -286,6 +286,10 @@ class MessageBus:
         self._journal_lock = asyncio.Lock()
         self._queued_before_start: set[str] = set()
         self._settling: set[asyncio.Task[None]] = set()
+        # A channel send has returned and the outbound loop has not settled yet. A stop during that gap moves the
+        # ids into ``_sent_during_shutdown``, which compaction does not clear, so shutdown can mark them again.
+        self._send_returned: set[str] = set()
+        self._sent_during_shutdown: set[str] = set()
 
     @property
     def journal(self) -> MessageJournal:
@@ -320,6 +324,27 @@ class MessageBus:
         self._settling.add(task)
         task.add_done_callback(self._settling.discard)
 
+    def note_send_returned(self, message_id: str) -> None:
+        """The channel's send has returned. A stop before ``settle_sent`` still counts this id as delivered."""
+        self._send_returned.add(message_id)
+
+    def discard_send_returned(self, message_id: str) -> None:
+        """``settle_sent`` took the id: shutdown no longer needs the in-flight note."""
+        self._send_returned.discard(message_id)
+
+    def mark_send_returned(self) -> None:
+        """Settle every send that has returned and not yet been settled. No await: a signal handler can call it.
+
+        Startup compaction can clear the in-memory delivered set. The ids stay in ``_sent_during_shutdown`` so
+        ``shutdown`` marks them again after that compaction releases the journal lock.
+        """
+        if not self._send_returned:
+            return
+        ids = tuple(self._send_returned)
+        self._send_returned.clear()
+        self._sent_during_shutdown.update(ids)
+        self.settle_soon(ids)
+
     async def settle_handled_many(self, envelopes: Sequence[MessageEnvelope]) -> None:
         """``settle_handled`` for several messages in one journal write."""
         await self._journal.mark_delivered_many_async([e.message_id for e in envelopes if _journaled(e)])
@@ -353,7 +378,11 @@ class MessageBus:
 
         Messages for per-task agents are dropped instead: replaying them would
         re-run work for tasks that were stopped when the server restarted.
+        A second call does nothing: start-up replays once, before the supervisor starts, and ``start_all``
+        calls ``start`` again.
         """
+        if self._started:
+            return
         journal = self._journal
         await journal.run_exclusive(journal.transition)
         replay: list[MessageEnvelope] = []
@@ -541,9 +570,16 @@ class MessageBus:
                 await self._journal_io(lambda: None)
                 if self._settling:
                     await asyncio.gather(*self._settling, return_exceptions=True)
-                if self._started:
+                # Replay's compaction can clear a mark that landed while it held the journal. Put those ids
+                # back and compact once this call holds the lock, which is after that replay has finished.
+                pending = tuple(self._sent_during_shutdown)
+                if pending:
+                    self._journal.note_delivered(pending)
+                    await self._journal.mark_delivered_many_async(pending)
+                if self._started or pending:
                     await self._journal.run_exclusive(self._journal.compact)
                 self._started = False
+                self._sent_during_shutdown.clear()
             finally:
                 if self._journal_executor is not None:
                     self._journal_executor.shutdown(wait=False)

@@ -842,6 +842,30 @@ def stop_signal_handler(stop: asyncio.Event, *, exit_now: Callable[[int], Any] =
     return handler
 
 
+def _arm_startup_stop_signals(
+    loop: asyncio.AbstractEventLoop,
+    stop_event: asyncio.Event,
+    *,
+    exit_now: Callable[[int], Any],
+    prepare_stop: Callable[[int], None],
+) -> list[tuple[int, Any]]:
+    """Accept SIGINT and SIGTERM from here until ``loop.add_signal_handler`` replaces them.
+
+    The loop handlers stay where they are installed, once the service is running. A signal in this window
+    schedules the same ``stop_signal_handler`` on the loop.
+    """
+
+    def _handle(signum: int, _frame: Any) -> None:
+        loop.call_soon_threadsafe(stop_signal_handler(
+            stop_event, exit_now=exit_now, prepare_stop=lambda signum=signum: prepare_stop(signum)))
+
+    installed: list[tuple[int, Any]] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        installed.append((sig, signal.getsignal(sig)))
+        signal.signal(sig, _handle)
+    return installed
+
+
 async def shut_down_within(shutdown: Awaitable[None], *, deadline: float = SHUTDOWN_DEADLINE_SEC,
                            exit_now: Callable[[int], Any] = os._exit) -> None:
     """Run ``shutdown``; once it has taken ``deadline`` seconds, exit at once."""
@@ -1093,7 +1117,7 @@ async def _run_agent_system_watched(
         finally:
             # These handlers shadow the process defaults and point at an event nobody awaits once the episode
             # ends; remove them so a signal during the remaining start-up behaves like a healthy start's (the
-            # default disposition until the normal shutdown handlers install after the agents start).
+            # default disposition until start-up arms SIGINT and SIGTERM, just before journal replay).
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(sig)
         # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
@@ -1129,6 +1153,7 @@ async def _run_agent_system_watched(
             lease.on_restart = fence.restart
             lease.on_recovered = lambda seconds, paused: delayed_carry_on.append(
                 asyncio.ensure_future(overload_recovery.note_lease_episode(seconds, paused)))
+    startup_signal_previous: list[tuple[int, Any]] = []
     try:
         if ops.keeper_mode is KeeperMode.ON:
             n = len(str(runtime_root / keeper.RUNS_DIR / ("reviewer-" + "0" * 12) / keeper.SOCKET).encode())
@@ -1608,6 +1633,44 @@ async def _run_agent_system_watched(
             if interrupted := await fail_interrupted():
                 logger.warning("%d consult(s) of the advisor were interrupted by the restart and failed", interrupted)
             idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
+            # One event for a signal during replay and for one after the service is running.
+            stop_event = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def prepare_stop(sig: int) -> None:
+                nonlocal mode
+                mode = shutdown_mode(keeper_on=lease is not None, drain=drain, sig=sig)
+                logger.info("shutdown mode=%s", mode)
+                runner_turn.begin_service_shutdown()
+                registry.prepare_stop_all()
+
+            def prepare_stop_during_startup(sig: int) -> None:
+                prepare_stop(sig)
+                bus.mark_send_returned()
+                registry.cancel_outbound()
+
+            startup_signal_previous[:] = _arm_startup_stop_signals(
+                loop, stop_event, exit_now=fence.exit, prepare_stop=prepare_stop_during_startup)
+            # A composition test stands in a bus with no journal, so it has no start. A real bus replays here,
+            # once, while the start-up signals above are already armed; supervisor start calls start again and
+            # that call does nothing.
+            if getattr(bus, "start", None) is not None:
+                await bus.start()
+            if stop_event.is_set():
+                async def shut_down_during_startup() -> None:
+                    if end_explorers in task_rows.task_ended_listeners:
+                        task_rows.task_ended_listeners.remove(end_explorers)
+                    logger.info("shutting down agent system during start-up...")
+                    await registry.stop_all()
+                    await explorers.stop()
+                    await consults.stop()
+                    task_containers.install(None)
+                    await container_steward.stop()
+                    await bus.shutdown()
+                    logger.info("agent system stopped")
+
+                await shut_down_within(shut_down_during_startup(), exit_now=fence.exit)
+                return
             await supervisor.start_all()
             await fleet.sweep()
             expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
@@ -1666,17 +1729,8 @@ async def _run_agent_system_watched(
             ",".join(c["channel_id"] for c in registry.list_channels() if c.get("healthy")),
         )
 
-        # Wait for shutdown signal
-        stop_event = asyncio.Event()
-        loop = asyncio.get_running_loop()
-
-        def prepare_stop(sig: int) -> None:
-            nonlocal mode
-            mode = shutdown_mode(keeper_on=lease is not None, drain=drain, sig=sig)
-            logger.info("shutdown mode=%s", mode)
-            runner_turn.begin_service_shutdown()
-            registry.prepare_stop_all()
-
+        # The loop handlers replace the start-up ``signal.signal`` handlers. The callback is the same shutdown,
+        # without the start-up mark: a send that has returned has already been settled by the outbound loop.
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop_signal_handler(
                 stop_event, exit_now=fence.exit, prepare_stop=lambda sig=sig: prepare_stop(sig)))
@@ -1767,6 +1821,9 @@ async def _run_agent_system_watched(
         await shut_down_within(shut_down(), exit_now=fence.exit)
 
     finally:
+        for sig, previous in startup_signal_previous:
+            signal.signal(sig, previous)
+        startup_signal_previous.clear()
         from . import managers_api
         from .llmrec.control import install
         from .room import stop_run_session_sweep

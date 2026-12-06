@@ -193,6 +193,13 @@ class ChannelRegistry:
         for adapter in self._channels.values():
             adapter.prepare_stop()
 
+    def cancel_outbound(self) -> None:
+        """Cancel in-flight outbound loops. The caller marks sends that have already returned first."""
+        for adapter in self._channels.values():
+            task = getattr(adapter, "_outbound_task", None)
+            if task is not None and not task.done():
+                task.cancel()
+
     async def stop_all(self) -> None:
         self._stopping = True
         retries = list(self._retries.values())

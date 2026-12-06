@@ -28,6 +28,7 @@ def settle_sent(bus: MessageBus, envelope: MessageEnvelope) -> None:
     transient envelope (a status) was never journaled and is not marked, as ``subscribe`` would not mark it.
     """
     if _journaled(envelope):
+        bus.discard_send_returned(envelope.message_id)
         bus.settle_soon([envelope.message_id])
 
 
