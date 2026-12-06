@@ -19,12 +19,11 @@ boundaries directly without substring heuristics or scope/alias analysis:
    in ``looper/agents/agent_settings.py``, or as a direct ``Launch(...)`` call target registered
    in ``MAPPED_SITES`` (with verified ``role``) or ``EXEMPTIONS``. Aliased imports, ``x.Launch``,
    ``from ...agent_settings import *``, ``getattr(..., "Launch")``, and non-call value uses of
-   ``Launch`` are rejected as ``indirect_launch_reference``. Any ``dataclasses.replace``,
-   ``copy.replace``, bare/aliased ``replace``, or ``.__replace__`` call that sets ``role=...``
-   (anywhere in ``looper/``, avoiding type-inference gaps on untyped/``Any``/expression arguments)
-   — or unpacks ``**kwargs`` in a module referencing ``Launch`` — is scanned as a ``launch`` site
-   requiring registration and role verification; field-only updates that leave ``role`` untouched
-   stay allowed.
+   ``Launch`` are rejected as ``indirect_launch_reference``. Inside a module that references
+   ``Launch``, any ``dataclasses.replace``, ``copy.replace``, bare/aliased ``replace``, or
+   ``.__replace__`` call that sets ``role=...`` or unpacks ``**kwargs`` is scanned as a ``launch``
+   site requiring registration and role verification; field-only updates that leave ``role``
+   untouched stay allowed, and modules that do not reference ``Launch`` are not flagged.
 3. Every ``RuntimeAdapter`` command-builder reference outside ``looper/agents/runtimes/`` maps to
    ``REGISTRY`` use id(s).
 4. Every direct ``anthropic`` / ``openai`` SDK import under ``looper/`` is explicitly exempted
@@ -320,7 +319,7 @@ class _SiteScanner(ast.NodeVisitor):
         self._replace_aliases = replace_aliases
         self._functions: list[str] = []
         self._counts: dict[tuple[str, str, str], int] = {}
-        self._pending_star_replaces: list[tuple[str, str]] = []
+        self._sites: list[tuple[bool, Site]] = []
         self.references_launch = False
         self.sites: list[Site] = []
         self.runtime_launch_imports: list[Site] = []
@@ -342,19 +341,30 @@ class _SiteScanner(ast.NodeVisitor):
         return Site(kind, self._rel_path, qual, index, target, role_kind, static_roles)
 
     def _record(
-        self, kind: str, target: str, *, role_kind: str = "", static_roles: tuple[str, ...] = ()
+        self,
+        kind: str,
+        target: str,
+        *,
+        role_kind: str = "",
+        static_roles: tuple[str, ...] = (),
+        requires_launch_ref: bool = False,
     ) -> None:
-        self.sites.append(
-            self._next_site(kind, self._qual(), target, role_kind=role_kind, static_roles=static_roles)
+        self._sites.append(
+            (
+                requires_launch_ref,
+                self._next_site(kind, self._qual(), target, role_kind=role_kind, static_roles=static_roles),
+            )
         )
 
     def _record_runtime_import(self, target: str) -> None:
         self.runtime_launch_imports.append(self._next_site("launch_import", self._qual(), target))
 
     def finalize(self) -> None:
-        if self.references_launch:
-            for qual, target in self._pending_star_replaces:
-                self.sites.append(self._next_site("launch", qual, target, role_kind="missing"))
+        self.sites = [
+            site
+            for requires_launch_ref, site in self._sites
+            if not requires_launch_ref or self.references_launch
+        ]
 
     def _resolve_module(self, module: str | None, level: int) -> str | None:
         if level == 0:
@@ -469,11 +479,21 @@ class _SiteScanner(ast.NodeVisitor):
         if replace_target is not None:
             role_node = next((kw.value for kw in node.keywords if kw.arg == "role"), None)
             if role_node is not None:
-                self.references_launch = True
                 role_kind, static_roles = _classify_role(role_node)
-                self._record("launch", replace_target, role_kind=role_kind, static_roles=static_roles)
+                self._record(
+                    "launch",
+                    replace_target,
+                    role_kind=role_kind,
+                    static_roles=static_roles,
+                    requires_launch_ref=True,
+                )
             elif any(kw.arg is None for kw in node.keywords):
-                self._pending_star_replaces.append((self._qual(), replace_target))
+                self._record(
+                    "launch",
+                    replace_target,
+                    role_kind="missing",
+                    requires_launch_ref=True,
+                )
         attr_name = _getattr_literal(node)
         if attr_name == "Launch":
             self.references_launch = True
@@ -1163,7 +1183,9 @@ def test_negative_control_runtime_launch_import_in_type_only_module_fails(
             True,
         ),
         (
+            "from __future__ import annotations\n"
             "import dataclasses\n"
+            "from .agent_settings import Launch\n"
             "def f(existing):\n"
             "    return dataclasses.replace(existing, role=None)\n",
             "replace",
@@ -1186,7 +1208,7 @@ def test_negative_control_runtime_launch_import_in_type_only_module_fails(
         "copy-replace",
         "aliased-copy-replace",
         "dunder-replace",
-        "unannotated-without-launch-import",
+        "unannotated-in-unregistered-launch-module",
         "kwargs-unpack-in-launch-module",
     ],
 )
@@ -1203,6 +1225,51 @@ def test_negative_control_replace_role_forms_fail(
             0, ("unregistered_launch_module", ("module", "looper/agents/replace_role.py", "<module>", 0, "Launch"))
         )
     assert [(v.code, v.key) for v in problems] == expected
+
+
+def test_negative_control_unrelated_dataclass_replace_role_outside_launch_module_passes(tmp_path: Path) -> None:
+    non_launch_source = (
+        "from dataclasses import dataclass, replace\n"
+        "import copy\n"
+        "import dataclasses\n"
+        "@dataclass(frozen=True)\n"
+        "class Member:\n"
+        "    name: str\n"
+        "    role: str\n"
+        "def promote(member: Member, new_role: str, changes: dict[str, str]) -> tuple[Member, Member, Member, Member]:\n"
+        "    return (\n"
+        "        dataclasses.replace(member, role=new_role),\n"
+        "        copy.replace(member, role=new_role),\n"
+        "        member.__replace__(role=new_role),\n"
+        "        replace(member, **changes),\n"
+        "    )\n"
+    )
+    compile(non_launch_source, "unrelated_member.py", "exec")
+    non_launch_scan = _scan_snippet(tmp_path, "unrelated_member.py", non_launch_source)
+    assert non_launch_scan.launch_modules == frozenset()
+    assert non_launch_scan.sites == ()
+    assert check_sites(non_launch_scan, mapped={}, exemptions={}, type_only_modules={}) == []
+
+    launch_module_dir = tmp_path / "with_launch"
+    launch_source = (
+        "from __future__ import annotations\n"
+        "import dataclasses\n"
+        "from looper.agents.agent_settings import Launch\n"
+        "def promote(member, new_role: str, launch: Launch):\n"
+        "    return dataclasses.replace(member, role=new_role), launch\n"
+    )
+    compile(launch_source, "launch_module_replace.py", "exec")
+    launch_scan = _scan_snippet(launch_module_dir, "launch_module_replace.py", launch_source)
+    assert launch_scan.launch_modules == frozenset({"looper/agents/launch_module_replace.py"})
+    problems = check_sites(
+        launch_scan,
+        mapped={},
+        exemptions={},
+        type_only_modules={"looper/agents/launch_module_replace.py": "Type annotations only."},
+    )
+    assert [(v.code, v.key) for v in problems] == [
+        ("unregistered_launch", ("launch", "looper/agents/launch_module_replace.py", "promote", 0, "replace")),
+    ]
 
 
 def test_negative_control_registered_replace_checks_role(tmp_path: Path) -> None:
