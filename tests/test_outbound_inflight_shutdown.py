@@ -7,6 +7,7 @@ import pytest
 from telegram import Bot
 
 from looper.agents.channels import outbound
+from looper.agents.supervisor import cancel_tasks
 from looper.agents.channels.telegram_request import GatedRequest, TelegramOutboxTransport
 from looper.db import channel_outbox as db
 from tests.db_support import run_db
@@ -26,6 +27,8 @@ from tests.db_support import run_db
     ],
 )
 def test_graceful_stop_during_send(monkeypatch, protocol, phase, downtime, expected):
+    monkeypatch.setattr(outbound, 'TELEGRAM_STOP_WAIT_SECONDS', .05 if protocol == 'telegram' else .5)
+
     async def check(pool):
         paused = asyncio.Event()
         requests = []
@@ -95,7 +98,10 @@ def test_graceful_stop_during_send(monkeypatch, protocol, phase, downtime, expec
                     before_stop = [] if phase == 'before_write' else [write]
                     assert requests == before_stop
                 finally:
+                    started = asyncio.get_running_loop().time()
                     await box.stop()
+                    if protocol == 'lark':
+                        assert asyncio.get_running_loop().time() - started < .3
             assert sending.cancelled()
             stopped = await db.get(row['id'])
             assert stopped['state'] == 'sending'
@@ -124,3 +130,164 @@ def test_graceful_stop_during_send(monkeypatch, protocol, phase, downtime, expec
                 await request.shutdown()
 
     run_db(check, monkeypatch, timeout=5)
+
+
+@pytest.mark.parametrize('scenario', [
+    'response', 'no_response', 'pending', 'global_deadline', 'shared_budget', 'idle', 'pre_transport', 'rate_limit',
+])
+def test_telegram_stop_waits_for_entered_sends(monkeypatch, scenario):
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+    from looper.agents.serve import shut_down_within
+
+    async def check(pool):
+        loop = asyncio.get_running_loop()
+        now = await pool.fetchval("SELECT clock_timestamp() + interval '10 seconds'")
+        channel = 'channel-telegram'
+        gateway = outbound.Gateway(channel)
+        entered = asyncio.Event()
+        second_entered = asyncio.Event()
+        response = asyncio.Event()
+        calls = []
+
+        if scenario == 'pre_transport':
+            async def mark_attempted(*args, **kwargs):
+                entered.set()
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(db, 'mark_attempted', mark_attempted)
+            monkeypatch.setattr(outbound, 'TELEGRAM_STOP_WAIT_SECONDS', .5)
+
+        async def telegram_request(url, *, request_data, **kwargs):
+            assert url.endswith('/sendMessage')
+            calls.append(str(request_data.parameters['chat_id']))
+            (entered if len(calls) == 1 else second_entered).set()
+            await response.wait()
+            if scenario == 'rate_limit':
+                return 429, b'{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":1}}'
+            return 200, json.dumps({'ok': True, 'result': {
+                'message_id': 41, 'date': 0, 'chat': {'id': 123, 'type': 'private'},
+            }}).encode()
+
+        request = GatedRequest(gateway, enabled=lambda: True, inner=telegram_request)
+        bot = Bot('123:test', request=request, get_updates_request=request)
+        transport = TelegramOutboxTransport(lambda: bot)
+        box = outbound.Outbox(channel, transport, gateway, protocol='telegram', clock=lambda: now)
+        adapter = TelegramChannelAdapter(allowlist=SenderAllowlist(channel, frozenset({'123'})),
+                                         bot_token='123:test')
+        adapter._channel_outbox = box
+        adapter._requests = (request,)
+        exits = []
+
+        async def submit(target, chat='123'):
+            return await target.send('send', chat, {'text': 'hello'}, None, f'key-{chat}', 'notify')
+
+        elapsed = None
+
+        async def stop():
+            nonlocal elapsed
+            started = loop.time()
+            try:
+                await adapter.stop()
+            finally:
+                elapsed = loop.time() - started
+
+        await box.start()
+        if scenario == 'idle':
+            await stop()
+            print(f'{scenario}: {elapsed:.3f}s')
+            assert elapsed < .2
+            assert calls == []
+            return
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(submit(box))
+            await entered.wait()
+            row, = await pool.fetch('SELECT * FROM channel_outbox')
+            assert row['state'] == 'sending'
+            if scenario == 'shared_budget':
+                monkeypatch.setattr(outbound, 'TELEGRAM_STOP_WAIT_SECONDS', .4)
+                other = outbound.Outbox('other-telegram', transport, outbound.Gateway('other-telegram'),
+                                        protocol='telegram', clock=lambda: now)
+                tasks.create_task(submit(other, '456'))
+                await second_entered.wait()
+
+                async def stop_both():
+                    await box.stop()
+                    await other.stop()
+
+                started = loop.time()
+                await shut_down_within(stop_both(), deadline=1.5, exit_now=exits.append)
+                assert not exits
+                assert .35 <= loop.time() - started < .7
+                assert calls == ['123', '456']
+                await request.shutdown()
+                return
+            if scenario == 'global_deadline':
+                shutdown_task = None
+
+                async def stop_late():
+                    nonlocal shutdown_task
+                    shutdown_task = asyncio.current_task()
+                    await asyncio.sleep(.1)
+                    await stop()
+
+                started = loop.time()
+                await shut_down_within(stop_late(), deadline=.6, exit_now=exits.append)
+                total = loop.time() - started
+                if exits:
+                    await cancel_tasks([shutdown_task])
+                assert not exits, 'the service hard deadline fired during Telegram stop'
+                assert .1 <= elapsed < .5
+                assert total < .6
+            else:
+                stopping = tasks.create_task(stop())
+                # Let the stop coroutine run before the response or another submission.
+                await asyncio.sleep(0)
+                if scenario == 'pending':
+                    pending = tasks.create_task(submit(box, '456'))
+                    await asyncio.sleep(.1)
+                    try:
+                        assert not stopping.done(), 'the first response is still outstanding'
+                        second, = await pool.fetch("SELECT * FROM channel_outbox WHERE chat = '456'")
+                        assert second['state'] == 'pending' and second['attempts'] == 0
+                        assert second['first_possible_at'] is None and calls == ['123']
+                    finally:
+                        response.set()
+                if scenario in {'response', 'rate_limit'}:
+                    response.set()
+                await stopping
+            print(f'{scenario}: {elapsed:.3f}s')
+
+        if scenario == 'no_response':
+            assert 4.9 <= elapsed < 5.8
+        if scenario == 'pre_transport':
+            assert elapsed < .3
+            released = await db.get(row['id'])
+            assert released['state'] == 'pending' and released['first_possible_at'] is None
+            assert calls == []
+            return
+        if scenario == 'pending':
+            assert pending.cancelled()
+            assert await pool.fetchrow('SELECT * FROM channel_outbox WHERE id = $1', second['id']) == second
+            assert calls == ['123']
+            # Check the row before restarting, when normal scanning may deliver it.
+            return
+        restarted = outbound.Outbox(channel, transport, outbound.Gateway(channel),
+                                    protocol='telegram', clock=lambda: now)
+        try:
+            if scenario == 'rate_limit':
+                assert (await db.get(row['id']))['state'] == 'sending'
+            receipt = await submit(restarted)
+            recovered = await db.get(row['id'])
+            if scenario == 'response':
+                assert recovered['state'] == 'sent' and recovered['external_id'] == '41'
+                assert receipt.external_ids == ('41',)
+            else:
+                assert recovered['state'] == 'uncertain' and recovered['external_id'] is None
+                assert receipt.result == outbound.PostOutcome.UNKNOWN
+            assert calls == ['123']
+        finally:
+            await restarted.stop()
+
+    run_db(check, monkeypatch, timeout=9)

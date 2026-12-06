@@ -117,7 +117,7 @@ Keep both named volumes. Check migration and backup logs, then retry the same ve
 
 The service settles unfinished run records as interrupted and may redispatch a saved step with a new run ID and an existing workspace. Check outbox receipts, remote Git refs and commits, and existing PR comments before manual retries. A sent outbox receipt with the same channel and business key can be reused. A new key, a direct send or an operation outside the outbox may repeat an external write.
 
-If graceful shutdown interrupts a Telegram outbox send after it enters the transport, a row still in `sending` becomes `uncertain` on restart. This can happen before the HTTP request is written, while waiting for the response, or after a successful response if shutdown interrupts the database write. An `uncertain` row has no external message ID, and the outbox never resends it. The message may already be in the chat. A committed `sent` receipt retains its message ID. Lark can retry with the original key while both the one-hour deduplication window and the 15-minute delivery deadline remain open.
+During graceful shutdown, the Telegram outbox stops claiming rows and waits for sends already in the transport to record a successful response. Telegram outboxes share up to five seconds within the service's 15-second shutdown budget. A committed `sent` receipt retains its message ID. A row still in `sending` becomes `uncertain` on restart. The message may already be in the chat, and the outbox never resends it. Lark can retry with the original key while both the one-hour deduplication window and the 15-minute delivery deadline remain open.
 
 ## Not supported yet
 
