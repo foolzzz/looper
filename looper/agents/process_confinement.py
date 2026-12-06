@@ -114,6 +114,9 @@ _PROCESS_RULES = (
     '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
     "(deny job-creation)",
 )
+# /bin/ps is setuid. Seatbelt refuses that exec unless the child leaves the sandbox.
+# A confined process identifies other processes with ps, so the profile allows this one binary out.
+SETUID_PS_EXEC = '(allow process-exec (literal "/bin/ps") (with no-sandbox))'
 
 
 class ConfinementError(RunStartError):
@@ -510,6 +513,7 @@ def render_seatbelt(rules: _Rules) -> str:
     lines.extend(database_tcp_denies(rules.tcp_ports))
     lines.extend(unix_socket_denies(rules.unix_sockets))
     lines.extend(_PROCESS_RULES)
+    lines.append(SETUID_PS_EXEC)
     return "\n".join(lines) + "\n"
 
 
