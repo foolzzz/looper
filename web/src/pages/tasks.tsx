@@ -41,6 +41,7 @@ import {
   type ManagerInfo,
 } from "@/lib/api";
 import { useProjects } from "@/lib/use-projects";
+import { fetchModelUses, type ModelUseCompatibleProfile } from "@/lib/api-model-uses";
 import { AgentProfileSelect } from "@/components/agent-profiles";
 import { ScheduledBadge } from "@/components/scheduled-badge";
 import { AGENT_PROFILE } from "@/lib/settings-pages";
@@ -174,7 +175,23 @@ const TASK_ROLES: { id: TaskRole; label: string }[] = [
 type ProfileChoice = Partial<Record<TaskRole, string>>;
 
 /** The Agent Profile of each of the task's roles: from the settings (nothing chosen), or one for this task. */
-function TaskProfilesField({ value, onChange, fixed = {} }: { value: ProfileChoice; fixed?: ProfileChoice; onChange: (value: ProfileChoice) => void }) {
+function TaskProfilesField({
+  value,
+  onChange,
+  fixed = {},
+  advisorOn = false,
+  advisorProfile = "",
+  onAdvisorChange,
+  advisorProfiles = [],
+}: {
+  value: ProfileChoice;
+  fixed?: ProfileChoice;
+  onChange: (value: ProfileChoice) => void;
+  advisorOn?: boolean;
+  advisorProfile?: string;
+  onAdvisorChange?: (profileId: string) => void;
+  advisorProfiles?: ModelUseCompatibleProfile[];
+}) {
   return (
     <fieldset className="space-y-2">
       <legend className="text-sm font-medium text-muted-foreground">{AGENT_PROFILE.plural}</legend>
@@ -193,10 +210,33 @@ function TaskProfilesField({ value, onChange, fixed = {} }: { value: ProfileChoi
             />
           </div>
         ))}
+        {advisorOn && (
+          <div className="contents" data-create-advisor-row="true">
+            <label htmlFor="new-task-profile-advisor" className="pt-2 text-xs text-muted-foreground">
+              Advisor · 顾问
+            </label>
+            <select
+              id="new-task-profile-advisor"
+              value={advisorProfile}
+              onChange={(e) => onAdvisorChange?.(e.target.value)}
+              className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+            >
+              <option value="">Wait for Planner initialization / 等待规划者初始化</option>
+              {advisorProfiles.map((item) => (
+                <option key={item.profile_id} value={item.profile_id} disabled={!item.compatible}>
+                  {item.compatible || item.reasons.length === 0
+                    ? item.name
+                    : `${item.name} (incompatible: ${item.reasons.join(", ")})`}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </div>
       <p className="text-xs text-muted-foreground">
         Optional. A chosen {AGENT_PROFILE.name} runs that role for this task only, over the project&apos;s{" "}
         {AGENT_PROFILE.plural} and Settings → Roles.
+        {advisorOn && " Leave Advisor empty to let the Planner initialize it from compatible profiles."}
       </p>
     </fieldset>
   );
@@ -337,6 +377,8 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const workflowKey = newWorkflow ?? projects?.find((p) => p.project_id === newProject)?.default_workflow ?? "none";
   const fixedProfiles = workflows.rows.find((w) => w.key === workflowKey)?.profiles ?? {};
   const [newProfiles, setNewProfiles] = useState<ProfileChoice>({});
+  const [newAdvisorProfile, setNewAdvisorProfile] = useState("");
+  const [advisorCompatible, setAdvisorCompatible] = useState<ModelUseCompatibleProfile[]>([]);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
   const [scheduleNames, setScheduleNames] = useState<Record<string, string>>({});
@@ -509,6 +551,24 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
 
   const chosenProject = projects?.find((p) => p.project_id === newProject) ?? null;
   const isNewProject = newProject === NEW_PROJECT;
+  const createAdvisorOn = !isNewProject && chosenProject?.advisor === "on";
+  useEffect(() => {
+    if (!showCreate || !createAdvisorOn) {
+      setNewAdvisorProfile("");
+      return;
+    }
+    let alive = true;
+    fetchModelUses()
+      .then((res) => {
+        if (!alive) return;
+        const adv = res.uses.find((u) => u.id === "advisor");
+        setAdvisorCompatible(adv?.compatible_profiles ?? []);
+      })
+      .catch(() => {
+        if (alive) setAdvisorCompatible([]);
+      });
+    return () => { alive = false; };
+  }, [showCreate, createAdvisorOn]);
   const projectChosen = isNewProject ? !!newProjectName.trim() : !!chosenProject;
   /** The directory a task without its own work_dir would run in. */
   const defaultWorkDir = isNewProject ? newProjectDir.trim() : chosenProject?.work_dir || "";
@@ -530,6 +590,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
     setNewProjectDesc("");
     setNewProjectBackground("");
     setNewProfiles({});
+    setNewAdvisorProfile("");
     setNewWorkflow(null);
   };
 
@@ -549,6 +610,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
       workflow: workflows.rows.length ? workflowKey : undefined,
       work_dir: newWorkDir.trim() || undefined,
       profile_overrides: Object.keys(overrides).length ? overrides : undefined,
+      advisor_profile_id: createAdvisorOn && newAdvisorProfile ? newAdvisorProfile : undefined,
       workspace_mode: newWorkspace.mode || undefined,
       base: newWorkspace.base.trim() || undefined,
     };
@@ -1116,7 +1178,15 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
               <WorkflowField rows={workflows.rows} value={workflowKey} onChange={setNewWorkflow}
                 preview={{ projectId: isNewProject ? null : newProject || null, profiles: newProfiles }} />
               {workflows.error && <p role="alert" className="text-xs text-destructive">{workflows.error}</p>}
-              <TaskProfilesField value={newProfiles} onChange={setNewProfiles} fixed={fixedProfiles} />
+              <TaskProfilesField
+                value={newProfiles}
+                onChange={setNewProfiles}
+                fixed={fixedProfiles}
+                advisorOn={createAdvisorOn}
+                advisorProfile={newAdvisorProfile}
+                onAdvisorChange={setNewAdvisorProfile}
+                advisorProfiles={advisorCompatible}
+              />
               <p className="text-xs text-muted-foreground">
                 The task is created <strong>ready, not started</strong>: review and edit its configuration, then press Start.
               </p>

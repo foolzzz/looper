@@ -244,6 +244,11 @@ async def create_task(
     origin_thread: str | None = None,
     origin_reply_route: Mapping[str, str] | None = None,
     client_id: str | None = None,
+    advisor_profile_state: str | None = None,
+    advisor_profile_id: str | None = None,
+    advisor_profile_code: str | None = None,
+    advisor_profile_reason: str | None = None,
+    advice_check_profile_id: str | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any]:
     """Insert a task; ``schedule_id`` names the schedule that fired it, ``budget_usd`` its own spend cap.
@@ -265,19 +270,33 @@ async def create_task(
     config_json = _config_json(config)
     # Real paths are what tasks.select compares. The stored text stays as the caller wrote it.
     real_work, real_space = canonical_directory(work_dir), canonical_directory(workspace_dir)
-    origin_column = ", origin_session" if origin_session is not None else ""
-    origin_value = ", $28" if origin_session is not None else ""
-    real_values = "$29, $30" if origin_session is not None else "$28, $29"
+    extra_columns: list[str] = []
+    extra_params: list[Any] = []
+    for col, val in (
+        ("origin_session", origin_session),
+        ("advisor_profile_state", advisor_profile_state),
+        ("advisor_profile_id", advisor_profile_id),
+        ("advisor_profile_code", advisor_profile_code),
+        ("advisor_profile_reason", advisor_profile_reason),
+        ("advice_check_profile_id", advice_check_profile_id),
+    ):
+        if val is not None:
+            extra_columns.append(col)
+            extra_params.append(val)
+    extra_sql = "".join(f", {col}" for col in extra_columns)
+    extra_placeholders = "".join(f", ${i}" for i in range(28, 28 + len(extra_params)))
+    real_start = 28 + len(extra_params)
+    real_values = f"${real_start}, ${real_start + 1}"
     await pool.execute(
         f"""
         INSERT INTO tasks (id, requirement, goal_id, work_dir, project_id,
                            config, status, correlation_id, origin_channel_id, chat_id, original_user_text, title,
                            created_at, updated_at, schedule_id, budget_usd, chat_kind, chat_mention,
                            workspace_dir, workspace_mode, workspace_base, manager_id, template, origin_thread,
-                           client_id, origin_reply_route, workflow, chat_group{origin_column},
+                           client_id, origin_reply_route, workflow, chat_group{extra_sql},
                            work_dir_real, workspace_dir_real)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14, $15, $16, $17, $18, $19, $20,
-                $21, $22::jsonb, $23, $24, $25::jsonb, $26::jsonb, $27{origin_value}, {real_values})
+                $21, $22::jsonb, $23, $24, $25::jsonb, $26::jsonb, $27{extra_placeholders}, {real_values})
         ON CONFLICT (id) DO NOTHING
         """,
         task_id, requirement, goal_id, work_dir, project_id,
@@ -287,7 +306,7 @@ async def create_task(
         origin_thread or None, client_id,
         json.dumps(dict(origin_reply_route)) if origin_reply_route is not None else None,
         json.dumps(dict(workflow)) if workflow is not None else None, chat_group,
-        *([origin_session] if origin_session is not None else []),
+        *extra_params,
         real_work, real_space,
     )
     return {"task_id": task_id, "created_at": now.isoformat()}
@@ -562,6 +581,74 @@ async def _clear_restart_plan(conn: asyncpg.Connection, task_id: str) -> None:
     await conn.execute("DELETE FROM task_steps WHERE task_id = $1", task_id)
     await conn.execute("DELETE FROM task_plans WHERE task_id = $1", task_id)
     await conn.execute("DELETE FROM agent_sessions WHERE agent_id = $1", planner_agent_id(task_id))
+    # Replanning resets Planner-initialized / off / defaulted advisor profile state to pending (while project
+    # advisor is still on) so the new planning pass initializes again; user choices and legacy NULL stay intact.
+    await conn.execute(
+        """
+        UPDATE tasks
+           SET advisor_profile_state = CASE
+                   WHEN advisor_profile_state IN ('planner', 'off', 'defaulted')
+                   THEN CASE WHEN (SELECT advisor FROM projects WHERE id = tasks.project_id) = 'on'
+                             THEN 'pending' ELSE NULL END
+                   ELSE advisor_profile_state
+               END,
+               advisor_profile_id = CASE
+                   WHEN advisor_profile_state IN ('planner', 'off', 'defaulted') THEN NULL
+                   ELSE advisor_profile_id
+               END,
+               advisor_profile_code = CASE
+                   WHEN advisor_profile_state IN ('planner', 'off', 'defaulted') THEN NULL
+                   ELSE advisor_profile_code
+               END,
+               advisor_profile_reason = CASE
+                   WHEN advisor_profile_state IN ('planner', 'off', 'defaulted') THEN NULL
+                   ELSE advisor_profile_reason
+               END
+         WHERE id = $1
+        """,
+        task_id,
+    )
+
+
+async def update_advisor_profile(
+    task_id: str,
+    *,
+    state: str | None,
+    profile_id: str | None,
+    code: str | None = None,
+    reason: str | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Persist a task's advisor profile state and selection. Callers must go through ``agents.advisor_profile``."""
+    pool = pool or get_pool()
+    result = await pool.execute(
+        """
+        UPDATE tasks
+           SET advisor_profile_state = $2,
+               advisor_profile_id = $3,
+               advisor_profile_code = $4,
+               advisor_profile_reason = $5,
+               updated_at = now()
+         WHERE id = $1
+        """,
+        task_id, state, profile_id, code, reason,
+    )
+    return result == "UPDATE 1"
+
+
+async def update_advice_check_profile(
+    task_id: str,
+    profile_id: str | None,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Persist a task's user-chosen advice_check profile override (NULL clears). Call via ``agents.advisor_profile``."""
+    pool = pool or get_pool()
+    result = await pool.execute(
+        "UPDATE tasks SET advice_check_profile_id = $2, updated_at = now() WHERE id = $1",
+        task_id, profile_id,
+    )
+    return result == "UPDATE 1"
 
 
 _RESET_FOR_RESTART = """

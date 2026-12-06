@@ -36,6 +36,7 @@ const GROUP_ORDER = [
   "conversation",
   "task_execution",
   "message_processing",
+  "platform_feature",
   "review_advice",
   "memory",
 ] as const;
@@ -44,7 +45,8 @@ const GROUP_LABELS: Record<string, { title: string; hint: string }> = {
   conversation: { title: "对话", hint: "与操作者交互的常驻管家会话及其派生回合" },
   task_execution: { title: "任务执行", hint: "任务规划、步骤执行、评审、咨询、探索与任务管家" },
   message_processing: { title: "消息处理", hint: "消息订阅读取、线索提取、意图分类与回溯（processor 共用同一角色配置）" },
-  review_advice: { title: "建议与审查", hint: "运行建议、建议核验与对外动作审查" },
+  platform_feature: { title: "平台功能", hint: "由用户按任务启用并在任务下配置模型的平台功能；此处设置仅作为全局缺省候选" },
+  review_advice: { title: "对外审查", hint: "在对外动作发出前进行审查" },
   memory: { title: "记忆", hint: "私密运行中的记忆起草与记忆复盘" },
 };
 
@@ -64,8 +66,14 @@ const USE_COPY: Record<string, { title: string; purpose: string }> = {
   "processor.intent_recognition": { title: "消息处理 · 意图识别", purpose: "不带工具对消息意图进行分类。" },
   "processor.leads_backfill": { title: "消息处理 · 线索回溯", purpose: "不带工具从历史消息中回溯线索。" },
   leads_check: { title: "线索核验", purpose: "不带工具复核线索提取的结果。" },
-  advisor: { title: "顾问", purpose: "不带工具为其他运行提供建议。" },
-  advice_check: { title: "建议核验", purpose: "不带工具核验另一运行拟采纳的建议。" },
+  advisor: {
+    title: "顾问",
+    purpose: "按任务配置的平台功能（新任务由规划者初始化，用户可在任务 Agents 区覆盖）。此处仅为规划者初始化时看到的全局缺省候选，并非单个任务的生效模型。",
+  },
+  advice_check: {
+    title: "建议核验",
+    purpose: "顾问的配套核验（不由规划者初始化；用户可在任务 Agents 区覆盖，未覆盖时使用此处全局缺省，再否则用内置 Sonnet）。",
+  },
   outbound_check: { title: "对外动作审查", purpose: "在对外动作发出前进行审查。" },
   memory_draft: { title: "记忆草稿", purpose: "在私密运行中不带工具起草记忆笔记。" },
   memory_retro: { title: "记忆复盘", purpose: "在私密运行中复盘记忆，无内置默认 Profile。" },
@@ -337,7 +345,7 @@ function ModelUseEditor({
     <div data-model-use-editor={use.id} className="space-y-2 rounded-md border border-border/80 bg-background/50 px-3.5 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <label htmlFor={selectId} className="text-xs font-medium text-muted-foreground">
-          切换 Agent Profile
+          {use.group === "platform_feature" ? "全局缺省 Agent Profile" : "切换 Agent Profile"}
         </label>
         <select
           id={selectId}
@@ -478,6 +486,17 @@ function ModelUseRow({
             {purpose}
             {use.id.startsWith("processor.") && <span className="ml-1.5 text-muted-foreground/80">（共用 processor 角色设置）</span>}
             {use.follows && <span className="ml-1.5 text-muted-foreground/80">（派生使用点，不可单独配置）</span>}
+            {use.group === "platform_feature" && (
+              <span className="ml-1.5">
+                <a
+                  href="#tasks"
+                  data-platform-feature-tasks-link={use.id}
+                  className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  前往任务列表配置任务生效值（Agents 区）→
+                </a>
+              </span>
+            )}
           </p>
         </div>
 

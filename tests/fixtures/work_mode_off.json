@@ -18,6 +18,11 @@
     }
   },
   "create_row": {
+    "advice_check_profile_id": null,
+    "advisor_profile_code": null,
+    "advisor_profile_id": null,
+    "advisor_profile_reason": null,
+    "advisor_profile_state": null,
     "attempt_ended_at": null,
     "budget_usd": null,
     "chat_group": false,
@@ -1764,6 +1769,13 @@
       }
     ],
     "properties": {
+      "advisor_profile_id": {
+        "minLength": 1,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
       "base": {
         "maxLength": 200,
         "type": "string"

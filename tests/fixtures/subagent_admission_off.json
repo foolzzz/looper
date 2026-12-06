@@ -117,6 +117,7 @@
         "parent_budget_usd": 0.5,
         "work_dir": "/workspace"
       },
+      "judge_profile_id": null,
       "kind": "explorer",
       "parent_record_id": 1,
       "parent_spend_known": true,
@@ -169,6 +170,7 @@
         "parent_budget_usd": 0.5,
         "work_dir": "/workspace"
       },
+      "judge_profile_id": null,
       "kind": "explorer",
       "parent_record_id": 1,
       "parent_spend_known": true,

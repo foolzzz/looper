@@ -298,3 +298,11 @@ async def set_task_container_memory_cap(project_id: str, cap: str | None, *, poo
     result = await (pool or get_pool()).execute(
         "UPDATE projects SET task_container_memory_cap = $2, updated_at = now() WHERE id = $1", project_id, cap)
     return result == "UPDATE 1"
+
+
+async def set_advisor_default_profile(project_id: str, profile_id: str | None, *, pool: Any = None) -> bool:
+    """Store a project's operator-only default advisor Agent Profile id; NULL clears it."""
+    result = await (pool or get_pool()).execute(
+        "UPDATE projects SET advisor_default_profile_id = $2, updated_at = now() WHERE id = $1",
+        project_id, profile_id)
+    return result == "UPDATE 1"

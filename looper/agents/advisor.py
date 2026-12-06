@@ -41,7 +41,7 @@ from .advice import (
     parse_verdict,
 )
 from .advice_lint import describe, lint
-from .agent_settings import AgentSettings, AgentType, load_agent_settings
+from .agent_settings import AgentSettings, AgentType, SettingsError, load_agent_settings
 from .model_call import CallFailed, CallFailure, CallResult, ChildCall, Execution, call
 from .run_usage import CostStatus, cost_status
 from .spawn import MIN_RUN_USD, ChildRun, SpawnKind, SpawnParent
@@ -150,10 +150,22 @@ def _system_prompt(role: AgentType, settings: AgentSettings, config: _Role, cont
 
 
 async def open_consult(brief: Brief, *, budget_usd: float) -> int:
-    """A new consult for ``brief``, waiting for its request (``drafting``); its id."""
+    """A new consult for ``brief``, waiting for its request (``drafting``); its id.
+
+    Snapshots the task's advisor and advice_check profile ids onto ``agent_spawns`` so follow-up rounds of the
+    same consult keep the profile it started with; legacy ``NULL`` tasks leave ``profile_id`` NULL.
+    """
+    from .advisor_profile import snapshot_profiles_for_consult
+
+    advisor_profile_id, judge_profile_id = await snapshot_profiles_for_consult(brief.task_id)
+    extra: dict[str, Any] = {}
+    if advisor_profile_id is not None:
+        extra["profile_id"] = advisor_profile_id
+    if judge_profile_id is not None:
+        extra["judge_profile_id"] = judge_profile_id
     row = await agent_spawns.create(kind=SpawnKind.ADVISOR.value, task_id=brief.task_id, step_id=brief.step_id,
                                     parent_record_id=brief.parent_record_id, brief=brief.row(), inputs={},
-                                    budget_usd=budget_usd)
+                                    budget_usd=budget_usd, **extra)
     return int(row["id"])
 
 
@@ -335,7 +347,11 @@ async def _judge(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *
                  claude_bin: str, deadline: float | None = None) -> Ended | tuple[Any, float, dict[str, Any]]:
     """The judge's verdict on ``request``, what it cost and its entry in the consult's result; else how the consult
     ended."""
-    settings = await load_agent_settings(AgentType.ADVICE_CHECK, wait=True)
+    judge_profile_id = row.get("judge_profile_id")
+    try:
+        settings = await load_agent_settings(AgentType.ADVICE_CHECK, profile_id=judge_profile_id, wait=True)
+    except SettingsError as exc:
+        return await _end(row, SpawnState.FAILED, failure="judge", detail=str(exc))
     config = await _role(AgentType.ADVICE_CHECK, JUDGE_ROLE_PROMPT)
     if not config.enabled:
         return await _end(row, SpawnState.FAILED, failure="judge",
@@ -374,8 +390,20 @@ def _parent(brief: Brief) -> SpawnParent:
 
 async def _ask(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *, runtime_root: Path, claude_bin: str,
                timeout_s: float, deadline: float | None = None) -> Ended:
-    """One round of the advisor over ``request``, the consult ``asking``."""
-    settings = await load_agent_settings(AgentType.ADVISOR, wait=True)
+    """One round of the advisor over ``request``, the consult ``asking``.
+
+    Task advisor state is checked when a new consult opens (``open_consult``); an already-open consult
+    without a snapshotted ``profile_id`` (pre-upgrade / legacy) stays on its original role -> built-in path
+    even if the task's advisor state changes before a later round.
+    """
+    advisor_profile_id = row.get("profile_id")
+    try:
+        settings = await load_agent_settings(AgentType.ADVISOR, profile_id=advisor_profile_id, wait=True)
+    except SettingsError as exc:
+        return await _end(row, SpawnState.FAILED, failure="unavailable", detail=str(exc))
+    if settings.error or settings.profile_error:
+        return await _end(row, SpawnState.FAILED, failure="unavailable",
+                          detail=settings.profile_error or settings.error or "advisor profile unavailable")
     config = await _role(AgentType.ADVISOR, ADVISOR_ROLE_PROMPT)
     if not config.enabled:
         return await _end(row, SpawnState.FAILED, failure="unavailable",

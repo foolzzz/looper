@@ -20,6 +20,10 @@ looper/agents/advisor.py	_run	0	model_call.call	advisor,advice_check
 looper/agents/advisor.py	_run	1	model_call.call	advisor,advice_check
 looper/agents/advisor.py	_judge	0	load_agent_settings	advice_check
 looper/agents/advisor.py	_ask	0	load_agent_settings	advisor
+looper/agents/advisor_profile.py	resolve_default_advisor	0	load_agent_settings	advisor
+looper/agents/advisor_profile.py	planner_advisor_init_read	0	load_agent_settings	advice_check
+looper/agents/advisor_profile.py	task_advisor_view	0	load_agent_settings	advisor
+looper/agents/advisor_profile.py	task_advisor_view	1	load_agent_settings	advice_check
 looper/agents/consult.py	ConsultService._consult	0	load_agent_settings	consult
 looper/agents/consult.py	ConsultService._execute	0	single_run.run_once	consult
 looper/agents/cost_guard.py	_schedule_launch	0	load_agent_settings	planner,processor.subscription

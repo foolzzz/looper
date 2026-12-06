@@ -72,7 +72,7 @@ _GROUPS = {
     "processor.subscription": Group.MESSAGE_PROCESSING, "processor.extraction": Group.MESSAGE_PROCESSING,
     "processor.intent_recognition": Group.MESSAGE_PROCESSING, "processor.leads_backfill": Group.MESSAGE_PROCESSING,
     "leads_check": Group.MESSAGE_PROCESSING,
-    "advisor": Group.REVIEW_ADVICE, "advice_check": Group.REVIEW_ADVICE, "outbound_check": Group.REVIEW_ADVICE,
+    "advisor": Group.PLATFORM_FEATURE, "advice_check": Group.PLATFORM_FEATURE, "outbound_check": Group.REVIEW_ADVICE,
     "memory_draft": Group.MEMORY, "memory_retro": Group.MEMORY,
 }
 _FOLLOWS = {
