@@ -573,6 +573,15 @@ def test_stop4_cancel_sends_once_before_the_platform(monkeypatch):
 
     async def check(pool):
         entered, release = _pause_after(monkeypatch, db, "mark_attempted")
+        mark_sending = db.mark_sending
+
+        async def claim_after_release_check(*args, **kwargs):
+            # Hold the next claim so the scanner cannot overwrite pending before we read it.
+            if entered.is_set():
+                await release.wait()
+            return await mark_sending(*args, **kwargs)
+
+        monkeypatch.setattr(db, "mark_sending", claim_after_release_check)
         transport = _Transport()
         box = _box(transport, outbound.OutboundProtocol.TELEGRAM)
         task = asyncio.create_task(box.send("send", "chat", {"text": "hello"}, None, "s4-c", "answer"))
@@ -583,7 +592,7 @@ def test_stop4_cancel_sends_once_before_the_platform(monkeypatch):
             worker = next(iter(box._workers))
             worker.cancel()
             await asyncio.wait({worker}, timeout=2)
-            assert worker.done() and not box._task.done()
+            assert worker.cancelled() and not box._task.done()
             released = await db.get(row_id)
             assert released["state"] == "pending" and released["first_possible_at"] is None
             assert released["attempts"] == 0
