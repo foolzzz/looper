@@ -531,6 +531,7 @@ AUTO_LOAD_TABLE: tuple[AutoLoad, ...] = (
     AutoLoad("dsh", ("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".dsh",), True),
     AutoLoad("coco", ("AGENTS.md", "CLAUDE.md"), (".coco", ".trae"), True),
     AutoLoad("acp", ("AGENTS.md", "CLAUDE.md"), (), True),
+    AutoLoad("agy", ("AGENTS.md",), (".agents",), True),
 )
 # Names derived from the table, in table order without repeats.
 INSTRUCTION_FILES: tuple[str, ...] = tuple(dict.fromkeys(name for row in AUTO_LOAD_TABLE for name in row.files))

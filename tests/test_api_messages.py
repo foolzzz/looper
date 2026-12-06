@@ -336,7 +336,8 @@ async def _responses_surfaces(root):
     # assembly is outside this codec change and remains at the recorded source.
     values['cli_launch_builders'] = {}
     for name, adapter in sorted(runtimes.ADAPTERS.items()):
-        if name == 'api':
+        # Agy was added after the recorded baseline. Its CLI contract is pinned in test_agy_runtime.
+        if name in {'api', 'agy'}:
             continue
         for method in ('launch_args', 'resident_command', 'run_command', 'resume_args', 'environment'):
             fn = getattr(type(adapter), method)
