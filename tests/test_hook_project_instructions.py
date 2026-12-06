@@ -15,6 +15,7 @@ from looper.agents.profile_registry import BUILTIN_PROVIDER, BUILTIN_RUNTIME
 from looper.agents.runtimes.claude_code import ClaudeCodeRuntime
 from looper.agents.runtimes.instructions import record
 from tests.runtime_model_helpers import resolved_profile
+from tests.launch_test_support import launch_use_id
 
 RUNTIME = ClaudeCodeRuntime()
 HOOK = outbound_hook.ToolHook("echo hi")
@@ -25,7 +26,7 @@ COMMANDS = ("run_command", "resident_command")
 
 def _launch(**kwargs: Any) -> Launch:
     profile = resolved_profile("agent-claude-code-opus", "claude-code/opus", BUILTIN_RUNTIME, BUILTIN_PROVIDER, "opus")
-    return Launch(AgentSettings(profile=profile), **{"role": AgentType.WORKER, **kwargs})
+    return Launch(AgentSettings(profile=profile), **{"role": AgentType.WORKER, **kwargs}, use_id=launch_use_id({'role': AgentType.WORKER, **kwargs}.get("role")))
 
 
 def _project(tmp_path: Path, files: dict[str, str]) -> tuple[Path, Path]:

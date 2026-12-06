@@ -256,8 +256,12 @@ async def build(intent_id: int, *, via: str, origin: Mapping[str, Any] | None = 
                            "correlation_id": origin.get("correlation_id") or "",
                            **(target.columns() if target else {})})
             if origin.get("chat"):
-                fields["origin_reply_route"] = {"chat_id": origin["chat"],
-                    **({"reply_to": origin["message_id"]} if origin.get("message_id") else {})}
+                fields["origin_reply_route"] = {
+                    "chat_id": origin["chat"],
+                    **({"reply_to": origin["message_id"]} if origin.get("message_id") else {}),
+                    **({"reply_in_thread": origin["reply_in_thread"]}
+                       if isinstance(origin.get("reply_in_thread"), bool) else {}),
+                }
         data = {"requirement": strip_mentions("\n".join(lines)), "project_id": project_id, "title": view["title"][:60]}
         if workflow and workflow["source"] != "project":
             data["workflow"] = workflow["key"]

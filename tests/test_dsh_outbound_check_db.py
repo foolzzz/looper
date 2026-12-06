@@ -20,6 +20,7 @@ from tests.db_support import DSN, run_db
 from tests.test_dsh_no_tools import AUDIT, STEP, _installation
 from tests.test_dsh_runtime import PROVIDER, _run_launch
 from tests.test_outbound_db import ALLOW, BLOCK, _action, _row, _setup
+from tests.launch_test_support import launch_use_id
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -144,7 +145,7 @@ def test_a_memory_run_on_dsh_is_private_its_record_keeps_no_text(monkeypatch: py
 
     async def test(pool: Any) -> None:
         child = spawn.ChildRun(spawn.SpawnKind[kind], SystemPrompt("p", {}), "the vault text", timeout_s=20,
-                               max_turns=1, role=AgentType(role), private=True)
+                               max_turns=1, role=AgentType(role), private=True, use_id=launch_use_id(AgentType(role)))
         done = await spawn.run_child(child, parent=spawn.SpawnParent(None), settings=_dsh_settings(tmp_path, reply="a typed reply"),
                                      cap_usd=1.0, runtime_root=tmp_path / "rt")
         assert done.failure is None and done.output == "a typed reply"

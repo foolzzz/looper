@@ -55,7 +55,7 @@ def test_processor_actual_attempts_accumulate_cost_without_recording_batch(monke
             owner="synthetic-recovery", instructions="Summarize.", input_text="private-token-8812",
             input_ref={"kind": "synthetic", "from_seq": 1, "to_seq": 3}, quiet_word="NONE",
             budget_usd=1.0, timeout_s=2000, runtime_root=tmp_path / "runtime",
-            claude_bin=fake_claude(tmp_path / "claude", SCRIPT), role=AgentType.PROCESSOR)
+            claude_bin=fake_claude(tmp_path / "claude", SCRIPT), role=AgentType.PROCESSOR, use_id="processor.subscription")
         done = model_call.processor_result(await model_call.call(request, parse=str))
         assert done.reply == "A short summary" and done.cost_usd == pytest.approx(0.3)
         assert (tmp_path / "attempts").read_text() == "3" and waits == [120, 600]

@@ -26,7 +26,7 @@ def test_runtime_bill_counts_for_task_daily_and_guard_after_unknown_catalog_even
     cost_loggers = {pricing.__name__, cg.__name__}
     async def check(pool):
         launch = Launch(AgentSettings(profile=with_model_name(builtin_resolved_profile(), "sonnet")),
-                        role=AgentType.WORKER)
+                        role=AgentType.WORKER, use_id="worker")
         guard = cg.Guard(Config(mode=Mode.ENFORCE, daily_equivalent_usd=4), pool=pool)
         monkeypatch.setattr(cg, "_guard", guard)
         recorder = ClaudeRunRecorder(agent_id="worker-priced-runtime", task_id="priced-runtime", command=["claude"],
@@ -66,7 +66,7 @@ def test_unpriced_main_model_keeps_runtime_bill_after_manager_turn_cap(monkeypat
 
     async def check(pool):
         launch = Launch(AgentSettings(profile=with_model_name(builtin_resolved_profile(), "haiku")),
-                        role=AgentType.MANAGER)
+                        role=AgentType.MANAGER, use_id="manager")
         guard = cg.Guard(Config(mode=Mode.ENFORCE, daily_equivalent_usd=4), pool=pool)
         monkeypatch.setattr(cg, "_guard", guard)
         monkeypatch.setattr(session_budget, "turn_budget_usd", AsyncMock(return_value=4))

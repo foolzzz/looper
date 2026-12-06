@@ -36,7 +36,7 @@ def test_invalid_input_precedes_config_and_database(monkeypatch, argv):
 @pytest.mark.parametrize("argv", [["search"], ["mark", "1", "--inaccurate"], ["delete", "1"],
                                   ["eval-export", "--out", "set.jsonl"]])
 def test_real_launch_environment_refuses_leads_cli(tmp_path, argv):
-    env = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.WORKER).environment()
+    env = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.WORKER, use_id="worker").environment()
     if not env.get("LOOPER_AGENT_RUN"):
         pytest.skip("Requires #1451: Launch must set LOOPER_AGENT_RUN on agent processes")
     env["HOME"] = str(tmp_path)

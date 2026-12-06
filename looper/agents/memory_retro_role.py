@@ -48,6 +48,6 @@ async def run(input: RetroInput, *, parent: SpawnParent, runtime_root: Path, tim
     configured_timeout = role_config.get("timeout_seconds") or TIMEOUT_SEC
     timeout = min(TIMEOUT_SEC, float(configured_timeout), timeout_s)
     child = ChildRun(SpawnKind.MEMORY_RETRO, system_prompt(resolved, role_config), input.prompt, timeout,
-                     max_turns=1, role=AgentType.MEMORY_RETRO, private=True)
+                     max_turns=1, role=AgentType.MEMORY_RETRO, use_id="memory_retro", private=True)
     request = model_call.ChildCall(child, parent, resolved, cap_usd, runtime_root, claude_bin, on_record=on_record)
     return await model_call.call(request, parse=lambda text: parse_reply(text, input), backend=backend)

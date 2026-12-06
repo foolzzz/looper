@@ -33,6 +33,7 @@ from looper.agents.profile_registry import (
 from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind, ResultShape
 from looper.agents.v1_domains import model_uses as model_uses_api
 from looper.loopercli import build_parser, generated_operations, render
+from tests.launch_test_support import launch_use_id
 
 # What an installation with no setting rows resolves to today. Pinned here so a default change fails this test.
 _OPUS = ("claude-code/opus", "claude-code", "opus", None)
@@ -84,7 +85,9 @@ _FOLLOWS = {
     "gate": Follows.PLANNER,
 }
 _SIDE_EFFECTS = {
+    "manager.background": frozenset({SideEffect.OPERATOR_ONLY}),
     "consult": frozenset({SideEffect.OPERATOR_ONLY}),
+    "gate": frozenset({SideEffect.OPERATOR_ONLY}),
     "worker": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
     "reviewer": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
     "processor.subscription": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
@@ -383,7 +386,7 @@ def test_a_gateway_profile_is_refused_where_the_launch_refuses_it_and_consult_ca
         settings = _installed(profile, role)
         view = assemble_use(_BY_ID[use_id], settings, catalog, ())
         expected = unrecorded_run_problem(
-            Launch(settings[role], role=role), subject=subject, cap_clause=cap_clause)
+            Launch(settings[role], role=role, use_id=launch_use_id(role)), subject=subject, cap_clause=cap_clause)
         assert expected and "runnable" not in view and view["problem"] == expected
         assert view["compatible_profiles"][0]["compatible"] is False
         assert Incompatibility.GATEWAY_TRANSLATED.value in view["compatible_profiles"][0]["reasons"]
@@ -408,7 +411,7 @@ def test_a_model_with_no_full_price_is_a_problem_where_the_launch_refuses_it() -
     processor = _installed(profile, AgentType.PROCESSOR)
     processor_view = assemble_use(_BY_ID["processor.subscription"], processor, catalog, ())
     assert processor_view["problem"] == unrecorded_run_problem(
-        Launch(processor[AgentType.PROCESSOR], role=AgentType.PROCESSOR),
+        Launch(processor[AgentType.PROCESSOR], role=AgentType.PROCESSOR, use_id="processor.subscription"),
         subject=_named(AgentType.PROCESSOR), cap_clause="the run's cap cannot hold")
     assert "runnable" not in processor_view and "no full price" in processor_view["problem"]
     assert processor_view["compatible_profiles"][0]["compatible"] is False
@@ -416,13 +419,13 @@ def test_a_model_with_no_full_price_is_a_problem_where_the_launch_refuses_it() -
     advisor = _installed(profile, AgentType.ADVISOR)
     advisor_view = assemble_use(_BY_ID["advisor"], advisor, catalog, ())
     assert advisor_view["problem"] == unrecorded_run_problem(
-        Launch(advisor[AgentType.ADVISOR], role=AgentType.ADVISOR),
+        Launch(advisor[AgentType.ADVISOR], role=AgentType.ADVISOR, use_id="advisor"),
         subject="a spawned run", cap_clause="no spend cap can hold")
     assert advisor_view["compatible_profiles"][0]["compatible"] is False
     explorer = _installed(profile, AgentType.EXPLORER)
     explorer_view = assemble_use(_BY_ID["explorer"], explorer, catalog, ())
     assert explorer_view["problem"] == unrecorded_run_problem(
-        Launch(explorer[AgentType.EXPLORER], role=AgentType.EXPLORER),
+        Launch(explorer[AgentType.EXPLORER], role=AgentType.EXPLORER, use_id="explorer"),
         subject="a spawned run", cap_clause="no spend cap can hold")
     assert "no full price" in explorer_view["problem"]
     assert explorer_view["compatible_profiles"][0]["compatible"] is False
@@ -776,15 +779,14 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
         monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
 
         derived = [use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW]
-        assert {use.id for use in derived} == {"manager.background", "manager.handoff", "gate"}
+        assert {use.id for use in derived} == {"manager.handoff"}
         for use in derived:
             for write in (lambda: model_use_settings.set_use(use.id, "stub-profile"),
                           lambda: model_use_settings.clear_use(use.id)):
                 with pytest.raises(OpError) as caught:
                     await write()
                 assert caught.value.code is ErrorCode.INVALID
-                reason = "requires_previous_session_author" if use.id == "manager.handoff" else "follows_other_use"
-                assert caught.value.details == {"reason": reason}
+                assert caught.value.details == {"reason": "requires_previous_session_author"}
 
         with pytest.raises(OpError) as unknown:
             await model_use_settings.set_use("not-a-use", "stub-profile")
@@ -828,15 +830,88 @@ def test_the_real_registry_partitions_into_switchable_and_derived_uses() -> None
     role = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.ROLE)
     independent = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.USE)
     derived = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW)
-    assert (len(role), len(independent), len(derived)) == (16, 1, 3)
-    assert [use.id for use in independent] == ["consult"]
+    assert (len(role), len(independent), len(derived)) == (16, 3, 1)
+    assert [use.id for use in independent] == ["manager.background", "consult", "gate"]
+    assert [use.id for use in derived] == ["manager.handoff"]
     for use in (*role, *independent):
         assert model_use_settings._settable(use.id) is use
     for use in derived:
         with pytest.raises(OpError) as caught:
             model_use_settings._settable(use.id)
-        reason = "requires_previous_session_author" if use.id == "manager.handoff" else "follows_other_use"
-        assert caught.value.details == {"reason": reason}
+        assert caught.value.details == {"reason": "requires_previous_session_author"}
+
+
+@pytest.mark.parametrize("use_id", ["manager.background", "gate"])
+def test_background_and_gate_refuse_every_non_enforcing_runtime_class_in_catalogue(use_id: str) -> None:
+    """Every runtime class in the catalogue whose read-only mode is CHECK is refused with READ_ONLY_NOT_ENFORCED."""
+    from looper.agents.model_uses import selection_incompatibilities
+    from looper.agents.runtimes import ADAPTERS, Capability, ReadOnly
+    from looper.agents.runtimes.agy import AgyRuntime
+
+    use = _BY_ID[use_id]
+    adapters = [*sorted(ADAPTERS.values(), key=lambda a: a.type), AgyRuntime()]
+    check_types: list[str] = []
+    for rt_adapter in adapters:
+        provider = LegacyProviderSpec("prov", "prov", AuthKind.API_KEY, frozenset())
+        # Probe default capabilities of this runtime class.
+        profile = LegacyAgentProfile(
+            f"p-{rt_adapter.type}", f"{rt_adapter.type}/m",
+            RuntimeSpec(f"rt-{rt_adapter.type}", rt_adapter.type, rt_adapter.type, "", rt_adapter.capabilities),
+            provider, "m",
+        )
+        reasons = selection_incompatibilities(use, profile)
+        if rt_adapter.read_only_for(rt_adapter.capabilities) is ReadOnly.CHECK:
+            check_types.append(rt_adapter.type)
+            assert Incompatibility.READ_ONLY_NOT_ENFORCED in reasons, rt_adapter.type
+        else:
+            assert Incompatibility.READ_ONLY_NOT_ENFORCED not in reasons, rt_adapter.type
+        # For runtimes whose read-only depends on probed capabilities (e.g. OMP without READ_TOOLS), degraded
+        # capabilities falling back to ReadOnly.CHECK must also be refused.
+        degraded_caps = rt_adapter.capabilities - {Capability.READ_TOOLS}
+        if rt_adapter.read_only_for(degraded_caps) is ReadOnly.CHECK:
+            degraded_profile = LegacyAgentProfile(
+                f"p-{rt_adapter.type}-degraded", f"{rt_adapter.type}/degraded",
+                RuntimeSpec(f"rt-{rt_adapter.type}-deg", rt_adapter.type, rt_adapter.type, "", degraded_caps),
+                provider, "m",
+            )
+            degraded_reasons = selection_incompatibilities(use, degraded_profile)
+            assert Incompatibility.READ_ONLY_NOT_ENFORCED in degraded_reasons, f"{rt_adapter.type} degraded"
+    assert {"acp", "agy", "api", "cursor-agent"} <= set(check_types)
+
+
+@pytest.mark.parametrize("use_id", ["manager.background", "gate"])
+def test_background_and_gate_refuse_dsh_cli_with_side_run_unsupported_and_allow_runner(
+    monkeypatch: pytest.MonkeyPatch, use_id: str,
+) -> None:
+    """DSH in CLI mode cannot build bridge-free side runs and is refused with side_run_unsupported;
+    DSH runner mode supports side runs and is compatible."""
+    from looper.agents.model_uses import selection_incompatibilities
+    from looper.agents.runtimes.dsh import DshRuntime
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+
+    use = _BY_ID[use_id]
+    cli_dsh = DshRuntime()
+    provider = LegacyProviderSpec("prov-dsh", "dsh", AuthKind.API_KEY, frozenset({ApiProtocol.ANTHROPIC_MESSAGES}))
+    profile = LegacyAgentProfile(
+        "p-dsh", "dsh/default",
+        RuntimeSpec("rt-dsh", "dsh", "dsh", "", cli_dsh.capabilities),
+        provider, "deepseek-v4-pro",
+    )
+
+    monkeypatch.setitem(ADAPTERS, "dsh", cli_dsh)
+    assert Incompatibility.SIDE_RUN_UNSUPPORTED in selection_incompatibilities(use, profile)
+    assert incompatibilities(use, profile) == ()  # inherited path keeps its legacy compatibility check
+    listed = assemble_use(use, _settings(), ((profile.id, profile.name, profile),), ())
+    assert listed["compatible_profiles"] == [{
+        "profile_id": profile.id,
+        "name": profile.name,
+        "compatible": False,
+        "reasons": [Incompatibility.SIDE_RUN_UNSUPPORTED.value],
+    }]
+
+    runner_dsh = DshRunnerRuntime(None, dsh=None)
+    monkeypatch.setitem(ADAPTERS, "dsh", runner_dsh)
+    assert Incompatibility.SIDE_RUN_UNSUPPORTED not in selection_incompatibilities(use, profile)
 
 
 def test_the_generated_web_fixture_matches_the_real_registry() -> None:

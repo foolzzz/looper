@@ -26,7 +26,7 @@ MARKER = "PROJECT-INSTRUCTION-MARKER-3f9a"
 def _task_manager(access: Access, add_dirs: tuple[str, ...] = (), **fields) -> Launch:
     base = launch(AgentType.TASK_MANAGER)
     return Launch(base.settings, EMPTY_LIBRARY, role=AgentType.TASK_MANAGER, access=access,
-                  knowledge=AgentKnowledge(add_dirs=add_dirs), **fields)
+                  knowledge=AgentKnowledge(add_dirs=add_dirs), **fields, use_id="task_manager")
 
 
 def _prompt(tmp_path: Path) -> Path:
