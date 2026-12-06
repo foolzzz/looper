@@ -32,11 +32,6 @@ USAGE = {"groups": [
     {"name": "Claude + GPT", "five_hour": {"remaining_percent": 5}, "weekly": {"remaining_percent": 0}}]}
 
 
-@pytest.fixture(autouse=True)
-def fresh_state(monkeypatch):
-    monkeypatch.setattr(agy_login, "_status", None)
-
-
 def _binary(tmp_path: Path, body: str, name: str = "agy") -> tuple[str, Path]:
     """A fake agy: each call appends its arguments to a counter file, then runs ``body`` (shell)."""
     counter = tmp_path / f"{name}.calls"

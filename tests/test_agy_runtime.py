@@ -30,7 +30,7 @@ from looper.agents.runtimes import (
     VendorType, _adapters,
 )
 from looper.agents.runtimes.agy import ARGV_TAIL, CREDENTIAL_VARS, AgyRuntime, write_gemini_dir
-from looper.agents.runtimes import agy_channel
+from looper.agents.runtimes import agy_channel, agy_login
 from looper.agents.runtimes.agy_channel import FULL_KINDS, READ_ONLY_KINDS, AgyChannel
 from looper.agents.chat_scopes import LaunchMode
 
@@ -65,6 +65,7 @@ def _launch(*, library: AgentLibrary | None = None, knowledge: AgentKnowledge | 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
     monkeypatch.setitem(ADAPTERS, "agy", AGY)
+    monkeypatch.setattr(agy_login, "_status", None)
 
 
 @pytest.fixture
