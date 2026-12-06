@@ -38,6 +38,8 @@ import os
 import signal
 import subprocess
 import sys
+
+from . import dsh_key_handoff
 import threading
 import time
 import uuid
@@ -628,9 +630,17 @@ async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any)
     loop = asyncio.get_running_loop()
     spawning = loop.create_future()
     _spawning.add(spawning)  # No await between the fence check and registering this spawn.
+    read_fd: int | None = None
     try:
-        process = await _start_process(
-            *argv, env=child_env.inherited() if env is None else env, start_new_session=True, **kwargs)
+        child = child_env.inherited() if env is None else dict(env)
+        child, read_fd = dsh_key_handoff.take(child)
+        forwarded = dict(kwargs)
+        if read_fd is not None:
+            forwarded["pass_fds"] = tuple(forwarded.get("pass_fds") or ()) + (read_fd,)
+        process = await _start_process(*argv, env=child, start_new_session=True, **forwarded)
+        if read_fd is not None:
+            os.close(read_fd)
+            read_fd = None
         _owned.add(process)
         path, started, writing = None, None, None
         try:
@@ -663,6 +673,8 @@ async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any)
             forget.add_done_callback(_forgetting.discard)
         return process  # A fence set during creation must not prevent recording this process.
     finally:
+        if read_fd is not None:
+            os.close(read_fd)
         _spawning.discard(spawning)
         spawning.set_result(None)
 

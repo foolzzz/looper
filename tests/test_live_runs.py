@@ -20,7 +20,7 @@ def _launch(**fields: Any) -> Any:
     from looper.agents.agent_settings import AgentSettings, AgentType, Launch
     from looper.agents.profile_registry import builtin_resolved_profile
 
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.WORKER, **fields)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.WORKER, **fields, use_id="worker")
 
 
 def test_a_window_holds_every_token_kind_of_the_last_minute() -> None:

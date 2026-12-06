@@ -41,7 +41,7 @@ def test_a_push_subscriptions_system_prompt_is_byte_identical_without_a_contract
 
 
 def test_a_processor_command_line_is_unchanged():
-    launch = Launch(replace(_settings(), max_budget_usd=0.5), role=AgentType.PROCESSOR)
+    launch = Launch(replace(_settings(), max_budget_usd=0.5), role=AgentType.PROCESSOR, use_id="processor.subscription")
     command = CLAUDE_CODE.run_command("claude", cwd=Path("/w/run"), prompt_file=Path("/w/p.md"), launch=launch,
                                       max_turns=0)
     home = str(Path.home())

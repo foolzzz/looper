@@ -115,7 +115,7 @@ def _model_launch():
                       input_usd_per_mtok=2)
     resolved = ResolvedModel(model, provider, Endpoint(provider.id, model.protocol, "https://example.invalid"))
     profile = ResolvedAgentProfile("profile-test", "test", BUILTIN_RUNTIME, model.id, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 def test_launch_records_identity_and_the_prices_used_without_credentials() -> None:
@@ -148,7 +148,7 @@ def test_subscription_records_preserve_auth_and_the_runtime_cost_rule(normalized
     from looper.agents.profile_registry import builtin_resolved_profile
     from looper.agents.runtimes.pricing import PRICES_AS_OF
 
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile())) if normalized else Launch()
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager") if normalized else Launch(use_id="task_manager")
     record = launch.record()
     assert record["profile"]["provider"]["auth"] == "oauth"
     assert record["pricing"] == {"cost_source": "runtime", "rule": "runtime_reported",

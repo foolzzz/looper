@@ -29,6 +29,7 @@ from looper import __version__
 from looper.agents import mcp_server
 from looper.agents.mcp_server import AgentClient, LooperTimedOut, LooperUnavailable, handle, handle_line
 from looper.agents.runtimes import RuntimeUnsupported
+from tests.launch_test_support import launch_use_id
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "agent-token-for-tests"
@@ -551,7 +552,7 @@ def _dsh_mcp_run(tmp_path, monkeypatch, server, *, token=TOKEN, mode="ok", reuse
     elif mode == "sse":
         servers["unavailable"] = {"type": "sse", "url": "http://127.0.0.1:19996/sse"}
     source.write_text(json.dumps({"mcpServers": servers}))
-    launch = replace(_prompt_launch(monkeypatch), role=AgentType(role),
+    launch = replace(_prompt_launch(monkeypatch), role=AgentType(role), use_id=launch_use_id(AgentType(role)),
                      library=AgentLibrary(mcp_config=str(source), role=role))
     try:
         files = dsh.bootstrap_files(executable, "test prompt", launch)

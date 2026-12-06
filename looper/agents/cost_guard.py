@@ -805,7 +805,8 @@ async def _schedule_launch(schedule):
 
     role = AgentType.PROCESSOR if schedule['kind'] == 'subscription' else AgentType.PLANNER
     settings = await load_agent_settings(role, schedule.get('project_id'), schedule_id=schedule['id'], wait=False)
-    return Launch(settings, role=role), role
+    use_id = "processor.subscription" if role is AgentType.PROCESSOR else "planner"
+    return Launch(settings, role=role, use_id=use_id), role
 
 
 # Schedules whose account could not be resolved, and when that was last logged with its traceback.

@@ -826,11 +826,18 @@ def _reply_route(envelope: MessageEnvelope) -> dict[str, Any]:
         return attachments
     if not origin["chat"] or not (origin["channel"] == "telegram" or is_lark(origin["channel"])):
         return attachments
-    route = {"chat_id": origin["chat"]}
+    route: dict[str, Any] = {"chat_id": origin["chat"]}
     if is_lark(origin["channel"]) and origin["group"]:
-        message_id = envelope.payload["channel_context"].get("message_id")
+        context = envelope.payload.get("channel_context")
+        context = context if isinstance(context, dict) else {}
+        message_id = context.get("message_id")
         if isinstance(message_id, str) and message_id:
             route["reply_to"] = message_id
+            origin_route = envelope.metadata.get("reply_route")
+            if isinstance(origin_route, dict) and isinstance(origin_route.get("reply_in_thread"), bool):
+                route["reply_in_thread"] = origin_route["reply_in_thread"]
+            elif isinstance(context.get("thread_id"), str) and context["thread_id"]:
+                route["reply_in_thread"] = True
     return {**attachments, "reply_route": route}
 
 
@@ -2116,7 +2123,12 @@ class ManagerAgent:
                 token.settle(ReplyOutcome.FAILED)
                 return Prepared(turn=turn, tools_problem=problem)
             token.check()  # asked while the turn was prepared: the model is never started
+            session = self._session_now()
+            session.background_generation += 1
             stopped_note, self._stopped_notes = "\n".join(self._stopped_notes), []
+            side_note = ""
+            if not restricted and session.side_run_notes:
+                side_note, session.side_run_notes = "\n\n".join(session.side_run_notes), []
             # Turns run one at a time; a stop while this one waits for its turn ends it.
             await token.step("turn_lock", self._turn_lock.acquire())
             if token.times is not None:
@@ -2127,7 +2139,7 @@ class ManagerAgent:
                 cost_manager.begin_turn(turn)  # the reader began the tools; this task now owns the turn context
             waiting = (self.ops.begin_turn(turn, binding=token.binding, session_key=self._session_now().key)
                        if self.ops is not None and not self._mid_turn.native_started(token) else "")
-            ask = Ask(text, "\n".join(part for part in (waiting, gate.note, stopped_note) if part), turn,
+            ask = Ask(text, "\n".join(part for part in (waiting, gate.note, stopped_note, side_note) if part), turn,
                       quoted=quoted, stop_notice=stopped_note, activity=tuple(activity),
                       activity_cursor=activity_cursor)
         else:
@@ -2156,7 +2168,9 @@ class ManagerAgent:
         library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
             self._runtime_root, AgentType.MANAGER.value, manager_id=self.agent_id))
         library = await token.step("library_server", self._library_with_server(library))
+        background = ask.turn is not None and lanes.manager_lane(ask.turn.origin) is lanes.Lane.BACKGROUND
         launch = Launch(agent_settings, library, role=AgentType.MANAGER,
+                        use_id="manager.background" if background else "manager",
                         access=Access.PLATFORM_TOOLS if restricted else None)
         if scope is not None and scope.mode not in launch.runtime.launch_modes:
             from .. import chat_scope_metrics
@@ -3557,6 +3571,8 @@ class ManagerAgent:
             return previous[0], exc
         self._pending_switch = self._pending_handoff = None
         self._stopped_notes = []
+        session.side_run_notes = []
+        session.background_generation += 1
         if main and self.agent_id == DEFAULT_MANAGER_ID:
             try:  # a clean new session holds no profile; a failed write keeps the group turns out of main
                 await operator_profile.clear_main_holds()
@@ -3610,7 +3626,7 @@ class ManagerAgent:
         asked, from which channel and chat); a database error is logged, as for any run."""
         try:
             launch = self._process.launch if self._process is not None else Launch(
-                await self._load_agent_settings(), role=AgentType.MANAGER)
+                await self._load_agent_settings(), role=AgentType.MANAGER, use_id="manager")
             record_id = await db_llm_records.start_record(
                 agent_id=self.agent_id, session_id=previous, input_text=str(envelope.payload.get("text", "")),
                 metadata={**(await asyncio.to_thread(launch.record)), "session_reset": {
@@ -3787,7 +3803,7 @@ class ManagerAgent:
         main = self._sessions[MAIN_SESSION]  # main's: the session profile is main's
         try:
             launch = main.process.launch if main.process is not None else Launch(
-                await self._load_agent_settings(wait=False), role=AgentType.MANAGER)
+                await self._load_agent_settings(wait=False), role=AgentType.MANAGER, use_id="manager")
             record_id = await db_llm_records.start_record(
                 agent_id=self.agent_id, session_id=main.session_id, input_text=input_text,
                 metadata={**(await asyncio.to_thread(launch.record)), "session_profile": {
@@ -3864,7 +3880,7 @@ class ManagerAgent:
         recorder = ClaudeRunRecorder(
             agent_id=self.agent_id, task_id=None, command=process.command, cwd=str(self._session_work_dir()),
             input_text=text, session_id=session.session_id, system_prompt=process.system_prompt,
-            launch=process.launch, pid_of=lambda: self._claude.pid,
+            launch=replace(process.launch, use_id="manager.handoff"), pid_of=lambda: self._claude.pid,
         )
         async with recorder:
             parts: list[str] = []

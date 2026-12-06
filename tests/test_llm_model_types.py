@@ -384,7 +384,7 @@ def test_vendor_default_dialect_change_restarts_resident_binding():
                                                        "https://example.invalid"))
     profile = ResolvedAgentProfile("agent-test", "test", RuntimeSpec("rt-test", "test", "claude-code"),
                                    resolved.model.id, resolved_model=resolved)
-    first = Launch(AgentSettings(profile=profile))
+    first = Launch(AgentSettings(profile=profile), use_id="task_manager")
     changed = replace(resolved, provider=replace(account, vendor_type=VendorType.DEEPSEEK))
-    second = Launch(AgentSettings(profile=replace(profile, resolved_model=changed)))
+    second = Launch(AgentSettings(profile=replace(profile, resolved_model=changed)), use_id="task_manager")
     assert first.binding_sha256 != second.binding_sha256
