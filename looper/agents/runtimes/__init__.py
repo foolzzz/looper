@@ -52,9 +52,8 @@ A runtime whose CLI runs one turn per process keeps the Manager's and a
 Planner's session by resuming it on every turn (``per_turn.PerTurnSession``);
 Grok keeps one process for it over ACP (``grok_acp``), per turn when it cannot.
 
-The types: ``claude-code`` (``claude_code``), ``codex`` (``codex``), ``omp``
-(``omp``), ``grok`` (``grok``), ``dsh`` (``dsh``), ``pi`` (``pi``) and ``api`` (``api``), and ``agy`` (``agy``)
-when the operator switches it on.
+The runtime types are declared by ``ADAPTERS``. Agy runs a single Worker or
+Reviewer prompt through its ACP channel.
 """
 
 from __future__ import annotations

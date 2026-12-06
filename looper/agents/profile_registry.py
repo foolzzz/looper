@@ -1161,8 +1161,7 @@ def _login_modules() -> dict[str, Any]:
 
 
 async def _logins(providers: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, str | bool]]:
-    """The state of each runtime login a listed OAuth provider stands for, by runtime type (Codex's, Grok's, Cursor's and coco's:
-    their module's ``login_view``; Claude Code's comes from the startup self-check)."""
+    """Read the login state for each listed OAuth provider from its runtime's ``login_view``."""
     types = {row["oauth_runtime_type"] for row in providers if row["auth"] == AuthKind.OAUTH.value}
     return {kind: await module.login_view() for kind, module in _login_modules().items() if kind in types}
 

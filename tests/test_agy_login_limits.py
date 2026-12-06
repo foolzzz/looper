@@ -407,6 +407,49 @@ def test_startup_login_check_only_probes_an_installed_agy_with_profiles(monkeypa
     assert _calls(calls) == (["models"] if installed else [])
 
 
+def test_upgrade_preserves_a_custom_agy_login_name_and_quota_source(monkeypatch):
+    import asyncpg
+
+    from looper.db import connection, migrations
+    from looper.db.migrations import agy_login as migration
+    from tests.db_support import DSN, fresh_connection
+
+    if not DSN:
+        pytest.skip("requires disposable LOOPER_TEST_DATABASE_URL")
+
+    async def check():
+        async with fresh_connection() as conn:
+            old = tuple(item for item in connection._MIGRATIONS if item.name != migration.name)
+            with monkeypatch.context() as baseline:
+                baseline.setattr(connection, "_MIGRATIONS", old)
+                baseline.setattr(connection, "_PENDING_MIGRATIONS", migrations.pending_migrations(old))
+                baseline.setattr(connection, "_ONLINE_STEPS", migrations.online_steps(old))
+                await connection.ensure_schema(conn)
+            assert not await conn.fetchval("SELECT 1 FROM llm_providers WHERE id = 'prov-agy-login'")
+            saved = await conn.fetchrow(
+                "INSERT INTO llm_providers (id, name, vendor_type, auth) "
+                "VALUES ('saved', 'agy-login', 'custom', 'api_key') RETURNING *")
+            old_window = await conn.fetchrow(
+                "INSERT INTO provider_limit_windows (provider_id, window_name, status, source, observed_at) "
+                "VALUES ('saved', 'existing', 'allowed', 'proxy', now()) RETURNING *")
+
+            assert await connection.schema_change_pending(conn)
+            await connection.ensure_schema(conn)
+            provider = await conn.fetchrow("SELECT * FROM llm_providers WHERE id = 'prov-agy-login'")
+            assert (provider["name"], provider["oauth_runtime_type"]) == ("agy-login (1)", "agy")
+            assert not await connection.schema_change_pending(conn)
+            for auth, runtime in (("api_key", None), ("oauth", "codex"), ("oauth", None)):
+                with pytest.raises(asyncpg.CheckViolationError):
+                    await conn.execute("UPDATE llm_providers SET auth = $1, oauth_runtime_type = $2 "
+                                       "WHERE id = 'prov-agy-login'", auth, runtime)
+            await connection.ensure_schema(conn)
+            assert await conn.fetchrow("SELECT * FROM llm_providers WHERE id = 'prov-agy-login'") == provider
+            assert await conn.fetchrow("SELECT * FROM llm_providers WHERE id = 'saved'") == saved
+            assert await conn.fetchrow("SELECT * FROM provider_limit_windows WHERE provider_id = 'saved'") == old_window
+
+    asyncio.run(check())
+
+
 # --- Quota windows ---
 
 
