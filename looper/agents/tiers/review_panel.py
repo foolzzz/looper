@@ -20,8 +20,18 @@ def acceptance(condition: Condition, seats: Mapping[str, str]) -> dict[str, Any]
 
 def state(plan: TaskPlan, target: PlanStep, results: Mapping[str, dict[str, Any]] | None = None) -> State:
     results = results or {}
-    return evaluate(parse(target.accept_when, "accept_when"), lambda sid: StepOutcome.from_step(
-        SimpleNamespace(kind="review", status=plan.step(sid).status, result=results.get(sid, plan.step(sid).result))))
+
+    def outcome(seat_id: str) -> StepOutcome:
+        seat = plan.step(seat_id)
+        # A verdict only counts for the target's current attempt: a seat still holding an earlier round's
+        # verdict is treated as pending until it reviews the new attempt.
+        if seat is not None and seat.status != "skipped" and seat.retries != target.retries:
+            return StepOutcome()
+        return StepOutcome.from_step(
+            SimpleNamespace(kind="review", status=seat.status if seat is not None else "skipped",
+                            result=results.get(seat_id, seat.result if seat is not None else None)))
+
+    return evaluate(parse(target.accept_when, "accept_when"), outcome)
 
 
 def blocking(result: Mapping[str, Any] | None) -> list[dict[str, Any]]:

@@ -254,14 +254,25 @@ def _workflow_lines(workflow: Mapping[str, Any] | None, checks: bool = False) ->
     if workflow.get("budget_usd") is not None:
         lines.append(f"- Task spending cap: USD {workflow['budget_usd']}.")
     if workflow.get("escalate_on_exhaustion"):
-        lines.append("- User gates are enabled. When retries are exhausted and a result cannot be accepted, "
-                     "only fail or replan is allowed; a replan must add a new user gate and every other new "
-                     "step must depend on it.")
+        lines.append("- User gates are enabled. While a step still has retries you cannot fail the task: retry or "
+                     "replan instead. When retries are exhausted and a result cannot be accepted, only fail or "
+                     "replan is allowed; a replan must add a new user gate and every other new step must depend "
+                     "on it. The gate's topic and agenda questions must name the failed step and quote its last "
+                     "typed error; do not ask for anything the task context does not mention.")
+    if panel := workflow.get("review_panel"):
+        lines.append("- Review panel: every attempt of a reviewed step, including every retry, must be reviewed "
+                     "by the panel again before it can be accepted; a verdict only counts for the attempt it "
+                     "reviewed. Do not retry a successful step before its current attempt is reviewed.")
     if verification := workflow.get("verification"):
         lines += [f"- Verification role: {verification['role']}. Its steps must depend on at least one work step; "
                   "they need no review unless explicitly requested with review: true.",
                   "- Verification must not change code: reported file changes, a moved HEAD or a changed git "
                   "status fail the step. The tested HEAD is recorded; outside git only the report is checked.",
+                  "- A check that does not pass must be reported with the typed status failed (the system reads "
+                  "the typed status, not prose): a failed verification never passes on its own. The task can "
+                  "only continue after a separate work step repairs the cause, passes review, and a new "
+                  "verification step that depends on that repair succeeds; retrying the failed verification is "
+                  "refused. An infrastructure failure (the check could not start or was stopped) is retried as-is.",
                   f"- After {verification['max_rounds']} failed verification attempts across the task, retry is "
                   "disabled for failed verification; any new verification step must depend on a new user gate "
                   "added in the same reply. To fix a failed verification, add a work step for the repair (with "

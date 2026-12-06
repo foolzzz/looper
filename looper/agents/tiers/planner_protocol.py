@@ -479,6 +479,11 @@ class DecisionContext:
     open_gates: frozenset[str] | None = None
     escalate: bool = False
     verification_repair_required: bool = False
+    # The task's workflow enables escalate_on_exhaustion (distinct from ``escalate``, which says this turn is the
+    # exhausted one): a failure while retries remain cannot end the task.
+    escalation_workflow: bool = False
+    # A review-panel step whose current attempt has no review round yet: it must go to the panel before a retry.
+    panel_review_pending: bool = False
     # A complete sufficient set of downgrades for a replacement reply, from the saved review round.
     adjudication_findings: tuple[tuple[str, int], ...] = ()
     # The advisor (on in the project): advise is allowed now; the decision is a critical step's checkpoint, before
@@ -512,11 +517,14 @@ class DecisionContext:
             allowed.append(Decision.ACCEPT)
         if self.result is ResultKind.WORK and self.succeeded:
             allowed.append(Decision.REVIEW)
-        if self.retries < self.max_retries:
+        if self.retries < self.max_retries and not self.panel_review_pending:
             allowed.append(Decision.RETRY)
         if self.advise and not self.answered:
             allowed.append(Decision.ADVISE)
-        allowed += [Decision.REPLAN, Decision.FAIL]
+        allowed.append(Decision.REPLAN)
+        # With escalate_on_exhaustion a failure while retries remain must be retried or replanned, not failed.
+        if not (self.escalation_workflow and not self.succeeded and self.retries < self.max_retries):
+            allowed.append(Decision.FAIL)
         return tuple(allowed)
 
     def offered(self, adjudicated_accept: bool = False) -> tuple[Decision, ...]:
@@ -1063,7 +1071,8 @@ def _refusal(decision: Decision, context: DecisionContext) -> str:
     elif decision is Decision.RECHECK:
         why = "recheck needs a required check error and fewer than two rechecks"
     elif context.verification_repair_required:
-        why = "verification_changed_code requires a replan with a reviewed non-verification repair"
+        why = ("an unresolved verification failure requires a replan with a reviewed non-verification repair and "
+               "a separate verification step that depends on it")
     elif context.checkpoint:
         why = (f"step {context.step} has the advisor's review of its plan: proceed, replan or fail" if context.answered
                else f"step {context.step} is critical: ask the advisor to review its plan before its Worker starts")
@@ -1074,7 +1083,15 @@ def _refusal(decision: Decision, context: DecisionContext) -> str:
     elif decision is Decision.PROCEED:
         why = "proceed only follows the advisor's review of a critical step's plan"
     elif decision is Decision.RETRY:
-        why = f"step {context.step} has used its {context.max_retries} retries"
+        if context.panel_review_pending:
+            why = (f"step {context.step} is under a review panel: its current attempt must be reviewed by the "
+                   "panel before a retry; send it to review first")
+        else:
+            why = f"step {context.step} has used its {context.max_retries} retries"
+    elif decision is Decision.FAIL and context.escalation_workflow and context.retries < context.max_retries:
+        why = (f"step {context.step} still has {context.max_retries - context.retries} retries: this workflow "
+               "requires exhausting them and escalating with a user gate before the task can be failed; "
+               "retry or replan now")
     elif decision is Decision.ACCEPT and context.result is ResultKind.WORK and context.succeeded:
         why = f"step {context.step} needs a passing review before it can be accepted"
     elif decision is Decision.ACCEPT and context.adjudication_findings:
@@ -1139,7 +1156,7 @@ def _check_new_steps(steps: tuple[StepSpec, ...], plan: PlanView, *, replace_pen
         repairs = {s.id for s in steps if s.id not in plan.pending and s.gate is None and s.wait is None and s.review
                    and (s.role or plan.work_role) != plan.verification_role}
         if not repairs:
-            raise ProtocolError("verification_changed_code requires a non-verification repair step with review: true")
+            raise ProtocolError("the unresolved verification failure needs a non-verification repair step with review: true")
         for step in verification:
             if not repairs.intersection(step.depends_on) or not _requires_steps(step, repairs):
                 raise ProtocolError(f"verification step {step.id} must depend on the reviewed repair")
