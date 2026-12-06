@@ -227,10 +227,18 @@ class DshStream:
             if self._diagnostics >= self._DIAGNOSTIC_LIMIT:
                 return []
             self._diagnostics += 1
-        text = self._redact(json.dumps(raw, ensure_ascii=False))
+        # No secret: the historical dumps-then-bound path, byte for byte. A secret is removed from the
+        # structured value, including object keys, and only then serialized and truncated.
+        if self.secrets:
+            body = self._redact_value(dict(raw))
+            text = json.dumps(body, ensure_ascii=False)
+            event_type = self._redact(str(raw.get("type")))[:64]
+        else:
+            text = json.dumps(raw, ensure_ascii=False)
+            event_type = str(raw.get("type"))[:64]
         preview = self._bounded(text)
         return [{"type": "system", "subtype": "dsh_event", **self._base(),
-                 "event_type": str(raw.get("type"))[:64], "event": preview,
+                 "event_type": event_type, "event": preview,
                  "truncated": raw.get("truncated") is True or preview != text}]
 
     def _assistant(self, block: dict[str, Any], flags: dict[str, Any]) -> list[dict[str, Any]]:

@@ -49,6 +49,18 @@ def unsuccessful(result: Mapping[str, Any], *, errors: bool = True) -> str | Non
     return None
 
 
+def _project_no_tools_event(launch: Launch, event: Mapping[str, Any]) -> dict[str, Any]:
+    """Scrub a tool-less DSH event before it is recorded or returned. Other events are copied unchanged."""
+    projected = dict(event)
+    if not launch.no_tools or launch.profile.runtime.type != "dsh":
+        return projected
+    key = launch.profile.provider.api_key
+    if not isinstance(key, str) or not key:
+        return projected
+    cleaned = scrub_value(projected, (key,))
+    return cleaned if isinstance(cleaned, dict) else projected
+
+
 def _scrub_no_tools_record(launch: Launch, error: str | None,
                            result: dict[str, Any] | None) -> tuple[str | None, dict[str, Any] | None]:
     """Scrub a tool-less DSH record before it is stored. Other launches are returned unchanged."""
@@ -128,6 +140,7 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
                 blocked = refused.reason
             if blocked is not None and event.get("type") == "result":
                 event = {key: event[key] for key in BLOCKED_RESULT_FIELDS if key in event}
+            event = _project_no_tools_event(launch, event)
             if event.get("type") == "result":
                 # Read before the record is awaited, which a stop may cut short.
                 known.update(await asyncio.to_thread(proc_tree.tree_of, process))

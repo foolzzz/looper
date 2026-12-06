@@ -56,5 +56,10 @@ def scrub_value(value: object, secrets: Iterable[str]) -> object:
     if isinstance(value, list):
         return [scrub_value(item, cached) for item in value]
     if isinstance(value, dict):
-        return {key: scrub_value(item, cached) for key, item in value.items()}
+        cleaned: dict[object, object] = {}
+        for key, item in value.items():
+            # A secret can be an object key. Two keys that both redact collide; the later one remains.
+            scrubbed_key = scrub_text(key, cached) if isinstance(key, str) else key
+            cleaned[scrubbed_key] = scrub_value(item, cached)
+        return cleaned
     return value
