@@ -109,12 +109,20 @@ class Stack:
             files += ["-f", "docker/acceptance/compose.yaml"]
         return self.docker("compose", "-p", self.project, *files, *args, **kwargs)
 
-    def start(self, image, phase=None):
+    def start(self, image, phase=None, *, fault=None, expected_error=None):
         self.env["LOOPER_IMAGE"] = image
         if phase:
             self.env["ACCEPTANCE_PHASE"] = phase
+        self.env["ACCEPTANCE_FAULT"] = fault or ""
         result = self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "150",
                               fixture=bool(phase), timeout=170, check=False)
+        if expected_error:
+            container = self.compose("ps", "-aq", "looper").stdout.strip()
+            exit_code = self.docker("inspect", "-f", "{{.State.ExitCode}}", container).stdout.strip()
+            logs = self.docker("logs", container)
+            output = logs.stdout + logs.stderr
+            assert result.returncode and exit_code not in {"0", "137"} and expected_error in output, output
+            return output
         if result.returncode:
             raise AssertionError(result.stderr)
         self.token = self.exec("cat", f"{ROOT}/operator-token").stdout.strip()
@@ -136,11 +144,18 @@ class Stack:
             connection.close()
 
     def api(self, path, body):
-        status, _, data = self.http("POST", f"/api/v1/{path}", json.dumps(body), {
-            "Content-Type": "application/json", "Authorization": f"Bearer {self.token}",
-        })
-        assert status == 200, (path, status, data)
-        result = json.loads(data)
+        data = self.exec("python", "-c", """
+from pathlib import Path
+import sys
+from urllib.request import ProxyHandler, Request, build_opener
+token = Path("/var/lib/looper/operator-token").read_text().strip()
+request = Request("http://127.0.0.1:8767/api/v1/" + sys.argv[1], data=sys.stdin.buffer.read(),
+                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+with build_opener(ProxyHandler({})).open(request, timeout=10) as response:
+    sys.stdout.buffer.write(response.read())
+""", path, data=json.dumps(body), check=False)
+        assert data.returncode == 0, (path, data.stderr)
+        result = json.loads(data.stdout)
         assert result["status"] == "ok", (path, result)
         return result["result"]
 
@@ -176,7 +191,7 @@ class Stack:
         assert grace == "30", f"expected 30 seconds of configured grace, got {grace}"
 
     def close(self):
-        self.compose("down", "-v", "--remove-orphans", timeout=60)
+        self.compose("down", "-v", "--remove-orphans", fixture="ACCEPTANCE_PHASE" in self.env, timeout=60)
 
 
 def interruption(previous, candidate, force):
@@ -204,7 +219,7 @@ def verify_interruption(stack, fake, previous, candidate, force):
               "WHERE table_schema='public' AND table_name='projects' AND column_name='ladder'")
     if prove_migration:
         assert stack.sql(marker) == "" and stack.sql(column) == "0"
-    workspace = f"{STATE}/project"
+    workspace = "/home/looper/project"
     stack.exec("mkdir", "-p", workspace)
     created = stack.api("tasks/create", {"requirement": "Send one confirmation", "project": {
         "name": "Upgrade acceptance", "work_dir": workspace,
@@ -232,6 +247,15 @@ def verify_interruption(stack, fake, previous, candidate, force):
            f"key {initial['key']}, external ID {initial['external_id']}")
     stack.stop(force)
 
+    fail_online = prove_migration and not force
+    if fail_online:
+        stack.start(candidate, "candidate", fault="backup", expected_error="acceptance: simulated backup failure")
+        assert stack.sql(marker) == "" and stack.sql(column) == "0"
+        logs = stack.start(candidate, "candidate", fault="online",
+                           expected_error="acceptance: simulated online validation failure")
+        assert "backed up the database to" in logs
+        assert stack.sql(marker) and stack.sql(column) == "1"
+        assert not stack.sql("SELECT name FROM schema_migrations WHERE name='host_overload_failure_online'")
     stack.start(candidate, "candidate")
     assert stack.token == token, "operator token changed across the upgrade"
 
@@ -265,7 +289,9 @@ def verify_interruption(stack, fake, previous, candidate, force):
     if prove_migration:
         stamp = stack.sql(marker)
         assert stamp and stack.sql(column) == "1"
-        assert "backed up the database to" in stack.compose("logs", "looper").stdout
+        assert stack.sql("SELECT name FROM schema_migrations WHERE name='host_overload_failure_online'")
+        if not fail_online:
+            assert "backed up the database to" in stack.compose("logs", "looper").stdout
         stack.stop(False)
         stack.start(candidate, "candidate")
         assert stack.sql(marker) == stamp and stack.sql(column) == "1"

@@ -48,13 +48,28 @@ def smoke(stack, image):
     assert login(stack, user, replacement)[0] == 303
     token = stack.token
     stack.stop(False)
+    stack.sql("CREATE DATABASE restore_smoke")
+    stack.compose("exec", "-T", "postgres", "bash", "-o", "pipefail", "-c",
+                  "pg_dump -U postgres -Fc looper | pg_restore -U postgres -d restore_smoke --exit-on-error")
+    restored = stack.compose("exec", "-T", "postgres", "psql", "-XAt", "-U", "postgres", "-d", "restore_smoke",
+                             "-c", "SELECT count(*) FROM schema_migrations").stdout.strip()
+    assert int(restored) > 0
+    stack.sql("DROP DATABASE restore_smoke")
     stack.start(image)
     assert stack.token == token
     assert login(stack, user, replacement)[0] == 303
     logs = stack.compose("logs", "looper")
     assert not any(secret in logs.stdout + logs.stderr for secret in (password, replacement, token))
+    stack.stop(False)
+    stack.compose("run", "--rm", "--no-deps", "-T", "--entrypoint", "looper", "looper",
+                  "auth", "clear-password", "--runtime-root", ROOT)
+    stack.start(image, expected_error="dashboard password is set")
+    stack.compose("run", "--rm", "--no-deps", "-T", "--entrypoint", "looper", "looper",
+                  "auth", "set-password", "--generate", "--runtime-root", ROOT)
+    stack.start(image)
+    assert stack.token == token
     report("Fresh deployment: schema, pg_trgm, UID/GID, readiness, anonymous denial, browser session, "
-           "password rotation and persistent credentials verified")
+           "password rotation, password repair, persistent credentials and an isolated restore verified")
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ docker compose exec looper looper auth show-password --runtime-root /var/lib/loo
 docker compose exec looper looper auth set-password --runtime-root /var/lib/looper --user YOUR_USERNAME
 ```
 
-第二条命令会提示输入新密码，修改成功后删除首装明文。日志只记录读取方式。需要调用操作者 API 时，在可信终端查看已有 token，通过 `Authorization: Bearer` 请求头传入。日常集成优先使用权限限定的客户端 token。
+第二条命令会提示输入新密码，修改成功后删除首装明文。日志只记录读取方式。从 Looper 容器内直连回环地址时，可以用操作者 token 作为 Bearer 凭证。通过宿主映射端口进行日常集成时，请使用权限限定的客户端 token。
 
 ```sh
 docker compose exec looper cat /var/lib/looper/operator-token
@@ -51,6 +51,27 @@ docker/acceptance/upgrade.sh --previous-image looper:local --candidate-image loo
 ```
 
 ## 备份与升级
+
+下面的步骤需要调用操作者 API。先在终端定义此函数，再用 `looper_api system/drain '{"scope":"runs","timeout_seconds":1200}'` 开始排空，并用 `looper_api system/drain_status '{}'` 查询进度。
+
+```sh
+looper_api() {
+  docker compose exec -T looper python - "$1" "$2" <<'PY'
+import sys
+from pathlib import Path
+from urllib.request import ProxyHandler, Request, build_opener
+
+token = Path("/var/lib/looper/operator-token").read_text().strip()
+request = Request(
+    "http://127.0.0.1:8767/api/v1/" + sys.argv[1],
+    data=sys.argv[2].encode(),
+    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+)
+with build_opener(ProxyHandler({})).open(request, timeout=10) as response:
+    print(response.read().decode())
+PY
+}
+```
 
 1. 在维护窗口前备好新旧镜像，按固定摘要核验，并记下旧版本、Compose 项目、卷名及要跟踪的任务。暂停外部写入方和可能写入数据的命令型日程，等待已启动的命令退出。Agent 排空期间仍会放行命令型日程。
 2. 旧容器运行时，带上操作者 Bearer token，向 `POST /api/v1/system/drain` 发送 `{"scope":"runs","timeout_seconds":1200}`。每 10 秒向 `POST /api/v1/system/drain_status` 发送 `{}` 查看阻塞项，直到 `phase=drained`。该范围会等待 Worker 和 Reviewer。轮询为 30 秒租约续期，保持轮询直到开始停机。

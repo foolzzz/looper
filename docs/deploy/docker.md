@@ -26,7 +26,7 @@ docker compose exec looper looper auth show-password --runtime-root /var/lib/loo
 docker compose exec looper looper auth set-password --runtime-root /var/lib/looper --user YOUR_USERNAME
 ```
 
-The second command prompts for a new password and removes the stored plaintext. Looper logs the first-install instructions without logging the credentials. For operator API calls, read the existing token in a trusted terminal and send it in the `Authorization: Bearer` header. Use a scoped client token for regular integrations.
+The second command prompts for a new password and removes the stored plaintext. Looper logs the first-install instructions without logging the credentials. The operator token works as a Bearer credential for direct loopback calls inside the Looper container. Use a scoped client token for regular integrations through the published port.
 
 ```sh
 docker compose exec looper cat /var/lib/looper/operator-token
@@ -51,6 +51,27 @@ docker/acceptance/upgrade.sh --previous-image looper:local --candidate-image loo
 ```
 
 ## Back up and upgrade
+
+For operator API calls in the steps below, define this function in your shell. For example, call `looper_api system/drain '{"scope":"runs","timeout_seconds":1200}'` to start draining and `looper_api system/drain_status '{}'` to poll.
+
+```sh
+looper_api() {
+  docker compose exec -T looper python - "$1" "$2" <<'PY'
+import sys
+from pathlib import Path
+from urllib.request import ProxyHandler, Request, build_opener
+
+token = Path("/var/lib/looper/operator-token").read_text().strip()
+request = Request(
+    "http://127.0.0.1:8767/api/v1/" + sys.argv[1],
+    data=sys.argv[2].encode(),
+    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+)
+with build_opener(ProxyHandler({})).open(request, timeout=10) as response:
+    print(response.read().decode())
+PY
+}
+```
 
 1. Before the maintenance window, stage and verify the old and new images by digest. Record the old version, Compose project, volume names and tasks to observe. Pause external writers and command schedules that can write. Wait for already-running commands to finish. Agent drain still admits command schedules.
 2. With the old container running and an operator Bearer token, send `POST /api/v1/system/drain` with `{"scope":"runs","timeout_seconds":1200}`. POST `{}` to `/api/v1/system/drain_status` every 10 seconds. Check blockers and continue polling until `phase=drained`. The runs scope waits for Workers and Reviewers. Polling renews admission’s 30-second lease, so keep polling until stop begins.

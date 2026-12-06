@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 import sys
 
+import asyncpg
 from telegram.request import HTTPXRequest
 
 from looper import cli
-from looper.agents import chat_settings, serve
+from looper.agents import chat_settings, db_backup, serve
 from looper.agents.task_notice import NotifyTarget, TargetKind
 
 sys.path.insert(0, "/opt/looper-compose")
@@ -97,6 +98,23 @@ HTTPXRequest.do_request = send_to_receiver
 serve._enabled_bot_rows = bot_rows
 serve.ChannelRegistry.register = register
 serve.stop_signal_handler = stop_handler
+
+fault = os.getenv("ACCEPTANCE_FAULT")
+if fault == "backup":
+    def fail_backup(*args, **kwargs):
+        raise db_backup.BackupFailed("acceptance: simulated backup failure")
+
+    db_backup.back_up = fail_backup
+elif fault == "online":
+    original_execute = asyncpg.Connection.execute
+
+    async def execute(self, query, *args, **kwargs):
+        if query == "ALTER TABLE llm_records VALIDATE CONSTRAINT llm_records_failure_check":
+            raise asyncpg.PostgresError("acceptance: simulated online validation failure")
+        return await original_execute(self, query, *args, **kwargs)
+
+    asyncpg.Connection.execute = execute
+
 os.environ["LOOPER_DATABASE_URL"] = database_url()
 os.environ["PATH"] = f"/opt/looper-acceptance:{os.environ['PATH']}"
 raise SystemExit(cli.main(SERVE_ARGS))
