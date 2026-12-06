@@ -34,7 +34,7 @@ The following are prohibited in product execution paths (`looper/`):
 
 1. **Hardcoding a model name or runtime** at a call site instead of resolving through an Agent Profile.
 2. **Bypassing Agent Profile resolution** to invoke an LLM provider SDK (`anthropic`, `openai`), an HTTP model endpoint, or a runtime CLI directly.
-3. **Silent fallback** to a different runtime, provider account, or model. Any fallback MUST be explicit, visible in `model_uses.list` and **Settings → Model uses**, recorded with typed metadata (`looper/agents/fallback_policy.py`), and gated by `model_uses.cross_runtime_fallback` (`allow` or `refuse`, failing closed when unreadable or invalid).
+3. **Silent fallback** to a different runtime, provider account, or model. Every fallback — including a model-only fallback within the same runtime and provider — MUST be explicit, visible in `model_uses.list` and **Settings → Model uses**, and recorded with typed metadata (`looper/agents/fallback_policy.py`: `describe()`, `event()`). Separately, the `model_uses.cross_runtime_fallback` switch (`allow` or `refuse`, failing closed when unreadable or invalid) governs the **runtime/provider boundary** (`fallback_policy.crosses()`: a change in `AgentProfile.runtime.type` or `AgentProfile.provider.id`, or an unresolved provider binding, plus unreadable-settings fallback to the built-in default via `unreadable_settings()`); it does not block a same-runtime, same-provider model fallback, which still MUST remain explicit, visible, and typed.
 4. **Adding a model call without registering its use point** in `looper.agents.model_uses.REGISTRY` (or mapping it to an existing registered use point).
 
 ## 3. Defaults
@@ -64,11 +64,13 @@ Use points that currently carry a `follows` relationship (`manager.background`, 
 
 ## 5. Capability Matching
 
-Every use point in `REGISTRY` declares its static requirements (`Requirement`: `NO_TOOLS`, `RESIDENT_SESSION`, `READ_ONLY_ENFORCED`, `CLAUDE_CODE_SANDBOX`, `NOT_GATEWAY_TRANSLATED`, plus the conditional `PLATFORM_TOOLS` requirement for `manager` when restricted sessions are possible).
+Every use point in `REGISTRY` declares its static requirements (`Requirement`: `NO_TOOLS`, `RESIDENT_SESSION`, `READ_ONLY_ENFORCED`, `CLAUDE_CODE_SANDBOX`, `NOT_GATEWAY_TRANSLATED`, plus the conditional `PLATFORM_TOOLS` requirement surfaced on `manager` by `assemble_use()` when `restricted_sessions_possible()` is true).
 
-- `looper.agents.model_uses.incompatibilities()` evaluates every candidate Agent Profile against both role capabilities and use-point requirements and returns typed `Incompatibility` codes (`runtime_lacks_no_tools`, `runtime_lacks_resident_session`, `read_only_not_enforced`, `not_claude_code`, `sandbox_required_runtime_unsupported`, `gateway_translated`, `runtime_lacks_role_capabilities`, `runtime_excludes_role`, `runtime_unknown`, `binding_invalid`, `provider_disabled`, `api_key_missing`, `price_blocks_cap`, and advisory `restricted_sessions_unsupported`).
+- `looper.agents.model_uses.incompatibilities()` evaluates a parsed candidate Agent Profile against role capabilities, use-point requirements, provider enablement, stored API-key presence, and spend-cap pricing, returning typed `Incompatibility` codes (`runtime_lacks_no_tools`, `runtime_lacks_resident_session`, `read_only_not_enforced`, `not_claude_code`, `sandbox_required_runtime_unsupported`, `gateway_translated`, `runtime_lacks_role_capabilities`, `runtime_excludes_role`, `runtime_unknown`, `provider_disabled`, `api_key_missing`, `price_blocks_cap`).
+- `binding_invalid` is produced outside `incompatibilities()` by the catalog and save wrapper logic when a stored profile row fails to parse (`_parse_profile()` returning `None` in `looper/agents/model_uses.py::_compatible()` and `looper/agents/model_use_settings.py::_check_compatible()`), which marks the profile incompatible in the list and refuses saves with `400 invalid` (`reason: incompatible_profile`, `reasons: ["binding_invalid"]`).
+- `restricted_sessions_unsupported` is deliberately kept out of `incompatibilities()` and produced by separate Manager advisory logic (`restricted_session_reason()`, `restricted_session_warning()`, and `manager_restricted_session_warning()` in `looper/agents/model_uses.py`, wired into `assemble_use()` and `model_use_settings._write()`): saving a Manager profile whose runtime lacks `LaunchMode.PLATFORM_TOOLS` is allowed with a typed warning rather than refused, while the hard refusal is enforced at launch when a restricted Manager session actually starts (`ManagerAgent._prepare_turn()` in `looper/agents/tiers/manager.py`).
 - **Settings → Model uses** MUST render incompatible profiles as disabled choices alongside their typed incompatibility reason(s).
-- `model_uses.set` MUST refuse incompatible profiles at save time (`400 invalid`, `reason: incompatible_profile`, `reasons: [...]`); Looper MUST NOT accept an incompatible profile and defer failure to runtime.
+- `model_uses.set` MUST refuse profiles that fail `_check_compatible()` (`binding_invalid` or any `incompatibilities()` code) at save time (`400 invalid`, `reason: incompatible_profile`, `reasons: [...]`); Looper MUST NOT accept such an incompatible profile and defer failure to runtime.
 
 ## 6. Modes (Preset and Custom Profile Bundles)
 
@@ -87,6 +89,8 @@ Merging code or feature work for `deepseek` mode does **not** constitute accepta
 ### Test installation
 
 Run acceptance on a separate, isolated test installation with its own runtime root, disposable database, and dedicated port, with no real external messaging channels attached.
+
+Because switching to `deepseek` mode assigns only the **built-in use points** (category (a); Section 6) and leaves platform-feature use points unchanged, the acceptance installation MUST also explicitly configure `advisor` and `advice_check` to DeepSeek profiles (via their task-layer or global role fallback settings) so that Level 1 items (a), (c), and (e) exercise DeepSeek across all model uses with zero non-DeepSeek invocations.
 
 ### Level 1 — Operational readiness ("runs cleanly")
 
@@ -110,7 +114,7 @@ Evaluated **only after** Level 1 passes in full:
 
 ## 8. Scope: Product Paths vs. Evals, Scripts, and Tests
 
-- **Product execution paths (`looper/`):** Governed strictly by `REGISTRY` and enforced by the static checks in Section 10.
+- **Product execution paths (`looper/`):** Governed by `REGISTRY` and human code review against Section 9, backed by the bounded automated checks in Section 10. The static checks guard known launch seams, runtime command-builder references outside `looper/agents/runtimes/`, and imports of the two named provider SDKs (`anthropic`, `openai`), while review remains responsible for runtime internals, other SDKs or raw HTTP/CLI model calls, and dynamic dispatch forms that static scanning does not cover.
 - **Non-product tooling (`evals/`, `scripts/`, `tests/`):** Model calls in evaluation harnesses, helper scripts, and tests are NOT `REGISTRY` use points, but they MUST accept a profile or model parameter (such as `--agent`, `--register-agent`, `--profile`, or `--model`) and MUST NOT hardcode model names or runtime-specific model assertions. Existing gaps in `evals/` are tracked in Section 11.
 
 ## 9. Development and Review Checklist
@@ -122,14 +126,14 @@ Both PR authors and reviewers MUST verify every applicable item when adding or c
 - [ ] **Switchable:** Settable and clearable through `model_uses.set` and `model_uses.clear` (API and CLI), or documented in Section 4's Non-Switchable Exceptions table with a typed refusal reason.
 - [ ] **Visible in UI:** Rendered in **Settings → Model uses** (effective profile, source layer, compatibility reasons, fallback chain, problems/warnings), with `web/src/components/model-uses.registry.generated.ts` regenerated via `scripts/generate_model_uses_web_fixture.py`.
 - [ ] **No hardcoding or bypass:** No hardcoded model name or runtime; no direct LLM SDK or CLI invocation bypassing `AgentProfile` resolution and `Launch`.
-- [ ] **No silent fallback:** Any fallback is explicit, visible, typed, and governed by `model_uses.cross_runtime_fallback`.
+- [ ] **No silent fallback:** Any fallback (including model-only fallback) is explicit, visible, and typed, and cross-runtime/cross-provider fallback is governed by `model_uses.cross_runtime_fallback`.
 - [ ] **Capabilities declared:** `requires` and `incompatibilities()` prevent saving incompatible profiles instead of failing at runtime.
 - [ ] **Defaults preserved:** Unconfigured installations keep existing behavior unchanged (or an intentional default change is documented for release notes).
 - [ ] **Tests and gap table updated:** Enforcement tests pass (`tests/test_model_uses.py`, `tests/test_model_launch_ratchet.py`, `tests/test_model_use_launch_sites.py`, `web/src/components/model-uses.test.tsx`), and any closed gap is updated in Section 11 in the same PR.
 
 ## 10. Enforcement Tests
 
-The rules in this RFC are enforced by four complementary test layers:
+Four complementary test layers automate bounded structural checks for this RFC. They guard known seams and registration invariants against accidental drift; they do not prove that no unregistered model call can exist anywhere under `looper/`, so human review against Section 9 remains required for uncovered paths.
 
 1. **Registry and partition tests (`tests/test_model_uses.py`, `tests/test_model_uses_db.py`, `tests/test_model_uses_set_db.py`):**
    - `test_every_agent_type_is_registered_or_listed_as_not_calling_a_model` guarantees every `AgentType` is either in `REGISTRY` or explicitly listed in `DOES_NOT_CALL_MODEL`.
@@ -141,9 +145,11 @@ The rules in this RFC are enforced by four complementary test layers:
 3. **High-level model-launch seam ratchet (`tests/test_model_launch_ratchet.py`, `tests/model_launch_sites.py`, `tests/fixtures/model_launch_baseline.txt`):**
    - AST-scans `looper/` for calls to `load_agent_settings`, `fallback_settings`, `processor.run`, `spawn`, `run_child`, `model_call.call`, and `single_run.run_once`, failing on any unmapped call site or stale baseline entry.
 4. **Lower-level launch, runtime-command, and SDK static check (`tests/test_model_use_launch_sites.py`):**
-   - Matches purely by AST and call structure (no substring heuristics) across `looper/` for every `Launch(...)` construction, every `RuntimeAdapter` command-builder reference (`consult_command`, `resident_command`, `operator_resident_command`, `run_command`, `steer_command`) outside `looper/agents/runtimes/`, and every direct `anthropic`/`openai` SDK import (including `importlib.import_module`).
+   - Matches purely by AST and call structure (no substring heuristics) across `looper/` for `Launch(...)` calls, `RuntimeAdapter` command-builder references (`consult_command`, `resident_command`, `operator_resident_command`, `run_command`, `steer_command`) outside `looper/agents/runtimes/`, and direct imports of `anthropic` or `openai` (including `importlib.import_module` with a string literal).
+   - Resolves lexical-scope bindings (including module-level imports and aliases placed after a function definition) before inspecting nested bodies.
    - Every discovered site MUST either map to valid `REGISTRY` use id(s) (with static `AgentType.<X>` arguments verified against those uses' roles) or appear in the test file's short explicit exemption table (`EXEMPTIONS`) with a non-empty reason on every entry.
-   - Adding an unregistered launch call, command reference, or direct SDK import turns the test red. The test file includes positive controls, negative controls across entry points, and mutation verification.
+   - **Known bounds of this static check:** The command-builder scan intentionally skips `looper/agents/runtimes/` (so subprocess or command calls inside runtime adapters are not checked here); the SDK import scan covers only the two named packages (`anthropic`, `openai`) and does not cover other provider SDKs, raw HTTP clients, or direct CLI subprocesses; and some binding or dispatch forms are not covered (such as `__import__`, `globals()`/`locals()` lookup, non-literal `importlib.import_module` arguments, container/dict dispatch, tuple/multi-target unpacking, or cross-module re-exports of `Launch`).
+   - Adding an unregistered covered launch call, command reference, or direct `anthropic`/`openai` import turns the test red. The test file includes positive controls, negative controls across entry points (including late-bound module imports), and mutation verification.
 
 ## 11. Known Gaps
 
@@ -157,6 +163,7 @@ When a gap below is resolved, update this table in the same pull request.
 | **`memory_retro` has no built-in default profile** | `memory_retro` (`no_default=True`) refuses to run (`Layer.BUILTIN`) until an operator explicitly assigns a profile on its role layer. | TBD |
 | **Platform-feature (`advisor`, `advice_check`) task-layer configuration and Planner initialization** | Both roles resolve only from the `role` layer today (no project or task layer; `advisor_fallback_profile` is unused in phase 1). Task-page controls, Planner initialization at task start, user-override precedence, and distinct source-layer display (`planner-initialized` vs. `user-set`) are not yet implemented. | TBD |
 | **Mode definitions and whole-group mode switching (`claude`, `deepseek`, custom modes)** | Operators cannot yet switch all built-in use points between read-only `claude` and `deepseek` modes in one action, nor create, save, edit, delete, and apply custom modes. | TBD |
+| **Explicit profile choice while a model mode is active** | The Planner's Explorer entry accepts a project-permitted explicit `profile` argument and starts the Explorer on it (`PlannerSubagents.call` → `WorkerSubagents.serve` in `looper/agents/ops/subagents.py`; `SpawnService.admit` → `SpawnService._admit` and `SpawnService._run` in `looper/agents/subagents.py`). An explicit choice can cross runtimes or providers even when `model_uses.cross_runtime_fallback` is set to `refuse`, because that switch constrains fallback only. The policy for explicit profile choices while a mode is active is open and will be decided in #2181 / PR #2178 rather than in this RFC. | Open (#2181; PR #2178) |
 | **`task_manager` on DSH runtime & non-hosted `Launch(role=None)`** | Switching `task_manager` to DSH requires the DSH runner adapter (`task_manager_launch = True`, merged in #2092) and `task_manager_direct_sandbox = not_required` (otherwise refused with `sandbox_required_runtime_unsupported`; the DSH CLI transport still reports `not_claude_code`). Separately, the Claude Code non-hosted path in `looper/agents/tiers/task_manager.py` still constructs `Launch(..., role=None)` instead of `role=AgentType.TASK_MANAGER` (exempted in `tests/test_model_use_launch_sites.py`). | TBD |
 | **DSH provider API key provisioning and complete catalog pricing for `deepseek` mode** | Running all built-in uses on DSH with DeepSeek requires consistent provider API key delivery across DSH launch paths and all four catalog price fields populated; missing any price field blocks 12 no-tools, spawned, explorer, and consult use points with `price_blocks_cap`. Fix direction: ensure DSH launch paths reliably bind configured provider credentials and ship complete four-field catalog pricing for DeepSeek presets. | TBD |
 | **Runtime credential isolation under sandboxed shells** | Across multiple runtimes, provider API keys passed in process environments or credential files either remain readable from agent shells or conflict with OS sandbox read-deny policies (`looper/agents/task_manager_sandbox.py`). Fix direction: isolate provider credentials outside the sandboxed agent environment/filesystem (e.g., via a host-side proxy or credential broker) so sandboxed shells cannot read API keys while all runtimes stay operable. | TBD |
