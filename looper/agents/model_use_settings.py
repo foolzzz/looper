@@ -90,7 +90,7 @@ async def _check_compatible(use: ModelUse, profile_id: str) -> Any:
     return profile
 
 
-async def affected_subscriptions(role: AgentType, new: Any | None) -> int:
+async def affected_subscriptions(role: AgentType, new: Any | None, *, pool=None) -> int:
     """How many confirmed subscriptions a change of ``role``'s global profile to ``new`` (None: cleared) invalidates.
 
     A confirmation binds the processor's profile id (``subscriptions.config_version``), and an extraction with
@@ -106,7 +106,7 @@ async def affected_subscriptions(role: AgentType, new: Any | None) -> int:
         extra = " AND s.check_items"
     else:
         return 0
-    rows = await get_pool().fetch(
+    rows = await (pool or get_pool()).fetch(
         "SELECT s.schedule_id, sch.project_id FROM subscriptions s JOIN schedules sch ON sch.id = s.schedule_id "
         "WHERE s.target_confirmed_at IS NOT NULL AND s.target_confirmed_version IS NOT NULL" + extra)
     count = 0
@@ -114,7 +114,7 @@ async def affected_subscriptions(role: AgentType, new: Any | None) -> int:
         project_id = row["project_id"]
         schedule_id = row["schedule_id"] if role is AgentType.PROCESSOR else None
         layers = index_layers(
-            await agent_setting_layers.list_layers(project_id, schedule_id=schedule_id), project_id)
+            await agent_setting_layers.list_layers(project_id, schedule_id=schedule_id, pool=pool), project_id)
         before = resolve(role, layers, project_id)
         if before.profile_source not in _GLOBAL:
             continue

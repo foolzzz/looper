@@ -272,6 +272,8 @@
  "model_modes.delete": "inside",
  "model_modes.get": "inside",
  "model_modes.list": "inside",
+ "model_modes.save_current": "inside",
+ "model_modes.switch": "inside",
  "model_modes.update": "inside",
  "model_uses.clear": "inside",
  "model_uses.list": "inside",

@@ -9,10 +9,11 @@ import asyncpg
 from types import MappingProxyType
 
 from ..db.connection import get_pool
-from ..db import agent_setting_layers, profile_registry as db
-from . import agent_settings
+from ..db import agent_setting_layers, llm_records, profile_registry as db
+from . import agent_settings, task_manager_runtime
+from .model_use_settings import APPLIED, NEEDS_ACKNOWLEDGEMENT, affected_subscriptions
 from .model_uses import (
-    REGISTRY, Follows, _parse_profile, _stored_overrides, count_overrides, counted_roles, incompatibilities,
+    REGISTRY, Follows, _parse_profile, _stored_overrides, count_overrides, counted_roles, incompatibilities, restricted_session_warning,
 )
 from .runtimes import ADAPTERS
 from .ops import ErrorCode, OpError
@@ -321,7 +322,93 @@ async def delete_mode(key: str) -> dict:
     async with selection_lock() as conn:
         state = await snapshot(pool=conn)
         _editable(state.mode(key))
-        if state.current_key() == key:
+        if state.active == key or (state.active is None and state.matching() == [key]):
             raise _invalid("mode_in_use")
         await conn.execute("DELETE FROM model_modes WHERE id=$1", key)
         return {"key": key}
+
+
+def _require_usable(view: dict) -> None:
+    if not view["usable"]:
+        raise _invalid("mode_unusable", [
+            {"use_id": item["use_id"], "reasons": item["reasons"]}
+            for item in view["items"] if item["reasons"]
+        ])
+
+
+async def _set_active(conn, key: str) -> None:
+    await conn.execute(
+        "INSERT INTO model_mode_state (singleton, active_key) VALUES (true, $1) "
+        "ON CONFLICT (singleton) DO UPDATE SET active_key = EXCLUDED.active_key", key)
+
+
+async def _impact(conn, state: Snapshot, mode: Mode, view: dict) -> dict:
+    changed = {SETTABLE[item["use_id"]].role for item in view["deviations"]}
+    counts = count_overrides((use.role for use in SETTABLE.values()), state.overrides)
+    counts["total"] = sum(counts.values())
+    subscriptions = 0
+    for key in ("processor.subscription", "leads_check"):
+        role = SETTABLE[key].role
+        if role in changed:
+            subscriptions += await affected_subscriptions(
+                role, state.profiles[mode.assignments[key].profile_id], pool=conn)
+    steps = {"worker": 0, "reviewer": 0}
+    seats = [role.value for role in changed if role.value in steps]
+    if seats:
+        for row in await conn.fetch(
+            f"SELECT {llm_records.RUN_KIND} AS seat, count(*) AS total FROM llm_records "
+            f"WHERE status = 'running' AND {llm_records.RUN_KIND} = ANY($1::text[]) GROUP BY 1", seats
+        ):
+            steps[row["seat"]] = row["total"]
+    warnings = []
+    manager = state.profiles[mode.assignments["manager"].profile_id]
+    task_manager = state.profiles[mode.assignments["task_manager"].profile_id]
+    if warning := restricted_session_warning(manager):
+        warnings.append(warning)
+    if warning := task_manager_runtime.notice(task_manager.runtime.type):
+        warnings.append(warning)
+    return {"affected_subscriptions": subscriptions, "running_steps": steps,
+            "unchanged_overrides": counts, "warnings": warnings}
+
+
+def _needs_acknowledgement(impact: dict) -> bool:
+    return bool(impact["affected_subscriptions"] or sum(impact["running_steps"].values())
+                or impact["unchanged_overrides"]["total"])
+
+
+async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
+    before = await snapshot()
+    _require_usable(await before.view(before.mode(key)))
+    async with selection_lock() as conn:
+        state = await snapshot(pool=conn)
+        mode = state.mode(key)
+        view = await state.view(mode, pool=conn)
+        _require_usable(view)
+        impact = await _impact(conn, state, mode, view)
+        if not acknowledge and _needs_acknowledgement(impact):
+            return {"status": NEEDS_ACKNOWLEDGEMENT, **impact, "mode": view}
+        roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
+        for role, profile_id in roles.items():
+            await agent_setting_layers.put_layer("role", role.value, None, {"profile_id": profile_id}, pool=conn)
+        await _set_active(conn, key)
+        updated = await snapshot(pool=conn)
+        return {"status": APPLIED, **impact, "mode": await updated.view(updated.mode(key), pool=conn)}
+
+
+async def save_current(name: str, *, use: bool = False, acknowledge: bool = False) -> dict:
+    name = _custom_name(name)
+    async with selection_lock() as conn:
+        state = await snapshot(pool=conn)
+        mode = Mode(f"mode-{uuid4()}", name, _assignments(state, state.current, state.mode("claude")))
+        view = await state.view(mode, pool=conn)
+        impact = await _impact(conn, state, mode, view) if use and view["usable"] else None
+        if use:
+            _require_usable(view)
+            if not acknowledge and _needs_acknowledgement(impact):
+                return {"status": NEEDS_ACKNOWLEDGEMENT, **impact, "mode": view}
+        await _store(conn, mode)
+        if use:
+            await _set_active(conn, mode.key)
+            state.active = mode.key
+        state.modes[mode.key] = mode
+        return {"status": APPLIED, **(impact or {}), "mode": await state.view(mode, pool=conn)}
