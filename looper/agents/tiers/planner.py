@@ -5530,6 +5530,7 @@ class PlannerAgent:
             self._vault = None
             logger.warning("planner %s cannot read the knowledge vault setting", self.agent_id, exc_info=True)
         launch = Launch(agent_settings, library, knowledge, role=AgentType.PLANNER,
+                        use_id="gate" if kind is TurnKind.GATE else "planner",
                         read_dirs=tuple(step.workspace.path for step in plan.steps
                                         if step.isolated and step.workspace is not None))  # never with agent teams
         launch = await llmrec.attach(launch, agent_id=self.agent_id, task_id=self._task_id,

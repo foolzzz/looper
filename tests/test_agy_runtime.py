@@ -33,6 +33,7 @@ from looper.agents.runtimes.agy import ARGV_TAIL, CREDENTIAL_VARS, ENABLE_VAR, A
 from looper.agents.runtimes import agy_channel
 from looper.agents.runtimes.agy_channel import FULL_KINDS, READ_ONLY_KINDS, AgyChannel
 from looper.agents.chat_scopes import LaunchMode
+from tests.launch_test_support import launch_use_id
 
 FAKE = Path(__file__).with_name("fake_agy_acp.py")
 AGY = AgyRuntime()
@@ -61,7 +62,7 @@ def _launch(*, library: AgentLibrary | None = None, knowledge: AgentKnowledge | 
     profile = ResolvedAgentProfile("agent-agy", "agy/model", RuntimeSpec("rt-agy", "agy", "agy", "", AGY.capabilities),
                                    model.id, None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), knowledge or AgentKnowledge(),
-                  role=role, access=access, read_dirs=read_dirs)
+                  role=role, access=access, read_dirs=read_dirs, use_id=launch_use_id(role))
 
 
 @pytest.fixture(autouse=True)

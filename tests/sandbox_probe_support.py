@@ -259,7 +259,7 @@ class SandboxProbe:
         return task_manager_sandbox.read_deny_paths(self.env, self.runtime_root)
 
     def launch(self, library: AgentLibrary = EMPTY_LIBRARY) -> Launch:
-        return Launch(AgentSettings(profile=builtin_resolved_profile()), library=library)
+        return Launch(AgentSettings(profile=builtin_resolved_profile()), library=library, use_id="task_manager")
 
     def command(self, cwd: Path | None = None, *, library: AgentLibrary = EMPTY_LIBRARY, resume: str | None = None,
                 allowed_domains: tuple[str, ...] = (), control: str | None = None,
