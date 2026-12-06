@@ -7,6 +7,7 @@ the session names mode ``off`` and the shell is still ``/bin/bash``.
 """
 import asyncio
 import json
+import shutil
 import stat
 import subprocess
 import textwrap
@@ -67,8 +68,9 @@ for (const params of [base, {{...base, shell_confinement: {{mode: 'enforced', me
 const outside = {json.dumps(str(tmp_path / 'outside'))};
 const allowed = {{...base, shell_confinement: {{mode: 'off'}}}};
 const sibling = {{...base, shell_confinement: {{mode: 'enforced', mechanism: 'macos-seatbelt', prefix: ['/bin/true'], deny_paths: [outside]}}}};
+const bwrapfs = {{...base, shell_confinement: {{mode: 'enforced', mechanism: 'linux-bwrap-fs', prefix: ['/usr/bin/bwrap'], deny_paths: [outside]}}}};
 const overlap = {{...base, shell_confinement: {{mode: 'enforced', mechanism: 'macos-seatbelt', prefix: ['/bin/true'], deny_paths: [{json.dumps(str(Path(paths['cwd']) / 'ops'))}]}}}};
-for (const params of [allowed, sibling, overlap]) {{
+for (const params of [allowed, sibling, bwrapfs, overlap]) {{
   try {{ await newSession(params); seen.push({{accepted: true}}); }}
   catch (error) {{ seen.push({{code: error.code, message: error.message}}); }}
 }}
@@ -78,11 +80,12 @@ console.log(JSON.stringify(seen));
     (Path(paths["cwd"]) / "ops").mkdir()
     result = _run_node(tmp_path, script)
     assert result.returncode == 0, result.stderr
-    missing, relative, off, sibling, overlap = json.loads(result.stdout)
+    missing, relative, off, sibling, bwrapfs, overlap = json.loads(result.stdout)
     assert missing == {"code": -32602, "message": "invalid shell confinement"}
     assert relative == {"code": -32602, "message": "invalid shell confinement"}
     assert off.get("message") != "invalid shell confinement"
     assert sibling.get("message") != "invalid shell confinement"
+    assert bwrapfs.get("message") != "invalid shell confinement"
     assert overlap == {"code": -32602, "message": "invalid shell confinement"}
 
 
@@ -192,6 +195,9 @@ def test_protocol_keeps_shell_confinement_and_its_echo():
     enforced = {"mode": "enforced", "mechanism": "linux-bwrap", "prefix": ["/usr/bin/bwrap"], "deny_paths": ["/ops"]}
     assert runner_protocol.decode_params(
         "session/new", _session_params(shell_confinement=enforced))["shell_confinement"] == enforced
+    filesystem = {**enforced, "mechanism": "linux-bwrap-fs"}
+    assert runner_protocol.decode_params(
+        "session/new", _session_params(shell_confinement=filesystem))["shell_confinement"] == filesystem
     with pytest.raises(runner_protocol.ProtocolError):
         runner_protocol.decode_params("session/new", _session_params(shell_confinement={"mode": "maybe"}))
     report = {"tools": ["bash", "read"], "roots": ["/work"], "confinement": {"mode": "off", "mechanism": None}}
@@ -213,6 +219,39 @@ def test_default_confinement_leaves_the_launch_command_unchanged(tmp_path):
         str(prompt), builtin=("read", "bash"))
     assert "sandbox-exec" not in descriptor.to_argv()
     assert "bwrap" not in descriptor.to_argv()
+
+
+def test_an_enforced_engine_plan_wraps_and_a_refused_plan_does_not_start(tmp_path, monkeypatch):
+    from looper.agents import process_confinement
+
+    monkeypatch.setattr(process_confinement, "DEFAULT_MODE", process_confinement.ConfinementMode.ENFORCED)
+    with pytest.raises(ProcessFailed):
+        shell_wire(cwd=str(tmp_path), home=str(tmp_path / "home"), runtime_root=str(tmp_path / "runtime"))
+
+    def plan_for(request):
+        assert request.mode is process_confinement.ConfinementMode.ENFORCED
+        assert request.runtime_type == "dsh"
+        return process_confinement.ConfinementPlan(
+            process_confinement.ConfinementReason.OK, True, "linux-bwrap-fs", bwrap_args=("--dev-bind", "/", "/"))
+
+    def wrap(command, plan):
+        return ["bwrap", *plan.bwrap_args, "--", *command]
+
+    def rules(request):
+        return process_confinement._Rules(
+            process_confinement.ConfinementReason.OK, runtime_root=str(tmp_path / "runtime"),
+            read_denies=(str(tmp_path / "ops"),), unix_sockets=(str(tmp_path / "docker.sock"),))
+
+    monkeypatch.setattr(process_confinement, "plan_for", plan_for)
+    monkeypatch.setattr(process_confinement, "wrap", wrap)
+    monkeypatch.setattr(process_confinement, "_rules", rules)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    wire = shell_wire(cwd=str(tmp_path / "work"), home=str(tmp_path / "home"), runtime_root=str(tmp_path / "runtime"),
+                      role="worker")
+    assert wire["mode"] == "enforced" and wire["mechanism"] == "linux-bwrap-fs"
+    assert wire["prefix"] == ["/usr/bin/bwrap", "--dev-bind", "/", "/", "--"]
+    assert wire["deny_paths"] == [str(tmp_path / "runtime"), str(tmp_path / "ops"), str(tmp_path / "docker.sock")]
+    assert confined_argv(["/bin/true"], wire) == [*wire["prefix"], "/bin/true"]
 
 
 def test_enforced_prefix_wraps_the_sdk_process_and_a_relative_prefix_does_not_spawn(tmp_path, monkeypatch):

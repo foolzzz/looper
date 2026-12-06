@@ -46,7 +46,7 @@ ForkFrom = TypedDict("ForkFrom", {"session_id": Name})
 ShellOff = TypedDict("ShellOff", {"mode": Literal["off"]})
 ShellExempt = TypedDict("ShellExempt", {"mode": Literal["exempt"], "deny_paths": list[str]})
 ShellEnforced = TypedDict("ShellEnforced", {
-    "mode": Literal["enforced"], "mechanism": Literal["macos-seatbelt", "linux-bwrap"],
+    "mode": Literal["enforced"], "mechanism": Literal["macos-seatbelt", "linux-bwrap", "linux-bwrap-fs"],
     "prefix": list[str], "deny_paths": list[str]})
 ShellConfinement = ShellOff | ShellExempt | ShellEnforced
 NewSessionParams = TypedDict("NewSessionParams", {

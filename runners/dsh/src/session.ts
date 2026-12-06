@@ -21,7 +21,7 @@ export const SESSION_CAP = 32;
 export type ShellConfinement =
   | { mode: 'off' }
   | { mode: 'exempt'; deny_paths: string[] }
-  | { mode: 'enforced'; mechanism: 'macos-seatbelt' | 'linux-bwrap'; prefix: string[]; deny_paths: string[] };
+  | { mode: 'enforced'; mechanism: 'macos-seatbelt' | 'linux-bwrap' | 'linux-bwrap-fs'; prefix: string[]; deny_paths: string[] };
 export const sessions = new Map<string, Session>();
 const opening = new Set<string>(), loading = new Set<string>();
 const closing = new Map<string, Promise<void>>();
@@ -68,7 +68,8 @@ function shellConfinement(value: unknown): ShellConfinement | undefined {
     if (!absolutePaths(body.deny_paths) || keys.some(key => key !== 'mode' && key !== 'deny_paths')) return;
     return { mode: 'exempt', deny_paths: body.deny_paths };
   }
-  if (body.mode !== 'enforced' || (body.mechanism !== 'macos-seatbelt' && body.mechanism !== 'linux-bwrap')) return;
+  if (body.mode !== 'enforced' || (body.mechanism !== 'macos-seatbelt' && body.mechanism !== 'linux-bwrap'
+      && body.mechanism !== 'linux-bwrap-fs')) return;
   if (!Array.isArray(body.prefix) || !body.prefix.length || !body.prefix.every(item => typeof item === 'string')
       || !isAbsolute(body.prefix[0]) || !absolutePaths(body.deny_paths)) return;
   if (keys.some(key => !['mode', 'mechanism', 'prefix', 'deny_paths'].includes(key))) return;
