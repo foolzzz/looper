@@ -1149,18 +1149,13 @@ async def _run_agent_system_watched(
             startup_task.cancel()
 
     def check_starting() -> None:
+        # Some startup coroutines handle cancellation and return normally.
         if stop_event.is_set():
             raise asyncio.CancelledError
 
     def stop_callback(sig: int, *, during_startup: bool) -> Callable[[], None]:
         return stop_signal_handler(stop_event, exit_now=fence.exit,
                                    prepare_stop=lambda: prepare_stop(sig, during_startup=during_startup))
-
-    async def start_phase(action: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
-        check_starting()
-        result = await action(*args, **kwargs)
-        check_starting()
-        return result
 
     async def stop_component(component: Any, method: str = "stop", **kwargs: Any) -> None:
         if component is not None:
@@ -1483,7 +1478,8 @@ async def _run_agent_system_watched(
 
         with startup.measure("channel:web"):
             web_adapter = WebChannelAdapter(host=host, port=port)
-            await start_phase(registry.register, web_adapter)
+            await registry.register(web_adapter)
+            check_starting()
 
         # Every enabled bot runs as its own adapter (RFC §9.1), read once at startup.
         with startup.measure("channel_configs"):
@@ -1574,7 +1570,8 @@ async def _run_agent_system_watched(
             intent_push_service = IntentPushService(registry, drain=drain)
             recognition_service = intent_recognition.IntentRecognitions(
                 registry, runtime_root=runtime_root, claude_bin=claude_bin, drain=drain)
-            await start_phase(recognition_service.start)
+            await recognition_service.start()
+            check_starting()
             intent_recognition.install(recognition_service)
             memory_writer = MemoryWriteService(runtime_root=runtime_root, drain=drain)
             memory_push_service = MemoryPushService(registry, drain=drain, dashboard_url=dashboard_url)
@@ -1622,17 +1619,21 @@ async def _run_agent_system_watched(
                 bus=bus, manager_running=fleet.is_running, drain=drain,
                 running_managers=lambda: [agent.agent_id for agent in fleet.agents()])
         # Start receiving only once every enabled Manager is known, so backlog is not lost or sent to a disabled one.
-        await start_phase(_register_bots, registry, bot_rows, runtime_root, fleet.is_running, ("telegram",),
+        check_starting()
+        await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("telegram",),
                              stop_chat=fleet.stop_chat, startup=startup)
-        await start_phase(_register_bots, registry, bot_rows, runtime_root, fleet.is_running, ("lark", "lark_bot"),
+        check_starting()
+        await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("lark", "lark_bot"),
                              stop_chat=fleet.stop_chat, startup=startup)
+        check_starting()
         from . import cost_alerts, cost_holds
         cost_alerts.configure(registry.notify, dashboard_url=dashboard_url)
         # The web adapter is registered long before these bots. Deliver only after every adapter is registered:
         # a Telegram or Lark question sent earlier is "not running" and stays unsent. A later unanswered pass
         # retries a send that still fails.
-        await start_phase(cost_holds.deliver_unsent_questions,
+        await cost_holds.deliver_unsent_questions(
             platform, sender=registry.notify, dashboard_url=dashboard_url, pool=pool)
+        check_starting()
 
         # Receive and persist backlog before listening. Managers wait for HTTP readiness;
         # advisory checks run afterwards and only warn here and on system/status.
@@ -1750,7 +1751,8 @@ async def _run_agent_system_watched(
         fence.http_server = http_server
         # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
         with startup.measure("http"):
-            await start_phase(http_server.start)
+            await http_server.start()
+            check_starting()
         logger.info("startup steps: %s", startup.finish())
         if keep_sessions is not None:
             from .room import start_run_session_sweep
@@ -1764,16 +1766,22 @@ async def _run_agent_system_watched(
         # Replayed messages and resumed runs can probe or call platform tools immediately.
         # Listen before starting any of their consumers.
         try:
-            await start_phase(explorers.start)
-            await start_phase(consults.resume_all)
+            await explorers.start()
+            check_starting()
+            await consults.resume_all()
+            check_starting()
             # Before any Planner resumes: a consult of the advisor a stopped server left running cannot finish.
             from .advisor import fail_interrupted
 
-            if interrupted := await start_phase(fail_interrupted):
+            if interrupted := await fail_interrupted():
                 logger.warning("%d consult(s) of the advisor were interrupted by the restart and failed", interrupted)
-            idle_check_service = await start_phase(_prepare_idle_checks, bus, fleet, drain, post=registry.post)
-            await start_phase(supervisor.start_all)
-            await start_phase(fleet.sweep)
+            check_starting()
+            idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
+            check_starting()
+            await supervisor.start_all()
+            check_starting()
+            await fleet.sweep()
+            check_starting()
             expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
             delayed = overload_exit is not None and overload_exit.kind in (LossKind.UNCONFIRMED.value,
                                                                            overload_recovery.DEGRADED_RESTART)
@@ -1785,19 +1793,23 @@ async def _run_agent_system_watched(
                 if expiry is not None:
                     expiry()
 
-            await start_phase(
-                carry_on_tasks, task_router, left_running,
+            await carry_on_tasks(
+                task_router, left_running,
                 after_overload=delayed_carry_on if delayed else None,
                 after_resume=after_delayed_resume if delayed else None,
                 streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
+            check_starting()
             if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
-                await start_phase(note_proven_exit, left_running, overload_exit.streams_paused_seconds)
+                await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
+                check_starting()
             if overload_exit is not None and not delayed:
                 overload_recovery.clear(runtime_root)
-            await start_phase(failure_service.restore)
+            await failure_service.restore()
+            check_starting()
             if expiry is not None and not delayed:
                 expiry()
-            await start_phase(task_containers.sweep)  # a stop the last server never saw, tasks deleted meanwhile, grace periods
+            await task_containers.sweep()  # a stop the last server never saw, tasks deleted meanwhile, grace periods
+            check_starting()
         except asyncio.CancelledError:
             raise
         except BaseException:
@@ -1805,27 +1817,44 @@ async def _run_agent_system_watched(
             raise
 
         # Its first pass handles the fires missed while the server was down.
-        await start_phase(scheduler.start)
-        await start_phase(gate_reminders.start)
+        await scheduler.start()
+        check_starting()
+        await gate_reminders.start()
+        check_starting()
         # Check due waits only after the task router and HTTP API are ready.
-        await start_phase(wait_service.start)
+        await wait_service.start()
+        check_starting()
         # Once every Manager started (and recovered its own turns): the chats' completion events, as they come due.
-        await start_phase(completion_service.start)
+        await completion_service.start()
+        check_starting()
         # Sources that are off (the default) cost one query per tick.
-        await start_phase(source_service.start)
-        await start_phase(intent_rule_service.start)
-        await start_phase(intent_push_service.start)
-        await start_phase(memory_writer.start)
-        await start_phase(memory_drafter.start, dsn)
-        await start_phase(memory_retro_service.start, dsn)  # off ticks and terminal callbacks only check the in-memory switch
-        await start_phase(memory_push_service.start)
-        await start_phase(reminder_service.start)  # idle while reminders are off
+        await source_service.start()
+        check_starting()
+        await intent_rule_service.start()
+        check_starting()
+        await intent_push_service.start()
+        check_starting()
+        await memory_writer.start()
+        check_starting()
+        await memory_drafter.start(dsn)
+        check_starting()
+        await memory_retro_service.start(dsn)  # off ticks and terminal callbacks only check the in-memory switch
+        check_starting()
+        await memory_push_service.start()
+        check_starting()
+        await reminder_service.start()  # idle while reminders are off
+        check_starting()
         triage_background.configure(registry.post)
-        await start_phase(idle_check_service.start)
-        await start_phase(morning_brief_service.start)  # idle while the morning brief is off
-        await start_phase(metrics_alert_service.start)
-        await start_phase(ledger_reconciler.start)  # idle while the ledger is off
-        await start_phase(gate_courier.start)
+        await idle_check_service.start()
+        check_starting()
+        await morning_brief_service.start()  # idle while the morning brief is off
+        check_starting()
+        await metrics_alert_service.start()
+        check_starting()
+        await ledger_reconciler.start()  # idle while the ledger is off
+        check_starting()
+        await gate_courier.start()
+        check_starting()
 
         logger.info(
             "agent system running on http://%s:%d (channels=%s)",

@@ -273,7 +273,7 @@ class AgentSupervisor:
             except Exception:
                 logger.exception("error stopping agent %s", agent_id)
 
-        if self._owns_bus:
+        if getattr(self, "_owns_bus", True):
             await self._bus.shutdown()
         logger.info("supervisor stopped")
 
