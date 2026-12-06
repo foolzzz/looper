@@ -132,6 +132,8 @@ def test_config_round_trip_preserves_modes_without_switching(monkeypatch):
                 conn, include_projects=False, include_secrets=True)]))
             modes = exported["modes"]
             assert modes["active"] == "Portable"
+            assert modes.keys() == {"active", "custom"}
+            assert modes["custom"][0].keys() == {"name", "assignments"}
             assert modes["custom"][0]["assignments"]["worker"] == "claude-code/opus"
             assert exported["format"] == "looper-config/v5"
             await conn.execute("DELETE FROM model_mode_state")
@@ -252,4 +254,18 @@ def test_switch_rechecks_profiles_after_the_first_preflight(monkeypatch):
         assert error.value.details["reason"] == "mode_unusable"
         assert {"use_id": "worker", "reasons": ["profile_missing"]} in error.value.details["items"]
         assert await pool.fetch("SELECT * FROM agent_setting_layers") == before
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("use_id, reason", [("consult", "follows_derived"), ("unknown", "unknown_use")])
+def test_assignment_shape_is_checked_on_create_and_update(monkeypatch, use_id, reason):
+    async def check(pool):
+        saved = await model_modes.copy_mode("claude", "Good definition")
+        assignments = {**model_modes.CLAUDE, use_id: model_modes.CLAUDE["worker"]}
+        for operation in (model_modes.create_mode("New definition", assignments),
+                          model_modes.update_mode(saved["key"], assignments=assignments)):
+            with pytest.raises(OpError) as error:
+                await operation
+            assert {"use_id": use_id, "reasons": [reason]} in error.value.details["items"]
+        assert await pool.fetchval("SELECT count(*) FROM model_modes") == 1
     run_db(check, monkeypatch)
