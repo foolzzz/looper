@@ -287,7 +287,7 @@ def test_unsupported_file_formats_require_the_bridge_before_bot_admission(versio
     with pytest.raises(transfer.ConfigFileError, match="v2.13.165") as refused:
         transfer.read_file(path)
     assert "required format looper-config/v5" in str(refused.value)
-    assert "upgrade" in str(refused.value) and "export v4" in str(refused.value)
+    assert "upgrade" in str(refused.value) and "export v5" in str(refused.value)
 
 
 def test_import_checks_stored_actual_identity_and_never_partially_writes_manager(monkeypatch: pytest.MonkeyPatch) -> None:

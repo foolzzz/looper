@@ -500,7 +500,7 @@ def test_retired_formats_never_reach_upload_or_staged_apply_work(tmp_path, monke
                 status, answer = await _request(port, "POST", route, json.dumps(body).encode())
                 assert status == 400, answer
                 assert "v2.13.165" in answer["error"]["message"]
-                assert "export v4" in answer["error"]["message"]
+                assert "export v5" in answer["error"]["message"]
                 assert _left(tmp_path) == []
                 work.assert_not_awaited()
             status, staged = await _request(port, "POST", UPLOAD_PATH, b'{"format":"looper-config/v4"}')
