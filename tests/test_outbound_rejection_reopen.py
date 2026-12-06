@@ -578,33 +578,59 @@ import asyncpg
 from looper.agents.channels import outbound
 from looper.db import channel_outbox, connection
 
-
-async def main() -> None:
-    schema, marker = sys.argv[1], sys.argv[2]
-    pool = await asyncpg.create_pool(
-        os.environ["LOOPER_TEST_DATABASE_URL"], min_size=1, max_size=2,
-        server_settings={"search_path": schema})
-    connection._pool = pool
-    seen = {}
-    for key in ("exit-sent", "exit-unsure", "exit-other"):
-        row = await channel_outbox.insert_or_get(dict(
-            channel_id="stage1", idempotency_key=key, kind="send", chat="chat",
-            body={"text": key}, source="answer"))
-        seen[key] = row["state"]
-    with open(marker, "w", encoding="utf-8") as handle:
-        json.dump({"states": seen}, handle)
-        handle.flush()
-    box = outbound.Outbox(
-        "stage1", _Quiet(), outbound.Gateway("stage1"), protocol=outbound.OutboundProtocol.TELEGRAM)
-    await box.start()
-    await box.send(
-        "send", "chat", {"text": "exit-sent"}, None, "exit-sent", "answer", retry_rejected=True)
-    await asyncio.Event().wait()
+_KEYS = ("exit-sent", "exit-unsure", "exit-other")
 
 
 class _Quiet:
     async def send(self, **_kwargs):
         raise AssertionError("terminal row reached the platform")
+
+
+class _TerminalRead:
+    # The replay read. The ready signal is published here and the process stays here.
+
+    def __init__(self, marker):
+        self.marker = marker
+        self.box = None
+        self.seen = {}
+
+    def __getattr__(self, name):
+        return getattr(channel_outbox, name)
+
+    async def insert_or_get(self, row, *, pool=None):
+        result = await channel_outbox.insert_or_get(row, pool=pool)
+        box = self.box
+        key = result["idempotency_key"]
+        scanner_running = box is not None and box._task is not None and not box._task.done()
+        if scanner_running and key in _KEYS and result["state"] in {"sent", "failed", "uncertain"}:
+            self.seen[key] = result["state"]
+            if set(self.seen) == set(_KEYS):
+                temporary = self.marker + ".tmp"
+                with open(temporary, "w", encoding="utf-8") as handle:
+                    json.dump({"scanner": True, "states": self.seen}, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, self.marker)
+            # The row is in hand. Do not return it: send() would act on it next.
+            await asyncio.Event().wait()
+        return result
+
+
+async def main() -> None:
+    schema, marker = sys.argv[1], sys.argv[2]
+    pool = await asyncpg.create_pool(
+        os.environ["LOOPER_TEST_DATABASE_URL"], min_size=1, max_size=4,
+        server_settings={"search_path": schema})
+    connection._pool = pool
+    reader = _TerminalRead(marker)
+    box = outbound.Outbox(
+        "stage1", _Quiet(), outbound.Gateway("stage1"), db=reader,
+        protocol=outbound.OutboundProtocol.TELEGRAM)
+    reader.box = box
+    await box.start()
+    await asyncio.gather(*(box.send(
+        "send", "chat", {"text": key}, None, key, "answer", retry_rejected=True) for key in _KEYS))
+    await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
@@ -615,8 +641,9 @@ if __name__ == "__main__":
 def test_terminal_rows_survive_process_exit(monkeypatch, tmp_path):
     """17 K is a killed process, not a known limit.
 
-    The terminal rows are committed first. A child reads them and is killed. A new scanner
-    started afterwards does not call the platform, and the rows stay as they were.
+    The terminal rows are committed first. A child starts a scanner and is killed inside the
+    replay read of those rows, before the read returns. A new scanner does not call the platform,
+    and the same key returns the stored receipt.
     """
     from looper.db import channel_outbox as db
 
@@ -645,23 +672,28 @@ def test_terminal_rows_survive_process_exit(monkeypatch, tmp_path):
         marker = tmp_path / "seen.json"
         script.write_text(_EXIT_CHILD, encoding="utf-8")
         root = DOC.parents[2]
-        err_handle = (tmp_path / "child.err").open("w", encoding="utf-8")
+        err_path = tmp_path / "child.err"
+        err_handle = err_path.open("w", encoding="utf-8")
         proc = subprocess.Popen(
             [sys.executable, str(script), schema, str(marker)],
             cwd=root, stdout=subprocess.DEVNULL, stderr=err_handle)
         transport = _Transport()
         box = None
         try:
-            async with asyncio.timeout(20):
-                while not marker.exists():
-                    if proc.poll() is not None:
-                        raise AssertionError(f"child exited {proc.returncode} before the committed read")
-                    await asyncio.sleep(0.05)
+            try:
+                async with asyncio.timeout(20):
+                    while not marker.exists():
+                        if proc.poll() is not None:
+                            raise AssertionError(f"child exited {proc.returncode} before the terminal read")
+                        await asyncio.sleep(0.05)
+            except TimeoutError as exc:
+                raise AssertionError("ready signal did not arrive before the bounded timeout") from exc
             seen = json.loads(marker.read_text(encoding="utf-8"))
+            assert seen["scanner"] is True
             assert seen["states"] == {
                 "exit-sent": "sent", "exit-unsure": "uncertain", "exit-other": "failed"}
             if proc.poll() is not None:
-                raise AssertionError(f"child exited {proc.returncode} after the committed read")
+                raise AssertionError(f"child exited {proc.returncode} after the terminal read")
             proc.kill()
             proc.wait(timeout=5)
             box = _box(transport, outbound, clock)
@@ -688,4 +720,4 @@ def test_terminal_rows_survive_process_exit(monkeypatch, tmp_path):
             if box is not None:
                 await box.stop()
 
-    run_db(check, monkeypatch, timeout=30)
+    run_db(check, monkeypatch, timeout=40)
