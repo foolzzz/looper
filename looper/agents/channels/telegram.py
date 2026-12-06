@@ -537,8 +537,6 @@ class TelegramChannelAdapter(ChannelAdapter):
         text_receipt = receipt
         # The answer itself is marked before cards and the status line, including a failed text send: a later stop
         # must not send that text again. Cards of a text-less answer are the answer, marked after they go out.
-        if text and on_sent is not None:
-            await on_sent(receipt)
         if cards and on_sent is not None and text:
             await card_followups.remember(self._bus, card_followups.units(envelope, cards, self.channel_id))
         failed = 0

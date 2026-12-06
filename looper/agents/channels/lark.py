@@ -532,8 +532,6 @@ class LarkChannelAdapter(ChannelAdapter):
             receipt = await self._send_message(chat_id, text, **receipt_kwargs)
         # The answer itself is marked before cards and the status line. A failure receipt is marked too: a later
         # stop must not send that text again. Cards of a text-less answer are the answer, marked after they go out.
-        if text and on_sent is not None:
-            await on_sent(receipt)
         if cards and on_sent is not None and text:
             await card_followups.remember(self._bus, card_followups.units(envelope, cards, self.channel_id))
         for index, card in enumerate(cards):
