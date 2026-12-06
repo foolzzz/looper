@@ -1452,8 +1452,18 @@ class PlannerAgent:
         """Start executing the plan of a PLAN reply."""
         assert self._bus is not None
         steps = self._add_steps(plan, reply.steps)
+        executing = replace(plan, status="executing")
+        # Retry briefly for a transient write failure, using the same step IDs on every attempt.
+        for delay in (0, 0.1, 0.2):
+            if delay:
+                await asyncio.sleep(delay)
+            if await self._save(executing, *steps, plan_row=True):
+                break
+        else:
+            plan.steps.clear()
+            await self._planning_failed(plan, PlannerTurnError("could not save the plan"))
+            return
         plan.status = "executing"
-        await self._save(plan, *steps, plan_row=True)
         await self._mark_delivered(changes)
         await update_task_phase(self._task_id, "executing")
         await self._activity("phase", f"Plan created: {len(steps)} step(s): {self._describe(plan, steps)}", category=db_activity.ActivityCategory.PROGRESS)
@@ -7364,14 +7374,14 @@ class PlannerAgent:
         self, plan: TaskPlan, *steps: PlanStep, plan_row: bool = False, entries: Sequence[JournalEntry] = (),
         gate_messages: Sequence[Mapping[str, Any]] = (),
         expect: Mapping[str, Sequence[str]] | None = None,
-    ) -> None:
+    ) -> bool:
         """Save ``steps`` (a gate step with its gate, a wait step with its wait), with ``plan_row`` the plan's own
         state, the journal ``entries`` (added to the plan's journal first) and the messages a gate's discussion
         gets, in one transaction.
 
         ``expect``, when given, maps a wait's step id to the states its saved row may still be in. It applies
-        only to this write and does not change the loop's check columns. A failed write is logged and the task
-        goes on from memory; only a restart would miss it.
+        only to this write and does not change the loop's check columns. A failed write is logged and returns
+        false. Only the initial save of executable steps requires success.
         """
         if entries and await self._project_lessons_enabled():
             marked = []
@@ -7397,6 +7407,7 @@ class PlannerAgent:
             if expect is not None and step.step_id in expect:
                 row["expect"] = list(expect[step.step_id])
             wait_rows.append(row)
+        saved = True
         try:
             await db_plans.save(self._task_id, plan=plan.row() if plan_row else None,
                                 steps=[_step_row(step) for step in unique],
@@ -7406,9 +7417,11 @@ class PlannerAgent:
                                 **({"waits": wait_rows} if wait_rows else {}))
         except Exception:
             logger.exception("failed to save the plan of task %s", self._task_id)
+            saved = False
         skipped = [step.label for step in unique if step.status == "skipped" and step.kind == "work"]
         if skipped:
             await attempts.close_attempts(self._task_id, decision=attempts.Decision.SKIP, step_keys=skipped)
+        return saved
 
     async def _claim_schedule_session(self, plan: TaskPlan) -> None:
         """Only a new non-parallel schedule plan borrows the stored conversation."""
