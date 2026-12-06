@@ -43,6 +43,9 @@ def _make_oci_tar(
     index_annotations: dict[str, str] | None = None,
     descriptor_annotations: dict[str, str] | None = None,
     nested_index: bool = False,
+    attestation_statements: list[tuple[str, bytes]] | None = None,
+    attestation_config: dict | None = None,
+    nested_extra_config: dict | None = None,
 ) -> Path:
     blobs: dict[str, bytes] = {}
 
@@ -103,7 +106,51 @@ def _make_oci_tar(
     man_digest, man_size = put_blob(json.dumps(manifest_doc).encode("utf-8"))
 
     if nested_index:
-        att_digest, att_size = put_blob(b"{}")
+        att_cfg_doc = attestation_config if attestation_config is not None else {}
+        att_cfg_digest, att_cfg_size = put_blob(json.dumps(att_cfg_doc).encode("utf-8"))
+        default_statement = json.dumps({
+            "_type": "https://in-toto.io/Statement/v0.1",
+            "predicateType": "https://slsa.dev/provenance/v0.2",
+            "subject": [{"name": "pkg:oci/looper", "digest": {"sha256": man_digest.split(":", 1)[1]}}],
+            "predicate": {
+                "buildType": "https://mobyproject.org/buildkit@v1",
+                "invocation": {"environment": {"platform": "linux/amd64"}},
+            },
+        }).encode("utf-8")
+        att_layer_specs = (
+            attestation_statements
+            if attestation_statements is not None
+            else [("application/vnd.in-toto+json", default_statement)]
+        )
+        att_layers = []
+        for media_type, raw_bytes in att_layer_specs:
+            stmt_digest, stmt_size = put_blob(raw_bytes)
+            att_layers.append({
+                "mediaType": media_type,
+                "digest": stmt_digest,
+                "size": stmt_size,
+                "annotations": {"in-toto.io/predicate-type": "https://slsa.dev/provenance/v0.2"},
+            })
+        att_manifest = {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": (
+                    "application/vnd.oci.empty.v1+json"
+                    if attestation_config is None
+                    else "application/vnd.oci.image.config.v1+json"
+                ),
+                "digest": att_cfg_digest,
+                "size": att_cfg_size,
+            },
+            "layers": att_layers,
+            "subject": {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": man_digest,
+                "size": man_size,
+            },
+        }
+        att_digest, att_size = put_blob(json.dumps(att_manifest).encode("utf-8"))
         man_desc: dict = {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": man_digest,
@@ -112,19 +159,49 @@ def _make_oci_tar(
         }
         if descriptor_annotations:
             man_desc["annotations"] = descriptor_annotations
+        outer_manifests: list[dict] = [
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": att_digest,
+                "size": att_size,
+                "platform": {"os": "unknown", "architecture": "unknown"},
+                "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+            },
+            man_desc,
+        ]
+        if nested_extra_config is not None:
+            extra_cfg_digest, extra_cfg_size = put_blob(json.dumps(nested_extra_config).encode("utf-8"))
+            extra_man_doc = {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": extra_cfg_digest,
+                    "size": extra_cfg_size,
+                },
+                "layers": [],
+            }
+            extra_man_digest, extra_man_size = put_blob(json.dumps(extra_man_doc).encode("utf-8"))
+            inner_idx_doc = {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [{
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": extra_man_digest,
+                    "size": extra_man_size,
+                    "platform": {"os": "linux", "architecture": "arm64"},
+                }],
+            }
+            inner_idx_digest, inner_idx_size = put_blob(json.dumps(inner_idx_doc).encode("utf-8"))
+            outer_manifests.append({
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "digest": inner_idx_digest,
+                "size": inner_idx_size,
+            })
         outer_index: dict = {
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.index.v1+json",
-            "manifests": [
-                {
-                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                    "digest": att_digest,
-                    "size": att_size,
-                    "platform": {"os": "unknown", "architecture": "unknown"},
-                    "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
-                },
-                man_desc,
-            ],
+            "manifests": outer_manifests,
         }
         if index_annotations:
             outer_index["annotations"] = index_annotations
@@ -299,6 +376,67 @@ def test_secrets_and_paths_positive_controls_fire_in_app_layer(
     ("descriptor_annotation", {"descriptor_annotations": {"org.example.path": "/Users/dev/looper"}, "nested_index": True}, "local_path_macos"),
     ("config_working_dir", {"extra_config": {"WorkingDir": "/Users/dev/work/looper"}}, "local_path_macos"),
     ("config_author", {"extra_top_config": {"author": "ci <ghp_" + "C3d4E5f6G7" * 4 + ">"}}, "github_token"),
+    (
+        "in_toto_statement_local_path",
+        {
+            "nested_index": True,
+            "attestation_statements": [(
+                "application/vnd.in-toto+json",
+                json.dumps({
+                    "_type": "https://in-toto.io/Statement/v0.1",
+                    "predicateType": "https://slsa.dev/provenance/v0.2",
+                    "predicate": {"invocation": {"configSource": {"uri": "file:///Users/dev/work/looper"}}},
+                }).encode("utf-8"),
+            )],
+        },
+        "local_path_macos",
+    ),
+    (
+        "in_toto_statement_secret",
+        {
+            "nested_index": True,
+            "attestation_statements": [(
+                "application/vnd.in-toto+json; charset=utf-8",
+                json.dumps({
+                    "_type": "https://in-toto.io/Statement/v0.1",
+                    "predicate": {"invocation": {"parameters": {"token": "ghp_" + "D4e5F6g7H8" * 4}}},
+                }).encode("utf-8"),
+            )],
+        },
+        "github_token",
+    ),
+    (
+        "attestation_config_local_path",
+        {
+            "nested_index": True,
+            "attestation_config": {"config": {"WorkingDir": "/home/ci-runner/src"}},
+        },
+        "local_path_linux_home",
+    ),
+    (
+        "nested_index_config_local_path",
+        {
+            "nested_index": True,
+            "nested_extra_config": {
+                "architecture": "arm64",
+                "os": "linux",
+                "config": {"Labels": {"org.example.src": "/Users/dev/nested-looper"}},
+            },
+        },
+        "local_path_macos",
+    ),
+    (
+        "nested_index_config_secret",
+        {
+            "nested_index": True,
+            "nested_extra_config": {
+                "architecture": "arm64",
+                "os": "linux",
+                "config": {"Env": ["LEAK=sk-" + "abcdef1234567890ABCD"]},
+            },
+        },
+        "api_key_sk",
+    ),
 ])
 def test_secrets_and_paths_positive_controls_fire_in_all_oci_metadata(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], where: str, kwargs: dict, expected_rule: str,
@@ -326,6 +464,34 @@ def test_secrets_and_paths_positive_controls_fire_in_all_oci_metadata(
     ("manifest_annotation_cred", _clean_layers(), {"manifest_annotations": {"org.example.build": "GITHUB_TOKEN=abc"}}, "github_token_var"),
     ("index_annotation_cred", _clean_layers(), {"index_annotations": {"org.example.build": "ACTIONS_RUNTIME_TOKEN=abc"}, "nested_index": True}, "actions_runtime_var"),
     ("history_comment_cred", _clean_layers(), {"extra_history": [{"created_by": "RUN true", "comment": "NPM_TOKEN=abc", "empty_layer": True}]}, "npm_token_var"),
+    (
+        "in_toto_statement_cred",
+        _clean_layers(),
+        {
+            "nested_index": True,
+            "attestation_statements": [(
+                "application/vnd.in-toto+json",
+                json.dumps({
+                    "_type": "https://in-toto.io/Statement/v0.1",
+                    "predicate": {"invocation": {"parameters": {"args": {"GITHUB_TOKEN": "redacted"}}}},
+                }).encode("utf-8"),
+            )],
+        },
+        "github_token_var",
+    ),
+    (
+        "nested_index_config_cred",
+        _clean_layers(),
+        {
+            "nested_index": True,
+            "nested_extra_config": {
+                "architecture": "arm64",
+                "os": "linux",
+                "config": {"Env": ["ACTIONS_RUNTIME_TOKEN=abc"]},
+            },
+        },
+        "actions_runtime_var",
+    ),
 ])
 def test_git_and_build_credentials_positive_controls_fire(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, layers: list[tuple[str, dict[str, bytes]]], kwargs: dict, expected_rule: str,
@@ -338,6 +504,21 @@ def test_git_and_build_credentials_positive_controls_fire(
 @pytest.mark.parametrize("safe_path", [".gitignore", "./.gitignore", "x.git", "./x.git", "a/.gitignore", "a/x.git"])
 def test_non_git_dot_and_suffix_names_are_not_flagged(tmp_path: Path, safe_path: str) -> None:
     oci = _make_oci_tar(tmp_path / "safe.oci.tar", layers=[("COPY . /", {safe_path: b"ok\n"})])
+    assert scanner.main(["scan-git-and-creds", str(oci)]) == 0
+
+
+def test_non_json_media_type_blobs_are_not_parsed_as_metadata(tmp_path: Path) -> None:
+    opaque_json_like = json.dumps({"path": "/Users/dev/opaque", "env": "GITHUB_TOKEN=abc"}).encode("utf-8")
+    oci = _make_oci_tar(
+        tmp_path / "opaque.oci.tar",
+        layers=_clean_layers(),
+        nested_index=True,
+        attestation_statements=[
+            ("application/vnd.example.opaque", opaque_json_like),
+            ("application/octet-stream", b"\xff\xfe\x00\x01not-json"),
+        ],
+    )
+    assert scanner.main(["scan-secrets-paths", str(oci)]) == 0
     assert scanner.main(["scan-git-and-creds", str(oci)]) == 0
 
 

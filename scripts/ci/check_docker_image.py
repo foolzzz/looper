@@ -3,13 +3,14 @@
 
 Subcommands:
   scan-secrets-paths   Fail on secret-shaped patterns or local absolute paths in
-                       OCI layout metadata (index/manifest annotations, full image
-                       config, history created_by and comment) or non-binary
+                       reachable OCI layout JSON blobs (root/nested indexes,
+                       manifests incl. attestation manifests, configs, and JSON
+                       layers such as in-toto statements) or non-binary
                        app-layer files up to 10 MiB.
   scan-git-and-creds   Fail on .git entries, leftover wheel/build caches in image
                        layers, or build-time credential patterns (GITHUB_TOKEN,
-                       ACTIONS_*, NPM_TOKEN, PIP_* index credentials) in OCI layout
-                       metadata.
+                       ACTIONS_*, NPM_TOKEN, PIP_* index credentials) in
+                       reachable OCI layout JSON blobs.
   report-size          Print per-layer and total compressed image size (decimal MB)
                        and optionally append a Markdown table to a summary file.
   report-timing        Parse a BuildKit --progress=plain warm build log and write
@@ -40,6 +41,7 @@ OCI_INDEX_MEDIA_TYPES = frozenset({
 OCI_MANIFEST_MEDIA_TYPES = frozenset({
     "application/vnd.oci.image.manifest.v1+json",
     "application/vnd.docker.distribution.manifest.v2+json",
+    "application/vnd.oci.artifact.manifest.v1+json",
 })
 DOCKER_HUB_ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",
@@ -125,7 +127,7 @@ class OciImage:
     config: dict
     layers: tuple[LayerInfo, ...]
     blobs: dict[str, bytes]
-    metadata_docs: tuple[tuple[str, dict], ...]
+    metadata_docs: tuple[tuple[str, object], ...]
 
 
 def _normalize_tar_path(name: str) -> str:
@@ -166,37 +168,95 @@ def _resolve_manifest(blobs: dict[str, bytes], descriptor: dict) -> dict:
     return doc
 
 
+def _media_type_essence(media_type: object) -> str:
+    if not isinstance(media_type, str):
+        return ""
+    return media_type.split(";", 1)[0].strip().lower()
+
+
+def _is_json_media_type(media_type: object) -> bool:
+    """Return True when an OCI/MIME media type identifies a JSON document."""
+    essence = _media_type_essence(media_type)
+    return essence == "application/json" or essence.endswith("+json")
+
+
 def _collect_metadata_docs(
-    blobs: dict[str, bytes], root_index: dict, config: dict
-) -> tuple[tuple[str, dict], ...]:
-    """Collect every JSON index, manifest, attestation manifest, and config doc in the OCI layout."""
-    docs: list[tuple[str, dict]] = [("index", root_index)]
+    blobs: dict[str, bytes], root_index: dict
+) -> tuple[tuple[str, object], ...]:
+    """Walk every descriptor reachable from index.json and collect JSON-media-type blobs.
+
+    Follows nested indexes, manifests (including attestation manifests), configs,
+    and layers/blobs/subjects whose descriptor mediaType is JSON (for example,
+    `application/vnd.in-toto+json`). Blobs with non-JSON or unknown media types
+    are not parsed here (image filesystem layers stay with the layer scan).
+    """
+    docs: list[tuple[str, object]] = [("index", root_index)]
     seen: set[str] = set()
-    queue = list(root_index.get("manifests") or [])
+    queue: list[tuple[str, dict]] = []
+
+    def enqueue(role: str, item: object) -> None:
+        if isinstance(item, dict) and isinstance(item.get("digest"), str):
+            queue.append((role, item))
+
+    def enqueue_many(role: str, items: object) -> None:
+        if isinstance(items, list):
+            for item in items:
+                enqueue(role, item)
+
+    enqueue_many("manifest", root_index.get("manifests"))
+    enqueue("subject", root_index.get("subject"))
+
     while queue:
-        desc = queue.pop(0)
-        digest = desc.get("digest") if isinstance(desc, dict) else None
-        if not isinstance(digest, str) or digest in seen:
+        role, desc = queue.pop(0)
+        digest = desc["digest"]
+        if digest in seen:
+            continue
+        essence = _media_type_essence(desc.get("mediaType"))
+        if not _is_json_media_type(essence):
             continue
         seen.add(digest)
-        blob = blobs.get(_blob_path(digest))
+        try:
+            blob_key = _blob_path(digest)
+        except ValueError:
+            continue
+        blob = blobs.get(blob_key)
         if blob is None:
             continue
         try:
             doc = json.loads(blob.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
-        if not isinstance(doc, dict):
-            continue
-        is_att = desc.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest"
-        if "manifests" in doc:
+
+        if isinstance(doc, dict) and (
+            essence in OCI_INDEX_MEDIA_TYPES
+            or (role in ("manifest", "subject") and "manifests" in doc)
+        ):
             docs.append(("index_blob", doc))
-            queue.extend(doc.get("manifests") or [])
-        elif is_att:
-            docs.append(("attestation_manifest", doc))
+            enqueue_many("manifest", doc.get("manifests"))
+            enqueue("subject", doc.get("subject"))
+        elif isinstance(doc, dict) and (
+            essence in OCI_MANIFEST_MEDIA_TYPES
+            or (role in ("manifest", "subject") and any(k in doc for k in ("config", "layers", "blobs")))
+        ):
+            annotations = desc.get("annotations")
+            is_att = (
+                isinstance(annotations, dict)
+                and annotations.get("vnd.docker.reference.type") == "attestation-manifest"
+            )
+            docs.append(("attestation_manifest" if is_att else "manifest", doc))
+            enqueue("config", doc.get("config"))
+            enqueue_many("attestation_layer" if is_att else "layer", doc.get("layers"))
+            enqueue_many("blob", doc.get("blobs"))
+            enqueue("subject", doc.get("subject"))
+        elif role == "config":
+            docs.append(("config", doc))
+        elif essence == "application/vnd.in-toto+json":
+            docs.append(("in_toto_statement", doc))
+        elif role in ("layer", "attestation_layer"):
+            docs.append(("json_layer", doc))
         else:
-            docs.append(("manifest", doc))
-    docs.append(("config", config))
+            docs.append(("json_blob", doc))
+
     return tuple(docs)
 
 
@@ -241,7 +301,7 @@ def load_oci_tar(tar_path: Path) -> OciImage:
             compressed_bytes=int(layer["size"]),
             created_by=created_by,
         ))
-    metadata_docs = _collect_metadata_docs(blobs, index, config)
+    metadata_docs = _collect_metadata_docs(blobs, index)
     return OciImage(
         manifest=manifest,
         config=config,
@@ -281,7 +341,7 @@ def _walk_json_strings(obj: object, path: str) -> list[tuple[str, str]]:
 
 
 def _metadata_entries(image: OciImage) -> list[tuple[str, str]]:
-    """Collect (location, text) pairs from all OCI index, manifest, and config documents."""
+    """Collect (location, text) pairs from all reachable OCI JSON metadata documents."""
     entries: list[tuple[str, str]] = []
     for doc_name, doc in image.metadata_docs:
         entries.extend(_walk_json_strings(doc, doc_name))
