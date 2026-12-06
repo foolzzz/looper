@@ -578,7 +578,10 @@ def test_installed_dsh_tool_less_configuration_enables_only_the_pinned_entries(t
     server = SimpleNamespace(url="http://127.0.0.1:1", port=1)
     launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
     env = launch.environment()
-    env.pop("DEEPSEEK_API_KEY")
+    # A tool-less launch never places the provider key in the environment. The child reads it from the
+    # inherited descriptor. The handoff token stays; it is not the key.
+    assert "DEEPSEEK_API_KEY" not in env
+    assert KEY not in json.dumps(env)
     entries = _dump(cwd, installation, command, env)
     enabled = enabled_ids(entries)
     assert enabled == TOOL_LESS_ENABLED, sorted(enabled ^ TOOL_LESS_ENABLED)
