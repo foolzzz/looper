@@ -140,6 +140,10 @@ class StartupCheckFailed(RuntimeError):
     """A check Looper cannot start without failed; the message says what to fix."""
 
 
+class _StartupStopped(Exception):
+    """A shutdown signal landed during start-up; jump to the graceful shutdown path."""
+
+
 def _sender_allowlist(channel_id: str, channel_type: str, config: dict[str, Any]) -> SenderAllowlist | None:
     """The channel's sender allowlist; None (logged) when an empty or invalid list keeps it from starting."""
     if problem := start_problem(channel_type, config):
@@ -1093,7 +1097,7 @@ async def _run_agent_system_watched(
         finally:
             # These handlers shadow the process defaults and point at an event nobody awaits once the episode
             # ends; remove them so a signal during the remaining start-up behaves like a healthy start's (the
-            # default disposition until the normal shutdown handlers install after the agents start).
+            # default disposition until the normal shutdown handlers install before channels and the bus start).
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(sig)
         # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
@@ -1117,6 +1121,8 @@ async def _run_agent_system_watched(
     memory_retro_service: MemoryRetroService | None = None
     memory_push_service: MemoryPushService | None = None
     mode = ShutdownMode.END_RUNS
+    loop: asyncio.AbstractEventLoop | None = None
+    handlers_installed = False
     if ops.keeper_mode is KeeperMode.ON:
         with startup.measure("lease"):
             try:
@@ -1457,216 +1463,12 @@ async def _run_agent_system_watched(
             completion_service = CompletionService(
                 bus=bus, manager_running=fleet.is_running, drain=drain,
                 running_managers=lambda: [agent.agent_id for agent in fleet.agents()])
-        # Start receiving only once every enabled Manager is known, so backlog is not lost or sent to a disabled one.
-        await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("telegram",),
-                             stop_chat=fleet.stop_chat, startup=startup)
-        await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("lark", "lark_bot"),
-                             stop_chat=fleet.stop_chat, startup=startup)
-        from . import cost_alerts, cost_holds
-        cost_alerts.configure(registry.notify, dashboard_url=dashboard_url)
-        # The web adapter is registered long before these bots. Deliver only after every adapter is registered:
-        # a Telegram or Lark question sent earlier is "not running" and stays unsent. A later unanswered pass
-        # retries a send that still fails.
-        await cost_holds.deliver_unsent_questions(
-            platform, sender=registry.notify, dashboard_url=dashboard_url, pool=pool)
 
-        # Receive and persist backlog before listening. Managers wait for HTTP readiness;
-        # advisory checks run afterwards and only warn here and on system/status.
-        with startup.measure("http_setup"):
-            checks = [database_check.to_dict(), *(check.to_dict() for group in _pending_advisory_checks() for check in group)]
-
-            manager = fleet.default
-            manager_ops = fleet.ops("manager")
-            managers_api.set_change_listener(fleet.apply)
-            platform = dataclasses.replace(platform, manager=manager, managers=fleet)
-            from .ops.clients import ClientOps
-            client_ops = ClientOps(platform)
-            planner_ops = PlannerOps(platform, url=_local_url(host, port), dashboard_url=dashboard_url)
-            from .ops.task_manager import TaskManagerOps
-            task_manager_ops = TaskManagerOps(platform, url=_local_url(host, port))
-            task_managers.ops = task_manager_ops
-            task_router.planner_ops = planner_ops
-            # Each task's agent room: its Planner's tools (with its token) and its runs' (each with a token of its own).
-            from .ops.room import RoomOps
-            from .room import RoomService
-            room = RoomService(bus=bus, worker_pool=worker_pool)
-            from .consult import ConsultService
-            consults = ConsultService(room=room, worker_pool=worker_pool, runtime_root=runtime_root, claude_bin=claude_bin,
-                                      drain=drain)
-            drain.add_source(lambda: task_router.drain_waiting())
-            drain.add_source(lambda: scheduler.drain_waiting())
-            drain.add_source(lambda: {"waits": wait_service.drain_waiting(), "consults": consults.drain_waiting()})
-            room.consults = consults
-            planner_ops.room = room
-            room_ops = RoomOps(room, url=_local_url(host, port))
-            from .subagents import SpawnService
-            from .ops.subagents import PlannerSubagents, WorkerSubagents
-            explorers = WorkerSubagents(SpawnService(runtime_root, claude_bin=claude_bin,
-                keeper=KeeperSettings(epoch) if lease is not None else None,
-                on_stale=lease.lose if lease is not None else None), room, worker_pool=worker_pool)
-            room_ops.subagents = explorers
-            fence.explorers = explorers.service
-            planner_ops.subagents = PlannerSubagents(explorers)
-            from ..db import tasks as task_rows
-            from ..db.agent_spawns import CancelReason
-
-            async def end_explorers(task_id: str) -> None:
-                # A stopped, cancelled, finished, failed or restarted task ends all its explorers at once.
-                await explorers.service.cascade(task_id=task_id, reason=CancelReason.TASK_ENDED)
-
-            task_rows.task_ended_listeners.append(end_explorers)
-            worker_pool.room_ops = room_ops
-            for candidate in scan.candidates:
-                if candidate.grant:
-                    room_ops.import_pending(candidate.grant)
-
-            # --- HTTP Server ---
-
-            if http_server is None:
-                http_server = AgentHTTPServer(
-                    drain=drain,
-                    host=host,
-                    port=port,
-                    web_adapter=web_adapter,
-                    task_router=task_router,
-                    supervisor=supervisor,
-                    worker_pool=worker_pool,
-                    manager=manager,
-                    broadcaster=broadcaster,
-                    runtime_root=runtime_root,
-                    operator_token=operator_token,
-                    dashboard_url=dashboard_url,
-                    self_checks=checks,
-                    claude_bin=claude_bin,
-                    scheduler=scheduler,
-                    manager_ops=manager_ops,
-                    managers=fleet,
-                    planner_ops=planner_ops,
-                    task_manager_ops=task_manager_ops,
-                    room_ops=room_ops,
-                    client_ops=client_ops,
-                    ops_config=ops,
-                    channels=registry,
-                    startup_steps=startup.steps,
-                    loop_watch=loop_watch,
-                )
-            else:
-                # The degraded start already opened this listener: hand it the fully started services on the
-                # same port and clear the degraded provider, so the running process needs no restart or rebind.
-                http_server.attach_services(
-                    drain=drain,
-                    web_adapter=web_adapter,
-                    task_router=task_router,
-                    supervisor=supervisor,
-                    worker_pool=worker_pool,
-                    manager=manager,
-                    broadcaster=broadcaster,
-                    self_checks=checks,
-                    claude_bin=claude_bin,
-                    scheduler=scheduler,
-                    manager_ops=manager_ops,
-                    managers=fleet,
-                    planner_ops=planner_ops,
-                    task_manager_ops=task_manager_ops,
-                    room_ops=room_ops,
-                    client_ops=client_ops,
-                    ops_config=ops,
-                    channels=registry,
-                    startup_steps=startup.steps,
-                )
-            from .runtimes.dsh_sdk import steer as sdk_steer
-            sdk_steer.listen_for_bind(host, _local_url(host, port))  # the sdk Worker path's steer plugins pull from here
-            from . import intent_rule_engine
-            intent_rule_service = intent_rule_engine.IntentRuleService(platform, registry, drain=drain, dashboard_url=dashboard_url)
-            intent_rule_engine.install(intent_rule_service)
-            http_server._intent_rule_executor = intent_rule_service
-            http_server._memory_writer = memory_writer
-            http_server._source_service = source_service
-            http_server._memory_drafter = memory_drafter
-        fence.http_server = http_server
-        # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
-        with startup.measure("http"):
-            await http_server.start()
-        logger.info("startup steps: %s", startup.finish())
-        if keep_sessions is not None:
-            from .room import start_run_session_sweep
-            start_run_session_sweep(runtime_root)
-        advisory_checks = asyncio.create_task(_advisory_startup_checks(
-            checks, database_check, claude_bin=claude_bin, lark_enabled=lark_enabled,
-            projects_root=ops.projects_root), name="advisory-startup-checks")
-        manager_config.http_ready.set()
-        tools_ready.set()
-
-        # Replayed messages and resumed runs can probe or call platform tools immediately.
-        # Listen before starting any of their consumers.
-        try:
-            await explorers.start()
-            await consults.resume_all()
-            # Before any Planner resumes: a consult of the advisor a stopped server left running cannot finish.
-            from .advisor import fail_interrupted
-
-            if interrupted := await fail_interrupted():
-                logger.warning("%d consult(s) of the advisor were interrupted by the restart and failed", interrupted)
-            idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
-            await supervisor.start_all()
-            await fleet.sweep()
-            expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
-            delayed = overload_exit is not None and overload_exit.kind in (LossKind.UNCONFIRMED.value,
-                                                                           overload_recovery.DEGRADED_RESTART)
-
-            def after_delayed_resume() -> None:
-                # The exit record goes only once the delayed resume ran: a server that exits again while it
-                # waits leaves the record, so the next start delays too.
-                overload_recovery.clear(runtime_root)
-                if expiry is not None:
-                    expiry()
-
-            await carry_on_tasks(task_router, left_running,
-                                 after_overload=delayed_carry_on if delayed else None,
-                                 after_resume=after_delayed_resume if delayed else None,
-                                 streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
-            if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
-                await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
-            if overload_exit is not None and not delayed:
-                overload_recovery.clear(runtime_root)
-            await failure_service.restore()
-            if expiry is not None and not delayed:
-                expiry()
-            await task_containers.sweep()  # a stop the last server never saw, tasks deleted meanwhile, grace periods
-        except BaseException:
-            await http_server.stop()
-            raise
-
-        # Its first pass handles the fires missed while the server was down.
-        await scheduler.start()
-        await gate_reminders.start()
-        # Check due waits only after the task router and HTTP API are ready.
-        await wait_service.start()
-        # Once every Manager started (and recovered its own turns): the chats' completion events, as they come due.
-        await completion_service.start()
-        # Sources that are off (the default) cost one query per tick.
-        await source_service.start()
-        await intent_rule_service.start()
-        await intent_push_service.start()
-        await memory_writer.start()
-        await memory_drafter.start(dsn)
-        await memory_retro_service.start(dsn)  # off ticks and terminal callbacks only check the in-memory switch
-        await memory_push_service.start()
-        await reminder_service.start()  # idle while reminders are off
-        triage_background.configure(registry.post)
-        await idle_check_service.start()
-        await morning_brief_service.start()  # idle while the morning brief is off
-        await metrics_alert_service.start()
-        await ledger_reconciler.start()  # idle while the ledger is off
-        await gate_courier.start()
-
-        logger.info(
-            "agent system running on http://%s:%d (channels=%s)",
-            host, port,
-            ",".join(c["channel_id"] for c in registry.list_channels() if c.get("healthy")),
-        )
-
-        # Wait for shutdown signal
+        explorers = None
+        end_explorers = None
+        consults = None
+        intent_rule_service = None
+        idle_check_service = None
         stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
 
@@ -1677,31 +1479,278 @@ async def _run_agent_system_watched(
             runner_turn.begin_service_shutdown()
             registry.prepare_stop_all()
 
+        # Install the shutdown handlers before channels start or the bus replays: a signal landing once outbound
+        # sends can happen must run the graceful shutdown (stop mode, prepare_stop, settling marks, journal flush)
+        # instead of hitting the default disposition and killing the process mid-delivery.
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop_signal_handler(
                 stop_event, exit_now=fence.exit, prepare_stop=lambda sig=sig: prepare_stop(sig)))
+        handlers_installed = True
 
-        async def check_recording_proxy() -> None:
-            suspend_detector = _SuspendDetector()
-            next_suspend_check = time.monotonic() + 30
-            while True:
-                await asyncio.sleep(5)
-                if time.monotonic() >= next_suspend_check:
-                    suspend_detector.check()
-                    next_suspend_check = time.monotonic() + 30
-                if control is not None:
-                    try:
-                        await control.tick()
-                    except Exception:
-                        logger.warning("request recording health check failed", exc_info=True)
+        def check_stop() -> None:
+            if stop_event.is_set():
+                raise _StartupStopped()
 
-        proxy_checks = asyncio.create_task(check_recording_proxy(), name="llmrec-health")
-        from .channels.down_alerts import Monitor
-        channel_checks = asyncio.create_task(Monitor(registry).run(), name="channel-health")
         try:
-            await stop_event.wait()
-        finally:
-            await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+            # Start receiving only once every enabled Manager is known, so backlog is not lost or sent to a disabled one.
+            await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("telegram",),
+                                 stop_chat=fleet.stop_chat, startup=startup)
+            check_stop()
+            await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("lark", "lark_bot"),
+                                 stop_chat=fleet.stop_chat, startup=startup)
+            check_stop()
+            from . import cost_alerts, cost_holds
+            cost_alerts.configure(registry.notify, dashboard_url=dashboard_url)
+            # The web adapter is registered long before these bots. Deliver only after every adapter is registered:
+            # a Telegram or Lark question sent earlier is "not running" and stays unsent. A later unanswered pass
+            # retries a send that still fails.
+            await cost_holds.deliver_unsent_questions(
+                platform, sender=registry.notify, dashboard_url=dashboard_url, pool=pool)
+            check_stop()
+
+            # Receive and persist backlog before listening. Managers wait for HTTP readiness;
+            # advisory checks run afterwards and only warn here and on system/status.
+            with startup.measure("http_setup"):
+                checks = [database_check.to_dict(), *(check.to_dict() for group in _pending_advisory_checks() for check in group)]
+
+                manager = fleet.default
+                manager_ops = fleet.ops("manager")
+                managers_api.set_change_listener(fleet.apply)
+                platform = dataclasses.replace(platform, manager=manager, managers=fleet)
+                from .ops.clients import ClientOps
+                client_ops = ClientOps(platform)
+                planner_ops = PlannerOps(platform, url=_local_url(host, port), dashboard_url=dashboard_url)
+                from .ops.task_manager import TaskManagerOps
+                task_manager_ops = TaskManagerOps(platform, url=_local_url(host, port))
+                task_managers.ops = task_manager_ops
+                task_router.planner_ops = planner_ops
+                # Each task's agent room: its Planner's tools (with its token) and its runs' (each with a token of its own).
+                from .ops.room import RoomOps
+                from .room import RoomService
+                room = RoomService(bus=bus, worker_pool=worker_pool)
+                from .consult import ConsultService
+                consults = ConsultService(room=room, worker_pool=worker_pool, runtime_root=runtime_root, claude_bin=claude_bin,
+                                          drain=drain)
+                drain.add_source(lambda: task_router.drain_waiting())
+                drain.add_source(lambda: scheduler.drain_waiting())
+                drain.add_source(lambda: {"waits": wait_service.drain_waiting(), "consults": consults.drain_waiting()})
+                room.consults = consults
+                planner_ops.room = room
+                room_ops = RoomOps(room, url=_local_url(host, port))
+                from .subagents import SpawnService
+                from .ops.subagents import PlannerSubagents, WorkerSubagents
+                explorers = WorkerSubagents(SpawnService(runtime_root, claude_bin=claude_bin,
+                    keeper=KeeperSettings(epoch) if lease is not None else None,
+                    on_stale=lease.lose if lease is not None else None), room, worker_pool=worker_pool)
+                room_ops.subagents = explorers
+                fence.explorers = explorers.service
+                planner_ops.subagents = PlannerSubagents(explorers)
+                from ..db import tasks as task_rows
+                from ..db.agent_spawns import CancelReason
+
+                async def end_explorers(task_id: str) -> None:
+                    # A stopped, cancelled, finished, failed or restarted task ends all its explorers at once.
+                    await explorers.service.cascade(task_id=task_id, reason=CancelReason.TASK_ENDED)
+
+                task_rows.task_ended_listeners.append(end_explorers)
+                worker_pool.room_ops = room_ops
+                for candidate in scan.candidates:
+                    if candidate.grant:
+                        room_ops.import_pending(candidate.grant)
+
+                # --- HTTP Server ---
+
+                if http_server is None:
+                    http_server = AgentHTTPServer(
+                        drain=drain,
+                        host=host,
+                        port=port,
+                        web_adapter=web_adapter,
+                        task_router=task_router,
+                        supervisor=supervisor,
+                        worker_pool=worker_pool,
+                        manager=manager,
+                        broadcaster=broadcaster,
+                        runtime_root=runtime_root,
+                        operator_token=operator_token,
+                        dashboard_url=dashboard_url,
+                        self_checks=checks,
+                        claude_bin=claude_bin,
+                        scheduler=scheduler,
+                        manager_ops=manager_ops,
+                        managers=fleet,
+                        planner_ops=planner_ops,
+                        task_manager_ops=task_manager_ops,
+                        room_ops=room_ops,
+                        client_ops=client_ops,
+                        ops_config=ops,
+                        channels=registry,
+                        startup_steps=startup.steps,
+                        loop_watch=loop_watch,
+                    )
+                else:
+                    # The degraded start already opened this listener: hand it the fully started services on the
+                    # same port and clear the degraded provider, so the running process needs no restart or rebind.
+                    http_server.attach_services(
+                        drain=drain,
+                        web_adapter=web_adapter,
+                        task_router=task_router,
+                        supervisor=supervisor,
+                        worker_pool=worker_pool,
+                        manager=manager,
+                        broadcaster=broadcaster,
+                        self_checks=checks,
+                        claude_bin=claude_bin,
+                        scheduler=scheduler,
+                        manager_ops=manager_ops,
+                        managers=fleet,
+                        planner_ops=planner_ops,
+                        task_manager_ops=task_manager_ops,
+                        room_ops=room_ops,
+                        client_ops=client_ops,
+                        ops_config=ops,
+                        channels=registry,
+                        startup_steps=startup.steps,
+                    )
+                from .runtimes.dsh_sdk import steer as sdk_steer
+                sdk_steer.listen_for_bind(host, _local_url(host, port))  # the sdk Worker path's steer plugins pull from here
+                from . import intent_rule_engine
+                intent_rule_service = intent_rule_engine.IntentRuleService(platform, registry, drain=drain, dashboard_url=dashboard_url)
+                intent_rule_engine.install(intent_rule_service)
+                http_server._intent_rule_executor = intent_rule_service
+                http_server._memory_writer = memory_writer
+                http_server._source_service = source_service
+                http_server._memory_drafter = memory_drafter
+            fence.http_server = http_server
+            check_stop()
+            # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
+            with startup.measure("http"):
+                await http_server.start()
+            logger.info("startup steps: %s", startup.finish())
+            check_stop()
+            if keep_sessions is not None:
+                from .room import start_run_session_sweep
+                start_run_session_sweep(runtime_root)
+            advisory_checks = asyncio.create_task(_advisory_startup_checks(
+                checks, database_check, claude_bin=claude_bin, lark_enabled=lark_enabled,
+                projects_root=ops.projects_root), name="advisory-startup-checks")
+            manager_config.http_ready.set()
+            tools_ready.set()
+
+            # Replayed messages and resumed runs can probe or call platform tools immediately.
+            # Listen before starting any of their consumers.
+            try:
+                await explorers.start()
+                check_stop()
+                await consults.resume_all()
+                check_stop()
+                # Before any Planner resumes: a consult of the advisor a stopped server left running cannot finish.
+                from .advisor import fail_interrupted
+
+                if interrupted := await fail_interrupted():
+                    logger.warning("%d consult(s) of the advisor were interrupted by the restart and failed", interrupted)
+                idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
+                check_stop()
+                await supervisor.start_all()
+                check_stop()
+                await fleet.sweep()
+                check_stop()
+                expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
+                delayed = overload_exit is not None and overload_exit.kind in (LossKind.UNCONFIRMED.value,
+                                                                               overload_recovery.DEGRADED_RESTART)
+
+                def after_delayed_resume() -> None:
+                    # The exit record goes only once the delayed resume ran: a server that exits again while it
+                    # waits leaves the record, so the next start delays too.
+                    overload_recovery.clear(runtime_root)
+                    if expiry is not None:
+                        expiry()
+
+                await carry_on_tasks(task_router, left_running,
+                                     after_overload=delayed_carry_on if delayed else None,
+                                     after_resume=after_delayed_resume if delayed else None,
+                                     streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
+                check_stop()
+                if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
+                    await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
+                if overload_exit is not None and not delayed:
+                    overload_recovery.clear(runtime_root)
+                await failure_service.restore()
+                if expiry is not None and not delayed:
+                    expiry()
+                check_stop()
+                await task_containers.sweep()  # a stop the last server never saw, tasks deleted meanwhile, grace periods
+                check_stop()
+            except _StartupStopped:
+                raise
+            except BaseException:
+                await http_server.stop()
+                raise
+
+            # Its first pass handles the fires missed while the server was down.
+            for start_step in (
+                scheduler.start,
+                gate_reminders.start,
+                # Check due waits only after the task router and HTTP API are ready.
+                wait_service.start,
+                # Once every Manager started (and recovered its own turns): the chats' completion events, as they come due.
+                completion_service.start,
+                # Sources that are off (the default) cost one query per tick.
+                source_service.start,
+                intent_rule_service.start,
+                intent_push_service.start,
+                memory_writer.start,
+                lambda: memory_drafter.start(dsn),
+                # off ticks and terminal callbacks only check the in-memory switch
+                lambda: memory_retro_service.start(dsn),
+                memory_push_service.start,
+                # idle while reminders are off
+                reminder_service.start,
+            ):
+                await start_step()
+                check_stop()
+            triage_background.configure(registry.post)
+            for start_step in (
+                idle_check_service.start,
+                # idle while the morning brief is off
+                morning_brief_service.start,
+                metrics_alert_service.start,
+                # idle while the ledger is off
+                ledger_reconciler.start,
+                gate_courier.start,
+            ):
+                await start_step()
+                check_stop()
+
+            logger.info(
+                "agent system running on http://%s:%d (channels=%s)",
+                host, port,
+                ",".join(c["channel_id"] for c in registry.list_channels() if c.get("healthy")),
+            )
+
+            async def check_recording_proxy() -> None:
+                suspend_detector = _SuspendDetector()
+                next_suspend_check = time.monotonic() + 30
+                while True:
+                    await asyncio.sleep(5)
+                    if time.monotonic() >= next_suspend_check:
+                        suspend_detector.check()
+                        next_suspend_check = time.monotonic() + 30
+                    if control is not None:
+                        try:
+                            await control.tick()
+                        except Exception:
+                            logger.warning("request recording health check failed", exc_info=True)
+
+            proxy_checks = asyncio.create_task(check_recording_proxy(), name="llmrec-health")
+            from .channels.down_alerts import Monitor
+            channel_checks = asyncio.create_task(Monitor(registry).run(), name="channel-health")
+            try:
+                await stop_event.wait()
+            finally:
+                await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+        except _StartupStopped:
+            logger.info("shutdown signal received during startup; stopping gracefully")
 
         # --- Shutdown ---
 
@@ -1714,31 +1763,38 @@ async def _run_agent_system_watched(
             await stop_advisory_checks(advisory_checks)
             if mode is ShutdownMode.DETACH_KEPT:
                 await worker_pool.detach_kept(epoch=lease.epoch)
-                await explorers.stop(epoch=lease.epoch)
+                if explorers is not None:
+                    await explorers.stop(epoch=lease.epoch)
                 if control is not None:
                     await control.close(handover=True)
-            if end_explorers in task_rows.task_ended_listeners:
-                task_rows.task_ended_listeners.remove(end_explorers)
+            if end_explorers is not None:
+                from ..db import tasks as task_rows
+                if end_explorers in task_rows.task_ended_listeners:
+                    task_rows.task_ended_listeners.remove(end_explorers)
             logger.info("shutting down agent system...")
             await cancel_tasks(delayed_carry_on)
-            if mode is not ShutdownMode.DETACH_KEPT:
+            if mode is not ShutdownMode.DETACH_KEPT and explorers is not None:
                 await explorers.stop()
-            await consults.stop()
+            if consults is not None:
+                await consults.stop()
             await gate_reminders.stop()
             # Cancel and reap in-flight wait checks before stopping agents and their bus.
             await wait_service.stop()
             await completion_service.stop()
             await source_service.stop()
             await recognition_service.stop()
-            await intent_rule_service.stop()
-            intent_rule_engine.install(None)
+            if intent_rule_service is not None:
+                from . import intent_rule_engine
+                await intent_rule_service.stop()
+                intent_rule_engine.install(None)
             await intent_push_service.stop()
             await memory_drafter.stop()
             await memory_retro_service.stop()
             await memory_push_service.stop()
             await memory_writer.stop()
             await reminder_service.stop()
-            await idle_check_service.stop()
+            if idle_check_service is not None:
+                await idle_check_service.stop()
             await metrics_alert_service.stop()
             await morning_brief_service.stop()
             await ledger_reconciler.stop()
@@ -1746,7 +1802,8 @@ async def _run_agent_system_watched(
             task_containers.install(None)
             await container_steward.stop()
             await scheduler.stop()
-            await http_server.stop()
+            if http_server is not None:
+                await http_server.stop()
             await fleet.stop()
             await supervisor.stop_all()
             for runner_supervisor in runner_supervisors:
@@ -1767,6 +1824,9 @@ async def _run_agent_system_watched(
         await shut_down_within(shut_down(), exit_now=fence.exit)
 
     finally:
+        if handlers_installed and loop is not None:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(sig)
         from . import managers_api
         from .llmrec.control import install
         from .room import stop_run_session_sweep

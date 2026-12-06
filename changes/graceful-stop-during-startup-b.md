@@ -1,0 +1,3 @@
+### Fixed
+
+- **A shutdown signal during `looper serve` start-up now runs the graceful shutdown path**: `SIGINT` and `SIGTERM` handlers are installed before channel bots start and before `supervisor.start_all()` replays the message journal, instead of after `"agent system running"` is logged. A signal arriving once channels or the bus can send now runs `prepare_stop` (stop mode, runner shutdown flag, channel stop boundaries), settles in-flight outbound sends and flushes the journal before exit, so a restart does not re-send messages that were already delivered. Start-up behaviour without a signal, signals before channels/bus start, and steady-state shutdown after `"agent system running"` are unchanged.
