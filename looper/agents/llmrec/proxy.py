@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import ssl
 import time
+from typing import Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import proxy_bypass_environment
 import zlib
@@ -240,6 +241,7 @@ class Proxy:
         self.connect_s, self.read_idle_s = connect_s, read_idle_s
         self._stats = dict(requests=0, recorded=0, gaps=0, dropped=0)
         self._gap_reasons = Counter()
+        self._skip_reasons: Counter[Literal['non_model_no_body']] = Counter()
         self._prefix_history = _PrefixHistory()
         self._prompt_history = _PromptHistory()
         # Cache-field evidence belongs to the run, including when request recording is off.
@@ -265,6 +267,8 @@ class Proxy:
                 'auth_failures': self._auth_failures, 'alias_usage': self._alias_usage, 'recorded': getattr(self.sink, 'recorded', self._stats['recorded']),
                 'gaps': getattr(self.sink, 'gaps', self._stats['gaps']),
                 'gap_reasons': dict(getattr(self.sink, 'gap_reasons', self._gap_reasons)),
+                'skipped': self._skip_reasons.total(),
+                'skip_reasons': dict(self._skip_reasons),
                 'write_errors': getattr(self.sink, 'write_errors', 0),
                 'pending': getattr(self.sink, 'pending', 0)}
 
@@ -533,15 +537,15 @@ class Proxy:
                 capture = await asyncio.to_thread(build_capture, request_body=body,
                     response_data=bytes(response_buffer.raw), decoded_response=bytes(response_buffer.decoded),
                     encoding_gap=response_buffer.failed, **values)
-                if capture is not None:
-                    if self.sink.offer(capture):
-                        if capture.record_gap:
-                            self._stats['gaps'] += 1
-                            self._gap_reasons[capture.record_gap] += 1
-                        else:
-                            self._stats['recorded'] += 1
-                    else:
-                        self._stats['dropped'] += 1
+                if capture is None:
+                    self._skip_reasons['non_model_no_body'] += 1
+                elif not self.sink.offer(capture):
+                    self._stats['dropped'] += 1
+                elif capture.record_gap:
+                    self._stats['gaps'] += 1
+                    self._gap_reasons[capture.record_gap] += 1
+                else:
+                    self._stats['recorded'] += 1
             except Exception:
                 self._stats['dropped'] += 1
                 log.exception('Recording capture failed route=%s', route.id)

@@ -176,14 +176,15 @@ def test_tls_context_uses_system_trust_and_route_certificates(monkeypatch):
         call(cafile='node.pem'), call(cafile='requests.pem'), call(cafile='route.pem')]
 
 
-def test_bodyless_probe_is_forwarded_without_recording_a_gap(tmp_path):
+@pytest.mark.parametrize(('method', 'prefix'), [('GET', 'r'), ('HEAD', 'r-origin')])
+def test_bodyless_probe_is_forwarded_and_counted_as_skipped(tmp_path, method, prefix):
     async def check():
         received = []
         async def upstream(reader, writer):
             try:
                 head = await reader.readuntil(b'\r\n\r\n')
                 received.append(head.split(b'\r\n')[0])
-                if head.startswith(b'HEAD '):
+                if b' /api/hello ' in head:
                     writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
                 else:
                     headers = dict(line.lower().split(b':', 1) for line in head.split(b'\r\n')[1:] if b':' in line)
@@ -202,10 +203,16 @@ def test_bodyless_probe_is_forwarded_without_recording_a_gap(tmp_path):
         await proxy.start()
         try:
             async with httpx.AsyncClient(trust_env=False) as client:
-                base = f'http://127.0.0.1:{proxy.port}/r/{value.id}'
-                assert (await client.head(base + '/api/hello')).status_code == 200
-                assert (await client.post(base + '/v1/messages', json={'model': 'claude-sonnet-test'})).status_code == 200
-            capture = await captured(sink)
+                base = f'http://127.0.0.1:{proxy.port}'
+                routed = f'{base}/{prefix}/{value.id}'
+                assert (await client.request(method, routed + '/api/hello')).status_code == 200
+                assert (await client.post(routed + '/v1/messages', json={'model': 'claude-sonnet-test'})).status_code == 200
+                capture = await captured(sink)
+                health = (await client.get(base + '/llmrec/health')).json()
+                assert health['requests'] == 2
+                assert health['requests'] == sum(health[key] for key in ('recorded', 'gaps', 'dropped', 'skipped'))
+                assert health['recorded'] == health['skipped'] == 1
+                assert health['skip_reasons'] == {'non_model_no_body': 1}
             assert capture.path == '/v1/messages'
             assert capture.model == 'claude-sonnet-test'
             assert capture.record_gap is None
@@ -213,10 +220,48 @@ def test_bodyless_probe_is_forwarded_without_recording_a_gap(tmp_path):
             await proxy.close(grace_s=0)
             server.close()
             await server.wait_closed()
-        assert received == [b'HEAD /api/hello HTTP/1.1', b'POST /v1/messages HTTP/1.1']
+        assert received == [f'{method} /api/hello HTTP/1.1'.encode(), b'POST /v1/messages HTTP/1.1']
         assert len(sink.items) == 1
         assert proxy.stats['dropped'] == 0
-    asyncio.run(asyncio.wait_for(check(), 10))
+    async def bounded():
+        async with asyncio.timeout(10):
+            await check()
+    asyncio.run(bounded())
+
+
+def test_bodyless_model_request_is_counted_as_gap(tmp_path):
+    async def upstream(reader, writer):
+        try:
+            await reader.readuntil(b'\r\n\r\n')
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}')
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def check():
+        async with await asyncio.start_server(upstream, '127.0.0.1', 0) as server:
+            value = route(tmp_path, f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}')
+            proxy = Proxy(tmp_path, sink=Sink())
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    base = f'http://127.0.0.1:{proxy.port}'
+                    assert (await client.post(f'{base}/r/{value.id}/v1/messages')).status_code == 200
+                    async with asyncio.timeout(3):
+                        while True:
+                            health = (await client.get(base + '/llmrec/health')).json()
+                            if sum(health[key] for key in ('recorded', 'gaps', 'dropped', 'skipped')):
+                                break
+                            await asyncio.sleep(0.01)
+                    assert health['gaps'] == 1
+                    assert health['gap_reasons'] == {'unparsable_request': 1}
+                    assert health['skipped'] == 0
+                    assert health['skip_reasons'] == {}
+            finally:
+                await proxy.close(grace_s=0)
+
+    asyncio.run(check())
 
 
 @pytest.mark.parametrize('source', ['provider', 'role'])
