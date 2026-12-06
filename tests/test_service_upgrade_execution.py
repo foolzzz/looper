@@ -855,8 +855,10 @@ def test_control_plane_preflight_waits_without_draining(
     deployment.responses.status["keepers"] = {"mode": "on", "pending": 0}
     operation = deployment.host.system_operation
     polls = []
-    blocked = {"worker_id": "plain-worker", "runtime_id": "codex", "keepable": False,
-               "role": "worker", "since": "2026-01-01T00:00:00+00:00"}
+    blocked = {"worker_id": "plain-worker", "task_id": "task-7", "step": "implement-login",
+               "runtime_id": "dsh-default", "runtime_type": "dsh", "keepable": False,
+               "wait_reason": "not_keepable", "role": "worker",
+               "since": "2026-01-01T00:00:00+00:00"}
 
     def preflight(port, token, name, args, **kwargs):
         if name == "drain_status" and "drain" not in deployment.events:
@@ -878,10 +880,16 @@ def test_control_plane_preflight_waits_without_draining(
     if finishes_at is None:
         assert result == 1 and deployment.events == []
         assert data["drain_seconds"] == 0 and data["serving"] is True
-        assert data["blockers"]["non_keepable_runs"][0]["runtime_id"] == "codex"
-        assert data["blockers"]["non_keepable_runs"][0]["age_seconds"] > 0
+        waiting = data["blockers"]["non_keepable_runs"][0]
+        assert waiting["runtime_id"] == "dsh-default"
+        assert waiting["runtime_type"] == "dsh"
+        assert waiting["task_id"] == "task-7"
+        assert waiting["step"] == "implement-login"
+        assert waiting["wait_reason"] == "not_keepable"
+        assert waiting["age_seconds"] > 0
         error = capsys.readouterr().err
-        for text in ("1 non-keepable runs are in flight", "plain-worker", "codex", "age_seconds",
+        for text in ("1 non-keepable runs are in flight", "plain-worker", "dsh-default", "dsh",
+                     "task-7", "implement-login", "not_keepable", "age_seconds",
                      "nothing was drained", "deploy again later"):
             assert text in error
     else:
@@ -934,6 +942,25 @@ def test_cancelled_drain_reports_last_blockers_and_periodic_progress(deployment,
         f"drain waiting ({seconds}s)" for seconds in (summary_seconds, 2 * summary_seconds)]
     assert all("plain-worker" in line and "gates=2" in line for line in progress)
     assert "drain_cancel" in deployment.events and "stop" not in deployment.events
+
+
+def test_drain_blockers_backfills_step_and_reason_for_old_server_rows():
+    status = {"phase": "serving", "waiting": {"runs": [
+        {"worker_id": "legacy-worker", "task_id": "task-7", "role": "worker",
+         "since": "2026-01-01T00:00:00+00:00", "keepable": False,
+         "runtime_id": "dsh-default", "runtime_type": "dsh"},
+        {"worker_id": "kept-worker", "task_id": "task-7", "role": "reviewer",
+         "since": "2026-01-01T00:00:00+00:00", "keepable": True,
+         "runtime_id": "claude-default", "runtime_type": "claude-code"}],
+        "manager_turns": [], "planner_turns": [], "gates": 0, "waits": 0,
+        "consults": 0, "starting": 0}}
+    blockers = service._drain_blockers(status)
+    (run,) = blockers["non_keepable_runs"]
+    assert run["step"] == ""
+    assert run["wait_reason"] == "not_keepable"
+    assert "keepable_runs" not in blockers
+    with_kept = service._drain_blockers(status, include_keepable=True)
+    assert with_kept["keepable_runs"][0]["wait_reason"] is None
 
 
 def test_failed_upgrade_slow_status_probe_still_reports_serving(deployment):

@@ -1,13 +1,16 @@
 """Operator-only restart admission controls in the system domain."""
 
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
-from ..drain import DrainScope
+from ..drain import DrainScope, DrainWaitReason
 
 DRAIN_POLL_TIMEOUT_SECONDS = 30.0
 
-_RUN = _object({"worker_id": _STR, "task_id": _STR, "role": _STR, "since": _STR, "keepable": _BOOL,
-                "runtime_id": _NULL_STR, "runtime_type": _NULL_STR},
-               ["worker_id", "task_id", "role", "since", "keepable"], closed=True)
+_RUN = _object({"worker_id": _STR, "task_id": _STR, "step": _STR, "role": _STR, "since": _STR,
+                "keepable": _BOOL, "runtime_id": _NULL_STR, "runtime_type": _NULL_STR,
+                "wait_reason": {"type": ["string", "null"],
+                                "enum": [None, *(reason.value for reason in DrainWaitReason)]}},
+               ["worker_id", "task_id", "step", "role", "since", "keepable", "wait_reason"],
+               closed=True)
 DRAIN = _object({"phase": {"type": "string", "enum": ["serving", "draining", "drained"]},
                  "scope": {"type": ["string", "null"], "enum": ["turns", "runs", None]},
                  "since": _NULL_STR, "deadline": _NULL_STR, "deadline_passed": _BOOL,
