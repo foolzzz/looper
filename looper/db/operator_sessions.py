@@ -24,6 +24,24 @@ async def get(manager_id: str, thread_id: str, *,
     return None if record is None else dict(record)
 
 
+async def task_thread(task_id: str, *,
+                      pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str | None:
+    """The originating dashboard thread of a task started after named sessions were in use."""
+    pool = pool or get_pool()
+    return await pool.fetchval(
+        "SELECT t.origin_thread FROM tasks t WHERE t.id = $1 AND t.manager_id = 'manager' "
+        "AND t.origin_channel_id = 'channel-web' AND t.client_id IS NULL "
+        "AND EXISTS (SELECT 1 FROM operator_sessions s WHERE s.manager_id = t.manager_id "
+        "AND s.created_at <= t.created_at)",
+        task_id)
+
+
+async def in_use(*, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> bool:
+    """Whether the operator has opened named sessions for the default Manager."""
+    return await (pool or get_pool()).fetchval(
+        "SELECT EXISTS (SELECT 1 FROM operator_sessions WHERE manager_id = 'manager')")
+
+
 class SessionNotFound(LookupError):
     """No row of that thread under the Manager."""
 
@@ -160,16 +178,21 @@ async def restore(manager_id: str, thread_id: str, *, limit: int) -> dict[str, A
         return dict(record)
 
 
-async def select_profile(manager_id: str, thread_id: str, profile_id: str | None) -> dict[str, Any]:
-    """Store the Agent Profile an active session runs on (None follows Settings). An archived session keeps its
-    choice: ``WrongState('archived')``."""
+async def select_profile(manager_id: str, thread_id: str, profile_id: str | None, *,
+                         conn: asyncpg.Connection | None = None) -> dict[str, Any]:
+    """Store the Agent Profile of an active session (None follows Settings).
+
+    Use the caller's transaction when it supplies a connection. An archived session keeps its choice.
+    """
     from .connection import transaction
 
-    async with transaction() as conn:
-        row = await _locked_row(conn, manager_id, thread_id)
-        if row["state"] != "active":
-            raise WrongState(row["state"])
-        record = await conn.fetchrow(
-            f"UPDATE operator_sessions SET selected_profile_id = $3 WHERE manager_id = $1 AND thread_id = $2 "
-            f"RETURNING {_COLUMNS}", manager_id, thread_id, profile_id)
-        return dict(record)
+    if conn is None:
+        async with transaction() as owned:
+            return await select_profile(manager_id, thread_id, profile_id, conn=owned)
+    row = await _locked_row(conn, manager_id, thread_id)
+    if row["state"] != "active":
+        raise WrongState(row["state"])
+    record = await conn.fetchrow(
+        f"UPDATE operator_sessions SET selected_profile_id = $3 WHERE manager_id = $1 AND thread_id = $2 "
+        f"RETURNING {_COLUMNS}", manager_id, thread_id, profile_id)
+    return dict(record)

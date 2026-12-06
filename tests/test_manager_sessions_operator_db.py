@@ -149,6 +149,23 @@ def test_an_api_client_is_refused_on_every_operation_and_nothing_changes(tmp_pat
     run_db(check, monkeypatch, timeout=90)
 
 
+def test_an_api_client_cannot_open_a_named_dashboard_thread(tmp_path, monkeypatch):
+    async def check(pool):
+        manager = _manager(tmp_path, monkeypatch)
+        async with _api(tmp_path, pool, manager) as (call, _client):
+            active = (await _make(call, "Active"))["session_id"]
+            for name, body in (
+                ("manager_sessions.list", {}),
+                ("operator_chat.messages", {"session_id": active}),
+                ("operator_chat.send", {"session_id": active, "text": "A client cannot use this session"}),
+            ):
+                status, answer = await call(name, body, client=True)
+                assert status == 403 and answer["error"]["code"] == "forbidden", (name, answer)
+            assert await pool.fetchval("SELECT count(*) FROM chat_messages WHERE session_id=$1", active) == 0
+
+    run_db(check, monkeypatch, timeout=90)
+
+
 @pytest.mark.parametrize(("name", "reason"), [
     ("", "name_empty"), ("  ", "name_empty"), ("y" * 41, "name_too_long"), ("a​b", "name_invalid_character"),
     ("a\nb", "name_invalid_character"), ("‮evil", "name_invalid_character"),

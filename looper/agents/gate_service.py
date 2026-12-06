@@ -20,7 +20,7 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 import json
 from dataclasses import dataclass
@@ -45,19 +45,22 @@ VIA_DASHBOARD = "dashboard"
 REMINDER_CHECK_SEC = 300
 # The system setting naming the chat the gates of a task asked for on the dashboard go to: {"channel", "chat"}.
 DASHBOARD_TARGET_KEY = "user_gates.dashboard_target"
-_CHANNEL_WORDS = {NotifyChannel.LARK: "Lark", NotifyChannel.LARK_BOT: "Lark (bot token)",
-                  NotifyChannel.TELEGRAM: "Telegram"}
+_CHANNEL_WORDS = {"web": "Dashboard", NotifyChannel.LARK: "Lark",
+                  NotifyChannel.LARK_BOT: "Lark (bot token)", NotifyChannel.TELEGRAM: "Telegram"}
 
 
 @dataclass(frozen=True)
 class GateChat:
     """The chat a gate's messages go to: a channel and who in it (a Lark group @-mentions the requester)."""
 
-    channel: NotifyChannel
+    channel: NotifyChannel | Literal["web"]
     target: NotifyTarget
     channel_id: str = ""  # the bot's channel id; empty means the built-in row of ``channel``
 
     def __post_init__(self) -> None:
+        if self.channel == "web":
+            object.__setattr__(self, "channel_id", "channel-web")
+            return
         if not self.channel_id:
             object.__setattr__(self, "channel_id", builtin_channel_id(self.channel.value))
             return
@@ -66,9 +69,13 @@ class GateChat:
             raise ValueError(f"channel id {self.channel_id!r} is not a {self.channel.value} bot")
 
     @property
+    def channel_type(self) -> str:
+        return self.channel if self.channel == "web" else self.channel.value
+
+    @property
     def lark_group(self) -> bool:
         """A Lark group: a reply there reaches the bot only when it @-mentions it, which the messages say."""
-        return self.channel.is_lark and self.target.kind is TargetKind.CHAT
+        return is_lark(self.channel_type) and self.target.kind is TargetKind.CHAT
 
     @property
     def in_group(self) -> bool:
@@ -108,6 +115,24 @@ def gate_chat(task: Mapping[str, Any], dashboard: GateChat | None) -> GateChat |
     return dashboard
 
 
+async def task_dashboard_chat(task_id: str, *, pool=None) -> GateChat | None:
+    from ..db import operator_sessions
+
+    thread = await operator_sessions.task_thread(task_id, pool=pool)
+    return GateChat("web", NotifyTarget(TargetKind.CHAT, thread)) if thread else None
+
+
+async def main_dashboard_chat(*, pool=None) -> GateChat | None:
+    from ..db import chat, operator_sessions
+    from ..db.connection import get_pool
+
+    db = pool or get_pool()
+    if not await operator_sessions.in_use(pool=db):
+        return None
+    thread = await chat.latest_main_web_thread(db)
+    return GateChat("web", NotifyTarget(TargetKind.CHAT, thread)) if thread else None
+
+
 def _dashboard_chat(raw: Any) -> GateChat | None:
     """The stored setting as a chat: a Lark open_id gets a direct message; native chat ids get their chat."""
     try:
@@ -128,7 +153,7 @@ async def _stored_dashboard_chat() -> GateChat | None:
 
 
 def _offered(chat: GateChat, targets: list[dict[str, Any]]) -> bool:
-    return any((t["channel"], t["chat"]) == (chat.channel.value, chat.target.id) for t in targets)
+    return any((t["channel"], t["chat"]) == (chat.channel_type, chat.target.id) for t in targets)
 
 
 async def dashboard_target() -> GateChat | None:
@@ -152,7 +177,7 @@ async def gate_settings() -> dict[str, Any]:
     if chat is not None and not _offered(chat, targets):
         problem = (f"{chat.label()} is no longer on the {_CHANNEL_WORDS[chat.channel]} channel's sender allowlist: "
                    "the gates of dashboard tasks go to the task page only")
-    return {"dashboard_target": {"channel": chat.channel.value, "chat": chat.target.id} if chat else None,
+    return {"dashboard_target": {"channel": chat.channel_type, "chat": chat.target.id} if chat else None,
             "dashboard_target_problem": problem, "targets": targets}
 
 
@@ -186,6 +211,9 @@ async def task_gate_chat(task: Mapping[str, Any] | None) -> GateChat | None:
     """``gate_chat`` of a task's row, with the dashboard setting read now."""
     if task is None:
         return None
+    if task.get("origin_channel_id") == "channel-web":
+        if dashboard_thread := await task_dashboard_chat(task["id"]):
+            return dashboard_thread
     if task.get("schedule_id"):
         from .schedules import notify_targets
 
@@ -224,7 +252,7 @@ def gate_view(row: Mapping[str, Any], chat: GateChat | None = None) -> dict[str,
         "reminders": row.get("reminders") or 0, "opened_at": row.get("opened_at"),
         "first_reply_at": row.get("first_reply_at"), "closed_at": row.get("closed_at"),
         "channel_posts": None if chat is None else {
-            "channel": chat.channel.value, "target": chat.label(), "sent": int(row.get("posts_sent") or 0),
+            "channel": chat.channel_type, "target": chat.label(), "sent": int(row.get("posts_sent") or 0),
             "failed": int(row.get("posts_failed") or 0), "last_error": row.get("post_last_error")},
     }
 
