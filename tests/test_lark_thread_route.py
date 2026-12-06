@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from looper.agents import card_actions
+from looper.agents import card_actions, chat_settings
 from looper.agents.bus import MessageBus
 from looper.agents.channels import lark, lark_cli
 from looper.agents.channels.allowlist import SenderAllowlist
@@ -808,5 +808,116 @@ def test_outbound_loop_proactive_record_matches_route_over_conflicting_cache(
 
         assert transport.calls == [("send", {"chat_id": "oc_dm_route", "markdown": "Autonomous DM update."})]
         assert recorded_deliveries == [("channel-lark_bot", "oc_dm_route", False)]
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("reply_in_thread", [None, False])
+def test_recovered_non_thread_progress_receipt_matches_main_with_proactive_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply_in_thread: bool | None,
+) -> None:
+    """Restart-recovery progress (empty live cache) for a non-thread message keeps origin/main's
+    plain-reply receipt semantics (external_id=None, return_id not requested) with proactive metrics on."""
+    monkeypatch.setattr(chat_settings, "_metrics_enabled", True)
+    stored: list[tuple[Any, ...]] = []
+
+    async def fake_store_body(*args: Any, **kwargs: Any) -> None:
+        stored.append((args, kwargs))
+
+    monkeypatch.setattr(lark, "store_envelope_body", fake_store_body)
+
+    async def main() -> None:
+        transport = _RecordingTransport()
+        adapter = _adapter(tmp_path, transport)
+        assert not adapter._correlation_chat
+        route: dict[str, Any] = {"chat_id": "oc_group", "reply_to": "om_parent"}
+        if reply_in_thread is not None:
+            route["reply_in_thread"] = reply_in_thread
+        env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS,
+            target=channel_address("lark_bot"),
+            message_type=MessageType.STATUS_UPDATE,
+            correlation_id="corr-recovered-progress",
+            payload={"text": "进度更新: 1/2 完成"},
+            metadata={
+                "origin_channel_id": "channel-lark_bot",
+                "reply_route": route,
+                "proactive": {"source": "progress", "source_ref": "task-1", "manager_id": "manager"},
+            },
+        )
+        try:
+            receipt = await adapter.deliver(env)
+        finally:
+            await adapter.stop()
+
+        assert receipt.success is True
+        assert receipt.external_id is None
+        assert transport.calls == [
+            ("reply", {"message_id": "om_parent", "markdown": "进度更新: 1/2 完成"}),
+        ]
+        assert len(stored) == 1
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("online", [True, False])
+def test_explicit_thread_progress_proactive_receipt_requests_id_only_when_online(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, online: bool,
+) -> None:
+    """Explicit thread progress requests a proactive message id only when online (matching main's
+    online progress send), while post-restart recovery keeps main's plain reply (external_id=None)."""
+    monkeypatch.setattr(chat_settings, "_metrics_enabled", True)
+    stored: list[tuple[Any, ...]] = []
+
+    async def fake_store_body(*args: Any, **kwargs: Any) -> None:
+        stored.append((args, kwargs))
+
+    monkeypatch.setattr(lark, "store_envelope_body", fake_store_body)
+
+    async def main() -> None:
+        transport = _RecordingTransport()
+        adapter = _adapter(tmp_path, transport)
+        corr = "corr-thread-progress"
+        if online:
+            adapter._correlation_chat[corr] = "oc_group"
+            adapter._group_message[corr] = "om_parent"
+        env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS,
+            target=channel_address("lark_bot"),
+            message_type=MessageType.STATUS_UPDATE,
+            correlation_id=corr,
+            payload={"text": "进度更新: 1/2 完成"},
+            metadata={
+                "origin_channel_id": "channel-lark_bot",
+                "reply_route": {"chat_id": "oc_group", "reply_to": "om_parent", "reply_in_thread": True},
+                "proactive": {"source": "progress", "source_ref": "task-1", "manager_id": "manager"},
+            },
+        )
+        try:
+            receipt = await adapter.deliver(env)
+        finally:
+            await adapter.stop()
+
+        assert receipt.success is True
+        if online:
+            assert receipt.external_id == "om_reply_1"
+            assert transport.calls == [
+                ("reply", {
+                    "message_id": "om_parent",
+                    "markdown": "进度更新: 1/2 完成",
+                    "return_id": True,
+                    "reply_in_thread": True,
+                }),
+            ]
+        else:
+            assert receipt.external_id is None
+            assert transport.calls == [
+                ("reply", {
+                    "message_id": "om_parent",
+                    "markdown": "进度更新: 1/2 完成",
+                    "reply_in_thread": True,
+                }),
+            ]
+        assert len(stored) == 1
 
     asyncio.run(main())

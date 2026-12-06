@@ -568,11 +568,19 @@ class LarkChannelAdapter(ChannelAdapter):
                     if use_reply:
                         await store_envelope_body(self.channel_id, envelope, text,
                                                   chat=resolved.chat_id, group=True)
+                        # Only online progress (corr_id in live cache) requests a proactive message id, matching
+                        # main's online send; post-restart recovery keeps main's plain reply (external_id=None).
+                        reply_receipt = receipt_kwargs if corr_id in self._correlation_chat else {}
                         try:
                             in_thread = self._reply_in_thread(resolved)
-                            send = self._reply(resolved.reply_to, markdown=text, reply_in_thread=in_thread,
-                                               **receipt_kwargs)
-                            message_id = await self._metrics_id(send) if receipt_kwargs else await send
+                            if reply_receipt:
+                                message_id = await self._metrics_id(
+                                    self._reply(resolved.reply_to, markdown=text, reply_in_thread=in_thread,
+                                                **reply_receipt)
+                                )
+                            else:
+                                await self._reply(resolved.reply_to, markdown=text, reply_in_thread=in_thread)
+                                message_id = None
                         except LarkCliError as exc:
                             logger.warning("%s: a recovered task progress reply failed: %s", self.channel_id, exc)
                             if exc.code in MESSAGE_GONE_CODES:
