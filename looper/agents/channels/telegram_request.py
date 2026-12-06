@@ -56,6 +56,8 @@ class GatedRequest(HTTPXRequest):
     async def do_request(self, url: str, **kwargs: Any) -> tuple[int, bytes]:
         raw = self.inner or super().do_request
         method = url.rsplit('/', 1)[-1]
+        # PTB's deleteWebhook(drop_pending_updates=False) belongs to polling
+        # bootstrap. It allows getUpdates to receive and sends no channel content.
         if method in WRITE_METHODS and self.startup_gate is not None:
             await self.startup_gate.wait(f"{self.gateway.channel_id}.{method}")
         if method not in WRITE_METHODS or not (self.enabled() or outbox_attempt.get()):

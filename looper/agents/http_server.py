@@ -1767,7 +1767,7 @@ class AgentHTTPServer:
         return sum(kept_dirs.live(records).values()) if records else 0
 
     def outbound_startup_status(self) -> dict[str, Any]:
-        gate = getattr(self._channels, "outbound_gate", None)
+        gate = getattr(getattr(self, "_channels", None), "outbound_gate", None)
         return {"outbound_startup_gate": gate.status()} if gate is not None else {}
 
     async def _status_result(self, headers: Mapping[str, str]) -> dict[str, Any]:

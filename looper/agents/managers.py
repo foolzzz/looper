@@ -523,7 +523,7 @@ class ManagerFleet:
         self._retiring.discard(manager_id)
         self._drop(manager_id)
 
-    async def _deal_with(self, manager_id: str, taken: list[MessageEnvelope], *, startup: bool = False) -> None:
+    async def _deal_with(self, manager_id: str, taken: list[MessageEnvelope], *, defer_notices: bool = False) -> None:
         source = manager_address(manager_id)
         for envelope in taken:
             if envelope.message_type == MessageType.USER_MESSAGE:
@@ -534,7 +534,7 @@ class ManagerFleet:
             elif envelope.message_type in _TASK_REPORTS:
                 await self._hand_over(envelope, manager_id)
             elif envelope.message_type == MessageType.COMPLETION_DUE:
-                await self._completion_off(envelope, ("pending",), defer_notice=startup)
+                await self._completion_off(envelope, ("pending",), defer_notice=defer_notices)
             else:
                 await self._bus.settle(envelope.message_id)
 
@@ -576,4 +576,5 @@ class ManagerFleet:
                 continue
             logger.warning("Manager %s does not run; dealing with its %d queued message(s)", manager_id,
                            self._bus.pending_count(manager_id))
-            await self._deal_with(manager_id, self._bus.take_queue(manager_id), startup=True)
+            # The completion service will deliver any notices once the startup gate opens.
+            await self._deal_with(manager_id, self._bus.take_queue(manager_id), defer_notices=True)

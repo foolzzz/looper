@@ -1,0 +1,631 @@
+"""Exercise serve's real startup and journal with in-process platform stand-ins."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+import pytest
+
+from looper import components, ops_config
+from looper.agents.bus import MessageBus, MessageJournal
+from looper.agents.message import MessageEnvelope, MessageType, channel_address, manager_address
+from tests.db_support import DSN, fresh_database_without_recording, run_db
+from tests.time_scale_support import time_scale
+
+ROOT = Path(__file__).resolve().parents[1]
+CHATS = {"lark": "oc_test", "telegram": "1234"}
+SENDER = "ou_test"
+DIRECT_WRITES = ("notify", "notify_outcome", "post", "post_card", "edit", "edit_card")
+
+
+@pytest.fixture(scope="module")
+def database():
+    if not DSN:
+        pytest.skip("requires disposable PostgreSQL")
+    with fresh_database_without_recording(DSN) as (url, _):
+        yield url
+
+
+def seed(root):
+    root.mkdir()
+    journal = MessageJournal(root / ".local" / "agent-bus")
+    for channel, chat in CHATS.items():
+        for part in range(2):
+            journal.append(MessageEnvelope.create(
+                source=manager_address("manager"), target=channel_address(channel, f"channel-{channel}"),
+                message_type=MessageType.AGENT_REPLY, payload={"text": f"replay{part}"},
+                metadata={"reply_route": {"chat_id": chat}},
+            ))
+    return journal
+
+
+def sent(root, channel):
+    path = root / f"{channel}.sent"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def run_child(root, dsn, boundary, log):
+    from evals.prompt_regression.runner import free_port
+
+    ops = ops_config.OpsConfig(runtime_root=root, path=root / ops_config.FILE, database_url=dsn,
+                              port=free_port(), operator_notes_root=str(root / "notes"))
+    ops_config.write_private(ops.path, ops_config.render(ops))
+    home = root / "home"
+    home.mkdir(exist_ok=True)
+    guard = ROOT / "tests/runtime_root_guard"
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "PYTHONUNBUFFERED": "1",
+           "PYTHONPATH": os.pathsep.join((str(guard), str(ROOT)))}
+    with log.open("w") as output:
+        return subprocess.Popen(
+            [sys.executable, "-m", "tests.test_startup_outbound_gate_db", str(root), boundary],
+            cwd=root, env=env, stdout=output, stderr=subprocess.STDOUT,
+        )
+
+
+def wait_ready(process, ready, log):
+    deadline = time.monotonic() + 20 * time_scale()
+    while time.monotonic() < deadline:
+        assert process.poll() is None, log.read_text()
+        if ready.exists():
+            return json.loads(ready.read_text())
+        time.sleep(0.02)
+    pytest.fail(f"startup boundary timed out\n{log.read_text()}")
+
+
+def run_to_boundary(root, dsn, boundary, *, terminate_startup=False):
+    ready = root / f"{boundary}.ready"
+    log = root / f"{boundary}.log"
+    with run_child(root, dsn, boundary, log) as process:
+        try:
+            state = wait_ready(process, ready, log)
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGTERM)
+            try:
+                code = process.wait(timeout=10 * time_scale())
+            except subprocess.TimeoutExpired:
+                process.kill()
+                pytest.fail(f"SIGTERM did not stop serve\n{log.read_text()}")
+        assert code == (-signal.SIGTERM if terminate_startup else 0), log.read_text()
+    return state
+
+
+@pytest.mark.parametrize("boundary", ["before_adapters", "replay", "after_replay", "services"])
+def test_sigterm_before_handlers_replays_each_message_once(database, tmp_path, boundary):
+    root = tmp_path / "runtime"
+    journal = seed(root)
+    seeded_ids = {envelope.message_id for envelope in journal.undelivered()}
+    held = run_to_boundary(root, database, boundary, terminate_startup=True)
+    assert held["writes"] == {"lark": [], "telegram": []}
+    assert held["open"] is False
+    assert seeded_ids <= {envelope.message_id for envelope in journal.undelivered()}
+    normal = run_to_boundary(root, database, "normal")
+    assert normal["open"] and normal["fallback_count"] == 0
+    log = (root / "normal.log").read_text()
+    assert log.count("outbound gate open") == 1
+    assert re.search(r"outbound gate open: stop handlers installed \(held \d+ sends, waited \d+\.\d{3} s\)", log)
+    for channel in CHATS:
+        assert [item[0] for item in sent(root, channel)] == ["replay0", "replay1"]
+    assert journal.undelivered() == []
+
+
+def test_direct_writes_and_early_inbound_replies_wait_for_handlers(database, tmp_path):
+    root = tmp_path / "runtime"
+    journal = seed(root)
+    result = run_to_boundary(root, database, "inbound")
+    assert result["before_handlers"] == {"open": False, "writes": {"lark": [], "telegram": []}}
+    assert result["open"] and result["fallback_count"] == 0
+    for channel in CHATS:
+        messages = [text for text, _ in sent(root, channel)]
+        assert sorted(messages) == sorted([*DIRECT_WRITES, "inbound", "replay0", "replay1", "reaction"])
+    assert journal.undelivered() == []
+
+
+def test_fallback_is_reported_by_health_and_self_check(database, tmp_path):
+    root = tmp_path / "runtime"
+    seed(root)
+    result = run_to_boundary(root, database, "fallback")
+    gate = result["health"]["outbound_startup_gate"]
+    assert gate["open"] and gate["fallback_count"] == 1
+    assert gate["fallback_caller"].startswith("channel-")
+    assert gate["waited_seconds"] >= 0.05
+    assert result["status"]["outbound_startup_gate"] == gate
+    check = next(check for check in result["status"]["checks"] if check["id"] == "outbound_startup_gate")
+    assert check["status"] == "warn"
+    assert gate["fallback_caller"] in check["detail"]
+    assert f"{gate['waited_seconds']:.3f} s" in check["detail"]
+    log = (root / "fallback.log").read_text()
+    assert log.count("outbound gate open") == 1
+    assert f"outbound gate open by fallback after {gate['waited_seconds']:.3f} s: waiting {gate['fallback_caller']}" in log
+
+
+def test_telegram_outbox_recovery_does_not_claim_while_gate_is_closed(database, tmp_path):
+    import asyncpg
+
+    from looper.db import channel_outbox
+
+    root = tmp_path / "runtime"
+    journal = seed(root)
+    key = uuid4().hex
+
+    async def prepare():
+        async with asyncpg.create_pool(database, min_size=1, max_size=1) as pool:
+            row = await channel_outbox.insert_or_get({
+                "channel_id": "channel-telegram", "idempotency_key": key, "kind": "send",
+                "chat": CHATS["telegram"], "body": {"chat_id": 1234, "text": "outbox"},
+                "reply_to": None, "source": "notify",
+            }, pool=pool)
+            return row["id"]
+
+    async def read(row_id):
+        async with asyncpg.create_pool(database, min_size=1, max_size=1) as pool:
+            return await channel_outbox.get(row_id, pool=pool)
+
+    row_id = asyncio.run(prepare())
+    held = run_to_boundary(root, database, "outbox_stop", terminate_startup=True)
+    assert held == {"open": False, "writes": {"lark": [], "telegram": []}}
+    row = asyncio.run(read(row_id))
+    assert (row["state"], row["attempts"], row["first_possible_at"]) == ("pending", 0, None)
+    normal = run_to_boundary(root, database, "outbox")
+    assert normal["fallback_count"] == 0
+    assert sorted(text for text, _ in sent(root, "telegram")) == ["outbox", "replay0", "replay1"]
+    assert asyncio.run(read(row_id))["state"] == "sent"
+    assert journal.undelivered() == []
+
+
+def test_manager_sweep_leaves_schedule_notice_pending_until_gate_opens(tmp_path, monkeypatch):
+    from looper.agents import completion_events
+    from looper.agents.channels.base import PostOutcome
+    from looper.agents.channels.startup_gate import OutboundStartupGate
+    from looper.agents.completion_service import CompletionService
+    from looper.agents.managers import ManagerFleet
+    from looper.agents.supervisor import AgentSupervisor
+    from looper.agents.tiers.manager import ManagerConfig
+    from looper.db import manager_events, projects, tasks
+
+    async def run(pool):
+        bus = MessageBus(tmp_path)
+        gate = OutboundStartupGate()
+        service_ready = asyncio.Event()
+        posted = asyncio.Event()
+        sent = []
+        original_wait = gate.wait_until_open
+
+        async def wait_until_open():
+            service_ready.set()
+            await original_wait()
+
+        class Scheduler:
+            async def post_run_message(self, run_id, channel_id, chat, text, event_id, **kwargs):
+                service_ready.set()
+                await gate.wait("test.post_run_message")
+                sent.append(text)
+                posted.set()
+                return PostOutcome.SENT, None
+
+        monkeypatch.setattr(gate, "wait_until_open", wait_until_open)
+        monkeypatch.setattr(completion_events, "_scheduler", Scheduler())
+        fleet = ManagerFleet(platform=None, supervisor=AgentSupervisor(bus=bus, runtime_root=tmp_path),
+                             runtime_root=tmp_path, url="", config=ManagerConfig(), broadcaster=None)
+        service = CompletionService(bus=bus, manager_running=fleet.is_running, running_managers=list,
+                                    outbound_gate=gate)
+        channel_id, chat = "channel-telegram", CHATS["telegram"]
+        await pool.execute("INSERT INTO managers (id, name, system_prompt) VALUES ('manager-off', 'Off', 'p')")
+        project = await projects.create_project(name="recovery", work_dir=str(tmp_path), pool=pool)
+        await tasks.create_task(task_id="t1", requirement="t1", project_id=project["id"], work_dir=str(tmp_path),
+                                status="completed", pool=pool)
+        event = await manager_events.record(
+            manager_id="manager-off", task_id="t1", origin="schedule", target_kind="dm", channel_id=channel_id,
+            chat=chat, dedupe_key="startup-schedule", payload={}, state="pending", reason=None,
+            fallback=[{"via": "schedule", "run_id": "run", "text": "completion"}], pool=pool,
+        )
+        await bus.publish(MessageEnvelope.create(
+            source=manager_address("manager"), target=manager_address("manager-off"),
+            message_type=MessageType.COMPLETION_DUE,
+            payload=completion_events.Target("manager-off", channel_id, chat).payload(),
+        ))
+        try:
+            async with asyncio.timeout(3 * time_scale()):
+                await fleet.sweep()
+                await service.start()
+                await service_ready.wait()
+            row = await pool.fetchrow("SELECT state, delivery FROM manager_events WHERE id=$1", event.row["id"])
+            assert tuple(row) == ("fallback", "pending")
+            assert sent == []
+            gate.open()
+            async with asyncio.timeout(3 * time_scale()):
+                await posted.wait()
+            assert sent == ["completion"]
+        finally:
+            await service.stop()
+            await bus.shutdown()
+
+    run_db(run, monkeypatch)
+
+
+def test_web_reply_and_task_event_wait_for_handlers(tmp_path):
+    from looper.agents.channels.registry import ChannelRegistry
+    from looper.agents.channels.startup_gate import OutboundStartupGate
+    from looper.agents.channels.web import WebChannelAdapter
+    from looper.db.chat import task_thread
+
+    async def run():
+        gate = OutboundStartupGate()
+        registry = ChannelRegistry(MessageBus(tmp_path), outbound_gate=gate)
+        web = WebChannelAdapter()
+        await registry.register(web)
+        correlation = await web.begin_reply(None, None)
+        replies = web._sse_queues[correlation]
+        events = web._chats.subscribe(task_thread("t1"))
+        envelope = MessageEnvelope.create(
+            source=manager_address("manager"), target=channel_address("web"),
+            message_type=MessageType.AGENT_REPLY, correlation_id=correlation, payload={"text": "answer"},
+        )
+        try:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(web.deliver(envelope))
+                group.create_task(web.publish_task_event("t1", {"text": "event"}))
+                await asyncio.sleep(0)
+                try:
+                    assert replies.empty() and events.empty()
+                    assert gate.status()["held_sends"] == 2
+                finally:
+                    gate.open()
+            assert replies.get_nowait()["payload"]["text"] == "answer"
+            assert events.get_nowait()["payload"]["text"] == "event"
+        finally:
+            await registry.stop_all()
+
+    asyncio.run(run())
+
+
+def test_lark_callback_content_waits_for_handlers(tmp_path, monkeypatch):
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from looper.agents.channels.lark_bot import make_adapter
+    from looper.agents.channels.startup_gate import OutboundStartupGate
+
+    response = {"toast": {"type": "success", "content": "done"}}
+    monkeypatch.setattr(LarkChannelAdapter, "_card_action", AsyncMock(return_value=response))
+
+    async def run():
+        gate = OutboundStartupGate()
+        adapter = make_adapter(
+            {"app_id": "cli_test", "domain": "feishu"}, "synthetic", runtime_root=tmp_path,
+            allowlist=SenderAllowlist("channel-lark_bot", frozenset({SENDER})), on_rejected=None, bot_open_id="ou_bot",
+        )
+        adapter.outbound_gate = gate
+        async with asyncio.TaskGroup() as group:
+            reply = group.create_task(adapter._transport.inner.on_card({}))
+            await asyncio.sleep(0)
+            try:
+                assert not reply.done()
+                assert gate.status()["held_sends"] == 1
+            finally:
+                gate.open()
+        assert reply.result() == response
+
+    asyncio.run(run())
+
+
+async def child(root: Path, boundary: str):
+    import httpx
+    from telegram.request import HTTPXRequest
+
+    from looper.agents import card_actions, profile_registry, serve
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from looper.agents.channels.telegram_request import outbox_attempt
+    from looper.agents.task_notice import NotifyTarget, TargetKind
+    from looper.agents.tiers.manager import ManagerAgent
+    from looper.db import channel_outbox
+
+    registry = None
+    server = None
+    handlers = set()
+    writes = {channel: [] for channel in CHATS}
+    platform_waiting = {channel: asyncio.Event() for channel in CHATS}
+    outbox_waiting = asyncio.Event()
+    outbox_sent = asyncio.Event()
+    sent_all = asyncio.Event()
+    lark_inbound = asyncio.Event()
+    telegram_inbound = asyncio.Event()
+    reply_queued = {channel: asyncio.Event() for channel in CHATS}
+    direct_waiting = {f"{channel}-{method}": asyncio.Event() for channel in CHATS for method in DIRECT_WRITES}
+    before_handlers = {}
+    background = set()
+    telegram_update_served = False
+
+    def record(channel, text):
+        writes[channel].append(text)
+        platform_waiting[channel].set()
+        if text in DIRECT_WRITES:
+            direct_waiting[f"{channel}-{text}"].set()
+        with (root / f"{channel}.sent").open("a") as output:
+            output.write(json.dumps([text, time.monotonic()]) + "\n")
+        expected = {*DIRECT_WRITES, "replay1", "inbound", "reaction"} if boundary == "inbound" else {"replay1"}
+        if all(expected <= set(messages) for messages in writes.values()):
+            sent_all.set()
+        return len(writes[channel])
+
+    def ready(state):
+        temp = root / "ready.tmp"
+        temp.write_text(json.dumps(state))
+        temp.replace(root / f"{boundary}.ready")
+
+    async def halt():
+        gate = getattr(registry, "outbound_gate", None)
+        ready({"open": gate is None or gate.is_open, "writes": writes})
+        await asyncio.Future()
+
+    class Lark:
+        def available(self):
+            return True
+
+        async def events(self):
+            if boundary == "inbound":
+                await lark_inbound.wait()
+                yield {"type": "im.message.receive_v1", "chat_id": CHATS["lark"], "chat_type": "p2p",
+                       "message_id": "om_test", "sender_id": SENDER, "message_type": "text", "content": "hello"}
+            await asyncio.Future()
+
+        async def aclose(self):
+            pass
+
+        async def send(self, *, text=None, markdown=None, **kwargs):
+            return str(record("lark", text or markdown))
+
+        async def reply(self, message_id, **kwargs):
+            return await self.send(**kwargs)
+
+        async def edit(self, message_id, *, text=None, markdown=None, **kwargs):
+            record("lark", text or markdown)
+
+        async def send_card(self, card, **kwargs):
+            return str(record("lark", "post_card")), CHATS["lark"]
+
+        async def reply_card(self, message_id, card, **kwargs):
+            return await self.send_card(card, **kwargs)
+
+        async def update_card(self, message_id, card):
+            record("lark", "edit_card")
+
+        async def react(self, message_id):
+            record("lark", "reaction")
+
+    async def lark_adapter(config, runtime_root, *, channel_id, manager_id, manager_running,
+                           resolve_chat, stop_chat, **kwargs):
+        return LarkChannelAdapter(
+            transport=Lark(), allowlist=SenderAllowlist(channel_id, frozenset({SENDER})), runtime_root=runtime_root,
+            channel_id=channel_id, manager_id=manager_id, manager_running=manager_running,
+            resolve_chat=resolve_chat, stop_chat=stop_chat,
+        )
+
+    async def telegram_request(self, url, **kwargs):
+        nonlocal telegram_update_served
+        method = url.rsplit("/", 1)[-1]
+        result = True
+        if method == "getMe":
+            result = {"id": 987, "is_bot": True, "first_name": "Test", "username": "test_bot"}
+        elif method == "getUpdates":
+            await asyncio.sleep(0.05)
+            result = []
+            if telegram_inbound.is_set() and not telegram_update_served:
+                telegram_update_served = True
+                result = [{"update_id": 1, "message": {
+                    "message_id": 1, "date": int(time.time()), "text": "hello",
+                    "chat": {"id": 1234, "type": "private"},
+                    "from": {"id": 1234, "is_bot": False, "first_name": "Test"},
+                }}]
+        elif method in {"sendMessage", "editMessageText"}:
+            text = kwargs["request_data"].parameters["text"]
+            result = {"message_id": record("telegram", text), "chat": {"id": 1234, "type": "private"},
+                      "date": 1, "text": text}
+        elif method == "setMessageReaction":
+            record("telegram", "reaction")
+        elif method == "setMyCommands":
+            writes["telegram"].append(method)
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    bots = [
+        {"channel_id": "channel-telegram", "channel_type": "telegram", "config": {"allowed_user_ids": [1234]},
+         "secret": "987:synthetic"},
+        {"channel_id": "channel-lark", "channel_type": "lark", "config": {}, "secret": ""},
+    ]
+    original_register = serve.ChannelRegistry.register
+    original_deliver = MessageBus._deliver
+    original_start = MessageBus._start
+    original_scheduler_start = serve.Scheduler.start
+    original_http_start = serve.AgentHTTPServer.start
+    original_settle_soon = MessageBus.settle_soon
+    original_receive = ManagerAgent._receive
+    original_mark_sent = channel_outbox.mark_sent
+    loop = asyncio.get_running_loop()
+    original_handler = loop.add_signal_handler
+
+    async def register(self, adapter):
+        nonlocal registry
+        registry = self
+        if adapter.channel_id == "channel-web" and (gate := getattr(self, "outbound_gate", None)) is not None:
+            original_wait = gate.wait
+
+            async def wait(caller):
+                if caller == "channel-telegram.outbox.worker" or (
+                        boundary == "outbox_stop" and caller == "channel-telegram.sendMessage" and outbox_attempt.get()):
+                    outbox_waiting.set()
+                for channel, operation in {"lark": "send", "telegram": "sendMessage"}.items():
+                    if caller == f"channel-{channel}.{operation}":
+                        platform_waiting[channel].set()
+                if (event := direct_waiting.get(asyncio.current_task().get_name())) is not None:
+                    event.set()
+                await original_wait(caller)
+
+            gate.wait = wait
+        if boundary == "before_adapters":
+            await halt()
+        await original_register(self, adapter)
+
+    async def deliver(self, envelope, **kwargs):
+        await original_deliver(self, envelope, **kwargs)
+        if not self._started and envelope.payload.get("text") == "replay0":
+            with (root / "replay.times").open("a") as output:
+                output.write(f"{time.monotonic()}\n")
+        if not self._started and envelope.target == channel_address("telegram", "channel-telegram") \
+                and envelope.payload.get("text") == "replay1" and boundary == "replay":
+            # Both adapters get a scheduling turn to take work from their queues.
+            await let_adapters_run()
+            await halt()
+
+    async def let_adapters_run():
+        async with asyncio.timeout(5):
+            for event in platform_waiting.values():
+                await event.wait()
+
+    async def start(self):
+        await original_start(self)
+        if boundary == "after_replay":
+            await let_adapters_run()
+            await halt()
+
+    async def scheduler_start(self):
+        await original_scheduler_start(self)
+        if boundary == "services":
+            await let_adapters_run()
+            await halt()
+        if boundary == "outbox_stop":
+            async with asyncio.timeout(5):
+                await outbox_waiting.wait()
+            await halt()
+        if boundary == "inbound":
+            await let_adapters_run()
+            lark_inbound.set()
+            telegram_inbound.set()
+            for channel, chat in CHATS.items():
+                channel_id = f"channel-{channel}"
+                target = NotifyTarget(TargetKind.CHAT, chat)
+                card = card_actions.Card("post_card")
+                calls = {
+                    "notify": registry.notify(channel_id, chat, "notify"),
+                    "notify_outcome": registry.notify_outcome(channel_id, chat, "notify_outcome"),
+                    "post": registry.post(channel_id, target, "post", reply_to="123"),
+                    "post_card": registry.post_card(channel_id, target, card, reply_to="123"),
+                    "edit": registry.edit(channel_id, target, "123", "edit"),
+                    "edit_card": registry.edit_card(channel_id, target, "123", card_actions.Card("edit_card")),
+                }
+                for method, call in calls.items():
+                    background.add(asyncio.create_task(call, name=f"{channel}-{method}"))
+            async with asyncio.timeout(5):
+                for event in reply_queued.values():
+                    await event.wait()
+                for event in direct_waiting.values():
+                    await event.wait()
+            before_handlers.update(open=registry.outbound_gate.is_open,
+                                   writes={channel: list(messages) for channel, messages in writes.items()})
+        if boundary == "fallback":
+            await let_adapters_run()
+            async with asyncio.timeout(5):
+                await sent_all.wait()
+
+    async def http_start(self):
+        nonlocal server
+        await original_http_start(self)
+        server = self
+
+    async def mark_sent(row_id, external_id, **kwargs):
+        await original_mark_sent(row_id, external_id, **kwargs)
+        outbox_sent.set()
+
+    def settle_soon(self, ids):
+        if boundary == "replay":
+            # Model the crash after platform acceptance and before the delivery mark.
+            # The test pauses replay after both first writes would have been attempted.
+            return
+        original_settle_soon(self, ids)
+
+    def receive(self, envelope):
+        channel = envelope.source.channel
+        if boundary != "inbound" or channel not in CHATS or envelope.payload.get("text") != "hello":
+            return original_receive(self, envelope)
+
+        async def reply():
+            await self._bus.publish(MessageEnvelope.create(
+                source=self.agent_address, target=envelope.source, message_type=MessageType.AGENT_REPLY,
+                payload={"text": "inbound"}, correlation_id=envelope.correlation_id,
+                metadata={"reply_route": {"chat_id": CHATS[channel]}},
+            ))
+            reply_queued[channel].set()
+
+        background.add(asyncio.create_task(reply()))
+        return True
+
+    async def normal_ready():
+        async with asyncio.timeout(8):
+            await sent_all.wait()
+            if boundary == "outbox":
+                await outbox_sent.wait()
+        # Check handler registration and actual transport receipts independently.
+        gate = getattr(registry, "outbound_gate", None)
+        assert handlers == {signal.SIGINT, signal.SIGTERM}
+        state = gate.status() if gate is not None else {"open": True, "fallback_count": 0}
+        if boundary == "inbound":
+            await asyncio.gather(*background)
+            state["before_handlers"] = before_handlers
+        if boundary == "fallback":
+            port = server._server.sockets[0].getsockname()[1]
+            headers = {"Authorization": f"Bearer {server._operator_token}"}
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", headers=headers, trust_env=False) as client:
+                for name in ("health", "status"):
+                    response = await client.post(f"/api/v1/system/{name}", json={})
+                    response.raise_for_status()
+                    state[name] = response.json()["result"]
+        ready(state)
+
+    def install(sig, callback, *args):
+        gate = getattr(registry, "outbound_gate", None)
+        if gate is not None and boundary != "fallback":
+            assert not gate.is_open, "platform writes released before installing both handlers"
+        original_handler(sig, callback, *args)
+        handlers.add(sig)
+        if sig == signal.SIGTERM and boundary in {"normal", "inbound", "fallback", "outbox"}:
+            asyncio.create_task(normal_ready())
+
+    ops = ops_config.load(ops_config.Flags(runtime_root=root, config=root / ops_config.FILE))
+    gate_factory = serve.OutboundStartupGate
+    with (
+        patch.object(serve, "OutboundStartupGate", lambda: gate_factory(timeout=0.05)
+                     if boundary == "fallback" else gate_factory()),
+        patch.object(serve.ChannelRegistry, "register", register),
+        patch.object(serve.AgentHTTPServer, "start", http_start),
+        patch.object(serve, "_enabled_bot_rows", AsyncMock(return_value=bots)),
+        patch.object(serve, "_lark_adapter", lark_adapter),
+        patch.object(serve, "_advisory_startup_checks", AsyncMock()),
+        patch.object(components, "prepare_loaded_manifest", AsyncMock()),
+        patch.object(profile_registry, "register_found_runtimes", AsyncMock(return_value=[])),
+        patch.object(HTTPXRequest, "do_request", telegram_request),
+        patch.object(channel_outbox, "mark_sent", mark_sent),
+        patch.object(MessageBus, "_start", start),
+        patch.object(MessageBus, "_deliver", deliver),
+        patch.object(MessageBus, "settle_soon", settle_soon),
+        patch.object(ManagerAgent, "_receive", receive),
+        patch.object(serve.Scheduler, "start", scheduler_start),
+        patch.object(loop, "add_signal_handler", install),
+    ):
+        await serve._run_agent_system(ops=ops, runtime_root=root, work_dir=root,
+                                      claude_bin="missing-test-cli", skip_backup=True)
+
+
+if __name__ == "__main__":
+    import logging
+
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(child(Path(sys.argv[1]), sys.argv[2]))

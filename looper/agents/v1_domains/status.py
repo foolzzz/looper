@@ -84,7 +84,7 @@ _HEALTH = _object({
         "last_ok_tick_age_seconds": {"type": ["number", "null"]},
         "command_runs": _object({"running": _INT}),
     }),
-})
+}, ["status", "version", "pid", "started_at", "now", "completion", "scheduler"])
 
 RESULTS = {}
 OPERATIONS = (

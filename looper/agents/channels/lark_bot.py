@@ -144,6 +144,7 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
                               allowlist=allowlist, on_rejected=on_rejected, bot_open_id=bot_open_id, bot_app_id=config["app_id"], backoff=True,
                               channel_id=channel_id, manager_id=manager_id, manager_running=manager_running,
                               resolve_chat=resolve_chat, stop_chat=stop_chat)
+
     async def card_response(event: dict[str, Any]) -> dict[str, Any] | None:
         response = await adapter._card_action(event)
         if response is not None and adapter.outbound_gate is not None:

@@ -709,33 +709,13 @@ class OutboundDeliveryError(lark_cli.LarkCliError):
         return self._rejected
 
 
-class StartupLarkWrites:
-    """Give text, cards and the outbox the same platform-write boundary."""
-
-    def __init__(self, inner: LarkTransport, gate: OutboundStartupGate, channel_id: str) -> None:
-        self._inner = inner
-        self._gate = gate
-        self._channel_id = channel_id
-
-    def __getattr__(self, name: str) -> Any:
-        method = getattr(self._inner, name)
-        if name not in LARK_WRITE_METHODS:
-            return method
-
-        async def write(*args: Any, **kwargs: Any) -> Any:
-            await self._gate.wait(f"{self._channel_id}.{name}")
-            return await method(*args, **kwargs)
-
-        return write
-
-
 class GatedLarkTransport:
     """One switch for both Lark transports; reads keep the inner transport's behavior."""
 
     def __init__(self, inner: LarkTransport, gateway: Any, *, enabled: Callable[[], bool],
                  outbox: Any = None) -> None:
         self.inner = inner
-        self.startup_writes: StartupLarkWrites | None = None
+        self.startup_gate: OutboundStartupGate | None = None
         self.gateway = gateway
         self.outbox = outbox
         self._enabled = enabled
@@ -745,9 +725,9 @@ class GatedLarkTransport:
     def kind(self) -> LarkTransportKind | None:
         return getattr(self.inner, "kind", None)
 
-    @property
-    def _writer(self) -> Any:
-        return self.startup_writes or self.inner
+    async def _wait_for_startup(self, operation: str) -> None:
+        if self.startup_gate is not None:
+            await self.startup_gate.wait(f"{self.gateway.channel_id}.{operation}")
 
     def __getattr__(self, name: str) -> Any:
         if name in LARK_WRITE_METHODS or name not in _LARK_READ_ATTRIBUTES:
@@ -774,9 +754,10 @@ class GatedLarkTransport:
 
         async def direct():
             if reply_to is not None:
-                return await self._writer.reply(reply_to, **body)
-            return await self._writer.send(**body)
+                return await self.inner.reply(reply_to, **body)
+            return await self.inner.send(**body)
 
+        await self._wait_for_startup(kind)
         if not self._enabled():
             return await direct()
         scope = self._scope.get()
@@ -804,32 +785,37 @@ class GatedLarkTransport:
         return await self._message("reply", kwargs, message_id)
 
     async def edit(self, message_id: str, **kwargs: Any) -> None:
+        await self._wait_for_startup("edit")
         if not self._enabled():
-            return await self._writer.edit(message_id, **kwargs)
-        await self.gateway.edit(message_id, lambda: self._writer.edit(message_id, **kwargs))
+            return await self.inner.edit(message_id, **kwargs)
+        await self.gateway.edit(message_id, lambda: self.inner.edit(message_id, **kwargs))
 
     async def aclose(self) -> None:
         await self.gateway.stop()
         await self.inner.aclose()
 
     async def send_card(self, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        await self._wait_for_startup("send_card")
         if not self._enabled():
-            return await self._writer.send_card(card, **kwargs)
-        return await self.gateway.write("send", lambda: self._writer.send_card(card, **kwargs),
+            return await self.inner.send_card(card, **kwargs)
+        return await self.gateway.write("send", lambda: self.inner.send_card(card, **kwargs),
                                         keyed=kwargs.get("idempotency_key") is not None)
 
     async def reply_card(self, message_id: str, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        await self._wait_for_startup("reply_card")
         if not self._enabled():
-            return await self._writer.reply_card(message_id, card, **kwargs)
-        return await self.gateway.write("reply", lambda: self._writer.reply_card(message_id, card, **kwargs),
+            return await self.inner.reply_card(message_id, card, **kwargs)
+        return await self.gateway.write("reply", lambda: self.inner.reply_card(message_id, card, **kwargs),
                                         keyed=kwargs.get("idempotency_key") is not None)
 
     async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        await self._wait_for_startup("update_card")
         if not self._enabled():
-            return await self._writer.update_card(message_id, card)
-        await self.gateway.edit(message_id, lambda: self._writer.update_card(message_id, card))
+            return await self.inner.update_card(message_id, card)
+        await self.gateway.edit(message_id, lambda: self.inner.update_card(message_id, card))
 
     async def react(self, message_id: str) -> None:
+        await self._wait_for_startup("react")
         if not self._enabled():
-            return await self._writer.react(message_id)
-        await self.gateway.write("react", lambda: self._writer.react(message_id))
+            return await self.inner.react(message_id)
+        await self.gateway.write("react", lambda: self.inner.react(message_id))

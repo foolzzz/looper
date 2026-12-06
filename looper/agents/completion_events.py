@@ -585,7 +585,8 @@ async def fall_back(bus: Any, source: AgentAddress, *, reason: str, batch: uuid.
                     record_id: int | None = None, rejected: bool = False,
                     defer_notice: bool = False) -> list[dict[str, Any]]:
     """Move the events (of ``batch``, or the chat ``target``'s in ``states``) to ``fallback`` and send their
-    notices; the events moved. ``rejected``: the batch's reply was refused by its channel (not sent)."""
+    notices; the events moved. ``defer_notice`` leaves the notices pending for the completion service.
+    ``rejected``: the batch's reply was refused by its channel (not sent)."""
     rows = await store.fall_back(reason=reason, batch=batch, target=target.key if target is not None else None,
                                  states=("running",) if batch is not None else states, record_id=record_id,
                                  rejected=rejected)
