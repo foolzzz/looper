@@ -492,6 +492,11 @@ class LarkChannelAdapter(ChannelAdapter):
                 self._correlation_chat[corr_id] = chat_id
                 if isinstance(route.get("reply_to"), str) and route["reply_to"]:
                     self._group_message[corr_id] = route["reply_to"]
+                    remembered = card_followups.follow_up(envelope)
+                    if remembered is not None and remembered.get("reply_in_thread") is True:
+                        self._thread_messages[route["reply_to"]] = None
+                        while len(self._thread_messages) > _THREAD_MESSAGES_KEPT:
+                            del self._thread_messages[next(iter(self._thread_messages))]
         if chat_id is None:
             return DeliveryReceipt(
                 channel=self.channel_type,
@@ -535,7 +540,13 @@ class LarkChannelAdapter(ChannelAdapter):
         # chat-record write, so a stop in the write cannot drop them. Cards of a text-less answer are the answer,
         # marked after they go out, and are not split into units.
         if text and on_sent is not None:
-            self._card_units_to_journal = (card_followups.units(envelope, cards, self.channel_id) if cards else [])
+            reply_to = self._group_message.get(corr_id)
+            if not isinstance(reply_to, str):
+                route = envelope.metadata.get("reply_route")
+                reply_to = route.get("reply_to") if isinstance(route, dict) else None
+            in_thread = isinstance(reply_to, str) and reply_to in self._thread_messages
+            self._card_units_to_journal = (card_followups.units(envelope, cards, self.channel_id,
+                                                               reply_in_thread=in_thread) if cards else [])
             await on_sent(receipt)
         for index, card in enumerate(cards):
             key = card_followups.card_key(self.channel_id, envelope.message_id, index) if on_sent is not None else None
@@ -1909,16 +1920,17 @@ class LarkChannelAdapter(ChannelAdapter):
     # --- Outbound: Bus → Lark ---
 
     async def _bookkeep_sent(self, envelope: MessageEnvelope, receipt: DeliveryReceipt) -> None:
-        """Health, the delivered mark, the card units, then the chat record. The mark runs before this method awaits,
-        and the card units are appended before the chat-record write: that write is the next await a stop can land on.
+        """Health, the delivered mark and any card units, then the chat record. With cards, both become durable
+        together before the chat-record write. Without cards, the mark runs before this method awaits.
         """
         pending = list(getattr(self, "_card_units_to_journal", None) or [])
         self._card_units_to_journal = []
         self.record_envelope_delivery(envelope, receipt)
         assert self._bus is not None
-        settle_sent(self._bus, envelope)
         if pending:
-            await card_followups.remember(self._bus, pending)
+            await self._bus.commit_sent_with_cards(envelope.message_id, pending)
+        else:
+            settle_sent(self._bus, envelope)
         if envelope.metadata.get("proactive"):
             route = envelope.metadata.get("reply_route")
             route = route if isinstance(route, dict) else {}

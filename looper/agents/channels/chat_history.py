@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db import chat as db_chat
+from ...db.connection import PoolNotInitializedError
 from ..message import MessageEnvelope
 from .. import chat_attachments
 from .base import DeliveryFailure, DeliveryReceipt
@@ -80,16 +81,24 @@ async def note_cards_undelivered(envelope: MessageEnvelope, indexes: list[int]) 
         logger.warning("could not note undelivered cards on %s", record.get("session_id"), exc_info=True)
 
 
-async def reconcile_delivered_card(follow: dict[str, Any]) -> None:
+async def reconcile_delivered_card(follow: dict[str, Any]) -> bool:
     """A replayed card arrived: clear its index on the parent's missing-card bitset. Clearing it again is a no-op.
-    A storage failure is logged, never raised."""
+
+    True when there is nothing to clear or the clear landed. A storage failure is logged and returns False, never
+    raised, so the caller can leave the card unmarked and try the clear again.
+    """
     record: Any = follow.get("record")
     index = follow.get("index")
     if not isinstance(record, dict) or not isinstance(index, int):
-        return
+        return True
     if not record.get("session_id") or not record.get("message_id"):
-        return
+        return True
     try:
         await db_chat.clear_delivered_card(record["session_id"], record["message_id"], index)
+    except PoolNotInitializedError:
+        # This process has no chat database, so the missing-card bit was never stored.
+        return True
     except Exception:
         logger.warning("could not clear delivered card %s on %s", index, record.get("session_id"), exc_info=True)
+        return False
+    return True

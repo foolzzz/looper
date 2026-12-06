@@ -41,21 +41,25 @@ def failed_card(envelope: MessageEnvelope, receipt: DeliveryReceipt) -> bool:
     return follow_up(envelope) is not None and not receipt.success
 
 
-def units(parent: MessageEnvelope, cards: list[Card], channel_id: str) -> list[MessageEnvelope]:
+def units(parent: MessageEnvelope, cards: list[Card], channel_id: str, *,
+          reply_in_thread: bool = False) -> list[MessageEnvelope]:
     """One envelope per card. The card body lives here: a graceful shutdown compacts the marked parent away.
 
     ``record`` is only the chat row's ids, so a replay that delivers the card can clear that one index on the row.
-    The row itself is not copied: a replay must not store the answer a second time.
+    The row itself is not copied: a replay must not store the answer a second time. ``reply_in_thread`` is stored
+    only when the answer was in a thread, so a replay can send the card there. Absence means it was not.
     """
     route = parent.metadata.get("reply_route")
     base = {"reply_route": dict(route)} if isinstance(route, dict) else {}
     record = parent.metadata.get("chat_record")
     stored = ({"session_id": record["session_id"], "message_id": record["message_id"]}
               if isinstance(record, dict) and record.get("session_id") and record.get("message_id") else None)
+    thread = {"reply_in_thread": True} if reply_in_thread else {}
     return [replace(parent, message_id=card_message_id(parent.message_id, index), payload={},
                     metadata={**base, CARD_FOLLOW_UP: {"parent_id": parent.message_id, "index": index,
                                                        "card": card.to_dict(),
                                                        "key": card_key(channel_id, parent.message_id, index),
+                                                       **thread,
                                                        **({"record": stored} if stored is not None else {})}})
             for index, card in enumerate(cards)]
 

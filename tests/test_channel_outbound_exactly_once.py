@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import shutil
 import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -609,3 +610,291 @@ def test_cards_not_delivered_is_a_typed_needs_you_fact() -> None:
     assert item["href"] == "#chat"
     text = attention._line("deliveries", item, datetime.now(timezone.utc))
     assert "卡片未送达" in text and "2 cards not delivered" in text
+
+
+class _ContendedLock(asyncio.Lock):
+    """The journal lock, plus an event set when a second acquire finds it held."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.contended = asyncio.Event()
+
+    async def acquire(self) -> bool:
+        if self.locked():
+            self.contended.set()
+        return await super().acquire()
+
+
+def _snapshot_runtime(source: Path, dest: Path) -> None:
+    """Copy the journal as a crash would leave it, without the process that still holds it."""
+    journal = source / ".local" / "agent-bus"
+    target = dest / ".local" / "agent-bus"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(journal, target)
+
+
+async def _replay_until_sent(kind: str, runtime: Path, sends: list[str], cards_sent: list[tuple[str, str | None]]) -> MessageBus:
+    bus = MessageBus(runtime_root=runtime)
+    again = _adapter(kind, runtime)
+    again._bus, again._running = bus, True
+    resent = asyncio.Event()
+    _network_stand_ins(again, kind, sends, resent, cards=cards_sent)
+    await bus.start()
+    if bus.pending_count(again.channel_id):
+        loop_task = asyncio.create_task(again._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await resent.wait()
+        finally:
+            loop_task.cancel()
+            await asyncio.wait({loop_task})
+    return bus
+
+
+@pytest.mark.parametrize(("kind", "restart"), [(kind, restart) for kind in ("lark", "telegram")
+                                               for restart in ("graceful", "crash")])
+def test_a_stop_while_the_journal_lock_is_held_still_replays_the_missing_card(
+        tmp_path: Path, lark_cli_stand_in: Path, kind: str, restart: str) -> None:
+    """The answer's delivered mark and its card units commit together. A stop while that write waits for the journal
+    lock still leaves the missing card to send, and does not send the answer text again. A crash at the same wait
+    finishes the same commit on the next start."""
+
+    async def main() -> None:
+        sends: list[str] = []
+        cards_sent: list[tuple[str, str | None]] = []
+        bus1 = MessageBus(runtime_root=tmp_path)
+        bus1._journal_lock = _ContendedLock()
+        await bus1.start()
+        adapter = _adapter(kind, tmp_path)
+        adapter._bus, adapter._running = bus1, True
+        _network_stand_ins(adapter, kind, sends, asyncio.Event(), cards=cards_sent)
+        chat = "oc_synthetic" if kind == "lark" else "12345"
+        envelope = _cards_envelope(kind, adapter, chat, [_CARD])
+        await bus1.publish(envelope)
+        assert isinstance(bus1._journal_lock, _ContendedLock)
+        await bus1._journal_lock.acquire()
+        outbound = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await bus1._journal_lock.contended.wait()
+            outbound.cancel()
+            await asyncio.wait({outbound})
+            assert sends == [_ANSWER]
+            assert cards_sent == []
+            snap = tmp_path / "crash-copy"
+            if restart == "crash":
+                _snapshot_runtime(tmp_path, snap)
+            bus1._journal_lock.release()
+            if restart == "graceful":
+                await bus1.shutdown()
+                runtime = tmp_path
+            else:
+                await bus1.shutdown()
+                runtime = snap
+            bus2 = await _replay_until_sent(kind, runtime, sends, cards_sent)
+            try:
+                from looper.agents.channels.outbound import derived_key
+                assert sends == [_ANSWER], f"{kind} sent the answer {len(sends)} times"
+                assert cards_sent == [(_CARD["text"], derived_key(adapter.channel_id, f"card:{envelope.message_id}", 0))]
+                assert bus2.journal.undelivered() == []
+            finally:
+                await bus2.shutdown()
+        finally:
+            if bus1._journal_lock.locked():
+                bus1._journal_lock.release()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("restart", ["graceful", "crash"])
+def test_a_replayed_telegram_card_stopped_while_binding_still_clears_the_missing_bit(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: str) -> None:
+    """A replay the platform has accepted stays accepted if binding is stopped. The restart does not send the card
+    again, and it still clears that card's missing bit."""
+    from looper.agents import card_actions, chat_settings
+    from looper.agents.channels import chat_history
+    from looper.agents.channels.base import PostReceipt
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", True)
+    noted: list[tuple[str, str, int]] = []
+    noted_done = asyncio.Event()
+    cleared: list[tuple[str, str, int]] = []
+    cleared_done = asyncio.Event()
+
+    async def note(session_id: str, message_id: str, count: int, *, pool: Any = None) -> None:
+        noted.append((session_id, message_id, count))
+        noted_done.set()
+
+    async def clear(session_id: str, message_id: str, index: int, *, pool: Any = None) -> None:
+        cleared.append((session_id, message_id, index))
+        cleared_done.set()
+
+    monkeypatch.setattr(chat_history.db_chat, "set_cards_undelivered", note)
+    monkeypatch.setattr(chat_history.db_chat, "clear_delivered_card", clear)
+    hold_bind = {"on": False}
+    bound = asyncio.Event()
+
+    async def bind(card: Any, message_id: str | None, chat: str | None = None) -> None:
+        if hold_bind["on"]:
+            bound.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(card_actions, "bind", bind)
+
+    class _Outbox:
+        def __init__(self) -> None:
+            self.sent: dict[str, PostReceipt] = {}
+            self.transport: list[str] = []
+
+        async def send(self, kind: str, chat: str, body: dict[str, Any], reply_to: str | None, key: str,
+                       source: str, **kwargs: Any) -> PostReceipt:
+            if key in self.sent:
+                return self.sent[key]
+            self.transport.append(key)
+            receipt = PostReceipt(True, external_ids=("tg-card",))
+            self.sent[key] = receipt
+            return receipt
+
+    async def main() -> None:
+        sends: list[str] = []
+        cards_sent: list[tuple[str, str | None]] = []
+        bus1 = MessageBus(runtime_root=tmp_path)
+        await bus1.start()
+        adapter = _adapter("telegram", tmp_path)
+        adapter._bus, adapter._running = bus1, True
+        _network_stand_ins(adapter, "telegram", sends, asyncio.Event(), "card-send-fails", cards=cards_sent)
+        envelope = _cards_envelope("telegram", adapter, "12345", [_CARD])
+        await bus1.publish(envelope)
+        outbound = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await noted_done.wait()
+        finally:
+            outbound.cancel()
+            await asyncio.wait({outbound})
+        assert sends == [_ANSWER]
+        assert noted == [("sess-synthetic", "msg-synthetic", 1)]
+        await bus1.shutdown()
+
+        outbox = _Outbox()
+        hold_bind["on"] = True
+        bus2 = MessageBus(runtime_root=tmp_path)
+        again = _adapter("telegram", tmp_path)
+        again._bus, again._running = bus2, True
+        again._channel_outbox = outbox
+        await bus2.start()
+        replay = asyncio.create_task(again._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await bound.wait()
+        finally:
+            replay.cancel()
+            await asyncio.wait({replay})
+        assert outbox.transport, "the replay never reached the platform"
+        if restart == "graceful":
+            await bus2.shutdown()
+        else:
+            await bus2.wait_for_delivered()
+        hold_bind["on"] = False
+
+        bus3 = MessageBus(runtime_root=tmp_path)
+        third = _adapter("telegram", tmp_path)
+        third._bus, third._running = bus3, True
+        third._channel_outbox = outbox
+        await bus3.start()
+        if bus3.pending_count(third.channel_id):
+            final = asyncio.create_task(third._outbound_loop())
+            try:
+                async with asyncio.timeout(_BOUND):
+                    await cleared_done.wait()
+            finally:
+                final.cancel()
+                await asyncio.wait({final})
+        try:
+            assert outbox.transport == outbox.transport[:1]
+            assert len(outbox.transport) == 1
+            assert cleared == [("sess-synthetic", "msg-synthetic", 0)]
+            assert noted == [("sess-synthetic", "msg-synthetic", 1)]
+        finally:
+            await bus3.shutdown()
+            if restart == "crash":
+                await bus2.shutdown()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("restart", ["graceful", "crash"])
+def test_a_lark_card_replay_keeps_the_thread_it_was_answered_in(
+        tmp_path: Path, lark_cli_stand_in: Path, restart: str) -> None:
+    """A card answered in a thread is replayed in that thread. A new process does not have the thread set in memory."""
+
+    async def main() -> None:
+        sends: list[str] = []
+        failed = asyncio.Event()
+        bus1 = MessageBus(runtime_root=tmp_path)
+        await bus1.start()
+        adapter = _adapter("lark", tmp_path)
+        adapter._bus, adapter._running = bus1, True
+        adapter._cards = SimpleNamespace()
+        adapter._thread_messages["om_parent"] = None
+
+        async def send_answer(chat: Any, text: str, **kwargs: Any) -> DeliveryReceipt:
+            sends.append(text)
+            return DeliveryReceipt(channel="lark", success=True, external_id="om_answer")
+
+        async def fail_card(*args: Any, **kwargs: Any) -> DeliveryReceipt:
+            failed.set()
+            return DeliveryReceipt(channel="lark", success=False, error="synthetic")
+
+        adapter._send_message = send_answer
+        adapter._send_reply = send_answer
+        adapter._answer_card = fail_card
+        envelope = MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=channel_address("lark", adapter.channel_id),
+            message_type=MessageType.AGENT_REPLY,
+            payload={"text": f"{_ANSWER}\n\n{_CARD['text']}"}, correlation_id=_CORR,
+            metadata={"reply_route": {"chat_id": "oc_synthetic", "reply_to": "om_parent"}, "cards": [_CARD]})
+        await bus1.publish(envelope)
+        outbound = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await failed.wait()
+        finally:
+            outbound.cancel()
+            await asyncio.wait({outbound})
+        assert sends == [_ANSWER]
+
+        flags: list[bool] = []
+        seen = asyncio.Event()
+
+        async def reply(message_id: str, content: dict[str, Any], *, reply_in_thread: bool = False,
+                        idempotency_key: str | None = None) -> tuple[str, str]:
+            flags.append(reply_in_thread)
+            seen.set()
+            return ("om_card", "oc_synthetic")
+
+        bus2 = MessageBus(runtime_root=tmp_path)
+        again = _adapter("lark", tmp_path)
+        again._bus, again._running = bus2, True
+        again._cards = SimpleNamespace(reply=reply, send=reply)
+        again._send_message = send_answer
+        again._send_reply = send_answer
+        if restart == "graceful":
+            await bus1.shutdown()
+        else:
+            await bus1.wait_for_delivered()
+        await bus2.start()
+        replay = asyncio.create_task(again._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await seen.wait()
+            assert flags == [True]
+            assert sends == [_ANSWER]
+        finally:
+            replay.cancel()
+            await asyncio.wait({replay})
+            await bus2.shutdown()
+            if restart == "crash":
+                await bus1.shutdown()
+
+    asyncio.run(main())
