@@ -13,7 +13,11 @@ name: Linux confinement
 # still the setup tmpfs. /var/run is an absolute symlink to /run, so a
 # destination under /var/run resolves outside that tmpfs and the generated
 # plan exits with "Can't mkdir parents". This job bind-mounts /run on a
-# real directory at /var/run before the tests.
+# real directory at /var/run. bubblewrap then creates the destination file
+# before binding /dev/null over it. /run is not writable by the runner, so
+# the job creates the PostgreSQL socket file for port 59991 and
+# /run/docker.sock first. Without those files the plan exits with
+# "Can't create file ... Permission denied".
 on:
   pull_request:
     paths:
@@ -90,6 +94,11 @@ jobs:
           # the walk inside the new root.
           echo "var-run-before=$(stat -c '%F %N' /var/run)"
           sudo mkdir -p /run/postgresql
+          sudo chmod 1777 /run/postgresql
+          # tests/test_process_confinement.py uses port 59991. Create the
+          # files bubblewrap would refuse to create in a root-owned /run.
+          sudo touch /run/postgresql/.s.PGSQL.59991 /run/docker.sock
+          sudo chmod a+rw /run/postgresql/.s.PGSQL.59991 /run/docker.sock
           if [[ -L /var/run ]]; then
             # mount --move is rejected here: the runner's / is a shared
             # subtree. Replace the symlink, then bind /run onto the new
@@ -103,8 +112,13 @@ jobs:
             exit 1
           fi
           sudo mkdir -p /var/run/postgresql
+          sudo chmod 1777 /var/run/postgresql
+          sudo touch /var/run/postgresql/.s.PGSQL.59991 /var/run/docker.sock /run/docker.sock
+          sudo chmod a+rw /var/run/postgresql/.s.PGSQL.59991 /var/run/docker.sock /run/docker.sock
           echo "var-run-after=$(stat -c '%F %N' /var/run)"
           echo "pg-after=$(stat -c '%F %N' /var/run/postgresql)"
+          echo "pg-sock=$(stat -c '%a %U %n' /var/run/postgresql/.s.PGSQL.59991)"
+          echo "docker-sock=$(stat -c '%a %U %n' /var/run/docker.sock)"
 
       - name: Positive control
         run: |
