@@ -102,7 +102,7 @@ class Task:
     manager_id: str = "manager"
     origin_thread: str = ""
     # The original chat/message for progress, independent of the task's end-notice recipient.
-    origin_reply_route: dict[str, str] | None = None
+    origin_reply_route: dict[str, Any] | None = None
 
     @classmethod
     def from_row(cls, task_id: str, row: dict[str, Any]) -> Task:
