@@ -3411,15 +3411,21 @@ Manager tools.
   `userInfo` contents are never retained or shown. The suggested models
   are `auto`, `gpt-5.3-codex`, `gpt-5.6-sol-high`, `composer-2.5` and
   `gemini-3.7-flash-high`, without built-in prices.
-- **Agy (skeleton)** (`looper/agents/runtimes/agy.py` and `agy_channel.py`,
-  the `agy` CLI, verified against 1.5.22) is off unless the server's
-  environment sets `LOOPER_AGY_RUNTIME`: without it the type is not in
-  `ADAPTERS`, so no runtime row is registered, probed or listed. It serves
-  Worker and Reviewer runs only (`run`, `mcp`, `add_dirs`); read-only and
-  explore launches are refused with a typed reason (`read_only` is `check`:
-  the web tools cannot be turned off and workspace hooks run commands without
-  a permission request). No steering, resident session, resume, mid-turn input, no-tool launch, plugin
-  or cost report. A run is one `agy acp --gemini-dir <private>
+- **Agy** (`looper/agents/runtimes/agy.py` and `agy_channel.py`) serves
+  Worker and Reviewer runs. Looper lists the runtime by default and probes
+  the executable when installed. A missing executable appears as **Not installed**
+  in Settings → Agent Runtimes. The built-in **agy-login** OAuth provider uses
+  Agy's own login. Its initial model suggestion, `gemini-4-neon-low`, is the
+  model ID exercised in the 1.5.22 ACP verification and has no built-in price.
+  Agy 1.5.25 advertises the same launch flags over stdio. Create an Agent Profile
+  with this runtime and a saved model from the login provider, then select it
+  under Worker or Reviewer in **Model uses**. The registry and save API report
+  typed reasons for the other uses: resident-session support for Manager,
+  Planner and their following uses; enforced read-only access for Explorer and
+  Consult; a no-tool launch for processor and other tool-less uses; and Claude
+  Code support for the task Manager. Explorer admission reports the same
+  `read_only_not_enforced` reason. Agy has no steering, resume, mid-turn input,
+  or plugin support and reports token usage. A run is one `agy acp --gemini-dir <private>
   --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
   Looper's prompt file and the task as two text parts, the model by
   `session/set_model`, the run's MCP servers and extra directories in
@@ -3465,13 +3471,13 @@ Manager tools.
   executable must be an absolute path (a command name is refused when the
   Profile is checked). The hooks check runs once, when the launch command is
   built: a hooks file created during a run is seen at the next launch.
-  The check runs only when
-  the runtime is switched on and an Agent Profile uses agy (the provider type
-  for it comes with the Profile form change). **Limits:** after a run,
+  Startup checks the login only when an Agent Profile uses Agy. The provider
+  view reports the state for the installed executable. **Limits:** after a run,
   `agy usage --json` is read at most once a minute per server process
   (`agy_usage`), only while `engine.limit_signals.enabled` is on, and stores
   the used share, reset time and window length of each quota group's
   five-hour and weekly windows as `agy_<group>_5h` and `agy_<group>_weekly`.
+  View these windows in Settings → LLM Providers → agy-login → Quota.
   The JSON shape is an assumption until it is confirmed against real output;
   a different shape, a missing or out-of-range field stores nothing for that
   window (and logs a debug line), never a made-up value. A 429 JSON-RPC

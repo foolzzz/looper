@@ -110,6 +110,7 @@ const SIDE_EFFECT_LABELS: Record<string, string> = {
 
 const INCOMPATIBILITY_LABELS: Record<string, string> = {
   runtime_lacks_no_tools: "运行时不支持无工具模式",
+  runtime_lacks_resume: "运行时不支持恢复会话",
   runtime_lacks_resident_session: "运行时不支持常驻会话",
   read_only_not_enforced: "运行时无法强制只读",
   not_claude_code: "仅支持 Claude Code 运行时",

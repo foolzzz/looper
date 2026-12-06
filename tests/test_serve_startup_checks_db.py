@@ -54,7 +54,7 @@ def test_http_answers_before_slow_advisory_check_finishes(monkeypatch, tmp_path,
             result = response.json()["result"]
             assert {c["id"] for c in result["checks"] if c["status"] == "pending"} == {
                 "claude_cli", "claude_login", "codex_login", "grok_login", "cursor_login", "ttadk",
-                "llmrec", "gateway", "lark_cli", "git", "projects_root", "provider_limits",
+                "llmrec", "gateway", "lark_cli", "git", "projects_root", "provider_limits", "agy_login",
             }
             api_v1.validate_arguments(api_v1.find("POST", "/api/v1/system/status").result, result)
 
@@ -77,6 +77,7 @@ def test_http_answers_before_slow_advisory_check_finishes(monkeypatch, tmp_path,
             assert response.status_code == 200  # A failed check never stops the listener.
             checks = response.json()["result"]["checks"]
             assert not any(c["status"] == "pending" for c in checks)
+            assert next(c for c in checks if c["id"] == "agy_login")["status"] == "skip"
             if not check_fails:
                 assert any(c["id"] == "claude_cli" and c["detail"] == message for c in checks)
             raise Checked

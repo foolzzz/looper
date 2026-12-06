@@ -347,3 +347,68 @@ def test_the_manager_use_warns_but_saves_when_its_runtime_cannot_run_restricted_
         assert "warnings" not in cleared
 
     run_db(check, monkeypatch)
+
+
+def test_agy_profile_supports_only_worker_and_reviewer(monkeypatch, tmp_path):
+    from fake_claude import fake_claude
+
+    from looper.agents import profile_registry
+    from tests.test_profile_registry_db import _ok, _registry
+
+    executable = fake_claude(tmp_path / "agy", """
+import sys
+print("1.5.22" if sys.argv[1:] == ["--version"] else "gemini-4-neon-low")
+""")
+    monkeypatch.setattr(adapter("agy"), "default_executable", str(executable))
+    monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", str(executable))
+
+    expected = {
+        "manager": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "manager.background": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "manager.handoff": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "planner": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "gate": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "consult": ["read_only_not_enforced"],
+        "explorer": ["read_only_not_enforced"],
+        "task_manager": ["runtime_lacks_resident_session", "runtime_lacks_resume", "not_claude_code"],
+        **{key: ["runtime_lacks_no_tools"] for key in (
+            "processor.subscription", "processor.extraction", "processor.intent_recognition",
+            "processor.leads_backfill", "leads_check", "advisor", "advice_check",
+            "outbound_check", "memory_draft", "memory_retro")},
+    }
+
+    async def check(pool):
+        await profile_registry._detect(adapter("agy"))
+        registry = await _registry()
+        provider = next(row for row in registry["providers"] if row["provider_id"] == "prov-agy-login")
+        assert (provider["builtin"], provider["vendor_type"], provider["auth"], provider["oauth_runtime_type"]) == (
+            True, "agy-login", "oauth", "agy")
+        assert provider["login"]["state"] == "logged_in"
+        [model] = [row for row in registry["models"] if row["provider_id"] == provider["provider_id"]]
+        assert model["name"] in provider["suggested_models"]
+        assert all(price["source"] == "unknown" for price in model["prices"].values())
+        # Isolate runtime compatibility from the extra refusal for unpriced capped uses.
+        from looper.agents.profile_registry import PRICE_FIELDS
+        await pool.execute("UPDATE llm_models SET " + ", ".join(f"{field} = 1" for field in PRICE_FIELDS)
+                           + " WHERE id = $1", model["model_id"])
+        profile = (await _ok("POST", "/api/v1/profiles/create", {
+            "name": "Agy run", "runtime_id": "rt-agy", "model_id": model["model_id"],
+        }))["profile"]
+        assert set(profile["roles"]) == {"worker", "reviewer"}
+        profile_id = profile["profile_id"]
+        for use in REGISTRY:
+            if use.id in ("worker", "reviewer"):
+                outcome = await _call("model_uses.set", {"use_id": use.id, "profile_id": profile_id})
+                assert outcome["status"] == "applied"
+            elif use.follows is None:
+                refused = await _refused("model_uses.set", {"use_id": use.id, "profile_id": profile_id})
+                assert refused.details["reasons"] == expected[use.id]
+        listed = {row["id"]: row for row in (await list_uses())["uses"]}
+        assert set(listed) == set(expected) | {"worker", "reviewer"}
+        for use_id, row in listed.items():
+            option = next(p for p in row["compatible_profiles"] if p["profile_id"] == profile_id)
+            assert option["reasons"] == expected.get(use_id, [])
+            assert option["compatible"] == (use_id not in expected)
+        assert await _role_rows(pool) == [("reviewer", profile_id), ("worker", profile_id)]
+
+    run_db(check, monkeypatch)

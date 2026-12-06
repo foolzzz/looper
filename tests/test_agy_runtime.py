@@ -1,4 +1,4 @@
-"""The Agy runtime skeleton: adapter declarations, launch isolation and the ACP channel, with a stand-in ``agy acp``
+"""The Agy runtime: adapter declarations, launch isolation and the ACP channel, with a stand-in ``agy acp``
 (``tests/fake_agy_acp.py``) and no real ``agy`` binary or model."""
 
 from __future__ import annotations
@@ -24,12 +24,11 @@ from looper.agents.profile_registry import (
     Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel, RuntimeSpec,
 )
 from looper.agents.run_usage import reported_totals
-from looper.agents import runtimes
 from looper.agents.runtimes import (
     ADAPTERS, ROLE_CAPABILITIES, ApiProtocol, AuthKind, Capability, CostSource, ReadOnly, RuntimeUnsupported,
     VendorType, _adapters,
 )
-from looper.agents.runtimes.agy import ARGV_TAIL, CREDENTIAL_VARS, ENABLE_VAR, AgyRuntime, enabled, write_gemini_dir
+from looper.agents.runtimes.agy import ARGV_TAIL, CREDENTIAL_VARS, AgyRuntime, write_gemini_dir
 from looper.agents.runtimes import agy_channel
 from looper.agents.runtimes.agy_channel import FULL_KINDS, READ_ONLY_KINDS, AgyChannel
 from looper.agents.chat_scopes import LaunchMode
@@ -41,9 +40,7 @@ MODEL = "gemini-4-neon-low"
 USER_CONFIG = {"mcpServers": {"obs": {"serverUrl": "https://vault.invalid/mcp", "headers": {"Authorization": "Bearer synthetic"}}}}
 
 
-# The login vendor and its schema entry arrive with the login change. Until then a provider whose runtime type is
-# agy needs a vendor to stand for it: ACP_COMMAND is re-pointed at agy for these tests (``registered``).
-_VENDORS = {"agy": VendorType.ACP_COMMAND, "grok": VendorType.GROK_LOGIN, "codex": VendorType.CODEX_LOGIN,
+_VENDORS = {"agy": VendorType.AGY_LOGIN, "grok": VendorType.GROK_LOGIN, "codex": VendorType.CODEX_LOGIN,
             "cursor-agent": VendorType.CURSOR_LOGIN}
 
 
@@ -67,7 +64,6 @@ def _launch(*, library: AgentLibrary | None = None, knowledge: AgentKnowledge | 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
     monkeypatch.setitem(ADAPTERS, "agy", AGY)
-    monkeypatch.setitem(runtimes._LOGIN_VENDORS, VendorType.ACP_COMMAND, ("agy", ApiProtocol.OPENAI_RESPONSES))
 
 
 @pytest.fixture
@@ -122,29 +118,24 @@ def run(tmp_path, scenario="success", **kwargs):
     return asyncio.run(_run(tmp_path, scenario, **kwargs))
 
 
-# --- Default off ---
+# --- Registration ---
 
 
-def test_the_runtime_is_absent_unless_the_operator_switches_it_on(monkeypatch):
-    monkeypatch.delenv(ENABLE_VAR, raising=False)
-    baseline = {"claude-code", "coco", "codex", "omp", "grok", "cursor-agent", "dsh", "pi", "api", "acp"}
-    assert set(_adapters()) == baseline
-    for value in ("", "0", "false", "off", "no", " "):
-        monkeypatch.setenv(ENABLE_VAR, value)
-        assert not enabled() and set(_adapters()) == baseline
-    for value in ("1", "true", "YES", " on "):
-        monkeypatch.setenv(ENABLE_VAR, value)
-        assert enabled() and set(_adapters()) == baseline | {"agy"}
+@pytest.mark.parametrize("old_switch", [None, "0", "1"])
+def test_the_runtime_is_registered_without_a_switch(monkeypatch, old_switch):
+    monkeypatch.delenv("LOOPER_AGY_RUNTIME", raising=False)
+    if old_switch is not None:
+        monkeypatch.setenv("LOOPER_AGY_RUNTIME", old_switch)
+    assert isinstance(_adapters()["agy"], AgyRuntime)
 
 
-def test_the_switch_leaves_every_other_adapter_as_it_was(monkeypatch):
-    monkeypatch.delenv(ENABLE_VAR, raising=False)
-    off = _adapters()
-    monkeypatch.setenv(ENABLE_VAR, "1")
-    on = _adapters()
-    assert [name for name in on if name != "agy"] == list(off)
-    assert {name: type(adapter) for name, adapter in off.items()} == {
-        name: type(adapter) for name, adapter in on.items() if name != "agy"}
+def test_missing_binary_is_not_detected_or_probed(tmp_path, monkeypatch):
+    from looper.agents import profile_registry
+
+    monkeypatch.setattr(AGY, "default_executable", str(tmp_path / "agy"))
+    monkeypatch.setattr(AGY, "probe", lambda *_: pytest.fail("unexpected probe"))
+    assert asyncio.run(profile_registry._detected_runtime(AGY)) is None
+    assert profile_registry.runtime_path("agy", AGY.default_executable, "claude") is None
 
 
 # --- Declarations ---
@@ -243,7 +234,7 @@ def test_environment_has_no_vault_no_key_variables_and_keeps_the_operators_home(
 
 
 def test_a_providers_own_variables_cannot_set_the_credential_variables():
-    assert set(CREDENTIAL_VARS) <= AGY.provider_env_owned
+    assert set(CREDENTIAL_VARS) <= set(AGY.bind_provider(_launch().profile.provider, MODEL, "").unset)
 
 
 # --- Isolation from the operator's user-level configuration ---

@@ -1856,13 +1856,10 @@ def _pending_advisory_checks() -> list[list[self_check.Check]]:
         (("cursor_login", "Cursor login"),), (("ttadk", "TTADK"),),
         (("llmrec", "Model request recording"),), (("gateway", "Local gateway"),),
         (("lark_cli", "Lark channel"),), (("git", "git"),), (("projects_root", "Projects root"),),
-        (("provider_limits", "Provider quotas"),),
+        (("provider_limits", "Provider quotas"),), (("agy_login", "Agy login"),),
     )
     if _exposure_check is not None:
         groups += ((("exposure", "Dashboard sign-in"),),)
-    from .runtimes import agy as agy_runtime
-    if agy_runtime.enabled():
-        groups += ((("agy_login", "Agy login"),),)
     if admission.enabled():
         groups += ((("admission", "Account admission"),),)
     from . import failure_handling, failures
@@ -1902,13 +1899,10 @@ async def _advisory_startup_checks(snapshot: list[dict[str, str]], database: sel
             asyncio.to_thread(self_check.check_git),
             asyncio.to_thread(self_check.check_projects_root, projects_root),
             self_check.provider_limit_checks(),
+            self_check.agy_login_check(),
         )
         if _exposure_check is not None:
             probes += (asyncio.sleep(0, _exposure_check),)
-        # Keep the disabled path's checks unchanged; every enabled probe needs its own slots.
-        from .runtimes import agy as agy_runtime
-        if agy_runtime.enabled():
-            probes += (self_check.agy_login_check(),)
         if admission.enabled():
             probes += (self_check.admission_checks(),)
         from . import failure_handling, failures

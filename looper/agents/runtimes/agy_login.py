@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -189,7 +190,10 @@ async def login_view(executable: str | None = None) -> dict[str, str | bool]:
     """The state for the provider views, from what is known now (for the default executable unless one is named)."""
     from .agy import DEFAULT_EXECUTABLE
 
-    status = cached_status(executable or DEFAULT_EXECUTABLE)
+    command = executable or DEFAULT_EXECUTABLE
+    if shutil.which(command) is None:
+        return {"state": "unknown", "detail": "Agy is not installed"}
+    status = cached_status(command)
     if status is None:
-        return {"state": "checking", "detail": "checking the agy login"}
+        status = await asyncio.to_thread(cached_probe, command)
     return {"state": status.state.value, "detail": status.detail}

@@ -176,6 +176,7 @@ class VendorType(str, Enum):
     GROK_LOGIN = "grok-login"
     CURSOR_LOGIN = "cursor-login"
     COCO_LOGIN = "coco-login"
+    AGY_LOGIN = "agy-login"
     ACP_COMMAND = "acp-command"
     CUSTOM = "custom"
 
@@ -201,6 +202,7 @@ _LOGIN_VENDORS = {
     # This protocol is used only for pairing, not for requests.
     VendorType.COCO_LOGIN: ("coco", ApiProtocol.OPENAI_RESPONSES),
     # This protocol is used only for pairing, not for requests.
+    VendorType.AGY_LOGIN: ("agy", ApiProtocol.OPENAI_RESPONSES),
     VendorType.ACP_COMMAND: ("acp", ApiProtocol.OPENAI_RESPONSES),
 }
 
@@ -481,6 +483,12 @@ class RuntimeUnsupported(ValueError):
     def __init__(self, message: str, *, field: str | None = None) -> None:
         super().__init__(message)
         self.field = field
+
+
+class ReadOnlyNotEnforced(RuntimeUnsupported):
+    """The runtime cannot enforce the read-only boundary."""
+
+    reason = "read_only_not_enforced"
 
 
 @dataclass(frozen=True)
@@ -948,7 +956,7 @@ def replace_refusal(adapter: RuntimeAdapter) -> str | None:
 
 def _adapters() -> dict[str, RuntimeAdapter]:
     from .acp import AcpRuntime
-    from .agy import AgyRuntime, enabled as agy_enabled
+    from .agy import AgyRuntime
     from .api import ApiRuntime
     from .claude_code import ClaudeCodeRuntime
     from .coco import CocoRuntime
@@ -960,9 +968,8 @@ def _adapters() -> dict[str, RuntimeAdapter]:
     from .pi import PiRuntime
 
     found = (ClaudeCodeRuntime(), CocoRuntime(), CodexRuntime(), OmpRuntime(), GrokRuntime(), CursorAgentRuntime(),
-             DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime())
-    # Agy is off until the operator sets LOOPER_AGY_RUNTIME: absent here, nothing registers, probes or lists it.
-    return {adapter.type: adapter for adapter in (*found, *((AgyRuntime(),) if agy_enabled() else ()))}
+             DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime(), AgyRuntime())
+    return {adapter.type: adapter for adapter in found}
 
 
 # The runtime types, by type id. Code owns this set: a registered runtime of a type missing here cannot run.

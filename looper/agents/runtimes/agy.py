@@ -1,9 +1,6 @@
 """The Agy runtime: Google's ``agy`` CLI (Antigravity), a Worker or Reviewer run over its ACP server.
 
-Skeleton only. The runtime is off unless ``LOOPER_AGY_RUNTIME`` is set in the server's environment
-(``enabled``): without it the type is not in ``ADAPTERS``, so no runtime row is registered, no probe runs and no
-listing, signature or record changes. Verified against agy 1.5.22 by reading its help and running it with ACP
-(the stand-in server in the tests models what was measured, no real ``agy`` runs in CI).
+The ACP channel was verified against agy 1.5.22. CI uses a stand-in ACP server.
 
 - **A run** is one ``agy acp --gemini-dir <private> --disable-telemetry`` process: ACP v1 on stdio, one session,
   one prompt (``agy_channel.AgyChannel``). The prompt is Looper's system prompt file, then the task, as two text
@@ -45,7 +42,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from ... import child_env
 from ..chat_scopes import LaunchMode
 from . import (ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, PromptBlock, ProviderBinding,
-               ReadOnly, RunCost, RuntimeAdapter, RuntimeUnsupported)
+               ReadOnly, ReadOnlyNotEnforced, RunCost, RuntimeAdapter, RuntimeUnsupported)
 from .instructions import InstructionFile
 
 if TYPE_CHECKING:
@@ -55,7 +52,6 @@ if TYPE_CHECKING:
     from ..run_usage import Usage
     from .channel import RunChannel
 
-ENABLE_VAR = "LOOPER_AGY_RUNTIME"
 HOME_LAYOUT_ID = "agy-home-v1"
 # Not found through PATH: another tool's wrapper of the same name can sit first there and brings its own hooks.
 DEFAULT_EXECUTABLE = str(Path.home() / ".local" / "bin" / "agy")
@@ -73,12 +69,6 @@ _PROBE_TIMEOUT_SEC = 15
 WORKSPACE_HOOK_PATHS = (".agents/hooks.json", ".agents/agents")
 _RUN_HOME = re.compile(r"[0-9a-f]{32}")
 _VERSION = re.compile(r"\d+\.\d+\.\d+\S*")
-
-
-def enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """Whether the operator switched the runtime on (``LOOPER_AGY_RUNTIME`` set to 1, true, yes or on)."""
-    value = (os.environ if environ is None else environ).get(ENABLE_VAR, "")
-    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _base_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -202,10 +192,10 @@ class AgyRuntime(RuntimeAdapter):
     # Pairing only, as for Cursor and Grok: the CLI owns its model transport.
     protocols = frozenset({ApiProtocol.OPENAI_RESPONSES})
     auth_kinds = frozenset({AuthKind.OAUTH})
+    login_models = ("gemini-4-neon-low",)
     isolation_id = HOME_LAYOUT_ID
     # Only the model id selects the model and the reasoning level (it is part of the id).
     effort_levels: ClassVar[tuple[str, ...] | None] = ()
-    provider_env_owned = frozenset(CREDENTIAL_VARS)
     # No read-only mode is claimed: agy's web tools cannot be switched off, whether its read, search and web tools ask
     # for permission was not measured per tool, and a workspace hooks file runs commands without any request. A
     # read-only launch (an Explorer, a Consult) is therefore refused (``launch_args``), not served with a weaker
@@ -266,7 +256,7 @@ class AgyRuntime(RuntimeAdapter):
 
     def launch_args(self, launch: Launch) -> list[str]:
         if launch.read_only:
-            raise RuntimeUnsupported("Agy cannot keep a run read-only (its web tools cannot be turned off and workspace "
+            raise ReadOnlyNotEnforced("Agy cannot keep a run read-only (its web tools cannot be turned off and workspace "
                                      "hooks run commands without a permission request); use another runtime for "
                                      "read-only and explore launches")
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)

@@ -1005,6 +1005,8 @@ def servable_roles(capabilities: Iterable[Any], runtime_type: str | None = None)
     adapter = runtimes.ADAPTERS.get(runtime_type)
     if adapter is not None:
         roles = [role for role in roles if runtimes.serves_role(adapter, role)]
+        if "explorer" in roles and adapter.read_only_for(frozenset(map(runtimes.Capability, have))) is runtimes.ReadOnly.CHECK:
+            roles.remove("explorer")
     return roles
 
 
@@ -1152,9 +1154,10 @@ LINKED_LOGINS = frozenset({"codex", "grok", "coco"})
 
 def _login_modules() -> dict[str, Any]:
     """The runtimes whose own login the provider views report, by type (each module's ``login_view``)."""
-    from .runtimes import coco_login, codex_login, cursor_login, grok_login
+    from .runtimes import agy_login, coco_login, codex_login, cursor_login, grok_login
 
-    return {"codex": codex_login, "grok": grok_login, "cursor-agent": cursor_login, "coco": coco_login}
+    return {"codex": codex_login, "grok": grok_login, "cursor-agent": cursor_login,
+            "coco": coco_login, "agy": agy_login}
 
 
 async def _logins(providers: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, str | bool]]:
@@ -1513,7 +1516,8 @@ async def probe_runtime(runtime_id: str, *, server_claude: str = "claude") -> di
                 if probe["probe_error"]:
                     raise RegistryNotFound(probe["probe_error"])
             elif shutil.which(executable) is None:
-                raise RegistryNotFound(f"{adapter.label} ({executable}) is not on the server's PATH")
+                missing = "is not installed" if adapter.type == "agy" else "is not on the server's PATH"
+                raise RegistryNotFound(f"{adapter.label} ({executable}) {missing}")
             raise RegistryConflict(f"a runtime named {name!r} exists already, so the built-in "
                                    f"{adapter.label} runtime cannot be added")
         return await _runtime_answer(runtime_id, server_claude)
