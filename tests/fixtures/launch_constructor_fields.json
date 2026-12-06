@@ -121,6 +121,34 @@
       "use_id": "'explorer'"
     }
   ],
+  "looper/agents/tiers/background_side_run.py": [
+    {
+      "args": [
+        "override_settings",
+        "EMPTY_LIBRARY"
+      ],
+      "keywords": {
+        "role": "AgentType.MANAGER",
+        "access": "Access.READ_ONLY"
+      },
+      "use_id": "'manager.background'"
+    }
+  ],
+  "looper/agents/tiers/gate_side_run.py": [
+    {
+      "args": [
+        "override_settings",
+        "EMPTY_LIBRARY",
+        "knowledge"
+      ],
+      "keywords": {
+        "role": "AgentType.PLANNER",
+        "access": "Access.READ_ONLY",
+        "read_dirs": "tuple((s.workspace.path for s in plan.steps if s.isolated and s.workspace is not None))"
+      },
+      "use_id": "'gate'"
+    }
+  ],
   "looper/agents/tiers/manager.py": [
     {
       "args": [
