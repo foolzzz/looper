@@ -3788,7 +3788,7 @@ class PlannerAgent:
                                                  or result.get("failure") == "verification_unavailable"))
             changed_code = result.get("failure") == "verification_changed_code"
             # Every failed round records infra explicitly. A missing key is an old or unknown round: it neither
-            # opens the repair contract nor counts as success, and completion waits for a classified round.
+            # opens the repair contract nor counts as success, and completion waits for fresh verification.
             payload = {
                 "role": step.role, "attempt": step.retries + 1, "head": evidence.get("head"),
                 "git": evidence.get("git", False), "status": "completed" if context.succeeded else "failed",
@@ -3813,9 +3813,6 @@ class PlannerAgent:
             context = replace(context, succeeded=False, verification_repair_required=True)
         if self._is_verification(step) and not context.succeeded and self._verification_exhausted(plan, entries):
             context = replace(context, max_retries=min(context.max_retries, context.retries))
-        if (self._workflow or {}).get("escalate_on_exhaustion") and not context.succeeded \
-                and context.retries >= context.max_retries:
-            context = replace(context, escalate=True, exhaustion_error=self._typed_failure(step))
         if (self._workflow or {}).get("escalate_on_exhaustion"):
             context = replace(context, escalation_workflow=True)
         if (step.accept_when is not None and context.result is ResultKind.WORK and context.succeeded
@@ -3828,6 +3825,14 @@ class PlannerAgent:
         # Saved with its result and the late messages, so a restart can take the decision again.
         await self._save(plan, step, entries=entries)
         context = await acceptance_decisions.decision_context(self, plan, step, context)
+        if context.escalation_workflow and context.retries >= context.max_retries:
+            if not context.succeeded:
+                context = replace(context, escalate=True, exhaustion_error=self._typed_failure(step))
+            elif context.evidence is not None and not context.evidence.passed:
+                evidence = context.evidence
+                checks = ", ".join((*evidence.failed, *evidence.errored, *evidence.stale))
+                error = "Required acceptance checks did not pass"
+                context = replace(context, escalate=True, exhaustion_error=f"{error}: {checks}" if checks else error)
         for entry in entries:
             if entry.kind is JournalKind.VERIFICATION_ROUND:
                 await self._report_progress(plan, phase=Phase.VERIFICATION_ROUND,
@@ -4164,17 +4169,24 @@ class PlannerAgent:
         return False
 
     def _verification_needs_fresh(self, plan: TaskPlan, entries: Sequence[JournalEntry] = ()) -> bool:
-        """Whether the latest verification round of any step failed without an ``infra`` classification.
+        """Whether any unclassified verification failure still needs fresh verification.
 
-        Unknown rounds do not open the repair contract and do not count as success. Completion waits until a
-        later round records ``infra`` true or false, or succeeds.
+        A later success covers earlier unknown failures across steps, including skipped steps.
+        A later classified failure covers only earlier unknown failures on the same step.
         """
-        latest: dict[str, Mapping[str, Any]] = {}
+        unknown: set[str] = set()
         for entry in [*plan.journal, *entries]:
             if entry.kind is not JournalKind.VERIFICATION_ROUND:
                 continue
-            latest[entry.step_id] = json.loads(entry.summary)
-        return any(payload.get("status") == "failed" and "infra" not in payload for payload in latest.values())
+            payload = json.loads(entry.summary)
+            if payload.get("status") == "completed":
+                unknown.clear()
+            elif payload.get("status") == "failed":
+                if "infra" in payload:
+                    unknown.discard(entry.step_id)
+                else:
+                    unknown.add(entry.step_id)
+        return bool(unknown)
 
     @staticmethod
     def _skip(step: PlanStep) -> None:

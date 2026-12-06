@@ -632,6 +632,35 @@ def test_content_failure_records_an_explicit_infra_false(planner_claude, agent_d
     assert h.final().payload["status"] == "failed"
 
 
+@pytest.mark.parametrize("replacement_round", ["completed", "earlier_success", "classified_failure"])
+def test_replanned_legacy_verification_requires_a_later_success(
+    planner_claude, agent_db, monkeypatch, replacement_round,
+):
+    configure(agent_db, monkeypatch, verification_workflow())
+    claude = planner_claude(plan(step("s1"), {**step("v1", "s1"), "role": VERIFY},
+                                 step("fix", "v1"), {**step("v2", "fix"), "role": VERIFY}))
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.planner._plan and len(h.planner._plan.steps) == 4)
+        task = h.planner._plan
+        work, legacy, repair, replacement = task.steps
+        work.status = repair.status = replacement.status = "verified"
+        legacy.status = "skipped"
+        failure = _verification_entry(legacy, status="failed")
+        success = _verification_entry(replacement, status="completed")
+        if replacement_round == "earlier_success":
+            task.journal.extend([success, failure])
+        elif replacement_round == "classified_failure":
+            task.journal.extend([failure, _verification_entry(replacement, status="failed", infra=True)])
+        else:
+            task.journal.extend([failure, success])
+        await h.planner._complete_plan(task)
+        assert task.status == ("completed" if replacement_round == "completed" else "failed")
+
+    drive(claude, lambda _: None, scenario)
+
+
 def test_fail_is_refused_on_every_escalation_branch():
     from looper.agents.acceptance_gate import Gate as EvidenceGate
 
@@ -793,6 +822,48 @@ def test_exhaustion_prompt_does_not_offer_fail_and_binds_the_gate_question(
     question = h.planner._plan.waiting_gates()[0].gate.agenda[0].question
     assert "What should we do next?" in question
     assert "Failing step: s1" in question and "tests fail" in question
+
+
+@pytest.mark.parametrize("passed,decision", [(False, "fail"), (False, "replan"), (True, "accept")])
+def test_required_acceptance_evidence_at_retry_exhaustion(
+    planner_claude, agent_db, monkeypatch, passed, decision,
+):
+    from looper.agents import acceptance_decisions
+
+    configure(agent_db, monkeypatch, {
+        "key": "plain", "name": "Plain", "escalate_on_exhaustion": True, "max_step_retries": 0, "roles": []})
+    agent_db.get_task_project.return_value["acceptance_checks"] = "local"
+    monkeypatch.setattr(acceptance_decisions, "_collect", AsyncMock())
+    monkeypatch.setattr(acceptance_decisions, "_head", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(acceptance_decisions.step_check_runs, "list_runs", AsyncMock(return_value=[{
+        "step_id": "s1", "check_id": "c1", "attempt": 1, "run": 1, "state": "passed" if passed else "failed",
+    }]))
+    item = {**step("s1"), "checks": [{"id": "c1", "criterion": 1, "type": "command", "command": "exit 0"}]}
+    if decision == "replan":
+        reply = decide("replan", steps=[GATE], reason="Ask the operator")
+    elif decision == "fail":
+        reply = decide("fail", reason="Stop after the failed check")
+    else:
+        reply = decide("accept")
+    claude = planner_claude(plan(item), reply, "<error>")
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.final() or (h.planner._plan and h.planner._plan.waiting_gates()))
+
+    h = drive(claude, lambda _: WORK_OK, scenario)
+    waiting = h.planner._plan.waiting_gates()
+    if passed:
+        assert h.final().payload["status"] == "completed"
+        assert not waiting
+    else:
+        if decision == "fail":
+            assert any("fail is not allowed" in turn["text"] for turn in claude.turns())
+        assert h.final() is None
+        (gate,) = waiting
+        assert gate.gate.purpose.value == "exhaustion"
+        question = gate.gate.agenda[0].question
+        assert "Failing step: s1" in question and "c1" in question
 
 
 def test_exhaustion_gate_update_cannot_drop_the_failing_step():
