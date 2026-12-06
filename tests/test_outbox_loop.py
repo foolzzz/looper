@@ -69,6 +69,15 @@ class Database:
         row.update(state='pending', next_attempt_at=at,
                    attempts=row['attempts'] - (row['state'] == 'sending'))
 
+    async def release_before_transport(self, id, at, *, clear_timestamp=False):
+        row = self.rows[id]
+        if row.get('state') != 'sending':
+            return
+        if clear_timestamp:
+            row['first_possible_at'] = None
+        row.update(state='pending', next_attempt_at=at, claim_token=None,
+                   attempts=max(0, row['attempts'] - 1))
+
     async def retry_later(self, id, at, error_class, error):
         self.rows[id].update(state='pending', next_attempt_at=at, error_class=error_class, error=error)
 
