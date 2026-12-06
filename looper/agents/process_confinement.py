@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -553,13 +554,30 @@ def _is_per_run_file(rel: str, directory: str) -> bool:
     return bool(name) and name not in (".", "..") and parent == directory
 
 
-def _directory_target(path: str) -> bool:
-    """True when the resolved path is a directory. A path that is not there is not one."""
+def _directory_target(path: str) -> bool | None:
+    """Whether the resolved path is a directory.
+
+    False when it is not a directory, including when the target is not there.
+    None when the target cannot be classified: permission, a symlink loop, or
+    another stat error. Callers refuse None instead of treating it as a file.
+    """
     try:
-        resolved = os.path.realpath(path)
+        resolved = os.path.realpath(path, strict=True)
+    except FileNotFoundError:
+        return False
+    except NotADirectoryError:
+        return False
     except OSError:
-        return True
-    return os.path.isdir(resolved)
+        return None
+    try:
+        info = os.stat(resolved)
+    except FileNotFoundError:
+        return False
+    except NotADirectoryError:
+        return False
+    except OSError:
+        return None
+    return stat.S_ISDIR(info.st_mode)
 
 
 def _is_per_run_home(rel: str) -> bool:
@@ -615,9 +633,15 @@ def _named_grant_problem(path: str, runtime: str, kind: str) -> str | None:
     The path is resolved before rendering. ``..`` and a symlink that leaves the grant
     for another part of the runtime root are refused. A named single-file field
     (prompt, Claude settings, mcp) refuses a directory, including one reached by a symlink.
+    The same field refuses a target whose type cannot be classified. A target that
+    is not there stays a shape check, not a classification failure.
     """
-    if kind in ("prompt", "claude_settings", "mcp") and _directory_target(path):
-        return "a single-file grant is a directory"
+    if kind in ("prompt", "claude_settings", "mcp"):
+        directory = _directory_target(path)
+        if directory is None:
+            return "a single-file grant cannot be classified"
+        if directory:
+            return "a single-file grant is a directory"
     if _has_dotdot(path):
         return "a per-run path contains .."
     rel = _runtime_rel(path, runtime)

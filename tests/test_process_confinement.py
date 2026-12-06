@@ -484,10 +484,10 @@ def test_linux_wrapper_uses_the_verified_absolute_bwrap(tmp_path, monkeypatch):
     monkeypatch.setattr(pc.shutil, "which", lambda name: "/usr/local/bin/bwrap" if name == "bwrap" else None)
     original = pc.os.path.realpath
 
-    def realpath(path):
+    def realpath(path, *, strict=False):
         if str(path).endswith("bwrap"):
             return "/opt/bwrap/bin/bwrap"
-        return original(path)
+        return original(path, strict=strict)
 
     monkeypatch.setattr(pc.os.path, "realpath", realpath)
     monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
@@ -821,6 +821,54 @@ def test_a_symlink_to_a_directory_is_not_a_single_file_grant(tmp_path):
     link.symlink_to(directory, target_is_directory=True)
     refused = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, prompt_file=link))
     assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+_NAMED_FILE_GRANTS = (
+    (".local/prompts/hash.md", "prompt_file"),
+    (".local/prompts/claude-settings/hash.json", "claude_settings_file"),
+    (".local/mcp/hash.json", "mcp_config"),
+)
+
+
+@pytest.mark.parametrize("relative,field", _NAMED_FILE_GRANTS)
+def test_an_unclassifiable_single_file_grant_is_refused(tmp_path, relative, field):
+    """A named file whose type cannot be read is refused.
+
+    The parent directory is mode 000, so classifying the existing target raises
+    PermissionError. This uses a real unreadable parent, not a monkeypatch.
+    """
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    path = runtime.joinpath(*relative.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text("x\n", encoding="utf-8")
+    path.parent.chmod(0)
+    try:
+        refused = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+        assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, refused.detail
+        assert refused.detail == "a single-file grant cannot be classified"
+        with pytest.raises(pc.ConfinementError) as profile_error:
+            pc.seatbelt_profile(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+        with pytest.raises(pc.ConfinementError) as launch_error:
+            pc.prepare_launch(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+    finally:
+        path.parent.chmod(0o755)
+    assert profile_error.value.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    assert str(profile_error.value) == "a single-file grant cannot be classified"
+    assert launch_error.value.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    assert str(launch_error.value) == "a single-file grant cannot be classified"
+
+
+@pytest.mark.parametrize("relative,field", _NAMED_FILE_GRANTS)
+def test_a_missing_single_file_grant_is_not_a_classification_failure(tmp_path, relative, field):
+    """A named file that is not there yet is not a classification failure."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    path = runtime.joinpath(*relative.split("/"))
+    path.parent.mkdir(parents=True)
+    assert not path.exists()
+    plan = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+    assert plan.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED, plan.detail
+    assert plan.detail != "a single-file grant cannot be classified"
+    assert plan.detail != "a single-file grant is a directory"
 
 
 @pytest.mark.parametrize("field", [
