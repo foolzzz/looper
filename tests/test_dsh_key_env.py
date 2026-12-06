@@ -206,14 +206,34 @@ def test_explicit_cli_no_tools_child_environment_has_no_provider_key(tmp_path):
 
 
 def test_provider_key_is_read_from_an_fd_before_the_next_module(tmp_path):
-    """The preload reads and closes the inherited descriptor before the next module loads. No key file is created."""
+    """The preload reads and closes the inherited descriptor before the next module loads. No key file is created.
+
+    The grandchild's stdout is the read result. The pipe is identified by device and inode, so a reused
+    descriptor number cannot look like the original pipe, and no shell redirection selects a number.
+    """
     node = shutil.which("node")
     assert node, "node is required to prove the descriptor is read before the next module"
     key = "DUMMY-DSH-KEY-" + secrets.token_hex(8)
     launch = _with_key(_tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR), key)
     marker = tmp_path / "probe-result.json"
-    env = {**launch.environment(), "LOOPER_DSH_PROBE_RESULT": str(marker)}
+    grandchild = tmp_path / "grandchild.cjs"
+    env = {**launch.environment(), "LOOPER_DSH_PROBE_RESULT": str(marker),
+           "LOOPER_DSH_GRANDCHILD": str(grandchild)}
     assert dsh.KEY_ENV not in env and key not in json.dumps(env)
+    grandchild.write_text(
+        "const fs = require('node:fs');\n"
+        "const expectDev = process.argv[2];\n"
+        "const expectIno = process.argv[3];\n"
+        "const fd = Number(process.argv[4]);\n"
+        "let read = '';\n"
+        "try {\n"
+        "  const st = fs.fstatSync(fd, { bigint: true });\n"
+        "  if (st.dev.toString() === expectDev && st.ino.toString() === expectIno) read = 'PIPE';\n"
+        "  else if (st.isFIFO() || st.isSocket()) read = 'OPEN';\n"
+        "  else read = fs.readFileSync(fd).toString('utf8');\n"
+        "} catch (error) { read = 'ERR:' + ((error && error.code) || ''); }\n"
+        "process.stdout.write(JSON.stringify({ read }));\n"
+    )
     probe = tmp_path / "probe.cjs"
     probe.write_text(
         "const fs = require('node:fs');\n"
@@ -221,21 +241,39 @@ def test_provider_key_is_read_from_an_fd_before_the_next_module(tmp_path):
         "const { spawnSync } = require('node:child_process');\n"
         "const fd = globalThis[Symbol.for('looper.dsh.providerKeyFd')];\n"
         "const value = globalThis[Symbol.for('looper.dsh.providerKey')];\n"
+        "const pipe = globalThis[Symbol.for('looper.dsh.providerKeyPipe')];\n"
+        "function sawPipe() {\n"
+        "  if (!pipe) return false;\n"
+        "  for (let n = 0; n < 256; n++) {\n"
+        "    try {\n"
+        "      const st = fs.fstatSync(n, { bigint: true });\n"
+        "      if (st.dev.toString() === pipe.dev && st.ino.toString() === pipe.ino) return true;\n"
+        "    } catch { /* closed or not a descriptor */ }\n"
+        "  }\n"
+        "  return false;\n"
+        "}\n"
         "let code = '';\n"
-        "try { fs.readFileSync(fd); } catch (error) { code = error && error.code || ''; }\n"
-        "let grandchild = '';\n"
+        "let same = false;\n"
         "try {\n"
-        "  const result = spawnSync(process.execPath, ['-e',\n"
-        "    'const fs=require(\"node:fs\"); try { process.stdout.write(fs.readFileSync(3)); } catch (error) { process.stdout.write(\"ERR:\" + (error && error.code || \"\")); }'\n"
-        "  ], { stdio: ['inherit', 'inherit', 'inherit', fd] });\n"
-        "  grandchild = result.error ? String(result.error.code || '') : 'started';\n"
-        "} catch (error) { grandchild = error && error.code || ''; }\n"
+        "  const st = fs.fstatSync(fd, { bigint: true });\n"
+        "  same = !!pipe && st.dev.toString() === pipe.dev && st.ino.toString() === pipe.ino;\n"
+        "} catch (error) { code = (error && error.code) || ''; }\n"
+        "const entrySawPipe = sawPipe();\n"
+        "const childEnv = { ...process.env };\n"
+        "delete childEnv.NODE_OPTIONS;\n"
+        "delete childEnv.LOOPER_DSH_KEY_FD;\n"
+        "const result = spawnSync(process.execPath, [process.env.LOOPER_DSH_GRANDCHILD, pipe && pipe.dev || '', pipe && pipe.ino || '', String(fd)], {\n"
+        "  encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000,\n"
+        "});\n"
         "const names = ['DEEPSEEK_API_KEY', 'LOOPER_DSH_KEY_FD', 'LOOPER_DSH_KEY_HANDOFF', 'LOOPER_DSH_KEY_FILE'];\n"
         "fs.writeFileSync(process.env.LOOPER_DSH_PROBE_RESULT, JSON.stringify({\n"
         "  hash: typeof value === 'string' ? crypto.createHash('sha256').update(value).digest('hex') : '',\n"
-        "  closed: code === 'EBADF',\n"
+        "  hasPipe: !!pipe && typeof pipe.dev === 'string' && pipe.dev !== '' && typeof pipe.ino === 'string' && pipe.ino !== '',\n"
+        "  closed: code === 'EBADF' || (!!pipe && !same),\n"
+        "  entrySawPipe,\n"
         "  leakedName: names.some(name => Object.prototype.hasOwnProperty.call(process.env, name)),\n"
-        "  grandchild,\n"
+        "  grandchild: result.stdout || '',\n"
+        "  grandchildError: result.error ? String(result.error.code || result.error.message || '') : '',\n"
         "}));\n"
     )
 
@@ -251,10 +289,15 @@ def test_provider_key_is_read_from_an_fd_before_the_next_module(tmp_path):
     assert code == 0, output
     report = json.loads(marker.read_text(encoding="utf-8"))
     assert report["hash"] == hashlib.sha256(key.encode()).hexdigest()
+    assert report["hasPipe"] is True
     assert report["closed"] is True
+    assert report["entrySawPipe"] is False
     assert report["leakedName"] is False
-    assert key not in report["grandchild"]
-    assert "EBADF" in report["grandchild"] or report["grandchild"].startswith("ERR")
+    assert report["grandchildError"] == ""
+    grandchild_report = json.loads(report["grandchild"])
+    assert grandchild_report["read"] != "PIPE"
+    assert key not in grandchild_report["read"]
+    assert grandchild_report["read"].startswith("ERR:") or grandchild_report["read"] == "OPEN"
     assert key not in marker.read_text(encoding="utf-8") and key not in output
     assert list(tmp_path.rglob("provider-key")) == []
     assert dsh_key_handoff._keys == {}
@@ -415,6 +458,22 @@ def _node(args: list[str], *, timeout: float = 30) -> subprocess.CompletedProces
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
 
 
+def test_runner_first_upstream_401_is_scrubbed_in_the_record_and_the_host_update():
+    """A stand-in HTTP 401 goes through the runner. The flushed session record and the settled host frame are scrubbed.
+
+    The pinned DSH package writes its own session log; ``test_first_upstream_error_is_scrubbed_before_it_is_stored``
+    still checks that log when the package is installed. This test runs without it: the runner flushes the record
+    and sends the settlement itself.
+    """
+    root = Path(__file__).resolve().parents[1]
+    done = _node(
+        ["node", "--experimental-strip-types", "--test",
+         str(root / "runners" / "dsh" / "first-error-http.test.ts")],
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
 def test_runner_strips_provider_key_names():
     """The session composition and the bash dispatch each apply the name filter, and the first runner error is scrubbed."""
     root = Path(__file__).resolve().parents[1]
@@ -520,16 +579,28 @@ def test_runner_fallback_delivers_the_key_only_through_the_descriptor(tmp_path):
     executable = Path(command[index])
     dump = tmp_path / "child-environ.txt"
     received = tmp_path / "child-key.txt"
-    executable.write_text(
-        "#!/bin/sh\n"
-        'env > "$LOOPER_DSH_ENV_DUMP"\n'
-        'if [ -n "$LOOPER_DSH_KEY_FD" ]; then\n'
-        '  dd bs=4096 count=1 <&"$LOOPER_DSH_KEY_FD" > "$LOOPER_DSH_KEY_OUT" 2>/dev/null || true\n'
-        "fi\n"
-        "exec sleep 30\n"
+    reader = tmp_path / "read_descriptor.py"
+    reader.write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "dump = Path(os.environ['LOOPER_DSH_ENV_DUMP'])\n"
+        "dump.write_text(''.join(f'{name}={value}\\n' for name, value in os.environ.items()), encoding='utf-8')\n"
+        "out = Path(os.environ['LOOPER_DSH_KEY_OUT'])\n"
+        "fd_text = os.environ.get('LOOPER_DSH_KEY_FD', '')\n"
+        "try:\n"
+        "    data = os.read(int(fd_text), 4096)\n"
+        "except OSError as exc:\n"
+        "    data = f'ERR:{exc.errno}'.encode()\n"
+        "out.write_bytes(data)\n"
+        "import time\n"
+        "time.sleep(30)\n"
     )
+    # The shell only execs the reader. It does not redirect a descriptor number; dash cannot.
+    executable.write_text("#!/bin/sh\nexec \"$LOOPER_DSH_PYTHON\" \"$LOOPER_DSH_READER\"\n")
     executable.chmod(0o755)
-    env = {**launch.environment(), _PROBE: probe, "LOOPER_DSH_ENV_DUMP": str(dump), "LOOPER_DSH_KEY_OUT": str(received)}
+    env = {**launch.environment(), _PROBE: probe, "LOOPER_DSH_ENV_DUMP": str(dump),
+           "LOOPER_DSH_KEY_OUT": str(received), "LOOPER_DSH_PYTHON": sys.executable,
+           "LOOPER_DSH_READER": str(reader)}
     assert dsh_key_handoff.HANDOFF in env
     assert key not in _blob(env)
     assert dsh.KEY_ENV not in env
@@ -629,3 +700,19 @@ def test_handoff_key_lives_only_for_that_launch():
     assert fd is not None
     os.close(fd)
     assert dsh_key_handoff._keys == {}
+
+
+def test_abandoned_handoff_is_cleared_without_another_launch():
+    """A handoff whose launch never happens is dropped by its own timer, not by a later arm or take."""
+    armed = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-abandoned")
+    token = armed[dsh_key_handoff.HANDOFF]
+    started = time.monotonic()
+    assert token in dsh_key_handoff._keys
+    time.sleep(1)
+    assert token in dsh_key_handoff._keys
+    deadline = started + dsh_key_handoff._TTL_SEC + 2
+    while token in dsh_key_handoff._keys and time.monotonic() < deadline:
+        time.sleep(0.05)
+    elapsed = time.monotonic() - started
+    assert token not in dsh_key_handoff._keys
+    assert dsh_key_handoff._TTL_SEC - 1 <= elapsed <= dsh_key_handoff._TTL_SEC + 2
