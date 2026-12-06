@@ -147,11 +147,16 @@ RUN --mount=type=bind,from=wheel,source=/,target=/tmp/wheel,readonly \
     && set -- /tmp/wheel/looper-*.whl \
     && test "$#" -eq 1 && test -f "$1" \
     && if [ -f "${1}.sha256" ]; then (cd /tmp/wheel && sha256sum -c "$(basename "${1}.sha256")"); fi \
-    && pip install --disable-pip-version-check --no-cache-dir --no-compile --no-deps "$1" \
+    && whl_name="$(basename "$1")" \
+    && mkdir -p /tmp/wheel-mutation \
+    && cp "$1" "/tmp/wheel-mutation/${whl_name}" \
+    && python -c 'import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], "a"); zf.comment = b"ci-negative-control-mutation"; zf.close()' "/tmp/wheel-mutation/${whl_name}" \
+    && pip install --disable-pip-version-check --no-cache-dir --no-compile --no-deps "/tmp/wheel-mutation/${whl_name}" \
     && pip check \
     && install -d -m 0755 /usr/share/looper \
-    && (cd /tmp/wheel && sha256sum "$(basename "$1")") > /usr/share/looper/wheel.sha256 \
-    && chmod 0644 /usr/share/looper/wheel.sha256
+    && (cd /tmp/wheel-mutation && sha256sum "${whl_name}") > /usr/share/looper/wheel.sha256 \
+    && chmod 0644 /usr/share/looper/wheel.sha256 \
+    && rm -rf /tmp/wheel-mutation
 
 # Build args carry public OCI metadata only — never pass secrets via ARG.
 # If a future build step ever needs a credential, use a BuildKit secret mount
@@ -168,7 +173,8 @@ LABEL org.opencontainers.image.source="${LOOPER_SOURCE}" \
       org.opencontainers.image.licenses="${LOOPER_LICENSES}" \
       org.opencontainers.image.description="${LOOPER_DESCRIPTION}"
 
-USER 10001:10001
+RUN printf '%s\n' 'ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' > /var/lib/looper/fixture.txt
+
 WORKDIR /var/lib/looper
 
 ENTRYPOINT ["looper"]
