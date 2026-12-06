@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import uuid4
+
+import asyncpg
 from types import MappingProxyType
 
+from ..db.connection import get_pool
 from ..db import agent_setting_layers, profile_registry as db
 from . import agent_settings
 from .model_uses import (
@@ -12,7 +16,7 @@ from .model_uses import (
 )
 from .runtimes import ADAPTERS
 from .ops import ErrorCode, OpError
-from .profile_registry import ResolvedAgentProfile
+from .profile_registry import RegistryError, ResolvedAgentProfile, entry_name, selection_lock
 
 SETTABLE = {use.id: use for use in REGISTRY if use.follows is None}
 _SONNET = "agent-claude-code-sonnet-5-5"
@@ -190,9 +194,18 @@ class Snapshot:
 
 
 async def snapshot(*, pool=None) -> Snapshot:
+    pool = pool or get_pool()
     rows = await db.list_profiles(pool=pool)
     layers = agent_settings.index_layers(await agent_setting_layers.list_layers(pool=pool), None)
-    return Snapshot(rows, layers, await db.api_keys_set(pool=pool), await _stored_overrides(pool=pool))
+    state = Snapshot(rows, layers, await db.api_keys_set(pool=pool), await _stored_overrides(pool=pool))
+    state.active = await pool.fetchval("SELECT active_key FROM model_mode_state WHERE singleton")
+    assignments: dict[str, dict[str, Assignment]] = {}
+    for row in await pool.fetch("SELECT * FROM model_mode_assignments ORDER BY use_id"):
+        assignments.setdefault(row["mode_id"], {})[row["use_id"]] = Assignment(
+            row["profile_id"], row["profile_name"])
+    for row in await pool.fetch("SELECT id, name FROM model_modes ORDER BY lower(name), id"):
+        state.modes[row["id"]] = Mode(row["id"], row["name"], assignments.get(row["id"], {}))
+    return state
 
 
 async def list_modes() -> dict:
@@ -208,3 +221,107 @@ async def list_modes() -> dict:
 async def get_mode(key: str) -> dict:
     state = await snapshot()
     return await state.view(state.mode(key))
+
+
+def _invalid(reason, items=None):
+    return OpError(ErrorCode.INVALID, reason.replace("_", " "),
+                   details={"reason": reason, **({"items": items} if items is not None else {})})
+
+
+def _custom_name(name: str) -> str:
+    try:
+        name = entry_name(name, "Model mode")
+    except RegistryError as exc:
+        raise OpError(ErrorCode.INVALID, str(exc), details={"reason": "invalid_name"}) from None
+    if name.lower() in ("claude", "deepseek"):
+        raise _invalid("name_conflict")
+    return name
+
+
+def _editable(mode: Mode) -> None:
+    if mode.builtin:
+        raise _invalid("builtin_readonly")
+
+
+def _assignments(state: Snapshot, values: dict, source: Mode | None) -> dict[str, Assignment]:
+    errors = {}
+    found = {}
+    for key in SETTABLE.keys() - values.keys():
+        errors[key] = "unknown_use"
+    for key, value in values.items():
+        if key not in SETTABLE:
+            errors[key] = "follows_derived" if any(use.id == key for use in REGISTRY) else "unknown_use"
+        elif value is None:
+            inherited = source is not None and source.assignments.get(key) == Assignment(None)
+            if not SETTABLE[key].no_default or not inherited:
+                errors[key] = "unknown_profile"
+            else:
+                found[key] = Assignment(None)
+        elif value not in state.names:
+            errors[key] = "unknown_profile"
+        else:
+            found[key] = Assignment(value, state.names[value])
+    if errors:
+        raise _invalid("mode_unusable", [{"use_id": key, "reasons": [reason]} for key, reason in errors.items()])
+    return found
+
+
+async def _store(conn, mode: Mode, *, existing=False) -> None:
+    try:
+        async with conn.transaction():
+            if existing:
+                await conn.execute("UPDATE model_modes SET name=$2, updated_at=now() WHERE id=$1",
+                                   mode.key, mode.name)
+                await conn.execute("DELETE FROM model_mode_assignments WHERE mode_id=$1", mode.key)
+            else:
+                await conn.execute("INSERT INTO model_modes(id, name) VALUES ($1, $2)", mode.key, mode.name)
+            await conn.executemany(
+                "INSERT INTO model_mode_assignments(mode_id, use_id, profile_id, profile_name) VALUES ($1,$2,$3,$4)",
+                [(mode.key, key, item.profile_id, item.profile_name) for key, item in mode.assignments.items()],
+            )
+    except asyncpg.UniqueViolationError:
+        raise _invalid("name_conflict") from None
+
+
+async def _create(conn, state, name, values, source):
+    mode = Mode(f"mode-{uuid4()}", _custom_name(name), _assignments(state, values, source))
+    view = await state.view(mode, pool=conn)
+    await _store(conn, mode)
+    return view
+
+
+async def create_mode(name: str, assignments: dict, *, source_key: str | None = None) -> dict:
+    async with selection_lock() as conn:
+        state = await snapshot(pool=conn)
+        source = state.mode(source_key) if source_key else state.mode("claude")
+        return await _create(conn, state, name, assignments, source)
+
+
+async def copy_mode(key: str, name: str) -> dict:
+    async with selection_lock() as conn:
+        state = await snapshot(pool=conn)
+        source = state.mode(key)
+        return await _create(conn, state, name,
+                             {key: item.profile_id for key, item in source.assignments.items()}, source)
+
+
+async def update_mode(key: str, *, name: str | None = None, assignments: dict | None = None) -> dict:
+    async with selection_lock() as conn:
+        state = await snapshot(pool=conn)
+        old = state.mode(key)
+        _editable(old)
+        mode = Mode(key, old.name if name is None else _custom_name(name),
+                    old.assignments if assignments is None else _assignments(state, assignments, old))
+        view = await state.view(mode, pool=conn)
+        await _store(conn, mode, existing=True)
+        return view
+
+
+async def delete_mode(key: str) -> dict:
+    async with selection_lock() as conn:
+        state = await snapshot(pool=conn)
+        _editable(state.mode(key))
+        if state.current_key() == key:
+            raise _invalid("mode_in_use")
+        await conn.execute("DELETE FROM model_modes WHERE id=$1", key)
+        return {"key": key}

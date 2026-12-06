@@ -4,6 +4,8 @@ from .. import model_modes
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _INT, _STR, _array, _object
 
+_ASSIGNMENTS = {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
+_NAME = {**_STR, "description": "The unique mode name."}
 _KEY = {**_STR, "description": "The mode key returned by model_modes.list."}
 _NULL_STR = {"type": ["string", "null"]}
 _OVERRIDES = _object({key: _INT for key in ("project", "task", "schedule", "manager", "conversation")}, closed=True)
@@ -38,12 +40,25 @@ def _operation(name, summary, arguments, result, required=(), *, write=False):
 
 OPERATIONS = (
     _operation("list", "List model modes, compatibility, and current assignments.", {}, _LIST),
+    _operation("create", "Create a custom model mode.",
+               {"name": _NAME, "assignments": _ASSIGNMENTS, "source_key": _KEY},
+               _MODE, ("name", "assignments"), write=True),
+    _operation("update", "Edit a custom model mode.",
+               {"key": _KEY, "name": _NAME, "assignments": _ASSIGNMENTS}, _MODE, ("key",), write=True),
+    _operation("delete", "Delete an inactive custom model mode.",
+               {"key": _KEY}, _object({"key": _KEY}, closed=True), ("key",), write=True),
+    _operation("copy", "Copy a model mode to a new custom mode.",
+               {"key": _KEY, "name": _NAME}, _MODE, ("key", "name"), write=True),
     _operation("get", "Read the assignments and compatibility of one model mode.", {"key": _KEY}, _DETAIL, ("key",)),
 )
 
 
 async def run(server, operation, arguments, principal, headers):
-    if operation.operation_id == "model_modes.get":
+    action = operation.operation_id.split(".")[-1]
+    if action in ("create", "update", "delete", "copy"):
+        handler = getattr(model_modes, f"{action}_mode")
+        return await handler(**arguments)
+    if action == "get":
         body = await model_modes.get_mode(arguments["key"])
     else:
         body = await model_modes.list_modes()

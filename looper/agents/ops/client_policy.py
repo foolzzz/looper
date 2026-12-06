@@ -194,7 +194,8 @@ POLICY: Mapping[str, Rule] = MappingProxyType({
        for name in ("providers.register", "providers.update")},
     **{name: _never(Never.MODEL_ROUTING, "model ids and routing")
        for name in ("models.create", "models.update", "models.delete", "model_uses.set", "model_uses.clear",
-                    "allowed_profiles.replace", "settings.allowed_profiles")},
+                    "allowed_profiles.replace", "settings.allowed_profiles",
+                    "model_modes.create", "model_modes.update", "model_modes.delete", "model_modes.copy")},
     "settings.gateway": _never(Never.GATEWAY, "gateway aliases"),
     "concurrency": _never(Never.CONCURRENCY, "how many runs start on this machine"),
     "workspaces.discard": _never(Never.WORKSPACE_DISCARD, "discards a task's work"),
