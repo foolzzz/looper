@@ -633,9 +633,10 @@ class ProcessRun:
     def __init__(self, runtime: RuntimeAdapter, command: list[str], *, launch: Launch,
                  cwd: str | Path, session_dir: Path | None, label: str, prompt_file: Path | None = None,
                  max_turns: int = 0, runtime_root: Path | None = None, task_budget_usd: float | None = None,
-                 project_id: str | None = None) -> None:
+                 project_id: str | None = None, confinement_host: worker_confinement.Host | None = None) -> None:
         self._runtime_root, self._task_budget_usd = runtime_root, task_budget_usd
         self._project_id = project_id
+        self._confinement_host = confinement_host
         self._runtime, self._command, self._launch = runtime, command, launch
         self._cwd, self._session_dir, self._label = cwd, session_dir, label
         self._prompt_file, self._max_turns = prompt_file, max_turns
@@ -662,9 +663,9 @@ class ProcessRun:
         assert self._channel is not None
         return self._channel
 
-    async def _prepare_confinement(self, command: list[str], environment: dict[str, str]):
+    async def _prepare_confinement(self, command: list[str], environment: dict[str, str]) -> worker_confinement.LaunchPlan:
         confined = await worker_confinement.prepare(
-            command, runtime_root=self._runtime_root, project_id=self._project_id,
+            command, host=self._confinement_host, runtime_root=self._runtime_root, project_id=self._project_id,
             cwd=self._cwd, launch=self._launch, env=environment,
             prompt_file=self._prompt_file, session_dir=self._session_dir)
         if confined.record:
@@ -694,7 +695,7 @@ class ProcessRun:
                     raise ValueError(f"acp_reviewer cannot protect the knowledge vault: {vault_problem}")
                 command = list(config.command)
                 confined = await self._prepare_confinement(command, self._launch.environment())
-                rules = worker_confinement.acp_rules(confined, command)
+                rules = worker_confinement.acp_rules(confined)
                 self._acp_policy = await prepare_policy(config.command, cwd=self._cwd,
                     inspect_roots=(*self._launch.read_dirs, *config.inspect_roots), config_dir=config.config_dir,
                     runtime_root=self._runtime_root, vault=vault_config.path if vault_config else None,
@@ -703,7 +704,7 @@ class ProcessRun:
                 self.launch_record["acp_write_policy"] = {**self._acp_policy.record,
                                                           **vault.local_protection_note(vault_config)}
                 command = self._acp_policy.wrap()
-                environment = self._acp_policy.environment(worker_confinement.launcher_environment(confined))
+                environment = self._acp_policy.environment(confined.environment)
             except ConfinementError:
                 raise
             except PolicyError as exc:
@@ -723,7 +724,7 @@ class ProcessRun:
             if self._runtime.type != "acp":
                 confined = await self._prepare_confinement(command, self._launch.environment())
                 command = confined.argv
-                environment = worker_confinement.launcher_environment(confined)
+                environment = confined.environment
             self.process = await proc_tree.spawn(
                 *command, cwd=self._cwd, env=environment,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -1223,7 +1224,8 @@ class WorkerPool:
     """
 
     def __init__(self, *, config: WorkerConfig, runtime_root: Path, drain: DrainState | None = None,
-                 keeper: KeeperSettings | None = None, on_stale: Callable[[str], None] | None = None) -> None:
+                 keeper: KeeperSettings | None = None, on_stale: Callable[[str], None] | None = None,
+                 confinement_host: worker_confinement.Host | None = None) -> None:
         self._keeper, self._on_stale = keeper, on_stale
         self._candidates: dict[str, kept_dirs.Candidate] = {}
         self._candidate_locks: dict[str, asyncio.Lock] = {}
@@ -1238,6 +1240,7 @@ class WorkerPool:
             drain.add_source(self.drain_waiting)
         self._config = config
         self._runtime_root = runtime_root
+        self._confinement_host = confinement_host
         self._bus: MessageBus | None = None
         self._active: dict[str, WorkerProcess] = {}
         # worker id -> typed code of a cross-runtime fallback the operator's switch refused (see _fallback_profile)
@@ -2684,6 +2687,7 @@ class WorkerPool:
                                      run_dir=self._runtime_root / keeper.RUNS_DIR / worker_id,
                                      runtime_root=self._runtime_root, epoch=self._keeper.epoch,
                                      prompt_file=prompt_file, project_id=project_id,
+                                     confinement_host=self._confinement_host,
                                      on_stale=self._on_stale or (lambda reason: None),
                                      grant=self.room_ops.export_run(worker_id) if self.room_ops else None)
                     handle.manifest.update({
@@ -2713,6 +2717,7 @@ class WorkerPool:
                     handle = ProcessRun(runtime, command, launch=launch, cwd=work_dir, session_dir=session_dir,
                                         prompt_file=prompt_file, max_turns=max_turns,
                                         runtime_root=self._runtime_root, project_id=project_id,
+                                        confinement_host=self._confinement_host,
                                         task_budget_usd=execution.task_budget_usd if parent_task_id else None,
                                         label=f"worker {worker_id}")
         except (RuntimeUnsupported, OSError) as exc:
@@ -3009,8 +3014,9 @@ class WorkerPool:
         ctx.fallback_reason = None
         ctx.run_failure = None
         detail = safe_error(redact(str(exc))) or "The process could not be confined."
-        record = {"mode": "enforced", "reason": exc.reason.value, "detail": detail}
-        error = f"Process confinement refused [{exc.reason.value}]: {detail} Check looper doctor."
+        reason = exc.reason.value.lower()
+        record = {"mode": "enforced", "reason": reason, "detail": detail}
+        error = f"Process confinement refused [{reason}]: {detail} Check looper doctor."
         await recorder.annotate({**getattr(ctx.handle, "launch_record", {}), "process_confinement": record})
         if ctx.parent_task_id:
             await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error[:500],
@@ -3610,7 +3616,8 @@ class WorkerPool:
                 handle = ProcessRun(runtime, retry_command, launch=launch, cwd=work_dir,
                                     session_dir=handle._session_dir, prompt_file=handle._prompt_file,
                                     max_turns=handle._max_turns, label=f"worker {worker_id}",
-                                    runtime_root=handle._runtime_root, project_id=handle._project_id)
+                                    runtime_root=handle._runtime_root, project_id=handle._project_id,
+                                    confinement_host=handle._confinement_host)
                 waited, ended, input_ended = False, False, False
                 await handle.launch()
                 channel = handle.channel

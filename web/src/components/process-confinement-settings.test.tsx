@@ -10,7 +10,7 @@ afterEach(() => vi.unstubAllGlobals());
 const view = {
   mode: "off", source: "default",
   host: { platform: "darwin", mechanism: "macos-seatbelt", self_check: "skipped", detail: "the switch is off" },
-  policy: { applied_to_launches: false },
+  policy: { applied_to_launches: true },
 };
 
 it("confirms before storing the mode", async () => {
@@ -35,7 +35,7 @@ it("confirms before storing the mode", async () => {
     const save = [...host.querySelectorAll("button")].find((button) => button.textContent === "Save process confinement")!;
     await act(async () => save.click());
     expect(requests).toHaveLength(1);
-    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("does not confine launches");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("new Worker and Reviewer subprocesses");
     const confirm = [...host.querySelectorAll("button")].find((button) => button.textContent === "Save"
       && button.closest('[role="dialog"]'))!;
     await act(async () => confirm.click());

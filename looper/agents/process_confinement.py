@@ -1,9 +1,7 @@
 """Process confinement policy and profile builder.
 
-The global mode defaults to off. Nothing in this module is applied to a launch:
-``APPLIED_TO_LAUNCHES`` stays false, and a plan is applied only when a caller
-asks ``wrap`` for an enforced, non-exempt request. The named policy values are
-the choices a later change can flip in one place.
+The global mode defaults to off. Worker and Reviewer subprocess launchers
+apply the plan for an enforced, non-exempt request.
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ from .runtimes.channel import RunStartError
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 MODE_KEY = "process_confinement.mode"
 PROFILE_TEMPLATE_VERSION = 1
-APPLIED_TO_LAUNCHES = False
+APPLIED_TO_LAUNCHES = True
 LINUX_TCP_LIMIT = "TCP database ports are not blocked by the kernel"
 _DEFAULT_PORT = 5432
 _SOCKET_DIRS = ("/tmp", "/private/tmp", "/var/run/postgresql", "/private/var/run/postgresql")
@@ -152,6 +150,9 @@ class ConfinementRequest:
     xdg_config_home: Path | None = None
     dotenv_path: Path | None = None
     shell_sandbox: bool = False
+    runtime_homes: tuple[Path, ...] = ()
+    extra_read_files: tuple[Path, ...] = ()
+    extra_denials: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -388,7 +389,7 @@ def _overlap(work: str, home: str, runtime: str, ops: str, blocked: Sequence[str
     if work in (home, runtime) or _within(work, runtime) or _within(work, ops) or _within(ops, work):
         return "the working directory overlaps the home directory, the runtime root, or operator state"
     for root in blocked:
-        if _within(root, work):
+        if _within(root, work) or _within(work, root):
             return "the working directory overlaps a credential path the policy denies"
     return None
 
@@ -404,10 +405,12 @@ def _rules(request: ConfinementRequest) -> _Rules:
     write_allows: list[str] = []
     literal_reads: list[str] = []
     if not _within(runtime, ops):
+        read_denies.append(ops)
+        write_denies.append(ops)
         parent = os.path.dirname(ops)
-        if not (_within(parent, home) or _within(parent, work)):
-            read_denies.append(ops)
-            write_denies.append(ops)
+        if Path(parent).name == "ops" and not (_within(parent, home) or _within(parent, work)):
+            read_denies.append(parent)
+            write_denies.append(parent)
     for relative in (".looper", ".loopx"):
         path = _real(Path(home) / relative)
         if relative == ".looper" and path == runtime:
@@ -432,13 +435,16 @@ def _rules(request: ConfinementRequest) -> _Rules:
     if request.vault_token_file is not None:
         secrets.append(str(request.vault_token_file))
         secrets.append(_real(request.vault_token_file))
-    blocked = tuple(dict.fromkeys(secrets))
+    for path in request.extra_denials:
+        secrets.extend((str(path), _real(path)))
+    blocked = tuple(dict.fromkeys(path for value in secrets for path in (value, _real(value))))
     problem = _overlap(work, home, runtime, ops, blocked)
     for extra in request.read_dirs:
         problem = problem or _overlap(_real(extra), home, runtime, ops, blocked)
-    if request.runtime_home is not None:
-        runtime_home = _real(request.runtime_home)
-        if not _within(runtime, runtime_home) or _within(ops, runtime_home) or _within(runtime_home, ops):
+    runtime_homes = tuple(_real(path) for path in (request.runtime_home, *request.runtime_homes) if path is not None)
+    for runtime_home in runtime_homes:
+        if (runtime_home == runtime or not _within(runtime, runtime_home)
+                or _within(ops, runtime_home) or _within(runtime_home, ops)):
             problem = problem or "the run directory overlaps operator state"
     if problem:
         return _Rules(ConfinementReason.PATH_OVERLAP_REFUSED, problem)
@@ -459,12 +465,11 @@ def _rules(request: ConfinementRequest) -> _Rules:
     write_denies.extend(blocked)
     read_allows.append(work)
     write_allows.append(work)
-    if request.runtime_home is not None:
-        read_allows.append(_real(request.runtime_home))
-        write_allows.append(_real(request.runtime_home))
+    read_allows.extend(runtime_homes)
+    write_allows.extend(runtime_homes)
     for extra in request.read_dirs:
         read_allows.append(_real(extra))
-    for path in (request.prompt_file, request.claude_settings_file, request.mcp_config):
+    for path in (request.prompt_file, request.claude_settings_file, request.mcp_config, *request.extra_read_files):
         if path is not None:
             literal_reads.append(_real(path))
     if request.login_file is not None:
@@ -490,10 +495,10 @@ def render_seatbelt(rules: _Rules) -> str:
     if rules.reason is not ConfinementReason.OK:
         raise ConfinementError(rules.reason, rules.detail)
     lines = ["(version 1)", "(allow default)", *runtime_root_read_denies(rules.runtime_root),
-             *runtime_root_write_denies(rules.runtime_root),
-             "(allow file-read-metadata (vnode-type DIRECTORY))"]
+             *runtime_root_write_denies(rules.runtime_root)]
     for path in rules.read_denies:
         lines.append(f"(deny file-read* (subpath {_q(path)}))")
+    lines.append("(allow file-read-metadata (vnode-type DIRECTORY))")
     for path in rules.write_denies:
         lines.append(f"(deny file-write* (subpath {_q(path)}))")
     for path in rules.read_allows:
@@ -514,16 +519,24 @@ def render_bwrap(rules: _Rules) -> tuple[str, ...]:
         raise ConfinementError(rules.reason, rules.detail)
     if LINUX_STRATEGY is not LinuxStrategy.BWRAP_FILESYSTEM:
         raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, "linux confinement strategy is not bubblewrap")
-    args = ["--dev-bind", "/", "/", "--tmpfs", rules.runtime_root]
-    for path in (*rules.read_denies, *rules.unix_sockets):
-        args.extend(["--ro-bind", "/dev/null", path])
+    args = ["--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--tmpfs", rules.runtime_root]
+    masked = [rules.runtime_root, "/proc"]
+    for path in sorted(set((*rules.read_denies, *rules.unix_sockets)), key=lambda path: (path.count("/"), path)):
+        if any(_within(directory, path) for directory in masked):
+            continue
+        if Path(path).is_dir():
+            args.extend(["--tmpfs", path])
+            masked.append(path)
+        elif os.path.lexists(path):
+            args.extend(["--ro-bind", "/dev/null", path])
     for path in rules.write_allows:
         args.extend(["--bind", path, path])
     for path in rules.read_allows:
         if path not in rules.write_allows:
             args.extend(["--ro-bind", path, path])
     for path in rules.literal_reads:
-        args.extend(["--ro-bind", path, path])
+        if Path(path).is_file():
+            args.extend(["--ro-bind", path, path])
     return tuple(args)
 
 

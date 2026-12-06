@@ -84,6 +84,7 @@ from .tiers import triage_background
 from .tiers.manager import DEFAULT_MANAGER_ID, ManagerConfig
 from .tiers.task import TaskRouter
 from .tiers.worker import WorkerConfig, WorkerPool
+from .worker_confinement import Host as WorkerConfinementHost
 
 logger = logging.getLogger(__name__)
 
@@ -1424,7 +1425,8 @@ async def _run_agent_system_watched(
             worker_config = WorkerConfig(claude_bin=claude_bin)
             worker_pool = WorkerPool(config=worker_config, runtime_root=runtime_root, drain=drain,
                                      keeper=KeeperSettings(epoch) if lease is not None else None,
-                                     on_stale=lease.lose if lease is not None else None)
+                                     on_stale=lease.lose if lease is not None else None,
+                                     confinement_host=WorkerConfinementHost(ops.path, ops.database_url, port))
             worker_pool.set_candidates(scan.candidates)
             worker_pool._ended_at_start.update(scan.ended)
             if lease is not None:

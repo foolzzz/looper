@@ -10,17 +10,39 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from looper.agents import failures, kept_run
+from looper.agents import failures, kept_run, process_confinement, worker_confinement
 from looper.agents.agent_settings import Access, AgentSettings, AgentType, Launch
 from looper.agents.runtimes import CLAUDE_CODE
 from looper.agents.tiers import worker
 from tests.runtime_model_helpers import builtin_launch
 
 
-def _run(monkeypatch, tmp_path, kept, command, spawn, *, launch=None):
+def _host(root):
+    return worker_confinement.Host(root / "ops" / "server.toml", "postgresql://localhost:5432/synthetic", 8000)
+
+
+def _set_enforced(monkeypatch):
+    monkeypatch.setattr(worker_confinement.system_settings, "get_settings",
+                        AsyncMock(return_value={process_confinement.MODE_KEY: "enforced"}))
+    monkeypatch.setattr(worker_confinement.vault, "sandbox_denials",
+                        AsyncMock(return_value=worker_confinement.vault.SandboxDenials()))
+
+
+def _fake_seatbelt(monkeypatch):
+    monkeypatch.setattr(process_confinement, "current_mechanism", lambda: "macos-seatbelt")
+    monkeypatch.setattr(process_confinement, "mechanism_available", lambda mechanism: True)
+    monkeypatch.setattr(process_confinement, "preflight", lambda **kwargs: True)
+
+
+def _run(monkeypatch, tmp_path, kept, command, spawn, *, launch=None, enforced=False, **settings):
     launch = launch or builtin_launch(role=AgentType.WORKER)
     root = tmp_path / "runtime"
-    args = dict(launch=launch, cwd=tmp_path, label="test", session_dir=None, runtime_root=root)
+    work = tmp_path / "work"
+    work.mkdir()
+    args = dict(launch=launch, cwd=work, label="test", session_dir=None, runtime_root=root, **settings)
+    if enforced:
+        _set_enforced(monkeypatch)
+        args["confinement_host"] = _host(root)
     if kept:
         monkeypatch.setattr(kept_run.thread_spawn, "start", spawn)
         return kept_run.KeptRun(launch.runtime, command, **args, run_dir=root / "kept",
@@ -65,16 +87,39 @@ def test_confinement_refusal_does_not_trigger_profile_fallback(monkeypatch, tmp_
 
 @pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
 def test_enforced_policy_failure_refuses_spawn(monkeypatch, tmp_path, kept):
-    from looper.agents import process_confinement
     from looper.agents.process_confinement import ConfinementError, ConfinementReason
 
-    refusal = ConfinementError(ConfinementReason.PREFLIGHT_FAILED, "Synthetic preflight rejected")
-    monkeypatch.setattr(process_confinement, "wrap", AsyncMock(side_effect=refusal), raising=False)
+    _fake_seatbelt(monkeypatch)
+    monkeypatch.setattr(process_confinement, "preflight", lambda **kwargs: False)
     spawn = AsyncMock(side_effect=AssertionError("refused runtime must never spawn"))
-    handle = _run(monkeypatch, tmp_path, kept, ["synthetic-runtime"], spawn)
+    handle = _run(monkeypatch, tmp_path, kept, ["synthetic-runtime"], spawn, enforced=True)
     error = asyncio.run(_start_refused(handle, ConfinementError))
     assert error.reason is ConfinementReason.PREFLIGHT_FAILED
     spawn.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
+def test_unreadable_project_policy_refuses_spawn(monkeypatch, tmp_path, kept):
+    spawn = AsyncMock(side_effect=AssertionError("an unknown project policy must not spawn"))
+    handle = _run(monkeypatch, tmp_path, kept, ["synthetic-runtime"], spawn, enforced=True, project_id="project")
+    monkeypatch.setattr(worker_confinement.projects, "get_project", AsyncMock(return_value=None))
+    refusal = asyncio.run(_start_refused(handle, process_confinement.ConfinementError))
+    assert refusal.reason is process_confinement.ConfinementReason.POLICY_UNREADABLE
+    spawn.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
+def test_exempt_project_uses_the_original_launch(monkeypatch, tmp_path, kept):
+    command = ["synthetic-runtime"]
+    spawn = AsyncMock(side_effect=OSError("synthetic spawn stopped"))
+    handle = _run(monkeypatch, tmp_path, kept, command, spawn, enforced=True, project_id="project")
+    monkeypatch.setattr(worker_confinement.projects, "get_project", AsyncMock(return_value={
+        "sandbox_exemption": "exempt", "sandbox_exemption_reason": "External build service"}))
+    asyncio.run(_start_refused(handle, worker.RunStartError, "synthetic spawn stopped"))
+    argv = spawn.await_args.args
+    assert (argv[argv.index("--") + 1:] if kept else argv) == tuple(command)
+    assert handle.launch_record["process_confinement"] == {
+        "mode": "exempt", "reason": "exempt", "detail": "External build service"}
 
 
 @pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
@@ -102,17 +147,19 @@ def test_worker_and_keeper_spawn_with_the_prepared_argv(monkeypatch, tmp_path, k
     import json
     import os
 
-    from looper.agents import process_confinement
     from looper.agents.runtimes.channel import RunStartError
 
     run_command = ["synthetic-runtime", "run"]
-    wrapped_command = ["/test/confinement-launcher", "--", *run_command]
+    _fake_seatbelt(monkeypatch)
+    policy = process_confinement.ConfinementPlan(
+        process_confinement.ConfinementReason.OK, True, "macos-seatbelt", "(version 1)\n(allow default)")
+    monkeypatch.setattr(process_confinement, "plan_for", lambda request: policy)
+    wrapped_command = process_confinement.wrap(run_command, policy)
     worker_environment = {"WORKER_TEST_VALUE": "child"}
     requested_environment = {**worker_environment, "LD_PRELOAD": "synthetic.so",
                              "DYLD_INSERT_LIBRARIES": "synthetic.dylib", "GCONV_PATH": "/synthetic"}
-    decision = {"mode": "enforced", "reason": "ok"}
-    monkeypatch.setattr(process_confinement, "wrap", AsyncMock(return_value=SimpleNamespace(
-        argv=wrapped_command, environment=requested_environment, record=decision)), raising=False)
+    decision = {"mode": "enforced", "reason": "ok", "mechanism": "macos-seatbelt"}
+    monkeypatch.setattr(Launch, "environment", lambda self: requested_environment)
 
     async def stop(*argv, env, **kwargs):
         if kept:
@@ -126,7 +173,7 @@ def test_worker_and_keeper_spawn_with_the_prepared_argv(monkeypatch, tmp_path, k
             assert env == worker_environment
         raise OSError("synthetic spawn stopped")
 
-    handle = _run(monkeypatch, tmp_path, kept, run_command, stop)
+    handle = _run(monkeypatch, tmp_path, kept, run_command, stop, enforced=True)
     asyncio.run(_start_refused(handle, RunStartError, "synthetic spawn stopped"))
     assert handle.command == run_command
     assert handle.launch_record["process_confinement"] == decision
@@ -142,19 +189,17 @@ def test_worker_and_keeper_spawn_with_the_prepared_argv(monkeypatch, tmp_path, k
     ("codex_read_only", "confinement_conflict"),
 ])
 def test_required_confinement_invariants_refuse_before_spawn(monkeypatch, tmp_path, kept, case, expected):
-    from looper.agents import process_confinement
     from looper.agents.process_confinement import ConfinementError
     from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
     from looper.agents.runtimes import ApiProtocol, AuthKind
     from tests.runtime_model_helpers import resolved_profile
 
     command = ["synthetic-runtime"]
-    prefix = [] if case == "missing_prefix" else ["/usr/bin/sandbox-exec", "-p", "(version 1)"]
-    if case == "relative_prefix":
-        prefix[0] = "sandbox-exec"
-    decision = {"mode": "enforced", "reason": "ok", "mechanism": "macos-seatbelt"}
-    monkeypatch.setattr(process_confinement, "wrap", AsyncMock(return_value=SimpleNamespace(
-        argv=prefix + command, environment={}, record=decision)), raising=False)
+    _fake_seatbelt(monkeypatch)
+    if case == "missing_prefix":
+        monkeypatch.setattr(process_confinement, "wrap", lambda command, plan: command)
+    elif case == "relative_prefix":
+        monkeypatch.setattr(process_confinement, "wrap", lambda command, plan: ["sandbox-exec", *command])
     spawn = AsyncMock(side_effect=AssertionError("an invalid confinement plan must never spawn"))
     if case == "codex_read_only":
         runtime = RuntimeSpec("rt-codex", "Codex", "codex", "", frozenset())
@@ -165,9 +210,9 @@ def test_required_confinement_invariants_refuse_before_spawn(monkeypatch, tmp_pa
     else:
         shell = SimpleNamespace() if case == "inner_seatbelt" else None
         launch = builtin_launch(role=AgentType.WORKER, shell_sandbox=shell)
-    handle = _run(monkeypatch, tmp_path, kept, command, spawn, launch=launch)
+    handle = _run(monkeypatch, tmp_path, kept, command, spawn, launch=launch, enforced=True)
     refusal = asyncio.run(_start_refused(handle, ConfinementError))
-    assert refusal.reason == expected
+    assert refusal.reason.value.lower() == expected
     spawn.assert_not_awaited()
 
 
@@ -225,24 +270,20 @@ def test_process_confinement_exemption_is_recorded(monkeypatch, tmp_path):
 @pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
 def test_worker_and_kept_run_cannot_read_protected_fixture(monkeypatch, kept):
     """Run an inert CLI under the exact launcher argv the spawn path receives."""
-    import json
     from pathlib import Path
     import shutil
     import subprocess
     import sys
     import tempfile
-
-    from looper.agents import process_confinement
+    from looper.agents.library import AgentLibrary
 
     if sys.platform == "darwin":
         executable = "/usr/bin/sandbox-exec"
         if not Path(executable).is_file():
             pytest.skip("Seatbelt launcher is unavailable")
         base = [executable, "-p", "(version 1)(allow default)"]
-        mechanism = "macos-seatbelt"
     elif sys.platform == "linux" and (executable := shutil.which("bwrap")):
         base = [executable, "--dev-bind", "/", "/"]
-        mechanism = "linux-bwrap"
     else:
         pytest.skip("requires Seatbelt or bubblewrap")
 
@@ -253,39 +294,45 @@ def test_worker_and_kept_run_cannot_read_protected_fixture(monkeypatch, kept):
 
     with tempfile.TemporaryDirectory(prefix="lc-run-", dir="/tmp") as directory:
         root = Path(directory).resolve()
-        protected = root / "protected"
-        protected.mkdir()
-        target, control = protected / "config.toml", root / "control"
-        target.write_text("synthetic private value")
+        runtime_root = root / "runtime"
+        protected = runtime_root / "ops"
+        protected.mkdir(parents=True)
+        work = runtime_root / "worktrees" / "work"
+        work.mkdir(parents=True)
+        control = work / "control"
         control.write_text("synthetic work input")
-        if mechanism == "macos-seatbelt":
-            base[2] += f"(deny file-read* (subpath {json.dumps(str(protected))}))"
-        else:
-            base += ["--tmpfs", str(protected)]
+        mcp = runtime_root / ".local" / "mcp" / "mine.json"
+        prompt = runtime_root / ".local" / "prompts" / "mine.md"
+        private = (protected / "server.toml", runtime_root / "operator-token",
+                   runtime_root / "backups" / "dump.pg", mcp.with_name("other.json"))
+        for path in (mcp, prompt, *private):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("synthetic fixture")
         code = """import json, sys
 from pathlib import Path
 sys.stdin.readline()
-target, control = map(Path, sys.argv[1:])
+control, mcp, prompt, *protected = map(Path, sys.argv[1:])
 assert control.read_text() == 'synthetic work input'
-try:
-    target.read_text()
-except (PermissionError, FileNotFoundError):
-    result = 'denied'
-else:
-    result = 'unexpectedly readable'
-print(json.dumps({'type': 'result', 'subtype': 'success', 'result': result}), flush=True)
+assert mcp.read_text() == prompt.read_text() == 'synthetic fixture'
+for target in protected:
+    try:
+        target.read_text()
+    except (PermissionError, FileNotFoundError):
+        continue
+    raise AssertionError('unexpectedly readable synthetic fixture')
+print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'denied'}), flush=True)
 """
-        argv = [sys.executable, "-I", "-c", code, str(target), str(control)]
+        argv = [sys.executable, "-I", "-c", code, *(str(path) for path in (control, mcp, prompt, *private))]
 
-        async def wrap(command, *, env, **kwargs):
-            return SimpleNamespace(argv=[*base, *command], environment=env,
-                                   record={"mode": "enforced", "mechanism": mechanism, "reason": "ok"})
-
-        monkeypatch.setattr(process_confinement, "wrap", wrap, raising=False)
-        launch = builtin_launch(role=AgentType.REVIEWER)
-        args = dict(launch=launch, cwd=root, label="test", session_dir=None, runtime_root=root)
+        _set_enforced(monkeypatch)
+        operator_home = root / "home"
+        operator_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: operator_home))
+        launch = builtin_launch(role=AgentType.REVIEWER, library=AgentLibrary(mcp_config=str(mcp)))
+        args = dict(launch=launch, cwd=work, label="test", session_dir=None, runtime_root=runtime_root,
+                    confinement_host=_host(runtime_root), prompt_file=prompt)
         if kept:
-            handle = kept_run.KeptRun(CLAUDE_CODE, argv, **args, run_dir=root / "kept",
+            handle = kept_run.KeptRun(CLAUDE_CODE, argv, **args, run_dir=runtime_root / "kept",
                                       epoch=1, on_stale=lambda _: None)
         else:
             handle = worker.ProcessRun(CLAUDE_CODE, argv, **args)

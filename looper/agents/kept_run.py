@@ -300,12 +300,14 @@ class KeptProcess:
 class KeptRun:
     def __init__(self, runtime, command, *, launch, cwd, session_dir, label, run_dir,
                  runtime_root, epoch, on_stale: Callable[[str], None], grant: dict | None = None,
-                 prompt_file: Path | None = None, project_id: str | None = None):
+                 prompt_file: Path | None = None, project_id: str | None = None,
+                 confinement_host: worker_confinement.Host | None = None):
         from looper import components
 
         self._runtime, self._command, self._launch = runtime, command, launch
         self._cwd, self._session_dir, self._label = cwd, session_dir, label
         self._prompt_file, self._project_id = prompt_file, project_id
+        self._confinement_host = confinement_host
         self.run_dir, self._runtime_root = Path(run_dir), Path(runtime_root)
         self._epoch, self._on_stale = epoch, on_stale
         self._grant = grant
@@ -488,7 +490,7 @@ class KeptRun:
         created = False
         try:
             confined = await worker_confinement.prepare(
-                self.command, runtime_root=self._runtime_root, project_id=self._project_id,
+                self.command, host=self._confinement_host, runtime_root=self._runtime_root, project_id=self._project_id,
                 cwd=self._cwd, launch=self._launch, env=self._launch.environment(),
                 prompt_file=self._prompt_file, session_dir=self._session_dir)
             self._check_launch()
@@ -505,7 +507,7 @@ class KeptRun:
             try:
                 spawned = asyncio.get_running_loop().time()
                 with contextlib.ExitStack() as stack:
-                    environment = worker_confinement.launcher_environment(confined)
+                    environment = confined.environment
                     child_env_fd = None
                     inherited_fds = {}
                     if confined.record and confined.record["mode"] == "enforced":

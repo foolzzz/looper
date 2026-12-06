@@ -50,8 +50,7 @@ export function ProcessConfinementSettings() {
   return <Card className="min-w-0 p-5">
     <h2 id={id} className="mb-3 text-base font-semibold">Process confinement</h2>
     <p className="mb-4 text-xs text-muted-foreground">
-      The mode defaults to off, so current runs are unchanged. Enforced is stored for a later release.
-      Nothing launches under the host policy in this version.
+      The mode defaults to off. Enabling it applies the host policy to new Worker and Reviewer subprocesses.
     </p>
     {view ? <div className="space-y-4">
       <div className="flex min-h-11 items-center gap-3 text-sm">
@@ -71,7 +70,7 @@ export function ProcessConfinementSettings() {
     </div>}
     {confirming && !asking && <ConfirmDialog title="Confirm process confinement" onClose={() => { if (!saving) setConfirming(false); }}>
       <p className="text-sm">
-        Store process confinement mode {enforced ? "enforced" : "off"}? The default is off, and this version does not confine launches.
+        Store process confinement mode {enforced ? "enforced" : "off"}? This setting affects new Worker and Reviewer subprocesses.
       </p>
       <div className="flex gap-2">
         <Button disabled={saving} onClick={() => void finish(callV1<ProcessConfinementView>(

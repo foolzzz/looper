@@ -31,7 +31,7 @@ def test_operator_can_store_the_mode_and_a_client_cannot(tmp_path, monkeypatch):
             status, answer = await call("process_confinement.get")
             assert status == 200 and answer["result"]["mode"] == "off" and answer["result"]["source"] == "default"
             assert answer["result"]["host"]["self_check"] == "skipped"
-            assert answer["result"]["policy"]["applied_to_launches"] is False
+            assert answer["result"]["policy"]["applied_to_launches"] is True
             status, answer = await call("process_confinement.update", {"mode": "enforced"})
             assert status == 200 and answer["result"]["mode"] == "enforced" and answer["result"]["source"] == "stored"
             status, answer = await call("process_confinement.update", {"mode": None})

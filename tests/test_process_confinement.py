@@ -38,10 +38,9 @@ def _request(tmp_path: Path, **kwargs):
     return pc.ConfinementRequest(**values)
 
 
-def test_the_only_default_is_off_and_launches_are_not_wrapped():
+def test_default_off_keeps_launches_unwrapped():
     assert pc.DEFAULT_MODE is pc.ConfinementMode.OFF
-    assert pc.APPLIED_TO_LAUNCHES is False
-    assert pc.policy_view()["applied_to_launches"] is False
+    assert pc.policy_view()["applied_to_launches"] is True
     request = pc.ConfinementRequest(mode=pc.ConfinementMode.OFF, runtime_root=Path("/rt"), work_dir=Path("/work"),
                                     home=Path("/home"))
     plan = pc.plan_for(request)
@@ -67,7 +66,7 @@ def test_confined_worker_cannot_read_ops_or_operator_token(tmp_path):
     args = pc.render_bwrap(pc._rules(request))
     assert args[:3] == ("--dev-bind", "/", "/")
     assert "--tmpfs" in args and runtime_real in args
-    assert "/dev/null" in args
+    assert "--unshare-pid" in args and "--proc" in args
 
 
 def test_confined_worker_cannot_connect_db_port_loopback_or_lan(tmp_path):
@@ -210,12 +209,6 @@ def test_live_seatbelt_can_read_the_prompt_and_not_the_runtime_root(tmp_path):
     done = subprocess.run(wrapped, capture_output=True, timeout=20, check=False, text=True)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "hidden do the task"
-
-
-def test_launch_modules_do_not_reference_process_confinement():
-    root = Path(pc.__file__).parent
-    for relative in ("tiers/worker.py", "kept_run.py", "runtimes/dsh.py", "runtimes/dsh_sdk/worker.py"):
-        assert "process_confinement" not in (root / relative).read_text(encoding="utf-8")
 
 
 def test_operations_are_operator_only_and_absent_from_manager_tools():

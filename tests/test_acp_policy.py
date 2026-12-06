@@ -613,7 +613,7 @@ def test_acp_launch_uses_one_combined_process_profile(configured, repository, mo
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from looper.agents import acp_reviewer_settings, process_confinement
+    from looper.agents import acp_reviewer_settings, worker_confinement
     from looper.agents.agent_settings import AgentSettings, AgentType, Launch
     from looper.agents.process_confinement import ConfinementError
     from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
@@ -635,9 +635,9 @@ def test_acp_launch_uses_one_combined_process_profile(configured, repository, mo
     mechanism = "linux-bwrap-fs" if case == "bubblewrap" else "macos-seatbelt"
     rendered = "invalid profile" if case == "invalid_profile" else f"(version 1)\n(allow default)\n{safeguard}"
     prefix = ["/usr/bin/bwrap", "--"] if case == "bubblewrap" else [seatbelt, "-p", rendered]
-    plan = SimpleNamespace(argv=prefix + command, environment={}, record={
-        "mode": "enforced", "reason": "ok", "mechanism": mechanism})
-    monkeypatch.setattr(process_confinement, "wrap", AsyncMock(return_value=plan), raising=False)
+    plan = worker_confinement.LaunchPlan(prefix + command, {}, {
+        "mode": "enforced", "reason": "ok", "mechanism": mechanism}, rendered)
+    monkeypatch.setattr(worker_confinement, "prepare", AsyncMock(return_value=plan))
     monkeypatch.setattr(acp_reviewer_settings, "read", AsyncMock(return_value=snapshot))
     monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(None, None)))
 
@@ -667,7 +667,7 @@ def test_acp_launch_uses_one_combined_process_profile(configured, repository, mo
         try:
             with pytest.raises(ConfinementError) as refusal:
                 await handle.launch()
-            return refusal.value.reason.value
+            return refusal.value.reason.value.lower()
         finally:
             await handle.end()
 
