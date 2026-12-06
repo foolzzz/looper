@@ -301,6 +301,7 @@ class IntentRecognitions:
 
                 async def run(reminder: str, budget_usd: float, timeout_s: float) -> processor.ProcessorRun:
                     return model_call.processor_result(await model_call.call(model_call.ProcessorCall(
+                        use_id="processor.intent_recognition",
                         owner=f"intent-recognition-{rid}", instructions=extraction.instructions("intents",
                             schedule["requirement"], types, group=True, rules=False) + (f"\n\n{reminder}" if reminder else ""),
                         input_text=found.text, input_ref=reference, quiet_word=extraction.QUIET_WORD,

@@ -9,6 +9,7 @@ from looper.agents.profile_registry import (
     ResolvedAgentProfile, ResolvedModel, RuntimeSpec, builtin_resolved_profile,
 )
 from looper.agents.runtimes import ApiProtocol, AuthKind, VendorType, adapter
+from tests.launch_test_support import launch_use_id
 
 
 def resolved_profile(id: str, name: str, runtime: RuntimeSpec, provider: LegacyProviderSpec,
@@ -36,7 +37,7 @@ def resolved_profile(id: str, name: str, runtime: RuntimeSpec, provider: LegacyP
 
 def builtin_launch(**fields: Any) -> Launch:
     """A launch of the built-in profile (Claude Code's own login) with its resolved model binding."""
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 
 def dsh_explorer_profile() -> ResolvedAgentProfile:

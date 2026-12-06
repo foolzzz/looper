@@ -513,7 +513,7 @@ def test_role_layer_proxy_cannot_open_loopback_port(configured, repository, monk
         profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
                                    ADAPTERS["acp"].capabilities), provider, "review-model")
         launch = Launch(AgentSettings(profile=profile, env=tuple((v["key"], v["value"]) for v in values["env"])),
-                        role=AgentType.REVIEWER, acp_reviewer=snapshot)
+                        role=AgentType.REVIEWER, acp_reviewer=snapshot, use_id="reviewer")
         assert launch.environment()["HTTPS_PROXY"].endswith(f":{port}")
         monkeypatch.setattr(settings, "read", AsyncMock(return_value=snapshot))
         monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(None, None)))

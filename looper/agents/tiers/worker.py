@@ -1554,7 +1554,7 @@ class WorkerPool:
                     agent, project_id, task_id, step_id=step_id,
                     profile_id=profile_id,
                     task_role=(task_role.key, task_role.version) if task_role is not None else None)
-                launch = Launch(settings, role=agent)
+                launch = Launch(settings, role=agent, use_id=agent.value)
                 if settings.profile_error or (launch.runtime.type, launch.profile.provider.id, launch.model,
                                               launch.profile.runtime.launcher.value) != (
                         manifest["runtime_type"], consume["provider_id"], consume["model"], consume["launcher"]):
@@ -2504,7 +2504,8 @@ class WorkerPool:
             return {**_severity_verdict(_verify_failed(problem)), "refused": "same_runtime"}
         profile_runtime = ADAPTERS.get(agent_settings.profile.runtime.type)
         hosted = profile_runtime is not None and profile_runtime.hosts_runs
-        launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER)
+        launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER,
+                        use_id="reviewer" if is_verify else "worker")
         runtime = launch.runtime
         acp_settings = None
         if runtime.type == "acp":
@@ -2552,7 +2553,8 @@ class WorkerPool:
                 await self._activity(parent_task_id, worker_id, "error",
                                      f"Warning: {unavailable} is unavailable ({type(exc).__name__}: {exc}); this "
                                      "run goes without it"[:500], category=db_activity.ActivityCategory.PROGRESS)
-        launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER)
+        launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER,
+                        use_id="reviewer" if is_verify else "worker")
         if runtime.type == "acp":
             from ..runtimes.acp_policy import report_inspect_roots
 

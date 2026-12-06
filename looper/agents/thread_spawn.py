@@ -22,6 +22,9 @@ from collections.abc import Callable
 from typing import Any
 
 _LIMIT = 2**16  # asyncio.subprocess's default stream limit
+# One fork at a time. A descriptor passed to one child is inheritable only inside that Popen; another
+# spawn forking in the same window would inherit it too.
+_popen_lock = threading.Lock()
 
 
 def _publish(loop: asyncio.AbstractEventLoop, future: asyncio.Future[Any], value: Any = None,
@@ -46,7 +49,8 @@ def _run(argv: tuple[str, ...], kwargs: dict[str, Any], before_fork: Callable[[]
     try:
         if before_fork is not None:
             before_fork()  # worker thread, right before the fork: narrows the window; end_owned waits for _spawning
-        popen = subprocess.Popen(argv, **kwargs)
+        with _popen_lock:
+            popen = subprocess.Popen(argv, **kwargs)
     except BaseException as exc:  # noqa: BLE001 - every failure is the caller's, on the loop
         _publish(loop, started, error=exc)
         return

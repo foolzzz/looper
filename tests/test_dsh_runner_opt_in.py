@@ -27,6 +27,7 @@ from looper.agents.runtimes.runner.protocol import ErrorCode, ProtocolError
 from looper.agents.runtimes.runner.session import Descriptor, RunnerSession
 from looper.agents.runtimes.runner.supervisor import RunnerUnavailable
 from tests.runtime_model_helpers import resolved_profile
+from tests.launch_test_support import launch_use_id
 
 KEY = "test-dsh-runner-key"
 MODEL = "deepseek-flash[1m]"
@@ -39,7 +40,7 @@ def launch(role=AgentType.MANAGER, **provider_fields):
         "catalog": (CatalogModel(MODEL, context_window=1048576),), **provider_fields})
     profile = resolved_profile("dsh-profile", "DSH", RuntimeSpec("rt-dsh", "DSH", "dsh"),
                                provider, MODEL, "high")
-    return Launch(AgentSettings(profile=profile), role=role)
+    return Launch(AgentSettings(profile=profile), role=role, use_id=launch_use_id(role))
 
 
 @pytest.fixture

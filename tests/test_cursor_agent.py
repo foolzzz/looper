@@ -75,7 +75,7 @@ def _launch(*, executable: str = "cursor-agent", library: AgentLibrary | None = 
         # Adapter inputs can predate the registry's credential validation; its launch gate must still refuse them.
         profile = LegacyAgentProfile(profile.id, profile.name, profile.runtime,
                                      dataclasses.replace(resolved.binding_provider(), env=provider_env), model_name)
-    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge())
+    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge(), use_id="task_manager")
 
 
 def _prompt(root: Path, text: str = "LOOPER PROMPT") -> Path:

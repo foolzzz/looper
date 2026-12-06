@@ -198,7 +198,7 @@ class SpawnService:
             raise Refused(problem, "Explorer requires a runtime with a CLI command for tool-bearing runs")
         mode = None
         try:
-            launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
+            launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
             if settings.error or settings.profile_error:
                 raise ValueError(settings.error or settings.profile_error)
             mode = launch.read_only_mode
@@ -298,7 +298,7 @@ class SpawnService:
                 return failed or await agent_spawns.get(spawn_id, pool=self.pool)
             knowledge = await load_knowledge(self.runtime_root, project, str(directory),
                                              notes=ProjectExecution.from_row(project).notes_on)
-            launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
+            launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
             if launch.read_only_mode is ReadOnly.TOOLS:
                 git_jail.add_workspace_root(self.runtime_root)
                 checkout = await asyncio.to_thread(explorer_checkout.prepare, directory,
@@ -310,7 +310,7 @@ class SpawnService:
             child = ChildRun(SpawnKind.EXPLORER, system,
                 f"Spawned by {row['spawner']} to investigate {row['brief']['goal']}.\n" + json.dumps(row["brief"], ensure_ascii=False),
                 timeout_s=role.get("timeout_seconds") or EXPLORER_TIMEOUT_SEC,
-                max_turns=role.get("max_turns") or EXPLORER_MAX_TURNS,
+                max_turns=role.get("max_turns") or EXPLORER_MAX_TURNS, use_id="explorer",
                 role=AgentType.EXPLORER)
             self._homes[spawn_id] = child.agent_id
             if admission.enabled():
@@ -605,7 +605,7 @@ class SpawnService:
             settings = await load_agent_settings(AgentType.EXPLORER, project_id, row["task_id"],
                                                  step_id=row["step_id"], profile_id=row["profile_id"])
             launch = Launch(replace(settings, max_budget_usd=row["budget_usd"]),
-                            role=AgentType.EXPLORER, access=Access.EXPLORE)
+                            role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
             if not launch.runtime.keepable or launch.runtime.hosts_runs:
                 return False
             saved = manifest.get("launch") or {}

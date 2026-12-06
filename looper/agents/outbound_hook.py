@@ -176,7 +176,7 @@ async def managers_without_hook() -> list[dict[str, str]]:
         if not row.get("enabled", True):
             continue
         settings = await load_agent_settings(AgentType.MANAGER, manager_id=row["id"], wait=False)
-        runtime = Launch(settings, role=AgentType.MANAGER).runtime
+        runtime = Launch(settings, role=AgentType.MANAGER, use_id="manager").runtime
         if not runtime.tool_hook:
             missing.append({"manager_id": row["id"], "name": row.get("name") or row["id"], "runtime": runtime.type})
     return missing

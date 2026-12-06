@@ -7,8 +7,28 @@ import workerThreads from 'node:worker_threads';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
+// The preload reads the inherited descriptor into this symbol before any application module loads.
+const PROVIDER_KEY_SYMBOL = Symbol.for('looper.dsh.providerKey');
+const PROVIDER_KEY_ENV = 'DEEPSEEK_API_KEY';
+const PROVIDER_KEY_FD_ENV = 'LOOPER_DSH_KEY_FD';
+const PROVIDER_KEY_FILE_ENV = 'LOOPER_DSH_KEY_FILE';
+
+export function takeProviderKey(env = process.env) {
+  delete env[PROVIDER_KEY_ENV];
+  delete env[PROVIDER_KEY_FD_ENV];
+  delete env[PROVIDER_KEY_FILE_ENV];
+  const value = globalThis[PROVIDER_KEY_SYMBOL];
+  delete globalThis[PROVIDER_KEY_SYMBOL];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim() === '') throw new Error('the provider key was empty');
+  return value.trim();
+}
+
 // The required runner is the single startup boundary for Looper's contributions.
 export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [], connect = [], maxTokens = null }) {
+  // Before the headless packages load. A tool-less run has no key in its environment.
+  const providerKey = noTools ? takeProviderKey() : undefined;
+  if (noTools && providerKey === undefined) throw new Error('the provider key was not handed off');
   const require = createRequire(realpathSync(executable));
   const load = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
   const runner = await load('dsh-headless');
@@ -91,6 +111,14 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
       platformTools: new Set(),
       diagnostics: [],
       apply(ctx, config) {
+        if (providerKey !== undefined) {
+          const key = providerKey;
+          ctx.reflect.provide('credentials', {
+            name: 'credentials',
+            resolve: async name => (name === PROVIDER_KEY_ENV ? { value: key, source: 'looper' } : undefined),
+            describe: async name => ({ configured: name === PROVIDER_KEY_ENV, writable: false }),
+          });
+        }
         ctx.tools.guard(execution => `LOOPER_NO_TOOLS: ${execution.name} is not available in a tool-less run`);
         // The configuration lists what to disable, so a plugin it does not know could still register a tool. Before
         // the one request, require both the global registry and the calling agent's own view (where an agent-scoped

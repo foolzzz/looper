@@ -47,7 +47,7 @@ def _box(tmp_path: Path, **changes) -> sandbox.ShellSandbox:
 
 
 def _launch(**fields) -> Launch:
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.MANAGER, **fields)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.MANAGER, **fields, use_id="manager")
 
 
 # --- default off ---
