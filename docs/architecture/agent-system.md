@@ -7255,7 +7255,10 @@ before a settings change keep their existing route.
   either change applies to future launches, and running agents keep their
   existing route until restart. The page also shows the proxy state
   (`running`, `stopped`, `unavailable` or `outdated`), port, requests, recorded
-  requests, dropped requests and write errors. The retention limits are
+  requests, capture gaps, dropped requests, skipped requests and write errors.
+  The proxy health endpoint and `llmrec_settings.get` (API and CLI) expose
+  `skipped` and `skip_reasons`. A body-less request on a non-model recording
+  path counts as `non_model_no_body`. The retention limits are
   `llmrec.retention_days` (1–90 days, default 7) and `llmrec.max_total_mb`
   (256–65536 MiB, default 2048). The next hourly cleanup removes over-age
   requests, then evicts the oldest requests by recorded byte budget to 90% of

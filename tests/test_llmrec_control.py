@@ -129,7 +129,9 @@ def test_self_check_reports_gaps_through_proxy_status(tmp_path, monkeypatch):
     sink.gap_reasons = {'unparsable_stream': 1, 'rejected_by_database': 2}
     proxy = Proxy(tmp_path, sink=sink)
     owner = control.ProxyControl(tmp_path, '', enabled=True)
-    monkeypatch.setattr(owner, '_health', AsyncMock(return_value=proxy.stats))
+    monkeypatch.setattr(owner, '_health', AsyncMock(return_value={
+        **proxy.stats, 'skipped': 2, 'skip_reasons': {'non_model_no_body': 2},
+    }))
     monkeypatch.setattr(owner, '_state', lambda: {'port': 1234, 'pid': 1})
     monkeypatch.setattr(control, '_control', owner)
     monkeypatch.setattr(self_check, '_llmrec_storage', AsyncMock(return_value=(0, 2048)))
@@ -137,6 +139,8 @@ def test_self_check_reports_gaps_through_proxy_status(tmp_path, monkeypatch):
     api_v1.validate_arguments(api_v1.find('POST', '/api/v1/llmrec_settings/get').result['properties']['proxy'],
                               status['proxy'])
     assert status['proxy']['recorded'] == 4 and status['proxy']['gaps'] == 3
+    assert status['proxy']['skipped'] == 2
+    assert status['proxy']['skip_reasons'] == {'non_model_no_body': 2}
     check = asyncio.run(self_check.llmrec_check())
     assert check.status == self_check.WARN
     assert 'gaps=3' in check.detail and 'rejected_by_database' in check.detail

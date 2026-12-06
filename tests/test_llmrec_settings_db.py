@@ -26,6 +26,8 @@ def test_manager_reads_and_changes_recording_limits_after_confirmation(tmp_path,
         async with v1_api(tmp_path, pool) as call:
             code, saved = await call('llmrec_settings.get')
             assert code == 200, saved
+            assert saved['result']['proxy']['skipped'] == 0
+            assert saved['result']['proxy']['skip_reasons'] == {}
             assert saved['result']['retention_days']['value'] == 90
             assert saved['result']['max_total_mb']['value'] == 256
         (asked,) = await chat.say('恢复内置限制', ('looper_settings', {

@@ -152,14 +152,17 @@ export function LlmrecSettingsSection() {
             </Badge>
             <span className="text-xs text-muted-foreground">Port: {settings.proxy.port ?? "—"}</span>
           </div>
-          <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             {([ ["Requests", settings.proxy.requests], ["Recorded", settings.proxy.recorded],
-              ["Dropped", settings.proxy.dropped], ["Write errors", settings.proxy.write_errors] ] as const).map(([label, value]) =>
+              ["Gaps", settings.proxy.gaps], ["Dropped", settings.proxy.dropped],
+              ["Skipped", settings.proxy.skipped ?? 0], ["Write errors", settings.proxy.write_errors] ] as const).map(([label, value]) =>
               <div key={label} className="space-y-1">
                 <dt className="text-xs text-muted-foreground">{label}</dt>
                 <dd className="font-mono text-sm tabular-nums">{value}</dd>
               </div>)}
           </dl>
+          {(settings.proxy.skip_reasons?.non_model_no_body ?? 0) > 0 &&
+            <p className="text-xs text-muted-foreground">Non-model requests without a body: {settings.proxy.skip_reasons.non_model_no_body}</p>}
         </div>
       </> : !error && <p role="status" className="text-sm text-muted-foreground">Loading…</p>}
       {error && <div className="space-y-2">
