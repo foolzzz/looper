@@ -8,6 +8,7 @@ import asyncio
 import importlib
 import json
 import pkgutil
+import subprocess
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,13 @@ from typing import Any
 import pytest
 
 from looper.agents.action_levels import ActionLevel, highest
+from looper.agents.claude_code_mcp import TOOLS as CLAUDE_CODE_TOOLS
+from looper.agents.memory_model import Kind
 from looper.agents.ops import Tool, Turn
 from looper.agents.ops import levels as tool_levels
+from looper.agents.ops.memory_propose import _tool_for
+from looper.agents.ops.tasks import task_create_tool
+from tests.dsh_runner_support import require_node
 
 INSIDE, OPERATOR, ORIGIN, MACHINE, EXTERNAL, UNKNOWN = (ActionLevel.INSIDE, ActionLevel.OPERATOR, ActionLevel.ORIGIN,
                                                         ActionLevel.MACHINE, ActionLevel.EXTERNAL, ActionLevel.UNKNOWN)
@@ -80,13 +86,45 @@ def _arrays_without_items(node: Any, path: str = "$") -> Iterator[str]:
             yield from _arrays_without_items(value, f"{path}[{index}]")
 
 
-def test_model_tool_arrays_declare_items() -> None:
+def _assert_tool_arrays_declare_items(tools: Iterator[tuple[str, Mapping[str, Any]]]) -> None:
     missing = {
-        f"{tool.name} {path}"
-        for tool in _declared_tools()
-        for path in _arrays_without_items(tool.listing()["inputSchema"])
+        f"{name} {path}"
+        for name, schema in tools
+        for path in _arrays_without_items(schema)
     }
     assert not missing, "Array schemas missing items:\n" + "\n".join(sorted(missing))
+
+
+def _model_tool_schemas() -> Iterator[tuple[str, Mapping[str, Any]]]:
+    yield from ((tool["name"], tool["inputSchema"]) for tool in CLAUDE_CODE_TOOLS)
+    task_create = task_create_tool(("example-template",), ("example-workflow",))
+    memory_propose = _tool_for(tuple(kind.value for kind in Kind), from_lead=True)
+    for tool in (*_declared_tools(), task_create, memory_propose):
+        listing = tool.listing()
+        yield listing["name"], listing["inputSchema"]
+
+
+def test_model_tool_arrays_declare_items() -> None:
+    _assert_tool_arrays_declare_items(_model_tool_schemas())
+
+
+def test_dsh_bash_tool_arrays_declare_items(tmp_path: Path) -> None:
+    node = require_node()
+    registered = subprocess.run(
+        [node, "--input-type=module", "-e", """
+import { apply } from './looper/agents/runtimes/dsh_plugins/bash/index.js';
+import { registerBash } from './runners/dsh/src/exec.ts';
+
+const tools = { register: ({name, parameters}) => console.log(JSON.stringify([name, parameters])) };
+apply({tools, effect() {}}, {cwd: process.argv[1], envNames: [], defaultTimeoutS: 1, maxTimeoutS: 1});
+registerBash({builtin: ['bash'], agentCtx: {tools}});
+""", str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=10,
+    )
+    assert registered.returncode == 0, registered.stderr
+    schemas = [json.loads(line) for line in registered.stdout.splitlines()]
+    assert len(schemas) == 2
+    _assert_tool_arrays_declare_items(iter(schemas))
 
 
 def test_every_tool_of_every_agent_declares_its_level_and_the_table_is_the_rfcs() -> None:
