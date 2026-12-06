@@ -7,5 +7,5 @@
   `add`/`remove`). Backends that validate tool declarations strictly, such as
   the Gemini backend behind agy, rejected the whole request with HTTP 400
   before. A test walks every model-facing tool schema and fails on an array
-  without `items`. Tool arguments that are not strings in those arrays are now
-  refused by the schema.
+  without `items`. Accepted tool arguments do not change: the tool argument
+  check already refused non-string entries in these arrays.
