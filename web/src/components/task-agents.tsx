@@ -5,10 +5,13 @@ import { SELECT } from "@/components/registry-ui";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
+  setTaskAdvisorProfile,
   setTaskAgents,
   type EffectiveProfile,
   type SettingSource,
   type Sourced,
+  type TaskAdvisorCompatibleProfile,
+  type TaskAdvisorView,
   type TaskAgents,
   type TaskAgentsUpdate,
   type TaskLimitRole,
@@ -333,6 +336,224 @@ function LimitField({
   );
 }
 
+const ADVISOR_REASON_LABELS: Record<string, string> = {
+  runtime_lacks_no_tools: "no-tools unsupported / 不支持无工具模式",
+  gateway_translated: "gateway translated / 不支持网关翻译",
+  runtime_excludes_role: "role unsupported / 运行时不支持该角色",
+  runtime_cannot_replace_prompt: "prompt replace unsupported / 不支持替换系统提示",
+  price_blocks_cap: "missing price / 缺少完整价格",
+  provider_disabled: "provider disabled / Provider 已停用",
+  api_key_missing: "API key missing / 缺少 API Key",
+  binding_invalid: "invalid binding / 绑定配置无效",
+};
+
+const ADVISOR_CODE_LABELS: Record<string, string> = {
+  not_chosen: "Planner did not choose (not_chosen) / 规划者未选定",
+  incompatible: "Planner choice incompatible (incompatible) / 规划者所选不兼容",
+  declined: "Planner declined (declined) / 规划者已停用",
+};
+
+const ADVISOR_DEFAULT_SOURCE_LABELS: Record<string, string> = {
+  project: "project default / 项目缺省",
+  role: "role setting (Settings → Roles) / 角色设置",
+  builtin: "built-in default / 内置默认",
+};
+
+function advisorOptionLabel(item: TaskAdvisorCompatibleProfile): string {
+  const name = item.name || item.profile_id;
+  if (item.compatible || item.reasons.length === 0) return name;
+  return `${name} (incompatible: ${item.reasons.map((r) => ADVISOR_REASON_LABELS[r] ?? r).join(", ")})`;
+}
+
+function advisorSourceLabel(advisor: TaskAdvisorView): string {
+  if (advisor.legacy) {
+    const layer = advisor.source === "role" ? "role setting / 角色设置" : "built-in default / 内置默认";
+    return `${layer} · pre-upgrade task / 升级前任务`;
+  }
+  switch (advisor.state) {
+    case "pending":
+      return "Waiting for Planner initialization / 等待规划者初始化";
+    case "planner":
+      return "Planner initialized / 规划者初始化";
+    case "user":
+      return "User setting / 用户设置";
+    case "off":
+      return `Not enabled / 未启用 · ${ADVISOR_CODE_LABELS[advisor.code ?? ""] ?? advisor.code ?? "off"}`;
+    case "defaulted": {
+      const layer = ADVISOR_DEFAULT_SOURCE_LABELS[advisor.default_source ?? "builtin"] ?? advisor.default_source ?? "default";
+      const code = ADVISOR_CODE_LABELS[advisor.code ?? ""] ?? advisor.code ?? "not_chosen";
+      return `${code} · using ${layer}`;
+    }
+    default:
+      return advisor.source ?? "";
+  }
+}
+
+/** Task-layer Advisor & Advice Check configuration (shown only when the project has advisor enabled). */
+function TaskAdvisorRow({
+  taskId,
+  advisor,
+  editable,
+  onSaved,
+}: {
+  taskId: string;
+  advisor: TaskAdvisorView;
+  editable: boolean;
+  onSaved: (agents: TaskAgents) => void;
+}) {
+  const id = useId();
+  const [busyRole, setBusyRole] = useState<"advisor" | "advice_check" | null>(null);
+  const [error, setError] = useState("");
+  const [savedMsg, setSavedMsg] = useState("");
+
+  const saveAdvisor = async (role: "advisor" | "advice_check", profileId: string | null) => {
+    setBusyRole(role);
+    setError("");
+    setSavedMsg("");
+    try {
+      const res = await setTaskAdvisorProfile(taskId, { role, profile_id: profileId });
+      onSaved(res.agents);
+      setSavedMsg(role === "advisor" ? "Advisor profile updated / 顾问配置已保存。" : "Advice check profile updated / 建议核验配置已保存。");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyRole(null);
+    }
+  };
+
+  const advisorSelected = advisor.state === "user" && advisor.profile ? advisor.profile.profile_id : "";
+  const advisorProfileText = advisor.profile ? profileName(advisor.profile) : null;
+  const judge = advisor.advice_check;
+  const judgeSelected = judge.override_profile_id ?? "";
+  const judgeProfileText = judge.profile ? profileName(judge.profile) : "—";
+  const judgeSourceText =
+    judge.source === "user"
+      ? "User setting / 用户设置"
+      : judge.source === "role"
+        ? "Role setting (Settings → Roles) / 角色设置"
+        : "Built-in default / 内置默认";
+
+  return (
+    <div data-task-advisor-row="true" className="space-y-2 px-4 py-3">
+      <h4 className="text-sm font-medium">Advisor · 顾问</h4>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div className="min-w-0 space-y-1">
+          <label htmlFor={`${id}-advisor`} className={LABEL}>
+            Advisor {AGENT_PROFILE.name} · 顾问模型
+          </label>
+          <Now id={`${id}-advisor-now`}>
+            {advisorProfileText ? <><Value>{advisorProfileText}</Value> · </> : null}
+            <span>{advisorSourceLabel(advisor)}</span>
+          </Now>
+          {advisor.reason && (
+            <p className="text-xs text-muted-foreground">
+              Reason / 原因：{advisor.reason}
+            </p>
+          )}
+          {editable && (
+            <>
+              <select
+                id={`${id}-advisor`}
+                data-task-advisor-select="advisor"
+                value={advisorSelected}
+                disabled={busyRole !== null}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val) void saveAdvisor("advisor", val);
+                }}
+                aria-describedby={`${id}-advisor-now${error ? ` ${id}-error` : ""}`}
+                className={cn(SELECT, "h-11 sm:h-9")}
+              >
+                <option value="">
+                  {advisor.state === "user"
+                    ? "Select a compatible profile… / 选择兼容 Profile…"
+                    : advisor.state === "pending"
+                      ? "Waiting for Planner initialization / 等待规划者初始化"
+                      : advisor.state === "off"
+                        ? "Not enabled (pick one to enable) / 未启用（选择即按用户设置启用）"
+                        : advisorProfileText
+                          ? `Current: ${advisorProfileText}`
+                          : "Select a compatible profile…"}
+                </option>
+                {advisor.compatible_profiles.map((item) => (
+                  <option key={item.profile_id} value={item.profile_id} disabled={!item.compatible}>
+                    {advisorOptionLabel(item)}
+                  </option>
+                ))}
+              </select>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                {busyRole === "advisor" && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" aria-label="Saving" />}
+                {advisor.state === "user" && busyRole === null && (
+                  <button
+                    type="button"
+                    onClick={() => void saveAdvisor("advisor", null)}
+                    className={cn("min-h-11 text-xs sm:min-h-0", LINK)}
+                  >
+                    Clear user setting / 清除用户设置
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="min-w-0 space-y-1">
+          <label htmlFor={`${id}-judge`} className={LABEL}>
+            Advice check · 建议核验
+          </label>
+          <Now id={`${id}-judge-now`}>
+            <Value>{judgeProfileText}</Value> · {judgeSourceText}
+          </Now>
+          {editable && (
+            <>
+              <select
+                id={`${id}-judge`}
+                data-task-advisor-select="advice_check"
+                value={judgeSelected}
+                disabled={busyRole !== null}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  void saveAdvisor("advice_check", val || null);
+                }}
+                aria-describedby={`${id}-judge-now${error ? ` ${id}-error` : ""}`}
+                className={cn(SELECT, "h-11 sm:h-9")}
+              >
+                <option value="">
+                  {judgeSelected ? "Follow global default / 跟随全局默认" : `Default: ${judgeProfileText}`}
+                </option>
+                {judge.compatible_profiles.map((item) => (
+                  <option key={item.profile_id} value={item.profile_id} disabled={!item.compatible}>
+                    {advisorOptionLabel(item)}
+                  </option>
+                ))}
+              </select>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                {busyRole === "advice_check" && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" aria-label="Saving" />}
+                {judgeSelected && busyRole === null && (
+                  <button
+                    type="button"
+                    onClick={() => void saveAdvisor("advice_check", null)}
+                    className={cn("min-h-11 text-xs sm:min-h-0", LINK)}
+                  >
+                    Clear override / 恢复默认
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+      <ErrorLine id={`${id}-error`} error={error} />
+      {savedMsg && !error && (
+        <p role="status" className="flex items-start gap-1 text-xs text-success">
+          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{savedMsg}</span>
+        </p>
+      )}
+    </div>
+  );
+}
+
 /**
  * The task's agents, one row per role: the Agent Profile that runs it and, for the Worker and the Reviewer, how many
  * run at once in the task, each with where it comes from. A task that has not completed (a restart runs a failed,
@@ -387,6 +608,14 @@ export function TaskAgentsSection({
             </div>
           </div>
         ))}
+        {agents.advisor && (
+          <TaskAdvisorRow
+            taskId={taskId}
+            advisor={agents.advisor}
+            editable={editable}
+            onSaved={onSaved}
+          />
+        )}
         <p id={hintId} className="px-4 py-3 text-[11px] text-muted-foreground">
           {editable
             ? `A chosen ${AGENT_PROFILE.name} runs that role for this task only. Limits: 1–${agents.concurrency_max}; lowering one stops nothing already running.`

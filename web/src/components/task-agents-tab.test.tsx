@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { StepRunsTable, TaskAgentsSummary, TaskAgentsTab, stepRuns } from "@/components/task-agents-tab";
-import type { LlmRecord, SettingSource, TaskAgents, TaskDetail, TaskStep } from "@/lib/api";
+import type { LlmRecord, SettingSource, TaskAdvisorView, TaskAgents, TaskDetail, TaskStep } from "@/lib/api";
 
 const profile = (name: string, effort: string | null = null) => ({
   value: { profile_id: name, name, model: "m", effort, runtime: "r", provider: "p" },
@@ -169,6 +169,46 @@ describe("TaskAgentsTab", () => {
     );
     const rows = text(html).split("Roles the Planner defined")[1];
     expect(rows).toMatch(/tester.*Work.*Profile tester-profile(?!not allowed now).*fe_rd.*Work.*Profile fe_rd-profilenot allowed now/);
+  });
+
+  it("omits the advisor row when the project has advisor off, and renders all typed advisor states when on", () => {
+    const offHtml = renderToStaticMarkup(<TaskAgentsTab task={task(true)} onAgents={() => {}} />);
+    expect(offHtml).not.toContain("data-task-advisor-row");
+
+    const baseProfile = { profile_id: "p-opus", name: "claude-code/opus", model: "opus", effort: null, runtime: "Claude Code", provider: "Anthropic" };
+    const compat = [
+      { profile_id: "p-opus", name: "claude-code/opus", compatible: true, reasons: [] },
+      { profile_id: "p-bad", name: "unpriced/bad", compatible: false, reasons: ["price_blocks_cap"] },
+    ];
+    const baseAdvisor: TaskAdvisorView = {
+      state: null,
+      code: null,
+      reason: null,
+      legacy: false,
+      profile: baseProfile,
+      source: "planner",
+      default_profile: baseProfile,
+      default_source: "builtin",
+      compatible_profiles: compat,
+      advice_check: { override_profile_id: null, profile: baseProfile, source: "builtin", compatible_profiles: compat },
+    };
+
+    const cases: { label: string; patch: Partial<TaskAdvisorView>; expectText: string }[] = [
+      { label: "pending", patch: { state: "pending", profile: null, source: "pending" }, expectText: "等待规划者初始化" },
+      { label: "planner", patch: { state: "planner", source: "planner", reason: "fits cap" }, expectText: "规划者初始化" },
+      { label: "user", patch: { state: "user", source: "user" }, expectText: "用户设置" },
+      { label: "off", patch: { state: "off", profile: null, source: "off", code: "declined", reason: "none fits" }, expectText: "declined" },
+      { label: "defaulted", patch: { state: "defaulted", source: "builtin", code: "not_chosen" }, expectText: "not_chosen" },
+      { label: "legacy", patch: { state: null, legacy: true, source: "builtin" }, expectText: "升级前任务" },
+    ];
+    for (const item of cases) {
+      const withAdvisor: TaskAgents = { ...agents(true), advisor: { ...baseAdvisor, ...item.patch } };
+      const html = renderToStaticMarkup(<TaskAgentsTab task={{ ...task(true), agents: withAdvisor }} onAgents={() => {}} />);
+      expect(html).toContain("data-task-advisor-row");
+      expect(html).not.toContain("chosen for this task");
+      expect(text(html)).toContain(item.expectText);
+      expect(html).toContain("disabled");
+    }
   });
 });
 

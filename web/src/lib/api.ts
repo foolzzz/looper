@@ -1159,6 +1159,8 @@ export async function createTask(
     goal_id?: string;
     /** The Agent Profile (profile_id) of some of the task's roles, over every settings layer. */
     profile_overrides?: Partial<Record<TaskRole, string>>;
+    /** Optional user-chosen advisor Agent Profile (profile_id); only valid when the project's advisor is on. */
+    advisor_profile_id?: string;
     /** How it runs in its directory; omit for the default (`WorkspaceCheck.default_mode`). */
     workspace_mode?: WorkspaceMode;
     /** Where a worktree task's branch starts: a branch, tag or commit; omit for what the directory has checked out. */
@@ -2573,6 +2575,36 @@ export interface TaskLimitedRoleAgents extends TaskRoleAgents {
   concurrency: TaskRoleConcurrency;
 }
 
+export type TaskAdvisorState = "pending" | "planner" | "user" | "off" | "defaulted" | null;
+export type TaskAdvisorCode = "not_chosen" | "incompatible" | "declined" | null;
+
+export interface TaskAdvisorCompatibleProfile {
+  profile_id: string;
+  name: string;
+  compatible: boolean;
+  reasons: string[];
+}
+
+export interface TaskAdviceCheckView {
+  override_profile_id: string | null;
+  profile: EffectiveProfile | null;
+  source: "user" | "role" | "builtin";
+  compatible_profiles: TaskAdvisorCompatibleProfile[];
+}
+
+export interface TaskAdvisorView {
+  state: TaskAdvisorState;
+  code: TaskAdvisorCode;
+  reason: string | null;
+  legacy: boolean;
+  profile: EffectiveProfile | null;
+  source: string | null;
+  default_profile: EffectiveProfile | null;
+  default_source: "project" | "role" | "builtin" | null;
+  compatible_profiles: TaskAdvisorCompatibleProfile[];
+  advice_check: TaskAdviceCheckView;
+}
+
 /** Each task role's Agent Profile, and the Worker's and Reviewer's limits, for one task, with where each comes from. */
 export interface TaskAgents {
   /** The most the task's own limit may be (it is not capped by anything else). */
@@ -2585,6 +2617,8 @@ export interface TaskAgents {
     worker: TaskLimitedRoleAgents;
     reviewer: TaskLimitedRoleAgents;
   };
+  /** Present only when the task's project has advisor enabled. */
+  advisor?: TaskAdvisorView;
 }
 
 /** The task's own choices to change; null drops one, and the settings layers apply again. */
@@ -2607,6 +2641,17 @@ export async function setTaskAgents(
     "/api/v1/tasks/agents", { task_id: taskId, ...changes });
   if ("status" in data) throw new V1Error(202, "unavailable", data.impact);
   return { agents: data.agents, note: data.note };
+}
+
+/** Set or clear a task's advisor or advice_check Agent Profile (source is always "user"). */
+export async function setTaskAdvisorProfile(
+  taskId: string,
+  params: { profile_id: string | null; role?: "advisor" | "advice_check"; reason?: string },
+): Promise<{ agents: TaskAgents }> {
+  const data = await callV1<{ task_id: string; agents: TaskAgents; result: Record<string, unknown> }>(
+    "/api/v1/tasks/advisor_profile", { task_id: taskId, ...params });
+  if ("status" in data) throw new V1Error(202, "unavailable", data.impact);
+  return { agents: data.agents };
 }
 
 /** A consult of the advisor about one step (the advisor RFC): where it came from and for which attempt, how it

@@ -172,6 +172,20 @@ function sampleList(): ModelUsesListResult {
         ],
       }),
       makeUse({
+        id: "advisor",
+        role: "advisor",
+        group: "platform_feature",
+        requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
+        layer: "builtin",
+      }),
+      makeUse({
+        id: "advice_check",
+        role: "advice_check",
+        group: "platform_feature",
+        requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
+        layer: "builtin",
+      }),
+      makeUse({
         id: "outbound_check",
         role: "outbound_check",
         group: "review_advice",
@@ -375,9 +389,16 @@ describe("Settings → 模型使用", () => {
       expect.stringContaining("对话"),
       expect.stringContaining("任务执行"),
       expect.stringContaining("消息处理"),
-      expect.stringContaining("建议与审查"),
+      expect.stringContaining("平台功能"),
+      expect.stringContaining("对外审查"),
       expect.stringContaining("记忆"),
     ]);
+    const platformGroup = container.querySelector('section[data-model-use-group="platform_feature"]')!;
+    expect(platformGroup.textContent).toContain("advisor");
+    expect(platformGroup.textContent).toContain("advice_check");
+    expect(platformGroup.textContent).toContain("全局缺省 Agent Profile");
+    expect(platformGroup.querySelector('a[data-platform-feature-tasks-link="advisor"]')?.getAttribute("href")).toBe("#tasks");
+    expect(platformGroup.querySelector('a[data-platform-feature-tasks-link="advice_check"]')?.getAttribute("href")).toBe("#tasks");
     const conversation = container.querySelector('section[data-model-use-group="conversation"]')!;
     expect(conversation.textContent).toContain("manager");
     expect(conversation.textContent).toContain("manager.background");

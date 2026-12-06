@@ -71,7 +71,7 @@
 | D2 | 什么时候请教由规划者判断：[PLAN] 回合，以及每个 [DECISION] 回合（步骤成功后、失败后、重试用完后）都可以选 `advise`；[CHAT] 和 [GATE] 回合不能请教。代码只强制两处：第一期的 critical 检查点，第二期的升级阶梯（等 M2） | 维护者要把这个能力开放给规划者；回答用户的回合里去请教，用户就得干等。阶梯要靠类型化的失败签名触发，现在还没有 |
 | D3 | 项目开关 `advisor`，默认 `off`。关闭时模型能看到的内容和命令行逐字节不变，用测试钉住 | 新行为默认关闭（仓库规则） |
 | D4 | `difficulty` 进入第一期，只用于检查点：PLAN 步骤字段加 `task_steps.difficulty` 列；只有开关打开时 PLAN 契约才提到它 | 检查点需要知道哪一步是 critical；难度路由留到以后 |
-| D5 | 不在代码里写运行时和模型：advisor 和 advice_check 是角色，默认 Profile 是种子数据（`claude-code/fable-5-2` 用完整 ID `claude-fable-5-2`，`claude-code/sonnet-5-5` 用 `claude-sonnet-5-5`），都能在 Settings → Roles 里通过现有的分层设置修改 | 运行时和模型只能来自配置 |
+| D5 | 不在代码里写运行时和模型：advisor 和 advice_check 归属平台功能使用点，默认 Profile 种子（`claude-code/fable-5-2` 用完整 ID `claude-fable-5-2`，`claude-code/sonnet-5-5` 用 `claude-sonnet-5-5`）和 Settings → Roles 角色层仅作为全局缺省候选；打开 advisor 的新任务在任务层配置生效模型（规划者初始化，用户可在任务下覆盖且优先于规划者），升级前旧任务（`advisor_profile_state IS NULL`）保持原有解析不变；详见 `docs/architecture/agent-system.md#consults-of-the-advisor` | 运行时和模型只能来自配置；advisor 为按任务启用的平台功能 |
 | D6 | `advisor_advice` 不依赖 M1：存 `task_id`、`step_id` 和尝试编号（由现有的 `task_steps.retries` 算出），另留一个可空的 `attempt_id`，由 M1 填写并加约束 | M1 的 `step_attempts` 还没有 |
 | D7 | 第一期不设次数和总预算上限，先看效果。每步、每任务的次数上限，每任务、每天的预算上限，配置项都保留，默认为空。代码只强制两件事：每次请教 1 美元（每轮的 `--max-budget-usd` 取这次请教剩下的），以及「再请教要有新证据」（D20）。告警：全局每天的 advisor 花费超过阈值（默认 30 美元），请教率过高（第 15 节）。告警只提醒，不拦截 | 维护者决定先看实际效果再定上限 |
 | D8 | 第一期没有 explorer：代码给规划者最多 8,000 字的本地素材，只给规划者看、不外发。PR 里写明这个缺口 | explorer 需要 M4 的派生工具 |

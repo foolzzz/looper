@@ -10373,6 +10373,31 @@ first turn stay as they were (`tests/test_advisor_off.py` hashes them).
   steps, and 3 consults in a row failing across tasks. Each kind goes out at most once a local day (the day is
   stored, so a restart does not send it again), and they never stop a consult.
 
+- **Task-layer advisor & judge profiles (`advisor_profile.py`, migration `advisor_task_profile`)**:
+  `advisor` and `advice_check` are platform-feature model uses (`Group.PLATFORM_FEATURE` in `model_uses.py`).
+  - Pre-upgrade tasks and tasks in projects with `advisor` off keep `tasks.advisor_profile_state` as `NULL` and
+    resolve `advisor` through the legacy role → built-in chain (`claude-code/fable-5-2`) with no profile snapshot
+    on `agent_spawns`.
+  - New tasks in projects with `advisor` on start in `pending` unless `tasks.create` supplies `advisor_profile_id`
+    (which writes `user`). While `pending`, the Planner sees `looper_task_advisor_init` (`ActionLevel.INSIDE`):
+    calling it with `{}` returns compatible profiles (filtered by `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED`,
+    `serves_role`, `can_replace_for`, `price_blocks_cap`, non-ACP, and `project_allowed_profiles`), per-million-token
+    prices, budgets, the judge profile, and the `suggested` default (`projects.advisor_default_profile_id` → role →
+    built-in); calling it with `profile_id` and `reason` writes `planner` (or `off`/`declined` for `null`).
+    Submitting `advise` while `pending` or `off` is rejected (`advisor_profile_unset` / `advisor_off`) with no
+    `agent_spawns` row.
+  - Users can set or clear a task's `advisor` or `advice_check` profile via `POST /api/v1/tasks/advisor_profile`
+    (generated CLI `tasks advisor-profile`, Task Create modal, and Task Agents section). User writes set `user`,
+    take precedence over Planner initialization (Planner calls return `forbidden`), and are preserved across
+    `start_over` (while `planner`/`off`/`defaulted` reset to `pending`, and legacy `NULL` stays `NULL`).
+  - Operators can set a project-level default advisor profile via `advisor_project_default.get/update` (suggested
+    to the Planner and exported/imported in `looper-config/v4`, never altering legacy `NULL` tasks).
+  - Each consult snapshots the effective advisor profile on `agent_spawns.profile_id` and any task-overridden
+    `advice_check` profile on `agent_spawns.judge_profile_id`, so follow-up rounds keep the profile they started with.
+  - When the Planner saves a plan while still `pending`, `UNSET_POLICY` (`AdvisorUnsetPolicy.DEFAULTED`, a single
+    typed decision point) transitions the task to `defaulted` with typed code (`not_chosen` / `incompatible`) so
+    consults continue via the visible default chain until the maintainer chooses whether to switch to `off`.
+
 - **Two roles with no tools.** `advisor` answers; `advice_check` judges a request before it is sent. Their
   runtime needs `run` and `no_tools` (`ROLE_CAPABILITIES`). Only their role layer (Settings → Roles) chooses their
   Agent Profile and environment: the shared defaults and the project layers are for the roles with tools. With
