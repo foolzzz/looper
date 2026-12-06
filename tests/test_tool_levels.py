@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import pkgutil
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +61,27 @@ def _every_tool() -> dict[str, Tool]:
                 if isinstance(tool, Tool):
                     found.setdefault(tool.name, tool)
     return found
+
+
+def _arrays_without_items(node: Any, path: str = "$") -> Iterator[str]:
+    if isinstance(node, Mapping):
+        kind = node.get("type")
+        if (kind == "array" or isinstance(kind, list) and "array" in kind) and "items" not in node:
+            yield path
+        for key, value in node.items():
+            yield from _arrays_without_items(value, f"{path}[{json.dumps(key)}]")
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from _arrays_without_items(value, f"{path}[{index}]")
+
+
+def test_model_tool_arrays_declare_items() -> None:
+    missing = [
+        f"{name} {path}"
+        for name, tool in sorted(_every_tool().items())
+        for path in _arrays_without_items(tool.listing()["inputSchema"])
+    ]
+    assert not missing, "Array schemas missing items:\n" + "\n".join(missing)
 
 
 def test_every_tool_of_every_agent_declares_its_level_and_the_table_is_the_rfcs() -> None:

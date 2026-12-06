@@ -855,7 +855,10 @@
           },
           "roles": {
             "description": "Of manager (global only), planner, worker, reviewer; default all.",
-            "type": "array"
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [
@@ -934,7 +937,10 @@
           },
           "add": {
             "description": "allowed_profiles: profile ids or names.",
-            "type": "array"
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "gateway": {
             "additionalProperties": false,
@@ -1002,7 +1008,10 @@
           },
           "remove": {
             "description": "allowed_profiles: as add.",
-            "type": "array"
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "role": {
             "enum": [
