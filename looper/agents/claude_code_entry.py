@@ -317,17 +317,26 @@ def _retrieval_settings(args) -> tuple[dict, dict]:
     if not token:
         raise ValueError("no operator token: start Looper once (looper serve)")
     opener = build_opener(ProxyHandler({}), _NoRedirect())
-    answers = []
-    for path in ("knowledge_vault/get", "leads/settings_get"):
-        request = Request(f"{url}/api/v1/{path}", data=b"{}", method="POST",
+
+    def ask(path: str, body: bytes = b"{}", timeout: float = 2) -> dict:
+        request = Request(f"{url}/api/v1/{path}", data=body, method="POST",
                           headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
                                    "Accept": "application/json"})
-        with opener.open(request, timeout=2) as response:
+        with opener.open(request, timeout=timeout) as response:
             answer = json.load(response)
         if not isinstance(answer, dict) or answer.get("status") != "ok" or not isinstance(answer.get("result"), dict):
             raise ValueError("invalid retrieval settings response")
-        answers.append(answer["result"])
-    return answers[0], answers[1]
+        return answer["result"]
+
+    vault = ask("knowledge_vault/get")
+    if vault.get("backend") == "obs-srv" and vault.get("configured") is True:
+        # A remote backend can be down or reject the token while the setting itself holds: ask it (once).
+        # The server's probe may wait on the backend (up to its own 15 s limit), so it gets a longer wait here.
+        try:
+            vault = ask("knowledge_vault/get", b'{"probe": true}', timeout=20)
+        except (ValueError, OSError, URLError, HTTPException) as exc:
+            vault = {**vault, "probe": {"ok": False, "problem": f"the probe did not complete: {type(exc).__name__}"}}
+    return vault, ask("leads/settings_get")
 
 
 def edit_settings(change: Callable[[dict], tuple[dict, str] | None], *, yes: bool, dry_run: bool,
@@ -457,10 +466,18 @@ def status_command(args, *, out=None) -> int:
     retrieval_healthy = False
     try:
         vault, leads = _retrieval_settings(args)
+        remote = vault.get("backend") == "obs-srv"
+        probe = vault.get("probe") if isinstance(vault.get("probe"), dict) else None
         retrieval_healthy = (vault.get("configured") is True and vault.get("manager_read") is True
-                            and not vault.get("problem"))
-        vault_status = (f"readable (root {vault.get('path')})" if retrieval_healthy else
-                        f"off: {vault.get('problem') or 'manager_read is off or the vault is not configured'}")
+                            and not vault.get("problem") and (not remote or (probe or {}).get("ok") is True))
+        where = f"obs-srv at {vault.get('obs_srv_url')}" if remote else f"root {vault.get('path')}"
+        problem = (vault.get("problem") or (probe or {}).get("problem")) if remote else vault.get("problem")
+        vault_status = (f"readable ({where})" if retrieval_healthy else
+                        f"off: {problem or 'manager_read is off or the vault is not configured'}")
+        if remote:
+            state = ("not probed" if probe is None else "ok" if probe.get("ok") is True
+                     else f"failed: {probe.get('problem') or 'no answer'}")
+            print(f"  knowledge vault backend: obs-srv ({vault.get('obs_srv_url')}); probe: {state}", file=out)
         print(f"  knowledge vault for the Manager: {vault_status}", file=out)
         if type(leads.get("enabled")) is not bool:
             raise ValueError("invalid message leads settings response")

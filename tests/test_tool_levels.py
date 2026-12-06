@@ -34,6 +34,7 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
     "looper_memory_propose": INSIDE,
     "looper_task_hold": INSIDE,
     "looper_attention_ack": INSIDE, "looper_attention_undo": INSIDE,  # Looper's own acknowledgement rows
+    "looper_attention_list": INSIDE,  # a read of Looper's own summary
     "looper_session_search": INSIDE,  # reads earlier conversations stored by Looper
     "looper_reminder_list": INSIDE, "looper_reminder_create": OPERATOR, "looper_reminder_cancel": OPERATOR,
     "looper_task_pipeline": INSIDE, "looper_gates": "args",
@@ -42,7 +43,7 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
     "looper_room_roster": INSIDE, "looper_room_post": INSIDE, "looper_room_inbox": INSIDE, "looper_room_read": INSIDE,
     "looper_room_watch": INSIDE,
     "looper_agent_spawn": INSIDE, "looper_agent_wait": INSIDE, "looper_agent_cancel": INSIDE,
-    "looper_vault_search": INSIDE, "looper_vault_read": INSIDE, "looper_vault_write": MACHINE,
+    "looper_vault_search": INSIDE, "looper_vault_read": INSIDE, "looper_vault_write": "args",
 }
 
 
@@ -172,6 +173,9 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "manager_persona.update": INSIDE,  # changes Looper's stored persona; sends nothing
     "manager_sessions.list": INSIDE,  # reads the default Manager's stored sessions; sends nothing
     "manager_sessions.reset": INSIDE,  # clears one Looper session; sends nothing
+    # Change only Looper's own operator-session registry and stop a local process; send nothing.
+    **dict.fromkeys(("manager_sessions.create", "manager_sessions.rename", "manager_sessions.archive",
+                     "manager_sessions.restore"), INSIDE),
     "providers.limits": INSIDE,  # reads stored quota windows and usage
     "limit_signals_settings.get": INSIDE,  # reads Looper's collection switch
     "limit_signals_settings.update": INSIDE,  # changes only Looper's collection switch

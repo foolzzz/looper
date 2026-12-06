@@ -151,12 +151,17 @@ def test_chat_settings_reject_session_routing_without_writing(tmp_path, monkeypa
         assert chat_settings.stop_enabled() is False
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            for token in (TOKEN, CLIENT_TOKEN):
-                status, _, answer = await _send(server, "POST /api/v1/chat_settings/update", _bearer(token),
-                                                json.dumps({"stop_enabled": True, **body}))
-                assert status == 400 and answer["error"]["code"] == "invalid"
-                assert "unknown setting" in answer["error"]["message"]
-                assert settings == ({}, [])
+            status, _, answer = await _send(server, "POST /api/v1/chat_settings/update", _bearer(TOKEN),
+                                            json.dumps({"stop_enabled": True, **body}))
+            assert status == 400 and answer["error"]["code"] == "invalid"
+            assert "unknown setting" in answer["error"]["message"]
+            assert settings == ({}, [])
+            # a client is refused by the client policy (the operator's setting waits for the operator) before
+            # the body is validated
+            status, _, answer = await _send(server, "POST /api/v1/chat_settings/update", _bearer(CLIENT_TOKEN),
+                                            json.dumps({"stop_enabled": True, **body}))
+            assert status == 403 and answer["error"]["code"] == "forbidden"
+            assert settings == ({}, [])
     asyncio.run(check())
 
 

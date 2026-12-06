@@ -41,6 +41,21 @@ export interface ModelUseCompatibleProfile {
   reasons: string[];
 }
 
+export interface ModelUseFallbackStep {
+  profile_id: string;
+  name: string;
+  runtime: string;
+  provider_id: string;
+  provider: string;
+}
+
+/** The profiles a launch of this use falls back to, in order. code marks a step that changes the runtime or the provider. */
+export interface ModelUseFallback {
+  chain: ModelUseFallbackStep[];
+  cross_runtime: boolean;
+  code: "cross_runtime_fallback" | null;
+}
+
 export interface ModelUseOverrides {
   project: number;
   task: number;
@@ -62,6 +77,10 @@ export interface ModelUseItem {
   profile: ModelUseProfile | null;
   layer: ModelUseGlobalLayer | null;
   problem: string | null;
+  /** What to know about this use that does not stop it: a small `max_turns` that is also a request limit. */
+  notes: string[];
+  /** null for a use whose launch has no fallback. */
+  fallback?: ModelUseFallback | null;
   compatible_profiles: ModelUseCompatibleProfile[];
   overrides: ModelUseOverrides;
   /** Factual notices about the effective profile, e.g. a task Manager runtime without a shell sandbox. */
@@ -70,6 +89,8 @@ export interface ModelUseItem {
 
 export interface ModelUsesListResult {
   uses: ModelUseItem[];
+  /** Whether a fallback may start another runtime: allow (default) or refuse. */
+  cross_runtime_fallback?: "allow" | "refuse";
   /** False for a non-operator caller: the list stays readable, but the dashboard locks every write control on load. */
   operator: boolean;
 }

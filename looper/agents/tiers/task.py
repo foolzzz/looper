@@ -813,6 +813,9 @@ class TaskRouter:
         # Its Planner's token stops working before the task can show as stopped: a turn still running gets nothing
         # done through it from here on.
         self._end_planner_token(task_id)
+        # Only the task's own Planner stops it at its model-request limit (``PlannerAgent._stop_at_request_cap``).
+        at_request_cap = (envelope.payload.get("fail_kind") == db_tasks.FailKind.PLANNER_REQUEST_CAP.value
+                          and envelope.source == planner_address(task_id))
         # A stop is the user's explicit end state: a failing cleanup step is logged and must not keep ``stopped`` unwritten
         # (the bus has already marked the message delivered, so nothing retries it).
         await self._stop_step("clear_failure_holds", task_id, self._clear_failure_holds(task_id))
@@ -820,7 +823,8 @@ class TaskRouter:
         from .. import cost_guard
         await self._stop_step("release_queued", task_id, cost_guard.release_queued(task_id))
         await attempts.close_attempts(task_id, failure_kind=attempts.FailureKind.STOPPED)
-        await attempts.record_outcome(task_id, attempts.TaskOutcome.STOPPED, attempts.StopCause.USER_STOP)
+        await attempts.record_outcome(task_id, attempts.TaskOutcome.STOPPED, attempts.StopCause.PLANNER_END
+                                      if at_request_cap else attempts.StopCause.USER_STOP)
         if not task:
             try:
                 await db_tasks.update_task_status(task_id, "stopped", result_summary=await self._stop_note(task_id, envelope.payload.get("stop_note")))
@@ -842,7 +846,9 @@ class TaskRouter:
             )))
 
         try:
-            await db_tasks.update_task_status(task_id, "stopped", result_summary=await self._stop_note(task_id, envelope.payload.get("stop_note")))
+            await db_tasks.update_task_status(
+                task_id, "stopped", result_summary=await self._stop_note(task_id, envelope.payload.get("stop_note")),
+                fail_kind=db_tasks.FailKind.PLANNER_REQUEST_CAP if at_request_cap else None)
         except Exception:
             logger.exception("failed to persist stop for task %s", task_id)
 
@@ -934,7 +940,7 @@ class TaskRouter:
                 return None
             if isinstance(claimed, RestartRefusal):
                 return claimed
-            task, ended = claimed
+            task, ended, fail_kind = claimed
             self._tasks[task_id] = task
             task_containers.on_task_restarted(task_id)  # queued for the container steward; never waits for Docker
 
@@ -951,14 +957,18 @@ class TaskRouter:
                     "work_dir": task.work_dir,
                     "project_id": task.project_id,
                     **({"restart": mode.value, "ended": ended} if carry_on else {}),
+                    # Planning stopped at the Planner's model-request limit: the Planner continues it.
+                    **({"fail_kind": fail_kind} if carry_on and fail_kind == db_tasks.FailKind.PLANNER_REQUEST_CAP.value
+                       else {}),
                 },
                 correlation_id=task.correlation_id,
             )
             await self._start(task, restart_envelope)
             return None
 
-    async def _claim_restart(self, task_id: str, mode: RestartMode) -> tuple[Task, str] | RestartRefusal:
-        """Re-read, clean up and claim ``task_id`` under its row lock. The ended status is the one that was claimed."""
+    async def _claim_restart(self, task_id: str, mode: RestartMode) -> tuple[Task, str, str | None] | RestartRefusal:
+        """Re-read, clean up and claim ``task_id`` under its row lock. The ended status and its ``fail_kind`` are the
+        ones that were claimed."""
         start_over = mode is RestartMode.START_OVER
         try:
             async with _task_transaction() as conn:
@@ -984,11 +994,12 @@ class TaskRouter:
                     raise _RestartClaimLost()
                 task = Task.from_row(task_id, row)
                 ended = str(row["status"])
+                fail_kind = row.get("fail_kind")
         except _RestartClaimLost:
             logger.info("task %s changed before its restart claimed it", task_id)
             return RestartRefusal.LOST
         await db_tasks._task_ended(task_id)
-        return task, ended
+        return task, ended, fail_kind
 
     async def _teardown_task(self, task_id: str) -> None:
         planner = self._planners.get(task_id)

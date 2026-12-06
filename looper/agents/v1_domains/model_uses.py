@@ -11,6 +11,7 @@ from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _STR, _array, _object
 from ..acp_guards import refuse_client_selection
 from ..model_use_settings import APPLIED, NEEDS_ACKNOWLEDGEMENT, clear_use, operator_only, set_use
 from ..task_manager_runtime import NO_SANDBOX_NOTICE_REASON
+from ..fallback_policy import CROSS_RUNTIME
 from ..model_uses import REGISTRY, Follows, Group, Incompatibility, Requirement, SideEffect, list_uses
 from .global_settings import PROVIDER_NOTICES
 from .registry import ENGINE_OPTIONS_VIEW
@@ -69,6 +70,17 @@ _COMPATIBLE = _object({
 }, closed=True)
 _OVERRIDES = _object({name: _INT for name in ("project", "task", "schedule", "manager", "conversation")},
                      closed=True)
+_FALLBACK_STEP = _object({"profile_id": _STR, "name": _STR, "runtime": _STR, "provider_id": _STR, "provider": _STR},
+                        closed=True)
+_FALLBACK = {**_object({
+    "chain": _array(_FALLBACK_STEP),
+    "cross_runtime": _BOOL,
+    "code": {"type": ["string", "null"], "enum": [None, CROSS_RUNTIME]},
+}, closed=True), "type": ["object", "null"],
+    "description": (
+        "The profiles a launch of this use falls back to, in order, each with its runtime type and provider; null "
+        "for a use whose launch has no fallback. code is cross_runtime_fallback when a step changes the runtime or the provider. "
+        "Whether such a launch is allowed is the top-level cross_runtime_fallback mode.")}
 _USE = _object({
     "id": _STR,
     "role": {"type": "string", "enum": sorted({use.role.value for use in REGISTRY})},
@@ -82,11 +94,13 @@ _USE = _object({
     "profile": _PROFILE_OR_NULL,
     "layer": _GLOBAL_LAYER,
     "problem": _PROBLEM,
+    "notes": _array(_STR),
+    "fallback": _FALLBACK,
     "compatible_profiles": _array(_COMPATIBLE),
     "overrides": _OVERRIDES,
     "warnings": _array(_SETTING_WARNING),
 }, ["id", "role", "group", "purpose", "layers", "requires", "follows", "side_effects", "no_default", "profile",
-    "layer", "problem", "compatible_profiles", "overrides"], closed=True)
+    "layer", "problem", "fallback", "compatible_profiles", "overrides"], closed=True)
 
 _SET_SUMMARY = "Set the global Agent Profile of one model use, refusing a profile that cannot run it."
 _SET_DESCRIPTION = (
@@ -124,7 +138,9 @@ OPERATIONS = (
     Operation(
         "model_uses.list", "POST", "/api/v1/model_uses/list", _SUMMARY, _DESCRIPTION,
         _object({}, closed=True),
-        _object({"uses": _array(_USE), "operator": _BOOL}, ["uses", "operator"], closed=True),
+        _object({"uses": _array(_USE), "operator": _BOOL,
+                 "cross_runtime_fallback": {"type": "string", "enum": ["allow", "refuse"]}},
+                ["uses", "operator", "cross_runtime_fallback"], closed=True),
         risk="read", level=ActionLevel.INSIDE,
     ),
     Operation(
@@ -163,6 +179,7 @@ async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "model_uses.set":
         await refuse_client_selection(principal, operation.operation_id, profile_id=arguments["profile_id"])
         return await set_use(arguments["use_id"], arguments["profile_id"], principal=principal.key,
+                             operator=principal.kind == "operator",
                              acknowledge=arguments.get("acknowledge_invalidation", False))
-    return await clear_use(arguments["use_id"], principal=principal.key,
+    return await clear_use(arguments["use_id"], principal=principal.key, operator=principal.kind == "operator",
                            acknowledge=arguments.get("acknowledge_invalidation", False))

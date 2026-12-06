@@ -81,6 +81,13 @@ class IdentityUnavailable(Exception):
     """The identity store failed: retain the message instead of choosing main."""
 
 
+REGISTRY_READ_ATTEMPTS = 3  # reads of the operator session registry for a claimed completion, RETRY_SECONDS apart
+
+
+class OperatorRegistryUnavailable(Exception):
+    """The operator session registry could not be read after the allowed attempts."""
+
+
 class CompletionState(StrEnum):
     QUEUED = "queued"
     STARTED = "started"
@@ -270,10 +277,12 @@ class SessionRouter:
         client_id, _name = _message_client(envelope)
         return None if client_id is None else self.session(session_routing.client_key(client_id))
 
-    async def _operator_row(self, origin: dict[str, Any]) -> dict[str, Any] | None:
+    async def _operator_row(self, origin: dict[str, Any], *, attempts: int | None = None) -> dict[str, Any] | None:
         """The registry row of the operator session a web chat is bound to; None when the chat is not one (another
         Manager, another channel, or not an ``op-`` thread: no registry read) or has no row. A read error is retried
-        until it succeeds: a message is never sent to main because the registry could not be read."""
+        until it succeeds: a message is never sent to main because the registry could not be read. With ``attempts``
+        (the completion path, which holds claimed events) it gives up after that many reads with
+        ``OperatorRegistryUnavailable``; the caller falls back to the recorded notice, never to main."""
         from ...db import operator_sessions
         from ..managers_api import DEFAULT_MANAGER_ID
         from .. import completion_events
@@ -282,10 +291,14 @@ class SessionRouter:
         if self._agent.agent_id != DEFAULT_MANAGER_ID or origin["channel"] != session_routing.OPERATOR_CHANNEL \
                 or not isinstance(chat, str) or session_routing.OPERATOR_THREAD.fullmatch(chat) is None:
             return None
+        tried = 0
         while True:
             try:
                 return await operator_sessions.get(self._agent.agent_id, chat)
-            except Exception:
+            except Exception as exc:
+                tried += 1
+                if attempts is not None and tried >= attempts:
+                    raise OperatorRegistryUnavailable(str(exc)) from exc
                 logger.warning("%s: cannot read the operator session registry; trying again", self._agent._log,
                                exc_info=True)
                 await asyncio.sleep(completion_events.RETRY_SECONDS)
@@ -307,11 +320,11 @@ class SessionRouter:
             return RouteOutcome.ANSWERED
         return self.session(session_routing.operator_key(row["thread_id"]))
 
-    async def completion_route(self, origin: dict[str, Any]) -> CompletionRoute:
+    async def completion_route(self, origin: dict[str, Any], *, attempts: int | None = None) -> CompletionRoute:
         """Where the completion of a task started in ``origin`` is told: the operator session its dashboard thread is
         bound to; main with ``SESSION_ARCHIVED`` when that session was archived; else ``completion_key``'s answer.
         The registry is read again every time."""
-        row = await self._operator_row(origin)
+        row = await self._operator_row(origin, attempts=attempts)
         if row is not None:
             if row["state"] == "archived":
                 return CompletionRoute(session_routing.MAIN_KEY, CompletionFallback.SESSION_ARCHIVED)
@@ -324,9 +337,9 @@ class SessionRouter:
         from .manager import _completion_origin
 
         origin = _completion_origin(row, self._agent.agent_address, batch)
-        if await self._operator_row(origin) is None:
+        if await self._operator_row(origin, attempts=REGISTRY_READ_ATTEMPTS) is None:
             return None
-        return await self.completion_route(origin)
+        return await self.completion_route(origin, attempts=REGISTRY_READ_ATTEMPTS)
 
     def dispatch(self, session: ManagerSession, envelope: MessageEnvelope) -> None:
         """Queue ``envelope`` for ``session``'s worker, started on first use."""
@@ -347,7 +360,7 @@ class SessionRouter:
                                wake.payload["check_id"], exc, exc_info=True)
                 continue
             if self._agent._bus is not None:
-                self._agent._bus.settle_handled(wake)
+                await self._agent._bus.settle_handled(wake)
 
     def _enqueue(self, session: ManagerSession, item: MessageEnvelope | _Completion) -> None:
         queue = self._queues.setdefault(session.key, _Queues())
@@ -602,7 +615,7 @@ class SessionRouter:
                     return True  # held unsettled; restart recovers the claimed batch
                 outcome = await self._scope_error(item, exc)
                 if outcome is RouteOutcome.ANSWERED and self._agent._bus is not None:
-                    self._agent._bus.settle_handled(item)
+                    await self._agent._bus.settle_handled(item)
                 return True
         remaining = item.deadline.when() - asyncio.get_running_loop().time() if isinstance(item, _Completion) \
             and item.deadline else None
@@ -735,7 +748,7 @@ class SessionRouter:
             logger.exception("could not expire completion batch %s; restart will recover it", item.batch)
             return
         if self._agent._running and self._agent._bus is not None:
-            self._agent._bus.settle_handled(item.envelope)
+            await self._agent._bus.settle_handled(item.envelope)
             self._completion_ids.discard(item.envelope.message_id)
 
     def holds_completion(self, envelope: MessageEnvelope) -> bool:
@@ -765,6 +778,33 @@ class SessionRouter:
 
     # --- The workers ---
 
+    async def _archived_while_queued(self, item: MessageEnvelope | _Completion) -> bool:
+        """Whether an item queued for an operator session was overtaken by its archiving, and so was dealt with here:
+        a user message gets the archived reply, a completion goes to main with the archived-origin note. The
+        registry row is read again for every item; a completion whose read keeps failing is left to its own
+        bounded path (``operator_completion``), which never routes to main either."""
+        from .manager import _completion_origin, _message_origin
+
+        agent = self._agent
+        try:
+            if isinstance(item, _Completion):
+                origin = _completion_origin(item.rows[0], agent.agent_address, item.batch)
+                row = await self._operator_row(origin, attempts=REGISTRY_READ_ATTEMPTS)
+            else:
+                row = await self._operator_row(_message_origin(item))
+        except OperatorRegistryUnavailable:
+            return False
+        if row is None or row["state"] != "archived":
+            return False
+        if isinstance(item, _Completion):
+            item.note = ARCHIVED_ORIGIN_NOTE
+            return await self._redispatch(item)
+        await agent._send_reply(item, OPERATOR_ARCHIVED_REPLY, error="session_archived")
+        if agent._bus is not None:
+            agent._bus.settle_handled(item)
+        self._principals.pop(item.message_id, None)
+        return True
+
     async def _work(self, session: ManagerSession) -> None:
         agent = self._agent
         agent._current.set(session)  # this task's turn code reads and writes this session
@@ -777,9 +817,15 @@ class SessionRouter:
                 if session.retired is not None:
                     await self._end_retired(session, first=item)
                     break
+                if isinstance(item, _Completion) and item.state is not CompletionState.QUEUED:
+                    continue
+                if session.route.kind is SessionKind.OPERATOR and await self._archived_while_queued(item):
+                    continue  # archived after it was queued: no process starts for it
+                # The registry read above awaits: the deadline may have expired the batch meanwhile. Check again,
+                # with no await between this check and the transition (see _expire_completion).
+                if isinstance(item, _Completion) and item.state is not CompletionState.QUEUED:
+                    continue
                 if isinstance(item, _Completion):
-                    if item.state is not CompletionState.QUEUED:
-                        continue
                     item.state = CompletionState.STARTED
                     self._cancel_deadline(item)
                 envelope = item.envelope if isinstance(item, _Completion) else item
@@ -823,7 +869,7 @@ class SessionRouter:
                         if isinstance(target, ManagerSession):
                             self._enqueue(target, envelope)
                         elif target is RouteOutcome.ANSWERED and agent._bus is not None:
-                            agent._bus.settle_handled(envelope)
+                            await agent._bus.settle_handled(envelope)
                         if session.retired is not None and self.idle(session):
                             await self._end_retired(session)
                             break
@@ -845,7 +891,7 @@ class SessionRouter:
                     break  # left unsettled: a restart replays it
                 if isinstance(item, _Completion) or not self.holds_completion(envelope):
                     if agent._bus is not None:
-                        agent._bus.settle_handled(envelope)
+                        await agent._bus.settle_handled(envelope)
                     self._completion_ids.discard(envelope.message_id)
                 self._principals.pop(envelope.message_id, None)
                 await self._turn_ended(session)

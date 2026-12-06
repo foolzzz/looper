@@ -44,6 +44,7 @@ function makeUse(overrides: Partial<ModelUseItem> & Pick<ModelUseItem, "id" | "r
     },
     layer: "builtin",
     problem: null,
+    notes: [],
     compatible_profiles: [
       { profile_id: "builtin-claude-code-opus", name: "claude-code/opus", compatible: true, reasons: [] },
     ],
@@ -354,6 +355,18 @@ describe("Settings → 模型使用", () => {
     }
   });
 
+  it("shows a use's notes (a small max_turns that is also a request limit) and nothing for a use without", async () => {
+    const note = "max_turns is 30 for the planner role: on DSH it limits the model requests of one turn to 30.";
+    vi.mocked(fetchModelUses).mockResolvedValue({ operator: true, uses: [
+      makeUse({ id: "planner", role: "planner", group: "task_execution", notes: [note] }),
+      makeUse({ id: "worker", role: "worker", group: "task_execution" }),
+    ] });
+    const container = await renderComponent(<ModelUsesSection />);
+    const notes = container.querySelectorAll("[data-use-notes]");
+    expect(notes).toHaveLength(1);
+    expect(notes[0].textContent).toContain(note);
+  });
+
   it("groups all use points by group in stable order", async () => {
     vi.mocked(fetchModelUses).mockResolvedValue(sampleList());
     const container = await renderComponent(<ModelUsesSection />);
@@ -426,6 +439,53 @@ describe("Settings → 模型使用", () => {
 
     const explorer = container.querySelector('[data-model-use-id="explorer"]')!;
     expect(explorer.textContent).toContain("引擎选项无法读取");
+  });
+
+  it("shows the fallback chain with its runtimes and flags a chain that crosses runtimes", async () => {
+    const data = sampleList();
+    data.uses.push(makeUse({
+      id: "reviewer",
+      role: "reviewer",
+      group: "task_execution",
+      layer: "role",
+      fallback: {
+        chain: [{ profile_id: "prof-claude", name: "claude-code/opus", runtime: "claude-code", provider_id: "prov-sub", provider: "Claude subscription" }],
+        cross_runtime: true,
+        code: "cross_runtime_fallback",
+      },
+    }));
+    vi.mocked(fetchModelUses).mockResolvedValue(data);
+    const container = await renderComponent(<ModelUsesSection />);
+
+    const reviewer = container.querySelector('[data-model-use-id="reviewer"]')!;
+    expect(reviewer.textContent).toContain("失败时回落");
+    expect(reviewer.textContent).toContain("claude-code/opus（claude-code · Claude subscription）");
+    expect(reviewer.textContent).toContain("cross_runtime_fallback");
+    expect(reviewer.textContent).toContain("开关：allow");
+    expect(reviewer.textContent).not.toContain("将被拒绝");
+    // A use with no fallback shows no chain.
+    const planner = container.querySelector('[data-model-use-id="planner"]')!;
+    expect(planner.querySelector('[data-fallback-chain="planner"]')).toBeNull();
+  });
+
+  it("shows the switch and says a crossing chain will be refused when the switch is refuse", async () => {
+    const data = { ...sampleList(), cross_runtime_fallback: "refuse" as const };
+    data.uses.push(makeUse({
+      id: "reviewer",
+      role: "reviewer",
+      group: "task_execution",
+      layer: "role",
+      fallback: {
+        chain: [{ profile_id: "prof-b", name: "dsh/b", runtime: "dsh", provider_id: "prov-b", provider: "Other account" }],
+        cross_runtime: true,
+        code: "cross_runtime_fallback",
+      },
+    }));
+    vi.mocked(fetchModelUses).mockResolvedValue(data);
+    const container = await renderComponent(<ModelUsesSection />);
+    const reviewer = container.querySelector('[data-model-use-id="reviewer"]')!;
+    expect(reviewer.textContent).toContain("开关：refuse");
+    expect(reviewer.textContent).toContain("将被拒绝");
   });
 
   it("shows incompatible row problem inline and expands incompatible profiles with typed reason labels", async () => {

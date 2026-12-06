@@ -227,13 +227,22 @@ def test_runner_turn_and_direct_handoff_bind_fresh_tools_and_budget(agent_db, mo
         manager, bus, _ = _manager(tmp_path, session)
         probe = AsyncMock(side_effect=AssertionError("runner must not probe MCP"))
         monkeypatch.setattr(_with_ops(manager), "tools_problem", probe)
+        rows = {"manager": {"max_turns": 12}, "planner": {"max_turns": 9999}}
+
+        async def get_config(role):
+            return rows[role]
+
+        monkeypatch.setattr("looper.db.role_configs.get_config", get_config)
         await manager._handle(_web("Answer once"))
         assert isinstance(session.tools, ManagerTurnTools)
         first, launch = session.budget, manager._process.launch
+        assert first["max_requests"] == 12  # the Manager's own max_turns, not the Planner's
+        rows["manager"] = {"max_turns": 0}  # not set: the default, no longer 30
         monkeypatch.setattr(manager, "_load_agent_settings", AsyncMock(return_value=AgentSettings(max_budget_usd=2)))
         assert await first["limits"]() == {"run_cap": 2, "task_cap": None, "task_spent": 0}
         await manager._handoff(module.session_switch.session_lost("runner unavailable"), manager._process, TurnCancel())
         assert session.budget is not first and session.budget["price"] is launch.price
+        assert session.budget["max_requests"] == 10_000  # read again at the handoff turn: the Manager's role, now unset
         assert session.budget["provider_id"] == launch.profile.provider.id and session.budget["model"] == launch.model
         assert isinstance(session.tools, module._HandoffTools) and await session.tools.specs() == []
         assert await session.budget["limits"]() == await first["limits"]()
@@ -1032,3 +1041,4 @@ def test_a_stop_is_served_while_a_burst_of_deltas_is_shown(agent_db: Any) -> Non
             await bus.shutdown()
 
     asyncio.run(run())
+

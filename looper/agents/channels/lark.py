@@ -42,7 +42,7 @@ from ..ops.leads import for_group
 from .. import chat_settings
 from ..supervisor import RECANCEL_SEC, cancel_and_wait
 from .allowlist import SenderAllowlist
-from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt
+from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
@@ -76,6 +76,8 @@ _TOO_LARGE_REPLY = "这条消息太大，没有处理"
 _THREAD_MESSAGES_KEPT = 1_000
 _DOWNLOAD_MESSAGE_SECONDS = 60.0
 _CATCHUP_MAX_AGE = 15 * 60
+# How long reading the operator id may hold up the end of a catch-up pass; the records stay for a later pass.
+_UNHANDLED_NOTICE_SECONDS = 10.0
 _CATCHUP_RETRY_DELAYS = (30, 60, 120, 300, 600)
 _CATCHUP_MAX_ATTEMPTS = 10
 _CATCHUP_OVERLAP = 10
@@ -90,6 +92,24 @@ _BOT_SLOW_POLL_SECONDS = 5 * 60
 _BOT_POLL_LOG_SECONDS = 60 * 60
 _BOT_TURNS_PER_HOUR = 10
 _BOT_WINDOW_SECONDS = 60 * 60
+
+
+_UNHANDLED_REASONS = {"too_old": "消息早于补收范围", "boundary_expired": "停机太久，补收起点已过期",
+                      "failure": "读取聊天记录失败"}
+
+
+def unhandled_notice(records: list[dict[str, Any]]) -> str:
+    """The operator's one message about a catch-up pass: which chats (by name), how many messages, when."""
+    def when(at: float) -> str:
+        return datetime.fromtimestamp(at, timezone.utc).astimezone().strftime("%m-%d %H:%M")
+
+    lines = ["飞书补收有消息没能处理，仍需要的请转发给我："]
+    for record in sorted(records, key=lambda item: (item["oldest"], item["record_id"])):
+        name = record["chat_name"] or ("某个聊天" if record["chat_id"] else "未能确定的聊天")
+        count = f"{record['message_count']} 条" if record["message_count"] is not None else "条数未知"
+        span = when(record["oldest"]) if record["oldest"] == record["newest"] else f"{when(record['oldest'])} – {when(record['newest'])}"
+        lines.append(f"- {name}：{count}，{span}（{_UNHANDLED_REASONS.get(record['reason'], record['reason'])}）")
+    return "\n".join(lines)
 
 
 def _history_messages(messages: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -883,8 +903,12 @@ class LarkChannelAdapter(ChannelAdapter):
             windows = [window for window in self._catchup_status["windows"]
                        if window["state"] != "dropped"
                        or window["recorded_at"] >= time() - DELIVERY_WINDOW.total_seconds()]
+            unhandled = [record for record in self._catchup_status.get("unhandled", [])
+                         if record["recorded_at"] >= time() - DELIVERY_WINDOW.total_seconds()]
             info["catchup"] = {"pending": self._catchup_status["pending"],
-                               "dropped": sum(w["state"] == "dropped" for w in windows), "windows": windows}
+                               "dropped": sum(w["state"] == "dropped" for w in windows)
+                                          + sum(not record["window_keys"] for record in unhandled),
+                               "windows": windows, **({"unhandled": unhandled} if unhandled else {})}
         if self._transport.kind is LarkTransportKind.CLI:
             info["lark_cli_available"] = self._transport.available()
         else:
@@ -913,7 +937,8 @@ class LarkChannelAdapter(ChannelAdapter):
         raise _HistoryFailure(CatchupDropReason.PAGE_CAP)
 
     async def _catchup_messages(self, page: dict[str, Any], chat_id: str, *, start: float, end: float,
-                                stats: dict[str, int], bots_only: bool = False) -> None:
+                                stats: dict[str, int], bots_only: bool = False,
+                                unhandled: dict[str, dict[str, float]] | None = None) -> None:
         for message in _history_messages(page["messages"][:50]):
             stats["messages_found"] += 1
             try:
@@ -925,6 +950,7 @@ class LarkChannelAdapter(ChannelAdapter):
                     await self._inbox.remember_bot(chat_id, created.at)
                 if created.before(start) or (bots_only and created.before(time() - _CATCHUP_MAX_AGE)):
                     stats["too_old"] += 1
+                    await self._note_unhandled(unhandled, message, chat_id, page["chat_type"], created.at)
                     continue
                 if message.get("deleted") or created.at > end:
                     continue
@@ -941,12 +967,27 @@ class LarkChannelAdapter(ChannelAdapter):
                     stats["handled"] += 1
                 elif outcome == "too_old":
                     stats["too_old"] += 1
+                    if unhandled is not None and event.get("message_id"):
+                        unhandled.setdefault(chat_id, {})[event["message_id"]] = created.at
             except Exception:
                 stats["failures"] += 1
                 logger.warning("%s: catch-up message failed", self.channel_id, exc_info=True)
 
+    async def _note_unhandled(self, unhandled: dict[str, dict[str, float]] | None, message: dict[str, Any],
+                              chat_id: str, chat_type: str, at: float) -> None:
+        """Count a message the pass skipped as too old, if it was meant for the bot and nothing handled it before."""
+        if unhandled is None or self._inbox is None or message.get("deleted") or not message.get("message_id"):
+            return
+        event = history_event(message, chat_id, chat_type)
+        if (event["sender_type"] in {"app", "bot"} or self._own_message(event)
+                or (chat_type == "group" and not self._bot_mentions(event))
+                or await self._inbox.processed(message["message_id"])):
+            return
+        unhandled.setdefault(chat_id, {})[message["message_id"]] = at
+
     async def _catchup_threads(self, chat_id: str, *, start: float, end: float, stats: dict[str, int],
-                               seen: set[str] | None = None, bots_only: bool = False) -> None:
+                               seen: set[str] | None = None, bots_only: bool = False,
+                               unhandled: dict[str, dict[str, float]] | None = None) -> None:
         if not hasattr(self._transport, "list_thread_messages"):
             return
         assert self._inbox is not None
@@ -992,7 +1033,7 @@ class LarkChannelAdapter(ChannelAdapter):
         async def scan(thread_id: str) -> None:
             async with slots:
                 await self._catchup_thread(thread_id, chat_id, start=start, end=end, stats=stats,
-                                           seen=seen, bots_only=bots_only)
+                                           seen=seen, bots_only=bots_only, unhandled=unhandled)
 
         # TaskGroup joins cancelled listings before the inbox/transport can close.
         async with asyncio.TaskGroup() as group:
@@ -1001,7 +1042,8 @@ class LarkChannelAdapter(ChannelAdapter):
 
     async def _catchup_thread(self, thread_id: str, chat_id: str, *, start: float, end: float,
                               stats: dict[str, int], seen: set[str] | None = None,
-                              bots_only: bool = False) -> None:
+                              bots_only: bool = False,
+                              unhandled: dict[str, dict[str, float]] | None = None) -> None:
         if not hasattr(self._transport, "list_thread_messages") or (seen is not None and thread_id in seen):
             return
         if seen is not None:
@@ -1034,7 +1076,7 @@ class LarkChannelAdapter(ChannelAdapter):
             await self._catchup_messages(
                 {**page, "messages": [{**message, "thread_id": thread_id}
                                       for message in reversed(page["messages"])]}, chat_id,
-                start=start, end=end, stats=stats, bots_only=bots_only)
+                start=start, end=end, stats=stats, bots_only=bots_only, unhandled=unhandled)
 
         if not bots_only:
             await self._inbox.settle_thread(thread_id, _CATCHUP_MAX_ATTEMPTS,
@@ -1060,7 +1102,9 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _catch_up(self, boundary: float | None) -> None:
         stats = dict(chats_scanned=0, messages_found=0, handled=0, duplicates=0, too_old=0, failures=0,
                      threads_scanned=0, thread_failures=0, thread_roots_capped=0)
+        pass_started = await self._inbox.begin_pass() if self._inbox is not None else time()
         expired = boundary is not None and time() - boundary > _CATCHUP_MAX_AGE
+        unhandled: dict[str, dict[str, float]] = {}
         discovering = False
         waiting_for_consumer = False
         try:
@@ -1112,8 +1156,10 @@ class LarkChannelAdapter(ChannelAdapter):
                     async for page in self._history_pages(
                         self._transport.list_messages, chat_id, start=start, end=end,  # type: ignore[attr-defined]
                     ):
-                        await self._catchup_messages(page, chat_id, start=start, end=end, stats=stats)
-                    await self._catchup_threads(chat_id, start=start, end=end, stats=stats, seen=seen_threads)
+                        await self._catchup_messages(page, chat_id, start=start, end=end, stats=stats,
+                                                     unhandled=unhandled)
+                    await self._catchup_threads(chat_id, start=start, end=end, stats=stats, seen=seen_threads,
+                                                unhandled=unhandled)
                     if failures == stats["failures"]:
                         await self._inbox.complete(chat_id)
                         continue
@@ -1123,7 +1169,8 @@ class LarkChannelAdapter(ChannelAdapter):
                     logger.warning("%s: catch-up chat failed chat=%s", self.channel_id, chat_id, exc_info=True)
                 await self._inbox.fail_catchup(chat_id, _CATCHUP_MAX_ATTEMPTS, terminal)
             for thread_id, chat_id, start, end in thread_debts:
-                await self._catchup_thread(thread_id, chat_id, start=start, end=end, stats=stats, seen=seen_threads)
+                await self._catchup_thread(thread_id, chat_id, start=start, end=end, stats=stats, seen=seen_threads,
+                                           unhandled=unhandled)
         except Exception as exc:
             stats["failures"] += 1
             logger.warning("%s: catch-up discovery failed", self.channel_id, exc_info=True)
@@ -1135,10 +1182,54 @@ class LarkChannelAdapter(ChannelAdapter):
                         await self._inbox.fail_catchup(chat_id, _CATCHUP_MAX_ATTEMPTS)
         finally:
             if self._inbox is not None:
+                await self._report_unhandled(pass_started, unhandled, expired)
                 self._catchup_status = await self._inbox.catchup_status()
             logger.info("lark_catchup channel=%s boundary=%s boundary_expired=%s %s pending=%s dropped=%s",
                         self.channel_id, boundary, expired, " ".join(f"{key}={value}" for key, value in stats.items()),
                         self._catchup_status["pending"], self._catchup_status["dropped"])
+
+    async def _report_unhandled(self, pass_started: float, unhandled: dict[str, dict[str, float]],
+                                expired: bool) -> None:
+        """Record what this pass did not handle and tell the operator once; never raises into the pass."""
+        assert self._inbox is not None
+        try:
+            from ...db.chat_bindings import chat_names
+
+            names: dict[str, str] = {}
+            try:
+                names = await chat_names(self.channel_id, list(unhandled) + [
+                    window["chat_id"] for window in (await self._inbox.catchup_status())["windows"]
+                    if window["state"] == "dropped" and window["chat_id"]])
+            except Exception:
+                logger.warning("%s: could not read chat names for the catch-up record", self.channel_id, exc_info=True)
+            await self._inbox.record_unhandled(_uuid.uuid4().hex[:12], pass_started, unhandled, names, expired=expired)
+            await self._notify_unhandled()
+        except Exception:
+            logger.warning("%s: could not record or report unhandled catch-up messages", self.channel_id,
+                           exc_info=True)
+
+    async def _notify_unhandled(self) -> None:
+        """One direct message to the operator for the records no notice covers; never to a chat."""
+        from ..operator_identity import operator_sender_id
+
+        assert self._inbox is not None
+        if not await self._inbox.has_unnoticed():
+            return  # Nothing to tell: a pass with no loss must not wait on the database for the operator id.
+        async with asyncio.timeout(_UNHANDLED_NOTICE_SECONDS):
+            operator = await operator_sender_id(self.channel_id)
+        if not operator or not operator.startswith("ou_"):
+            return  # The records stay on the dashboard; a later pass tells the operator once one is set.
+        records = await self._inbox.claim_notice()
+        if not records:
+            return
+        text = unhandled_notice(records)
+        try:
+            async with asyncio.timeout(20):
+                receipt = await self.notify(operator, text)
+            if not receipt.success:
+                logger.warning("%s: catch-up notice not delivered: %s", self.channel_id, receipt.error)
+        except Exception:
+            logger.warning("%s: catch-up notice failed", self.channel_id, exc_info=True)
 
     async def _bound_chats(self) -> list[str]:
         from ...db.chat_bindings import list_bindings
@@ -1782,12 +1873,17 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _outbound_loop(self) -> None:
         assert self._bus is not None
         try:
-            async for envelope in self._bus.subscribe(self.channel_id):
+            # settle=False: a message is marked delivered only after its send finished, not when the loop is
+            # cancelled mid-body, so a stop never replays (and sends a second time) what lark-cli already sent.
+            async for envelope in self._bus.subscribe(self.channel_id, settle=False):
                 if not self._running:
                     break
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
                 receipt = await self.deliver(envelope)
                 self.record_envelope_delivery(envelope, receipt)
+                # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
+                # landing in them must not leave the sent message undelivered, or a restart would send it again.
+                settle_sent(self._bus, envelope)
                 if envelope.metadata.get("proactive"):
                     route = envelope.metadata.get("reply_route")
                     route = route if isinstance(route, dict) else {}

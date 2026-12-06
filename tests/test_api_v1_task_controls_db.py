@@ -10,6 +10,7 @@ import pytest
 from looper.agents import api_v1
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageType, channel_address
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import api_clients, journal, projects, task_changes, tasks
@@ -87,26 +88,80 @@ def test_invalid_transition_is_409_and_never_dispatches(tmp_path, monkeypatch, a
 
 
 @pytest.mark.parametrize(("action", "state"), [("cancel", "executing"), ("start_over", "failed")])
-def test_high_client_control_waits_for_same_principal_and_session(tmp_path, monkeypatch, action, state):
+def test_client_control_of_a_task_it_did_not_create_is_refused_and_its_own_task_runs(
+        tmp_path, monkeypatch, action, state):
     async def run(pool):
         await _task(pool, state)
-        _, token = await api_clients.create("first", pool=pool)
+        first, token = await api_clients.create("first", pool=pool)
         _, other = await api_clients.create("other", pool=pool)
         async with _controls(tmp_path) as (_, bus, post):
-            status, pending = await post("/api/v1/ops/task_control/" + action, {"task_id": "task-a"}, token=token)
-            assert status == 202 and pending["status"] == "needs_confirmation"
-            assert "task-a" in pending["impact"] and pending["expires_in_seconds"] > 0
-            assert _messages(bus) == []
-            body = {"confirmation_id": pending["confirmation_id"]}
-            for wrong in ({"session": "two", "token": token}, {"token": other}, {}):
-                status, answer = await post("/api/v1/confirm", body, **wrong)
-                assert status == 404 and answer["error"]["code"] == "not_found"
-                assert _messages(bus) == []
-            status, answer = await post("/api/v1/confirm", body, token=token)
-            assert status == 200 and answer["status"] == "ok"
+            path, body = "/api/v1/ops/task_control/" + action, {"task_id": "task-a"}
+            # A task the client did not create (no client, or another client's) is the operator's.
+            for token_of in (token, other):
+                status, answer = await post(path, body, token=token_of)
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert "confirmation_id" not in answer and _messages(bus) == []
+                if token_of is token:
+                    await pool.execute("UPDATE tasks SET client_id = $1 WHERE id = 'task-a'", first["id"])
+            # The creating client controls its own task; another client is still refused.
+            status, answer = await post(path, body, token=other)
+            assert status == 403 and answer["error"]["message"] == CLIENT_REFUSAL and _messages(bus) == []
+            status, answer = await post(path, body, token=token)
+            if status == 202:  # a high action waits for the same client's confirmation, as before
+                assert answer["status"] == "needs_confirmation" and _messages(bus) == []
+                status, answer = await post("/api/v1/confirm", {"confirmation_id": answer["confirmation_id"]},
+                                            token=token)
+            assert status == 200 and answer["status"] == "ok", answer
             assert len(_messages(bus)) == 1
-            assert (await post("/api/v1/confirm", body, token=token))[0] == 404
+    run_db(run, monkeypatch, timeout=20)
+
+
+def test_a_clients_confirmation_is_bound_to_its_client_and_session_and_is_single_use(tmp_path, monkeypatch):
+    async def run(pool):
+        await _task(pool, "executing")
+        first, token = await api_clients.create("first", pool=pool)
+        _, other_token = await api_clients.create("other", pool=pool)
+        await pool.execute("UPDATE tasks SET client_id = $1 WHERE id = 'task-a'", first["id"])
+        path, body = "/api/v1/ops/task_control/cancel", {"task_id": "task-a"}
+        async with _controls(tmp_path) as (_, bus, post):
+            async def still_executing_and_quiet():
+                assert (await tasks.get_task("task-a", pool=pool))["status"] == "executing"
+                assert _messages(bus) == []
+
+            status, asked = await post(path, body, token=token, session="one")
+            assert status == 202 and asked["status"] == "needs_confirmation", asked
+            await still_executing_and_quiet()
+            # Asking again in the same client and session replaces the first confirmation.
+            status, again = await post(path, body, token=token, session="one")
+            assert status == 202 and again["confirmation_id"] != asked["confirmation_id"], again
+            await still_executing_and_quiet()
+            status, answer = await post("/api/v1/confirm", {"confirmation_id": asked["confirmation_id"]},
+                                        token=token, session="one")
+            assert status == 404 and answer["error"]["code"] == "not_found", answer
+            await still_executing_and_quiet()
+
+            # Neither another session of the same client, another client, nor the operator can confirm it.
+            for headers in ({"token": token, "session": "two"}, {"token": other_token, "session": "one"},
+                            {"token": TOKEN, "session": "one"}):
+                status, answer = await post("/api/v1/confirm",
+                                            {"confirmation_id": again["confirmation_id"]}, **headers)
+                assert status == 404 and answer["error"]["code"] == "not_found", (headers, answer)
+                await still_executing_and_quiet()
+
+            # The asking client in the asking session runs it once: one cancel message, then the confirmation is spent.
+            status, answer = await post("/api/v1/confirm", {"confirmation_id": again["confirmation_id"]},
+                                        token=token, session="one")
+            assert status == 200 and answer["status"] == "ok" and answer["result"]["cancelled"] is True, answer
+            assert [(e.message_type, e.payload) for e in _messages(bus)] == [
+                (MessageType.TASK_CANCEL, {"task_id": "task-a"})]
+            # The message waits for the TaskRouter here, so the database row is still executing.
+            assert (await tasks.get_task("task-a", pool=pool))["status"] == "executing"
+            status, answer = await post("/api/v1/confirm", {"confirmation_id": again["confirmation_id"]},
+                                        token=token, session="one")
+            assert status == 404 and answer["error"]["code"] == "not_found", answer
             assert _messages(bus) == []
+            rows = await pool.fetch("SELECT status FROM manager_actions WHERE client_id = $1", first["id"])
+            assert [row["status"] for row in rows].count("ok") == 1
     run_db(run, monkeypatch, timeout=20)
 
 
@@ -159,18 +214,18 @@ def test_requirement_refusal_never_changes_task_or_history(tmp_path, monkeypatch
     run_db(run, monkeypatch, timeout=20)
 
 
-def test_client_requirement_edit_writes_one_version_and_audit(tmp_path, monkeypatch):
+def test_client_requirement_edit_is_refused_and_audited(tmp_path, monkeypatch):
     async def run(pool):
         await _task(pool, "init")
         client, token = await api_clients.create("editor", pool=pool)
         async with _controls(tmp_path) as (_, bus, post):
             status, answer = await post("/api/v1/tasks/requirement_update",
                                        {"task_id": "task-a", "requirement": "Build v2"}, token=token)
-            assert status == 200 and answer["result"]["version"] == 2
-            assert len(await task_changes.requirement_versions("task-a", pool=pool)) == 2
-            assert (await task_changes.pending("task-a", pool=pool)).empty
-            rows = await pool.fetch("SELECT client_id, status, arguments FROM manager_actions")
-            assert len(rows) == 1 and (rows[0]["client_id"], rows[0]["status"]) == (client["id"], "ok")
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}
+            assert await task_changes.requirement_versions("task-a", pool=pool) == []
+            assert (await tasks.get_task("task-a", pool=pool))["requirement"] == "build calc"
+            rows = await pool.fetch("SELECT client_id, status FROM manager_actions")
+            assert [(r["client_id"], r["status"]) for r in rows] == [(client["id"], "error")]
             assert _messages(bus) == []
     run_db(run, monkeypatch, timeout=20)
 

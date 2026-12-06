@@ -38,6 +38,7 @@ from real_runtime_root_guard_plugin import (  # noqa: E402,F401
 from fake_claude import fake_claude  # noqa: E402
 from lark_cli_stand_in import lark_cli_stand_in  # noqa: E402,F401 (a fixture for every test)
 import worker_database  # noqa: E402
+from tests.time_scale_support import time_scale  # noqa: E402,F401 (kept importable from conftest)
 
 
 _TEST_SHARD = pytest.StashKey[tuple[int, int]]()
@@ -49,6 +50,18 @@ _SHARD_BY = pytest.StashKey[str]()
 SHARD_BY_COUNT = "count"
 SHARD_BY_DURATIONS = "durations"
 _SHARD_BY_CHOICES = (SHARD_BY_COUNT, SHARD_BY_DURATIONS)
+# The full, unsharded collection plan an xdist controller hands to each worker:
+# {"strategy", "counts": {path: item count}, "nodes": {path: [node ids]}}.
+_SHARD_PLAN = pytest.StashKey[dict[str, object]]()
+# Node id -> 1-based shard, derived from the full plan with the same assignment
+# math as a non-xdist run, so the selected tests are identical.
+_SHARD_NODEID_SHARD = pytest.StashKey[dict[str, int]]()
+# Test files whose node ids include at least one test owned by this shard.
+_SHARD_OWNED_PATHS = pytest.StashKey[set[str]]()
+# Set in the nested planning session so its conftest does not re-enable sharding.
+_PLAN_COLLECTION_ENV = "LOOPER_TEST_SHARD_PLAN_COLLECTION"
+# workerinput key carrying the controller's plan to each xdist worker.
+_WORKER_SHARD_PLAN = "looper_shard_plan"
 _STAGED_DASHBOARD_DIR = REPO_ROOT / "looper" / "web" / "dashboard"
 
 
@@ -175,6 +188,10 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    # The nested planning session collects the whole tree unsharded, so it must
+    # not read LOOPER_TEST_SHARD again (that would recurse into another plan).
+    if os.environ.get(_PLAN_COLLECTION_ENV):
+        return
     if (shard := os.environ.get("LOOPER_TEST_SHARD")) is not None:
         match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", shard)
         if match is None or int(match[1]) > int(match[2]):
@@ -190,6 +207,11 @@ def pytest_configure(config: pytest.Config) -> None:
             config.stash[_SHARD_DURATIONS] = _load_shard_durations(REPO_ROOT / "tests/shard_durations.json")
             config.stash[_SHARD_TEST_DURATIONS] = _load_shard_test_durations(
                 REPO_ROOT / "tests/shard_test_durations.json")
+        # An xdist worker receives the plan the controller collected once; without it
+        # (a non-xdist shard run) the full tree is collected and selection stays as before.
+        worker_input = getattr(config, "workerinput", None)
+        if isinstance(worker_input, dict) and _WORKER_SHARD_PLAN in worker_input:
+            _adopt_shard_plan(config, worker_input[_WORKER_SHARD_PLAN])
     # Before any test module is imported (several read the URL at import): an xdist worker gets a database of its own.
     worker_database.start(getattr(config, "workerinput", {}).get("workerid"))
 
@@ -421,11 +443,165 @@ def _assign_test_shards_by_count(counts: dict[str, int], total: int) -> dict[str
     return assigned
 
 
+class _CollectionIds:
+    """Records the node ids of a nested, collection-only session."""
+
+    def __init__(self) -> None:
+        self.ids: list[str] = []
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self.ids = [item.nodeid for item in session.items]
+
+
+def _collect_all_nodeids(config: pytest.Config) -> list[str]:
+    """Collect the same paths, ignores and marker/keyword selection once, without shard filtering.
+
+    This hook is trylast and pytest's mark/keyword hooks run before it, so the shard math
+    counts only the selected tests. The planning session must apply the same ``-m``/``-k``
+    selection, or its counts (and therefore every assignment) would differ. Marker names and
+    values are forwarded verbatim; the nested session never sees LOOPER_TEST_SHARD.
+    """
+    args = [str(arg) for arg in config.args]
+    # no:terminal keeps the nested planning collection's node ids and summary out of the real run's output;
+    # it also owns the -q option, so quiet flags are not forwarded.
+    args += ["--collect-only", "-p", "no:cacheprovider", "-p", "no:xdist", "-p", "no:terminal"]
+    if config.getoption("pyargs"):
+        args.append("--pyargs")
+    for ignored in config.getoption("ignore") or []:
+        args += ["--ignore", str(ignored)]
+    for ignored in config.getoption("ignore_glob") or []:
+        args += ["--ignore-glob", str(ignored)]
+    for deselected in config.getoption("deselect") or []:
+        args += ["--deselect", str(deselected)]
+    if (markexpr := config.getoption("markexpr")):
+        args += ["-m", markexpr]
+    if (keyword := config.getoption("keyword")):
+        args += ["-k", keyword]
+    recorder = _CollectionIds()
+    os.environ[_PLAN_COLLECTION_ENV] = "1"
+    try:
+        exit_code = pytest.main(args, plugins=[recorder])
+    finally:
+        os.environ.pop(_PLAN_COLLECTION_ENV, None)
+    if exit_code != pytest.ExitCode.OK:
+        raise pytest.UsageError(
+            f"shard planning collection failed with exit status {exit_code}; refusing to guess the shard files")
+    if not recorder.ids:
+        raise pytest.UsageError("shard planning collection found no tests; refusing an empty shard plan")
+    return recorder.ids
+
+
+def _build_shard_plan(config: pytest.Config) -> dict[str, object]:
+    """Full-tree counts and collection-order node ids, the inputs of the existing assignment math."""
+    counts: dict[str, int] = {}
+    nodes: dict[str, list[str]] = {}
+    for nodeid in _collect_all_nodeids(config):
+        path = nodeid.split("::", 1)[0]
+        counts[path] = counts.get(path, 0) + 1
+        nodes.setdefault(path, []).append(nodeid)
+    return {"strategy": config.stash[_SHARD_BY], "counts": counts, "nodes": nodes}
+
+
+def _nodeid_shards(
+    counts: dict[str, int],
+    nodes: dict[str, list[str]],
+    config: pytest.Config,
+) -> dict[str, int]:
+    """Map every node id of a fully collected tree to its 1-based shard, using the existing assignment math."""
+    _shard, total = config.stash[_TEST_SHARD]
+    strategy = config.stash[_SHARD_BY]
+    node_shard: dict[str, int] = {}
+    if strategy in _SHARD_BY_CHOICES:
+        if strategy == SHARD_BY_DURATIONS:
+            file_shards = _assign_test_shards(counts, config.stash[_SHARD_DURATIONS], total)
+        else:
+            file_shards = _assign_test_shards_by_count(counts, total)
+        for path, owner in file_shards.items():
+            for nodeid in nodes[path]:
+                node_shard[nodeid] = owner
+        return node_shard
+    durations = config.stash[_SHARD_DURATIONS]
+    test_durations = config.stash[_SHARD_TEST_DURATIONS]
+    assigned = _assign_shard_units(counts, durations, total, nodes=nodes, test_durations=test_durations)
+    spans = _file_spans(counts, durations, nodes=nodes, test_durations=test_durations)
+    for path in counts:
+        for chunk, (start, end) in enumerate(spans[path]):
+            owner = assigned[(path, chunk)]
+            for nodeid in nodes[path][start:end]:
+                node_shard[nodeid] = owner
+    return node_shard
+
+
+def _adopt_shard_plan(config: pytest.Config, plan: dict[str, object]) -> None:
+    """Turn the controller's full-tree plan into this worker's node ownership and ignore set."""
+    if plan.get("strategy") != config.stash[_SHARD_BY]:
+        raise pytest.UsageError("shard plan strategy does not match LOOPER_TEST_SHARD_BY")
+    counts = plan["counts"]
+    nodes = plan["nodes"]
+    if set(counts) != set(nodes) or any(len(nodes[path]) != counts[path] for path in counts):
+        raise pytest.UsageError("shard plan counts and node ids disagree")
+    config.stash[_SHARD_PLAN] = plan
+    node_shard = _nodeid_shards(counts, nodes, config)
+    config.stash[_SHARD_NODEID_SHARD] = node_shard
+    shard = config.stash[_TEST_SHARD][0]
+    config.stash[_SHARD_OWNED_PATHS] = {
+        path for path, nodeids in nodes.items() if any(node_shard[nodeid] == shard for nodeid in nodeids)
+    }
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node: Any) -> None:
+    """xdist controller hook: collect the full tree once and ship the plan to every worker.
+
+    optionalhook because the nested planning session runs with xdist disabled.
+    """
+    config = node.config
+    if _TEST_SHARD not in config.stash:
+        return
+    plan = config.stash.get(_SHARD_PLAN, None)
+    if plan is None:
+        plan = _build_shard_plan(config)
+        config.stash[_SHARD_PLAN] = plan
+    node.workerinput[_WORKER_SHARD_PLAN] = plan
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Skip files this shard never owns before pytest imports them.
+
+    Only xdist workers hold a plan. A non-xdist shard run collects everything and
+    deselects in pytest_collection_modifyitems, exactly as before. A file split across
+    shards stays collected here and is partially deselected afterwards.
+    """
+    owned = config.stash.get(_SHARD_OWNED_PATHS, None)
+    if owned is None:
+        return None
+    try:
+        relative = collection_path.relative_to(config.rootpath).as_posix()
+    except ValueError:
+        return None
+    if relative not in config.stash[_SHARD_PLAN]["counts"]:
+        return None
+    return relative not in owned
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if _TEST_SHARD not in config.stash:
         return
     shard, total = config.stash[_TEST_SHARD]
+    node_shard = config.stash.get(_SHARD_NODEID_SHARD, None)
+    if node_shard is not None:
+        # xdist worker: the plan already applied pytest_ignore_collect; split files keep their foreign nodes here.
+        selected, deselected = [], []
+        for item in items:
+            owner = node_shard.get(item.nodeid)
+            if owner is None:
+                raise pytest.UsageError(
+                    f"collected {item.nodeid} but the shard plan does not mention it; refusing to guess its shard")
+            (selected if owner == shard else deselected).append(item)
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
+        return
     paths = [item.path.relative_to(config.rootpath).as_posix() for item in items]
     counts = Counter(paths)
     strategy = config.stash[_SHARD_BY]
@@ -459,6 +635,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
+    from tests import schema_template
+
+    schema_template.discard_reused()
     worker_database.finish()
 
 
@@ -807,6 +986,26 @@ async def _created_project(
 ) -> dict:
     return {"id": "proj-000000000000", "name": name, "description": description, "work_dir": work_dir,
             "background": background}
+
+
+@pytest.fixture(autouse=True)
+def _fallback_switch_without_a_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A launch test with no database pool has unreadable settings, and an unreadable cross-runtime fallback
+    switch counts as refuse (a security switch fails closed), which would stop every such launch. Those tests
+    are about something else, so the switch reads as its default (no row, allow) while no pool exists. A test
+    with a pool reads the real row; a test of the fail-closed read replaces ``get_settings`` itself."""
+    from looper.agents import fallback_policy
+    from looper.db.connection import PoolNotInitializedError
+
+    real = fallback_policy.system_settings.get_settings
+
+    async def get_settings(keys, pool=None):
+        try:
+            return await real(keys, pool=pool)
+        except PoolNotInitializedError:
+            return {}
+
+    monkeypatch.setattr(fallback_policy.system_settings, "get_settings", get_settings)
 
 
 @pytest.fixture(autouse=True)
