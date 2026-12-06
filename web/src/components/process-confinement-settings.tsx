@@ -6,11 +6,18 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { callV1, confirmV1, type V1PendingConfirmation } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 
+interface ExemptProject {
+  project_id: string;
+  name: string;
+  reason: string;
+}
+
 interface ProcessConfinementView {
   mode: "off" | "enforced";
   source: "default" | "stored";
   host: { platform: string; mechanism: string; self_check: string; detail: string };
   policy: { applied_to_launches: boolean };
+  exempt_projects?: ExemptProject[];
 }
 
 /** Operator-only global switch. It confirms before saving. Launches are not confined in this version. */
@@ -60,6 +67,16 @@ export function ProcessConfinementSettings() {
         <span>Enforce process confinement</span>
       </div>
       <p className="text-xs text-muted-foreground">{view.host.detail}</p>
+      <div>
+        <p className="text-xs font-medium">Exempt projects</p>
+        {(view.exempt_projects ?? []).length === 0
+          ? <p className="text-xs text-muted-foreground">No project is exempt.</p>
+          : <ul className="text-xs text-muted-foreground">
+            {(view.exempt_projects ?? []).map((item) => (
+              <li key={item.project_id}>{item.name}: {item.reason}</li>
+            ))}
+          </ul>}
+      </div>
       <Button type="button" disabled={saving || !dirty || confirming || !!asking} onClick={() => setConfirming(true)}>
         Save process confinement
       </Button>

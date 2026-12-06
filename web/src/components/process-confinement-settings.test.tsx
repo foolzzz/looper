@@ -11,6 +11,7 @@ const view = {
   mode: "off", source: "default",
   host: { platform: "darwin", mechanism: "macos-seatbelt", self_check: "skipped", detail: "the switch is off" },
   policy: { applied_to_launches: false },
+  exempt_projects: [{ project_id: "p1", name: "Demo", reason: "local debugging" }],
 };
 
 it("confirms before storing the mode", async () => {
@@ -31,6 +32,8 @@ it("confirms before storing the mode", async () => {
   try {
     await act(async () => root.render(<ProcessConfinementSettings />));
     expect(requests.map((item) => item.path)).toEqual(["/api/v1/process_confinement/get"]);
+    expect(host.textContent).toContain("Demo");
+    expect(host.textContent).toContain("local debugging");
     await act(async () => host.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
     const save = [...host.querySelectorAll("button")].find((button) => button.textContent === "Save process confinement")!;
     await act(async () => save.click());
