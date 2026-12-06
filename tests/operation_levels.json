@@ -267,6 +267,8 @@
  "mid_turn_input.update": "inside",
  "mid_turn_steer.get": "inside",
  "mid_turn_steer.update": "inside",
+ "model_modes.get": "inside",
+ "model_modes.list": "inside",
  "model_uses.clear": "inside",
  "model_uses.list": "inside",
  "model_uses.set": "inside",
