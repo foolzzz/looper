@@ -208,3 +208,22 @@ async def metric_counts(since: datetime, *, pool: asyncpg.Pool | None = None) ->
         else:
             counts["uncertain_24h"] += row["n"]
     return result
+
+
+async def record_answer_failure(channel_id: str, key: str, chat: str, preview: str,
+                                error_class: str, error: str) -> None:
+    """Record a legacy send for Attention. A terminal row is never picked up by the worker."""
+    await get_pool().execute("""
+        INSERT INTO channel_outbox
+            (channel_id, idempotency_key, kind, chat, body, source, state, error_class, error, terminal_at)
+        VALUES ($1,$2,'send',$3,$4::jsonb,'answer',$5,$6,$7,now())
+        ON CONFLICT (channel_id, idempotency_key) DO UPDATE SET
+            state=excluded.state, error_class=excluded.error_class, error=excluded.error,
+            terminal_at=excluded.terminal_at
+        """, channel_id, key, chat, json.dumps({"answer_preview": preview}),
+        "uncertain" if error_class == "unknown" else "failed", error_class, error[:500])
+
+
+async def clear_answer_failure(channel_id: str, key: str) -> None:
+    await get_pool().execute("DELETE FROM channel_outbox WHERE channel_id=$1 AND idempotency_key=$2",
+                             channel_id, key)
