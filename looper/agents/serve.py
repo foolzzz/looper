@@ -842,30 +842,6 @@ def stop_signal_handler(stop: asyncio.Event, *, exit_now: Callable[[int], Any] =
     return handler
 
 
-def _arm_startup_stop_signals(
-    loop: asyncio.AbstractEventLoop,
-    stop_event: asyncio.Event,
-    *,
-    exit_now: Callable[[int], Any],
-    prepare_stop: Callable[[int], None],
-) -> list[tuple[int, Any]]:
-    """Accept SIGINT and SIGTERM from here until ``loop.add_signal_handler`` replaces them.
-
-    The loop handlers stay where they are installed, once the service is running. A signal in this window
-    schedules the same ``stop_signal_handler`` on the loop.
-    """
-
-    def _handle(signum: int, _frame: Any) -> None:
-        loop.call_soon_threadsafe(stop_signal_handler(
-            stop_event, exit_now=exit_now, prepare_stop=lambda signum=signum: prepare_stop(signum)))
-
-    installed: list[tuple[int, Any]] = []
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        installed.append((sig, signal.getsignal(sig)))
-        signal.signal(sig, _handle)
-    return installed
-
-
 async def shut_down_within(shutdown: Awaitable[None], *, deadline: float = SHUTDOWN_DEADLINE_SEC,
                            exit_now: Callable[[int], Any] = os._exit) -> None:
     """Run ``shutdown``; once it has taken ``deadline`` seconds, exit at once."""
@@ -1117,7 +1093,7 @@ async def _run_agent_system_watched(
         finally:
             # These handlers shadow the process defaults and point at an event nobody awaits once the episode
             # ends; remove them so a signal during the remaining start-up behaves like a healthy start's (the
-            # default disposition until start-up arms SIGINT and SIGTERM, just before journal replay).
+            # default disposition until normal start-up takes ownership of SIGINT and SIGTERM).
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(sig)
         # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
@@ -1141,20 +1117,175 @@ async def _run_agent_system_watched(
     memory_retro_service: MemoryRetroService | None = None
     memory_push_service: MemoryPushService | None = None
     mode = ShutdownMode.END_RUNS
-    if ops.keeper_mode is KeeperMode.ON:
-        with startup.measure("lease"):
-            try:
-                lease = await ControlPlaneLease.acquire(dsn, on_lost=fence.lost, loop_watch=loop_watch)
-            except LockHeld as exc:
-                raise StartupCheckFailed(
-                    f"another looper serve already runs on this database: {exc.holder.describe()}. "
-                    "Stop it first: one database runs one control plane.") from None
-            fence.lease = lease
-            lease.on_restart = fence.restart
-            lease.on_recovered = lambda seconds, paused: delayed_carry_on.append(
-                asyncio.ensure_future(overload_recovery.note_lease_episode(seconds, paused)))
     startup_signal_previous: list[tuple[int, Any]] = []
+    drain = DrainState()  # Drain is never stored across starts.
+    loop = asyncio.get_running_loop()
+    startup_task = asyncio.current_task()
+    assert startup_task is not None
+    starting = True
+    stop_event = asyncio.Event()
+    shutdown_timer: asyncio.TimerHandle | None = None
+    bus = registry = supervisor = fleet = worker_pool = task_managers = None
+    scheduler = gate_reminders = container_steward = gate_courier = None
+    failure_service = wait_service = completion_service = source_service = None
+    intent_rule_service = intent_push_service = reminder_service = None
+    idle_check_service = morning_brief_service = metrics_alert_service = ledger_reconciler = None
+    explorers = consults = end_explorers = proxy_checks = channel_checks = None
+
+    def prepare_stop(sig: int, *, during_startup: bool) -> None:
+        nonlocal mode, shutdown_timer
+        mode = shutdown_mode(keeper_on=lease is not None, drain=drain, sig=sig)
+        logger.info("shutdown mode=%s", mode)
+        runner_turn.begin_service_shutdown()
+        if registry is not None:
+            registry.prepare_stop_all()
+        if during_startup:
+            shutdown_timer = loop.call_later(SHUTDOWN_DEADLINE_SEC, fence.exit, 1)
+            if bus is not None:
+                bus.mark_send_returned()
+            if registry is not None:
+                registry.cancel_outbound()
+            startup_task.cancel()
+
+    def check_starting() -> None:
+        if stop_event.is_set():
+            raise asyncio.CancelledError
+
+    async def start_phase(action: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
+        check_starting()
+        result = await action(*args, **kwargs)
+        check_starting()
+        return result
+
+    async def stop_component(component: Any, method: str = "stop", **kwargs: Any) -> None:
+        if component is not None:
+            await getattr(component, method)(**kwargs)
+
+    async def shut_down() -> None:
+        from ..db import tasks as task_rows
+        from . import failure_handling, intent_rule_engine, managers_api
+        from .llmrec.control import install
+        from .room import stop_run_session_sweep
+
+        await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+        # Before any agent closes its runner turn: those waits add to the downtime of this stop.
+        runner_turn.begin_service_shutdown()
+        stop_run_session_sweep()
+        await stop_component(task_managers, "shutdown")
+        await stop_advisory_checks(advisory_checks)
+        if mode is ShutdownMode.DETACH_KEPT:
+            await stop_component(worker_pool, "detach_kept", epoch=lease.epoch)
+            await stop_component(explorers, epoch=lease.epoch)
+            if control is not None:
+                await control.close(handover=True)
+        if end_explorers in task_rows.task_ended_listeners:
+            task_rows.task_ended_listeners.remove(end_explorers)
+        logger.info("shutting down agent system...")
+        await cancel_tasks(delayed_carry_on)
+        if mode is not ShutdownMode.DETACH_KEPT:
+            await stop_component(explorers)
+        await stop_component(consults)
+        await stop_component(gate_reminders)
+        # Cancel and reap in-flight wait checks before stopping agents and their bus.
+        await stop_component(wait_service)
+        await stop_component(completion_service)
+        await stop_component(source_service)
+        await stop_component(recognition_service)
+        await stop_component(intent_rule_service)
+        intent_rule_engine.install(None)
+        await stop_component(intent_push_service)
+        await stop_component(memory_drafter)
+        await stop_component(memory_retro_service)
+        await stop_component(memory_push_service)
+        await stop_component(memory_writer)
+        await stop_component(reminder_service)
+        await stop_component(idle_check_service)
+        await stop_component(metrics_alert_service)
+        await stop_component(morning_brief_service)
+        await stop_component(ledger_reconciler)
+        await stop_component(gate_courier)
+        task_containers.install(None)
+        await stop_component(container_steward)
+        await stop_component(scheduler)
+        await stop_component(http_server)
+        await stop_component(fleet)
+        await stop_component(supervisor, "stop_all", shutdown_bus=False)
+        for runner_supervisor in runner_supervisors:
+            await runner_supervisor.stop()
+        await admission.stop()
+        await stop_component(failure_service, "close")
+        admission.configure_recovery_recheck(None)
+        failure_handling.configure(None)
+        await stop_component(registry, "stop_all")
+        await stop_component(bus, "shutdown")
+        if control is not None:
+            await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
+        await close_pool()
+        if lease is not None:
+            await lease.release()
+        managers_api.set_change_listener(None)
+        install(None)
+        logger.info("agent system stopped")
+
+    async def clean_up_failed_start() -> None:
+        from . import managers_api
+        from .llmrec.control import install
+        from .room import stop_run_session_sweep
+
+        await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+        stop_run_session_sweep()
+        managers_api.set_change_listener(None)
+        install(None)
+        if control is not None:
+            try:
+                await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
+            except Exception:
+                logger.warning("request recording proxy shutdown failed", exc_info=True)
+        if advisory_checks is not None:
+            await stop_advisory_checks(advisory_checks)
+        try:
+            if recognition_service is not None:
+                await recognition_service.stop()
+            if memory_drafter is not None:
+                await memory_drafter.stop()
+            if memory_retro_service is not None:
+                await memory_retro_service.stop()
+            if memory_push_service is not None:
+                await memory_push_service.stop()
+            if memory_writer is not None:
+                await memory_writer.stop()
+            if http_server is not None:
+                await http_server.stop()
+        finally:
+            try:
+                await close_pool()
+            finally:
+                if lease is not None:
+                    await lease.release()
+
     try:
+        def receive_stop(signum: int, _frame: Any) -> None:
+            during_startup = starting
+            loop.call_soon_threadsafe(stop_signal_handler(
+                stop_event, exit_now=fence.exit,
+                prepare_stop=lambda: prepare_stop(signum, during_startup=during_startup)))
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            startup_signal_previous.append((sig, signal.getsignal(sig)))
+            signal.signal(sig, receive_stop)
+
+        if ops.keeper_mode is KeeperMode.ON:
+            with startup.measure("lease"):
+                try:
+                    lease = await ControlPlaneLease.acquire(dsn, on_lost=fence.lost, loop_watch=loop_watch)
+                except LockHeld as exc:
+                    raise StartupCheckFailed(
+                        f"another looper serve already runs on this database: {exc.holder.describe()}. "
+                        "Stop it first: one database runs one control plane.") from None
+                fence.lease = lease
+                lease.on_restart = fence.restart
+                lease.on_recovered = lambda seconds, paused: delayed_carry_on.append(
+                    asyncio.ensure_future(overload_recovery.note_lease_episode(seconds, paused)))
         if ops.keeper_mode is KeeperMode.ON:
             n = len(str(runtime_root / keeper.RUNS_DIR / ("reviewer-" + "0" * 12) / keeper.SOCKET).encode())
             if n > keeper.SOCKET_PATH_MAX:
@@ -1334,16 +1465,20 @@ async def _run_agent_system_watched(
             broadcaster = Broadcaster()
 
             bus = MessageBus(runtime_root=runtime_root)
-            supervisor = AgentSupervisor(bus=bus, runtime_root=runtime_root)
+            supervisor = AgentSupervisor(bus=bus, runtime_root=runtime_root, startup_checkpoint=check_starting)
             if ownership is not None:
                 ownership.push_async_callback(supervisor.stop_all)
             registry = ChannelRegistry(bus=bus)
+
+        # Dispatch a signal queued during synchronous construction before any adapter starts.
+        await asyncio.sleep(0)
+        check_starting()
 
         # --- Channel Adapters ---
 
         with startup.measure("channel:web"):
             web_adapter = WebChannelAdapter(host=host, port=port)
-            await registry.register(web_adapter)
+            await start_phase(registry.register, web_adapter)
 
         # Every enabled bot runs as its own adapter (RFC §9.1), read once at startup.
         with startup.measure("channel_configs"):
@@ -1369,7 +1504,6 @@ async def _run_agent_system_watched(
 
             # It fires the schedules once the agents and the HTTP server are up, and hears from the TaskRouter when a
             # task ends, to record a scheduled run's outcome.
-            drain = DrainState()  # A new control plane always starts serving; drain is never stored.
             admission.configure_drain(lambda: drain.draining)
             drain.add_waker(lambda: asyncio.create_task(admission.wake()))
             scheduler = Scheduler(bus=bus, sender=registry.notify_outcome, dashboard_url=dashboard_url,
@@ -1435,7 +1569,7 @@ async def _run_agent_system_watched(
             intent_push_service = IntentPushService(registry, drain=drain)
             recognition_service = intent_recognition.IntentRecognitions(
                 registry, runtime_root=runtime_root, claude_bin=claude_bin, drain=drain)
-            await recognition_service.start()
+            await start_phase(recognition_service.start)
             intent_recognition.install(recognition_service)
             memory_writer = MemoryWriteService(runtime_root=runtime_root, drain=drain)
             memory_push_service = MemoryPushService(registry, drain=drain, dashboard_url=dashboard_url)
@@ -1483,16 +1617,16 @@ async def _run_agent_system_watched(
                 bus=bus, manager_running=fleet.is_running, drain=drain,
                 running_managers=lambda: [agent.agent_id for agent in fleet.agents()])
         # Start receiving only once every enabled Manager is known, so backlog is not lost or sent to a disabled one.
-        await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("telegram",),
+        await start_phase(_register_bots, registry, bot_rows, runtime_root, fleet.is_running, ("telegram",),
                              stop_chat=fleet.stop_chat, startup=startup)
-        await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("lark", "lark_bot"),
+        await start_phase(_register_bots, registry, bot_rows, runtime_root, fleet.is_running, ("lark", "lark_bot"),
                              stop_chat=fleet.stop_chat, startup=startup)
         from . import cost_alerts, cost_holds
         cost_alerts.configure(registry.notify, dashboard_url=dashboard_url)
         # The web adapter is registered long before these bots. Deliver only after every adapter is registered:
         # a Telegram or Lark question sent earlier is "not running" and stays unsent. A later unanswered pass
         # retries a send that still fails.
-        await cost_holds.deliver_unsent_questions(
+        await start_phase(cost_holds.deliver_unsent_questions,
             platform, sender=registry.notify, dashboard_url=dashboard_url, pool=pool)
 
         # Receive and persist backlog before listening. Managers wait for HTTP readiness;
@@ -1611,7 +1745,7 @@ async def _run_agent_system_watched(
         fence.http_server = http_server
         # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
         with startup.measure("http"):
-            await http_server.start()
+            await start_phase(http_server.start)
         logger.info("startup steps: %s", startup.finish())
         if keep_sessions is not None:
             from .room import start_run_session_sweep
@@ -1625,54 +1759,16 @@ async def _run_agent_system_watched(
         # Replayed messages and resumed runs can probe or call platform tools immediately.
         # Listen before starting any of their consumers.
         try:
-            await explorers.start()
-            await consults.resume_all()
+            await start_phase(explorers.start)
+            await start_phase(consults.resume_all)
             # Before any Planner resumes: a consult of the advisor a stopped server left running cannot finish.
             from .advisor import fail_interrupted
 
-            if interrupted := await fail_interrupted():
+            if interrupted := await start_phase(fail_interrupted):
                 logger.warning("%d consult(s) of the advisor were interrupted by the restart and failed", interrupted)
-            idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
-            # One event for a signal during replay and for one after the service is running.
-            stop_event = asyncio.Event()
-            loop = asyncio.get_running_loop()
-
-            def prepare_stop(sig: int) -> None:
-                nonlocal mode
-                mode = shutdown_mode(keeper_on=lease is not None, drain=drain, sig=sig)
-                logger.info("shutdown mode=%s", mode)
-                runner_turn.begin_service_shutdown()
-                registry.prepare_stop_all()
-
-            def prepare_stop_during_startup(sig: int) -> None:
-                prepare_stop(sig)
-                bus.mark_send_returned()
-                registry.cancel_outbound()
-
-            startup_signal_previous[:] = _arm_startup_stop_signals(
-                loop, stop_event, exit_now=fence.exit, prepare_stop=prepare_stop_during_startup)
-            # A composition test stands in a bus with no journal, so it has no start. A real bus replays here,
-            # once, while the start-up signals above are already armed; supervisor start calls start again and
-            # that call does nothing.
-            if getattr(bus, "start", None) is not None:
-                await bus.start()
-            if stop_event.is_set():
-                async def shut_down_during_startup() -> None:
-                    if end_explorers in task_rows.task_ended_listeners:
-                        task_rows.task_ended_listeners.remove(end_explorers)
-                    logger.info("shutting down agent system during start-up...")
-                    await registry.stop_all()
-                    await explorers.stop()
-                    await consults.stop()
-                    task_containers.install(None)
-                    await container_steward.stop()
-                    await bus.shutdown()
-                    logger.info("agent system stopped")
-
-                await shut_down_within(shut_down_during_startup(), exit_now=fence.exit)
-                return
-            await supervisor.start_all()
-            await fleet.sweep()
+            idle_check_service = await start_phase(_prepare_idle_checks, bus, fleet, drain, post=registry.post)
+            await start_phase(supervisor.start_all)
+            await start_phase(fleet.sweep)
             expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
             delayed = overload_exit is not None and overload_exit.kind in (LossKind.UNCONFIRMED.value,
                                                                            overload_recovery.DEGRADED_RESTART)
@@ -1684,56 +1780,53 @@ async def _run_agent_system_watched(
                 if expiry is not None:
                     expiry()
 
-            await carry_on_tasks(task_router, left_running,
-                                 after_overload=delayed_carry_on if delayed else None,
-                                 after_resume=after_delayed_resume if delayed else None,
-                                 streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
+            await start_phase(
+                carry_on_tasks, task_router, left_running,
+                after_overload=delayed_carry_on if delayed else None,
+                after_resume=after_delayed_resume if delayed else None,
+                streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
             if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
-                await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
+                await start_phase(note_proven_exit, left_running, overload_exit.streams_paused_seconds)
             if overload_exit is not None and not delayed:
                 overload_recovery.clear(runtime_root)
-            await failure_service.restore()
+            await start_phase(failure_service.restore)
             if expiry is not None and not delayed:
                 expiry()
-            await task_containers.sweep()  # a stop the last server never saw, tasks deleted meanwhile, grace periods
+            await start_phase(task_containers.sweep)  # a stop the last server never saw, tasks deleted meanwhile, grace periods
+        except asyncio.CancelledError:
+            raise
         except BaseException:
             await http_server.stop()
             raise
 
         # Its first pass handles the fires missed while the server was down.
-        await scheduler.start()
-        await gate_reminders.start()
+        await start_phase(scheduler.start)
+        await start_phase(gate_reminders.start)
         # Check due waits only after the task router and HTTP API are ready.
-        await wait_service.start()
+        await start_phase(wait_service.start)
         # Once every Manager started (and recovered its own turns): the chats' completion events, as they come due.
-        await completion_service.start()
+        await start_phase(completion_service.start)
         # Sources that are off (the default) cost one query per tick.
-        await source_service.start()
-        await intent_rule_service.start()
-        await intent_push_service.start()
-        await memory_writer.start()
-        await memory_drafter.start(dsn)
-        await memory_retro_service.start(dsn)  # off ticks and terminal callbacks only check the in-memory switch
-        await memory_push_service.start()
-        await reminder_service.start()  # idle while reminders are off
+        await start_phase(source_service.start)
+        await start_phase(intent_rule_service.start)
+        await start_phase(intent_push_service.start)
+        await start_phase(memory_writer.start)
+        await start_phase(memory_drafter.start, dsn)
+        await start_phase(memory_retro_service.start, dsn)  # off ticks and terminal callbacks only check the in-memory switch
+        await start_phase(memory_push_service.start)
+        await start_phase(reminder_service.start)  # idle while reminders are off
         triage_background.configure(registry.post)
-        await idle_check_service.start()
-        await morning_brief_service.start()  # idle while the morning brief is off
-        await metrics_alert_service.start()
-        await ledger_reconciler.start()  # idle while the ledger is off
-        await gate_courier.start()
+        await start_phase(idle_check_service.start)
+        await start_phase(morning_brief_service.start)  # idle while the morning brief is off
+        await start_phase(metrics_alert_service.start)
+        await start_phase(ledger_reconciler.start)  # idle while the ledger is off
+        await start_phase(gate_courier.start)
 
         logger.info(
             "agent system running on http://%s:%d (channels=%s)",
             host, port,
             ",".join(c["channel_id"] for c in registry.list_channels() if c.get("healthy")),
         )
-
-        # The loop handlers replace the start-up ``signal.signal`` handlers. The callback is the same shutdown,
-        # without the start-up mark: a send that has returned has already been settled by the outbound loop.
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop_signal_handler(
-                stop_event, exit_now=fence.exit, prepare_stop=lambda sig=sig: prepare_stop(sig)))
 
         async def check_recording_proxy() -> None:
             suspend_detector = _SuspendDetector()
@@ -1752,111 +1845,30 @@ async def _run_agent_system_watched(
         proxy_checks = asyncio.create_task(check_recording_proxy(), name="llmrec-health")
         from .channels.down_alerts import Monitor
         channel_checks = asyncio.create_task(Monitor(registry).run(), name="channel-health")
-        try:
-            await stop_event.wait()
-        finally:
-            await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+        starting = False
+        await stop_event.wait()
 
-        # --- Shutdown ---
-
-        async def shut_down() -> None:
-            from .room import stop_run_session_sweep
-            # Before any agent closes its runner turn: those waits add to the downtime of this stop.
-            runner_turn.begin_service_shutdown()
-            stop_run_session_sweep()
-            await task_managers.shutdown()
-            await stop_advisory_checks(advisory_checks)
-            if mode is ShutdownMode.DETACH_KEPT:
-                await worker_pool.detach_kept(epoch=lease.epoch)
-                await explorers.stop(epoch=lease.epoch)
-                if control is not None:
-                    await control.close(handover=True)
-            if end_explorers in task_rows.task_ended_listeners:
-                task_rows.task_ended_listeners.remove(end_explorers)
-            logger.info("shutting down agent system...")
-            await cancel_tasks(delayed_carry_on)
-            if mode is not ShutdownMode.DETACH_KEPT:
-                await explorers.stop()
-            await consults.stop()
-            await gate_reminders.stop()
-            # Cancel and reap in-flight wait checks before stopping agents and their bus.
-            await wait_service.stop()
-            await completion_service.stop()
-            await source_service.stop()
-            await recognition_service.stop()
-            await intent_rule_service.stop()
-            intent_rule_engine.install(None)
-            await intent_push_service.stop()
-            await memory_drafter.stop()
-            await memory_retro_service.stop()
-            await memory_push_service.stop()
-            await memory_writer.stop()
-            await reminder_service.stop()
-            await idle_check_service.stop()
-            await metrics_alert_service.stop()
-            await morning_brief_service.stop()
-            await ledger_reconciler.stop()
-            await gate_courier.stop()
-            task_containers.install(None)
-            await container_steward.stop()
-            await scheduler.stop()
-            await http_server.stop()
-            await fleet.stop()
-            await supervisor.stop_all()
-            for runner_supervisor in runner_supervisors:
-                await runner_supervisor.stop()
-            await admission.stop()
-            await failure_service.close()
-            admission.configure_recovery_recheck(None)
-            failure_handling.configure(None)
-            await registry.stop_all()
-            await bus.shutdown()
-            if control is not None:
-                await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
-            await close_pool()
-            if lease is not None:
-                await lease.release()
-            logger.info("agent system stopped")
-
-        await shut_down_within(shut_down(), exit_now=fence.exit)
-
+    except asyncio.CancelledError:
+        if not stop_event.is_set():
+            raise
     finally:
-        for sig, previous in startup_signal_previous:
-            signal.signal(sig, previous)
-        startup_signal_previous.clear()
-        from . import managers_api
-        from .llmrec.control import install
-        from .room import stop_run_session_sweep
-
-        stop_run_session_sweep()
-        managers_api.set_change_listener(None)
-        install(None)
-        if control is not None:
-            try:
-                await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
-            except Exception:
-                logger.warning("request recording proxy shutdown failed", exc_info=True)
-        if advisory_checks is not None:
-            await stop_advisory_checks(advisory_checks)
         try:
-            if recognition_service is not None:
-                await recognition_service.stop()
-            if memory_drafter is not None:
-                await memory_drafter.stop()
-            if memory_retro_service is not None:
-                await memory_retro_service.stop()
-            if memory_push_service is not None:
-                await memory_push_service.stop()
-            if memory_writer is not None:
-                await memory_writer.stop()
-            if http_server is not None:
-                await http_server.stop()
+            if stop_event.is_set():
+                async def stop_owned_components() -> None:
+                    try:
+                        await shut_down()
+                    except Exception:
+                        await clean_up_failed_start()
+                        raise
+
+                await shut_down_within(stop_owned_components(), exit_now=fence.exit)
+            else:
+                await clean_up_failed_start()
         finally:
-            try:
-                await close_pool()
-            finally:
-                if lease is not None:
-                    await lease.release()
+            if shutdown_timer is not None:
+                shutdown_timer.cancel()
+            for sig, previous in startup_signal_previous:
+                signal.signal(sig, previous)
 
 
 # The start-up exposure verdict's self-check; None when the sign-in needs no word (nothing else changes).

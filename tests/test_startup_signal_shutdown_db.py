@@ -72,21 +72,19 @@ def _launch(mode: str, runtime: Path, ops_path: Path, work: Path, send_log: Path
 def _finish(proc: subprocess.Popen, timeout: float) -> int:
     try:
         return proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=10)
-        return proc.returncode if proc.returncode is not None else -1
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError("serve did not exit within its deadline") from exc
 
 
-def _wait_until_logged(proc: subprocess.Popen, serve_log: Path, text: str, timeout: float) -> None:
+def _wait_until_ready(proc: subprocess.Popen, ready: Path, serve_log: Path, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if text in serve_log.read_text(encoding="utf-8", errors="replace"):
+        if ready.exists():
             return
         if proc.poll() is not None:
-            raise AssertionError(f"serve exited {proc.returncode} before {text!r}:\n{_tail(serve_log)}")
+            raise AssertionError(f"serve exited {proc.returncode} before readiness:\n{_tail(serve_log)}")
         time.sleep(0.05)
-    raise AssertionError(f"timed out waiting for {text!r}:\n{_tail(serve_log)}")
+    raise AssertionError(f"timed out waiting for readiness:\n{_tail(serve_log)}")
 
 
 def _seed_journal(runtime: Path) -> list[str]:
@@ -105,8 +103,12 @@ def _seed_journal(runtime: Path) -> list[str]:
     return ids
 
 
-def test_signal_during_startup_replay_sends_each_message_once(tmp_path: Path) -> None:
-    """SIGTERM as the first replayed send returns: that send is kept, and a restart does not send it again."""
+@pytest.mark.parametrize("boundary", [
+    "before-bus", "before-adapters", "cost-notices", "replay", "replay-int", "after-replay", "service-start",
+    "keeper-service-start",
+])
+def test_signal_during_startup_replay_sends_each_message_once(tmp_path: Path, boundary: str) -> None:
+    """Every reply reaches the transport exactly once across a graceful stop and restart."""
     runtime, work = tmp_path / "runtime", tmp_path / "work"
     for directory in (runtime, work, work / "home", runtime / "notes"):
         directory.mkdir(parents=True)
@@ -120,21 +122,34 @@ def test_signal_during_startup_replay_sends_each_message_once(tmp_path: Path) ->
         ops = ops_config.OpsConfig(
             runtime_root=runtime, path=runtime / "ops.toml", database_url=database_url,
             host="127.0.0.1", port=port, operator_notes_root=str(runtime / "notes"),
+            keeper_mode=(ops_config.KeeperMode.ON if boundary == "keeper-service-start" else ops_config.KeeperMode.OFF),
             pi_runtime="cli", dsh_runtime="cli")
         ops_config.write_private(ops.path, ops_config.render(ops))
         try:
-            replay = _launch("replay", runtime, ops.path, work, send_log, replay_log)
+            replay = _launch(boundary, runtime, ops.path, work, send_log, replay_log)
             procs.append(replay)
             replay_code = _finish(replay, _REPLAY_TIMEOUT)
             assert replay_code == 0, (
                 f"a SIGTERM during start-up replay must shut down gracefully, got {replay_code}\n"
                 f"{_tail(replay_log)}")
-            first_sends = [line for line in send_log.read_text(encoding="utf-8").splitlines() if line]
-            assert first_sends == [ids[0]], first_sends
+            if boundary == "keeper-service-start":
+                actions = (work / "stops").read_text(encoding="utf-8").splitlines()
+                assert len(actions) == len(set(actions))
+                assert {"task managers", "fleet", "agent supervisor", "runner supervisor", "admission",
+                        "failure service", "http", "bus", "lease"} <= set(actions)
+                assert actions.index("http") < actions.index("bus") < actions.index("lease")
+                epoch = next(action.removeprefix("epoch ") for action in actions if action.startswith("epoch "))
+                assert f"detach workers {epoch}" in actions
+                assert f"detach explorers {epoch}" in actions
+            first_sends = send_log.read_text(encoding="utf-8").splitlines() if send_log.exists() else []
+            if boundary in {"replay", "replay-int"}:
+                assert first_sends == [ids[0]], first_sends
+            if boundary in {"before-bus", "before-adapters", "cost-notices"}:
+                assert first_sends == []
 
             running = _launch("running", runtime, ops.path, work, send_log, running_log)
             procs.append(running)
-            _wait_until_logged(running, running_log, "agent system running", _RUNNING_TIMEOUT)
+            _wait_until_ready(running, work / "ready", running_log, _RUNNING_TIMEOUT)
             os.kill(running.pid, signal.SIGTERM)
             running_code = _finish(running, 45)
             assert running_code == 0, (
@@ -151,12 +166,13 @@ def test_signal_during_startup_replay_sends_each_message_once(tmp_path: Path) ->
                     proc.wait(timeout=10)
 
 
-def test_signal_before_the_bus_starts_exits(tmp_path: Path) -> None:
-    """A SIGTERM before the bus exists still ends the process, instead of leaving it running."""
+def test_startup_signal_deadline_includes_cancellation_of_the_starting_stage(tmp_path: Path) -> None:
+    """A stage that still waits after cancellation consumes the same shutdown budget."""
     runtime, work = tmp_path / "runtime", tmp_path / "work"
     for directory in (runtime, work, work / "home", runtime / "notes"):
         directory.mkdir(parents=True)
     os.chmod(runtime, 0o700)
+    _seed_journal(runtime)
     serve_log = tmp_path / "serve.log"
     proc: subprocess.Popen | None = None
     with fresh_database_without_recording(DSN) as (database_url, _offset):
@@ -167,9 +183,10 @@ def test_signal_before_the_bus_starts_exits(tmp_path: Path) -> None:
             pi_runtime="cli", dsh_runtime="cli")
         ops_config.write_private(ops.path, ops_config.render(ops))
         try:
-            proc = _launch("before-bus", runtime, ops.path, work, tmp_path / "sends.log", serve_log)
-            code = _finish(proc, _REPLAY_TIMEOUT)
-            assert code < 0, f"a signal before the bus starts must kill the process, got {code}\n{_tail(serve_log)}"
+            proc = _launch("stalled-stage", runtime, ops.path, work, tmp_path / "sends.log", serve_log)
+            _wait_until_ready(proc, work / "stalled", serve_log, _REPLAY_TIMEOUT)
+            code = _finish(proc, 8)
+            assert code == 1, f"expected the shutdown deadline to exit with 1, got {code}\n{_tail(serve_log)}"
         finally:
             if proc is not None and proc.poll() is None:
                 os.kill(proc.pid, signal.SIGKILL)
@@ -180,6 +197,7 @@ def child_main() -> int:
     """Process entry for one serve. The mode selects where SIGTERM is delivered."""
     import logging
 
+    from looper.agents import keeper
     from looper.agents.log_redaction import log_to_stderr
     from looper.agents.serve import _run_agent_system
 
@@ -187,27 +205,160 @@ def child_main() -> int:
     mode = os.environ["LOOPER_START_SIGNAL_MODE"]
     runtime = Path(os.environ["LOOPER_START_SIGNAL_RUNTIME"])
     work = Path(os.environ["LOOPER_START_SIGNAL_WORK"])
+    # These fixtures leave no retained children, so the keeper never binds a run socket here.
+    keeper.SOCKET_PATH_MAX = 4096
     if mode == "before-bus":
         _kill_when_the_bus_is_constructed()
-    else:
+    if mode != "before-bus" or (runtime / "seed-ids.txt").exists():
         _record_web_sends(mode)
+    runner = _instrument_startup(mode, work)
+    if mode == "running":
+        from looper.agents.channels.down_alerts import Monitor
+
+        run = Monitor.run
+
+        async def record_ready(self: Monitor) -> None:
+            (work / "ready").touch()
+            await run(self)
+
+        Monitor.run = record_ready
     ops = ops_config.load(
         ops_config.Flags(runtime_root=runtime, config=os.environ["LOOPER_START_SIGNAL_OPS"]),
         environ={}, dotenv=runtime / "absent.env")
     try:
-        asyncio.run(_run_agent_system(ops=ops, runtime_root=runtime, work_dir=work, skip_backup=True))
+        asyncio.run(_run_agent_system(ops=ops, runtime_root=runtime, work_dir=work, skip_backup=True,
+                                      runner_supervisor=runner))
     except Exception:
         logging.exception("serve failed")
         return 1
     return 0
 
 
+def _instrument_startup(mode: str, work: Path) -> object | None:
+    from looper.agents import serve
+    from looper.agents.bus import MessageBus
+
+    if mode in {"before-bus", "before-adapters", "cost-notices", "replay", "replay-int", "after-replay"}:
+        async def unexpected_agent_start(self: object, agent_id: str) -> bool:
+            raise AssertionError(f"{agent_id} started after the stop request")
+
+        serve.AgentSupervisor._start_agent = unexpected_agent_start
+    if mode in {"before-adapters", "cost-notices"}:
+        from looper.agents import cost_holds
+
+        async def signal_at_boundary(*args, **kwargs) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.Event().wait()
+
+        async def unexpected_http_start(self: object) -> None:
+            raise AssertionError("HTTP started after the stop request")
+
+        serve.AgentHTTPServer.start = unexpected_http_start
+        if mode == "before-adapters":
+            serve.WebChannelAdapter.start = signal_at_boundary
+        else:
+            cost_holds.deliver_unsent_questions = signal_at_boundary
+    if mode == "after-replay":
+        start = MessageBus.start
+
+        async def signal_after_replay(self: MessageBus) -> None:
+            await start(self)
+            os.kill(os.getpid(), signal.SIGTERM)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # A canceled stage can return normally. The next stage must still observe the stop.
+                pass
+
+        MessageBus.start = signal_after_replay
+    if mode in {"service-start", "keeper-service-start"}:
+        from looper.agents.drain import DrainScope
+
+        async def signal_during_start(self: object) -> None:
+            if mode == "keeper-service-start":
+                self._drain.begin(DrainScope.TURNS)
+            os.kill(os.getpid(), signal.SIGTERM)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass
+
+        async def unexpected_service_start(self: object) -> None:
+            raise AssertionError("gate reminders started after the stop request")
+
+        serve.Scheduler.start = signal_during_start
+        serve.GateReminders.start = unexpected_service_start
+    if mode == "keeper-service-start":
+        return _watch_keeper_shutdown(work)
+    if mode == "stalled-stage":
+        serve.SHUTDOWN_DEADLINE_SEC = 1
+
+        async def stall_during_cancellation(self: object) -> None:
+            (work / "stalled").touch()
+            os.kill(os.getpid(), signal.SIGTERM)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.Event().wait()
+
+        serve.Scheduler.start = stall_during_cancellation
+    return None
+
+
+def _watch_keeper_shutdown(work: Path) -> object:
+    from types import SimpleNamespace
+
+    from looper.agents import admission, serve
+    from looper.agents.failure_handling import FailureHandlingService
+    from looper.agents.managers import ManagerFleet
+    from looper.agents.ops.subagents import WorkerSubagents
+    from looper.agents.tiers.task_manager import TaskManagerPool
+
+    def record(name: str) -> None:
+        with (work / "stops").open("a", encoding="utf-8") as stream:
+            stream.write(name + "\n")
+
+    def watch(owner: object, method: str, label: str, *, epoch: bool = False) -> None:
+        original = getattr(owner, method)
+
+        async def wrapped(*args, **kwargs):
+            record(f"{label} {kwargs['epoch']}" if epoch else label)
+            return await original(*args, **kwargs)
+
+        setattr(owner, method, wrapped)
+
+    bump_epoch = serve.ControlPlaneLease.bump_epoch
+
+    async def note_epoch(self) -> int:
+        epoch = await bump_epoch(self)
+        record(f"epoch {epoch}")
+        return epoch
+
+    serve.ControlPlaneLease.bump_epoch = note_epoch
+    watch(serve.ControlPlaneLease, "release", "lease")
+    watch(TaskManagerPool, "shutdown", "task managers")
+    watch(ManagerFleet, "stop", "fleet")
+    watch(serve.AgentSupervisor, "stop_all", "agent supervisor")
+    watch(admission, "stop", "admission")
+    watch(FailureHandlingService, "close", "failure service")
+    watch(serve.AgentHTTPServer, "stop", "http")
+    watch(serve.MessageBus, "shutdown", "bus")
+    watch(serve.WorkerPool, "detach_kept", "detach workers", epoch=True)
+    watch(WorkerSubagents, "stop", "detach explorers", epoch=True)
+
+    async def stop_runner() -> None:
+        record("runner supervisor")
+
+    return SimpleNamespace(stop=stop_runner)
+
+
 def _kill_when_the_bus_is_constructed() -> None:
     from looper.agents.bus import MessageBus
+    init = MessageBus.__init__
 
     def _init(self: MessageBus, runtime_root: Path) -> None:
         os.kill(os.getpid(), signal.SIGTERM)
-        raise SystemExit(1)
+        init(self, runtime_root)
 
     MessageBus.__init__ = _init  # type: ignore[method-assign]
 
@@ -231,9 +382,9 @@ def _record_web_sends(mode: str) -> None:
         note = getattr(self._bus, "note_send_returned", None)
         if note is not None:
             note(envelope.message_id)
-        if mode == "replay" and state["first"]:
+        if mode in {"replay", "replay-int"} and state["first"]:
             state["first"] = False
-            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT if mode == "replay-int" else signal.SIGTERM)
             await asyncio.Event().wait()
         return DeliveryReceipt(channel="web", success=True)
 
