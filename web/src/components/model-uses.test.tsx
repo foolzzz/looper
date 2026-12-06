@@ -264,8 +264,8 @@ describe("Settings → 模型使用", () => {
 
     // Every follows-free row in this fixture gets an editor; the registry-wide coverage lives below.
     const switchable = sampleList().uses.filter((item) => item.follows === null);
-    expect(switchable).toHaveLength(6);
-    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(6);
+    expect(switchable).toHaveLength(8);
+    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(8);
     for (const item of switchable) {
       const row = container.querySelector(`[data-model-use-id="${item.id}"]`)!;
       expect(row.querySelector("[data-profile-select]")).not.toBeNull();

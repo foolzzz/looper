@@ -1460,18 +1460,19 @@ class PlannerAgent:
         """Start executing the plan of a PLAN reply."""
         assert self._bus is not None
         if self._execution.advisor_on:
-            from ..advisor_profile import finalize_unset_advisor_profile
+            from ..advisor_profile import AdvisorProfileState, finalize_unset_advisor_profile
 
-            last_rejected = self._ops.last_advisor_rejected(self._task_id) if self._ops is not None else None
-            finalized = await finalize_unset_advisor_profile(self._task_id, last_rejected=last_rejected)
-            if finalized is not None:
-                await self._activity(
-                    "phase",
-                    f"Advisor profile not initialized by Planner: state={finalized['state']} "
-                    f"({finalized['code']}): {finalized['reason']}"[:500],
-                    category=db_activity.ActivityCategory.PROGRESS,
-                )
-            await self._refresh_advisor_state()
+            if await self._refresh_advisor_state() == AdvisorProfileState.PENDING.value:
+                last_rejected = self._ops.last_advisor_rejected(self._task_id) if self._ops is not None else None
+                finalized = await finalize_unset_advisor_profile(self._task_id, last_rejected=last_rejected)
+                if finalized is not None:
+                    await self._activity(
+                        "phase",
+                        f"Advisor profile not initialized by Planner: state={finalized['state']} "
+                        f"({finalized['code']}): {finalized['reason']}"[:500],
+                        category=db_activity.ActivityCategory.PROGRESS,
+                    )
+                await self._refresh_advisor_state()
         steps = self._add_steps(plan, reply.steps)
         plan.status = "executing"
         await self._save(plan, *steps, plan_row=True)
