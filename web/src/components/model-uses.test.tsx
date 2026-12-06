@@ -29,7 +29,7 @@ vi.mock("@/lib/v1", async (original) => ({
 }));
 
 beforeEach(() => {
-  vi.mocked(callV1).mockResolvedValue({
+  vi.mocked(callV1).mockImplementation(async (path) => path === "/api/v1/runs/list" ? { records: [] } : {
     modes: [], assignments: {}, matching_keys: [], current_key: null, operator: true,
   });
 });
