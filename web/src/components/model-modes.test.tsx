@@ -25,10 +25,10 @@ afterEach(async () => {
   vi.resetAllMocks();
 });
 
-async function render(operator: boolean) {
+async function render(operator: boolean, selectedMode = mode) {
   root = createRoot(container);
   call.mockResolvedValueOnce({
-    modes: [mode], current_key: "claude", assignments: {}, matching_keys: [], operator,
+    modes: [selectedMode], current_key: "claude", assignments: {}, matching_keys: [], operator,
   });
   await act(async () => root.render(<ModelModes uses={[]} revision={0} locked={false} onApplied={() => {}} />));
 }
@@ -62,4 +62,19 @@ it("submits one acknowledgement containing each side effect", async () => {
   await act(async () => button("确认使用").click());
   expect(call).toHaveBeenCalledWith("/api/v1/model_modes/switch", { key: "claude", acknowledge: true }, { signal: undefined });
   expect(container.querySelector("dialog")?.open).toBe(false);
+});
+
+it("shows an unusable mode's reasons with its assignments collapsed", async () => {
+  await render(true, {
+    ...mode, usable: false,
+    items: [{ ...mode.items[0], reasons: ["profile_missing"] }],
+  });
+
+  const details = container.querySelector("details")!;
+  expect(details.open).toBe(false);
+  expect(details.textContent).toContain("派生于 seat");
+  const reason = [...container.querySelectorAll("li")].find((item) => item.textContent === "consult · profile_missing");
+  expect(reason).toBeDefined();
+  expect(reason?.closest("details")).toBeNull();
+  expect(button("切换").disabled).toBe(true);
 });

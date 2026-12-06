@@ -209,14 +209,18 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
               </>}
             </div>
           </div>
+          {!mode.usable && <ul className="space-y-1 break-words text-xs text-muted-foreground">
+            {mode.items.filter((item) => item.reasons.length > 0).map((item) => <li key={item.use_id}>
+              {item.use_id} · {item.reasons.join("、")}
+            </li>)}
+          </ul>}
           <details className="text-xs text-muted-foreground">
-            <summary className="cursor-pointer">查看指派{mode.usable ? "" : "与原因"}</summary>
+            <summary className="cursor-pointer">查看指派</summary>
             <ul className="mt-2 space-y-1 break-words">
               {mode.items.map((item) => <li key={item.use_id}>
                 {item.use_id} · {item.profile_name || "未配置"}
                 {["advisor", "advice_check"].includes(item.use_id) && " · 平台功能，仅用全局角色层"}
                 {item.follows && ` · 派生于 ${item.follows}`}
-                {!!item.reasons.length && ` · ${item.reasons.join("、")}`}
               </li>)}
             </ul>
           </details>

@@ -761,7 +761,7 @@ def validate_format(data: Any, *, label: str = "configuration") -> None:
     if supplied not in (V4_FORMAT, FORMAT):
         raise ConfigFileError(
             f"{label}: supplied format {supplied!r}; required format {FORMAT} or {V4_FORMAT}. "
-            "Import old files on v2.13.165, upgrade that installation/database, then export v4 "
+            "Import old files on v2.13.165, upgrade that installation/database, then export v5 "
             "with the new release.")
 
 

@@ -233,7 +233,7 @@ DECLARED_READ_WRITES = frozenset({"config.import_upload"})  # stages an uploaded
 
 # A configuration import's sections: a client's import is NEVER whatever it carries (``import_refusal``).
 IMPORT_SECTIONS = frozenset({"catalog", "channels", "installs", "managers", "profiles", "projects", "runtimes",
-                             "settings", "workflows", "gateway", "models", "providers", "secrets"})
+                             "settings", "workflows", "gateway", "models", "providers", "secrets", "modes"})
 IMPORT_METADATA = frozenset({"format", "exported_at", "looper_version"})
 
 

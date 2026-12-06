@@ -188,16 +188,15 @@ need no flags; turn them on from the Settings page (see
 [Channels](#channels)).
 
 Moving to a new machine needs the running service. `loopercli config export
-looper-config.json` writes `looper-config/v4` (secrets become placeholders;
+looper-config.json` writes `looper-config/v5` (secrets become placeholders;
 `--include-projects` adds projects). `loopercli --json config import
 looper-config.json` previews it, and `loopercli config import --apply
 <import_id>` writes it. Both need the operator token (`--operator-token-file`,
 default stdin). Settings does both too, under "Move to another machine".
-`looper config` only writes the ops file (`init-ops`). A file that is not
-`looper-config/v4` is refused before anything is written. Import an older file
-on v2.13.165, upgrade that installation and database, then export v4 with this
-release. v2.13.165 may still export v3, so exporting there again does not
-produce v4. A disposable v2.13.165 installation can do the import.
+`looper config` only writes the ops file (`init-ops`). Imports accept
+`looper-config/v4` and `looper-config/v5`. To migrate an older file, import it
+on v2.13.165, upgrade that installation and database, then export v5 with this
+release. A disposable v2.13.165 installation can do the import.
 
 ### 4. Run as a service
 
