@@ -7,6 +7,8 @@ pool on the bus that answers each dispatch with a scripted result.
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import hashlib
 import json
@@ -99,7 +101,7 @@ def _exchange_binds_caps(agent_db, monkeypatch, tmp_path, read_only, expected_ca
             AgentSettings(max_budget_usd=2), AgentSettings(max_budget_usd=1)]))
         monkeypatch.setattr(agent, "_read_execution", AsyncMock(return_value=ProjectExecution(task_budget_usd=8)))
         monkeypatch.setattr(module.db_llm_records, "task_costs", AsyncMock(return_value={"cap-task": {"cost_usd": 3}}))
-        launch = Launch(AgentSettings(), role=module.AgentType.PLANNER)
+        launch = Launch(AgentSettings(), role=module.AgentType.PLANNER, use_id=launch_use_id(module.AgentType.PLANNER))
         process = module._Process([], None, module.SystemPrompt("Inspect"), launch)
         assert await agent._exchange("Inspect", process, 2) == "Inspected"
         assert isinstance(agent._claude.set_turn_tools.call_args.args[0], PlannerTurnTools)

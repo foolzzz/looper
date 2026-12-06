@@ -7,6 +7,8 @@ implementations and vault reads run normally. All files/listeners are disposable
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import json
 import shutil
@@ -54,7 +56,7 @@ def _launch(role: str, library: AgentLibrary = AgentLibrary(), *, endpoint: str 
                             base_url=endpoint, api_key="sk-disposable-provider")
     profile = resolved_profile("agent-pi-test", "test", RuntimeSpec("rt-pi", "pi", "pi", capabilities=CAPABILITIES),
                            provider, "selected", "")
-    return Launch(AgentSettings(profile=profile), library=library, role=AgentType(role), access=Access.CONSULT if consult else None)
+    return Launch(AgentSettings(profile=profile), library=library, role=AgentType(role), access=Access.CONSULT if consult else None, use_id=launch_use_id(AgentType(role)))
 
 
 def test_pi_advertises_only_the_rfc_capabilities_and_supported_roles() -> None:

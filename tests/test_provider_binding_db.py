@@ -8,6 +8,8 @@ the provider endpoints are never contacted.
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import json
 import os
@@ -135,7 +137,7 @@ def test_pi_bridge_reads_the_materialized_scoped_library_after_loading_settings(
             ops = PlannerOps(None, url=url)
             token = ops.issue(await _task(tmp_path))
             library = await ops.library_with_server(library, tmp_path, token)
-        launch = Launch(settings=settings, library=library, role=AgentType(role))
+        launch = Launch(settings=settings, library=library, role=AgentType(role), use_id=launch_use_id(AgentType(role)))
         assert not {"LOOPER_AGENT_URL", "LOOPER_AGENT_TOKEN"} & dict(launch.env).keys()
         environment = launch.environment()
         assert environment["LOOPER_AGENT_URL"] == url
@@ -648,7 +650,7 @@ def test_current_claude_binding_keeps_auth_model_and_planner_reads(case: str, tm
               "ANTHROPIC_BASE_URL": "https://inherited.example.test/", "ANTHROPIC_DEFAULT_HAIKU_MODEL": "old"}
     with patch.dict(os.environ, parent, clear=True):
         for role in AgentType:
-            launch = Launch(AgentSettings(profile=profile, system_prompt_mode=SystemPromptMode(mode or "append")), role=role)
+            launch = Launch(AgentSettings(profile=profile, system_prompt_mode=SystemPromptMode(mode or "append")), role=role, use_id=launch_use_id(role))
             env = launch.environment()
             proxy = url.startswith("https://proxy.")
             assert env.get("ANTHROPIC_BASE_URL") == (parent["ANTHROPIC_BASE_URL"] if auth == "oauth" else url or None)

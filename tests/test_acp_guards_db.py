@@ -272,7 +272,7 @@ def test_launch_refusals_record_reason_and_never_spawn(monkeypatch, tmp_path, re
                                   frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
     profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
                                ADAPTERS["acp"].capabilities), provider, "review-model")
-    launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot)
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot, use_id="reviewer")
     current = replace(snapshot, enabled=False) if reason == "disabled" else replace(
         snapshot, model="different-model") if reason == "pairing" else snapshot
     monkeypatch.setattr(settings, "read", AsyncMock(return_value=current))
@@ -316,7 +316,7 @@ def test_launch_record_masks_argv_and_keeps_command_identity():
                                ADAPTERS["acp"].capabilities), provider, "review-model")
     config = AcpReviewerSettings(True, ("/example/bin/grok", "agent", "stdio", "--api-key", "synthetic-secret"),
                                  "review-model", "Review account")
-    record = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=config).record()
+    record = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=config, use_id="reviewer").record()
     assert record["acp_command"] == {"argv": ["grok", "agent", "stdio", "--api-key", "***"],
         "account": "Review account", "model": "review-model", "config_dir_is_scratch": True}
     assert "synthetic-secret" not in json.dumps(record)
@@ -361,7 +361,7 @@ def test_acp_prices_never_borrow_builtin_prices_for_a_matching_model_name():
                                   frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
     profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
                                ADAPTERS["acp"].capabilities), provider, "gpt-6-sol")
-    price = Launch(AgentSettings(profile=profile)).price.model_price(profile.model)
+    price = Launch(AgentSettings(profile=profile), use_id="task_manager").price.model_price(profile.model)
     assert price.input_usd_per_mtok is None and price.output_usd_per_mtok is None
 
 

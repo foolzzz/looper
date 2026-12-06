@@ -6,6 +6,8 @@ runner's own enforcement of an empty built-in set is in tests/test_dsh_runner_pl
 """
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 from pathlib import Path
 
 import pytest
@@ -23,7 +25,7 @@ PROJECT_MARKER = "PROJECT-INSTRUCTION-MARKER-7c1e"
 
 def _platform(role: AgentType = AgentType.MANAGER) -> Launch:
     base = launch(role)
-    return Launch(base.settings, EMPTY_LIBRARY, role=role, access=Access.PLATFORM_TOOLS)
+    return Launch(base.settings, EMPTY_LIBRARY, role=role, access=Access.PLATFORM_TOOLS, use_id=launch_use_id(role))
 
 
 def _cwd(tmp_path: Path) -> Path:

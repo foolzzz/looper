@@ -8,6 +8,8 @@ exercised in test_dsh_sdk_launch_installed.py). Each test that guards a check na
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import hashlib
 import json
@@ -345,7 +347,7 @@ ENTRY = {"id": "ro", "name": "@synthetic/ro", "version": "0.0.1", "fingerprint":
 def test_an_explorer_and_a_consult_get_the_profile_without_plugins_and_an_audit_line(kwargs, caplog):
     settings = _settings(ENTRY)
     with caplog.at_level("INFO"):
-        started = Launch(settings, **kwargs)
+        started = Launch(settings, **kwargs, use_id=launch_use_id(kwargs.get("role")))
     assert not started.settings.profile.engine_options.dsh_plugins
     assert started.plugins_dropped and "plugin-profile" in started.plugins_dropped
     assert "@synthetic/ro@0.0.1" in started.plugins_dropped
@@ -356,20 +358,20 @@ def test_an_explorer_and_a_consult_get_the_profile_without_plugins_and_an_audit_
 def test_the_dropped_plugins_audit_line_is_in_the_run_record_not_only_the_log():
     """The record is what the run recorder stores durably; a launch that dropped nothing adds no key.
     Mutation: leave ``plugins_dropped`` out of ``Launch.record`` and this turns red."""
-    dropped = Launch(_settings(ENTRY), role=AgentType.EXPLORER, access=Access.EXPLORE).record()
+    dropped = Launch(_settings(ENTRY), role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer").record()
     assert "@synthetic/ro@0.0.1" in dropped["plugins_dropped"] and "plugin-profile" in dropped["plugins_dropped"]
-    assert "plugins_dropped" not in Launch(_settings(ENTRY), role=AgentType.WORKER).record()
-    assert "plugins_dropped" not in Launch(_settings(), role=AgentType.EXPLORER, access=Access.EXPLORE).record()
+    assert "plugins_dropped" not in Launch(_settings(ENTRY), role=AgentType.WORKER, use_id="worker").record()
+    assert "plugins_dropped" not in Launch(_settings(), role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer").record()
 
 
 @pytest.mark.parametrize("kwargs", [dict(role=AgentType.WORKER), dict(role=AgentType.REVIEWER), dict()])
 def test_any_other_launch_keeps_the_profile_as_it_is(kwargs):
     settings = _settings(ENTRY)
-    started = Launch(settings, **kwargs)
+    started = Launch(settings, **kwargs, use_id=launch_use_id(kwargs.get("role")))
     assert started.settings is settings and started.plugins_dropped is None
 
 
 def test_a_profile_without_plugins_is_launched_untouched():
     settings = _settings()
-    started = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
+    started = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
     assert started.plugins_dropped is None

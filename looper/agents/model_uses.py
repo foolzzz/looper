@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from types import MappingProxyType
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
@@ -213,6 +214,16 @@ def counted_roles(use: ModelUse) -> tuple[AgentType, ...]:
     if use.follows is Follows.SEAT:
         return (AgentType.WORKER, AgentType.REVIEWER)
     return (use.role,)
+
+
+# The legacy direct Task Manager inherits its profile's prompt mode with role=None.
+LAUNCH_ROLES = MappingProxyType({
+    **{use.id: frozenset((*counted_roles(use), None) if use.role is AgentType.TASK_MANAGER
+                        else counted_roles(use)) for use in REGISTRY},
+    # Diagnostics and prompt preview never execute these launches.
+    "processor.profile_check": frozenset(use.role for use in REGISTRY if use.group is Group.MESSAGE_PROCESSING),
+    "prompt_preview": frozenset(use.role for use in REGISTRY),
+})
 
 
 @dataclass(frozen=True)
@@ -494,10 +505,10 @@ def _launch_stop(use: ModelUse, settings: AgentSettings) -> str | None:
 
     if use.role in (AgentType.PROCESSOR, AgentType.LEADS_CHECK):
         return unrecorded_run_problem(
-            Launch(settings, role=use.role), subject=_named(use.role), cap_clause="the run's cap cannot hold")
+            Launch(settings, role=use.role, use_id=use.id), subject=_named(use.role), cap_clause="the run's cap cannot hold")
     if use.role in SPAWN_ROLES or use.role is AgentType.EXPLORER:
         return unrecorded_run_problem(
-            Launch(settings, role=use.role), subject="a spawned run", cap_clause="no spend cap can hold")
+            Launch(settings, role=use.role, use_id=use.id), subject="a spawned run", cap_clause="no spend cap can hold")
     if use.id == "consult" and price_blocks_cap(settings.profile):
         return ("its model has no full price with its provider, so room_consult_budget_usd cannot hold")
     return None

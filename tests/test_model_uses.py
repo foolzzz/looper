@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 from dataclasses import replace
 
 import pytest
@@ -363,7 +365,7 @@ def test_a_gateway_profile_is_refused_where_the_launch_refuses_it_and_consult_ca
         settings = _installed(profile, role)
         view = assemble_use(_BY_ID[use_id], settings, catalog, ())
         expected = unrecorded_run_problem(
-            Launch(settings[role], role=role), subject=subject, cap_clause=cap_clause)
+            Launch(settings[role], role=role, use_id=launch_use_id(role)), subject=subject, cap_clause=cap_clause)
         assert expected and "runnable" not in view and view["problem"] == expected
         assert view["compatible_profiles"][0]["compatible"] is False
         assert Incompatibility.GATEWAY_TRANSLATED.value in view["compatible_profiles"][0]["reasons"]
@@ -388,7 +390,7 @@ def test_a_model_with_no_full_price_is_a_problem_where_the_launch_refuses_it() -
     processor = _installed(profile, AgentType.PROCESSOR)
     processor_view = assemble_use(_BY_ID["processor.subscription"], processor, catalog, ())
     assert processor_view["problem"] == unrecorded_run_problem(
-        Launch(processor[AgentType.PROCESSOR], role=AgentType.PROCESSOR),
+        Launch(processor[AgentType.PROCESSOR], role=AgentType.PROCESSOR, use_id="processor.subscription"),
         subject=_named(AgentType.PROCESSOR), cap_clause="the run's cap cannot hold")
     assert "runnable" not in processor_view and "no full price" in processor_view["problem"]
     assert processor_view["compatible_profiles"][0]["compatible"] is False
@@ -396,13 +398,13 @@ def test_a_model_with_no_full_price_is_a_problem_where_the_launch_refuses_it() -
     advisor = _installed(profile, AgentType.ADVISOR)
     advisor_view = assemble_use(_BY_ID["advisor"], advisor, catalog, ())
     assert advisor_view["problem"] == unrecorded_run_problem(
-        Launch(advisor[AgentType.ADVISOR], role=AgentType.ADVISOR),
+        Launch(advisor[AgentType.ADVISOR], role=AgentType.ADVISOR, use_id="advisor"),
         subject="a spawned run", cap_clause="no spend cap can hold")
     assert advisor_view["compatible_profiles"][0]["compatible"] is False
     explorer = _installed(profile, AgentType.EXPLORER)
     explorer_view = assemble_use(_BY_ID["explorer"], explorer, catalog, ())
     assert explorer_view["problem"] == unrecorded_run_problem(
-        Launch(explorer[AgentType.EXPLORER], role=AgentType.EXPLORER),
+        Launch(explorer[AgentType.EXPLORER], role=AgentType.EXPLORER, use_id="explorer"),
         subject="a spawned run", cap_clause="no spend cap can hold")
     assert "no full price" in explorer_view["problem"]
     assert explorer_view["compatible_profiles"][0]["compatible"] is False

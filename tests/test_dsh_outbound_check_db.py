@@ -8,6 +8,8 @@ timeout, a crash, an empty or an unparseable result BLOCKS (fail-closed), and on
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import json
 import sys
 from dataclasses import replace
@@ -144,7 +146,7 @@ def test_a_memory_run_on_dsh_is_private_its_record_keeps_no_text(monkeypatch: py
 
     async def test(pool: Any) -> None:
         child = spawn.ChildRun(spawn.SpawnKind[kind], SystemPrompt("p", {}), "the vault text", timeout_s=20,
-                               max_turns=1, role=AgentType(role), private=True)
+                               max_turns=1, role=AgentType(role), private=True, use_id=launch_use_id(AgentType(role)))
         done = await spawn.run_child(child, parent=spawn.SpawnParent(None), settings=_dsh_settings(tmp_path, reply="a typed reply"),
                                      cap_usd=1.0, runtime_root=tmp_path / "rt")
         assert done.failure is None and done.output == "a typed reply"

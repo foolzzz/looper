@@ -6,6 +6,8 @@ points at a server where it may create (and then drop) a database of its own.
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import dataclasses
 import json
@@ -214,7 +216,7 @@ print(json.dumps({'type': 'agent_settled', 'aborted': False}))
 
         def launch(self, role: str) -> str:
             kind = agent_settings.AgentType(role)
-            launch = agent_settings.Launch(agent_settings.resolve(kind, self.layers), role=kind)
+            launch = agent_settings.Launch(agent_settings.resolve(kind, self.layers), role=kind, use_id=launch_use_id(kind))
             prompt = tmp_path / "prompt.md"
             prompt.write_text("Disposable eval stand-in", encoding="utf-8")
             command = launch.runtime.run_command(launch.executable("must-not-run-claude"), cwd=self.work,

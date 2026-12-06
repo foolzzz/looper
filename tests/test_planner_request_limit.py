@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 from unittest.mock import AsyncMock
 
@@ -27,7 +29,7 @@ async def _exchange(agent, tmp_path, runtime_caps: bool, monkeypatch):
     agent._ops = SimpleNamespace(begin_turn=Mock(), end_turn=Mock())
     agent._claude = SimpleNamespace(set_turn_tools=Mock(), set_turn_budget=Mock(), totals=Usage(), started=False,
                                     pid=None, run_turn=AsyncMock(return_value=ResidentTurn(dict(CAPPED))))
-    launch = Launch(AgentSettings(), role=module.AgentType.PLANNER)
+    launch = Launch(AgentSettings(), role=module.AgentType.PLANNER, use_id=launch_use_id(module.AgentType.PLANNER))
     monkeypatch.setattr(launch.runtime, "caps_turn_requests", runtime_caps, raising=False)
     process = module._Process([], None, module.SystemPrompt("Plan it"), launch)
     return await agent._exchange("Plan it", process, 2)

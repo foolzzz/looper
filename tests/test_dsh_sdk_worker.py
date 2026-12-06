@@ -4,6 +4,8 @@ installed-process version of the end-to-end run is tests/test_dsh_sdk_worker_ins
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import json
 import os
@@ -358,7 +360,7 @@ def test_other_roles_and_consults_never_take_the_sdk_path(setup, monkeypatch, ro
     monkeypatch.setattr(dsh_runner.DshRunnerRuntime, "hosted_run", lambda self, *a, **k: calls.append(1) or "runner")
     monkeypatch.setattr(s.manager, "start", lambda *a, **k: pytest.fail("the sdk transport started a process"))
     base = s.launch(role)
-    launch = Launch(base.settings, base.library, role=AgentType(role), access=access)
+    launch = Launch(base.settings, base.library, role=AgentType(role), access=access, use_id=launch_use_id(AgentType(role)))
     assert launch.no_tools is no_tools
     assert s.run(launch) == "runner" and calls == [1]
     assert not (s.manager.session_dir).exists() or not list(s.manager.session_dir.iterdir())
@@ -419,7 +421,7 @@ def test_a_launch_the_sdk_path_cannot_serve_is_refused_before_any_process(setup)
 
 
 def _read_only(launch):
-    return Launch(launch.settings, launch.library, role=AgentType.WORKER, access=Access.READ_ONLY)
+    return Launch(launch.settings, launch.library, role=AgentType.WORKER, access=Access.READ_ONLY, use_id="worker")
 
 
 def test_a_read_only_worker_is_composed_with_the_read_tools_only(setup):

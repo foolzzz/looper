@@ -57,7 +57,7 @@ def _launch(*, executable: str = "codex", library: AgentLibrary | None = None,
                                    RuntimeSpec("rt-codex", "codex", "codex", executable, CODEX.capabilities),
                                    resolved.model.id, effort or None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(),
-                  knowledge or AgentKnowledge())
+                  knowledge or AgentKnowledge(), use_id="task_manager")
 
 
 # --- Events ---

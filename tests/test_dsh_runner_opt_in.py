@@ -1,6 +1,8 @@
 """DSH's opt-in binds all roles to private, policy-checked runner sessions."""
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 from dataclasses import replace
 import hashlib
@@ -39,7 +41,7 @@ def launch(role=AgentType.MANAGER, **provider_fields):
         "catalog": (CatalogModel(MODEL, context_window=1048576),), **provider_fields})
     profile = resolved_profile("dsh-profile", "DSH", RuntimeSpec("rt-dsh", "DSH", "dsh"),
                                provider, MODEL, "high")
-    return Launch(AgentSettings(profile=profile), role=role)
+    return Launch(AgentSettings(profile=profile), role=role, use_id=launch_use_id(role))
 
 
 @pytest.fixture

@@ -56,7 +56,7 @@ def _launch(runtime_type: str, mode: SystemPromptMode | None = None, *, oauth: b
     profile = ResolvedAgentProfile("profile", "test", RuntimeSpec("runtime", "test", runtime_type,
                                   capabilities=runtime.capabilities), model.id, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, system_prompt_mode=mode or SystemPromptMode.APPEND),
-                  role=AgentType.WORKER)
+                  role=AgentType.WORKER, use_id="worker")
 
 
 def _sent_looper_text(runtime_type: str, mode: SystemPromptMode, command: list[str]) -> str:

@@ -341,7 +341,7 @@ async def _spawn(pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, 
     parent = await llm_records.start_record(agent_id=f"planner-{task}", task_id=task)
     settings = settings or await load_agent_settings("worker", None, task)
     child = spawn.ChildRun(spawn.SpawnKind.ADVISOR, SystemPrompt("ADVISOR CONTRACT", {}),
-                           '{"v": "advice_request/1"}', timeout_s=timeout)
+                           '{"v": "advice_request/1"}', timeout_s=timeout, use_id="advisor")
     outcome = await spawn.spawn(spawn.SpawnKind.ADVISOR, spawn.SpawnParent(task, step, parent),
                                 {"source": "optional"}, {"request": {"v": "advice_request/1"}}, settings, budget,
                                 child=child, runtime_root=tmp_path / "runtime",

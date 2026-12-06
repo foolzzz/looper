@@ -1,5 +1,7 @@
 """DSH policy, headless launch and stream lifecycle through real subprocesses."""
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import hashlib
 import json
@@ -108,7 +110,7 @@ def _prompt_launch(monkeypatch, custom=""):
     runtime = _register_prompt_runtime(monkeypatch)
     profile = resolved_profile("dsh-prompt", "DSH prompt", RuntimeSpec("dsh", "DSH", runtime.type),
                                PROVIDER, "deepseek-flash", custom_prompt=custom)
-    return Launch(AgentSettings(profile=profile), role=AgentType.WORKER)
+    return Launch(AgentSettings(profile=profile), role=AgentType.WORKER, use_id="worker")
 
 
 def _node(tmp_path, script, *args):
@@ -946,7 +948,7 @@ def _run_launch(tmp_path, *, budget=None, role="worker", model="deepseek-flash")
     profile = resolved_profile("dsh-test", "DSH test", RuntimeSpec("dsh-test", "DSH", "dsh", "", runtime.capabilities),
                            PROVIDER, model, "high")
     return Launch(AgentSettings(profile=profile, max_budget_usd=budget),
-                  AgentLibrary(mcp_config=str(source), role=role), role=AgentType(role))
+                  AgentLibrary(mcp_config=str(source), role=role), role=AgentType(role), use_id=launch_use_id(AgentType(role)))
 
 
 @pytest.mark.parametrize("window", [200_000, 100_000, None])

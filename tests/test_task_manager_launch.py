@@ -1,6 +1,8 @@
 """Task Manager operator launch and the review-hook launch boundary."""
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import json
 import os
@@ -21,7 +23,7 @@ from looper.agents.runtimes import CLAUDE_CODE
 
 
 def launch(**fields):
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 
 def test_operator_command_golden(tmp_path):

@@ -36,7 +36,7 @@ def _launch(runtime: str, provider: ProviderSpec | None = None) -> Launch:
     profile = resolved_profile(f"agent-{runtime}", f"{runtime}/gpt-5.5",
                            RuntimeSpec(f"rt-{runtime}", runtime, runtime, runtime, adapter(runtime).capabilities),
                            provider, "gpt-5.5", "low")
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 def _repository(tmp_path: Path, **files: str) -> Path:

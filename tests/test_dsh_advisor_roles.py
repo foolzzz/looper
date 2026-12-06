@@ -7,6 +7,8 @@ prompt; only a launch without tools replaces it.
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import json
 import os
 import stat
@@ -81,7 +83,7 @@ def _settings(tmp_path) -> AgentSettings:
 def test_a_spawned_run_launches_for_every_opened_role(tmp_path, role):
     settings = _settings(tmp_path)
     extraction = role in {"processor", "leads_check"}  # run by the processor module, not by a spawned child
-    launch = Launch(settings, role=AgentType(role), access=None if role == "processor" else Access.ADVISOR)
+    launch = Launch(settings, role=AgentType(role), access=None if role == "processor" else Access.ADVISOR, use_id=launch_use_id(AgentType(role)))
     if not extraction:
         assert spawn._problem(settings, launch, role) is None
     assert processor._problem(settings, AgentType(role)) is None
@@ -116,7 +118,7 @@ def test_a_dsh_launch_with_tools_still_appends_whatever_its_role_asks_for(tmp_pa
     appending to its own prompt for them, and for every launch with tools."""
     base = _run_launch(tmp_path)
     settings = replace(base.settings, system_prompt_mode=SystemPromptMode.REPLACE)
-    launch = Launch(settings, base.library, role=role, access=access)
+    launch = Launch(settings, base.library, role=role, access=access, use_id=launch_use_id(role))
     assert not launch.no_tools
     assert launch.system_prompt_mode is SystemPromptMode.APPEND
     assert not can_replace_for(DSH, launch)
@@ -304,7 +306,7 @@ def test_only_dsh_is_exempt_from_the_cache_split_of_a_provider_priced_cost(tmp_p
     claude = adapter("claude-code")
     profile = resolved_profile("cc", "Claude Code on a gateway", RuntimeSpec("cc", "Claude Code", "claude-code", "",
                                claude.capabilities), PROVIDER, "glm-5.3", "high")
-    launch = Launch(AgentSettings(profile=profile), role=AgentType.ADVISOR, access=Access.ADVISOR)
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.ADVISOR, access=Access.ADVISOR, use_id="advisor")
     assert launch.cost_source is CostSource.PROVIDER_PRICE
     assert launch.price.model_price("glm-5.3").cache_write_1h_usd_per_mtok is None  # a price with one write price
     assert _split_is_required(launch, wrote)
@@ -323,7 +325,7 @@ def test_a_run_directory_that_cannot_be_created_is_an_unavailable_run_not_an_exc
     import asyncio
 
     child = spawn.ChildRun(spawn.SpawnKind.ADVISOR, SystemPrompt("p", {}), "turn", timeout_s=5,
-                           role=AgentType.ADVISOR, run_id="abc123def456")
+                           role=AgentType.ADVISOR, run_id="abc123def456", use_id="advisor")
     spawn._directory(spawn.SpawnKind.ADVISOR, "abc123def456").mkdir()  # the name is taken
     launch = _run_launch(tmp_path)
     result = asyncio.run(spawn.run_child(child, parent=spawn.SpawnParent(None), settings=launch.settings,

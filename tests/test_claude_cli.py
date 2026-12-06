@@ -8,6 +8,8 @@ Planner's read-only flags, the system prompt file flags, and the run record.
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import json
 from pathlib import Path
@@ -31,7 +33,7 @@ def _priced_launch() -> Any:
                             base_url="https://example.invalid/anthropic", api_key="test-key",
                             catalog=(CatalogModel("m-main", input_usd_per_mtok=2.0, output_usd_per_mtok=10.0),))
     runtime = RuntimeSpec("rt-claude-code", "claude-code", "claude-code", "", adapter("claude-code").capabilities)
-    return Launch(AgentSettings(profile=resolved_profile("agent-x", "claude-code/m-main", runtime, provider, "m-main")))
+    return Launch(AgentSettings(profile=resolved_profile("agent-x", "claude-code/m-main", runtime, provider, "m-main")), use_id="task_manager")
 
 
 def _builtin_launch(**fields: Any) -> Any:
@@ -39,7 +41,7 @@ def _builtin_launch(**fields: Any) -> Any:
     from looper.agents.agent_settings import AgentSettings, Launch
     from looper.agents.profile_registry import builtin_resolved_profile
 
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 
 @pytest.mark.parametrize("bypass", [
@@ -1160,7 +1162,7 @@ def _teams_launch(role: AgentType | None, *, teams: bool, consult: bool = False)
     from looper.agents.profile_registry import builtin_resolved_profile
 
     return Launch(AgentSettings(profile=replace(builtin_resolved_profile(), agent_teams=teams)), role=role,
-                  access=Access.CONSULT if consult else None)
+                  access=Access.CONSULT if consult else None, use_id=launch_use_id(role))
 
 
 def _denied(args: list[str]) -> list[str]:

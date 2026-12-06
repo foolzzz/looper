@@ -65,7 +65,7 @@ def _launch(*, executable: str = "omp", library: AgentLibrary | None = None,
                                    resolved.model.id, effort or None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env, max_budget_usd=budget),
                   library or AgentLibrary(),
-                  knowledge or AgentKnowledge())
+                  knowledge or AgentKnowledge(), use_id="task_manager")
 
 
 def test_a_suffix_free_deepseek_model_gets_its_million_token_catalog_window() -> None:

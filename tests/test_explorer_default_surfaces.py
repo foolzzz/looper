@@ -4,6 +4,8 @@
 before the explorer implementation (main 9e416f798214). A token, block, section or config entry added since is not
 compared. A changed, reordered or removed recorded item fails.
 """
+from tests.launch_test_support import launch_use_id
+
 from dataclasses import replace
 import ast
 import hashlib
@@ -38,7 +40,7 @@ def surfaces(kind, role):
             base_url='' if login else 'https://endpoint.example.invalid/v1')
         profile = resolved_profile('profile', 'profile', RuntimeSpec('runtime', kind, kind,
             capabilities=runtime.capabilities), provider, 'deepseek-flash' if kind == 'dsh' else 'selected')
-        launch = Launch(AgentSettings(profile=profile), role=AgentType(role))
+        launch = Launch(AgentSettings(profile=profile), role=AgentType(role), use_id=launch_use_id(AgentType(role)))
     args = (runtime.launch_args(launch, cwd='/project') if kind == 'claude-code' else launch.args())
     result = {'argv': args, 'tools': list(runtime.loaded_sources(launch).mcp_servers),
         'prompts': [vars(block) for block in runtime.prompt_blocks(launch, 'Harness\nRole\nContract')]}

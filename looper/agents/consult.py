@@ -341,7 +341,7 @@ class ConsultService:
             raise _Failed(FallbackReason.RUNTIME_CANNOT, "the seat's Agent Profile now runs on another runtime or "
                                                          "provider than its session")
         budget = min(limits.consult_budget_usd, settings.max_budget_usd or limits.consult_budget_usd)
-        launch = Launch(replace(settings, max_budget_usd=budget), role=agent, access=Access.CONSULT)
+        launch = Launch(replace(settings, max_budget_usd=budget), role=agent, access=Access.CONSULT, use_id="consult")
         launch = await llmrec.attach(launch, agent_id=run_id, task_id=task_id)
         from .llmrec.gateway import price_blocks_cap
 

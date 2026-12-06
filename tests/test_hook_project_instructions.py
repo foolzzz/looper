@@ -3,6 +3,8 @@ files in its system prompt itself; a run's record names exactly the files that r
 
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -25,7 +27,7 @@ COMMANDS = ("run_command", "resident_command")
 
 def _launch(**kwargs: Any) -> Launch:
     profile = resolved_profile("agent-claude-code-opus", "claude-code/opus", BUILTIN_RUNTIME, BUILTIN_PROVIDER, "opus")
-    return Launch(AgentSettings(profile=profile), **{"role": AgentType.WORKER, **kwargs})
+    return Launch(AgentSettings(profile=profile), **{"role": AgentType.WORKER, **kwargs}, use_id=launch_use_id({'role': AgentType.WORKER, **kwargs}.get("role")))
 
 
 def _project(tmp_path: Path, files: dict[str, str]) -> tuple[Path, Path]:

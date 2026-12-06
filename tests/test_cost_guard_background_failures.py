@@ -1,4 +1,6 @@
 """Budget refusal is control state, including a refusal of an advisor retry."""
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -23,7 +25,7 @@ def test_advisor_budget_denial_does_not_retry_and_preserves_already_booked_spend
     call = AsyncMock(side_effect=[prior, denied] if retry else denied)
     monkeypatch.setattr(advisor, 'call', call)
     async def body():
-        child = ChildRun(SpawnKind.ADVISOR, SystemPrompt('prompt'), 'request', 10, role=AgentType(role))
+        child = ChildRun(SpawnKind.ADVISOR, SystemPrompt('prompt'), 'request', 10, role=AgentType(role), use_id=launch_use_id(AgentType(role)))
         result, spent = await advisor._run(child, spawn_id=1,
             brief=advisor.Brief('synthetic-task', None, 1, advisor.Source.OPTIONAL), settings=SimpleNamespace(),
             cap_usd=1, runtime_root=tmp_path, claude_bin='stand-in', parse=str)

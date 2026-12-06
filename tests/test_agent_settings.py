@@ -220,7 +220,7 @@ class TestEnvironment:
         monkeypatch.setenv("TZ", "Asia/Shanghai")
         launch = Launch(replace(
             resolve("worker", {(Layer.SYSTEM, None): LayerValues(env=(("TZ", "UTC"), ("LANG", "C.UTF-8")))}),
-            profile=builtin_resolved_profile()))
+            profile=builtin_resolved_profile()), use_id="task_manager")
         env = launch.environment()
         assert "LOOPER_SERVER_ONLY" not in env
         assert (env["TZ"], env["LANG"]) == ("UTC", "C.UTF-8")
@@ -231,11 +231,11 @@ class TestEnvironment:
         # A profile without agent teams still gets an explicit child environment; the built-in profile
         # adds its agent teams variable.
         monkeypatch.delenv(AGENT_TEAMS, raising=False)
-        plain = Launch(resolve("worker", {(Layer.SYSTEM, None): LayerValues(profile=_profile("opus"))}))
+        plain = Launch(resolve("worker", {(Layer.SYSTEM, None): LayerValues(profile=_profile("opus"))}), use_id="task_manager")
         marked = {child_env.AGENT_RUN_ENV: "agent"}
         assert plain.environment() == {**child_env.inherited(), **marked} and plain.env_sha256 is None
-        assert Launch(_builtin_settings()).environment() == {**child_env.inherited(), AGENT_TEAMS: "1", **marked}
-        assert Launch(_builtin_settings(), role=AgentType.WORKER).environment()[child_env.AGENT_RUN_ENV] == "worker"
+        assert Launch(_builtin_settings(), use_id="task_manager").environment() == {**child_env.inherited(), AGENT_TEAMS: "1", **marked}
+        assert Launch(_builtin_settings(), role=AgentType.WORKER, use_id="worker").environment()[child_env.AGENT_RUN_ENV] == "worker"
 
 
 class TestReviewerHarness:
@@ -270,7 +270,7 @@ class TestRecord:
                   (Layer.PROJECT, None): LayerValues(run_budget_usd=0.5),
                   (Layer.ROLE_PROJECT, AgentType.WORKER): LayerValues(harness_prompt="H", env=(("LANG", "C"),))}
         settings = resolve("worker", layers, "proj-a")
-        launch = Launch(settings)
+        launch = Launch(settings, use_id="task_manager")
         record = launch.record()
         assert record["model_choice"] == {"model": "sonnet", "source": "role", "effort": "high"}
         assert record["profile"] == {"id": "agent-sonnet", "name": "claude-code/sonnet", "model": "sonnet",
@@ -291,7 +291,7 @@ class TestRecord:
         from looper.agents.claude_cli import permission_args
 
         # It has agent teams, which keep SendMessage.
-        launch = Launch(_builtin_settings())
+        launch = Launch(_builtin_settings(), use_id="task_manager")
         assert launch.args() == [*permission_args(), "--disallowedTools", "ListAgents", "--model", "opus",
                                  *TEAMMATE_MODE_ARGS]
         assert launch.record() == {

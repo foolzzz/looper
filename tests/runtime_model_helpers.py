@@ -1,5 +1,7 @@
 """Typed launch snapshots for runtime tests starting at the adapter binding boundary."""
 
+from tests.launch_test_support import launch_use_id
+
 from dataclasses import replace
 from typing import Any
 
@@ -36,7 +38,7 @@ def resolved_profile(id: str, name: str, runtime: RuntimeSpec, provider: LegacyP
 
 def builtin_launch(**fields: Any) -> Launch:
     """A launch of the built-in profile (Claude Code's own login) with its resolved model binding."""
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 
 def with_model_name(profile: ResolvedAgentProfile, name: str) -> ResolvedAgentProfile:

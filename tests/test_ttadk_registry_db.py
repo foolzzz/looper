@@ -1,5 +1,7 @@
 """TTADK runtimes register independently and enforce provider pairing on writes."""
 
+from tests.launch_test_support import launch_use_id
+
 from pathlib import Path
 
 import pytest
@@ -35,7 +37,7 @@ def test_existing_native_provider_environment_saves_and_loads_for_every_role(mon
             assert settings.error is None and settings.profile_error is None
             assert settings.profile.id == profile_id
             assert settings.profile.runtime.launcher is runtimes.Launcher.NATIVE
-            assert agent_settings.Launch(settings, role=role).environment()[key] == "1"
+            assert agent_settings.Launch(settings, role=role, use_id=launch_use_id(role)).environment()[key] == "1"
 
     run_db(test, monkeypatch, timeout=30)
 

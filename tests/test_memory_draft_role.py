@@ -1,5 +1,7 @@
 """The private drafting role has its own profile and no executable tools or harness."""
 
+from tests.launch_test_support import launch_use_id
+
 from pathlib import Path
 from dataclasses import replace
 
@@ -24,7 +26,7 @@ def test_drafting_role_has_an_isolated_builtin_profile_and_no_harness():
     profile = settings.profile
     settings = replace(settings, profile=resolved_profile(profile.id, profile.name, profile.runtime,
                                                          profile.provider, profile.model))
-    launch = Launch(settings, role=role, access=Access.ADVISOR)
+    launch = Launch(settings, role=role, access=Access.ADVISOR, use_id=launch_use_id(role))
     command = launch.runtime.run_command("claude", cwd=Path("."), prompt_file=Path("prompt.md"), launch=launch)
     assert command[command.index("--tools") + 1] == ""
     assert "--system-prompt-file" in command
@@ -33,7 +35,7 @@ def test_drafting_role_has_an_isolated_builtin_profile_and_no_harness():
 
 def test_drafting_spawn_uses_its_own_run_kind():
     child = ChildRun(SpawnKind("memory_draft"), SystemPrompt("contract", []), "input", 120,
-                     role=AgentType("memory_draft"), private=True)
+                     role=AgentType("memory_draft"), private=True, use_id=launch_use_id(AgentType('memory_draft')))
     assert child.record_kind == "memory_draft"
     assert child.agent_id.startswith("memory_draft-")
     assert child.record_kind in RUN_KINDS

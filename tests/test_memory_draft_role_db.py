@@ -1,5 +1,7 @@
 """The drafting run kind and role upgrade without rewriting old run rows."""
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 
 import pytest
@@ -99,7 +101,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
         resolved = await agent_settings.load_agent_settings(agent_settings.AgentType.MEMORY_DRAFT)
         prompt = "synthetic private vault body"
         child = ChildRun(SpawnKind.MEMORY_DRAFT, system_prompt(resolved), prompt, 120,
-                         max_turns=1, role=agent_settings.AgentType.MEMORY_DRAFT, private=True)
+                         max_turns=1, role=agent_settings.AgentType.MEMORY_DRAFT, private=True, use_id=launch_use_id(agent_settings.AgentType.MEMORY_DRAFT))
         request = model_call.ChildCall(child, SpawnParent(None), resolved, .15, tmp_path / "runtime", cli)
         done = await model_call.call(request, parse=lambda text: text)
         assert isinstance(done, model_call.CallOk) and done.value == "synthetic private output"

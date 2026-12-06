@@ -1,6 +1,8 @@
 """Per-item output freezes from the fixed pre-retrospective revision."""
 from __future__ import annotations
 
+from tests.launch_test_support import launch_use_id
+
 import asyncio
 import hashlib
 import json
@@ -93,7 +95,7 @@ async def surfaces(project_mode=None):
             RuntimeSpec("synthetic-runtime", runtime_name, runtime_name, runtime.default_executable, runtime.capabilities),
             model.id, "low", resolved_model=resolved)
         for role in (AgentType.PLANNER, AgentType.WORKER, AgentType.REVIEWER):
-            launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), role)
+            launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), role, use_id=launch_use_id(role))
             values[f"argv:{runtime_name}:{role.value}"] = runtime.launch_args(
                 launch, **({"cwd": Path("/synthetic/project")} if runtime_name == "claude-code" else {}))
             values[f"permission:{runtime_name}:{role.value}"] = {

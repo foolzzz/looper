@@ -43,7 +43,7 @@ def _launch(*, model="GPT-5.5", executable="coco", library=None, env=()):
     resolved = ResolvedModel(catalog_model, account, Endpoint(account.id, catalog_model.protocol, ""))
     profile = ResolvedAgentProfile("profile-coco", "Coco", RuntimeSpec("rt-coco", "coco", "coco", executable,
                                    COCO.capabilities), catalog_model.id, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary())
+    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), use_id="task_manager")
 
 
 @pytest.fixture(autouse=True)
@@ -169,7 +169,7 @@ def test_explicit_environment_cannot_replace_loopers_coco_home(name, source):
         profile = launch.profile
         legacy = LegacyAgentProfile(profile.id, profile.name, profile.runtime,
                                     replace(profile.provider, env=setting), profile.model)
-        launch = Launch(AgentSettings(profile=legacy))
+        launch = Launch(AgentSettings(profile=legacy), use_id="task_manager")
     with pytest.raises(RuntimeUnsupported, match=name):
         launch.environment()
 

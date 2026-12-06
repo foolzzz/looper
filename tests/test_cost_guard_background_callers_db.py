@@ -1,4 +1,6 @@
 """Background admission preserves each caller's failure contract and outbound audit boundary."""
+from tests.launch_test_support import launch_use_id
+
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -43,7 +45,7 @@ async def _caller(role, tmp_path):
             runtime_root=tmp_path / 'runtime', claude_bin=command, role=AgentType(role))
     if role in ('advisor', 'advice_check'):
         child = ChildRun(SpawnKind.ADVISOR,
-                         SystemPrompt('Read the request.'), 'Synthetic request', 10, role=AgentType(role), run_kind=role)
+                         SystemPrompt('Read the request.'), 'Synthetic request', 10, role=AgentType(role), run_kind=role, use_id=launch_use_id(AgentType(role)))
         result, _ = await advisor._run(child, spawn_id=123, brief=advisor.Brief(None, None, 1, advisor.Source.OPTIONAL),
             settings=await load_agent_settings(AgentType(role)), cap_usd=0.1, runtime_root=tmp_path / 'runtime',
             claude_bin=command, parse=lambda text: text)

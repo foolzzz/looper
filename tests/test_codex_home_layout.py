@@ -33,7 +33,7 @@ def _launch(*, login: bool = True) -> Launch:
                             "" if login else "https://api.example.test/v1"))
     profile = ResolvedAgentProfile("profile", "Example", RuntimeSpec(
         "runtime", "Codex", "codex", "codex", CodexRuntime.capabilities), model.id, "low", resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge())
+    return Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), use_id="task_manager")
 
 
 def _prompt(root: Path) -> Path:
