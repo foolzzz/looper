@@ -50,6 +50,28 @@ docker compose build looper
 docker/acceptance/upgrade.sh --previous-image looper:local --candidate-image looper:local
 ```
 
+## 派生镜像：Claude Code
+
+从仓库根目录先构建基础镜像，再构建示例。继续使用[安装](#安装)时的 Compose 项目和数据库密码文件。
+
+```sh
+LOOPER_IMAGE=looper:local docker compose -f compose.yaml build looper
+docker build -t looper:claude-code - < docker/examples/claude-code/Dockerfile
+export COMPOSE_FILE=compose.yaml:docker/examples/claude-code/compose.override.yaml
+docker compose up -d --no-build --wait
+```
+
+示例使用 Linux 原生 CLI，以 UID/GID 10001 运行。第二条命令可以加 `--build-arg LOOPER_BASE=<镜像引用>`，选择本机 Docker 已有的其他 Looper 基础镜像。覆盖文件选择派生镜像，并把 `claude_config` 卷挂到 `/var/lib/looper-cli/claude`。后续 Compose 命令请继续使用同一覆盖文件。
+
+- **API key。** 在 **设置 → LLM Providers** 输入密钥并配置端点和模型，然后在该模型的 Agent Profile 中选择 **Claude Code**，并将 profile 分配给对应角色。
+- **OAuth。** 选择使用 `claude-subscription` Provider 的 Claude Code profile。在同一 Compose 项目中执行一次 `docker compose exec looper claude auth login`，按浏览器指引登录。用 `docker compose exec looper claude auth status` 查询状态。Claude Code 将 Linux 登录保存在可写卷上的 `CLAUDE_CONFIG_DIR`，重建容器后仍可读取。CLI 提示登录即将过期时，重新执行登录命令。参见 [Claude Code 凭证管理](https://code.claude.com/docs/en/authentication#credential-management)。
+
+禁止挂载宿主 HOME、宿主凭证目录或宿主钥匙串。构建参数、构建上下文和镜像层均不得包含凭证。
+
+退出登录时执行 `docker compose exec looper claude auth logout`。如需清除卷上的登录和其他 Claude Code 配置，先退出登录，再执行 `docker compose rm -sf looper`。根据实际 Compose 项目名，用 `docker volume rm` 仅删除 `<项目名>_claude_config`。执行 `docker compose up -d --no-build --wait` 重新创建卷后再登录。
+
+更新 CLI 时，参考新版本的 [Anthropic 发布清单](https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.332/manifest.json)，修改示例 Dockerfile 中的 `CLAUDE_VERSION` 和两个 Linux SHA-256 值。重建镜像并用同一个命名卷重建 Looper 容器。GitHub Actions 在原生 amd64 和 arm64 上通过合成 Provider 验证示例。下一个计划中的示例是 Codex。
+
 ## 备份与升级
 
 1. 在维护窗口前备好新旧镜像，按固定摘要核验，并记下旧版本、Compose 项目、卷名及要跟踪的任务。暂停外部写入方和可能写入数据的命令型日程，等待已启动的命令退出。Agent 排空期间仍会放行命令型日程。

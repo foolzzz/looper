@@ -50,6 +50,28 @@ docker compose build looper
 docker/acceptance/upgrade.sh --previous-image looper:local --candidate-image looper:local
 ```
 
+## Derived image: Claude Code
+
+From the repository root, build the base and then the example. Use the same Compose project and database secrets as in [Install](#install).
+
+```sh
+LOOPER_IMAGE=looper:local docker compose -f compose.yaml build looper
+docker build -t looper:claude-code - < docker/examples/claude-code/Dockerfile
+export COMPOSE_FILE=compose.yaml:docker/examples/claude-code/compose.override.yaml
+docker compose up -d --no-build --wait
+```
+
+The example uses the native Linux CLI and runs as UID/GID 10001. Pass `--build-arg LOOPER_BASE=<image-reference>` to the second command to use another locally available Looper base. The override adds the `claude_config` volume at `/var/lib/looper-cli/claude` and selects the derived image. Keep using it for subsequent Compose commands.
+
+- **API key.** Enter the key in **Settings → LLM Providers**, configure the endpoint and model, then select **Claude Code** for the model's Agent Profile. Assign that profile to the appropriate role.
+- **OAuth.** Use a Claude Code profile backed by the `claude-subscription` provider. In the same Compose project, run `docker compose exec looper claude auth login` once and follow the browser instructions. Check with `docker compose exec looper claude auth status`. Claude Code stores the Linux login under `CLAUDE_CONFIG_DIR` on the writable volume, which survives container replacement. Use the same login command when Claude Code asks you to renew it. See [Claude Code credential management](https://code.claude.com/docs/en/authentication#credential-management).
+
+Never mount the host HOME, a host credential directory or the host keychain. Keep credentials out of build arguments, build contexts and image layers.
+
+To sign out, run `docker compose exec looper claude auth logout`. To reset the login and other Claude Code configuration on the volume, sign out, then run `docker compose rm -sf looper`. Remove only the volume named `<project>_claude_config` with `docker volume rm`, using the actual Compose project name. Run `docker compose up -d --no-build --wait` to recreate the volume and then log in again.
+
+To update the CLI, edit `CLAUDE_VERSION` and both Linux SHA-256 values in the example Dockerfile using the versioned [Anthropic release manifest](https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.332/manifest.json) for the new version. Rebuild the image and recreate the Looper container with the same named volume. GitHub Actions checks the example on native amd64 and arm64 using a synthetic provider. Codex is the next planned example.
+
 ## Back up and upgrade
 
 1. Before the maintenance window, stage and verify the old and new images by digest. Record the old version, Compose project, volume names and tasks to observe. Pause external writers and command schedules that can write. Wait for already-running commands to finish. Agent drain still admits command schedules.
