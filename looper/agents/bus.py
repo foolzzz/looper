@@ -251,6 +251,14 @@ class MessageJournal:
         entries = self._entries()
         for _, raw in entries:
             if raw["message_id"] == envelope.message_id:
+                previous = raw["metadata"].get("answer_delivery", {})
+                # A new card starts its text parts at zero. Within the same body or card,
+                # a snapshot taken before a receipt cannot replace the accepted progress.
+                position = (state.get("card_index", -1), state.get("next_part", 0))
+                stored = (previous.get("card_index", -1), previous.get("next_part", 0))
+                if position < stored:
+                    state = previous
+                    break
                 raw["metadata"]["answer_delivery"] = state
                 self._replace(self._journal_path, "".join(json.dumps(item, ensure_ascii=False) + "\n"
                                                          for _, item in entries))
@@ -311,6 +319,7 @@ class MessageBus:
         self._journal_lock = asyncio.Lock()
         self._queued_before_start: set[str] = set()
         self._settling: set[asyncio.Task[None]] = set()
+        self._answer_checkpoints: set[asyncio.Task[None]] = set()
         # A channel send has returned and the outbound loop has not settled yet. A stop during that gap moves the
         # ids into ``_sent_during_shutdown``, which compaction does not clear, so shutdown can mark them again.
         self._send_returned: set[str] = set()
@@ -448,6 +457,19 @@ class MessageBus:
         # Save progress without moving the answer in the journal.
         async with self._journal_lock:
             await self._journal_io(self._journal.checkpoint_answer, envelope, state)
+
+    def checkpoint_answer_receipt(self, envelope: MessageEnvelope, state: dict) -> asyncio.Task[None]:
+        """Queue an accepted part independently of the sending task's cancellation."""
+        task = asyncio.create_task(self.checkpoint_answer(envelope, state))
+        self._answer_checkpoints.add(task)
+
+        def finished(checkpoint: asyncio.Task[None]) -> None:
+            self._answer_checkpoints.discard(checkpoint)
+            if not checkpoint.cancelled() and (error := checkpoint.exception()) is not None:
+                logger.warning("could not checkpoint accepted answer %s", envelope.message_id, exc_info=error)
+
+        task.add_done_callback(finished)
+        return task
 
     async def mark_consumed(self, envelope: MessageEnvelope, turn_id: str) -> None:
         """Durably record that a running turn took this message as input, serialized with append and compaction."""
@@ -596,6 +618,9 @@ class MessageBus:
 
     async def shutdown(self) -> None:
         """Graceful shutdown: compact journal."""
+        # Receipt tasks need the journal lock, even when their sender has already been cancelled.
+        if self._answer_checkpoints:
+            await asyncio.gather(*(asyncio.shield(task) for task in self._answer_checkpoints), return_exceptions=True)
         async with self._journal_lock:
             try:
                 # A barrier is required even before start: channels can publish

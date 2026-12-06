@@ -156,6 +156,7 @@ class Change:
     fields: tuple[str, ...] = ()
     reason: str = ""
     code: str = ""
+    reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -202,7 +203,8 @@ class Plan:
             "changes": [{"section": c.section, "key": c.key, "action": c.action.value,
                          **({"fields": list(c.fields)} if c.fields else {}),
                          **({"reason": c.reason} if c.reason else {}),
-                         **({"code": c.code} if c.code else {})}
+                         **({"code": c.code} if c.code else {}),
+                         **({"reasons": list(c.reasons)} if c.reasons else {})}
                         for c in self.changes if c.action is not Action.UNCHANGED],
             "need_secret": [{"section": n.section, "key": n.key, "names": list(n.names),
                              **({"target": {"kind": n.target[0], "id": n.target[1]}}
@@ -1367,8 +1369,8 @@ class _Importer:
         return [entry for entry in entries if key(entry) not in duplicates]
 
     def record(self, section: str, key: str, action: Action, fields: Sequence[str] = (), reason: str = "",
-               code: str = "") -> None:
-        self.plan.changes.append(Change(section, key, action, tuple(fields), reason, code))
+               code: str = "", reasons: Sequence[str] = ()) -> None:
+        self.plan.changes.append(Change(section, key, action, tuple(fields), reason, code, tuple(reasons)))
 
     def outcome(self, section: str, key: str, current: Any, changed: Sequence[str]) -> Action:
         action = Action.ADDED if current is None else Action.CHANGED if changed else Action.UNCHANGED
@@ -1666,15 +1668,17 @@ class _Importer:
 
     async def model_use_overrides(self, pins: Mapping[str, Any]) -> None:
         from ..db import model_use_profiles
-        from .model_uses import CONSULT, selection_incompatibilities
+        from .model_uses import REGISTRY, selection_incompatibilities
 
+        by_id = {use.id: use for use in REGISTRY}
         for use_id, name in pins.items():
             section = "model_use_overrides"
-            if use_id != CONSULT.id:
+            use = by_id.get(use_id)
+            if use is None or not use.independent:
                 self.record(section, use_id, Action.SKIPPED, reason="the use has no independent profile setting")
                 continue
             if self.client:
-                self.record(section, use_id, Action.SKIPPED, reason="consult settings require operator identity",
+                self.record(section, use_id, Action.SKIPPED, reason=f"{use_id} settings require operator identity",
                             code="operator_only")
                 continue
             if not isinstance(name, str) or name in self.blocked_profiles or name not in self.profiles:
@@ -1684,9 +1688,10 @@ class _Importer:
             provider = self.providers[spec.provider.name][1]
             spec = replace(spec, resolved_model=replace(spec.resolved_model, provider=provider))
             # An export may omit secrets; launch checks their presence on the destination.
-            if reasons := selection_incompatibilities(CONSULT, spec):
-                self.record(section, use_id, Action.SKIPPED, reason=", ".join(reason.value for reason in reasons),
-                            code="incompatible_profile")
+            if reasons := selection_incompatibilities(use, spec):
+                codes = tuple(reason.value for reason in reasons)
+                self.record(section, use_id, Action.SKIPPED, reason=", ".join(codes),
+                            code="incompatible_profile", reasons=codes)
                 continue
             current = None
             if await self.conn.fetchval("SELECT to_regclass('model_use_profile_overrides') IS NOT NULL"):

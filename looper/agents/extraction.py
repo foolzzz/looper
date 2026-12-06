@@ -1195,6 +1195,7 @@ async def execute(runs: Any, run_id: str, schedule: Mapping[str, Any], stream: M
     async def run(reminder: str, budget_usd: float, timeout_s: float) -> processor.ProcessorRun:
         nonlocal previous_record_id
         done = model_call.processor_result(await model_call.call(model_call.ProcessorCall(
+            use_id="processor.extraction",
             owner=schedule["id"], instructions=instructions(
                 kind, schedule["requirement"], types, group=bool(group and group.seqs), rules=rules_on)
             + (f"\n\n{reminder}" if reminder else ""), input_text=found.text, input_ref=reference,

@@ -22,7 +22,7 @@ from tests.fake_claude import fake_claude
 def _request(tmp_path: Path, **changes: Any) -> model_call.ChildCall:
     settings = replace(resolve(AgentType.ADVISOR, {}), profile=builtin_resolved_profile())
     child = ChildRun(SpawnKind.ADVISOR, SystemPrompt("Return the answer as JSON.", {}),
-                     "What is six times seven?", timeout_s=15, role=AgentType.ADVISOR)
+                     "What is six times seven?", timeout_s=15, role=AgentType.ADVISOR, use_id="advisor")
     return model_call.ChildCall(child=child, parent=SpawnParent(None), settings=settings,
                                 cap_usd=0.2, runtime_root=tmp_path / "runtime", **changes)
 
@@ -211,7 +211,7 @@ def test_a_processor_recipe_keeps_its_private_record_inputs_and_maps_only_its_fa
     kwargs = dict(owner="check-owner", instructions="Check the item.", input_text="private input",
                   input_ref={"window": 1}, quiet_word="NONE", budget_usd=0.03, timeout_s=12,
                   runtime_root=tmp_path, claude_bin="chosen-claude", metadata={"check": {"items": 1}},
-                  contract="JSON only", role=AgentType.LEADS_CHECK,
+                  contract="JSON only", role=AgentType.LEADS_CHECK, use_id="leads_check",
                   project_id="project-synthetic", schedule_id="schedule-synthetic")
     done = asyncio.run(model_call.call(model_call.ProcessorCall(**kwargs), parse=int))
     assert seen == [kwargs] and done.execution.profile is profile

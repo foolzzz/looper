@@ -407,6 +407,228 @@ def test_lark_card_text_fallback_accepted_by_the_transport_is_not_sent_twice(
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("scenario", ["text", "notice", "fallback", "lark-card", "telegram-card",
+                                      "telegram-fallback", "telegram-fallback-outbox", "lark-status", "telegram-status"])
+def test_restart_after_channel_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    from telegram.error import BadRequest
+
+    from looper.agents import chat_settings
+    from looper.agents.channels import lark_cli
+    from looper.agents.channels.lark_cli import LarkCliError
+    from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+    channel = "telegram" if scenario.startswith("telegram") else "lark"
+    channel_id = f"channel-{channel}"
+    chat = "99" if channel == "telegram" else "oc_dm"
+    telegram_fallback = scenario.startswith("telegram-fallback")
+    has_card = telegram_fallback or scenario in {"fallback", "lark-card", "telegram-card"}
+    card = card_actions.Card("first\nsecond", CARD.buttons) if telegram_fallback else CARD
+    envelope = _reply(channel_id, chat, [card.to_dict()] if has_card else [])
+    envelope.payload["text"] = card.text if has_card else "reply"
+    if scenario == "notice":
+        notice = Notice(NotifyChannel.LARK, NotifyTarget(TargetKind.USER, ASKER), "notice", channel_id)
+        envelope = MessageEnvelope.create(source=manager_address("manager"), target=envelope.target,
+                                          message_type=MessageType.CHAT_NOTICE, payload=notice.payload())
+
+    async def main() -> None:
+        sent: list[str] = []
+        card_attempts = 0
+        interrupted = False
+
+        async def interrupt(*args: Any, **kwargs: Any) -> None:
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                raise asyncio.CancelledError
+
+        if channel == "lark":
+            async def run_json(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+                nonlocal card_attempts
+                is_card = "--msg-type" in argv and argv[argv.index("--msg-type") + 1] == "interactive"
+                if is_card:
+                    card_attempts += 1
+                    if scenario == "fallback":
+                        raise LarkCliError("card refused", code=999)
+                sent.append("card" if is_card else envelope.payload["text"])
+                return {"data": {"message_id": "om_sent", "chat_id": chat, "thread_id": "omt_sent"}}
+
+            monkeypatch.setattr(lark_cli, "run_json", run_json)
+            adapter = lark.LarkChannelAdapter(
+                allowlist=SenderAllowlist(channel_id, frozenset({ASKER})), runtime_root=tmp_path)
+            if scenario in {"text", "notice", "fallback"}:
+                adapter._transport.inner.on_thread_activity = interrupt
+            elif scenario == "lark-status":
+                adapter._transport.inner.on_thread_activity = AsyncMock()
+        else:
+            adapter, bot = _telegram(tmp_path)
+
+            async def send_message(*, text: str, **kwargs: Any) -> Any:
+                nonlocal card_attempts
+                if "reply_markup" in kwargs:
+                    card_attempts += 1
+                    if telegram_fallback:
+                        if card_attempts == 1:
+                            raise BadRequest("card refused")
+                        sent.append("duplicate card")
+                    else:
+                        sent.append("card")
+                else:
+                    if telegram_fallback and text == "second":
+                        await interrupt()
+                    sent.append(text)
+                return SimpleNamespace(message_id=len(sent))
+
+            bot.send_message = send_message
+            if telegram_fallback:
+                monkeypatch.setattr(adapter, "_split_message", lambda text, **kwargs: text.splitlines())
+        if scenario in {"lark-card", "telegram-card"}:
+            monkeypatch.setattr(card_actions, "bind", interrupt)
+        if scenario.endswith("-status"):
+            monkeypatch.setattr(adapter._status, "finish", interrupt)
+
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        await bus.publish(envelope)
+        adapter._bus = bus
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await adapter.deliver(envelope)
+        finally:
+            bus.mark_send_returned()
+            await bus.shutdown()
+
+        restarted = MessageBus(tmp_path)
+        adapter._bus = restarted
+        if scenario == "telegram-fallback-outbox":
+            monkeypatch.setattr(chat_settings, "_outbound_enabled", True)
+        try:
+            pending = restarted.journal.undelivered()
+            for message in pending:
+                assert (await adapter.deliver(message)).success
+            expected = (["first", "second"] if telegram_fallback
+                        else ["card"] if has_card and scenario != "fallback"
+                        else [envelope.payload["text"]])
+            assert sent == expected
+            assert card_attempts == int(has_card)
+            if scenario.endswith("-status"):
+                assert pending == []
+        finally:
+            await restarted.shutdown()
+
+    asyncio.run(main())
+
+
+def test_answer_receipt_survives_a_concurrent_journal_checkpoint(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from looper.agents.channels.answer_delivery import DirectAnswer
+    from looper.agents.channels.base import note_transport_accepted
+
+    async def main() -> None:
+        bus = MessageBus(tmp_path)
+        first, second = (_reply("channel-lark", "oc_dm", []) for _ in range(2))
+        await bus.publish(first)
+        await bus.publish(second)
+        loop = asyncio.get_running_loop()
+        sending, snapshot_read, accept, accepted = (asyncio.Event() for _ in range(4))
+        release = threading.Event()
+        replace = bus.journal._replace
+
+        def pause_checkpoint(path: Path, contents: str) -> None:
+            if '"other_checkpoint": true' in contents and not release.is_set():
+                loop.call_soon_threadsafe(snapshot_read.set)
+                assert release.wait(5)
+            replace(path, contents)
+
+        monkeypatch.setattr(bus.journal, "_replace", pause_checkpoint)
+
+        async def send(formatted: bool) -> None:
+            sending.set()
+            await accept.wait()
+            note_transport_accepted()
+            accepted.set()
+            await asyncio.Event().wait()
+
+        answer = DirectAnswer(bus, first, "lark", "oc_dm", "reply")
+        delivery = asyncio.create_task(answer.send_part(0, send))
+        try:
+            async with asyncio.timeout(5):
+                await sending.wait()
+                checkpoint = asyncio.create_task(bus.checkpoint_answer(second, {"other_checkpoint": True}))
+                try:
+                    await snapshot_read.wait()
+                    accept.set()
+                    await accepted.wait()
+                    delivery.cancel()
+                finally:
+                    release.set()
+                    await checkpoint
+                with pytest.raises(asyncio.CancelledError):
+                    await delivery
+                states = {e.message_id: e.metadata["answer_delivery"] for e in bus.journal.undelivered()}
+                assert states[first.message_id].get("next_part") == 1
+                assert states[second.message_id] == {"other_checkpoint": True}
+
+                # A stale snapshot of the same answer must also preserve the accepted part.
+                await bus.checkpoint_answer(first, {"outbox": False, "in_flight": True})
+                state = next(e.metadata["answer_delivery"] for e in bus.journal.undelivered()
+                             if e.message_id == first.message_id)
+                assert state["next_part"] == 1
+                assert not state["in_flight"]
+        finally:
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_notice_tracking_is_scoped_to_the_send(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                               cancelled: bool) -> None:
+    from looper.agents.channels.base import DeliveryReceipt, current_direct_reply
+    from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind
+
+    adapter = lark.LarkChannelAdapter(
+        allowlist=SenderAllowlist("channel-lark", frozenset({ASKER})), runtime_root=tmp_path)
+    notice = Notice(NotifyChannel.LARK, NotifyTarget(TargetKind.USER, ASKER), "notice", "channel-lark")
+    envelope = MessageEnvelope.create(source=manager_address("manager"), target=adapter._address,
+                                      message_type=MessageType.CHAT_NOTICE, payload=notice.payload())
+
+    async def main() -> None:
+        sending = asyncio.Event()
+        checked = asyncio.Event()
+
+        async def other_task() -> None:
+            await sending.wait()
+            try:
+                assert current_direct_reply() is None
+            finally:
+                checked.set()
+
+        async def send_notice(*args: Any, **kwargs: Any) -> DeliveryReceipt:
+            assert current_direct_reply() is not None
+            sending.set()
+            await checked.wait()
+            if cancelled:
+                raise asyncio.CancelledError
+            return DeliveryReceipt("lark", True)
+
+        monkeypatch.setattr(adapter, "_send_notice", send_notice)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(other_task())
+            if cancelled:
+                with pytest.raises(asyncio.CancelledError):
+                    await adapter.deliver(envelope)
+            else:
+                assert (await adapter.deliver(envelope)).success
+            assert current_direct_reply() is None
+
+    asyncio.run(main())
+
+
 @pytest.mark.parametrize("presser", [7, 8])
 def test_telegram_a_press_is_answered_and_its_card_edited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                          presser: int) -> None:

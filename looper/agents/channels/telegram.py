@@ -405,6 +405,7 @@ class TelegramChannelAdapter(ChannelAdapter):
         except ValueError:
             return PostReceipt(False, error="invalid Telegram chat or message id", outcome=PostOutcome.REJECTED)
         extra = {"reply_to_message_id": reply, "allow_sending_without_reply": True} if reply is not None else {}
+        tracked = current_direct_reply()
         use_outbox = chat_settings.outbound_enabled() if answer_outbox is None else answer_outbox
         if use_outbox:
             assert self._channel_outbox is not None
@@ -420,11 +421,20 @@ class TelegramChannelAdapter(ChannelAdapter):
                 receipt = await self._channel_outbox.send('send', str(chat), body, None, key, OutboxSource.POST,
                                                          replace_rejected=True)
             if receipt.success and receipt.external_ids:
+                if tracked is not None:
+                    progress, part = tracked
+                    progress.sent(part)
                 await card_actions.bind(card, receipt.external_ids[0], str(chat))
             return receipt
         try:
-            message = await self._app.bot.send_message(chat_id=chat, text=self._redact(card.text)[:4000],
-                                                       reply_markup=card_actions.telegram_markup(card), **extra)
+            send = self._app.bot.send_message(chat_id=chat, text=self._redact(card.text)[:4000],
+                                               reply_markup=card_actions.telegram_markup(card), **extra)
+            if tracked is None:
+                message = await send
+            else:
+                progress, part = tracked
+                with progress.accepting(part):
+                    message = await await_accepted(send, lambda: progress.sent(part))
         except Exception as exc:
             logger.warning("telegram: a card post to %s failed: %s", target.id, type(exc).__name__)
             return PostReceipt(False, error=redact(str(exc)), outcome=_post_outcome(exc))
@@ -575,22 +585,29 @@ class TelegramChannelAdapter(ChannelAdapter):
                                           body=receipt if text else None, enabled=chat_settings.outbound_enabled(),
                                           durable_cards=True)
         elif cards and receipt.success and not receipt.pending:
+            assert progress is not None
             for index, card in enumerate(cards):
                 part = f"card:{index}"
-                if progress is not None and progress.resumed(part):
+                if progress.resumed(part):
                     continue
                 gated = chat_settings.outbound_enabled()
-                key = derived_key(self.channel_id, f"card:{envelope.message_id}", index) if gated else None
-                sent = self._delivery_receipt(await self.post_card(target, card, idempotency_key=key))
-                if not sent.success and not gated:
-                    with direct_reply(progress, part):
+                with direct_reply(progress, part):
+                    if progress.resumed(f"{part}:0"):
                         sent = await self._send_answer(chat_id, card.text)
-                if progress is not None and sent.success:
+                    else:
+                        key = derived_key(self.channel_id, f"card:{envelope.message_id}", index) if gated else None
+                        sent = self._delivery_receipt(await self.post_card(target, card, idempotency_key=key))
+                        if not sent.success and not sent.pending and not gated:
+                            sent = await self._send_answer(chat_id, card.text)
+                if sent.success and not sent.pending:
                     progress.sent(part)
-                if not text or not sent.success:
+                if not text or not sent.success or sent.pending:
                     receipt = sent
-                if not sent.success:
+                if not sent.success or sent.pending:
                     break
+        note = getattr(self._bus, "note_send_returned", None)
+        if receipt.success and not receipt.pending and note is not None:
+            note(envelope.message_id)
         if not envelope.payload.get("autonomous"):
             await self._status.finish(corr_id, error=envelope.payload.get("error"),
                                       send_failed=not receipt.success)
@@ -733,6 +750,9 @@ class TelegramChannelAdapter(ChannelAdapter):
         journal = answer_journal() if envelope is not None else None
         if journal is not None:
             use_outbox = await answer_uses_outbox(journal, envelope, use_outbox)
+        if reply_progress is not None and journal is None:
+            if not use_outbox or reply_progress.resumed(f"{reply_name}:0"):
+                return await self._send_tracked(chat_id, text, reply_progress, reply_name)
         if use_outbox:
             async def send():
                 return self._delivery_receipt(await self._outbox_messages(
@@ -740,8 +760,6 @@ class TelegramChannelAdapter(ChannelAdapter):
                     wait_for_terminal=journal is not None))
 
             return await outbox_answer(journal, envelope, "telegram", send) if journal is not None else await send()
-        if reply_progress is not None and journal is None and not use_outbox:
-            return await self._send_tracked(chat_id, text, reply_progress, reply_name)
         if journal is not None:
             from .telegram_request import classify_write_only
 

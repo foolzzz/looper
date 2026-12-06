@@ -582,7 +582,7 @@ def test_unknown_advisor_cost_does_not_retry_with_a_full_budget(monkeypatch, tmp
                         failure=CallFailure.RUNTIME, reason="runtime failed")
     called = AsyncMock(return_value=failed)
     monkeypatch.setattr(advisor, "call", called)
-    child = ChildRun(SpawnKind.ADVISOR, "system", "input", timeout_s=30)
+    child = ChildRun(SpawnKind.ADVISOR, "system", "input", timeout_s=30, use_id="advisor")
     result, spent = asyncio.run(advisor._run(child, spawn_id=1,
         brief=advisor.Brief("task", None, 1, advisor.Source.OPTIONAL), settings=None, cap_usd=.5,
         runtime_root=tmp_path, claude_bin="claude", parse=lambda text: text))

@@ -26,7 +26,7 @@ def launch_for(kind, *, capabilities=None, launcher=Launcher.NATIVE):
     profile = resolved_profile('profile', 'profile', RuntimeSpec('runtime', kind, kind,
         capabilities=runtime.capabilities if capabilities is None else capabilities, launcher=launcher),
         provider, 'deepseek-flash' if kind == 'dsh' else 'selected')
-    return Launch(AgentSettings(profile=profile), access=Access.EXPLORE)
+    return Launch(AgentSettings(profile=profile), access=Access.EXPLORE, use_id="task_manager")
 
 
 def flag(args, name):
@@ -118,6 +118,6 @@ def test_check_only_runtime_refuses_explorer(kind, capabilities):
 
 
 def test_explorer_role_is_read_only_without_explicit_access_override():
-    launch = replace(builtin_launch(), role=AgentType.EXPLORER)
+    launch = replace(builtin_launch(), role=AgentType.EXPLORER, use_id="explorer")
     assert launch.access_level is Access.EXPLORE
     assert flag(launch.args(), '--tools') == 'Read,Glob,Grep'

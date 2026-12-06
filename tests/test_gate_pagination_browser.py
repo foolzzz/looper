@@ -87,6 +87,17 @@ def dashboard(static_dashboard):
                 result = {"projects": []}
             elif path in ("/api/v1/system/overview", "/api/v1/system/status"):
                 result = {}
+            elif path == "/api/v1/system/health":
+                result = {
+                    "status": "ok", "version": "0.0.0", "pid": 1,
+                    "started_at": "2026-10-20T10:00:00+00:00", "now": "2026-10-20T10:00:00+00:00",
+                    "completion": None,
+                    "scheduler": {
+                        "running": False, "tick_seconds": None, "last_tick_at": None,
+                        "last_ok_tick_at": None, "last_ok_tick_age_seconds": None,
+                        "command_runs": {"running": 0},
+                    },
+                }
             elif path == "/api/v1/intents/settings_get":
                 result = {"enabled": False, "subscriptions": []}
             elif path == "/api/v1/attention/settings_get":

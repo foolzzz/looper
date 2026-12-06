@@ -2655,3 +2655,38 @@ events and each turn's server-sent events, written before judging; the real CLI'
 case the codeword is said once in conversation and never written to a file (the file holds a different value), so later
 answers must come from the session; the read-only turn may be answered from the fenced excerpt if that turn starts a
 fresh session. Keep reports and logs local; do not commit raw artifacts.
+
+## Per-use side-run overrides (`evals/prompt_regression/side_run_override.py`)
+
+Paired baseline-vs-treatment eval comparing independent read-only side runs for `gate` and `manager.background`
+against main-session turns on identical inputs, each arm running in a fresh disposable PostgreSQL database and an
+isolated `looper serve`:
+
+- `gate`: runs an ambiguous settings-file task with `user_gates` enabled. Baseline leaves `gate` unset (follows
+  `planner` in the main Planner session); treatment pins `gate` via `model_uses.set` to a dedicated Agent Profile on
+  the same model and verifies that the `[GATE]` turn runs as a read-only side run (`metadata.side_run == true`,
+  `model_use == "gate"`), the next main Planner turn receives the provenance-tagged `[Gate side-run committed | ...]`
+  summary, and the delivered `settings.toml` matches the user's decision.
+- `background`: warms the main Manager session, completes a web-originated task so `CompletionService` fires a
+  completion turn, and asks a follow-up user turn (`What finished just now?`). Baseline runs completion in the main
+  Manager session; treatment pins `manager.background` to a dedicated Agent Profile and verifies that the completion
+  runs as a read-only side run (`model_use == "manager.background"`), the main Manager session ID is preserved, and
+  the next interactive user turn receives `[Looper background side-run | origin=completion ...]`.
+
+Start with fake mode (zero model calls):
+
+```bash
+uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regression.side_run_override \
+  --mode fake --scenario all --reps 1 --pg-url "$LOOPER_EVAL_DATABASE_URL" \
+  --out-dir "$EVAL_OUT/side-run-override-fake"
+```
+
+Proposed real-model run (requires separate authorization; 4 arms × `$1.00` case budget = `$4.00` reserved under a `$5`
+total cap, keeping `--out-dir` outside the repository):
+
+```bash
+uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regression.side_run_override \
+  --mode real --model sonnet --scenario all --reps 1 \
+  --case-budget-usd 1.00 --total-cap-usd 5.00 \
+  --pg-url "$LOOPER_EVAL_DATABASE_URL" --out-dir "$EVAL_OUT/side-run-override-real"
+```
