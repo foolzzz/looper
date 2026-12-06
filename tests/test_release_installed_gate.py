@@ -1,3 +1,5 @@
+import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,42 +15,52 @@ RUN_URL = "https://github.com/owner/repo/actions/runs/42"
 
 
 @pytest.mark.parametrize(
-    "tag_commit,run_sha,status,conclusion,expected",
+    "tag_commit,run_sha,status,conclusion,job_state,expected",
     [
-        (HEAD, HEAD, "completed", "success", 0),
-        (MERGE, HEAD, "completed", "success", 0),
-        (MERGE, OLD, "completed", "success", 1),
-        (MERGE, HEAD, "completed", "failure", 1),
-        (MERGE, HEAD, "completed", "cancelled", 1),
-        (MERGE, None, None, None, 1),
-        (MERGE, HEAD, "in_progress", None, 1),
-        (MERGE, HEAD, "completed", "skipped", 1),
-        (MERGE, HEAD, "completed", "skipped-job", 1),
-        (MERGE, HEAD, "in_progress", "success", 1),
+        (HEAD, HEAD, "completed", "success", "success", 0),
+        (MERGE, HEAD, "completed", "success", "success", 0),
+        (MERGE, OLD, "completed", "success", "success", 1),
+        (MERGE, HEAD, "completed", "failure", "success", 1),
+        (MERGE, HEAD, "completed", "cancelled", "cancelled", 1),
+        (MERGE, None, None, None, None, 1),
+        (MERGE, HEAD, "in_progress", None, "success", 1),
+        (MERGE, HEAD, "completed", "skipped", "success", 1),
+        (MERGE, HEAD, "completed", "success", "skipped", 1),
+        (MERGE, HEAD, "completed", "success", "cancelled", 1),
+        (MERGE, HEAD, "completed", "success", "neutral", 1),
+        (MERGE, HEAD, "completed", "success", None, 1),
+        (MERGE, HEAD, "completed", "success", "unrelated", 1),
+        (MERGE, HEAD, "completed", "success", "in_progress", 1),
+        (MERGE, HEAD, "completed", "success", "unavailable", 1),
+        (MERGE, HEAD, "in_progress", "success", "success", 1),
     ],
     ids=[
         "tag-at-head", "tag-at-merge", "stale", "failure", "cancelled",
-        "missing", "running", "skipped", "skipped-job", "no-current-completion",
+        "missing", "running", "skipped", "skipped-job", "cancelled-job",
+        "neutral-job", "no-jobs", "unrelated-job", "running-job", "jobs-unavailable",
+        "no-current-completion",
     ],
 )
 def test_release_requires_success_at_pr_head(
-    monkeypatch, capsys, tag_commit, run_sha, status, conclusion, expected
+    monkeypatch, capsys, tag_commit, run_sha, status, conclusion, job_state, expected
 ):
     pr = {
         "number": 17,
         "merged_at": "2026-01-01T00:00:00Z",
         "merge_commit_sha": MERGE,
         "base": {"ref": "main"},
-        "head": {"ref": "codex/release-1.2.3", "sha": HEAD},
+        "head": {"ref": "Codex/Release-1.2.3", "sha": HEAD},
     }
     runs = [] if run_sha is None else [
         {
             "head_sha": run_sha,
             "status": status,
-            "conclusion": "success" if conclusion == "skipped-job" else conclusion,
+            "conclusion": conclusion,
+            "id": 42,
+            "run_attempt": 2,
             "html_url": RUN_URL,
             "event": "pull_request",
-            "head_branch": "feature" if conclusion == "skipped-job" else pr["head"]["ref"],
+            "head_branch": pr["head"]["ref"],
         }
     ]
     responses = {
@@ -56,18 +68,40 @@ def test_release_requires_success_at_pr_head(
         f"repos/owner/repo/actions/workflows/installed-tests.yml/runs?head_sha={HEAD}": [
             {"workflow_runs": runs}
         ],
+        "repos/owner/repo/actions/runs/42/attempts/2/jobs": [
+            {"jobs": [] if job_state is None else [{
+                "name": "unrelated" if job_state == "unrelated" else "installed",
+                "status": "in_progress" if job_state == "in_progress" else "completed",
+                "conclusion": "success" if job_state == "unrelated" else job_state,
+            }]}
+        ],
     }
-    monkeypatch.setattr(gate, "api_pages", responses.__getitem__)
+
+    def api_pages(endpoint):
+        if job_state == "unavailable" and endpoint.endswith("/jobs"):
+            raise subprocess.CalledProcessError(1, "gh")
+        return responses[endpoint]
+
+    monkeypatch.setattr(gate, "api_pages", api_pages)
 
     assert gate.main(["owner/repo", tag_commit]) == expected
     out = capsys.readouterr()
     message = out.err if expected else out.out
     assert f"PR #17 head {HEAD}" in message
-    if run_sha == HEAD and conclusion != "skipped-job":
+    if run_sha == HEAD:
         assert RUN_URL in message
         assert status in message
         if conclusion:
             assert conclusion in message
+        if expected and status == "completed":
+            if job_state in (None, "unrelated"):
+                job_detail = "installed job missing"
+            elif job_state == "unavailable":
+                job_detail = "could not read installed jobs"
+            else:
+                job_status = "in_progress" if job_state == "in_progress" else "completed"
+                job_detail = f"installed job {job_status}/{job_state}"
+            assert job_detail in message
     else:
         assert "no run" in message
 
@@ -105,3 +139,14 @@ def test_release_workflows_test_the_head_before_publication():
     gate_step = steps[tag_check + 1]
     assert "if" not in gate_step and "continue-on-error" not in gate_step
     assert gate_step["run"] == 'python scripts/release/check_installed_tests.py "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"'
+
+
+@pytest.mark.parametrize("branch", ["codex/release-1.2.3", "Codex/Release-1.2.3", "codex/feature"])
+def test_release_branch_matches_installed_workflow(branch):
+    path = ROOT / ".github/workflows/installed-tests.yml"
+    workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    condition = workflow["jobs"]["installed"]["if"]
+    match = re.search(r"startsWith\(github\.head_ref, '([^']+)'\)", condition)
+    assert match is not None
+    # GitHub Actions evaluates startsWith without regard to case.
+    assert gate.is_release_branch(branch) == branch.lower().startswith(match[1].lower())

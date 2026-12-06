@@ -14,9 +14,10 @@ so every release carries one, built from its tag. Users upgrade by running
 `install.sh` again.
 
 1. **Release pull request.** Open it from a branch starting with
-   `codex/release-`. Before merging, open **Installed runtime tests** from
-   the PR's **Checks** tab and verify that the run completed successfully
-   at the current PR head SHA. Read the run's summary for any skipped
+   `codex/release-` (case-insensitive). Before merging, open
+   **Installed runtime tests** from the PR's **Checks** tab and verify
+   that the `installed` job completed successfully at the current PR head
+   SHA. Read the run's summary for any skipped
    paths. Fix a failing run before release and wait for a successful run
    at the updated head.
    - Bump `looper.__version__` (`looper/__init__.py`) and `version` in
@@ -73,8 +74,9 @@ so every release carries one, built from its tag. Users upgrade by running
       exist;
    2. finds the merged release PR from the tag's commit and requires a
       completed, successful **Installed runtime tests** run at that PR's
-      head SHA. The check logs the run link and status, or reports that no
-      run exists at that head;
+      head SHA with a successful `installed` job in that run attempt. The
+      check logs the run link and job state, or reports that no run exists
+      at that head;
    3. runs `release-readiness-doc-smoke` on the committed body with its
       surfaces;
    4. builds the dashboard from `web/` into `looper/web/dashboard`
