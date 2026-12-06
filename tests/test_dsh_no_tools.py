@@ -14,7 +14,6 @@ import hashlib
 import json
 import re
 import shutil
-import stat
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -199,11 +198,12 @@ export function apply(ctx, config) { ctx.started++; return 'delegated'; }
     home = dsh.write_home(tmp_path / "local", dsh._bootstrap_files(executable, LOOPER_TEXT, launch))
     done = _node(tmp_path, '''
 import assert from 'node:assert/strict';
+globalThis[Symbol.for('looper.dsh.providerKey')] = 'DUMMY-DSH-KEY-bootstrap';
 const plugin = await import(process.argv[2]);
 assert.deepEqual(plugin.inject, ['agents', 'systemPrompt', 'tools']);
 const guards = [], handlers = {}, sections = [];
 const visible = new Map();
-const ctx = {started: 0, tools: {guard: fn => guards.push(fn), view: () => ({visible})}, on: (event, fn) => { handlers[event] = fn; },
+const ctx = {started: 0, reflect: {provide() {}}, tools: {guard: fn => guards.push(fn), view: () => ({visible})}, on: (event, fn) => { handlers[event] = fn; },
              systemPrompt: {section: section => sections.push(section)}};
 assert.equal(plugin.apply(ctx, {}), 'delegated');
 assert.equal(ctx.started, 1);
@@ -238,6 +238,7 @@ def test_g3_g6_the_bootstrap_refuses_mcp_servers_in_a_tool_less_run(tmp_path):
     module = Path(dsh.__file__).with_name("dsh_bootstrap.mjs").resolve().as_uri()
     done = _node(tmp_path, f'''
 import assert from 'node:assert/strict';
+globalThis[Symbol.for('looper.dsh.providerKey')] = 'DUMMY-DSH-KEY-bootstrap';
 const {{ createBootstrap }} = await import({json.dumps(module)});
 await assert.rejects(createBootstrap({options}), /tool-less/);
 ''')
@@ -307,16 +308,16 @@ def test_runner_delegates_a_tool_less_launch_to_the_cli_path(tmp_path, role, acc
     cli = dsh.DshRuntime()
     cli_env = cli.environment(launch)
     runner_env = _runner().environment(launch)
-    # The command is still the CLI launch. The runner does not put the provider key in the child environment;
-    # it names a 0600 file the bootstrap reads and deletes. The explicit CLI runtime still binds the key.
-    assert dsh.KEY_ENV not in runner_env
-    assert runner_env == {name: value for name, value in cli_env.items() if name != dsh.KEY_ENV}
-    assert cli_env[dsh.KEY_ENV] == launch.profile.provider.api_key
-    key_file = next(part for part in command if part.startswith("LOOPER_DSH_KEY_FILE="))
-    path = Path(key_file.split("=", 1)[1])
-    assert path.is_file() and stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert path.read_text(encoding="utf-8") == launch.profile.provider.api_key
-    assert launch.profile.provider.api_key not in "\n".join(command)
+    # Both tool-less paths omit the key. The child reads an inherited descriptor, not a file and not the environment.
+    key = launch.profile.provider.api_key
+    assert dsh.KEY_ENV not in runner_env and dsh.KEY_ENV not in cli_env
+    assert runner_env == cli_env
+    assert key not in json.dumps(cli_env)
+    assert cli_env["NODE_OPTIONS"].startswith("--require ") and cli_env["NODE_OPTIONS"].endswith("dsh_key_fd.cjs")
+    assert not any(part.startswith("LOOPER_DSH_KEY_FILE=") for part in command)
+    assert key not in "\n".join(command)
+    home = Path(next(part.split("=", 1)[1] for part in command if part.startswith("DSH_HOME=")))
+    assert not (home / "provider-key").exists()
     assert _runner().prompt_blocks(launch, LOOPER_TEXT, cwd=tmp_path) == cli.prompt_blocks(
         launch, LOOPER_TEXT, cwd=tmp_path)
     assert _runner().launch_record(launch) == cli.launch_record(launch)
