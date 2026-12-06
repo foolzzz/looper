@@ -1784,12 +1784,12 @@ def test_dsh_consult_uses_the_pinned_model_and_its_current_price(monkeypatch, tm
         await pool.execute(
             "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
             "VALUES ('synthetic-pin', 'Synthetic consult', 'synthetic-dsh', $1)", model)
-        await pool.execute(
-            "INSERT INTO llm_models (id, provider_id, name, protocol) "
-            "VALUES ('synthetic-unpriced', $1, 'synthetic-seat-model', 'anthropic-messages')", provider)
+        unpriced = (await profile_registry.create_model({
+            "provider_id": provider, "name": "synthetic-seat-model", "protocol": "anthropic-messages",
+        }))["model"]["model_id"]
         await pool.execute(
             "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
-            "VALUES ('synthetic-seat', 'Synthetic worker', 'synthetic-dsh', 'synthetic-unpriced')")
+            "VALUES ('synthetic-seat', 'Synthetic worker', 'synthetic-dsh', $1)", unpriced)
         await set_use("worker", "synthetic-seat")
         await set_use("consult", "synthetic-pin", operator=True)
         if lose_price:
