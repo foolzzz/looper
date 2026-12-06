@@ -154,6 +154,13 @@ def test_default_off_preserves_runtime_argv_and_environment(monkeypatch, tmp_pat
     command = ["synthetic-runtime", "--existing-argument"]
     environment = launch.environment()
     spawn = AsyncMock(side_effect=OSError("synthetic spawn stopped"))
+    if kept:
+        boot = kept_run.keeper.boot_argv
+
+        def legacy_boot(executable, package_root, run_dir, runtime_root, cwd, argv):
+            return boot(executable, package_root, run_dir, runtime_root, cwd, argv)
+
+        monkeypatch.setattr(kept_run.keeper, "boot_argv", legacy_boot)
     handle = _run(monkeypatch, tmp_path, kept, command, spawn, launch=launch)
     asyncio.run(_start_refused(handle, RunStartError, "synthetic spawn stopped"))
     args, kwargs = spawn.await_args

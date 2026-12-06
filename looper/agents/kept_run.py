@@ -509,7 +509,7 @@ class KeptRun:
                 spawned = asyncio.get_running_loop().time()
                 with contextlib.ExitStack() as stack:
                     environment = confined.environment
-                    child_env_fd = None
+                    boot_options = {}
                     inherited_fds = {}
                     if confined.record and confined.record["mode"] == "enforced":
                         # The keeper runs on the host. Hand the runtime environment to its child
@@ -517,13 +517,14 @@ class KeptRun:
                         source = stack.enter_context(tempfile.TemporaryFile(dir=self.run_dir))
                         source.write(json.dumps(environment).encode("utf-8"))
                         source.seek(0)
-                        child_env_fd = source.fileno()
-                        inherited_fds["pass_fds"] = (child_env_fd,)
+                        descriptor = source.fileno()
+                        boot_options["child_env_fd"] = descriptor
+                        inherited_fds["pass_fds"] = (descriptor,)
                         environment = {"PATH": os.defpath}
                     self._keeper_process = await thread_spawn.start(
                         *keeper.boot_argv(sys.executable, Path(looper.__file__).resolve().parent.parent,
                                           self.run_dir, self._runtime_root, str(self._cwd), confined.argv,
-                                          child_env_fd=child_env_fd),
+                                          **boot_options),
                         env=environment, stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.DEVNULL, stderr=fd, cwd=self.run_dir, start_new_session=True,
                         **inherited_fds)
