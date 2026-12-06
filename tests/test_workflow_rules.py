@@ -72,13 +72,28 @@ def test_verification_review_exemption_and_dispatch(planner_claude, agent_db, mo
 def test_second_verification_failure_caps_retries_across_step_ids(planner_claude, agent_db, monkeypatch, on):
     configure(agent_db, monkeypatch, on)
     first = {**step("v1", "s1"), "role": VERIFY}
-    second = {**step("v2", "s1"), "role": VERIFY}
-    claude = planner_claude(plan(step("s1"), first), decide("accept"),
-                            decide("replan", steps=[second], reason="Check again"),
-                            decide("retry", feedback="Repeat verification"), decide("fail", reason="Stop"))
-    h = drive(claude, lambda e: WORK_FAILED if e.payload.get("step_key", "").startswith("v") else WORK_OK)
+    if on:
+        # A content failure opens the repair contract: the second verification can only follow a reviewed repair.
+        repair = step("fix", "s1", review=True)
+        second = {**step("v2", "fix"), "role": VERIFY}
+        claude = planner_claude(plan(step("s1"), first), decide("accept"),
+                                decide("replan", steps=[repair, second], reason="Repair, then verify again"),
+                                decide("review"), decide("accept"),
+                                decide("retry", feedback="Repeat verification"), decide("fail", reason="Stop"))
+    else:
+        second = {**step("v2", "s1"), "role": VERIFY}
+        claude = planner_claude(plan(step("s1"), first), decide("accept"),
+                                decide("replan", steps=[second], reason="Check again"),
+                                decide("retry", feedback="Repeat verification"), decide("fail", reason="Stop"))
+    def outcome(envelope):
+        if envelope.message_type == MessageType.VERIFY_REQUEST:
+            return REVIEW_PASS
+        return WORK_FAILED if envelope.payload.get("step_key", "").startswith("v") else WORK_OK
+
+    h = drive(claude, outcome)
     assert h.final().payload["status"] == "failed"
-    assert len(h.work_items) == (3 if on else 4)
+    keys = [e.payload["step_key"] for e in h.work_items]
+    assert keys == (["s1", "v1", "fix", "v2"] if on else ["s1", "v1", "v2", "v2"])
     rounds = [json.loads(e["summary"]) for e in agent_db.store.journal["t1"]
               if e["kind"] == "verification_round"]
     assert len(rounds) == (2 if on else 0)
@@ -358,11 +373,26 @@ def test_failed_review_at_retry_limit_still_escalates(planner_claude, agent_db, 
     from tests.test_planner_agent import REVIEW_FAIL
 
     configure(agent_db, monkeypatch, False, review_all=True, max_step_retries=0, escalate_on_exhaustion=True)
-    claude = planner_claude(plan(step("s1")), decide("review"), decide("review"), decide("fail", reason="Stop"))
-    h = drive(claude, always(WORK_OK, REVIEW_FAIL))
-    assert h.final().payload["status"] == "failed"
+    claude = planner_claude(
+        plan(step("s1")), decide("review"), decide("review"),
+        decide("replan", steps=[GATE, step("s3", "g1")], reason="Ask the operator"))
+
+    async def scenario(h):
+        await h.start()
+        await h.until(lambda: h.final() or (h.planner._plan and h.planner._plan.waiting_gates()))
+
+    h = drive(claude, always(WORK_OK, REVIEW_FAIL), scenario)
+    assert h.final() is None
+    assert h.planner._plan.waiting_gates()
     assert len(h.reviews) == 1
-    assert "review is not allowed" in claude.turns()[-1]["text"]
+    # The refused review is named on the repair turn. The exhaustion prompt is the earlier decision turn:
+    # it offers replan and does not list fail.
+    assert any("review is not allowed" in turn["text"] for turn in claude.turns())
+    assert any(
+        "Escalation required" in turn["text"] and any(
+            line.startswith("Allowed decisions now:") and "fail" not in line
+            for line in turn["text"].splitlines())
+        for turn in claude.turns())
 
 
 @pytest.mark.parametrize("rule", ["verification", "escalation"])
@@ -389,7 +419,13 @@ def test_exhaustion_gate_cannot_be_cancelled_by_parallel_result(
 
     def outcome(envelope):
         key = envelope.payload["step_key"]
-        return None if key == "check" else WORK_FAILED if key == "failed" else WORK_OK
+        if key == "check":
+            return None
+        if key == "failed":
+            # An infrastructure failure still spends the verification round (and so opens the exhaustion gate)
+            # without opening the content-failure repair contract, which this gate-protection test does not exercise.
+            return {**WORK_FAILED, "failure": "verification_unavailable"} if verification else WORK_FAILED
+        return WORK_OK
 
     async def scenario(h):
         await h.start()

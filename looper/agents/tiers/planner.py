@@ -191,6 +191,7 @@ from ..user_gates import (
     Gate,
     GateAction,
     GatePolicy,
+    GatePurpose,
     GateState,
     GateVerdict,
     GateView,
@@ -1548,7 +1549,9 @@ class PlannerAgent:
                 if seat is None:
                     seat = PlanStep(f"step-{uuid.uuid4().hex[:8]}", len(plan.steps), target.instruction, key=key,
                                     reviews=target.step_id, role=None if member == "builtin" else member,
-                                    depends_on=[target.step_id], ready_when={"step": target.step_id, "on": "completed"})
+                                    depends_on=[target.step_id], ready_when={"step": target.step_id, "on": "completed"},
+                                    # A new seat's first verdict belongs to the target's attempt running now.
+                                    retries=target.retries)
                     plan.steps.append(seat)
                 seats[member] = seat.step_id
                 changed.append(seat)
@@ -2955,7 +2958,10 @@ class PlannerAgent:
 
     async def _attempt_failed(self, plan: TaskPlan, step: PlanStep, error: str) -> None:
         """A step's attempt could not start (``error`` says why): it failed, and the Planner decides what follows."""
-        result = {"status": "failed", "error": error}
+        # A verification that never launched is an infrastructure failure: it stays retryable, it does not open
+        # the repair-and-reverification contract.
+        result = {"status": "failed", "error": error,
+                  **({"failure": "verification_unavailable"} if self._is_verification(step) else {})}
         step.result = result
         await self._activity("error", result["error"][:500], worker=step.worker_id, category=db_activity.ActivityCategory.STEP_FAILED)
         context = DecisionContext(step=step.label, result=ResultKind.WORK, succeeded=False,
@@ -3497,6 +3503,9 @@ class PlannerAgent:
         from .review_panel import blocking, merged
         self._adopted_runs.discard(seat.reviewer_id)
         await self._record_profile_fallbacks(plan, seat.role or "reviewer", _fallback_changes(result), seat)
+        if not ran:
+            # A seat that never reviewed cannot later be downgraded into a pass.
+            result = {**result, "ran": False}
         seat.result, seat.status = result, "verified"
         if blocked := result.get("prompt_blocked"):
             await self._save(plan, seat)
@@ -3549,7 +3558,8 @@ class PlannerAgent:
                                   target.retries, self._execution.step_retries)
         await self._decide(plan, target, context, self._review_report(target, {}))
 
-    async def _reset_reviews(self, plan: TaskPlan, target: PlanStep, *, drop: bool = False) -> None:
+    async def _reset_reviews(self, plan: TaskPlan, target: PlanStep, *, drop: bool = False,
+                             keep_attempt: bool = False, save: bool = True) -> None:
         seats = [s for s in plan.steps if s.reviews == target.step_id and s.status != "skipped"]
         if any(s.status == "dispatched" for s in seats) and (target.result or {}).get("review_round") != target.retries:
             await self._save(plan, entries=[JournalEntry(target.step_id, target.label, json.dumps({
@@ -3565,8 +3575,52 @@ class PlannerAgent:
             seat.status = "skipped" if drop else "pending"
             seat.result = None
             seat.worker_id = seat.reviewer_id = None
-            seat.retries += int(not drop)
-        await self._save(plan, *seats)
+            # A retry moves the target to its next attempt and the seats with it; a restart re-runs the same
+            # attempt without spending a retry, so the seats stay bound to the target's current attempt number.
+            seat.retries += int(not drop and not keep_attempt)
+        if save:
+            await self._save(plan, *seats)
+
+    async def _commit_retry(self, plan: TaskPlan, step: PlanStep, entry: JournalEntry, *,
+                            feedback: str | None = None) -> None:
+        """Move ``step`` to its next attempt, and a panel's seats with it, in one save.
+
+        The seat rows and the target's retry count used to be two saves. A restart between them left the seats
+        on an attempt the target had not committed, so the next verdicts stayed pending forever.
+        """
+        seats: list[PlanStep] = []
+        if step.accept_when is not None:
+            await self._reset_reviews(plan, step, save=False)
+            seats = [seat for seat in plan.steps if seat.reviews == step.step_id and seat.status != "skipped"]
+        step.retries += 1
+        if feedback is not None:
+            step.feedback.append(feedback)
+        step.reviewer_id, step.review_stage, step.review_position = None, None, None
+        await self._save(plan, step, *seats, entries=[entry])
+
+    async def _repair_split_review_attempts(self, plan: TaskPlan) -> None:
+        """Pull seats back when a crash saved them ahead of the attempt they review.
+
+        ``seat.retries > target.retries`` is not a steady state. The target's attempt is the one that was
+        committed with the retry, so the seats return to it and drop the verdict that was not saved with it.
+        A seat still behind the target keeps the verdict it has.
+        """
+        changed = []
+        for seat in plan.steps:
+            if not seat.reviews or seat.status == "skipped":
+                continue
+            target = plan.step(seat.reviews)
+            if target is None or seat.retries <= target.retries:
+                continue
+            seat.retries = target.retries
+            if seat.result is not None or seat.status == "verified":
+                seat.result = None
+                seat.status = "pending"
+                seat.worker_id = seat.reviewer_id = None
+                seat.review_stage = seat.review_position = None
+            changed.append(seat)
+        if changed:
+            await self._save(plan, *changed)
 
     async def _handle_verify_result(self, envelope: MessageEnvelope) -> None:
         result = envelope.payload
@@ -3645,6 +3699,8 @@ class PlannerAgent:
         """Keep review role ``item``'s ``verdict`` on ``step`` (its review ran, or could not start), then go on: the
         next review role reviews it, unless this one was required and did not pass or was the last; then the
         Planner decides, the step acceptable only when every required review passed."""
+        if not ran:
+            verdict = {**verdict, "ran": False}
         passed = verdict.get("passed") is True
         await attempts.review_finished(await self._attempt(step), passed,
                                        self._blocking_findings(verdict.get("findings") or []), required=item.required, ran=ran)
@@ -3699,7 +3755,8 @@ class PlannerAgent:
     def _roles_acceptable(step: PlanStep) -> bool:
         """Whether every required review role's verdict on ``step``'s result passed (the built-in Reviewer passed
         it, or none of them would have reviewed it); an advisory one's never blocks."""
-        return all(r.get("passed") is True for r in _role_reviews(step.result or {}) if r.get("required") is not False)
+        return all(r.get("passed") is True and r.get("ran") is not False
+                   for r in _role_reviews(step.result or {}) if r.get("required") is not False)
 
     async def _decide(self, plan: TaskPlan, step: PlanStep, context: DecisionContext, report: list[str], *,
                       record_verification: bool = True) -> None:
@@ -3725,13 +3782,26 @@ class PlannerAgent:
             result = step.result or {}
             evidence = result.get("verification") or {}
             summary = str(result.get("summary") or result.get("error") or "")
-            entries.append(JournalEntry(step.step_id, step.label, json.dumps({
+            # Infrastructure failures (the check never ran: no snapshot, a stopped run or a failed launch) stay
+            # retryable; a content failure opens the repair-and-separate-reverification contract.
+            infra = (not context.succeeded and (result.get("status") == "stopped"
+                                                 or result.get("failure") == "verification_unavailable"))
+            changed_code = result.get("failure") == "verification_changed_code"
+            # Every failed round records infra explicitly. A missing key is an old or unknown round: it neither
+            # opens the repair contract nor counts as success, and completion waits for fresh verification.
+            payload = {
                 "role": step.role, "attempt": step.retries + 1, "head": evidence.get("head"),
                 "git": evidence.get("git", False), "status": "completed" if context.succeeded else "failed",
                 "summary": journal.clip(summary.split(". ", 1)[0], 300) if summary else "",
-                **({"failure": "verification_changed_code", "repair_after_index": max(s.index for s in plan.steps)}
-                   if result.get("failure") == "verification_changed_code" else {}),
-            }, ensure_ascii=False), kind=JournalKind.VERIFICATION_ROUND))
+            }
+            if not context.succeeded:
+                payload["infra"] = bool(infra)
+                if changed_code:
+                    payload["failure"] = "verification_changed_code"
+                if not infra:
+                    payload["repair_after_index"] = max(s.index for s in plan.steps)
+            entries.append(JournalEntry(step.step_id, step.label, json.dumps(payload, ensure_ascii=False),
+                                        kind=JournalKind.VERIFICATION_ROUND))
         if self._workflow and record_verification and context.result is ResultKind.REVIEW and step.accept_when is None:
             result = step.result or {}
             reviews = {"builtin": {"passed": result.get("verify_passed"),
@@ -3743,14 +3813,26 @@ class PlannerAgent:
             context = replace(context, succeeded=False, verification_repair_required=True)
         if self._is_verification(step) and not context.succeeded and self._verification_exhausted(plan, entries):
             context = replace(context, max_retries=min(context.max_retries, context.retries))
-        if (self._workflow or {}).get("escalate_on_exhaustion") and not context.succeeded \
-                and context.retries >= context.max_retries:
-            context = replace(context, escalate=True)
+        if (self._workflow or {}).get("escalate_on_exhaustion"):
+            context = replace(context, escalation_workflow=True)
+        if (step.accept_when is not None and context.result is ResultKind.WORK and context.succeeded
+                and (step.result or {}).get("review_round") != step.retries):
+            # Successful work under a panel must be reviewed on this attempt before a retry; a failed Worker run
+            # has nothing to review and keeps its ordinary retry.
+            context = replace(context, panel_review_pending=True)
         step.status = "deciding"
         report = [*report, *await self._room_lines(step)]
         # Saved with its result and the late messages, so a restart can take the decision again.
         await self._save(plan, step, entries=entries)
         context = await acceptance_decisions.decision_context(self, plan, step, context)
+        if context.escalation_workflow and context.retries >= context.max_retries:
+            if not context.succeeded:
+                context = replace(context, escalate=True, exhaustion_error=self._typed_failure(step))
+            elif context.evidence is not None and not context.evidence.passed:
+                evidence = context.evidence
+                checks = ", ".join((*evidence.failed, *evidence.errored, *evidence.stale))
+                error = "Required acceptance checks did not pass"
+                context = replace(context, escalate=True, exhaustion_error=f"{error}: {checks}" if checks else error)
         for entry in entries:
             if entry.kind is JournalKind.VERIFICATION_ROUND:
                 await self._report_progress(plan, phase=Phase.VERIFICATION_ROUND,
@@ -3811,6 +3893,28 @@ class PlannerAgent:
                 "This step requires review: it goes to a Reviewer.",
             category=db_activity.ActivityCategory.PROGRESS)
             await self._send_to_review(plan, step)
+            return
+        if ((self._workflow or {}).get("escalate_on_exhaustion") and not context.escalate
+                and context.result in (ResultKind.WORK, ResultKind.REVIEW) and not context.succeeded
+                and context.retries < context.max_retries):
+            # The workflow keeps the step alive until its retries are exhausted: a broken decision turn cannot
+            # fail it while a retry remains. A failed review is the same as a failed work result.
+            await self._activity(
+                "error",
+                f"Warning: the Planner could not decide on step {step.index + 1} ({step.label}): {exc}. "
+                "This workflow keeps its retries; the step runs again instead of failing the task.",
+            category=db_activity.ActivityCategory.PROGRESS)
+            retried = self._step_entry(
+                JournalKind.STEP_RETRY, step,
+                f"attempt {step.retries + 1} {self._outcome(step)}. Retry: the Planner's decision turn failed; "
+                "the escalation workflow keeps the step's retries.")
+            await self._commit_retry(plan, step, retried)
+            await self._dispatch_step(plan, step)
+            await self._report_progress(plan)
+            return
+        if context.escalate and not context.succeeded:
+            # Exhaustion with no decision still opens the gate. A direct fail, including this fallback, is refused.
+            await self._force_exhaustion_gate(plan, step, context, exc)
             return
         whose = "Reviewer's" if context.result is ResultKind.REVIEW else "Worker's own"
         succeeded = context.acceptable if context.escalate else context.succeeded
@@ -3903,16 +4007,12 @@ class PlannerAgent:
             await self._send_to_review(plan, step)
             return
         elif decision is Decision.RETRY:
-            # The attempt's pitfalls, saved with the retry.
+            # The attempt's pitfalls, saved with the retry and, for a panel, with the seats' new attempt.
             retried = self._step_entry(
                 JournalKind.STEP_RETRY, step, f"attempt {step.retries + 1} {self._outcome(step)}. "
                                               f"Retry: {reply.feedback}")
-            if step.accept_when is not None:
-                await self._reset_reviews(plan, step)
-            step.retries += 1
-            step.feedback.append(acceptance_decisions.retry_feedback(step, context, reply.feedback))
-            step.reviewer_id, step.review_stage, step.review_position = None, None, None
-            await self._save(plan, step, entries=[retried])
+            await self._commit_retry(
+                plan, step, retried, feedback=acceptance_decisions.retry_feedback(step, context, reply.feedback))
             await self._dispatch_step(plan, step)
             await self._report_progress(plan)
             return
@@ -4017,18 +4117,76 @@ class PlannerAgent:
         return failures >= rule["max_rounds"]
 
     def _verification_repair_required(self, plan: TaskPlan, entries: Sequence[JournalEntry] = ()) -> bool:
-        """A violation survives retries, replacement steps and restarts until new work passes review."""
-        for entry in [*plan.journal, *entries]:
+        """A content failure of a verification step survives retries, replacement steps and restarts until a
+        reviewed non-verification repair and a later verification that depends on that repair both succeed.
+
+        The clearing run is a completed verification round after that repair's acceptance. It is the failed
+        step itself, or a later verification step, and it depends on the repair. An unrelated or parallel
+        success, before or after the repair, does not clear it. Infrastructure failures (``infra`` true) stay
+        retryable. A failed round with no ``infra`` key is unknown: it does not open this contract.
+        """
+        journal = [*plan.journal, *entries]
+        for entry in journal:
             if entry.kind is not JournalKind.VERIFICATION_ROUND:
                 continue
             violation = json.loads(entry.summary)
-            if violation.get("failure") != "verification_changed_code":
+            # Missing ``infra`` is unknown, not a content failure. Only an explicit false opens the contract.
+            if violation.get("status") != "failed" or violation.get("infra") is not False:
                 continue
-            if not any(s.index > violation["repair_after_index"] and s.status == "verified" and s.review
-                       and not self._is_verification(s) and (s.result or {}).get("verify_passed") is True
-                       and self._roles_acceptable(s) for s in plan.steps):
+            if not self._verification_cleared(plan, journal, violation, entry):
                 return True
         return False
+
+    def _verification_cleared(self, plan: TaskPlan, journal: Sequence[JournalEntry], violation: Mapping[str, Any],
+                              failure: JournalEntry) -> bool:
+        """Whether ``failure`` has a reviewed repair and a later dependent verification success after it."""
+        repair_after = violation.get("repair_after_index", -1)
+        repairs = [step for step in plan.steps
+                   if step.index > repair_after and step.status == "verified" and step.review
+                   and not self._is_verification(step) and (step.result or {}).get("verify_passed") is True
+                   and self._roles_acceptable(step)]
+        if not repairs:
+            return False
+        accepted_at: dict[str, int] = {}
+        for index, item in enumerate(journal):
+            if item.kind is JournalKind.STEP_ACCEPTED:
+                accepted_at.setdefault(item.step_id, index)
+        for index, item in enumerate(journal):
+            if item.kind is not JournalKind.VERIFICATION_ROUND:
+                continue
+            payload = json.loads(item.summary)
+            if payload.get("status") != "completed":
+                continue
+            step = plan.step(item.step_id)
+            if step is None:
+                continue
+            for repair in repairs:
+                accepted = accepted_at.get(repair.step_id)
+                if accepted is None or index <= accepted or repair.step_id not in step.depends_on:
+                    continue
+                if step.step_id == failure.step_id or step.index > repair_after:
+                    return True
+        return False
+
+    def _verification_needs_fresh(self, plan: TaskPlan, entries: Sequence[JournalEntry] = ()) -> bool:
+        """Whether any unclassified verification failure still needs fresh verification.
+
+        A later success covers earlier unknown failures across steps, including skipped steps.
+        A later classified failure covers only earlier unknown failures on the same step.
+        """
+        unknown: set[str] = set()
+        for entry in [*plan.journal, *entries]:
+            if entry.kind is not JournalKind.VERIFICATION_ROUND:
+                continue
+            payload = json.loads(entry.summary)
+            if payload.get("status") == "completed":
+                unknown.clear()
+            elif payload.get("status") == "failed":
+                if "infra" in payload:
+                    unknown.discard(entry.step_id)
+                else:
+                    unknown.add(entry.step_id)
+        return bool(unknown)
 
     @staticmethod
     def _skip(step: PlanStep) -> None:
@@ -4234,6 +4392,61 @@ class PlannerAgent:
         )
 
     @staticmethod
+    def _typed_failure(step: PlanStep) -> str:
+        """The error an exhaustion gate question is bound to: the result's own text, not a model paraphrase."""
+        result = step.result or {}
+        for key in ("error", "verify_summary", "summary"):
+            text = result.get(key)
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+        findings = result.get("findings") or result.get("verify_findings") or []
+        if findings:
+            first = findings[0]
+            if isinstance(first, str) and first.strip():
+                return first.strip()
+            if isinstance(first, Mapping):
+                text = first.get("text") or first.get("summary") or ""
+                if str(text).strip():
+                    return str(text).strip()
+        return "failed"
+
+    async def _force_exhaustion_gate(self, plan: TaskPlan, step: PlanStep, context: DecisionContext,
+                                     exc: Exception) -> None:
+        """Open the exhaustion gate when no decision arrived. The failed step is skipped, not failed.
+
+        The operator's stop, cancel and start-over paths are untouched: this only replaces the fallback that
+        used to fail the task from the worker's or reviewer's verdict.
+        """
+        if plan.status not in _LIVE:
+            return
+        if any(item.gate is not None and item.gate.purpose is GatePurpose.EXHAUSTION and not item.gate.state.closed
+               for item in plan.steps):
+            step.status = "skipped"
+            await self._save(plan, step)
+            return
+        from .planner_protocol import exhaustion_binding
+
+        error = context.exhaustion_error or self._typed_failure(step)
+        binding = exhaustion_binding(step.label, error)
+        gate_step = PlanStep(
+            step_id=f"step-{uuid.uuid4().hex[:8]}", index=len(plan.steps), instruction=binding[:200],
+            key=f"escalate-{uuid.uuid4().hex[:8]}",
+            gate=Gate(binding[:200], (AgendaItem("q1", binding),), purpose=GatePurpose.EXHAUSTION))
+        plan.steps.append(gate_step)
+        step.status = "skipped"
+        entry = JournalEntry(step.step_id, step.label, json.dumps({
+            "reason": str(exc), "gates": [gate_step.label], "forced": True,
+        }, ensure_ascii=False), kind=JournalKind.ESCALATION)
+        await self._save(plan, step, gate_step, entries=[entry])
+        await self._activity(
+            "error",
+            f"Warning: the Planner could not decide on step {step.index + 1} ({step.label}): {exc}. "
+            "Retries are exhausted; the exhaustion gate is open and a direct fail was refused.",
+            category=db_activity.ActivityCategory.PROGRESS)
+        await self._report_progress(plan, phase=Phase.ESCALATION, data={"step": step.label, "reason": str(exc)})
+        await self._open_gate(plan, gate_step)
+
+    @staticmethod
     def _outcome(step: PlanStep) -> str:
         """What ``step``'s last result was, in a line: what a retry or a failure is about."""
         return result_outcome(step.result or {})
@@ -4325,6 +4538,7 @@ class PlannerAgent:
             await self._fail_plan(plan, reason=f"Cannot resume after a server restart: the plan was {plan.status}")
             return
         await self._activity("phase", f"Planner resumed after a server restart ({plan.progress_summary()})", category=db_activity.ActivityCategory.PROGRESS)
+        await self._repair_split_review_attempts(plan)
         from .. import failure_handling, failures
         service = failure_handling.get_service()
         if await failures.typing_mode() is failures.FailureTyping.ACT or service is not None and service.recovering:
@@ -4520,6 +4734,7 @@ class PlannerAgent:
             await self._plan_and_dispatch(envelope)
             return
         await self._refresh_project(plan)
+        await self._repair_split_review_attempts(plan)
         why = self._ended(str(envelope.payload.get("ended") or ""), plan.fail_reason)
         plan.status, plan.fail_reason = "executing", ""
         if not await self._within_budget(plan):
@@ -4539,7 +4754,7 @@ class PlannerAgent:
                  if s.gate is None and not (s.wait is not None and s.wait.state.open)
                  and s.status not in ("verified", "skipped") and (s.status != "pending" or s.started)]
         for target in [s for s in again if s.accept_when is not None]:
-            await self._reset_reviews(plan, target)
+            await self._reset_reviews(plan, target, keep_attempt=True)
         for step in again:
             step.attempt_id, step.attempt_trigger = None, attempts.Trigger.RESTART
             step.attempt_loaded = False
@@ -6640,7 +6855,13 @@ class PlannerAgent:
         if adjudicated_accept:
             findings = ", ".join(f"{member} finding {index}" for member, index in required_downgrades(plan, step))
             lines += ["", f"For adjudicated accept, downgrading these findings suffices: {findings}."]
-        if context.escalate:
+        if context.escalate and context.escalation_workflow:
+            lines += ["", "Escalation required: retries are exhausted and this result cannot be accepted. "
+                      "Replan and open a user gate in this reply; a direct fail is refused. "
+                      "Every other new step must depend on that gate. You word the gate question; it stays bound "
+                      "to the failing step and its typed error."]
+        elif context.escalate:
+            # Without the workflow flag this sentence stays as it was: the advisor-off decision digest covers it.
             lines += ["", "Escalation required: retries are exhausted and this result cannot be accepted. "
                       "Only replan or fail is allowed. A replan must add a new user gate in this reply; "
                       "every other new step must depend on it."]
@@ -6763,7 +6984,16 @@ class PlannerAgent:
     async def _complete_plan(self, plan: TaskPlan) -> None:
         assert self._bus is not None
         if self._verification_repair_required(plan):
-            await self._fail_plan(plan, reason="Verification changed the code; a new repair must pass review")
+            await self._fail_plan(
+                plan,
+                reason="A verification failure is unresolved: a reviewed repair and a separate successful "
+                       "verification are still required")
+            return
+        if self._verification_needs_fresh(plan):
+            await self._fail_plan(
+                plan,
+                reason="A verification round has no classification: a fresh verification is required "
+                       "before the task can complete")
             return
         if await self._late_messages_taken(plan):
             return  # its steps run, and their decisions complete the task
@@ -7237,6 +7467,7 @@ class PlannerAgent:
             await self._fail_plan(plan, reason="Cannot continue: the task has no saved plan; start it to plan anew")
             return
         await self._refresh_project(plan)
+        await self._repair_split_review_attempts(plan)
         again: list[PlanStep] = []
         review: list[PlanStep] = []
         merging: list[PlanStep] = []
@@ -7246,7 +7477,7 @@ class PlannerAgent:
                 merging.append(step)  # accepted: only its merge was cut off
             elif step.status in ("dispatched", "deciding"):
                 if step.accept_when is not None:
-                    await self._reset_reviews(plan, step)
+                    await self._reset_reviews(plan, step, keep_attempt=True)
                 step.status, step.started_at = "pending", None  # started again when dispatched again
                 again.append(step)
             elif step.status == "completed":

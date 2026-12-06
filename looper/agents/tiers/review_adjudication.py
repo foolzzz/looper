@@ -28,6 +28,7 @@ def required_downgrades(plan: TaskPlan, target: PlanStep) -> tuple[tuple[str, in
     proposals = [
         {"member": seat.role or "builtin", "finding": index, "level": "suggestion", "reason": "Eligibility check only"}
         for seat in plan.steps if seat.reviews == target.step_id and seat.status == "verified"
+        and (seat.result or {}).get("ran") is not False
         and not (seat.result or {}).get("refused") and not (seat.result or {}).get("failure")
         for index, finding in enumerate((seat.result or {}).get("findings", []))
         if finding.get("severity") == "blocking"
@@ -70,8 +71,9 @@ def adjudicate(plan: TaskPlan, target: PlanStep, proposals: Any) -> dict[str, di
         result = results.setdefault(seat.step_id, deepcopy(seat.result or {}))
         findings = result.get("findings", [])
         if (seat.status != "verified" or not 0 <= index < len(findings)
-                or findings[index]["severity"] != "blocking" or result.get("refused") or result.get("failure")):
-            raise ProtocolError("adjudication must reference a blocking finding in this round")
+                or findings[index]["severity"] != "blocking" or result.get("refused") or result.get("failure")
+                or result.get("ran") is False):
+            raise ProtocolError("adjudication must reference a blocking finding from a review that ran")
         seen.add((member, index))
         findings[index] = {**findings[index], "severity": "suggestion", "reason": reason.strip()}
         if not blocking(result):
