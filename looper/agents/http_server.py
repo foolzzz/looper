@@ -1728,8 +1728,9 @@ class AgentHTTPServer:
         checks = [now.get(check.get("id"), check) if check.get("id") in now else
                   self._check_results.get(check.get("id"), check) if check.get("id") in self_check.CLAUDE_CHECK_IDS
                   else check for check in self._self_checks]
-        if self._dashboard_assets_check is not None:
-            checks.append(self._dashboard_assets_check.to_dict())
+        dashboard_assets_check: self_check.Check | None = getattr(self, "_dashboard_assets_check", None)
+        if dashboard_assets_check is not None:
+            checks.append(dashboard_assets_check.to_dict())
         if (registry := getattr(self, "_channels", None)) is not None:
             checks.extend(await attention.settle_catchup_checks(registry.start_checks()))
         if (failed_sign_ins := self._login_limiter.recent_failures()) > operator_auth.ATTEMPT_ALERT_FAILURES:
