@@ -38,6 +38,8 @@ PROJECT = _object({"project_id": _STR, "name": _STR, "description": _STR, "work_
     "task_count": _INT, "active_count": _INT, "schedule_count": _INT, **EXECUTION})
 PROJECT["required"] = [name for name in PROJECT["required"] if name not in (*SUBAGENT_FIELDS, "memory_lessons")]
 PROJECT["properties"]["acceptance_checks"] = ACCEPTANCE_CHECKS
+PROJECT["properties"]["sandbox_exemption"] = {"type": "string", "enum": ["exempt"]}
+PROJECT["properties"]["sandbox_exemption_reason"] = _STR
 PROJECT["properties"]["knowledge_dir"] = _NULL_STR
 INPUT_EXECUTION = {}
 for field, schema in EXECUTION.items():
@@ -60,7 +62,7 @@ MOVED = _object({"project": PROJECT, "old_dir": _STR, "new_dir": _STR, "link_old
     "notes": _object({"moved": _BOOL, "from": _STR, "to": _STR, "reason": _STR}, required=("moved",))})
 # The Manager's compact project leaves out the advisor's settings while the project's advisor is off (the advisor
 # RFC, section 13: what the model sees stays as it was).
-COMPACT_PROJECT = _object({key: value for key, value in PROJECT["properties"].items() if key != "knowledge_dir"}, [name for name in PROJECT["properties"] if name not in (*ADVISOR_FIELDS, *SUBAGENT_FIELDS, "acceptance_checks", "memory_lessons", "knowledge_dir")])
+COMPACT_PROJECT = _object({key: value for key, value in PROJECT["properties"].items() if key != "knowledge_dir"}, [name for name in PROJECT["properties"] if name not in (*ADVISOR_FIELDS, *SUBAGENT_FIELDS, "acceptance_checks", "memory_lessons", "knowledge_dir", "sandbox_exemption", "sandbox_exemption_reason")])
 COMPACT_PROJECT_RESULT = _object({"project": COMPACT_PROJECT})
 COMPACT_MOVED = {**MOVED, "properties": {**MOVED["properties"], "project": COMPACT_PROJECT}}
 MOVE_PREVIEW = _object({"old_dir": _STR, "new_dir": _STR, "impact": _STR, "move_version": _STR})
