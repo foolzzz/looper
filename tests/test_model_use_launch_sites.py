@@ -1,21 +1,30 @@
 """RFC 0001 static check: every module under looper/ that references ``Launch``, every direct
-``Launch(...)`` call, every runtime command-builder reference, and every direct LLM SDK import
-maps to a registered model use in ``looper.agents.model_uses.REGISTRY`` or carries a reasoned
-exemption.
+``Launch(...)`` call or role-changing dataclass replacement, every runtime command-builder
+reference, and every direct LLM SDK import maps to a registered model use in
+``looper.agents.model_uses.REGISTRY`` or carries a reasoned exemption.
 
 Complements ``tests/test_model_launch_ratchet.py`` (high-level seams) by guarding lower-level AST
 boundaries directly without substring heuristics or scope/alias analysis:
 1. Module-level ``Launch`` boundary: any module under ``looper/`` whose AST references ``Launch``
    (import, star import of ``agent_settings``, attribute ``x.Launch``, name ``Launch``,
    ``class Launch``, or ``getattr(..., "Launch")``) must either own registered/exempted
-   ``Launch(...)`` call sites or be listed in ``TYPE_ONLY_LAUNCH_MODULES`` with a reason.
-2. Direct-call-only discipline: even inside authorized modules, ``Launch`` may appear only as an
-   unaliased ``from ... import Launch``, inside PEP 563 type annotations (with
-   ``from __future__ import annotations``), as the ``class Launch`` definition in
-   ``looper/agents/agent_settings.py``, or as a direct ``Launch(...)`` call target registered in
-   ``MAPPED_SITES`` (with verified ``role``) or ``EXEMPTIONS``. Aliased imports, ``x.Launch``,
+   ``Launch`` call sites or be listed in ``TYPE_ONLY_LAUNCH_MODULES`` with a reason.
+   In ``TYPE_ONLY_LAUNCH_MODULES``, ``from ... import Launch`` is allowed only in annotation-only
+   positions (module top-level under ``from __future__ import annotations``, or direct statements
+   inside top-level ``if TYPE_CHECKING:``); runtime-scope imports fail as
+   ``runtime_launch_in_type_only_module``.
+2. Direct-call-only discipline & role-changing replacement: even inside authorized modules,
+   ``Launch`` may appear only as an unaliased ``from ... import Launch``, inside PEP 563 type
+   annotations (with ``from __future__ import annotations``), as the ``class Launch`` definition
+   in ``looper/agents/agent_settings.py``, or as a direct ``Launch(...)`` call target registered
+   in ``MAPPED_SITES`` (with verified ``role``) or ``EXEMPTIONS``. Aliased imports, ``x.Launch``,
    ``from ...agent_settings import *``, ``getattr(..., "Launch")``, and non-call value uses of
-   ``Launch`` are rejected as ``indirect_launch_reference``.
+   ``Launch`` are rejected as ``indirect_launch_reference``. Any ``dataclasses.replace``,
+   ``copy.replace``, bare/aliased ``replace``, or ``.__replace__`` call that sets ``role=...``
+   (anywhere in ``looper/``, avoiding type-inference gaps on untyped/``Any``/expression arguments)
+   — or unpacks ``**kwargs`` in a module referencing ``Launch`` — is scanned as a ``launch`` site
+   requiring registration and role verification; field-only updates that leave ``role`` untouched
+   stay allowed.
 3. Every ``RuntimeAdapter`` command-builder reference outside ``looper/agents/runtimes/`` maps to
    ``REGISTRY`` use id(s).
 4. Every direct ``anthropic`` / ``openai`` SDK import under ``looper/`` is explicitly exempted
@@ -89,6 +98,7 @@ class Site:
 class ScanResult:
     sites: tuple[Site, ...]
     launch_modules: frozenset[str]
+    runtime_launch_imports: tuple[Site, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -243,28 +253,108 @@ def _classify_role(node: ast.AST | None) -> tuple[str, tuple[str, ...]]:
     return ("dynamic", ())
 
 
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute)
+        and isinstance(test.value, ast.Name)
+        and test.value.id == "typing"
+        and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _annotation_only_import_ids(tree: ast.Module, *, has_future_annotations: bool) -> frozenset[int]:
+    allowed: set[int] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and has_future_annotations:
+            allowed.add(id(stmt))
+        elif isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
+            for sub in stmt.body:
+                if isinstance(sub, ast.ImportFrom):
+                    allowed.add(id(sub))
+    return frozenset(allowed)
+
+
+def _replace_aliases(tree: ast.Module) -> frozenset[str]:
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in ("dataclasses", "copy"):
+            for alias in node.names:
+                if alias.name == "replace" and alias.asname:
+                    aliases.add(alias.asname)
+    return frozenset(aliases)
+
+
+def _replace_target(node: ast.Call, replace_aliases: frozenset[str]) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Name):
+        if func.id == "replace" or func.id in replace_aliases:
+            return "replace"
+        if func.id == "__replace__":
+            return "__replace__"
+    elif isinstance(func, ast.Attribute):
+        if func.attr == "replace":
+            return "replace"
+        if func.attr == "__replace__":
+            return "__replace__"
+    return None
+
+
 class _SiteScanner(ast.NodeVisitor):
     """Module-granularity and direct-call AST scanner without scope or alias analysis."""
 
-    def __init__(self, rel_path: str, *, has_future_annotations: bool) -> None:
+    def __init__(
+        self,
+        rel_path: str,
+        *,
+        has_future_annotations: bool,
+        annotation_only_imports: frozenset[int],
+        replace_aliases: frozenset[str],
+    ) -> None:
         parts = Path(rel_path).parts
         self._rel_path = rel_path
         self._package = ".".join(parts[:-1])
         self._is_agent_settings = parts == ("looper", "agents", "agent_settings.py")
         self._is_runtimes = parts[:3] == ("looper", "agents", "runtimes")
         self._has_future_annotations = has_future_annotations
+        self._annotation_only_imports = annotation_only_imports
+        self._replace_aliases = replace_aliases
         self._functions: list[str] = []
         self._counts: dict[tuple[str, str, str], int] = {}
+        self._pending_star_replaces: list[tuple[str, str]] = []
         self.references_launch = False
         self.sites: list[Site] = []
+        self.runtime_launch_imports: list[Site] = []
+
+    def _qual(self) -> str:
+        return ".".join(self._functions) if self._functions else "<module>"
+
+    def _next_site(
+        self,
+        kind: str,
+        qual: str,
+        target: str,
+        *,
+        role_kind: str = "",
+        static_roles: tuple[str, ...] = (),
+    ) -> Site:
+        index = self._counts.get((kind, qual, target), 0)
+        self._counts[(kind, qual, target)] = index + 1
+        return Site(kind, self._rel_path, qual, index, target, role_kind, static_roles)
 
     def _record(
         self, kind: str, target: str, *, role_kind: str = "", static_roles: tuple[str, ...] = ()
     ) -> None:
-        qual = ".".join(self._functions) if self._functions else "<module>"
-        index = self._counts.get((kind, qual, target), 0)
-        self._counts[(kind, qual, target)] = index + 1
-        self.sites.append(Site(kind, self._rel_path, qual, index, target, role_kind, static_roles))
+        self.sites.append(
+            self._next_site(kind, self._qual(), target, role_kind=role_kind, static_roles=static_roles)
+        )
+
+    def _record_runtime_import(self, target: str) -> None:
+        self.runtime_launch_imports.append(self._next_site("launch_import", self._qual(), target))
+
+    def finalize(self) -> None:
+        if self.references_launch:
+            for qual, target in self._pending_star_replaces:
+                self.sites.append(self._next_site("launch", qual, target, role_kind="missing"))
 
     def _resolve_module(self, module: str | None, level: int) -> str | None:
         if level == 0:
@@ -311,6 +401,8 @@ class _SiteScanner(ast.NodeVisitor):
                 self.references_launch = True
                 if alias.asname is not None:
                     self._record("launch_ref", "import_alias")
+                if id(node) not in self._annotation_only_imports:
+                    self._record_runtime_import("Launch")
             elif alias.name == "*" and module == "looper.agents.agent_settings":
                 self.references_launch = True
                 self._record("launch_ref", "star_import")
@@ -373,6 +465,15 @@ class _SiteScanner(ast.NodeVisitor):
             for kw in node.keywords:
                 self.visit(kw.value)
             return
+        replace_target = _replace_target(node, self._replace_aliases)
+        if replace_target is not None:
+            role_node = next((kw.value for kw in node.keywords if kw.arg == "role"), None)
+            if role_node is not None:
+                self.references_launch = True
+                role_kind, static_roles = _classify_role(role_node)
+                self._record("launch", replace_target, role_kind=role_kind, static_roles=static_roles)
+            elif any(kw.arg is None for kw in node.keywords):
+                self._pending_star_replaces.append((self._qual(), replace_target))
         attr_name = _getattr_literal(node)
         if attr_name == "Launch":
             self.references_launch = True
@@ -411,17 +512,30 @@ def scan_model_sites(package: Path, *, root: Path) -> ScanResult:
     """Scan ``package`` for Launch references/calls, runtime command refs, and direct LLM SDK imports."""
     sites: list[Site] = []
     launch_modules: set[str] = set()
+    runtime_launch_imports: list[Site] = []
     for path in sorted(package.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
         rel = path.relative_to(root).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        scanner = _SiteScanner(rel, has_future_annotations=_has_future_annotations(tree))
+        has_future = _has_future_annotations(tree)
+        scanner = _SiteScanner(
+            rel,
+            has_future_annotations=has_future,
+            annotation_only_imports=_annotation_only_import_ids(tree, has_future_annotations=has_future),
+            replace_aliases=_replace_aliases(tree),
+        )
         scanner.visit(tree)
+        scanner.finalize()
         sites.extend(scanner.sites)
+        runtime_launch_imports.extend(scanner.runtime_launch_imports)
         if scanner.references_launch:
             launch_modules.add(rel)
-    return ScanResult(sites=tuple(sites), launch_modules=frozenset(launch_modules))
+    return ScanResult(
+        sites=tuple(sites),
+        launch_modules=frozenset(launch_modules),
+        runtime_launch_imports=tuple(runtime_launch_imports),
+    )
 
 
 def check_sites(
@@ -465,6 +579,16 @@ def check_sites(
                 "module references Launch without registered launch sites or type-only exemption",
             )
         )
+
+    for site in scan.runtime_launch_imports:
+        if site.path in type_only_modules:
+            problems.append(
+                Violation(
+                    "runtime_launch_in_type_only_module",
+                    site.key,
+                    "runtime Launch import is not allowed in a type-only exempted module",
+                )
+            )
 
     seen = {site.key for site in scan.sites}
     for site in scan.sites:
@@ -557,8 +681,10 @@ def test_positive_control_registered_launch_type_only_and_decoys_pass(tmp_path: 
         tmp_path,
         "decoy.py",
         "# Launch(settings) and import anthropic in comments are ignored\n"
+        "from dataclasses import replace\n"
         "TEXT = 'import openai; runtime.run_command(); cfg.Launch'\n"
-        "def unrelated():\n    return object()\n",
+        "def unrelated(obj, changes):\n"
+        "    return replace(obj, **changes)\n",
     )
     _scan_snippet(
         tmp_path,
@@ -570,29 +696,55 @@ def test_positive_control_registered_launch_type_only_and_decoys_pass(tmp_path: 
         "def inspect(launch: Launch) -> Launch:\n"
         "    return launch\n",
     )
+    _scan_snippet(
+        tmp_path,
+        "typed_top_level.py",
+        "from __future__ import annotations\n"
+        "import dataclasses\n"
+        "from looper.agents.agent_settings import Launch\n"
+        "def attach_sandbox(launch: Launch, box) -> Launch:\n"
+        "    return dataclasses.replace(launch, shell_sandbox=box)\n",
+    )
     scan = _scan_snippet(
         tmp_path,
         "valid.py",
         "from __future__ import annotations\n"
+        "import dataclasses\n"
         "from looper.agents.agent_settings import AgentType, Launch\n"
         "def run_worker(s) -> Launch:\n"
         "    launch: Launch = Launch(s, role=AgentType.WORKER)\n"
         "    launch.runtime.run_command('bin', launch=launch)\n"
-        "    return launch\n",
+        "    return launch\n"
+        "def retarget_worker(launch: Launch) -> Launch:\n"
+        "    return dataclasses.replace(launch, role=AgentType.WORKER)\n"
+        "def lazy_worker(s) -> Launch:\n"
+        "    from .agent_settings import Launch\n"
+        "    return Launch(s, role=AgentType.WORKER)\n",
     )
     assert [(s.kind, s.function, s.target, s.role_kind, s.static_roles) for s in scan.sites] == [
         ("launch", "run_worker", "Launch", "static", ("WORKER",)),
         ("command", "run_worker", "run_command", "", ()),
+        ("launch", "retarget_worker", "replace", "static", ("WORKER",)),
+        ("launch", "lazy_worker", "Launch", "static", ("WORKER",)),
     ]
-    assert scan.launch_modules == frozenset({"looper/agents/typed_helper.py", "looper/agents/valid.py"})
+    assert scan.launch_modules == frozenset({
+        "looper/agents/typed_helper.py",
+        "looper/agents/typed_top_level.py",
+        "looper/agents/valid.py",
+    })
     assert check_sites(
         scan,
         mapped={
             ("launch", "looper/agents/valid.py", "run_worker", 0, "Launch"): ("worker",),
             ("command", "looper/agents/valid.py", "run_worker", 0, "run_command"): ("worker",),
+            ("launch", "looper/agents/valid.py", "retarget_worker", 0, "replace"): ("worker",),
+            ("launch", "looper/agents/valid.py", "lazy_worker", 0, "Launch"): ("worker",),
         },
         exemptions={},
-        type_only_modules={"looper/agents/typed_helper.py": "Type annotations only."},
+        type_only_modules={
+            "looper/agents/typed_helper.py": "Type annotations only.",
+            "looper/agents/typed_top_level.py": "Type annotations and field-only replace.",
+        },
     ) == []
 
 
@@ -835,7 +987,11 @@ def test_negative_control_type_only_module_rejects_runtime_and_non_pep563_launch
         exemptions={},
         type_only_modules={"looper/agents/no_future.py": "Claimed type-only without future annotations."},
     )
-    assert [v.code for v in problems] == ["indirect_launch_reference", "indirect_launch_reference"]
+    assert [v.code for v in problems] == [
+        "runtime_launch_in_type_only_module",
+        "indirect_launch_reference",
+        "indirect_launch_reference",
+    ]
 
     rogue_call = _scan_snippet(
         tmp_path,
@@ -856,6 +1012,227 @@ def test_negative_control_type_only_module_rejects_runtime_and_non_pep563_launch
     )
     assert ("unregistered_launch", "typed_sneak.py") in [
         (v.code, Path(v.key[1]).name) for v in problems_call
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_function"),
+    [
+        (
+            "from __future__ import annotations\n"
+            "def f():\n"
+            "    from .agent_settings import Launch\n"
+            "    return None\n",
+            "f",
+        ),
+        (
+            "from __future__ import annotations\n"
+            "async def f():\n"
+            "    from .agent_settings import Launch\n"
+            "    return None\n",
+            "f",
+        ),
+        (
+            "from __future__ import annotations\n"
+            "class C:\n"
+            "    def m(self):\n"
+            "        from .agent_settings import Launch\n",
+            "C.m",
+        ),
+        (
+            "from __future__ import annotations\n"
+            "class C:\n"
+            "    from .agent_settings import Launch\n",
+            "C",
+        ),
+        (
+            "from __future__ import annotations\n"
+            "flag = True\n"
+            "if flag:\n"
+            "    from .agent_settings import Launch\n",
+            "<module>",
+        ),
+        (
+            "from __future__ import annotations\n"
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    pass\n"
+            "else:\n"
+            "    from .agent_settings import Launch\n",
+            "<module>",
+        ),
+        (
+            "from __future__ import annotations\n"
+            "try:\n"
+            "    from .agent_settings import Launch\n"
+            "except ImportError:\n"
+            "    pass\n",
+            "<module>",
+        ),
+        (
+            "from .agent_settings import Launch\n"
+            "def f(launch: 'Launch') -> 'Launch':\n"
+            "    return launch\n",
+            "<module>",
+        ),
+    ],
+    ids=[
+        "func-body",
+        "async-func-body",
+        "method-body",
+        "class-body",
+        "runtime-if",
+        "type-checking-else",
+        "try-block",
+        "module-level-without-future",
+    ],
+)
+def test_negative_control_runtime_launch_import_in_type_only_module_fails(
+    tmp_path: Path, source: str, expected_function: str
+) -> None:
+    compile(source, "typed_runtime_import.py", "exec")
+    scan = _scan_snippet(tmp_path, "typed_runtime_import.py", source)
+    problems = check_sites(
+        scan,
+        mapped={},
+        exemptions={},
+        type_only_modules={"looper/agents/typed_runtime_import.py": "Type annotations only."},
+    )
+    assert [(v.code, v.key) for v in problems] == [
+        (
+            "runtime_launch_in_type_only_module",
+            ("launch_import", "looper/agents/typed_runtime_import.py", expected_function, 0, "Launch"),
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_target", "as_type_only"),
+    [
+        (
+            "from __future__ import annotations\n"
+            "import dataclasses\n"
+            "from .agent_settings import Launch\n"
+            "def f(launch: Launch) -> Launch:\n"
+            "    return dataclasses.replace(launch, role=None)\n",
+            "replace",
+            True,
+        ),
+        (
+            "from __future__ import annotations\n"
+            "from dataclasses import replace\n"
+            "from .agent_settings import AgentType, Launch\n"
+            "def f(launch: Launch) -> Launch:\n"
+            "    return replace(launch, role=AgentType.WORKER)\n",
+            "replace",
+            True,
+        ),
+        (
+            "from __future__ import annotations\n"
+            "from dataclasses import replace as dc_replace\n"
+            "from .agent_settings import Launch\n"
+            "def f(launch: Launch) -> Launch:\n"
+            "    return dc_replace(launch, role=None)\n",
+            "replace",
+            True,
+        ),
+        (
+            "from __future__ import annotations\n"
+            "import copy\n"
+            "from .agent_settings import Launch\n"
+            "def f(launch: Launch) -> Launch:\n"
+            "    return copy.replace(launch, role=None)\n",
+            "replace",
+            True,
+        ),
+        (
+            "from __future__ import annotations\n"
+            "from copy import replace as copy_replace\n"
+            "from .agent_settings import Launch\n"
+            "def f(launch: Launch) -> Launch:\n"
+            "    return copy_replace(launch, role=None)\n",
+            "replace",
+            True,
+        ),
+        (
+            "from __future__ import annotations\n"
+            "from .agent_settings import Launch\n"
+            "def f(launch: Launch) -> Launch:\n"
+            "    return launch.__replace__(role=None)\n",
+            "__replace__",
+            True,
+        ),
+        (
+            "import dataclasses\n"
+            "def f(existing):\n"
+            "    return dataclasses.replace(existing, role=None)\n",
+            "replace",
+            False,
+        ),
+        (
+            "from __future__ import annotations\n"
+            "import dataclasses\n"
+            "from .agent_settings import Launch\n"
+            "def f(launch: Launch, updates) -> Launch:\n"
+            "    return dataclasses.replace(launch, **updates)\n",
+            "replace",
+            True,
+        ),
+    ],
+    ids=[
+        "dataclasses-replace",
+        "from-dataclasses-replace",
+        "aliased-dataclasses-replace",
+        "copy-replace",
+        "aliased-copy-replace",
+        "dunder-replace",
+        "unannotated-without-launch-import",
+        "kwargs-unpack-in-launch-module",
+    ],
+)
+def test_negative_control_replace_role_forms_fail(
+    tmp_path: Path, source: str, expected_target: str, as_type_only: bool
+) -> None:
+    compile(source, "replace_role.py", "exec")
+    scan = _scan_snippet(tmp_path, "replace_role.py", source)
+    type_only = {"looper/agents/replace_role.py": "Type annotations only."} if as_type_only else {}
+    problems = check_sites(scan, mapped={}, exemptions={}, type_only_modules=type_only)
+    expected = [("unregistered_launch", ("launch", "looper/agents/replace_role.py", "f", 0, expected_target))]
+    if not as_type_only:
+        expected.insert(
+            0, ("unregistered_launch_module", ("module", "looper/agents/replace_role.py", "<module>", 0, "Launch"))
+        )
+    assert [(v.code, v.key) for v in problems] == expected
+
+
+def test_negative_control_registered_replace_checks_role(tmp_path: Path) -> None:
+    source = (
+        "from __future__ import annotations\n"
+        "import dataclasses\n"
+        "from looper.agents.agent_settings import AgentType, Launch\n"
+        "def none_role(launch: Launch) -> Launch:\n"
+        "    return dataclasses.replace(launch, role=None)\n"
+        "def wrong_role(launch: Launch) -> Launch:\n"
+        "    return launch.__replace__(role=AgentType.WORKER)\n"
+        "def unpacked(launch: Launch, extra) -> Launch:\n"
+        "    return dataclasses.replace(launch, **extra)\n"
+    )
+    compile(source, "bad_replace_roles.py", "exec")
+    scan = _scan_snippet(tmp_path, "bad_replace_roles.py", source)
+    problems = check_sites(
+        scan,
+        mapped={
+            ("launch", "looper/agents/bad_replace_roles.py", "none_role", 0, "replace"): ("worker",),
+            ("launch", "looper/agents/bad_replace_roles.py", "wrong_role", 0, "__replace__"): ("planner",),
+            ("launch", "looper/agents/bad_replace_roles.py", "unpacked", 0, "replace"): ("worker",),
+        },
+        exemptions={},
+        type_only_modules={},
+    )
+    assert [(v.code, v.key[2], v.key[4]) for v in problems] == [
+        ("missing_role", "none_role", "replace"),
+        ("role_mismatch", "wrong_role", "__replace__"),
+        ("missing_role", "unpacked", "replace"),
     ]
 
 
@@ -912,20 +1289,114 @@ def test_negative_control_unregistered_command_and_sdk_imports_fail(tmp_path: Pa
     ]
 
 
-def test_negative_control_table_hygiene_fails() -> None:
+@pytest.mark.parametrize(
+    ("scan", "mapped", "exemptions", "type_only_modules", "expected"),
+    [
+        (
+            ScanResult(
+                sites=(Site("launch", "looper/agents/a.py", "fn", 0, "Launch", role_kind="dynamic"),),
+                launch_modules=frozenset({"looper/agents/a.py"}),
+            ),
+            {("launch", "looper/agents/a.py", "fn", 0, "Launch"): ()},
+            {},
+            {},
+            [("empty_mapping", ("launch", "looper/agents/a.py", "fn", 0, "Launch"))],
+        ),
+        (
+            ScanResult(
+                sites=(Site("launch", "looper/agents/a.py", "fn", 0, "Launch", role_kind="dynamic"),),
+                launch_modules=frozenset({"looper/agents/a.py"}),
+            ),
+            {("launch", "looper/agents/a.py", "fn", 0, "Launch"): ("not_a_real_use",)},
+            {},
+            {},
+            [("unknown_use_id", ("launch", "looper/agents/a.py", "fn", 0, "Launch"))],
+        ),
+        (
+            ScanResult(
+                sites=(Site("launch", "looper/agents/a.py", "fn", 0, "Launch", role_kind="static", static_roles=("WORKER",)),),
+                launch_modules=frozenset({"looper/agents/a.py"}),
+            ),
+            {("launch", "looper/agents/a.py", "fn", 0, "Launch"): ("worker",)},
+            {("launch", "looper/agents/a.py", "fn", 0, "Launch"): "Duplicate exemption."},
+            {},
+            [("duplicate_mapping", ("launch", "looper/agents/a.py", "fn", 0, "Launch"))],
+        ),
+        (
+            ScanResult(
+                sites=(Site("sdk", "looper/agents/a.py", "fn", 0, "anthropic"),),
+                launch_modules=frozenset(),
+            ),
+            {},
+            {("sdk", "looper/agents/a.py", "fn", 0, "anthropic"): "   "},
+            {},
+            [("empty_exemption_reason", ("sdk", "looper/agents/a.py", "fn", 0, "anthropic"))],
+        ),
+        (
+            ScanResult(
+                sites=(),
+                launch_modules=frozenset({"looper/agents/a.py"}),
+            ),
+            {},
+            {},
+            {"looper/agents/a.py": "   "},
+            [("empty_exemption_reason", ("module", "looper/agents/a.py", "<module>", 0, "Launch"))],
+        ),
+        (
+            ScanResult(
+                sites=(Site("launch", "looper/agents/a.py", "fn", 0, "Launch", role_kind="static", static_roles=("WORKER",)),),
+                launch_modules=frozenset({"looper/agents/a.py"}),
+            ),
+            {("launch", "looper/agents/a.py", "fn", 0, "Launch"): ("worker",)},
+            {},
+            {"looper/agents/a.py": "Also claimed type-only."},
+            [("duplicate_mapping", ("module", "looper/agents/a.py", "<module>", 0, "Launch"))],
+        ),
+        (
+            ScanResult(sites=(), launch_modules=frozenset()),
+            {("launch", "looper/agents/gone.py", "fn", 0, "Launch"): ("worker",)},
+            {},
+            {},
+            [("stale_mapping", ("launch", "looper/agents/gone.py", "fn", 0, "Launch"))],
+        ),
+        (
+            ScanResult(sites=(), launch_modules=frozenset()),
+            {},
+            {("sdk", "looper/agents/gone.py", "fn", 0, "anthropic"): "No longer present."},
+            {},
+            [("stale_exemption", ("sdk", "looper/agents/gone.py", "fn", 0, "anthropic"))],
+        ),
+        (
+            ScanResult(sites=(), launch_modules=frozenset()),
+            {},
+            {},
+            {"looper/agents/gone.py": "No longer references Launch."},
+            [("stale_exemption", ("module", "looper/agents/gone.py", "<module>", 0, "Launch"))],
+        ),
+    ],
+    ids=[
+        "empty-mapping",
+        "unknown-use-id",
+        "duplicate-site-mapping-and-exemption",
+        "empty-site-exemption-reason",
+        "empty-type-only-exemption-reason",
+        "duplicate-launch-and-type-only-module",
+        "stale-mapping",
+        "stale-site-exemption",
+        "stale-type-only-exemption",
+    ],
+)
+def test_negative_control_table_hygiene_fails(
+    scan: ScanResult,
+    mapped: Mapping[SiteKey, tuple[str, ...]],
+    exemptions: Mapping[SiteKey, str],
+    type_only_modules: Mapping[str, str],
+    expected: list[tuple[str, SiteKey]],
+) -> None:
     problems = check_sites(
-        ScanResult(sites=(), launch_modules=frozenset()),
-        mapped={("launch", "looper/agents/gone.py", "fn", 0, "Launch"): ("not_a_real_use",)},
-        exemptions={("sdk", "looper/agents/gone.py", "fn2", 0, "anthropic"): "   "},
-        type_only_modules={
-            "looper/agents/gone.py": "   ",
-            "looper/agents/also_gone.py": "No longer references Launch.",
-        },
+        scan,
+        mapped=mapped,
+        exemptions=exemptions,
+        type_only_modules=type_only_modules,
     )
-    assert {v.code for v in problems} == {
-        "unknown_use_id",
-        "empty_exemption_reason",
-        "duplicate_mapping",
-        "stale_mapping",
-        "stale_exemption",
-    }
+    assert [(v.code, v.key) for v in problems] == expected
