@@ -2083,8 +2083,9 @@ def test_cli_checks_pinned_model_even_when_runner_returns_unaborted_result(
     path = tmp_path / ("20261206T000000Z-dialogs-real.json" if is_dialogs else "20261206T000000Z-real.json")
     bad_result = {
         "schema": dialogs.SCHEMA if is_dialogs else runner.SCHEMA,
-        "mode": "real", "model": pinned, "aborted": None, "total_cost_usd": 0.01,
-        **({"manager_model": pinned, "dialogs": [
+        "mode": "real", "model": pinned, "agent": f"claude-code/{pinned}", "git": {},
+        "aborted": None, "total_cost_usd": 0.01,
+        **({"manager_model": pinned, "manager_agent": f"claude-code/{pinned}", "dialogs": [
             {"id": "status", "outcome": "pass", "success": True, "problems": [], "turns": [],
              "cost_usd": 0.01, "models": {"manager": ["claude-haiku-5-5"]}}
         ]} if is_dialogs else {"tasks": [
