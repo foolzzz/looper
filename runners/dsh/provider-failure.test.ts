@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { addSecretForms } from '../common/rpc.ts';
+import { addSecretForms, start } from '../common/rpc.ts';
 import { settledError } from './src/failure.ts';
 import * as provider from './src/provider.ts';
 import { sessions } from './src/session.ts';
@@ -55,12 +55,15 @@ test('the first provider error is scrubbed in the yielded chunk and the host upd
   } else {
     const captured: Array<(this: any, options: any, next: () => AsyncIterable<any>) => AsyncIterable<any>> = [];
     bindRuntime({ ctx: { on(name: string, fn: any) { if (name === 'llm/stream') captured.push(fn); } } as typeof sdk.ctx });
-    process.stdout.write = ((chunk: any, _enc?: any, cb?: any) => {
+    const originalWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: any, enc?: any, cb?: any) => {
       const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      let intercepted = false;
       for (const line of text.split('\n')) {
-        if (!line) continue;
+        if (!line.startsWith('{"jsonrpc"')) continue;
         let message: any;
         try { message = JSON.parse(line); } catch { continue; }
+        intercepted = true;
         if (message.method === 'budget/authorize' && typeof message.id === 'string') {
           process.stdin.emit('data', Buffer.from(JSON.stringify({
             jsonrpc: '2.0', id: message.id, result: { allow: true },
@@ -68,9 +71,12 @@ test('the first provider error is scrubbed in the yielded chunk and the host upd
         }
         if (message.method === 'session/update') updates.push([message.params]);
       }
+      if (!intercepted) return originalWrite(chunk, enc, cb);
       if (typeof cb === 'function') cb();
       return true;
     }) as typeof process.stdout.write;
+    start();
+    process.stdin.unref();
     provider.installProvider();
     assert.equal(captured.length, 1);
     hook = captured[0];
