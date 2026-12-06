@@ -22,7 +22,8 @@ from tests.db_support import run_db
         ('lark', 'before_response', 0, 'sent'),
         ('lark', 'before_commit', 0, 'sent'),
         ('lark', 'before_response', outbound.DELIVERY_DEADLINE, 'uncertain'),
-        ('lark', 'before_response', outbound.KEYED_DEDUPE_WINDOW, 'uncertain'),
+        pytest.param('lark', 'before_response', outbound.KEYED_DEDUPE_WINDOW, 'uncertain',
+                     id='lark-dedupe-expired-deadline-open'),
     ],
 )
 def test_graceful_stop_during_send(monkeypatch, protocol, phase, downtime, expected):
@@ -103,6 +104,15 @@ def test_graceful_stop_during_send(monkeypatch, protocol, phase, downtime, expec
             assert requests == before_stop
 
             now += timedelta(seconds=downtime)
+            dedupe_expired = downtime == outbound.KEYED_DEDUPE_WINDOW
+            if dedupe_expired:
+                # Isolate the dedupe boundary by backdating the attempt independently of creation.
+                await pool.execute(
+                    'UPDATE channel_outbox SET created_at=$1, first_possible_at=$2 WHERE id=$3',
+                    now - timedelta(seconds=1),
+                    now - timedelta(seconds=outbound.KEYED_DEDUPE_WINDOW),
+                    row['id'],
+                )
             restarted = outbound.Outbox(channel, transport, outbound.Gateway(channel),
                                         protocol=protocol, clock=lambda: now)
             receipt = await submit(restarted)
@@ -117,10 +127,46 @@ def test_graceful_stop_during_send(monkeypatch, protocol, phase, downtime, expec
                 assert receipt.external_ids == () and recovered['external_id'] is None
                 assert recovered['terminal_at'] is not None
                 assert requests == before_stop
+                if dedupe_expired:
+                    assert recovered['error'] == 'interrupted while sending'
         finally:
             if restarted is not None:
                 await restarted.stop()
             if request is not None:
                 await request.shutdown()
+
+    run_db(check, monkeypatch, timeout=5)
+
+
+def test_committed_telegram_message_id_survives_restart(monkeypatch):
+    async def check(pool):
+        requests = []
+
+        class Transport:
+            async def send(self, *, chat_id, text, idempotency_key, return_id):
+                requests.append((chat_id, text, idempotency_key))
+                return '41'
+
+        channel = 'telegram-test'
+        transport = Transport()
+        box = outbound.Outbox(channel, transport, outbound.Gateway(channel), protocol='telegram')
+        try:
+            receipt = await box.send('send', '123', {'text': 'hello'}, None, 'stable-key', 'notify')
+            assert receipt.success and receipt.external_ids == ('41',)
+            row, = await pool.fetch('SELECT id, state, external_id FROM channel_outbox')
+            assert (row['state'], row['external_id']) == ('sent', '41')
+        finally:
+            await box.stop()
+
+        restarted = outbound.Outbox(channel, transport, outbound.Gateway(channel), protocol='telegram')
+        try:
+            await restarted.start()
+            receipt = await restarted.send('send', '123', {'text': 'hello'}, None, 'stable-key', 'notify')
+            assert receipt.success and receipt.external_ids == ('41',)
+            recovered = await db.get(row['id'])
+            assert (recovered['state'], recovered['external_id']) == ('sent', '41')
+            assert requests == [('123', 'hello', 'stable-key')]
+        finally:
+            await restarted.stop()
 
     run_db(check, monkeypatch, timeout=5)
