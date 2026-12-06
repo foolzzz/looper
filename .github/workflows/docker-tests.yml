@@ -53,6 +53,7 @@ jobs:
         with:
           context: .
           target: wheel
+          provenance: false
           outputs: type=local,dest=dist/wheel
           cache-from: type=gha,scope=docker-wheel
           cache-to: type=gha,mode=max,scope=docker-wheel
@@ -222,14 +223,16 @@ jobs:
         if: ${{ success() }}
         run: |
           set -euo pipefail
-          warm_log="${RUNNER_TEMP}/warm-build.log"
-          trap 'test -f "$warm_log" && cat "$warm_log" >&2' ERR
+          wheel_log="${RUNNER_TEMP}/warm-wheel.log"
+          runtime_log="${RUNNER_TEMP}/warm-runtime.log"
+          trap 'for f in "$wheel_log" "$runtime_log"; do test -f "$f" && cat "$f" >&2; done' ERR
           warm_start="$(date +%s)"
           docker buildx build \
             --target wheel \
+            --provenance=false \
             --output type=local,dest=dist/wheel-warm \
             --progress=plain \
-            . 2>"$warm_log"
+            . 2>"$wheel_log"
           docker buildx build \
             --target runtime \
             --platform linux/amd64 \
@@ -240,13 +243,14 @@ jobs:
             --load \
             -t looper:ci-warm \
             --progress=plain \
-            . 2>>"$warm_log"
+            . 2>"$runtime_log"
           warm_end="$(date +%s)"
           warm_seconds="$(( warm_end - warm_start ))"
           python3 scripts/ci/check_docker_image.py report-timing \
             --cold-seconds "${{ steps.export-oci.outputs.cold_seconds }}" \
             --warm-seconds "$warm_seconds" \
-            --warm-log "$warm_log" \
+            --warm-log "$wheel_log" \
+            --warm-log "$runtime_log" \
             --summary-file "$GITHUB_STEP_SUMMARY"
 
       - name: "Check (j): base image digest currency"

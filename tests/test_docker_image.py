@@ -134,7 +134,10 @@ def _make_oci_tar(
 
 def _clean_layers() -> list[tuple[str, dict[str, bytes]]]:
     return [
-        ("ADD debian-rootfs.tar.xz /", {"etc/os-release": b"ID=debian\n"}),
+        ("ADD debian-rootfs.tar.xz /", {
+            "etc/os-release": b"ID=debian\n",
+            "usr/local/lib/python3.11/ensurepip/_bundled/pip-24.0-py3-none-any.whl": b"PK",
+        }),
         ("RUN useradd --home-dir /home/looper looper && install -d /var/lib/looper", {"etc/passwd": b"looper:x:10001:10001::/home/looper:/usr/sbin/nologin\n"}),
         ("RUN pip install --no-deps looper.whl", {"usr/share/looper/wheel.sha256": b"a" * 64 + b"  looper-2.15.62-py3-none-any.whl\n"}),
     ]
@@ -237,6 +240,8 @@ def test_buildkit_timing_parser_and_base_currency_warning(tmp_path: Path) -> Non
         "#4 DONE 2.1s",
     ])
     assert scanner.parse_buildkit_cache_stats(log) == (2, 3)
+    timing_md = scanner.format_timing_report(120.0, 15.0, [log, log])
+    assert "4/6 (66.7%)" in timing_md
 
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     pinned = scanner.parse_pinned_base_images(dockerfile)

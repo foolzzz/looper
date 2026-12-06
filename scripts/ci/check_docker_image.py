@@ -89,6 +89,8 @@ FORBIDDEN_LAYER_PREFIXES = (
     "root/.cache/uv",
     "root/.npm",
 )
+# Python's standard library ships bundled pip/setuptools wheels under ensurepip.
+STDLIB_ENSUREPIP_WHEEL_RE = re.compile(r"^usr/local/lib/python\d+\.\d+/ensurepip/_bundled/[^/]+\.whl$")
 
 FROM_PINNED_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?(?P<image>[a-zA-Z0-9._/-]+):(?P<tag>[a-zA-Z0-9._-]+)@(?P<digest>sha256:[0-9a-f]{64})(?:\s+AS\s+\S+)?\s*$"
@@ -333,7 +335,7 @@ def scan_git_and_credentials(image: OciImage) -> list[Finding]:
             parts = [p for p in rel.split("/") if p]
             if ".git" in parts:
                 findings.append(Finding("git_metadata_in_image", f"layer[{layer.index}]:/{rel}"))
-            if rel.endswith(".whl"):
+            if rel.endswith(".whl") and not STDLIB_ENSUREPIP_WHEEL_RE.match(rel):
                 findings.append(Finding("wheel_left_in_image", f"layer[{layer.index}]:/{rel}"))
             for prefix in FORBIDDEN_LAYER_PREFIXES:
                 if rel == prefix or rel.startswith(prefix + "/"):
@@ -412,8 +414,13 @@ def parse_buildkit_cache_stats(log_text: str) -> tuple[int, int]:
     return len(relevant_cached), len(relevant_total)
 
 
-def format_timing_report(cold_seconds: float, warm_seconds: float, warm_log: str) -> str:
-    cached, total = parse_buildkit_cache_stats(warm_log)
+def format_timing_report(cold_seconds: float, warm_seconds: float, warm_logs: list[str]) -> str:
+    cached = 0
+    total = 0
+    for log_text in warm_logs:
+        c, t = parse_buildkit_cache_stats(log_text)
+        cached += c
+        total += t
     hit_str = f"{cached}/{total} ({(100.0 * cached / total):.1f}%)" if total > 0 else "n/a"
     lines = [
         "### Build Timing (amd64)",
@@ -546,7 +553,7 @@ def main(argv: list[str] | None = None) -> int:
     p_time = sub.add_parser("report-timing")
     p_time.add_argument("--cold-seconds", type=float, required=True)
     p_time.add_argument("--warm-seconds", type=float, required=True)
-    p_time.add_argument("--warm-log", type=Path, required=True)
+    p_time.add_argument("--warm-log", type=Path, action="append", required=True)
     p_time.add_argument("--summary-file", type=Path, default=None)
 
     p_curr = sub.add_parser("check-base-currency")
@@ -585,8 +592,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "report-timing":
-        log_text = args.warm_log.read_text(encoding="utf-8", errors="replace")
-        report = format_timing_report(args.cold_seconds, args.warm_seconds, log_text)
+        warm_logs = [p.read_text(encoding="utf-8", errors="replace") for p in args.warm_log]
+        report = format_timing_report(args.cold_seconds, args.warm_seconds, warm_logs)
         print(report)
         _append_summary(args.summary_file, report)
         return 0

@@ -80,7 +80,8 @@ RUN set -eu \
 FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS runtime
 
 ENV TZ=UTC \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 # System runtime dependencies: CA certificates, git, tzdata, and shared libraries
 # needed by PostgreSQL 16 pg_dump / pg_restore (libpq.so.5 is copied from pg-client).
@@ -109,7 +110,7 @@ RUN set -eu \
 # invalidate this layer and no spec or pip cache remains in the image.
 RUN --mount=type=bind,from=deps-spec,source=/requirements.txt,target=/tmp/requirements.txt,readonly \
     --mount=type=cache,target=/root/.cache/pip \
-    pip install --disable-pip-version-check --prefer-binary -r /tmp/requirements.txt
+    pip install --disable-pip-version-check --no-compile --prefer-binary -r /tmp/requirements.txt
 
 # Fixed non-root user/group 10001 and owned runtime directory.
 RUN groupadd --gid 10001 looper \
@@ -125,7 +126,7 @@ RUN --mount=type=bind,from=wheel,source=/,target=/tmp/wheel,readonly \
     && set -- /tmp/wheel/looper-*.whl \
     && test "$#" -eq 1 && test -f "$1" \
     && if [ -f "${1}.sha256" ]; then (cd /tmp/wheel && sha256sum -c "$(basename "${1}.sha256")"); fi \
-    && pip install --disable-pip-version-check --no-cache-dir --no-deps "$1" \
+    && pip install --disable-pip-version-check --no-cache-dir --no-compile --no-deps "$1" \
     && pip check \
     && install -d -m 0755 /usr/share/looper \
     && (cd /tmp/wheel && sha256sum "$(basename "$1")") > /usr/share/looper/wheel.sha256 \
