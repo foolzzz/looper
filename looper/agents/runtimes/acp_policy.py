@@ -320,7 +320,8 @@ def _proxy_preflight(environment: Mapping[str, str]) -> None:
                                              "proxy loopback preflight unavailable")) from exc
 
 
-def _profile(scratch: Path, config_dir: Path, proxy_ports: Sequence[int] = ()) -> str:
+def _profile(scratch: Path, config_dir: Path, proxy_ports: Sequence[int] = (), *,
+             read_denials: Sequence[Path] = ()) -> str:
     writable = tuple(dict.fromkeys((scratch, config_dir)))
     return "\n".join(("(version 1)", "(allow default)", "(deny file-write*)", "(deny job-creation)",
                       '(deny network-outbound (remote unix-socket))',
@@ -329,7 +330,8 @@ def _profile(scratch: Path, config_dir: Path, proxy_ports: Sequence[int] = ()) -
                       *(f'(allow network-outbound (remote ip "localhost:{port}"))' for port in proxy_ports),
                       '(deny lsopen)', '(deny appleevent-send)',
                       *(f"(allow file-write* (subpath {json.dumps(str(path))}))" for path in writable),
-                      '(allow file-write* (literal "/dev/null"))'))
+                      '(allow file-write* (literal "/dev/null"))',
+                      *(f"(deny file-read* (subpath {json.dumps(str(path))}))" for path in read_denials)))
 
 
 @dataclass
@@ -430,7 +432,7 @@ with open(target, 'w') as output: output.write('scratch-ok')
 
 async def prepare_policy(command: Sequence[str], *, cwd: str | Path, inspect_roots: Sequence[str | Path] = (),
                          config_dir: str | Path = "", runtime_root: str | Path | None = None,
-                         vault: str | Path | None = None) -> WritePolicy:
+                         vault: str | Path | None = None, read_denials: Sequence[Path] = ()) -> WritePolicy:
     """Resolve, check and prove enforcement before the caller can spawn an agent."""
     protected = await asyncio.to_thread(_protected_paths, cwd,
         (*inspect_roots, *(path for path in (runtime_root, vault) if path is not None)))
@@ -460,7 +462,8 @@ async def prepare_policy(command: Sequence[str], *, cwd: str | Path, inspect_roo
             raise PolicyError(ConfigCheck(PolicyReason.WRITE_POLICY_UNAVAILABLE,
                                          "write policy unavailable: no verified write policy on this host"))
         await asyncio.to_thread(_proxy_preflight, proxy_environment)
-        policy = WritePolicy(list(command), scratch, config, protected, _profile(scratch, config, ports), sandbox, temporary,
+        policy = WritePolicy(list(command), scratch, config, protected,
+                             _profile(scratch, config, ports, read_denials=read_denials), sandbox, temporary,
                              proxy_environment)
         if not await asyncio.to_thread(_preflight, policy):
             raise PolicyError(ConfigCheck(PolicyReason.WRITE_POLICY_UNAVAILABLE,

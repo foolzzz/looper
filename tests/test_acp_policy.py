@@ -554,3 +554,45 @@ def test_proxy_preflight_checks_every_proxy_with_credentials(configured, reposit
         assert all("Proxy-Authorization: Basic dGVzdEB1c2VyOnN5bnRoZXRpYzpzZWNyZXQ=" in headers
                    for _, headers in safe_requests)
         assert "synthetic" not in str(error.value)
+
+
+def test_process_confinement_adds_read_denials_to_the_existing_acp_profile(configured, tmp_path):
+    blocked = tmp_path / "credentials"
+    original = acp_policy._profile(tmp_path, configured)
+    profile = acp_policy._profile(tmp_path, configured, read_denials=(blocked,))
+    assert profile.startswith(original + "\n")
+    assert f'(deny file-read* (subpath "{blocked}"))' in profile
+
+
+@pytest.mark.installed
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt required")
+def test_process_confinement_uses_the_existing_acp_seatbelt(configured, repository, tmp_path):
+    sandbox = "/usr/bin/sandbox-exec"
+    probe = subprocess.run([sandbox, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                           capture_output=True, text=True, timeout=5)
+    if probe.returncode == 71 and "Operation not permitted" in probe.stderr:
+        pytest.skip("Seatbelt cannot be applied inside the current sandbox")
+    assert probe.returncode == 0, probe.stderr
+    private = tmp_path / "private"
+    private.mkdir()
+    denied, allowed = private / "synthetic-config.toml", repository / "ordinary.txt"
+    denied.write_text("synthetic")
+    allowed.write_text("ordinary")
+    policy = asyncio.run(acp_policy.prepare_policy(["grok", "agent", "stdio"], cwd=repository,
+                                                  config_dir=configured, read_denials=(private,)))
+    try:
+        code = """import errno, pathlib, sys
+denied, allowed = map(pathlib.Path, sys.argv[1:])
+assert allowed.read_text() == 'ordinary'
+try:
+    denied.read_text()
+except PermissionError as exc:
+    assert exc.errno == errno.EPERM
+else:
+    raise AssertionError('confined ACP can read the synthetic protected file')
+"""
+        result = subprocess.run(policy.wrap([sys.executable, "-I", "-c", code, str(denied), str(allowed)]),
+                                env=policy.environment(os.environ), capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, result.stderr
+    finally:
+        policy.cleanup()
