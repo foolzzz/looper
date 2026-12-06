@@ -239,6 +239,22 @@ def test_catchup_without_debt_does_not_rerun_status_or_its_database_reads(monkey
     run_db(check, monkeypatch, timeout=20)
 
 
+def test_an_answer_with_undelivered_cards_is_listed_in_needs_you(monkeypatch):
+    async def check(pool):
+        await pool.execute(
+            "INSERT INTO chat_messages (session_id, message_id, role, content, channel, cards_undelivered) "
+            "VALUES ('sess-synthetic', 'msg-synthetic', 'assistant', 'synthetic reply', 'telegram', 2)")
+        summary = await attention.collect()
+        item = next(row for row in section(summary, "deliveries")["items"] if row["facts"].get("source") == "cards")
+        assert item["facts"]["cards_undelivered"] == 2 and isinstance(item["facts"]["cards_undelivered"], int)
+        assert item["title"] == "2 cards not delivered" and item["href"] == "#chat"
+        assert item["key"] == "delivery:cards:sess-synthetic:msg-synthetic"
+        assert "卡片未送达" in attention.summary_text(summary)
+        assert "synthetic reply" not in attention.summary_text(summary)
+
+    run_db(check, monkeypatch, timeout=20)
+
+
 def test_dropped_catchup_windows_stay_in_deliveries_until_recovered(monkeypatch):
     checks = [
         {"id": "lark_catchup:channel-lark:chat-pending:100:pending", "status": "warn",

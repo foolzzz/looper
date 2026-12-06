@@ -433,8 +433,8 @@ def _run_a_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planner_claude:
         notice_delivered = asyncio.Event()
         real_deliver = channel.deliver
 
-        async def deliver(envelope: MessageEnvelope) -> Any:
-            receipt = await real_deliver(envelope)
+        async def deliver(envelope: MessageEnvelope, *, on_sent: Any = None) -> Any:
+            receipt = await (real_deliver(envelope, on_sent=on_sent) if on_sent is not None else real_deliver(envelope))
             if envelope.message_type is MessageType.CHAT_NOTICE:
                 notice_delivered.set()
             return receipt

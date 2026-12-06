@@ -56,3 +56,15 @@ async def record_reply(channel: str, envelope: MessageEnvelope, receipt: Deliver
                                            delivery_error=error, manager_session=record.get("manager_session"))
     except Exception:
         logger.warning("could not store a %s answer in %s", channel, record["session_id"], exc_info=True)
+
+
+async def note_cards_undelivered(envelope: MessageEnvelope, count: int) -> None:
+    """Record that ``count`` cards of a delivered answer did not go out, on the same chat row. The count is its own
+    column, never text in the body. A storage failure is logged, never raised."""
+    record: Any = envelope.metadata.get(CHAT_RECORD)
+    if count <= 0 or not isinstance(record, dict) or not record.get("session_id") or not record.get("message_id"):
+        return
+    try:
+        await db_chat.set_cards_undelivered(record["session_id"], record["message_id"], count)
+    except Exception:
+        logger.warning("could not note %d undelivered cards on %s", count, record.get("session_id"), exc_info=True)

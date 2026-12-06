@@ -10,6 +10,15 @@ that is depends on the case:
 - ``bookkeeping-suspends``: the bookkeeping after the send (``record_reply``, a chat-history write) suspends and the
   stop lands there (Lark and Telegram; Web has no step after the send).
 
+Inside ``deliver`` itself (Lark and Telegram, the adapter's own ``deliver`` with only its network calls replaced), the
+answer is sent and then followed up, and the stop lands in a follow-up:
+
+- ``status-finish-suspends``: the edit that closes the message's status line suspends;
+- ``card-follow-up-suspends``: the send of a card the answer carries, after its text, suspends. A restart sends that
+  card once and does not send the answer text again.
+- ``card-send-fails``: the card send fails. A restart sends that card once. On Telegram with the outbound gate, the
+  chat record stays delivered and carries how many cards did not go out.
+
 Restart: a new bus and a new adapter on the same runtime root, after the first bus's graceful shutdown or (``crash``)
 after the first bus's queued journal writes landed, without its shutdown. No sleeps: every wait is on an explicit
 event, bounded by ``asyncio.timeout``.
@@ -30,7 +39,8 @@ import pytest
 from lark_cli_stand_in import BOT_OPEN_ID, OPEN_ID
 from looper.agents.bus import MessageBus
 from looper.agents.channels.allowlist import SenderAllowlist
-from looper.agents.channels.base import DeliveryReceipt
+from looper.agents.channels.base import DeliveryReceipt, PostReceipt
+from looper.agents.channels.status_line import StatusLines
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
 
 _BOUND = 10.0  # seconds: the bound of a wait on an explicit event; never reached when the code is right
@@ -60,7 +70,8 @@ def _adapter(kind: str, runtime_root: Path) -> Any:
 def _stand_in(adapter: Any, sends: list[str], sent: asyncio.Event,
               after_send: Callable[[], Awaitable[None]] | None = None) -> None:
     """Replace ``deliver`` with a transport that records each send; ``after_send`` runs once the send finished."""
-    async def deliver(envelope: MessageEnvelope) -> DeliveryReceipt:
+    async def deliver(envelope: MessageEnvelope, *, on_sent: Any = None) -> DeliveryReceipt:
+        # Ignores ``on_sent``, so these cases still cover the loop marking a message after ``deliver`` returns.
         sends.append(envelope.message_id)
         sent.set()
         if after_send is not None:
@@ -118,7 +129,7 @@ def test_a_message_sent_as_the_loop_stopped_is_not_sent_again_after_a_restart(
         if restart == "graceful":
             await bus1.shutdown()
         else:  # a crash after the journal writes already queued landed: no compaction, delivered.txt decides
-            await bus1.journal.run_exclusive(lambda: None)
+            await bus1.wait_for_delivered()
 
         bus2 = MessageBus(runtime_root=tmp_path)
         again = _adapter(kind, tmp_path)
@@ -143,3 +154,320 @@ def test_a_message_sent_as_the_loop_stopped_is_not_sent_again_after_a_restart(
                 await bus1.shutdown()
 
     asyncio.run(main())
+
+
+FOLLOW_UP_CASES = [(kind, window, restart)
+                   for kind in ("lark", "telegram")
+                   for window in ("status-finish-suspends", "card-follow-up-suspends")
+                   for restart in ("graceful", "crash")]
+
+_ANSWER = "synthetic reply"
+_CARD = {"text": "synthetic question", "buttons": [{"label": "Yes", "value": "synthetic:yes"}]}
+_CORR = "corr-synthetic"
+
+
+def _card_text(*args: Any) -> str:
+    for arg in args:
+        text = getattr(arg, "text", None)
+        if isinstance(text, str) and text:
+            return text
+    return ""
+
+
+def _network_stand_ins(adapter: Any, kind: str, sends: list[str], sent: asyncio.Event, window: str | None = None,
+                       stop: Callable[[], Awaitable[None]] | None = None,
+                       cards: list[tuple[str, str | None]] | None = None,
+                       card_done: asyncio.Event | None = None) -> None:
+    """Keep the adapter's own ``deliver`` and replace its network calls: the answer's send records the text, the status
+    line opens at once, and the follow-up ``window`` names (the status line's closing edit or the card's send) runs
+    ``stop`` first. A card is recorded, with the idempotency key it was given, only when its send succeeded."""
+    recorded = cards if cards is not None else []
+    attempts = {"n": 0}
+
+    async def send_answer(chat: Any, text: str, **kwargs: Any) -> DeliveryReceipt:
+        sends.append(text)
+        sent.set()
+        return DeliveryReceipt(channel=adapter.channel_type, success=True, external_id="om_synthetic")
+
+    async def open_status(chat: str, text: str) -> str:
+        return "om_status_synthetic"
+
+    async def edit_status(chat: str, message_id: str, text: str) -> None:
+        if window == "status-finish-suspends" and stop is not None:
+            await stop()
+
+    async def send_card(*args: Any, **kwargs: Any) -> Any:
+        attempts["n"] += 1
+        if window == "card-follow-up-suspends" and stop is not None:
+            await stop()
+        if window == "second-card-suspends" and attempts["n"] >= 2 and stop is not None:
+            await stop()
+        if window == "card-send-fails":
+            if card_done is not None:
+                card_done.set()
+            return (DeliveryReceipt(channel="lark", success=False, error="synthetic") if kind == "lark"
+                    else PostReceipt(False, error="synthetic"))
+        recorded.append((_card_text(*args), kwargs.get("idempotency_key")))
+        sent.set()
+        return (DeliveryReceipt(channel="lark", success=True) if kind == "lark"
+                else PostReceipt(True, external_ids=("synthetic-card",)))
+
+    adapter._status = StatusLines(channel=adapter.channel_id, send=open_status, edit=edit_status)
+    if kind == "lark":
+        adapter._send_message = send_answer
+        adapter._send_reply = send_answer
+        adapter._cards = SimpleNamespace()  # card buttons on; the card's send itself is replaced
+        adapter._answer_card = send_card
+    else:
+        adapter._send_answer = send_answer
+        adapter.post_card = send_card
+
+
+async def _restart_and_replay(kind: str, tmp_path: Path, bus1: MessageBus, restart: str,
+                              prepare: Callable[[Any, asyncio.Event], None]) -> MessageBus:
+    """Restart on the same runtime root, after ``bus1``'s graceful shutdown or (``crash``) after its queued journal
+    writes landed, and let a new adapter replay what is undelivered until it sent once; the new bus is still running."""
+    if restart == "graceful":
+        await bus1.shutdown()
+    else:
+        await bus1.wait_for_delivered()
+    bus2 = MessageBus(runtime_root=tmp_path)
+    again = _adapter(kind, tmp_path)
+    again._bus, again._running = bus2, True
+    resent = asyncio.Event()
+    prepare(again, resent)
+    await bus2.start()  # queues a replay synchronously
+    if bus2.pending_count(again.channel_id):
+        loop_task = asyncio.create_task(again._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await resent.wait()
+        finally:
+            loop_task.cancel()
+            await asyncio.wait({loop_task})
+    return bus2
+
+
+def _reply_spy(monkeypatch: pytest.MonkeyPatch, kind: str) -> list[tuple[bool, str]]:
+    seen: list[tuple[bool, str]] = []
+
+    async def spy(channel: str, envelope: MessageEnvelope, receipt: DeliveryReceipt, *,
+                  runtime_root: Path | None = None) -> None:
+        seen.append((receipt.success, str(envelope.payload.get("text") or "")))
+
+    monkeypatch.setattr(importlib.import_module(f"looper.agents.channels.{kind}"), "record_reply", spy)
+    return seen
+
+
+@pytest.mark.parametrize(("kind", "window", "restart"), FOLLOW_UP_CASES)
+def test_a_stop_in_an_answers_follow_ups_does_not_send_it_again(
+        tmp_path: Path, lark_cli_stand_in: Path, monkeypatch: pytest.MonkeyPatch,
+        kind: str, window: str, restart: str) -> None:
+    async def main() -> None:
+        sends: list[str] = []
+        cards_sent: list[tuple[str, str | None]] = []
+        reached = asyncio.Event()
+        outbound: list[asyncio.Task[None]] = []
+        replies = _reply_spy(monkeypatch, kind)
+
+        async def stop() -> None:
+            reached.set()
+            outbound[0].cancel()  # the stop: lands on this follow-up's network call
+            await asyncio.Event().wait()
+
+        bus1 = MessageBus(runtime_root=tmp_path)
+        await bus1.start()
+        adapter = _adapter(kind, tmp_path)
+        adapter._bus, adapter._running = bus1, True
+        _network_stand_ins(adapter, kind, sends, asyncio.Event(), window, stop, cards_sent)
+        chat = "oc_synthetic" if kind == "lark" else "12345"
+        cards = window == "card-follow-up-suspends"
+        if not cards:
+            await adapter._status.update(_CORR, chat, {"phase": "thinking", "activity": "thinking"})
+        body = f"{_ANSWER}\n\n{_CARD['text']}" if cards else _ANSWER
+        envelope = MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=channel_address(kind, adapter.channel_id),
+            message_type=MessageType.AGENT_REPLY,
+            payload={"text": body}, correlation_id=_CORR,
+            metadata={"reply_route": {"chat_id": chat}, **({"cards": [_CARD]} if cards else {})})
+        await bus1.publish(envelope)
+        outbound.append(asyncio.create_task(adapter._outbound_loop()))
+        async with asyncio.timeout(_BOUND):
+            await asyncio.wait(outbound)
+        assert reached.is_set(), f"the stop did not land in the {window} follow-up"
+        assert sends == [_ANSWER]
+        assert cards_sent == []  # the follow-up had not finished
+        assert replies == [(True, body)]  # the answer was recorded at the mark, before the follow-up
+
+        bus2 = await _restart_and_replay(
+            kind, tmp_path, bus1, restart,
+            lambda again, resent: _network_stand_ins(again, kind, sends, resent, cards=cards_sent))
+        try:
+            assert sends == [_ANSWER], f"{kind} sent the answer {len(sends)} times"
+            if cards:
+                from looper.agents.channels.outbound import derived_key
+                assert cards_sent == [(_CARD["text"], derived_key(adapter.channel_id, f"card:{envelope.message_id}", 0))]
+            else:
+                assert cards_sent == []
+            assert bus2.journal.undelivered() == []
+        finally:
+            await bus2.shutdown()
+            if restart == "crash":
+                await bus1.shutdown()
+
+    asyncio.run(main())
+
+
+_CARD_2 = {"text": "synthetic confirm", "buttons": [{"label": "No", "value": "synthetic:no"}]}
+
+
+def _cards_envelope(kind: str, adapter: Any, chat: str, cards: list[dict[str, Any]]) -> MessageEnvelope:
+    body = "\n\n".join([_ANSWER, *(card["text"] for card in cards)])
+    return MessageEnvelope.create(
+        source=MANAGER_ADDRESS, target=channel_address(kind, adapter.channel_id),
+        message_type=MessageType.AGENT_REPLY, payload={"text": body}, correlation_id=_CORR,
+        metadata={"reply_route": {"chat_id": chat}, "cards": cards,
+                  "chat_record": {"session_id": "sess-synthetic", "message_id": "msg-synthetic"}})
+
+
+@pytest.mark.parametrize(("kind", "restart"), [(kind, restart) for kind in ("lark", "telegram")
+                                               for restart in ("graceful", "crash")])
+def test_a_failed_card_is_delivered_once_after_a_restart(
+        tmp_path: Path, lark_cli_stand_in: Path, monkeypatch: pytest.MonkeyPatch, kind: str, restart: str) -> None:
+    """The answer text stays delivered. Only the card that failed is sent after the restart."""
+    from looper.agents import chat_settings
+    from looper.agents.channels import chat_history
+    from looper.agents.channels.outbound import derived_key
+
+    if kind == "telegram":
+        monkeypatch.setattr(chat_settings, "_outbound_enabled", True)
+    saved: list[dict[str, Any]] = []
+    noted: list[tuple[str, str, int]] = []
+
+    async def save(**kwargs: Any) -> None:
+        saved.append(kwargs)
+
+    noted_done = asyncio.Event()
+
+    async def note(session_id: str, message_id: str, count: int, *, pool: Any = None) -> None:
+        noted.append((session_id, message_id, count))
+        noted_done.set()
+
+    monkeypatch.setattr(chat_history.db_chat, "save_channel_message", save)
+    monkeypatch.setattr(chat_history.db_chat, "set_cards_undelivered", note)
+
+    async def main() -> None:
+        sends: list[str] = []
+        cards_sent: list[tuple[str, str | None]] = []
+        health: list[bool] = []
+        card_done = asyncio.Event()
+        bus1 = MessageBus(runtime_root=tmp_path)
+        await bus1.start()
+        adapter = _adapter(kind, tmp_path)
+        adapter._bus, adapter._running = bus1, True
+        adapter.delivery_observer = health.append
+        _network_stand_ins(adapter, kind, sends, asyncio.Event(), "card-send-fails", cards=cards_sent,
+                           card_done=card_done)
+        chat = "oc_synthetic" if kind == "lark" else "12345"
+        envelope = _cards_envelope(kind, adapter, chat, [_CARD])
+        await bus1.publish(envelope)
+        outbound = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                # Telegram records the gap after the card attempt returns; waiting on that record is what proves it.
+                await (noted_done if kind == "telegram" else card_done).wait()
+        finally:
+            outbound.cancel()
+            await asyncio.wait({outbound})
+        assert sends == [_ANSWER]
+        assert cards_sent == []
+        assert saved and saved[0]["content"] == envelope.payload["text"]
+        assert saved[0]["delivery_failure"] is None
+        assert "cards not delivered" not in saved[0]["content"]
+        if kind == "telegram":
+            assert noted == [("sess-synthetic", "msg-synthetic", 1)]
+            assert health == [True, False]
+        else:
+            assert noted == []
+            assert False not in health
+
+        bus2 = await _restart_and_replay(
+            kind, tmp_path, bus1, restart,
+            lambda again, resent: _network_stand_ins(again, kind, sends, resent, cards=cards_sent))
+        try:
+            assert sends == [_ANSWER], f"{kind} sent the answer {len(sends)} times"
+            assert cards_sent == [(_CARD["text"], derived_key(adapter.channel_id, f"card:{envelope.message_id}", 0))]
+            assert bus2.journal.undelivered() == []
+            if kind == "telegram":
+                assert noted == [("sess-synthetic", "msg-synthetic", 1)]
+        finally:
+            await bus2.shutdown()
+            if restart == "crash":
+                await bus1.shutdown()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(("kind", "restart"), [(kind, restart) for kind in ("lark", "telegram")
+                                               for restart in ("graceful", "crash")])
+def test_a_stop_between_cards_resends_only_the_one_that_did_not_go_out(
+        tmp_path: Path, lark_cli_stand_in: Path, kind: str, restart: str) -> None:
+    async def main() -> None:
+        sends: list[str] = []
+        cards_sent: list[tuple[str, str | None]] = []
+        reached = asyncio.Event()
+        outbound: list[asyncio.Task[None]] = []
+
+        async def stop() -> None:
+            reached.set()
+            outbound[0].cancel()
+            await asyncio.Event().wait()
+
+        bus1 = MessageBus(runtime_root=tmp_path)
+        await bus1.start()
+        adapter = _adapter(kind, tmp_path)
+        adapter._bus, adapter._running = bus1, True
+        _network_stand_ins(adapter, kind, sends, asyncio.Event(), "second-card-suspends", stop, cards_sent)
+        chat = "oc_synthetic" if kind == "lark" else "12345"
+        envelope = _cards_envelope(kind, adapter, chat, [_CARD, _CARD_2])
+        await bus1.publish(envelope)
+        outbound.append(asyncio.create_task(adapter._outbound_loop()))
+        async with asyncio.timeout(_BOUND):
+            await asyncio.wait(outbound)
+        assert reached.is_set()
+        from looper.agents.channels.outbound import derived_key
+        assert sends == [_ANSWER]
+        assert cards_sent == [(_CARD["text"], derived_key(adapter.channel_id, f"card:{envelope.message_id}", 0))]
+
+        bus2 = await _restart_and_replay(
+            kind, tmp_path, bus1, restart,
+            lambda again, resent: _network_stand_ins(again, kind, sends, resent, cards=cards_sent))
+        try:
+            assert sends == [_ANSWER]
+            assert cards_sent == [
+                (_CARD["text"], derived_key(adapter.channel_id, f"card:{envelope.message_id}", 0)),
+                (_CARD_2["text"], derived_key(adapter.channel_id, f"card:{envelope.message_id}", 1))]
+            assert bus2.journal.undelivered() == []
+        finally:
+            await bus2.shutdown()
+            if restart == "crash":
+                await bus1.shutdown()
+
+    asyncio.run(main())
+
+
+def test_cards_not_delivered_is_a_typed_needs_you_fact() -> None:
+    from datetime import datetime, timezone
+
+    from looper.agents import attention
+
+    item = attention._cards_item({"session_id": "sess-synthetic", "message_id": "msg-synthetic",
+                                  "channel": "telegram", "cards_undelivered": 2,
+                                  "created_at": datetime.now(timezone.utc)})
+    assert item["facts"]["source"] == "cards"
+    assert item["facts"]["cards_undelivered"] == 2
+    assert isinstance(item["facts"]["cards_undelivered"], int)
+    assert item["title"] == "2 cards not delivered"
+    assert item["href"] == "#chat"
+    text = attention._line("deliveries", item, datetime.now(timezone.utc))
+    assert "卡片未送达" in text and "2 cards not delivered" in text

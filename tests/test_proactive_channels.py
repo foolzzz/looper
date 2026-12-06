@@ -174,7 +174,9 @@ def test_off_outbound_keeps_the_original_delivery(monkeypatch, tmp_path, channel
         monkeypatch.setattr(module, "record_reply", recorded)
         monkeypatch.setattr(module, "record_delivery", lambda *a, **kw: metrics.append(kw))
         await adapter._outbound_loop()
-        delivery.assert_awaited_once_with(envelope)
+        delivery.assert_awaited_once()
+        assert delivery.await_args.args == (envelope,)
+        assert set(delivery.await_args.kwargs) == {"on_sent"}  # the mock does not call it, so the loop still books the send
         recorded.assert_awaited_once()
         assert metrics == []
 

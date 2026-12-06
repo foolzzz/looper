@@ -405,6 +405,19 @@ class MessageBus:
         else:
             await self._deliver(envelope)
 
+    async def remember_for_replay(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        """Append envelopes the next start replays, without queueing them for this process.
+
+        An empty list returns without waiting. The appends share one journal lock so a compaction cannot drop a line
+        that is still being written; they do not take the delivered-mark lock.
+        """
+        kept = [envelope for envelope in envelopes if _journaled(envelope)]
+        if not kept:
+            return
+        async with self._journal_lock:
+            for envelope in kept:
+                await self._journal_io(self._journal.append, envelope)
+
     async def _deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> None:
         msg_type = envelope.message_type.value if isinstance(envelope.message_type, MessageType) else envelope.message_type
         consumed = self._hand_to_consumer(envelope, msg_type)

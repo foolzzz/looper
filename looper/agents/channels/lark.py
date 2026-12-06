@@ -43,6 +43,7 @@ from .. import chat_settings
 from ..supervisor import RECANCEL_SEC, cancel_and_wait
 from .allowlist import SenderAllowlist
 from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
+from . import card_followups
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
@@ -419,15 +420,20 @@ class LarkChannelAdapter(ChannelAdapter):
             self._inbox = None
         logger.info("%s adapter stopped", self.channel_id)
 
-    async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
+    async def deliver(self, envelope: MessageEnvelope, *,
+                      on_sent: Callable[[DeliveryReceipt], Awaitable[None]] | None = None) -> DeliveryReceipt:
         source = ("notice" if envelope.message_type is MessageType.CHAT_NOTICE else
                   "progress" if envelope.message_type is MessageType.STATUS_UPDATE else "answer")
         raw_route = envelope.metadata.get("reply_route")
         route = raw_route if isinstance(raw_route, dict) else {}
         chat = self._correlation_chat.get(envelope.correlation_id) or route.get("chat_id")
+
+        async def post(item: MessageEnvelope) -> DeliveryReceipt:
+            return await self._deliver(item, on_sent=on_sent)
+
         with self._transport.message_scope(envelope.message_id, source=source, chat=chat):
             with lark_quote.capture_delivery() as items:
-                receipt = await task_notice_delivery.send(envelope, self._deliver)
+                receipt = await task_notice_delivery.send(envelope, post)
             session = lark_quote.QuoteSession.from_payload(envelope.metadata.get("quote_session"))
             if (receipt.success and session is not None and session.manager_id == envelope.source.agent_id
                     and envelope.source.agent_type == "manager" and envelope.message_type is MessageType.AGENT_REPLY
@@ -441,7 +447,8 @@ class LarkChannelAdapter(ChannelAdapter):
                         del self._quote_deliveries[next(iter(self._quote_deliveries))]
             return receipt
 
-    async def _deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
+    async def _deliver(self, envelope: MessageEnvelope, *,
+                       on_sent: Callable[[DeliveryReceipt], Awaitable[None]] | None = None) -> DeliveryReceipt:
         """Show a phase on the message's status line, send task progress or a task's end notice as a message of
         its own, or send the answer to the chat the message came from and close its status line."""
         envelope = replace(envelope, payload={
@@ -504,6 +511,10 @@ class LarkChannelAdapter(ChannelAdapter):
                     return await self._send_message(chat_id, str(envelope.payload["text"]), **receipt_kwargs)
             return DeliveryReceipt(channel=self.channel_type, success=True)
 
+        follow = card_followups.follow_up(envelope)
+        if follow is not None:
+            return await self._deliver_card_unit(envelope, follow, corr_id, chat_id, on_sent=on_sent)
+
         text = self._format_reply(envelope)
         if not text:
             return DeliveryReceipt(channel=self.channel_type, success=True)
@@ -519,13 +530,35 @@ class LarkChannelAdapter(ChannelAdapter):
             receipt = await self._send_reply(corr_id, text, **receipt_kwargs)
         elif text:
             receipt = await self._send_message(chat_id, text, **receipt_kwargs)
-        for card in cards:
-            sent = await self._answer_card(corr_id, chat_id, card)
+        # The answer itself is marked before cards and the status line. A failure receipt is marked too: a later
+        # stop must not send that text again. Cards of a text-less answer are the answer, marked after they go out.
+        if text and on_sent is not None:
+            await on_sent(receipt)
+        if cards and on_sent is not None and text:
+            await card_followups.remember(self._bus, card_followups.units(envelope, cards, self.channel_id))
+        for index, card in enumerate(cards):
+            key = card_followups.card_key(self.channel_id, envelope.message_id, index) if on_sent is not None else None
+            sent = await self._answer_card(corr_id, chat_id, card, idempotency_key=key)
+            if sent.success and on_sent is not None and text and self._bus is not None:
+                self._bus.settle_soon([card_followups.card_message_id(envelope.message_id, index)])
             if not text:
                 receipt = sent
+        if not text and on_sent is not None:
+            await on_sent(receipt)
         if not envelope.payload.get("autonomous"):
             await self._status.finish(corr_id, error=envelope.payload.get("error"),
                                       stopped=envelope.payload.get("outcome") == "stopped")
+        return receipt
+
+    async def _deliver_card_unit(self, envelope: MessageEnvelope, follow: dict[str, Any], correlation_id: str,
+                                 chat_id: str, *,
+                                 on_sent: Callable[[DeliveryReceipt], Awaitable[None]] | None) -> DeliveryReceipt:
+        """Send the one card a restart still owes, then mark it. No status line: the answer's already ended."""
+        card = card_actions.Card.from_dict(follow["card"])
+        key = follow.get("key") if isinstance(follow.get("key"), str) else None
+        receipt = await self._answer_card(correlation_id, chat_id, card, idempotency_key=key)
+        if on_sent is not None:
+            await on_sent(receipt)
         return receipt
 
     async def _reply(self, message_id: str, **kwargs: Any) -> str | None:
@@ -562,17 +595,21 @@ class LarkChannelAdapter(ChannelAdapter):
                                             else PostOutcome.UNKNOWN))
         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
 
-    async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card) -> DeliveryReceipt:
+    async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card, *,
+                           idempotency_key: str | None = None) -> DeliveryReceipt:
         """Send a card a reply carries where the reply went (under the group message it answers); its text alone
-        when the card cannot be sent, so the user can still answer it by typing."""
+        when the card cannot be sent, so the user can still answer it by typing. ``idempotency_key`` is set only
+        when the outbound loop owns the send: a direct caller stays on the command it already ran."""
         assert self._cards is not None
         content = card_actions.lark_card(replace(card, text=files.redact(card.text, self._runtime_root)))
         message_id = self._group_message.get(correlation_id)
+        keyed = {"idempotency_key": idempotency_key} if idempotency_key else {}
         try:
             if message_id is not None:
-                sent = await self._cards.reply(message_id, content, reply_in_thread=message_id in self._thread_messages)
+                sent = await self._cards.reply(message_id, content, reply_in_thread=message_id in self._thread_messages,
+                                               **keyed)
             else:
-                sent = await self._cards.send(content, chat_id=chat_id)
+                sent = await self._cards.send(content, chat_id=chat_id, **keyed)
         except LarkCliError as exc:
             logger.warning("%s: a card failed, sending its text: %s", self.channel_id, exc)
             if message_id is not None:
@@ -1870,28 +1907,42 @@ class LarkChannelAdapter(ChannelAdapter):
 
     # --- Outbound: Bus → Lark ---
 
+    async def _bookkeep_sent(self, envelope: MessageEnvelope, receipt: DeliveryReceipt) -> None:
+        """Health, the delivered mark, then the chat record. The mark runs before this method awaits."""
+        self.record_envelope_delivery(envelope, receipt)
+        assert self._bus is not None
+        settle_sent(self._bus, envelope)
+        if envelope.metadata.get("proactive"):
+            route = envelope.metadata.get("reply_route")
+            route = route if isinstance(route, dict) else {}
+            chat = str(route.get("chat_id") or self._correlation_chat.get(envelope.correlation_id) or "")
+            group = envelope.correlation_id in self._group_message or bool(route.get("reply_to"))
+            record_delivery(self.channel_id, envelope, receipt, chat=chat, group=group)
+        await record_reply(self.channel_type, envelope, receipt, runtime_root=self._runtime_root)
+
     async def _outbound_loop(self) -> None:
         assert self._bus is not None
         try:
-            # settle=False: a message is marked delivered only after its send finished, not when the loop is
-            # cancelled mid-body, so a stop never replays (and sends a second time) what lark-cli already sent.
+            # settle=False: a message is marked delivered only after its own send finished, not when the loop is
+            # cancelled in a later follow-up, so a stop never replays what lark-cli already sent.
             async for envelope in self._bus.subscribe(self.channel_id, settle=False):
                 if not self._running:
                     break
-                # An answer is stored once it was sent, or as not delivered (the Manager names its record).
-                receipt = await self.deliver(envelope)
-                self.record_envelope_delivery(envelope, receipt)
-                # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
-                # landing in them must not leave the sent message undelivered, or a restart would send it again.
-                settle_sent(self._bus, envelope)
-                if envelope.metadata.get("proactive"):
-                    route = envelope.metadata.get("reply_route")
-                    route = route if isinstance(route, dict) else {}
-                    chat = str(route.get("chat_id") or self._correlation_chat.get(envelope.correlation_id) or "")
-                    group = envelope.correlation_id in self._group_message or bool(route.get("reply_to"))
-                    record_delivery(self.channel_id, envelope, receipt, chat=chat, group=group)
-                await record_reply(self.channel_type, envelope, receipt,
-                                   runtime_root=self._runtime_root)
+                handled = False
+
+                async def sent(receipt: DeliveryReceipt, envelope: MessageEnvelope = envelope) -> None:
+                    nonlocal handled
+                    if handled:
+                        return
+                    handled = True
+                    if card_followups.failed_card(envelope, receipt):
+                        return  # this card stays unmarked and is sent on the next start
+                    await self._bookkeep_sent(envelope, receipt)
+
+                receipt = await self.deliver(envelope, on_sent=sent)
+                if not handled:
+                    # A path that never called back (a status, a notice, an empty reply): mark when deliver returns.
+                    await self._bookkeep_sent(envelope, receipt)
         except asyncio.CancelledError:
             pass
 

@@ -106,6 +106,31 @@ async def save_channel_message(
                            pool=conn)
 
 
+async def set_cards_undelivered(session_id: str, message_id: str, count: int, *,
+                               pool: asyncpg.Pool | None = None) -> None:
+    """How many cards of this answer did not go out. Zero clears nothing: a delivered answer keeps a null."""
+    if count <= 0:
+        return
+    await (pool or get_pool()).execute(
+        "UPDATE chat_messages SET cards_undelivered = $3 WHERE session_id = $1 AND message_id = $2",
+        session_id, message_id, count)
+
+
+async def cards_undelivered_since(since: datetime, *, limit: int,
+                                  pool: asyncpg.Pool | None = None) -> list[dict[str, Any]]:
+    """Answers in ``since`` whose text went out and whose cards did not, oldest first."""
+    rows = await (pool or get_pool()).fetch(
+        """
+        SELECT session_id, message_id, channel, cards_undelivered, created_at
+        FROM chat_messages
+        WHERE cards_undelivered > 0 AND created_at >= $1
+        ORDER BY created_at
+        LIMIT $2
+        """,
+        since, limit)
+    return [dict(row) for row in rows]
+
+
 async def list_messages(
     session_id: str,
     *,

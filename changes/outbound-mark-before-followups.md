@@ -1,0 +1,3 @@
+### Fixed
+
+- **An answer counts as delivered when its own text is sent, before the status line and card follow-ups**: Lark and Telegram mark the answer and store its chat record as soon as that send returns, so a stop or a failure while a card is sent or the status line is closed does not make a restart send the answer text again. Each card is journaled on its own and marked when it goes out; a restart sends only the cards that did not, with the same idempotency key. When Telegram's outbound gate is on and the text went out but a card did not, that chat record stays delivered and carries how many cards are missing; Needs you lists the count, and the health counter still records the failure.
