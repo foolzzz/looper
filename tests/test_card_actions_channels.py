@@ -219,7 +219,7 @@ def test_startup_stop_resumes_unsent_reply_parts(
                     runtime_root=tmp_path, channel_type="lark_bot",
                     transport=SimpleNamespace(send=lark_send, send_card=lark_card))
                 if gated:
-                    adapter._transport.outbox = SimpleNamespace(send=lark_outbox)
+                    adapter._transport.outbox.send = lark_outbox
             adapter._bus = bus
             return adapter
 

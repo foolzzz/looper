@@ -670,13 +670,14 @@ class LarkChannelAdapter(ChannelAdapter):
                     fallback_part = f"{part}:text"
                     if progress.resumed(part) or progress.resumed(fallback_part):
                         continue
-                    if progress.card_stage(part) is ReplyPartStage.FALLBACK:
+                    stage = progress.card_stage(part)
+                    if stage is ReplyPartStage.FALLBACK:
                         sent = DeliveryReceipt(self.channel_type, False, outcome=PostOutcome.REJECTED)
-                    elif progress.begin_part(part):
+                    elif stage is ReplyPartStage.UNCERTAIN:
+                        sent = DeliveryReceipt.uncertain(self.channel_type)
+                    else:
                         with direct_reply(progress, part):
                             sent = await send_card(card, index, False)
-                    else:
-                        sent = DeliveryReceipt.uncertain(self.channel_type)
                     if sent.result is PostOutcome.REJECTED and not sent.pending:
                         progress.set_stage(part, ReplyPartStage.FALLBACK)
                         if progress.begin_part(fallback_part):

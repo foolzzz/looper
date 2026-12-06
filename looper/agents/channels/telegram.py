@@ -607,12 +607,9 @@ class TelegramChannelAdapter(ChannelAdapter):
                     if stage is ReplyPartStage.FALLBACK:
                         progress.set_stage(part, stage)
                         sent = await self._send_answer(chat_id, card.text)
-                    elif stage in (ReplyPartStage.IN_FLIGHT, ReplyPartStage.UNCERTAIN):
-                        progress.set_stage(part, ReplyPartStage.UNCERTAIN)
+                    elif stage is ReplyPartStage.UNCERTAIN:
                         sent = DeliveryReceipt.uncertain("telegram")
                     else:
-                        if not gated:
-                            progress.set_stage(part, ReplyPartStage.IN_FLIGHT)
                         key = derived_key(self.channel_id, f"card:{envelope.message_id}", index) if gated else None
                         sent = self._delivery_receipt(await self.post_card(target, card, idempotency_key=key))
                         if sent.result is PostOutcome.REJECTED and not sent.pending and not gated:
