@@ -1,0 +1,292 @@
+name: Docker Image Tests
+
+# Build-only verification of the root Dockerfile and wheel export pipeline.
+# No registry login, no image push, and no packages write permission: this
+# workflow only builds locally on ubuntu-latest (amd64) and inspects the result.
+on:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker/**"
+      - ".github/workflows/docker-tests.yml"
+      - "scripts/ci/check_docker_image.py"
+      - "pyproject.toml"
+      - "setup.py"
+      - "README.md"
+      - "LICENSE"
+      - "NOTICE"
+      - "LICENSE-MIT"
+      - "scripts/stage-dashboard.sh"
+      - "looper/**"
+      - "runners/**"
+      - "web/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docker-build-and-verify:
+    name: Build and verify amd64 base image
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare build metadata and start cold timer
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          deps_exclude_newer="$(git log -1 --format=%cI)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "source=https://github.com/${GITHUB_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "revision=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "deps_exclude_newer=$deps_exclude_newer" >> "$GITHUB_OUTPUT"
+          echo "cold_start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Build wheel export target (cold)
+        id: cold-wheel
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: wheel
+          provenance: false
+          build-args: |
+            DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}
+          outputs: type=local,dest=dist/wheel
+          cache-from: type=gha,scope=docker-wheel
+          cache-to: type=gha,mode=max,scope=docker-wheel
+
+      - name: Build runtime image (cold, amd64)
+        id: cold-runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          build-contexts: |
+            wheel=dist/wheel
+          build-args: |
+            DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}
+            LOOPER_SOURCE=${{ steps.meta.outputs.source }}
+            LOOPER_REVISION=${{ steps.meta.outputs.revision }}
+            LOOPER_VERSION=${{ steps.meta.outputs.version }}
+          load: true
+          tags: looper:ci
+          cache-from: type=gha,scope=docker-runtime-amd64
+          cache-to: type=gha,mode=max,scope=docker-runtime-amd64
+
+      - name: Record cold build time and export OCI archive
+        id: export-oci
+        run: |
+          set -euo pipefail
+          cold_end="$(date +%s)"
+          cold_seconds="$(( cold_end - ${{ steps.meta.outputs.cold_start }} ))"
+          echo "cold_seconds=$cold_seconds" >> "$GITHUB_OUTPUT"
+          echo "Cold build (wheel + runtime) completed in ${cold_seconds}s"
+          docker buildx build \
+            --target runtime \
+            --platform linux/amd64 \
+            --build-context wheel=dist/wheel \
+            --build-arg "DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}" \
+            --build-arg "LOOPER_SOURCE=${{ steps.meta.outputs.source }}" \
+            --build-arg "LOOPER_REVISION=${{ steps.meta.outputs.revision }}" \
+            --build-arg "LOOPER_VERSION=${{ steps.meta.outputs.version }}" \
+            --output "type=oci,dest=${RUNNER_TEMP}/looper-amd64.oci.tar" \
+            .
+
+      - name: "Assert (a): looper --version equals exported wheel version"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          wheel_version="$(python3 - <<'PY'
+          import email, pathlib, zipfile
+          wheels = sorted(pathlib.Path("dist/wheel").glob("looper-*.whl"))
+          assert len(wheels) == 1, f"expected exactly 1 exported wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+              assert len(meta_names) == 1, f"expected 1 METADATA entry in wheel, found {meta_names}"
+              msg = email.message_from_bytes(zf.read(meta_names[0]))
+              print(msg["Version"].strip())
+          PY
+          )"
+          actual="$(docker run --rm looper:ci --version)"
+          expected="looper ${wheel_version}"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::(a) looper --version mismatch: expected '${expected}', got '${actual}'"
+            exit 1
+          fi
+          for label in source revision version licenses description; do
+            val="$(docker inspect --format "{{index .Config.Labels \"org.opencontainers.image.${label}\"}}" looper:ci)"
+            if [ -z "$val" ]; then
+              echo "::error::(a) missing OCI label org.opencontainers.image.${label}"
+              exit 1
+            fi
+          done
+          echo "PASS (a): container reported '${actual}' matching exported wheel version '${wheel_version}' with OCI labels"
+
+      - name: "Assert (b): container runs as uid/gid 10001 with owned runtime root"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          uid="$(docker run --rm --entrypoint id looper:ci -u)"
+          gid="$(docker run --rm --entrypoint id looper:ci -g)"
+          user="$(docker run --rm --entrypoint id looper:ci -un)"
+          owner="$(docker run --rm --entrypoint stat looper:ci -c '%u:%g' /var/lib/looper)"
+          if [ "$uid" != "10001" ] || [ "$gid" != "10001" ] || [ "$user" != "looper" ]; then
+            echo "::error::(b) expected non-root user 10001:10001 (looper), got ${uid}:${gid} (${user})"
+            exit 1
+          fi
+          if [ "$owner" != "10001:10001" ]; then
+            echo "::error::(b) expected /var/lib/looper owned by 10001:10001, got ${owner}"
+            exit 1
+          fi
+          echo "PASS (b): container runs as ${uid}:${gid} (${user}) and owns /var/lib/looper"
+
+      - name: "Assert (c): dashboard static assets are inside installed package"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint python looper:ci -c '
+          from pathlib import Path
+          import looper
+          from looper.agents.http_server import default_static_dir
+          from looper.db.connection import SCHEMA_PATH
+
+          pkg_dir = Path(looper.__file__).resolve().parent
+          static_dir = Path(default_static_dir()).resolve()
+          assert static_dir.is_relative_to(pkg_dir), f"static dir {static_dir} is outside package {pkg_dir}"
+          assert (static_dir / "index.html").is_file(), f"missing index.html in {static_dir}"
+          assert (static_dir / ".source-fingerprint").is_file(), f"missing .source-fingerprint in {static_dir}"
+          assets_dir = static_dir / "assets"
+          assets = list(assets_dir.glob("*"))
+          assert assets, f"no built asset files under {assets_dir}"
+          assert Path(SCHEMA_PATH).is_file(), f"missing schema.sql at {SCHEMA_PATH}"
+          print(f"PASS (c): dashboard assets ({len(assets)} files) and schema.sql present under {pkg_dir}")
+          '
+
+      - name: "Assert (d): pg_dump and pg_restore report PostgreSQL major 16"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          dump_ver="$(docker run --rm --entrypoint pg_dump looper:ci --version)"
+          restore_ver="$(docker run --rm --entrypoint pg_restore looper:ci --version)"
+          if ! printf '%s\n' "$dump_ver" | grep -Eq '\(PostgreSQL\) 16\.[0-9]+'; then
+            echo "::error::(d) pg_dump did not report PostgreSQL 16: ${dump_ver}"
+            exit 1
+          fi
+          if ! printf '%s\n' "$restore_ver" | grep -Eq '\(PostgreSQL\) 16\.[0-9]+'; then
+            echo "::error::(d) pg_restore did not report PostgreSQL 16: ${restore_ver}"
+            exit 1
+          fi
+          echo "PASS (d): ${dump_ver} | ${restore_ver}"
+
+      - name: "Assert (e): image wheel SHA-256 matches exported wheel"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export_entries="$(find dist/wheel -maxdepth 1 -type f | sort)"
+          export_count="$(printf '%s\n' "$export_entries" | wc -l | tr -d ' ')"
+          if [ "$export_count" != "2" ]; then
+            echo "::error::(e) --target wheel must export exactly 2 files (.whl and .whl.sha256), got ${export_count}: ${export_entries}"
+            exit 1
+          fi
+          (cd dist/wheel && sha256sum -c ./*.whl.sha256)
+          expected_line="$(cd dist/wheel && sha256sum looper-*.whl)"
+          image_line="$(docker run --rm --entrypoint cat looper:ci /usr/share/looper/wheel.sha256)"
+          if [ "$image_line" != "$expected_line" ]; then
+            echo "::error::(e) wheel SHA-256 mismatch: image recorded '${image_line}', exported wheel is '${expected_line}'"
+            exit 1
+          fi
+          echo "PASS (e): image wheel SHA-256 matches exported wheel (${expected_line})"
+
+      - name: "Assert (deps): resolved runtime dependencies recorded and non-empty"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          resolved="$(docker run --rm --entrypoint cat looper:ci /usr/share/looper/requirements.resolved.txt)"
+          if [ -z "$resolved" ]; then
+            echo "::error::/usr/share/looper/requirements.resolved.txt is missing or empty"
+            exit 1
+          fi
+          invalid="$(printf '%s\n' "$resolved" | grep -Ev '^[A-Za-z0-9._-]+==[^[:space:]]+$' || true)"
+          if [ -n "$invalid" ]; then
+            echo "::error::unexpected lines in /usr/share/looper/requirements.resolved.txt: ${invalid}"
+            exit 1
+          fi
+          echo "Resolved runtime dependencies (DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}):"
+          printf '%s\n' "$resolved"
+
+      - name: "Assert (f): no secret-shaped strings or local paths in image"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_docker_image.py scan-secrets-paths "${RUNNER_TEMP}/looper-amd64.oci.tar"
+
+      - name: "Assert (i): no .git, leftover build caches, or build-time credentials in image"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_docker_image.py scan-git-and-creds "${RUNNER_TEMP}/looper-amd64.oci.tar"
+
+      - name: "Report (g): compressed image size per layer and total"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_docker_image.py report-size \
+            "${RUNNER_TEMP}/looper-amd64.oci.tar" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: "Measure (h): warm build time and BuildKit cache hit rate"
+        if: ${{ success() }}
+        run: |
+          set -euo pipefail
+          wheel_log="${RUNNER_TEMP}/warm-wheel.log"
+          runtime_log="${RUNNER_TEMP}/warm-runtime.log"
+          trap 'for f in "$wheel_log" "$runtime_log"; do test -f "$f" && cat "$f" >&2; done' ERR
+          warm_start="$(date +%s)"
+          docker buildx build \
+            --target wheel \
+            --provenance=false \
+            --build-arg "DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}" \
+            --output type=local,dest=dist/wheel-warm \
+            --progress=plain \
+            . 2>"$wheel_log"
+          docker buildx build \
+            --target runtime \
+            --platform linux/amd64 \
+            --build-context wheel=dist/wheel-warm \
+            --build-arg "DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}" \
+            --build-arg "LOOPER_SOURCE=${{ steps.meta.outputs.source }}" \
+            --build-arg "LOOPER_REVISION=${{ steps.meta.outputs.revision }}" \
+            --build-arg "LOOPER_VERSION=${{ steps.meta.outputs.version }}" \
+            --load \
+            -t looper:ci-warm \
+            --progress=plain \
+            . 2>"$runtime_log"
+          warm_end="$(date +%s)"
+          warm_seconds="$(( warm_end - warm_start ))"
+          python3 scripts/ci/check_docker_image.py report-timing \
+            --cold-seconds "${{ steps.export-oci.outputs.cold_seconds }}" \
+            --warm-seconds "$warm_seconds" \
+            --warm-log "$wheel_log" \
+            --warm-log "$runtime_log" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: "Check (j): base image digest currency"
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_docker_image.py check-base-currency \
+            --dockerfile Dockerfile \
+            --summary-file "$GITHUB_STEP_SUMMARY"
