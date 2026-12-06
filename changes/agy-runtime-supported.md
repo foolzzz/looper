@@ -4,6 +4,8 @@
   sign-in status based on runs. Agy quota is unavailable. Add an exact model ID under the
   provider's Models list, then select an Agy profile for Worker or Reviewer in
   Model uses. Other uses report the capabilities they require.
+- **Agy tool schemas.** Looper declares string items for room recipients,
+  file paths and commit IDs, so the backend accepts the room tool declaration.
 - **Default registration.** Agy now appears in Agent Runtimes on every installation.
   A missing executable is shown as uninstalled.
 - **Task Manager sandbox.** Its protected workspace configuration includes the
