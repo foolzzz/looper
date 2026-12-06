@@ -1314,7 +1314,8 @@ async def _run_agent_system_watched(
             if ownership is not None:
                 ownership.push_async_callback(supervisor.stop_all)
             outbound_gate = OutboundStartupGate()
-            registry = ChannelRegistry(bus=bus, outbound_gate=outbound_gate)
+            registry = ChannelRegistry(bus=bus)
+            registry.outbound_gate = outbound_gate
 
         # --- Channel Adapters ---
 

@@ -36,9 +36,9 @@ logger = logging.getLogger(__name__)
 class ChannelRegistry:
     """Manages channel adapter lifecycle."""
 
-    def __init__(self, bus: MessageBus, *, outbound_gate: OutboundStartupGate | None = None) -> None:
+    def __init__(self, bus: MessageBus) -> None:
         self._bus = bus
-        self.outbound_gate = outbound_gate
+        self.outbound_gate: OutboundStartupGate | None = None
         self._channels: dict[str, ChannelAdapter] = {}
         self._routing: dict[str, RoutingSnapshot] = {}
         self._mutation_locks: dict[str, asyncio.Lock] = {}

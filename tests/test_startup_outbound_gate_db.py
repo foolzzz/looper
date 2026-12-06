@@ -261,7 +261,8 @@ def test_web_reply_and_task_event_wait_for_handlers(tmp_path):
 
     async def run():
         gate = OutboundStartupGate()
-        registry = ChannelRegistry(MessageBus(tmp_path), outbound_gate=gate)
+        registry = ChannelRegistry(MessageBus(tmp_path))
+        registry.outbound_gate = gate
         web = WebChannelAdapter()
         await registry.register(web)
         correlation = await web.begin_reply(None, None)
