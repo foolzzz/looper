@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,7 +120,9 @@ def _auth(launch: Launch) -> tuple[str | None, Path | None]:
 def _client_denials(env: dict[str, str], home: Path, auth: str | None) -> tuple[Path, ...]:
     names = ("CODEX_HOME", "GROK_HOME", "TRAE_HOME", "CURSOR_CONFIG_DIR", "PI_CODING_AGENT_DIR",
              "COPILOT_HOME", "LOOPER_CLIENT_FILE")
-    paths = [home / name for name in (".claude.json", ".trae", ".omp", ".ttadk")]
+    paths = [home / name for name in (".trae", ".omp", ".ttadk")]
+    if auth not in {"claude-api-key", "claude-subscription"}:
+        paths.append(home / ".claude.json")
     if auth != "agy-login":
         paths.append(home / "Library" / "Application Support" / "antigravity")
     for source in (os.environ, env):
@@ -176,10 +177,11 @@ def _request(command: list[str], *, host: Host, root: Path, cwd: str | Path, lau
             area = root / ".local" / launch.runtime.type / "instructions"
             if isinstance(instructions, str) and (file := Path(instructions).resolve()).parent == area:
                 read_files.append(file)
+    auth_files: tuple[Path, ...] = ()
     if launch.runtime.type == "cursor-agent" and launch.profile.runtime.launcher is Launcher.TTADK:
         from .runtimes import cursor_login
 
-        read_files.extend(home / path for path in cursor_login.TTADK_LINKS)
+        auth_files = tuple(home / path for path in cursor_login.TTADK_LINKS)
         read_files.append(root / ".local" / "cursor-agent" / "ttadk-bin" / "agent")
     return engine.ConfinementRequest(
         mode=ConfinementMode.ENFORCED, runtime_root=root, work_dir=work, home=home,
@@ -189,6 +191,7 @@ def _request(command: list[str], *, host: Host, root: Path, cwd: str | Path, lau
         mcp_config=mcp_config,
         read_dirs=readable, runtime_homes=homes,
         login_file=login_file, extra_read_files=tuple(read_files), extra_denials=_client_denials(env, home, auth),
+        auth_read_files=auth_files, docker_host=_assignments(command).get("DOCKER_HOST", env.get("DOCKER_HOST")),
         vault_token_file=Path(vault_denials.token_file) if vault_denials.token_file else None,
         vault_admin_port=urlsplit(vault_denials.admin_url).port if vault_denials.admin_url else None,
         looper_http_port=host.http_port,
@@ -213,13 +216,11 @@ async def prepare(command: list[str], *, host: Host | None = None, runtime_root:
         request = await asyncio.to_thread(_request, command, host=host, root=runtime_root, cwd=cwd, launch=launch,
                                           env=env, prompt_file=prompt_file, session_dir=session_dir,
                                           vault_denials=denials)
-        policy = await asyncio.to_thread(engine.plan_for, request)
+        policy = await asyncio.to_thread(engine.prepare_launch, request)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE,
                                f"The runtime inputs could not be resolved ({type(exc).__name__}).") from exc
     argv = engine.wrap(command, policy)
-    if policy.mechanism == "linux-bwrap-fs" and argv[:1] == ["bwrap"]:
-        argv[0] = shutil.which("bwrap") or ""
     if not policy.applied or len(argv) <= len(command) or not Path(argv[0]).is_absolute():
         raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, "The required process launcher is missing.")
     if not await asyncio.to_thread(engine.preflight, mechanism=policy.mechanism, executable=argv[0]):

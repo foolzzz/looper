@@ -150,9 +150,11 @@ class ConfinementRequest:
     xdg_config_home: Path | None = None
     dotenv_path: Path | None = None
     shell_sandbox: bool = False
+    docker_host: str | None = None
     runtime_homes: tuple[Path, ...] = ()
     extra_read_files: tuple[Path, ...] = ()
     extra_denials: tuple[Path, ...] = ()
+    auth_read_files: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -165,6 +167,7 @@ class ConfinementPlan:
     detail: str = ""
     tcp_ports: tuple[int, ...] = ()
     unix_sockets: tuple[str, ...] = ()
+    launcher: str = ""
 
 
 @dataclass(frozen=True)
@@ -179,6 +182,8 @@ class _Rules:
     read_allows: tuple[str, ...] = ()
     write_allows: tuple[str, ...] = ()
     literal_reads: tuple[str, ...] = ()
+    exception_reads: tuple[str, ...] = ()
+    exception_literals: tuple[str, ...] = ()
 
 
 def _q(path: str) -> str:
@@ -206,6 +211,7 @@ def _port(value: object) -> int:
 
 
 def _split_hosts(text: str) -> list[str]:
+    """Split a host list. Empty positions are kept: libpq treats each one as the default socket host."""
     parts: list[str] = []
     buf: list[str] = []
     depth = 0
@@ -220,31 +226,58 @@ def _split_hosts(text: str) -> list[str]:
         else:
             buf.append(char)
     parts.append("".join(buf).strip())
-    return [part for part in parts if part] or ([""] if text == "" else parts)
+    return parts
 
 
-def _split_host_port(piece: str, default: int) -> tuple[str, int]:
-    if piece == "::1":
-        return piece, default
+def _port_list(value: str) -> list[int]:
+    """Ports in a comma-separated list. An empty item is the client's default port."""
+    parts = [part.strip() for part in value.split(",")]
+    if not parts:
+        raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database port is empty")
+    return [_DEFAULT_PORT if part == "" else _port(part) for part in parts]
+
+
+def _optional_endpoint(piece: str) -> tuple[str, int | None]:
+    """One URI host item. A missing port stays unset so a later list can fill it."""
+    piece = urllib.parse.unquote(piece).strip()
+    if piece == "" or piece == "::1":
+        return piece, None
     if piece.startswith("["):
         end = piece.find("]")
         if end < 0:
             raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database host is not a valid address")
         host = piece[1:end]
         rest = piece[end + 1:]
-        if not rest:
-            return host, default
+        if not rest or rest == ":":
+            return host, None
         if rest.startswith(":") and rest.count(":") == 1:
             return host, _port(rest[1:])
+        raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database host is not a valid address")
+    if piece.startswith("/"):
+        if piece.count(":") == 1:
+            host, raw = piece.rsplit(":", 1)
+            return host, (_port(raw) if raw else None)
+        if ":" not in piece:
+            return piece, None
         raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database host is not a valid address")
     if piece.count(":") > 1:
         raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database host is not a valid address")
     if ":" in piece:
         host, raw = piece.rsplit(":", 1)
-        if host == "" or raw == "":
-            raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database host is not a valid address")
-        return host, _port(raw)
-    return piece, default
+        return host, (_port(raw) if raw else None)
+    return piece, None
+
+
+def _finalize_endpoints(hosts: list[str], ports: list[int | None]) -> list[tuple[str, int]]:
+    """Pair hosts with ports. One port applies to every host; otherwise the lists must match."""
+    if not hosts:
+        raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database URL has no host")
+    if len(ports) == 1:
+        port = _DEFAULT_PORT if ports[0] is None else ports[0]
+        return [(host, port) for host in hosts]
+    if len(ports) != len(hosts):
+        raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database hosts and ports do not match")
+    return [(host, _DEFAULT_PORT if port is None else port) for host, port in zip(hosts, ports, strict=True)]
 
 
 def _local_host(host: str) -> bool:
@@ -297,34 +330,25 @@ def parse_database_endpoints(dsn: str) -> tuple[tuple[int, ...], tuple[str, ...]
             raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database URL scheme is not PostgreSQL")
         net, _, query = rest.partition("?")
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
-        port_values = params.get("port", [])
-        if any(not item.strip() for item in port_values):
-            raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database port is empty")
-        if len({_port(item) for item in port_values}) > 1:
-            raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database URL has conflicting ports")
-        default = _port(port_values[0]) if port_values else _DEFAULT_PORT
-        if "@" in net:
-            net = net.rsplit("@", 1)[1]
-        hosts = net.split("/", 1)[0]
-        if params.get("host"):
-            hosts = params["host"][0]
-        if hosts is None:
-            raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database URL has no host")
-        endpoints = [_split_host_port(piece, default) for piece in _split_hosts(hosts)]
-        return _classify(endpoints)
+        authority = net.split("/", 1)[0]
+        if "@" in authority:
+            authority = authority.rsplit("@", 1)[1]
+        parsed = [_optional_endpoint(piece) for piece in _split_hosts(authority)]
+        hosts = [host for host, _item in parsed]
+        ports: list[int | None] = [item for _host, item in parsed]
+        host_values = params.get("host") or []
+        port_values = params.get("port") or []
+        if host_values:
+            hosts = [urllib.parse.unquote(piece).strip() for piece in _split_hosts(host_values[-1])]
+            if not port_values:
+                ports = [None] * len(hosts)
+        if port_values:
+            ports = _port_list(port_values[-1])
+        return _classify(_finalize_endpoints(hosts, ports))
     words = _keyword_map(text)
-    raw_hosts = _split_hosts(words.get("host", ""))
-    raw_ports = [part.strip() for part in words.get("port", str(_DEFAULT_PORT)).split(",")]
-    if any(not part for part in raw_ports):
-        raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database port is empty")
-    ports = [_port(part) for part in raw_ports]
-    if len(ports) == 1:
-        endpoints = [(host, ports[0]) for host in raw_hosts]
-    elif len(ports) == len(raw_hosts):
-        endpoints = list(zip(raw_hosts, ports, strict=True))
-    else:
-        raise ConfinementError(ConfinementReason.CONFIG_UNRESOLVABLE, "database hosts and ports do not match")
-    return _classify(endpoints)
+    hosts = _split_hosts(words.get("host", ""))
+    ports = _port_list(words.get("port", str(_DEFAULT_PORT)))
+    return _classify(_finalize_endpoints(hosts, ports))
 
 
 def runtime_root_read_denies(root: str) -> tuple[str, ...]:
@@ -370,82 +394,199 @@ def _keeps_dev_credentials(role: str) -> bool:
     return DEV_CREDENTIAL_POLICY.worker_keeps_dev_tools
 
 
-def _docker_sockets(home: Path) -> tuple[str, ...]:
+def _spellings(path: str, cache: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    """Absolute, resolved, and platform alias spellings. macOS matches /tmp and /var literally."""
+    key = os.path.abspath(path)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    found = {os.path.normpath(key)}
+    try:
+        found.add(os.path.normpath(os.path.realpath(key)))
+    except OSError:
+        pass
+    pairs = (("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc"))
+    extra: set[str] = set()
+    for item in found:
+        for left, right in pairs:
+            if item == left or item.startswith(left + os.sep):
+                extra.add(right + item[len(left):])
+            elif item == right or item.startswith(right + os.sep):
+                extra.add(left + item[len(right):])
+    result = tuple(dict.fromkeys(os.path.normpath(item) for item in (*found, *extra)))
+    cache[key] = result
+    return result
+
+
+def _contains(parent: str, child: str, cache: dict[str, tuple[str, ...]]) -> bool:
+    return any(_within(outer, inner) for outer in _spellings(parent, cache) for inner in _spellings(child, cache))
+
+
+def _same_path(left: str, right: str, cache: dict[str, tuple[str, ...]]) -> bool:
+    return bool(set(_spellings(left, cache)) & set(_spellings(right, cache)))
+
+
+def _under_exception(allow: str, exceptions: Sequence[str], cache: dict[str, tuple[str, ...]]) -> bool:
+    return any(_contains(exc, allow, cache) for exc in exceptions)
+
+
+def _reopens(allow: str, protected: Sequence[str], exceptions: Sequence[str],
+             cache: dict[str, tuple[str, ...]]) -> bool:
+    """True when an allow equals or covers a protected path, or sits inside one without a narrow hole."""
+    for secret in protected:
+        if _contains(allow, secret, cache):
+            return True
+    for secret in protected:
+        if _contains(secret, allow, cache) and not _same_path(secret, allow, cache):
+            if not _under_exception(allow, exceptions, cache):
+                return True
+    return False
+
+
+def _docker_host_path(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text.startswith("unix://"):
+        return None
+    path = text[len("unix://"):]
+    return path if path.startswith("/") else None
+
+
+def _docker_sockets(home: Path, docker_host: str | None, cache: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
     if DOCKER_SOCKET_POLICY is not DockerSocketPolicy.REFUSE:
         return ()
-    names = (
-        "/var/run/docker.sock", "/private/var/run/docker.sock",
+    names = [
+        "/var/run/docker.sock", "/private/var/run/docker.sock", "/run/docker.sock",
         str(home / ".docker" / "run" / "docker.sock"),
         str(home / ".orbstack" / "run" / "docker.sock"),
         str(home / ".colima" / "default" / "docker.sock"),
         str(home / ".lima" / "default" / "sock" / "docker.sock"),
-    )
-    return tuple(_real(path) if os.path.exists(path) else path for path in names)
+    ]
+    colima = home / ".colima"
+    if colima.is_dir():
+        names.extend(str(path) for path in colima.glob("*/docker.sock"))
+    lima = home / ".lima"
+    if lima.is_dir():
+        names.extend(str(path) for path in lima.glob("*/sock/docker.sock"))
+    custom = _docker_host_path(docker_host)
+    if custom:
+        names.append(custom)
+    spelled: list[str] = []
+    for name in names:
+        spelled.extend(_spellings(name, cache))
+    return tuple(dict.fromkeys(spelled))
 
 
-def _overlap(work: str, home: str, runtime: str, ops: str, blocked: Sequence[str]) -> str | None:
-    if WORK_DIR_OVERLAP_POLICY is not WorkDirOverlapPolicy.REFUSE:
-        return None
-    if work in (home, runtime) or _within(work, runtime) or _within(work, ops) or _within(ops, work):
-        return "the working directory overlaps the home directory, the runtime root, or operator state"
-    for root in blocked:
-        if _within(root, work) or _within(work, root):
-            return "the working directory overlaps a credential path the policy denies"
-    return None
+def _looks_like_file(path: str) -> bool:
+    name = os.path.basename(path)
+    return (name in {".netrc", ".git-credentials", ".npmrc", ".pypirc", ".vault-token", ".sentryclirc",
+                     ".bash_history", ".zsh_history", ".python_history", ".claude.json", "credentials.toml",
+                     "credentials.json"}
+            or name.endswith(".sock") or ".s.PGSQL." in name or name.endswith(".json") or name.endswith(".toml"))
+
+
+def _verified_launcher(mechanism: str) -> str:
+    """Absolute sandbox tool checked now. ``wrap`` must not search PATH again."""
+    if mechanism == "macos-seatbelt":
+        return SANDBOX_EXEC if os.path.isabs(SANDBOX_EXEC) and os.access(SANDBOX_EXEC, os.X_OK) else ""
+    if mechanism == "linux-bwrap-fs":
+        found = shutil.which("bwrap")
+        if not found:
+            return ""
+        resolved = os.path.realpath(found)
+        if os.path.isabs(resolved) and os.access(resolved, os.X_OK):
+            return resolved
+    return ""
+
+
+def _seed(path: Path | str) -> str:
+    return os.path.normpath(os.fspath(path))
+
+
+def _expand(paths: Iterable[str], cache: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    spelled: list[str] = []
+    for path in paths:
+        spelled.extend(_spellings(path, cache))
+    return tuple(dict.fromkeys(spelled))
 
 
 def _rules(request: ConfinementRequest) -> _Rules:
+    cache: dict[str, tuple[str, ...]] = {}
     runtime = _real(request.runtime_root)
-    home = _real(request.home)
-    work = _real(request.work_dir)
-    ops = _real(request.ops_path or (request.runtime_root / "ops"))
-    read_denies: list[str] = []
-    write_denies: list[str] = []
-    read_allows: list[str] = []
-    write_allows: list[str] = []
-    literal_reads: list[str] = []
-    if not _within(runtime, ops):
-        read_denies.append(ops)
-        write_denies.append(ops)
-        parent = os.path.dirname(ops)
-        if Path(parent).name == "ops" and not (_within(parent, home) or _within(parent, work)):
-            read_denies.append(parent)
-            write_denies.append(parent)
+    home = _seed(request.home)
+    work = _seed(request.work_dir)
+    ops = _seed(request.ops_path or (request.runtime_root / "ops"))
+    auth = request.auth or ""
+    oauth_keychain = (KEYCHAIN_POLICY is KeychainPolicy.OAUTH_RUNTIMES_ONLY and auth in OAUTH_KEYCHAIN_AUTHS)
+    holes = set(RUNTIME_ALLOW_DIRS.get(auth, ()))
+    if oauth_keychain:
+        holes.add("Library/Keychains")
+    protected: list[str] = [ops]
+    read_only: list[str] = []
+    parent = os.path.dirname(ops)
+    if (Path(parent).name == "ops" and not _contains(runtime, ops, cache)
+            and not (_contains(parent, home, cache) or _contains(parent, work, cache))):
+        protected.append(parent)
     for relative in (".looper", ".loopx"):
-        path = _real(Path(home) / relative)
-        if relative == ".looper" and path == runtime:
+        path = _seed(Path(home) / relative)
+        if relative == ".looper" and _same_path(path, runtime, cache):
             continue
-        read_denies.append(path)
-        write_denies.append(path)
-    if request.dotenv_path is not None:
-        dotenv = _real(request.dotenv_path)
-        if not _within(work, dotenv):
-            read_denies.append(dotenv)
-    secrets = [str(Path(home) / relative) for relative in (*HIGH_RISK_CREDENTIALS, *AI_CREDENTIAL_DIRS)]
+        protected.append(path)
+    if request.dotenv_path is not None and not _contains(work, _seed(request.dotenv_path), cache):
+        read_only.append(_seed(request.dotenv_path))
+    relatives = [item for item in (*HIGH_RISK_CREDENTIALS, *AI_CREDENTIAL_DIRS) if item not in holes]
     if not _keeps_dev_credentials(request.role):
-        secrets.extend(str(Path(home) / relative) for relative in WORKER_DEV_CREDENTIALS)
-    client_dirs = [str(Path(home) / ".config" / "looper"), str(Path(home) / ".config" / "obs-cli")]
+        relatives.extend(WORKER_DEV_CREDENTIALS)
+    protected.extend(_seed(Path(home) / relative) for relative in relatives)
+    protected.append(_seed(Path(home) / ".config" / "looper"))
+    protected.append(_seed(Path(home) / ".config" / "obs-cli"))
     if request.xdg_config_home is not None:
-        client_dirs.append(str(Path(request.xdg_config_home) / "looper"))
-    secrets.extend(client_dirs)
-    if KEYCHAIN_POLICY is KeychainPolicy.OAUTH_RUNTIMES_ONLY and request.auth not in OAUTH_KEYCHAIN_AUTHS:
-        secrets.append(str(Path(home) / "Library" / "Keychains"))
+        protected.append(_seed(Path(request.xdg_config_home) / "looper"))
+        protected.append(_seed(Path(request.xdg_config_home) / "obs-cli"))
+    if KEYCHAIN_POLICY is KeychainPolicy.OAUTH_RUNTIMES_ONLY and not oauth_keychain:
+        protected.append(_seed(Path(home) / "Library" / "Keychains"))
     if request.client_file is not None:
-        secrets.append(str(request.client_file))
+        protected.append(_seed(request.client_file))
     if request.vault_token_file is not None:
-        secrets.append(str(request.vault_token_file))
-        secrets.append(_real(request.vault_token_file))
-    for path in request.extra_denials:
-        secrets.extend((str(path), _real(path)))
-    blocked = tuple(dict.fromkeys(path for value in secrets for path in (value, _real(value))))
-    problem = _overlap(work, home, runtime, ops, blocked)
-    for extra in request.read_dirs:
-        problem = problem or _overlap(_real(extra), home, runtime, ops, blocked)
-    runtime_homes = tuple(_real(path) for path in (request.runtime_home, *request.runtime_homes) if path is not None)
-    for runtime_home in runtime_homes:
-        if (runtime_home == runtime or not _within(runtime, runtime_home)
-                or _within(ops, runtime_home) or _within(runtime_home, ops)):
-            problem = problem or "the run directory overlaps operator state"
+        protected.append(_seed(request.vault_token_file))
+    protected.extend(_seed(path) for path in request.extra_denials)
+    auth_files = [_seed(path) for path in request.auth_read_files]
+    if request.login_file is not None:
+        auth_files.append(_seed(request.login_file))
+    auth_files.extend(_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_FILES.get(auth, ()))
+    auth_dirs = [_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_DIRS.get(auth, ())]
+    if oauth_keychain:
+        auth_dirs.append(_seed(Path(home) / "Library" / "Keychains"))
+    exceptions = (*auth_dirs, *auth_files)
+    runtime_homes = tuple(_seed(path) for path in (request.runtime_home, *request.runtime_homes)
+                          if path is not None)
+    read_dirs = [_seed(path) for path in request.read_dirs]
+    literal_reads = [_seed(path) for path in
+                     (request.prompt_file, request.claude_settings_file, request.mcp_config, *request.extra_read_files)
+                     if path is not None]
+    allows = (*runtime_homes, *read_dirs, *literal_reads, *exceptions)
+
+    def overlap(extra: Sequence[str] = ()) -> str | None:
+        if WORK_DIR_OVERLAP_POLICY is not WorkDirOverlapPolicy.REFUSE:
+            return None
+        if (_same_path(work, home, cache) or _same_path(work, runtime, cache) or _contains(work, runtime, cache)
+                or _contains(work, ops, cache) or _contains(ops, work, cache)):
+            return "the working directory overlaps the home directory, the runtime root, or operator state"
+        covered = (*protected, *read_only, *extra)
+        if _reopens(work, covered, exceptions, cache):
+            return "the working directory overlaps a credential path the policy denies"
+        for path in allows:
+            if _reopens(path, covered, exceptions, cache):
+                return "an allow reopens a path the policy denies"
+        for runtime_home in runtime_homes:
+            if (_same_path(runtime, runtime_home, cache) or not _contains(runtime, runtime_home, cache)
+                    or _contains(ops, runtime_home, cache)
+                    or _contains(runtime_home, ops, cache)):
+                return "the run directory overlaps operator state"
+        return None
+
+    problem = overlap()
     if problem:
         return _Rules(ConfinementReason.PATH_OVERLAP_REFUSED, problem)
     if not request.database_url:
@@ -454,6 +595,11 @@ def _rules(request: ConfinementRequest) -> _Rules:
         ports, sockets = parse_database_endpoints(request.database_url)
     except ConfinementError as exc:
         return _Rules(exc.reason, exc.detail)
+    socket_paths = list(sockets)
+    socket_paths.extend(_docker_sockets(request.home, request.docker_host, cache))
+    problem = overlap(socket_paths)
+    if problem:
+        return _Rules(ConfinementReason.PATH_OVERLAP_REFUSED, problem)
     extra_ports = list(ports)
     if (request.vault_admin_port is not None and request.vault_admin_port != request.looper_http_port
             and request.vault_admin_port not in extra_ports):
@@ -461,37 +607,25 @@ def _rules(request: ConfinementRequest) -> _Rules:
             extra_ports.append(_port(request.vault_admin_port))
         except ConfinementError as exc:
             return _Rules(exc.reason, exc.detail)
-    read_denies.extend(blocked)
-    write_denies.extend(blocked)
-    read_allows.append(work)
-    write_allows.append(work)
-    read_allows.extend(runtime_homes)
-    write_allows.extend(runtime_homes)
-    for extra in request.read_dirs:
-        read_allows.append(_real(extra))
-    for path in (request.prompt_file, request.claude_settings_file, request.mcp_config, *request.extra_read_files):
-        if path is not None:
-            literal_reads.append(_real(path))
-    if request.login_file is not None:
-        literal_reads.append(str(request.login_file))
-        literal_reads.append(_real(request.login_file))
-    for relative in RUNTIME_ALLOW_DIRS.get(request.auth or "", ()):
-        read_allows.append(str(Path(home) / relative))
-    for relative in RUNTIME_ALLOW_FILES.get(request.auth or "", ()):
-        literal_reads.append(str(Path(home) / relative))
-    if request.auth in OAUTH_KEYCHAIN_AUTHS and KEYCHAIN_POLICY is KeychainPolicy.OAUTH_RUNTIMES_ONLY:
-        read_allows.append(str(Path(home) / "Library" / "Keychains"))
-    unix = tuple(dict.fromkeys((*sockets, *_docker_sockets(request.home))))
+    read_denies = list(_expand((*protected, *read_only), cache))
+    write_denies = list(_expand(protected, cache))
+    # A directory hole is an allow. A file hole stays a literal so it does not reopen the parent.
+    write_allows = [work, *runtime_homes]
+    read_allows = [*write_allows, *read_dirs, *auth_dirs]
+    literal_reads.extend(auth_files)
+    unix = tuple(dict.fromkeys(socket_paths))
     return _Rules(
         ConfinementReason.OK, "", runtime, tuple(extra_ports), unix,
         tuple(dict.fromkeys(read_denies)), tuple(dict.fromkeys(write_denies)),
-        tuple(dict.fromkeys(read_allows)), tuple(dict.fromkeys(write_allows)),
-        tuple(dict.fromkeys(literal_reads)),
+        tuple(dict.fromkeys(_expand(read_allows, cache))), tuple(dict.fromkeys(_expand(write_allows, cache))),
+        tuple(dict.fromkeys(_expand(literal_reads, cache))),
+        _expand(auth_dirs, cache),
+        _expand(auth_files, cache),
     )
 
 
 def render_seatbelt(rules: _Rules) -> str:
-    """Seatbelt text for ``rules``. Allows follow denies so the last match wins. Denies return EPERM."""
+    """Seatbelt text for ``rules``. The last match wins, so protected paths are denied again after allows."""
     if rules.reason is not ConfinementReason.OK:
         raise ConfinementError(rules.reason, rules.detail)
     lines = ["(version 1)", "(allow default)", *runtime_root_read_denies(rules.runtime_root),
@@ -507,35 +641,128 @@ def render_seatbelt(rules: _Rules) -> str:
         lines.append(f"(allow file-write* (subpath {_q(path)}))")
     for path in rules.literal_reads:
         lines.append(f"(allow file-read* (literal {_q(path)}))")
+    for path in rules.read_denies:
+        lines.append(f"(deny file-read* (subpath {_q(path)}))")
+    for path in rules.write_denies:
+        lines.append(f"(deny file-write* (subpath {_q(path)}))")
+    for path in rules.exception_reads:
+        lines.append(f"(allow file-read* (subpath {_q(path)}))")
+    for path in rules.exception_literals:
+        lines.append(f"(allow file-read* (literal {_q(path)}))")
     lines.extend(database_tcp_denies(rules.tcp_ports))
     lines.extend(unix_socket_denies(rules.unix_sockets))
     lines.extend(_PROCESS_RULES)
     return "\n".join(lines) + "\n"
 
 
+def _under(parent: str, path: str) -> bool:
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        real = os.path.normpath(path)
+    return real == parent or _within(parent, real)
+
+
+def _mask_bwrap(args: list[str], rules: _Rules) -> None:
+    """Hide existing directories with tmpfs and files or sockets with a null file. Skip paths already covered."""
+    runtime = rules.runtime_root
+    exceptions = (*rules.exception_reads, *rules.exception_literals)
+    tmpfs: set[str] = set()
+    files: set[str] = set()
+
+    def covered(path: str) -> bool:
+        if _under(runtime, path):
+            return True
+        return any(_under(parent, path) for parent in tmpfs)
+
+    def parent_ok(path: str) -> bool:
+        parent = os.path.dirname(os.path.normpath(path))
+        return bool(parent) and os.path.isdir(parent)
+
+    def hole_inside(directory: str) -> bool:
+        for exc in exceptions:
+            try:
+                exc_real = os.path.realpath(exc)
+            except OSError:
+                continue
+            if _within(directory, exc_real) and exc_real != directory:
+                return True
+        return False
+
+    def mask_file(path: str) -> None:
+        if covered(path) or not parent_ok(path) or os.path.isdir(path):
+            return
+        if not os.path.lexists(path) and not _looks_like_file(path):
+            return
+        dest = os.path.normpath(path)
+        if dest in files or covered(dest) or os.path.isdir(dest) or not parent_ok(dest):
+            return
+        files.add(dest)
+        args.extend(["--ro-bind", "/dev/null", dest])
+
+    for path in rules.read_denies:
+        if covered(path) or not os.path.isdir(path):
+            continue
+        real = os.path.realpath(path)
+        if real in tmpfs or covered(real) or not parent_ok(real):
+            continue
+        if hole_inside(real):
+            try:
+                children = list(Path(real).iterdir())
+            except OSError:
+                continue
+            for child in children:
+                child_path = str(child)
+                if any(_under(os.path.realpath(exc), child_path) or _same_inode(child_path, exc)
+                       for exc in exceptions):
+                    continue
+                if child.is_dir():
+                    child_real = os.path.realpath(child_path)
+                    if child_real not in tmpfs and parent_ok(child_real):
+                        tmpfs.add(child_real)
+                        args.extend(["--tmpfs", child_real])
+                else:
+                    mask_file(child_path)
+            continue
+        tmpfs.add(real)
+        args.extend(["--tmpfs", real])
+    for path in (*rules.read_denies, *rules.unix_sockets):
+        mask_file(path)
+
+
+def _same_inode(path: str, other: str) -> bool:
+    try:
+        return os.path.realpath(path) == os.path.realpath(other)
+    except OSError:
+        return os.path.normpath(path) == os.path.normpath(other)
+
+
 def render_bwrap(rules: _Rules) -> tuple[str, ...]:
-    """Bubblewrap arguments that hide files and unix sockets. TCP ports are not kernel-blocked."""
+    """Bubblewrap arguments that hide files and unix sockets. TCP ports are not kernel-blocked.
+
+    Directories are masked with tmpfs. Files and sockets are masked with ``--ro-bind /dev/null``.
+    A missing directory is skipped: binding a file onto it would make the mount a file.
+    """
     if rules.reason is not ConfinementReason.OK:
         raise ConfinementError(rules.reason, rules.detail)
     if LINUX_STRATEGY is not LinuxStrategy.BWRAP_FILESYSTEM:
         raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, "linux confinement strategy is not bubblewrap")
     args = ["--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--tmpfs", rules.runtime_root]
-    masked = [rules.runtime_root, "/proc"]
-    for path in sorted(set((*rules.read_denies, *rules.unix_sockets)), key=lambda path: (path.count("/"), path)):
-        if any(_within(directory, path) for directory in masked):
-            continue
-        if Path(path).is_dir():
-            args.extend(["--tmpfs", path])
-            masked.append(path)
-        elif os.path.lexists(path):
-            args.extend(["--ro-bind", "/dev/null", path])
     for path in rules.write_allows:
-        args.extend(["--bind", path, path])
+        if os.path.exists(path):
+            args.extend(["--bind", path, path])
     for path in rules.read_allows:
-        if path not in rules.write_allows:
+        if path not in rules.write_allows and os.path.exists(path):
             args.extend(["--ro-bind", path, path])
     for path in rules.literal_reads:
-        if Path(path).is_file():
+        if os.path.isfile(path):
+            args.extend(["--ro-bind", path, path])
+    _mask_bwrap(args, rules)
+    for path in rules.exception_reads:
+        if os.path.isdir(path) and not _under(rules.runtime_root, path):
+            args.extend(["--ro-bind", path, path])
+    for path in rules.literal_reads:
+        if path in rules.exception_literals and os.path.isfile(path) and not _under(rules.runtime_root, path):
             args.extend(["--ro-bind", path, path])
     return tuple(args)
 
@@ -558,7 +785,8 @@ def plan_for(request: ConfinementRequest) -> ConfinementPlan:
     rules = _rules(request)
     if rules.reason is not ConfinementReason.OK:
         return ConfinementPlan(rules.reason, False, mechanism, detail=rules.detail)
-    if not mechanism_available(mechanism):
+    launcher = _verified_launcher(mechanism)
+    if not mechanism_available(mechanism) or not launcher:
         return ConfinementPlan(ConfinementReason.SANDBOX_UNAVAILABLE, False, mechanism,
                                detail="the host sandbox tool is not available",
                                tcp_ports=rules.tcp_ports, unix_sockets=rules.unix_sockets)
@@ -566,13 +794,14 @@ def plan_for(request: ConfinementRequest) -> ConfinementPlan:
     profile = render_seatbelt(rules) if mechanism == "macos-seatbelt" else ""
     bwrap = render_bwrap(rules) if mechanism == "linux-bwrap-fs" else ()
     return ConfinementPlan(ConfinementReason.OK, True, mechanism, profile, bwrap, detail,
-                           rules.tcp_ports, rules.unix_sockets)
+                           rules.tcp_ports, rules.unix_sockets, launcher)
 
 
 def wrap(command: Sequence[str], plan: ConfinementPlan) -> list[str]:
     """``command`` under ``plan``, or unchanged when the mode is off or the project is exempt.
 
     Any other reason raises ``ConfinementError`` instead of starting the command unsandboxed.
+    The Linux launcher is the absolute bubblewrap path stored on the plan.
     """
     if not plan.applied:
         if plan.reason in (ConfinementReason.OK, ConfinementReason.EXEMPT):
@@ -581,8 +810,94 @@ def wrap(command: Sequence[str], plan: ConfinementPlan) -> list[str]:
     if plan.mechanism == "macos-seatbelt":
         return [SANDBOX_EXEC, "-p", plan.profile, *command]
     if plan.mechanism == "linux-bwrap-fs":
-        return ["bwrap", *plan.bwrap_args, "--", *command]
+        if not plan.launcher or not os.path.isabs(plan.launcher):
+            raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, "bubblewrap path is not verified")
+        return [plan.launcher, *plan.bwrap_args, "--", *command]
     raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, plan.detail)
+
+
+# Launch preparation runs this under the generated profile. Process identity queries
+# remain on the host, so the probe only checks the child's protected reads and process-info boundary.
+_GENERATED_POLICY_PROBE = """
+import json, os, sys
+allowed, denied, report = sys.argv[1:4]
+def readable(path):
+    try:
+        if os.path.isdir(path):
+            with os.scandir(path) as entries:
+                next(entries, None)
+        else:
+            with open(path, "rb") as source:
+                source.read(1)
+        return True
+    except OSError:
+        return False
+procargs_denied = sys.platform != "darwin"
+if sys.platform == "darwin":
+    import ctypes, errno
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Query the size only. The child must not be able to inspect the host parent's argv.
+    mib = (ctypes.c_int * 3)(1, 49, os.getppid())
+    size = ctypes.c_size_t()
+    rc = libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0)
+    procargs_denied = rc == -1 and ctypes.get_errno() in (errno.EPERM, errno.EACCES)
+with open(report, "w") as result:
+    json.dump({"allowed_read": readable(allowed), "denied_read": readable(denied),
+               "procargs_denied": procargs_denied}, result)
+"""
+
+
+def _probe_command(plan: ConfinementPlan, allowed: str, denied: str, report: str) -> list[str]:
+    payload = [sys.executable, "-I", "-S", "-c", _GENERATED_POLICY_PROBE, allowed, denied, report]
+    if plan.mechanism == "macos-seatbelt":
+        return [plan.launcher or SANDBOX_EXEC, "-p", plan.profile, *payload]
+    if plan.mechanism == "linux-bwrap-fs":
+        if not plan.launcher or not os.path.isabs(plan.launcher):
+            raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, "bubblewrap path is not verified")
+        return [plan.launcher, *plan.bwrap_args, "--", *payload]
+    raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, plan.detail)
+
+
+def _probe_passed(mechanism: str, observed: object) -> bool:
+    if not isinstance(observed, dict):
+        return False
+    if observed.get("allowed_read") is not True or observed.get("denied_read") is not False:
+        return False
+    if mechanism != "macos-seatbelt":
+        return True
+    return observed.get("procargs_denied") is True
+
+
+def prepare_launch(request: ConfinementRequest) -> ConfinementPlan:
+    """Apply the generated profile to a trivial command before a launch.
+
+    Off and exempt plans are returned unchanged. Every other non-applied plan raises.
+    A launcher refusal or a failed control is ``PREFLIGHT_FAILED``, never a bare child exit.
+    """
+    plan = plan_for(request)
+    if request.mode is not ConfinementMode.ENFORCED or request.exempt:
+        return plan
+    if not plan.applied:
+        raise ConfinementError(plan.reason, plan.detail)
+    allowed = os.fspath(request.prompt_file or request.work_dir)
+    try:
+        with (tempfile.TemporaryDirectory(prefix="looper-confinement-") as directory,
+              tempfile.TemporaryDirectory(prefix=".confinement-check-", dir=request.runtime_root) as protected):
+            denied = Path(protected).resolve() / "read-check"
+            denied.write_text("confinement probe", encoding="utf-8")
+            report = os.path.join(directory, "report.json")
+            command = _probe_command(plan, allowed, str(denied), report)
+            done = subprocess.run(command, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+            if done.returncode != 0 or not os.path.isfile(report):
+                raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED,
+                                       f"the generated profile was refused (exit {done.returncode})")
+            observed = json.loads(Path(report).read_text(encoding="utf-8"))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED,
+                               "the generated profile failed its controls") from exc
+    if not _probe_passed(plan.mechanism, observed):
+        raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED, "the generated profile failed its controls")
+    return plan
 
 
 def import_refusal(kind: str, value: object) -> str | None:
@@ -688,9 +1003,10 @@ def _run_preflight(mechanism: str, executable: str) -> bool:
                     command = [executable, "-p", profile, sys.executable, str(probe), str(report), str(denied),
                                str(allowed), str(denied_port), str(allowed_port), unix_path]
                 elif mechanism == "linux-bwrap-fs":
-                    command = [executable, "--dev-bind", "/", "/", "--ro-bind", "/dev/null", str(denied),
-                               "--ro-bind", "/dev/null", unix_path, "--", sys.executable, str(probe), str(report),
-                               str(denied), str(allowed), str(denied_port), str(allowed_port), unix_path]
+                    command = [executable, "--dev-bind", "/", "/", "--tmpfs", str(denied_dir),
+                               "--ro-bind", "/dev/null", str(denied), "--ro-bind", "/dev/null", unix_path,
+                               "--", sys.executable, str(probe), str(report), str(denied), str(allowed),
+                               str(denied_port), str(allowed_port), unix_path]
                 else:
                     return False
                 done = subprocess.run(command, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)

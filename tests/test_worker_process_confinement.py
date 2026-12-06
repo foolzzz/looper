@@ -31,6 +31,8 @@ def _set_enforced(monkeypatch):
 def _fake_seatbelt(monkeypatch):
     monkeypatch.setattr(process_confinement, "current_mechanism", lambda: "macos-seatbelt")
     monkeypatch.setattr(process_confinement, "mechanism_available", lambda mechanism: True)
+    monkeypatch.setattr(process_confinement, "_verified_launcher", lambda mechanism: process_confinement.SANDBOX_EXEC)
+    monkeypatch.setattr(process_confinement, "prepare_launch", lambda request: process_confinement.plan_for(request))
     monkeypatch.setattr(process_confinement, "preflight", lambda **kwargs: True)
 
 
@@ -86,11 +88,18 @@ def test_confinement_refusal_does_not_trigger_profile_fallback(monkeypatch, tmp_
 
 
 @pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
-def test_enforced_policy_failure_refuses_spawn(monkeypatch, tmp_path, kept):
+@pytest.mark.parametrize("failed_probe", ["host", "generated"])
+def test_enforced_policy_failure_refuses_spawn(monkeypatch, tmp_path, kept, failed_probe):
     from looper.agents.process_confinement import ConfinementError, ConfinementReason
 
     _fake_seatbelt(monkeypatch)
-    monkeypatch.setattr(process_confinement, "preflight", lambda **kwargs: False)
+    if failed_probe == "host":
+        monkeypatch.setattr(process_confinement, "preflight", lambda **kwargs: False)
+    else:
+        from unittest.mock import Mock
+
+        monkeypatch.setattr(process_confinement, "prepare_launch", Mock(side_effect=ConfinementError(
+            ConfinementReason.PREFLIGHT_FAILED, "the generated process policy was refused")))
     spawn = AsyncMock(side_effect=AssertionError("refused runtime must never spawn"))
     handle = _run(monkeypatch, tmp_path, kept, ["synthetic-runtime"], spawn, enforced=True)
     error = asyncio.run(_start_refused(handle, ConfinementError))
