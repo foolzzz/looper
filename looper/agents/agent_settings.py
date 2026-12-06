@@ -438,7 +438,7 @@ def _stored_profile(raw: Any) -> AgentProfile:
     try:
         profile = AgentProfile.from_row(raw)
     except (KeyError, TypeError, ValueError, AttributeError):
-        raise SettingsError("not a valid Agent Profile binding") from None
+        raise SettingsError("not a valid Agent Profile binding", details={"reason": "binding_invalid"}) from None
     if isinstance(profile, AgentProfile):
         try:
             return ResolvedAgentProfile.from_row(raw)
@@ -833,7 +833,10 @@ async def load_agent_settings(
     if profile_id is not None:
         row = await profile_registry.get_profile(profile_id)
         if row is None:
-            raise SettingsError(f"the run's Agent Profile {profile_id!r} no longer exists")
+            raise SettingsError(
+                f"the run's Agent Profile {profile_id!r} no longer exists",
+                details={"reason": "unknown_profile"},
+            )
         settings = replace(settings, profile=_stored_profile(row), profile_error=None, pricing_catalog=())
     elif settings.profile_source is Layer.BUILTIN and AgentType(role) in (*SPAWN_ROLES, AgentType.EXPLORER,
                                                                       AgentType.TASK_MANAGER):
