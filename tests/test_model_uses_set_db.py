@@ -675,12 +675,7 @@ def test_background_and_gate_refuse_non_enforcing_read_only_runtimes_at_save_and
                         await model_use_override.load_override_settings(
                             use_id, role, manager_id="manager" if role is AgentType.MANAGER else None,
                         )
-                    # Runtimes that cannot run the role itself (acp for both, api for planner) are already refused
-                    # by load_agent_settings as profile_error; all role-capable CHECK runtimes fail read_only_not_enforced.
-                    if rt_type == "acp" or (rt_type == "api" and role is AgentType.PLANNER):
-                        assert unavail.value.reason == "profile_error", (label, use_id, unavail.value)
-                    else:
-                        assert "read_only_not_enforced" in unavail.value.reasons, (label, use_id, unavail.value.reasons)
+                    assert "read_only_not_enforced" in unavail.value.reasons, (label, use_id, unavail.value.reasons)
                 finally:
                     await pool.execute("DELETE FROM model_use_profile_overrides WHERE use_id = $1", use_id)
 

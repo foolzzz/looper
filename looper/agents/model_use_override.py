@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from ..db import model_use_profiles, profile_registry as db_profiles
-from .agent_settings import AgentSettings, AgentType, load_agent_settings, profile_problem
+from .agent_settings import (
+    AgentSettings, AgentType, _check_profile_settings, load_agent_settings, profile_problem,
+)
 from .model_uses import REGISTRY, Incompatibility, selection_incompatibilities
 from .runtimes.api.tools import ToolCall, ToolOutcome, ToolSpec
 
@@ -60,12 +62,10 @@ async def load_override_settings(
         return None
     settings = await load_agent_settings(
         role, project_id, task_id, profile_id=override_id, manager_session=False,
-        manager_id=manager_id, wait=False,
+        manager_id=manager_id, wait=False, static=True,
     )
     if settings.error:
         raise OverrideUnavailable(use_id, override_id, settings.error, reason="settings_error")
-    if settings.profile_error:
-        raise OverrideUnavailable(use_id, override_id, settings.profile_error, reason="profile_error")
     present = await db_profiles.api_keys_set()
     reasons = selection_incompatibilities(use, settings.profile, present=present)
     if reasons:
@@ -75,6 +75,11 @@ async def load_override_settings(
             f"Agent Profile {settings.profile.name!r} cannot run {use_id}: {', '.join(codes)}",
             reason=codes[0], reasons=codes,
         )
+    if settings.profile_error:
+        raise OverrideUnavailable(use_id, override_id, settings.profile_error, reason="profile_error")
+    settings = await _check_profile_settings(settings, role, wait=False)
+    if settings.profile_error:
+        raise OverrideUnavailable(use_id, override_id, settings.profile_error, reason="profile_error")
     if problem := profile_problem(settings.profile, role):
         raise OverrideUnavailable(
             use_id, override_id, problem,
