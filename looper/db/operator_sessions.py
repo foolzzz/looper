@@ -178,16 +178,21 @@ async def restore(manager_id: str, thread_id: str, *, limit: int) -> dict[str, A
         return dict(record)
 
 
-async def select_profile(manager_id: str, thread_id: str, profile_id: str | None) -> dict[str, Any]:
-    """Store the Agent Profile an active session runs on (None follows Settings). An archived session keeps its
-    choice: ``WrongState('archived')``."""
+async def select_profile(manager_id: str, thread_id: str, profile_id: str | None, *,
+                         conn: asyncpg.Connection | None = None) -> dict[str, Any]:
+    """Store the Agent Profile of an active session (None follows Settings).
+
+    Use the caller's transaction when it supplies a connection. An archived session keeps its choice.
+    """
     from .connection import transaction
 
-    async with transaction() as conn:
-        row = await _locked_row(conn, manager_id, thread_id)
-        if row["state"] != "active":
-            raise WrongState(row["state"])
-        record = await conn.fetchrow(
-            f"UPDATE operator_sessions SET selected_profile_id = $3 WHERE manager_id = $1 AND thread_id = $2 "
-            f"RETURNING {_COLUMNS}", manager_id, thread_id, profile_id)
-        return dict(record)
+    if conn is None:
+        async with transaction() as owned:
+            return await select_profile(manager_id, thread_id, profile_id, conn=owned)
+    row = await _locked_row(conn, manager_id, thread_id)
+    if row["state"] != "active":
+        raise WrongState(row["state"])
+    record = await conn.fetchrow(
+        f"UPDATE operator_sessions SET selected_profile_id = $3 WHERE manager_id = $1 AND thread_id = $2 "
+        f"RETURNING {_COLUMNS}", manager_id, thread_id, profile_id)
+    return dict(record)

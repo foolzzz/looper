@@ -25,7 +25,7 @@ export function NewSessionPanel({
       }}
     >
       <h3 className="text-sm font-medium">Reset Manager session</h3>
-      <p className="text-muted-foreground">Every channel shares the Manager's session. The next message starts clean.</p>
+      <p className="text-muted-foreground">This resets the open Manager session. The next message starts clean.</p>
       <label className="sr-only" htmlFor="new-session-profile">Agent Profile for the new session</label>
       <select
         id="new-session-profile"

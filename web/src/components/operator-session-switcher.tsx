@@ -251,7 +251,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
               disabled={disabled || row.state === "archived"}
               onClick={() => { onSelect(row.session_id); setOpen(false); }}
               className="flex min-h-0 min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default pointer-coarse:min-h-11"
-              title={row.state === "archived" ? "Restore the session to open it" : row.session_id}
+              title={row.state === "archived" ? "Restore the session to open it" : row.name}
             >
               <span className="min-w-0 flex-1 truncate text-sm">{row.name}</span>
               {row.state === "archived" && <Badge variant="outline">Archived</Badge>}
