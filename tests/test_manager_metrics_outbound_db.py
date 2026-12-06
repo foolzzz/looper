@@ -74,7 +74,7 @@ def test_outbound_sums_window_and_channels(monkeypatch, tmp_path):
     ("failed", "channel-lark", 3600, True),
     ("uncertain", "channel-lark", 3600, True),
     ("recover", "channel-lark", 3600, True),
-    ("recover", "channel-telegram", 0, False),
+    ("requeue", "channel-telegram", 0, False),
 ])
 def test_old_delivery_becomes_visible_when_it_reaches_a_terminal_state(
         monkeypatch, tmp_path, outcome, channel_id, keyed_window, attempted):
@@ -98,13 +98,22 @@ def test_old_delivery_becomes_visible_when_it_reaches_a_terminal_state(
             await channel_outbox.mark_uncertain(row["id"], "synthetic timeout")
         else:
             await channel_outbox.recover(channel_id, now, keyed_window)
-        assert (await channel_outbox.get(row["id"]))["state"] == (
-            "failed" if outcome == "failed" else "uncertain")
+        state = (await channel_outbox.get(row["id"]))["state"]
+        if outcome == "requeue":
+            assert state == "pending"
+        else:
+            assert state == ("failed" if outcome == "failed" else "uncertain")
         async with v1_api(tmp_path, pool) as call:
             status, body = await call("manager_metrics.get")
             assert status == 200
             channels = body["result"]["outbound"]
             assert len(channels) == 1
+            if outcome == "requeue":
+                # No attempt timestamp: the platform was not contacted, so the row stays queued.
+                assert channels[0]["queued"] == 1
+                assert channels[0]["failed_24h"] == {}
+                assert channels[0]["uncertain_24h"] == 0
+                return
             assert channels[0]["queued"] == 0
             assert channels[0]["failed_24h"] == ({"rejected": 1} if outcome == "failed" else {})
             assert channels[0]["uncertain_24h"] == (0 if outcome == "failed" else 1)
