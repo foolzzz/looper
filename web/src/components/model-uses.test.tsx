@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ModelUsesSection } from "@/components/model-uses";
 import { MODEL_USE_REGISTRY } from "@/components/model-uses.registry.generated";
 import { SettingsPage } from "@/pages/settings";
@@ -13,7 +13,7 @@ import {
   type ModelUsesListResult,
   type ModelUseWriteResult,
 } from "@/lib/api-model-uses";
-import { V1Error } from "@/lib/v1";
+import { callV1, V1Error } from "@/lib/v1";
 import { SETTINGS_PAGES, isSettingsPage, settingsHref } from "@/lib/settings-pages";
 
 vi.mock("@/lib/api-model-uses", async (original) => ({
@@ -22,6 +22,17 @@ vi.mock("@/lib/api-model-uses", async (original) => ({
   setModelUse: vi.fn(),
   clearModelUse: vi.fn(),
 }));
+
+vi.mock("@/lib/v1", async (original) => ({
+  ...await original<typeof import("@/lib/v1")>(),
+  callV1: vi.fn(),
+}));
+
+beforeEach(() => {
+  vi.mocked(callV1).mockResolvedValue({
+    modes: [], assignments: {}, matching_keys: [], current_key: null, operator: true,
+  });
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

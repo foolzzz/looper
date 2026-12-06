@@ -150,3 +150,106 @@ def test_config_round_trip_preserves_modes_without_switching(monkeypatch):
             with pytest.raises(config_transfer.ConfigFileError):
                 await config_transfer.run_import(conn, {"format": "looper-config/v4", "modes": modes}, apply=True)
     run_db(check, monkeypatch)
+
+
+def test_migration_is_additive_for_existing_model_use_assignments(monkeypatch):
+    from looper.db import agent_setting_layers
+    from looper.db.migrations import model_modes as migration
+
+    async def check(pool):
+        for worker in (None, model_modes.CLAUDE["explorer"]):
+            await agent_setting_layers.put_layer("role", "worker", None, {"profile_id": worker})
+            await pool.execute("DROP TABLE model_mode_state, model_mode_assignments, model_modes")
+            await pool.execute("DELETE FROM schema_migrations WHERE name='model_modes'")
+            before = await list_uses()
+            async with pool.acquire() as conn, conn.transaction():
+                assert await migration.apply(conn, sql="", state=None)
+            assert await list_uses() == before
+            assert await pool.fetchval("SELECT count(*) FROM model_modes") == 0
+            assert await pool.fetchval("SELECT count(*) FROM model_mode_state") == 0
+    run_db(check, monkeypatch)
+
+
+def test_a_deleted_profile_leaves_the_custom_mode_with_its_saved_name(monkeypatch):
+    from looper.agents.profile_registry import delete_profile
+
+    async def check(pool):
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "SELECT 'agent-mode-fixture', 'Fixture Profile', runtime_id, model_id "
+            "FROM agent_profiles WHERE id = $1", model_modes.CLAUDE["worker"])
+        assignments = {**model_modes.CLAUDE, "worker": "agent-mode-fixture", "reviewer": "agent-mode-fixture"}
+        mode = await model_modes.create_mode("Fixture mode", assignments)
+        assert mode["usable"]
+        await delete_profile("agent-mode-fixture")
+        detail = await model_modes.get_mode(mode["key"])
+        worker = next(item for item in detail["items"] if item["use_id"] == "worker")
+        assert worker["profile_name"] == "Fixture Profile" and worker["reasons"] == ["profile_missing"]
+        with pytest.raises(OpError, match="mode unusable"):
+            await model_modes.switch_mode(mode["key"], acknowledge=True)
+    run_db(check, monkeypatch)
+
+
+def test_confirmed_subscriptions_and_saved_overrides_are_reported_together(monkeypatch):
+    from looper.db import agent_setting_layers, tasks
+    from tests.subscription_support import source
+
+    async def check(pool):
+        await pool.execute("INSERT INTO projects(id,name) VALUES ('project-mode','Mode fixture')")
+        await source(pool, "mode-source")
+        await pool.execute(
+            "INSERT INTO schedules(id,project_id,name,cron,timezone,requirement,kind) "
+            "VALUES ('mode-schedule','project-mode','Mode fixture','0 9 * * *','UTC','Extract','subscription')")
+        await pool.execute(
+            "INSERT INTO subscriptions(schedule_id,source_id,chat_kinds,sender_kinds,max_age_minutes,"
+            "max_events,text_max_chars,output_kind,target_confirmed_at,target_confirmed_version) "
+            "VALUES ('mode-schedule','mode-source','{p2p}','{user}',180,500,200,'push',now(),'fixture')")
+        await tasks.create_task(task_id="mode-task", project_id="project-mode", requirement="Example",
+                                work_dir="/workspace", status="stopped", pool=pool)
+        profile = model_modes.CLAUDE["explorer"]
+        await pool.execute("INSERT INTO task_profile_overrides(task_id,role,profile_id) "
+                           "VALUES ('mode-task','worker',$1)", profile)
+        await agent_setting_layers.put_layer("role_project", "worker", "project-mode", {"profile_id": profile})
+        values = {key: profile if key.startswith("processor.") else val for key, val in model_modes.CLAUDE.items()}
+        saved = await model_modes.create_mode("Mode with overrides", values)
+        assert saved["usable"]
+        result = await model_modes.switch_mode(saved["key"])
+        assert result["status"] == "needs_acknowledgement"
+        assert result["affected_subscriptions"] == 1
+        assert result["unchanged_overrides"]["project"] == result["unchanged_overrides"]["task"] == 1
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='processor'") is None
+        await model_modes.switch_mode(saved["key"], acknowledge=True)
+        assert await pool.fetchval("SELECT profile_id FROM task_profile_overrides WHERE task_id='mode-task'") == profile
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role_project' AND role='worker'") == profile
+    run_db(check, monkeypatch)
+
+
+def test_switch_rechecks_profiles_after_the_first_preflight(monkeypatch):
+    from looper.agents.profile_registry import delete_profile
+
+    async def check(pool):
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "SELECT 'agent-disappears', 'Transient Profile', runtime_id, model_id "
+            "FROM agent_profiles WHERE id = $1", model_modes.CLAUDE["worker"])
+        values = {**model_modes.CLAUDE, "worker": "agent-disappears", "reviewer": "agent-disappears"}
+        mode = await model_modes.create_mode("Transient mode", values)
+        real = model_modes.snapshot
+
+        async def delete_after_lock_snapshot(**kwargs):
+            state = await real(**kwargs)
+            if not await kwargs["pool"].fetchval("SHOW transaction_read_only") == "on":
+                if "agent-disappears" in state.names:
+                    await delete_profile("agent-disappears")
+            return state
+
+        monkeypatch.setattr(model_modes, "snapshot", delete_after_lock_snapshot)
+        before = await pool.fetch("SELECT * FROM agent_setting_layers")
+        with pytest.raises(OpError) as error:
+            await model_modes.switch_mode(mode["key"], acknowledge=True)
+        assert error.value.details["reason"] == "mode_unusable"
+        assert {"use_id": "worker", "reasons": ["profile_missing"]} in error.value.details["items"]
+        assert await pool.fetch("SELECT * FROM agent_setting_layers") == before
+    run_db(check, monkeypatch)

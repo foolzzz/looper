@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import asyncpg
 from types import MappingProxyType
+from typing import Any
 
 from ..db.connection import get_pool
 from ..db import agent_setting_layers, llm_records, profile_registry as db
@@ -83,25 +84,26 @@ class Snapshot:
         self.profiles = {row["id"]: _parse_profile(row) for row in rows}
         self.present = present
         self.overrides = overrides
-        self.active = None
+        self.active: str | None = None
         resolved_by_role = {use.role: agent_settings.resolve(use.role, layers) for use in SETTABLE.values()}
-        self.current = {
-            key: (None if use.no_default and resolved.profile_source is agent_settings.Layer.BUILTIN
-                  else resolved.profile.id)
-            for key, use in SETTABLE.items() for resolved in (resolved_by_role[use.role],)
-        }
+        self.current: dict[str, str | None] = {}
+        for key, use in SETTABLE.items():
+            resolved = resolved_by_role[use.role]
+            self.current[key] = (None if use.no_default and resolved.profile_source is agent_settings.Layer.BUILTIN
+                                 else resolved.profile.id)
         ids_by_name: dict[str, list[str]] = {}
         for profile_id, name in self.names.items():
             ids_by_name.setdefault(name, []).append(profile_id)
         self.deepseek_ids = ids_by_name
+        deepseek = {}
+        for key, name in DEEPSEEK.items():
+            ids = ids_by_name.get(name, [])
+            deepseek[key] = Assignment(ids[0] if len(ids) == 1 else None, name)
         self.modes = {
             "claude": Mode("claude", "claude", {
                 key: Assignment(value, self.names.get(value, "")) for key, value in CLAUDE.items()
             }),
-            "deepseek": Mode("deepseek", "deepseek", {
-                key: Assignment(ids[0] if len(ids) == 1 else None, name)
-                for key, name in DEEPSEEK.items() for ids in (ids_by_name.get(name, []),)
-            }),
+            "deepseek": Mode("deepseek", "deepseek", deepseek),
         }
 
     def mode(self, key: str) -> Mode:
@@ -169,6 +171,11 @@ class Snapshot:
                         await agent_settings.check_task_manager_choice(profile.id, operator=True, pool=pool)
                     except agent_settings.SettingsError as exc:
                         reasons.append(exc.details["reason"])
+                if isinstance(profile, ResolvedAgentProfile):
+                    try:
+                        profile.resolved_model.check_runtime(profile.runtime, profile.effort)
+                    except RegistryError:
+                        reasons.append("binding_invalid")
                 if mode.key == "deepseek":
                     if isinstance(profile, ResolvedAgentProfile):
                         reasons.extend(_deepseek_reasons(profile, assignment.profile_name))
@@ -205,21 +212,23 @@ async def snapshot(*, pool=None) -> Snapshot:
 
 
 async def list_modes() -> dict:
-    state = await snapshot()
-    return {
-        "modes": [await state.view(mode) for mode in state.modes.values()],
-        "current_key": state.current_key(),
-        "matching_keys": state.matching(),
-        "assignments": state.current,
-    }
+    async with get_pool().acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        state = await snapshot(pool=conn)
+        return {
+            "modes": [await state.view(mode, pool=conn) for mode in state.modes.values()],
+            "current_key": state.current_key(),
+            "matching_keys": state.matching(),
+            "assignments": state.current,
+        }
 
 
 async def get_mode(key: str) -> dict:
-    state = await snapshot()
-    return await state.view(state.mode(key))
+    async with get_pool().acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        state = await snapshot(pool=conn)
+        return await state.view(state.mode(key), pool=conn)
 
 
-def _invalid(reason, items=None):
+def _invalid(reason: str, items: list[dict[str, Any]] | None = None) -> OpError:
     return OpError(ErrorCode.INVALID, reason.replace("_", " "),
                    details={"reason": reason, **({"items": items} if items is not None else {})})
 
@@ -279,7 +288,7 @@ async def _store(conn, mode: Mode, *, existing=False) -> None:
         raise _invalid("name_conflict") from None
 
 
-async def _create(conn, state, name, values, source):
+async def _create(conn, state: Snapshot, name: str, values: dict, source: Mode) -> dict:
     mode = Mode(f"mode-{uuid4()}", _custom_name(name), _assignments(state, values, source))
     view = await state.view(mode, pool=conn)
     await _store(conn, mode)
@@ -331,7 +340,7 @@ def _require_usable(view: dict) -> None:
         ])
 
 
-async def _set_active(conn, key: str) -> None:
+async def _set_active(conn, key: str | None) -> None:
     await conn.execute(
         "INSERT INTO model_mode_state (singleton, active_key) VALUES (true, $1) "
         "ON CONFLICT (singleton) DO UPDATE SET active_key = EXCLUDED.active_key", key)
@@ -372,11 +381,17 @@ def _needs_acknowledgement(impact: dict) -> bool:
 
 
 async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
-    before = await snapshot()
-    _require_usable(await before.view(before.mode(key)))
+    _require_usable(await get_mode(key))
     async with selection_lock() as conn:
         state = await snapshot(pool=conn)
         mode = state.mode(key)
+        # Deleting a profile takes a row lock independently of the registry selection lock.
+        ids = {item.profile_id for item in mode.assignments.values() if item.profile_id is not None}
+        locked = await conn.fetch(
+            "SELECT id FROM agent_profiles WHERE id = ANY($1::text[]) ORDER BY id FOR KEY SHARE", sorted(ids))
+        if {row["id"] for row in locked} != ids:
+            state = await snapshot(pool=conn)
+            mode = state.mode(key)
         view = await state.view(mode, pool=conn)
         _require_usable(view)
         impact = await _impact(conn, state, mode, view)

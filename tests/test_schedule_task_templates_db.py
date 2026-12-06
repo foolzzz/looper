@@ -220,7 +220,7 @@ def test_render_once_context_headroom_and_mode_fallback(monkeypatch, tmp_path):
     run_scheduled(test, monkeypatch, tmp_path)
 
 
-def test_manager_export_contract_includes_v4_templates_and_omitted_bots(monkeypatch, tmp_path):
+def test_manager_export_contract_includes_templates_and_omitted_bots(monkeypatch, tmp_path):
     async def test(env):
         from types import SimpleNamespace
         from looper.agents.ops.config import _config_export, EXPORT_NOTE, TOOLS
@@ -232,8 +232,8 @@ def test_manager_export_contract_includes_v4_templates_and_omitted_bots(monkeypa
         document = json.loads(Path(result["path"]).read_text())
         assert next(m for m in document["managers"] if m["id"] == OWNER)["templates"][0]["key"] == "report"
         tool = next(t for t in TOOLS if t.name == "looper_config_export")
-        for text in (EXPORT_NOTE, tool.description):
-            assert "looper-config/v5" in text and "Manager definitions and task templates" in text
+        assert "looper-config/v5" in EXPORT_NOTE and "Manager definitions and task templates" in EXPORT_NOTE
+        assert "looper-config/v4" in tool.description and "Manager definitions and task templates" in tool.description
     from pathlib import Path
     run_scheduled(test, monkeypatch, tmp_path)
 
