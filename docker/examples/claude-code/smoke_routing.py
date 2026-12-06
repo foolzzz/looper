@@ -36,8 +36,9 @@ async def main():
         }))["provider"]
         registered = (await post("ops/models/create", {
             "provider": provider["provider_id"], "protocol": "anthropic-messages",
-            "name": "synthetic-docker", "efforts": [], "context_window": 200_000,
-            "input_usd_per_mtok": 0, "output_usd_per_mtok": 0,
+            "name": "synthetic-docker[1m]", "efforts": [], "context_window": 1_000_000,
+            "input_usd_per_mtok": 2, "output_usd_per_mtok": 4,
+            "cache_read_usd_per_mtok": 0.5, "cache_write_usd_per_mtok": 3,
         }))["model"]
         profile = (await post("profiles/create", {
             "name": "Synthetic Docker Manager", "runtime_id": runtime["runtime_id"],
@@ -55,7 +56,7 @@ async def main():
                 messages = (await post("operator_chat/messages", {"session_id": session_id}))["messages"]
                 result = next((m for m in messages if m.get("message_id") == session_id + ":reply"), None)
                 if result is not None:
-                    assert reply in result["content"]
+                    assert reply in result["content"], result["content"]
                     break
                 await asyncio.sleep(0.25)
         captured, = model.requests
