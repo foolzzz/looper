@@ -6,10 +6,13 @@ apply the plan for an enforced, non-exempt request.
 
 from __future__ import annotations
 
+import errno
+import inspect
 import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -152,6 +155,7 @@ class ConfinementRequest:
     shell_sandbox: bool = False
     docker_host: str | None = None
     runtime_homes: tuple[Path, ...] = ()
+    library_read_dirs: tuple[Path, ...] = ()
     extra_read_files: tuple[Path, ...] = ()
     extra_denials: tuple[Path, ...] = ()
     auth_read_files: tuple[Path, ...] = ()
@@ -338,10 +342,11 @@ def parse_database_endpoints(dsn: str) -> tuple[tuple[int, ...], tuple[str, ...]
         ports: list[int | None] = [item for _host, item in parsed]
         host_values = params.get("host") or []
         port_values = params.get("port") or []
+        # libpq stores the authority host and port as separate keywords, then
+        # applies each query key on its own. A host query must not drop the
+        # authority port, and a port query must not drop the authority hosts.
         if host_values:
             hosts = [urllib.parse.unquote(piece).strip() for piece in _split_hosts(host_values[-1])]
-            if not port_values:
-                ports = [None] * len(hosts)
         if port_values:
             ports = _port_list(port_values[-1])
         return _classify(_finalize_endpoints(hosts, ports))
@@ -511,6 +516,191 @@ def _expand(paths: Iterable[str], cache: dict[str, tuple[str, ...]]) -> tuple[st
     return tuple(dict.fromkeys(spelled))
 
 
+# Directories under the runtime root that one run may use. Anything else inside
+# that tree stays denied, including an ancestor allow and a file allow.
+_PER_RUN_WORK_PREFIXES = (
+    "worktrees/",
+    "task-worktrees/",
+    ".local/consults/",
+    ".local/explorers/",
+    ".local/verification/",
+)
+_PER_RUN_HOME_RUNTIMES = frozenset({"codex", "grok", "coco", "cursor", "cursor-agent", "agy", "omp", "pi"})
+
+
+def _has_dotdot(path: str) -> bool:
+    return ".." in Path(path).parts
+
+
+def _runtime_rel(path: str, runtime: str) -> str | None:
+    """Relative path inside the runtime root, ``""`` at the root, or None when outside."""
+    try:
+        real_runtime = os.path.realpath(runtime)
+        real_path = os.path.realpath(path)
+    except OSError:
+        return ""
+    if real_path == real_runtime:
+        return ""
+    if _within(real_runtime, real_path):
+        return os.path.relpath(real_path, real_runtime)
+    return None
+
+
+def _is_per_run_work_dir(rel: str) -> bool:
+    return any(rel.startswith(prefix) for prefix in _PER_RUN_WORK_PREFIXES)
+
+
+def _is_per_run_file(rel: str, directory: str) -> bool:
+    parent, name = os.path.split(rel)
+    return bool(name) and name not in (".", "..") and parent == directory
+
+
+def _directory_target(path: str) -> bool | None:
+    """Whether the resolved path is a directory.
+
+    False when it is not a directory, including when the target is not there.
+    None when the target cannot be classified: permission, a symlink loop, or
+    another stat error. Callers refuse None instead of treating it as a file.
+    """
+    try:
+        resolved = os.path.realpath(path, strict=True)
+    except FileNotFoundError:
+        return False
+    except NotADirectoryError:
+        return False
+    except OSError:
+        return None
+    try:
+        info = os.stat(resolved)
+    except FileNotFoundError:
+        return False
+    except NotADirectoryError:
+        return False
+    except OSError:
+        return None
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _is_per_run_home(rel: str) -> bool:
+    parts = [part for part in rel.split("/") if part not in ("", ".", "..")]
+    if len(parts) >= 4 and parts[0] == ".local":
+        if parts[1] in ("omp", "pi") and parts[2] == "homes":
+            return True
+        if parts[1:3] == ["pi", "sessions"]:
+            return True
+    if (len(parts) >= 4 and parts[0] == ".local" and parts[1] in _PER_RUN_HOME_RUNTIMES
+            and parts[2] == "runs"):
+        return True
+    if (len(parts) >= 5 and parts[0] == ".local" and parts[1] in _PER_RUN_HOME_RUNTIMES
+            and parts[2] == "run-sessions"):
+        return True
+    if (len(parts) >= 3 and parts[0] == ".local" and parts[1] in _PER_RUN_HOME_RUNTIMES
+            and parts[2] == "shell-home"):
+        return True
+    if (len(parts) >= 5 and parts[0] == "runners" and parts[1].startswith("dsh-")
+            and len(parts[1]) > 4 and parts[2] == "sessions" and parts[-1] == "home"):
+        return True
+    # This session only: dsh-sdk/sessions/<id>, not the sessions parent or another tree.
+    return len(parts) >= 3 and parts[0] == "dsh-sdk" and parts[1] == "sessions"
+
+
+def _symlink_inside_escapes(path: str, runtime: str, also_allowed: Sequence[str] = ()) -> bool:
+    """True when a symlink inside ``path`` resolves into the runtime root outside ``path``."""
+    try:
+        real_dir = os.path.realpath(path)
+        real_runtime = os.path.realpath(runtime)
+    except OSError:
+        return True
+    if not os.path.isdir(real_dir):
+        return False
+    try:
+        walked = os.walk(real_dir, followlinks=False)
+    except OSError:
+        return True
+    for dirpath, dirnames, filenames in walked:
+        for name in (*dirnames, *filenames):
+            item = os.path.join(dirpath, name)
+            if not os.path.islink(item):
+                continue
+            try:
+                target = os.path.realpath(item)
+            except OSError:
+                return True
+            inside_runtime = target == real_runtime or _within(real_runtime, target)
+            inside_grant = target == real_dir or _within(real_dir, target)
+            if inside_runtime and not inside_grant and not any(
+                    target == other or _within(other, target) for other in also_allowed):
+                return True
+    return False
+
+
+def _named_grant_problem(path: str, runtime: str, kind: str) -> str | None:
+    """None when ``path`` is a per-run grant that can be rendered. Otherwise a refusal detail.
+
+    The path is resolved before rendering. ``..`` and a symlink that leaves the grant
+    for another part of the runtime root are refused. A named single-file field
+    (prompt, Claude settings, mcp) refuses a directory, including one reached by a symlink.
+    The same field refuses a target whose type cannot be classified. A target that
+    is not there stays a shape check, not a classification failure.
+    """
+    if kind in ("prompt", "claude_settings", "mcp", "launch_file"):
+        directory = _directory_target(path)
+        if directory is None:
+            return "a single-file grant cannot be classified"
+        if directory:
+            return "a single-file grant is a directory"
+    if _has_dotdot(path):
+        return "a per-run path contains .."
+    rel = _runtime_rel(path, runtime)
+    if rel is None:
+        try:
+            real_path = os.path.realpath(path)
+            real_runtime = os.path.realpath(runtime)
+        except OSError:
+            return "a per-run path cannot be resolved"
+        if real_path == real_runtime or _within(real_path, real_runtime) or _within(real_runtime, real_path):
+            return "a per-run path resolves into the runtime root"
+        return None
+    if kind == "work":
+        accepted = _is_per_run_work_dir(rel)
+    elif kind == "prompt":
+        accepted = _is_per_run_file(rel, ".local/prompts")
+    elif kind == "claude_settings":
+        accepted = _is_per_run_file(rel, ".local/prompts/claude-settings")
+    elif kind == "mcp":
+        accepted = _is_per_run_file(rel, ".local/mcp")
+    elif kind == "runtime_home":
+        accepted = _is_per_run_home(rel)
+    elif kind == "launch_file":
+        accepted = (rel == ".local/cursor-agent/ttadk-bin/agent"
+                    or any(_is_per_run_file(rel, directory) for directory in (
+                        ".local/outbound-hook", ".local/codex/instructions", ".local/coco/instructions",
+                    )))
+    elif kind == "library":
+        parts = rel.split("/")
+        accepted = (len(parts) >= 3 and parts[:2] == [".local", "library"]
+                    and len(parts[2]) == 64 and all(char in "0123456789abcdef" for char in parts[2]))
+    else:
+        accepted = False
+    if not accepted:
+        return "an allow is inside the runtime root and is not a per-run path"
+    if kind in ("work", "runtime_home") and _symlink_inside_escapes(path, runtime):
+        return "a symlink inside the per-run directory points into the runtime root"
+    return None
+
+
+def _ordinary_read_hits_runtime(path: str, runtime: str, cache: dict[str, tuple[str, ...]]) -> bool:
+    """True when a read allow is the runtime root, an ancestor of it, or anything inside it."""
+    if _same_path(path, runtime, cache) or _contains(path, runtime, cache) or _contains(runtime, path, cache):
+        return True
+    try:
+        real_path = os.path.realpath(path)
+        real_runtime = os.path.realpath(runtime)
+    except OSError:
+        return True
+    return real_path == real_runtime or _within(real_path, real_runtime) or _within(real_runtime, real_path)
+
+
 def _rules(request: ConfinementRequest) -> _Rules:
     cache: dict[str, tuple[str, ...]] = {}
     runtime = _real(request.runtime_root)
@@ -561,7 +751,8 @@ def _rules(request: ConfinementRequest) -> _Rules:
     exceptions = (*auth_dirs, *auth_files)
     runtime_homes = tuple(_seed(path) for path in (request.runtime_home, *request.runtime_homes)
                           if path is not None)
-    read_dirs = [_seed(path) for path in request.read_dirs]
+    read_dirs = [_seed(path) for path in (*request.read_dirs, *request.library_read_dirs)]
+    library_dirs = tuple(_real(path) for path in request.library_read_dirs)
     literal_reads = [_seed(path) for path in
                      (request.prompt_file, request.claude_settings_file, request.mcp_config, *request.extra_read_files)
                      if path is not None]
@@ -570,6 +761,35 @@ def _rules(request: ConfinementRequest) -> _Rules:
     def overlap(extra: Sequence[str] = ()) -> str | None:
         if WORK_DIR_OVERLAP_POLICY is not WorkDirOverlapPolicy.REFUSE:
             return None
+        # Ordinary read allows are checked against the whole runtime-root deny tree,
+        # not only the listed credential entries. Named per-run paths are the exception.
+        grant = _named_grant_problem(os.fspath(request.work_dir), runtime, "work")
+        if grant:
+            return grant
+        for path in request.read_dirs:
+            if _ordinary_read_hits_runtime(os.fspath(path), runtime, cache):
+                return "an allow reopens the runtime root"
+        for path, kind in (
+            (request.prompt_file, "prompt"),
+            (request.claude_settings_file, "claude_settings"),
+            (request.mcp_config, "mcp"),
+            *((path, "runtime_home") for path in (request.runtime_home, *request.runtime_homes)),
+            *((path, "launch_file") for path in request.extra_read_files),
+            *((path, "library") for path in request.library_read_dirs),
+        ):
+            if path is None:
+                continue
+            grant = _named_grant_problem(os.fspath(path), runtime, kind)
+            if grant:
+                return grant
+        for directory in library_dirs:
+            if _symlink_inside_escapes(directory, runtime, library_dirs):
+                return "a library symlink points into protected runtime state"
+        # Built-in auth directories, login files (the request's and the built-in ones)
+        # and the Keychain exception are ordinary grants. Check each resolved path.
+        for path in exceptions:
+            if _ordinary_read_hits_runtime(path, runtime, cache):
+                return "an allow reopens the runtime root"
         if (_same_path(work, home, cache) or _same_path(work, runtime, cache) or _contains(work, runtime, cache)
                 or _contains(work, ops, cache) or _contains(ops, work, cache)):
             return "the working directory overlaps the home directory, the runtime root, or operator state"
@@ -832,23 +1052,57 @@ def readable(path):
         return True
     except OSError:
         return False
-procargs_denied = sys.platform != "darwin"
+procargs_status = "skipped"
 if sys.platform == "darwin":
-    import ctypes, errno
-    libc = ctypes.CDLL(None, use_errno=True)
-    # Query the size only. The child must not be able to inspect the host parent's argv.
-    mib = (ctypes.c_int * 3)(1, 49, os.getppid())
-    size = ctypes.c_size_t()
-    rc = libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0)
-    procargs_denied = rc == -1 and ctypes.get_errno() in (errno.EPERM, errno.EACCES)
+    try:
+        rc, err = read_kern_procargs2(os.getppid())
+        procargs_status = procargs_observation(rc, err, False)
+    except Exception:
+        procargs_status = "failed"
 with open(report, "w") as result:
     json.dump({"allowed_read": readable(allowed), "denied_read": readable(denied),
-               "procargs_denied": procargs_denied}, result)
+               "procargs_denied": procargs_status == "denied", "procargs_status": procargs_status}, result)
 """
 
 
+def procargs_observation(rc: int | None, err: int | None, failed: bool) -> str:
+    """Classify one KERN_PROCARGS2 probe.
+
+    Only ``EPERM`` or ``EACCES`` is a denial. A successful read is open. Any other
+    errno, or an exception while probing, is a failed probe.
+    """
+    if failed or rc is None:
+        return "failed"
+    if rc == 0:
+        return "open"
+    if err in (errno.EPERM, errno.EACCES):
+        return "denied"
+    return "failed"
+
+
+def read_kern_procargs2(pid: int) -> tuple[int, int]:
+    """Query KERN_PROCARGS2 for ``pid``. Returns ``(rc, errno)`` and discards the bytes.
+
+    The buffer is 1 MiB so a short buffer is not reported as a denial. The generated
+    probe and the unsandboxed control call this same function.
+    """
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, int(pid))
+    size = ctypes.c_size_t(1 << 20)
+    buf = ctypes.create_string_buffer(1 << 20)
+    rc = int(libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0))
+    if rc == 0:
+        return 0, 0
+    return rc, int(ctypes.get_errno())
+
+
 def _probe_command(plan: ConfinementPlan, allowed: str, denied: str, report: str) -> list[str]:
-    payload = [sys.executable, "-I", "-S", "-c", _GENERATED_POLICY_PROBE, allowed, denied, report]
+    # Share the control's query and classifier without importing application dependencies in the child.
+    script = "\n".join(("import errno", inspect.getsource(read_kern_procargs2),
+                        inspect.getsource(procargs_observation), _GENERATED_POLICY_PROBE))
+    payload = [sys.executable, "-I", "-S", "-c", script, allowed, denied, report]
     if plan.mechanism == "macos-seatbelt":
         return [plan.launcher or SANDBOX_EXEC, "-p", plan.profile, *payload]
     if plan.mechanism == "linux-bwrap-fs":
@@ -865,7 +1119,7 @@ def _probe_passed(mechanism: str, observed: object) -> bool:
         return False
     if mechanism != "macos-seatbelt":
         return True
-    return observed.get("procargs_denied") is True
+    return observed.get("procargs_denied") is True and observed.get("procargs_status") == "denied"
 
 
 def prepare_launch(request: ConfinementRequest) -> ConfinementPlan:

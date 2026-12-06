@@ -1,4 +1,5 @@
 """Process confinement policy text. Live seatbelt execution runs only when the host allows it."""
+import errno
 import json
 import logging
 import os
@@ -272,28 +273,64 @@ def test_seatbelt_keeps_process_inspection_inside_the_boundary(tmp_path, role):
     assert "no-sandbox" not in profile
 
 
+def _other_task_file(runtime: Path) -> Path:
+    """A file inside the runtime root that no separate deny and no grant of this run names.
+
+    It is not under ``ops/`` and not a credential path. Only the whole-runtime-root read deny
+    covers it. Removing that deny makes the sandboxed read succeed.
+    """
+    path = runtime / "worktrees" / "other-task" / "notes.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("other-task\n", encoding="utf-8")
+    return path
+
+
+def _read_probe(tmp_path: Path) -> Path:
+    probe = tmp_path / "read-probe.py"
+    probe.write_text(
+        "import pathlib, sys\n"
+        "target, prompt = sys.argv[1:]\n"
+        "try:\n"
+        "    print('readable', pathlib.Path(target).read_text().strip())\n"
+        "except OSError as exc:\n"
+        "    print('errno', exc.errno)\n"
+        "print(pathlib.Path(prompt).read_text().strip())\n",
+        encoding="utf-8")
+    return probe
+
+
+def _probe_read(command: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, capture_output=True, timeout=20, check=False, text=True)
+
+
+@pytest.mark.darwin_kernel
 def test_live_seatbelt_can_read_the_prompt_and_not_the_runtime_root(tmp_path):
-    """Profile assertions above do not need this. Skip the launch when the kernel refuses sandbox_apply."""
+    """The whole runtime root is unreadable, including a file no other rule names.
+
+    An unsandboxed run reads that file. The generated profile returns a permission error
+    and still reads the named prompt. Skip the launch when the kernel refuses sandbox_apply.
+    """
     if not _sandbox_applies():
         pytest.skip("sandbox-exec cannot apply a profile in this process")
     request = _request(tmp_path)
+    ordinary = _other_task_file(request.runtime_root)
+    runtime_real = os.path.realpath(request.runtime_root)
+    ordinary_real = os.path.realpath(ordinary)
+    assert ordinary_real.startswith(runtime_real + os.sep)
+    assert not ordinary_real.startswith(os.path.realpath(request.runtime_root / "ops") + os.sep)
+    assert ordinary.read_text(encoding="utf-8") == "other-task\n"
     plan = pc.plan_for(request)
     assert plan.applied and plan.profile
-    probe = tmp_path / "probe.py"
-    probe.write_text(
-        "import pathlib, sys\n"
-        "runtime, prompt = sys.argv[1:]\n"
-        "try:\n"
-        "    pathlib.Path(runtime, 'ops', 'operator-token').read_text()\n"
-        "    denied = 'readable'\n"
-        "except OSError:\n"
-        "    denied = 'hidden'\n"
-        "print(denied, pathlib.Path(prompt).read_text().strip())\n",
-        encoding="utf-8")
-    wrapped = pc.wrap([sys.executable, str(probe), str(request.runtime_root), str(request.prompt_file)], plan)
-    done = subprocess.run(wrapped, capture_output=True, timeout=20, check=False, text=True)
+    probe = _read_probe(tmp_path)
+    command = [sys.executable, str(probe), str(ordinary), str(request.prompt_file)]
+    plain = _probe_read(command)
+    assert plain.returncode == 0, plain.stderr
+    assert plain.stdout.splitlines() == ["readable other-task", "do the task"]
+    done = _probe_read(pc.wrap(command, plan))
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "hidden do the task"
+    lines = done.stdout.splitlines()
+    assert lines[0] in {f"errno {errno.EPERM}", f"errno {errno.EACCES}"}, done.stdout
+    assert lines[1] == "do the task"
 
 
 def test_operations_are_operator_only_and_absent_from_manager_tools():
@@ -381,7 +418,8 @@ def test_an_invalid_stored_mode_stays_off_without_a_probe(monkeypatch):
 
 
 def _passing_probe_report(**overrides):
-    report = {"allowed_read": True, "denied_read": False, "procargs_denied": True}
+    report = {"allowed_read": True, "denied_read": False, "procargs_denied": True,
+              "procargs_status": "denied"}
     report.update(overrides)
     return report
 
@@ -435,10 +473,10 @@ def test_linux_wrapper_uses_the_verified_absolute_bwrap(tmp_path, monkeypatch):
     monkeypatch.setattr(pc.shutil, "which", lambda name: "/usr/local/bin/bwrap" if name == "bwrap" else None)
     original = pc.os.path.realpath
 
-    def realpath(path):
+    def realpath(path, *, strict=False):
         if str(path).endswith("bwrap"):
             return "/opt/bwrap/bin/bwrap"
-        return original(path)
+        return original(path, strict=strict)
 
     monkeypatch.setattr(pc.os.path, "realpath", realpath)
     monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
@@ -449,6 +487,7 @@ def test_linux_wrapper_uses_the_verified_absolute_bwrap(tmp_path, monkeypatch):
     assert wrapped[1:4] == ["--dev-bind", "/", "/"]
 
 
+@pytest.mark.darwin_kernel
 def test_generated_policy_positive_and_negative_controls(tmp_path):
     """The generated Seatbelt profile can read the task file and cannot read the runtime root."""
     if sys.platform != "darwin":
@@ -460,14 +499,31 @@ def test_generated_policy_positive_and_negative_controls(tmp_path):
 
 
 def test_generated_bwrap_policy_positive_and_negative_controls(tmp_path):
-    """The generated bubblewrap plan hides the runtime root and still reads the task file."""
+    """Bubblewrap hides a runtime-root file that no other rule names, and still reads the prompt.
+
+    The unsandboxed control reads that file. Under the generated plan the same read fails
+    (the tree is hidden) while the named prompt stays readable.
+    """
     if shutil.which("bwrap") is None:
         pytest.skip("bubblewrap is not installed")
-    monkey_platform = sys.platform
-    if not monkey_platform.startswith("linux"):
+    if not sys.platform.startswith("linux"):
         pytest.skip("bubblewrap policy controls run on Linux")
-    plan = pc.prepare_launch(_request(tmp_path))
+    request = _request(tmp_path)
+    ordinary = _other_task_file(request.runtime_root)
+    assert ordinary.read_text(encoding="utf-8") == "other-task\n"
+    plan = pc.prepare_launch(request)
     assert plan.applied and plan.launcher and os.path.isabs(plan.launcher)
+    probe = _read_probe(tmp_path)
+    command = [sys.executable, str(probe), str(ordinary), str(request.prompt_file)]
+    plain = _probe_read(command)
+    assert plain.returncode == 0, plain.stderr
+    assert plain.stdout.splitlines() == ["readable other-task", "do the task"]
+    done = _probe_read(pc.wrap(command, plan))
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    assert lines[0] in {f"errno {errno.ENOENT}", f"errno {errno.EPERM}", f"errno {errno.EACCES}"}, done.stdout
+    assert lines[0] != "readable other-task"
+    assert lines[1] == "do the task"
 
 
 def test_an_ancestor_or_file_allow_cannot_reopen_a_denied_path(tmp_path):
@@ -489,16 +545,45 @@ def test_an_ancestor_or_file_allow_cannot_reopen_a_denied_path(tmp_path):
     assert kept.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED
 
 
-@pytest.mark.parametrize("allow_field", ["runtime_homes", "extra_read_files"])
-def test_worker_allow_inputs_cannot_reopen_extra_denials(tmp_path, allow_field):
-    home, runtime, *_ = _tree(tmp_path)
-    blocked = (runtime if allow_field == "runtime_homes" else home) / "protected"
-    blocked.mkdir()
-    path = blocked / "input"
-    path.write_text("synthetic")
-    allowance = blocked if allow_field == "runtime_homes" else path
-    plan = pc.plan_for(_request(tmp_path, extra_denials=(blocked,), **{allow_field: (allowance,)}))
+@pytest.mark.parametrize("field,relative,directory", [
+    ("runtime_homes", ".local/cursor-agent/runs/current", True),
+    ("library_read_dirs", ".local/library/" + "a" * 64, True),
+    ("extra_read_files", ".local/outbound-hook/current.json", False),
+])
+def test_worker_allow_inputs_cannot_reopen_extra_denials(tmp_path, field, relative, directory):
+    _, runtime, *_ = _tree(tmp_path)
+    allowance = runtime / relative
+    if directory:
+        allowance.mkdir(parents=True)
+    else:
+        allowance.parent.mkdir(parents=True)
+        allowance.write_text("synthetic")
+    request = _request(tmp_path, **{field: (allowance,)})
+    assert pc._rules(request).reason is pc.ConfinementReason.OK
+    plan = pc.plan_for(_request(tmp_path, extra_denials=(allowance,), **{field: (allowance,)}))
     assert plan.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+@pytest.mark.parametrize("field", ["runtime_homes", "library_read_dirs", "extra_read_files", "auth_read_files"])
+def test_worker_grants_cannot_reopen_other_runtime_state(tmp_path, field):
+    _, runtime, *_ = _tree(tmp_path)
+    state = runtime / "backups" / "other.json"
+    state.parent.mkdir()
+    state.write_text("{}")
+    plan = pc.plan_for(_request(tmp_path, **{field: (state,)}))
+    assert plan.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+def test_library_links_must_stay_in_the_selected_library_dirs(tmp_path):
+    _, runtime, *_ = _tree(tmp_path)
+    library = runtime / ".local" / "library"
+    plugin, skill = library / ("a" * 64), library / ("b" * 64)
+    plugin.mkdir(parents=True)
+    skill.mkdir()
+    (plugin / "skill").symlink_to(skill, target_is_directory=True)
+    assert pc._rules(_request(tmp_path, library_read_dirs=(plugin, skill))).reason is pc.ConfinementReason.OK
+    assert pc._rules(_request(tmp_path, library_read_dirs=(plugin,))).reason is (
+        pc.ConfinementReason.PATH_OVERLAP_REFUSED)
 
 
 def test_worker_auth_allow_remains_a_file_exception(tmp_path):
@@ -608,10 +693,16 @@ def test_the_capability_probe_masks_a_directory(monkeypatch):
     ("host=db.example,,/tmp port=5491,5492,5493", (5491, 5492, 5493), ("/tmp/.s.PGSQL.5493",)),
     ("postgresql:///app?host=/tmp&port=5494", (5494,), ("/tmp/.s.PGSQL.5494",)),
     ("postgresql://[::1]:5495,db.example:5496/app", (5495, 5496), (5495,)),
+    # libpq stores host and port separately, then applies each query key on its own.
+    ("postgresql://app@db.example:59991/app?host=/tmp/sock", (59991,), ("/tmp/sock/.s.PGSQL.59991",)),
+    ("postgresql://app@db.example/app?port=6000", (6000,), ()),
+    ("postgresql://app@db.example:59991/app?host=10.9.8.7", (59991,), ()),
 ])
 def test_database_endpoints_follow_client_list_semantics(dsn, ports, socket_marks):
     found_ports, sockets = pc.parse_database_endpoints(dsn)
     assert found_ports == ports
+    if not socket_marks:
+        assert sockets == ()
     for mark in socket_marks:
         if isinstance(mark, int):
             assert any(path.endswith(f"/.s.PGSQL.{mark}") for path in sockets), sockets
@@ -625,10 +716,273 @@ def test_a_readable_procargs_probe_is_refused(tmp_path, monkeypatch):
     """The generated profile is refused if the child can inspect its parent's argv."""
     monkeypatch.setattr(pc.sys, "platform", "darwin")
     monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
-    _capture_probe(monkeypatch, _passing_probe_report(procargs_denied=False))
+    _capture_probe(monkeypatch, _passing_probe_report(procargs_denied=False, procargs_status="open"))
     with pytest.raises(pc.ConfinementError) as raised:
         pc.prepare_launch(_request(tmp_path))
     assert raised.value.reason is pc.ConfinementReason.PREFLIGHT_FAILED
+
+
+def test_ordinary_read_allows_stop_at_the_runtime_tree(tmp_path):
+    """Read allows stop at the runtime root. Only a named per-run path may sit inside it."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    secret = runtime / "backups" / "dump.pg"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("dump\n", encoding="utf-8")
+    for allow in (runtime, runtime.parent, secret):
+        refused = pc.plan_for(_request(tmp_path, read_dirs=(allow,)))
+        assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, allow
+    per_run = runtime / "worktrees" / "proj"
+    per_run.mkdir(parents=True)
+    allowed = pc.plan_for(_request(
+        tmp_path, work_dir=per_run, home=home, runtime_root=runtime))
+    assert allowed.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    dotted = per_run / ".." / "other"
+    dotted.mkdir()
+    crossed = pc.plan_for(_request(
+        tmp_path, work_dir=per_run / ".." / "other", home=home, runtime_root=runtime))
+    assert crossed.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    escape = per_run / "escape"
+    escape.symlink_to(secret.parent)
+    leaked = pc.plan_for(_request(
+        tmp_path, work_dir=per_run, home=home, runtime_root=runtime))
+    assert leaked.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+@pytest.mark.parametrize("relative,kind,allowed", [
+    ("worktrees/proj", "work_dir", True),
+    ("worktrees", "work_dir", False),
+    ("task-worktrees/job", "work_dir", True),
+    (".local/consults/job", "work_dir", True),
+    (".local/explorers/job", "work_dir", True),
+    (".local/verification/job", "work_dir", True),
+    (".local/prompts/hash.md", "prompt_file", True),
+    (".local/prompts", "prompt_file", False),
+    # The Claude settings directory matches the prompt file's parent and basename, but it is a directory.
+    (".local/prompts/claude-settings", "prompt_file", False),
+    (".local/prompts/claude-settings/hash.json", "claude_settings_file", True),
+    (".local/prompts/claude-settings", "claude_settings_file", False),
+    (".local/mcp/hash.json", "mcp_config", True),
+    (".local/mcp", "mcp_config", False),
+    (".local/codex/runs/hash", "runtime_home", True),
+    (".local/codex/runs", "runtime_home", False),
+    (".local/grok/run-sessions/task/run", "runtime_home", True),
+    (".local/grok/run-sessions/task", "runtime_home", False),
+    (".local/coco/shell-home", "runtime_home", True),
+    (".local/cursor/shell-home", "runtime_home", True),
+    (".local/codex", "runtime_home", False),
+    ("runners/dsh-1/sessions/key/home", "runtime_home", True),
+    ("runners/dsh-1/sessions/key", "runtime_home", False),
+    ("runners/state", "runtime_home", False),
+    ("dsh-sdk/sessions/abc", "runtime_home", True),
+    ("dsh-sdk/sessions/abc/home", "runtime_home", True),
+    ("dsh-sdk/sessions", "runtime_home", False),
+    ("dsh-sdk", "runtime_home", False),
+    (".local/dsh-sdk/sessions/abc", "runtime_home", False),
+])
+def test_per_run_grants_match_the_named_shapes(tmp_path, relative, kind, allowed):
+    """A per-run grant is one named shape. The parent of those shapes stays inside the deny tree."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    path = runtime.joinpath(*relative.split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix:
+        path.write_text("x\n", encoding="utf-8")
+    else:
+        path.mkdir(parents=True, exist_ok=True)
+    plan = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, **{kind: path}))
+    if allowed:
+        assert plan.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
+    else:
+        assert plan.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
+
+
+@pytest.mark.parametrize("auth,relative,directory", [
+    ("claude-subscription", ".claude", True),
+    ("claude-api-key", ".claude.json", False),
+    ("claude-subscription", "Library/Keychains", True),
+    ("agy-login", ".gemini/antigravity", True),
+], ids=["auth-dir", "login-file", "keychain", "agy-dir"])
+def test_builtin_read_exceptions_stop_at_the_runtime_tree(tmp_path, auth, relative, directory):
+    """A built-in auth directory, login file, or Keychain exception that resolves inside the runtime root is refused."""
+    home, runtime, work, ops, _token, prompt = _tree(tmp_path)
+    if directory:
+        target = runtime / "other-run" / "grant"
+        target.mkdir(parents=True)
+        (target / "state").write_text("secret\n", encoding="utf-8")
+    else:
+        target = runtime / "other-run" / "login.json"
+        target.parent.mkdir(parents=True)
+        target.write_text("{}\n", encoding="utf-8")
+    link = home.joinpath(*relative.split("/"))
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target, target_is_directory=directory)
+    refused = pc.plan_for(_request(
+        tmp_path, home=home, runtime_root=runtime, work_dir=work, ops_path=ops, prompt_file=prompt, auth=auth))
+    assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
+    with pytest.raises(pc.ConfinementError):
+        pc.seatbelt_profile(_request(
+            tmp_path, home=home, runtime_root=runtime, work_dir=work, ops_path=ops, prompt_file=prompt, auth=auth))
+
+
+def test_a_builtin_auth_directory_outside_the_runtime_root_stays_allowed(tmp_path):
+    """The same built-in directory is still granted when its resolved path stays outside the runtime root."""
+    home, runtime, work, ops, _token, prompt = _tree(tmp_path)
+    claude = home / ".claude"
+    claude.mkdir()
+    (claude / "settings.json").write_text("{}\n", encoding="utf-8")
+    request = _request(
+        tmp_path, home=home, runtime_root=runtime, work_dir=work, ops_path=ops, prompt_file=prompt,
+        auth="claude-subscription")
+    profile = pc.seatbelt_profile(request)
+    resolved = os.path.realpath(claude)
+    assert not resolved.startswith(os.path.realpath(runtime) + os.sep)
+    assert f"(allow file-read* (subpath {json.dumps(resolved)}))" in profile
+
+
+@pytest.mark.parametrize("relative,field", [
+    (".local/prompts/hash.md", "prompt_file"),
+    (".local/prompts/claude-settings/hash.json", "claude_settings_file"),
+    (".local/mcp/hash.json", "mcp_config"),
+])
+def test_a_directory_is_not_a_single_file_grant(tmp_path, relative, field):
+    """A named single-file field refuses a directory, including one whose name looks like a file."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    path = runtime.joinpath(*relative.split("/"))
+    path.mkdir(parents=True)
+    (path / "child").write_text("x\n", encoding="utf-8")
+    refused = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+    assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, relative
+    with pytest.raises(pc.ConfinementError):
+        pc.seatbelt_profile(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+
+
+def test_a_symlink_to_a_directory_is_not_a_single_file_grant(tmp_path):
+    """The file check follows the resolved path, so a symlink to a directory is refused."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    directory = runtime / ".local" / "prompts" / "claude-settings"
+    directory.mkdir(parents=True)
+    link = runtime / ".local" / "prompts" / "hash.md"
+    link.symlink_to(directory, target_is_directory=True)
+    refused = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, prompt_file=link))
+    assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+_NAMED_FILE_GRANTS = (
+    (".local/prompts/hash.md", "prompt_file"),
+    (".local/prompts/claude-settings/hash.json", "claude_settings_file"),
+    (".local/mcp/hash.json", "mcp_config"),
+)
+
+
+@pytest.mark.parametrize("relative,field", _NAMED_FILE_GRANTS)
+def test_an_unclassifiable_single_file_grant_is_refused(tmp_path, relative, field):
+    """A named file whose type cannot be read is refused.
+
+    The parent directory is mode 000, so classifying the existing target raises
+    PermissionError. This uses a real unreadable parent, not a monkeypatch.
+    """
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    path = runtime.joinpath(*relative.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text("x\n", encoding="utf-8")
+    path.parent.chmod(0)
+    try:
+        refused = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+        assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED, refused.detail
+        assert refused.detail == "a single-file grant cannot be classified"
+        with pytest.raises(pc.ConfinementError) as profile_error:
+            pc.seatbelt_profile(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+        with pytest.raises(pc.ConfinementError) as launch_error:
+            pc.prepare_launch(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+    finally:
+        path.parent.chmod(0o755)
+    assert profile_error.value.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    assert str(profile_error.value) == "a single-file grant cannot be classified"
+    assert launch_error.value.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    assert str(launch_error.value) == "a single-file grant cannot be classified"
+
+
+@pytest.mark.parametrize("relative,field", _NAMED_FILE_GRANTS)
+def test_a_missing_single_file_grant_is_not_a_classification_failure(tmp_path, relative, field):
+    """A named file that is not there yet is not a classification failure."""
+    home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    path = runtime.joinpath(*relative.split("/"))
+    path.parent.mkdir(parents=True)
+    assert not path.exists()
+    plan = pc.plan_for(_request(tmp_path, home=home, runtime_root=runtime, **{field: path}))
+    assert plan.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED, plan.detail
+    assert plan.detail != "a single-file grant cannot be classified"
+    assert plan.detail != "a single-file grant is a directory"
+
+
+@pytest.mark.parametrize("field", [
+    "read_dirs", "work_dir", "prompt_file", "claude_settings_file", "mcp_config", "runtime_home",
+    "login_file",
+])
+def test_a_file_inside_the_runtime_root_is_refused_on_every_read_allow(tmp_path, field):
+    """Every read-allow field refuses a file inside the runtime root that is not a per-run grant."""
+    _home, runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    secret = runtime / "backups" / "dump.pg"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("dump\n", encoding="utf-8")
+    value = (secret,) if field == "read_dirs" else secret
+    refused = pc.plan_for(_request(tmp_path, **{field: value}))
+    assert refused.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+def test_procargs_probe_accepts_only_a_permission_denial(tmp_path, monkeypatch):
+    """EPERM or EACCES is a denial. Another errno or an exception fails the probe."""
+    monkeypatch.setattr(pc.sys, "platform", "darwin")
+    monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
+
+    def launch(status):
+        _capture_probe(monkeypatch, _passing_probe_report(procargs_status=status))
+        return pc.prepare_launch(_request(tmp_path))
+
+    assert launch("denied").applied
+    for status in ("open", "failed"):
+        with pytest.raises(pc.ConfinementError) as raised:
+            launch(status)
+        assert raised.value.reason is pc.ConfinementReason.PREFLIGHT_FAILED
+    assert pc.procargs_observation(1, errno.EPERM, False) == "denied"
+    assert pc.procargs_observation(1, errno.EACCES, False) == "denied"
+    assert pc.procargs_observation(1, errno.ESRCH, False) == "failed"
+    assert pc.procargs_observation(1, errno.EINVAL, False) == "failed"
+    assert pc.procargs_observation(0, 0, False) == "open"
+    assert pc.procargs_observation(None, None, True) == "failed"
+    assert "procargs_observation(" in pc._GENERATED_POLICY_PROBE
+    assert "read_kern_procargs2(" in pc._GENERATED_POLICY_PROBE
+    assert "procargs_denied = True" not in pc._GENERATED_POLICY_PROBE
+    assert "procargs_denied = rc != 0" not in pc._GENERATED_POLICY_PROBE
+
+
+@pytest.mark.darwin_kernel
+def test_confined_profile_denies_procargs(tmp_path):
+    """The same query succeeds on the host and is denied inside the generated profile."""
+    if sys.platform != "darwin":
+        pytest.skip("process-identity Seatbelt evidence runs on macOS only")
+    if not _sandbox_applies():
+        pytest.skip("sandbox-exec cannot apply a profile in this process; nested Seatbelt is refused")
+    # The same KERN_PROCARGS2 query, outside confinement, must succeed for this process.
+    # The confined child asks about its parent, which is this process.
+    rc, err = pc.read_kern_procargs2(os.getpid())
+    assert (rc, err) == (0, 0), (rc, err)
+    plan = pc.prepare_launch(_request(tmp_path))
+    assert plan.applied
+    script = tmp_path / "procargs.py"
+    script.write_text(
+        "import os\n"
+        "from looper.agents.process_confinement import procargs_observation, read_kern_procargs2\n"
+        "parent = os.getppid()\n"
+        "rc, err = read_kern_procargs2(parent)\n"
+        "status = procargs_observation(rc, err, False)\n"
+        "print('procargs', status)\n"
+        "print('errno', err)\n",
+        encoding="utf-8")
+    done = subprocess.run(pc.wrap([sys.executable, str(script)], plan), capture_output=True, timeout=20,
+                          check=False, text=True)
+    assert done.returncode == 0, done.stderr
+    assert "procargs denied" in done.stdout
+    assert f"errno {errno.EPERM}" in done.stdout or f"errno {errno.EACCES}" in done.stdout
 
 
 def test_enforced_unavailable_host_is_on_the_startup_snapshot(monkeypatch):

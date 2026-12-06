@@ -254,6 +254,7 @@ def test_worker_cursor_retry_stops_when_confinement_is_refused(tmp_path, monkeyp
 
 
 @pytest.mark.installed
+@pytest.mark.darwin_kernel
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt required")
 def test_worker_cursor_retry_passes_live_confinement_preflight(tmp_path, monkeypatch, agent_db):
     from looper.agents import process_confinement, worker_confinement

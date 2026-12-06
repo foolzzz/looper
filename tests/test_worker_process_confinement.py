@@ -156,10 +156,11 @@ def test_confined_launch_refuses_a_private_runtime_path_as_input(monkeypatch, tm
 
 
 @pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
-def test_default_off_preserves_runtime_argv_and_environment(monkeypatch, tmp_path, kept):
+@pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER])
+def test_default_off_preserves_runtime_argv_and_environment(monkeypatch, tmp_path, kept, role):
     from looper.agents.runtimes.channel import RunStartError
 
-    launch = builtin_launch(role=AgentType.WORKER)
+    launch = builtin_launch(role=role)
     command = ["synthetic-runtime", "--existing-argument"]
     environment = launch.environment()
     spawn = AsyncMock(side_effect=OSError("synthetic spawn stopped"))
@@ -409,6 +410,7 @@ def test_process_confinement_exemption_is_recorded(monkeypatch, tmp_path):
 
 
 @pytest.mark.installed
+@pytest.mark.darwin_kernel
 @pytest.mark.parametrize("kept", [False, True], ids=["direct", "keeper"])
 def test_worker_and_kept_run_cannot_read_protected_fixture(monkeypatch, kept):
     """Run an inert CLI under the exact launcher argv the spawn path receives."""

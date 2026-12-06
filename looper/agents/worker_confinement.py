@@ -7,16 +7,20 @@ import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from ..db import projects, system_settings
 from ..db.connection import PoolNotInitializedError
 from ..ops_config import DOTENV
 from . import process_confinement as engine, vault
-from .agent_settings import Launch
+from .library import ItemKind, item_directory
 from .process_confinement import ConfinementError, ConfinementMode, ConfinementReason
 from .runtimes import AuthKind, Launcher
 from .runtimes.codex import CodexRuntime
+
+if TYPE_CHECKING:
+    from .agent_settings import Launch
 
 
 @dataclass(frozen=True)
@@ -154,6 +158,11 @@ def _request(command: list[str], *, host: Host, root: Path, cwd: str | Path, lau
            for path in (work, *readable)):
         raise ConfinementError(ConfinementReason.PATH_OVERLAP_REFUSED,
                                "A workspace or read directory overlaps protected runtime state.")
+    library_root = root / ".local" / "library"
+    library_dirs = tuple(dict.fromkeys((
+        *(path for path in readable if path.is_relative_to(library_root)),
+        *(item_directory(root, item) for item in launch.library.items if item.kind is ItemKind.SKILL),
+    )))
     homes = _runtime_paths(command, launch, root, session_dir)
     auth, login_file = _auth(launch)
     mcp_config = Path(launch.library.mcp_config) if launch.library.mcp_config else None
@@ -193,7 +202,10 @@ def _request(command: list[str], *, host: Host, root: Path, cwd: str | Path, lau
         database_url=host.database_url, ops_path=host.ops_path, dotenv_path=DOTENV,
         prompt_file=prompt_file, claude_settings_file=settings_file,
         mcp_config=mcp_config,
-        read_dirs=readable, runtime_homes=homes,
+        read_dirs=tuple(path for path in readable if not path.is_relative_to(work)
+                        and not path.is_relative_to(library_root)),
+        library_read_dirs=library_dirs,
+        runtime_homes=homes,
         login_file=login_file, extra_read_files=tuple(read_files), extra_denials=_client_denials(env, home, auth),
         auth_read_files=auth_files, docker_host=_assignments(command).get("DOCKER_HOST", env.get("DOCKER_HOST")),
         vault_token_file=Path(vault_denials.token_file) if vault_denials.token_file else None,
