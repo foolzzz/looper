@@ -6843,11 +6843,16 @@ class PlannerAgent:
         if adjudicated_accept:
             findings = ", ".join(f"{member} finding {index}" for member, index in required_downgrades(plan, step))
             lines += ["", f"For adjudicated accept, downgrading these findings suffices: {findings}."]
-        if context.escalate:
+        if context.escalate and context.escalation_workflow:
             lines += ["", "Escalation required: retries are exhausted and this result cannot be accepted. "
                       "Replan and open a user gate in this reply; a direct fail is refused. "
                       "Every other new step must depend on that gate. You word the gate question; it stays bound "
                       "to the failing step and its typed error."]
+        elif context.escalate:
+            # Without the workflow flag this sentence stays as it was: the advisor-off decision digest covers it.
+            lines += ["", "Escalation required: retries are exhausted and this result cannot be accepted. "
+                      "Only replan or fail is allowed. A replan must add a new user gate in this reply; "
+                      "every other new step must depend on it."]
         if self._is_verification(step) and self._verification_exhausted(plan):
             lines += ["", "The verification failure limit is exhausted: no retry after a failed verification. "
                       "Any new verification step must depend on a new user gate added in the same reply."]
