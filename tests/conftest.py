@@ -883,21 +883,26 @@ class _PlanStore:
         return [dict(m) for m in self.gate_messages if m["step_id"] == step_id]
 
     async def record_gate_failure(
-        self, step_id: str, task_id: str, *, failures: int, failed_through: int, failed_at: Any,
-        message: Any, **_: object,
+        self, step_id: str, task_id: str, *, failed_through: int, failed_at: Any,
+        build_message: Any, **_: object,
     ) -> dict[str, Any] | None:
         stored = self.gates.get(task_id, {}).get(step_id)
-        if stored is not None and stored["state"] not in ("passed", "cancelled", "skipped"):
-            if stored["state"] == "open":
-                stored["state"] = "discussing"
-            stored["failures"] = failures
-            stored["failed_through"] = max(int(stored.get("failed_through") or 0), int(failed_through))
-            stored["failed_at"] = failed_at
+        if stored is None or stored["state"] not in ("open", "discussing"):
+            return None
+        if stored["state"] == "open":
+            stored["state"] = "discussing"
+        prev_through = int(stored.get("failed_through") or 0)
+        stored["failures"] = int(stored.get("failures") or 0) + 1 if int(failed_through) <= prev_through else 1
+        stored["failed_through"] = max(prev_through, int(failed_through))
+        prev_at = stored.get("failed_at")
+        stored["failed_at"] = failed_at if prev_at is None else max(prev_at, failed_at)
+        updated = self._gate_row(task_id, stored)
+        message = build_message(updated)
         self.gate_messages.append({
             "id": next(self._ids), "task_id": task_id, "author": None, "via": "",
             "agenda_item": None, "option": None, "created_at": None, **dict(message),
         })
-        return self._gate_row(task_id, stored) if stored is not None else None
+        return updated
 
     async def waits_for_planner(self, task_id: str, **_: object) -> list[dict[str, Any]]:
         """Ready, timed-out and cancel-requested waits, as ``db.waits.for_planner`` lists them, in plan order."""

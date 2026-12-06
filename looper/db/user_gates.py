@@ -17,7 +17,7 @@ types and states are ``agents.user_gates``'s.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -303,31 +303,37 @@ async def record_failure(
     step_id: str,
     task_id: str,
     *,
-    failures: int,
     failed_through: int,
     failed_at: datetime,
-    message: Mapping[str, Any],
+    build_message: Callable[[dict[str, Any]], Mapping[str, Any]],
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any] | None:
-    """Record a failed [GATE] turn's failure counters and notice without overwriting agenda, cursor, turns or step."""
+    """Atomically advance a waiting gate's failure counters and insert its error notice.
+
+    Computes ``failures``, ``failed_through`` and ``failed_at`` inside one row-locking UPDATE
+    statement guarded by the gate still being open/discussing, then builds and inserts the
+    error notice from the returned state in the same transaction. Returns None without inserting
+    any notice if the gate row does not exist or is already closed.
+    """
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             f"UPDATE task_user_gates "
             f"SET state = CASE WHEN state = 'open' THEN 'discussing' ELSE state END, "
-            f"    failures = $2, "
-            f"    failed_through = GREATEST(failed_through, $3), "
-            f"    failed_at = $4, "
+            f"    failures = CASE WHEN $2 <= failed_through THEN failures + 1 ELSE 1 END, "
+            f"    failed_through = GREATEST(failed_through, $2), "
+            f"    failed_at = GREATEST(COALESCE(failed_at, $3), $3), "
             f"    updated_at = now() "
-            f"WHERE step_id = $1 AND state NOT IN {CLOSED!r} "
+            f"WHERE step_id = $1 AND state IN {WAITING!r} "
             f"RETURNING *",
-            step_id, failures, failed_through, failed_at,
+            step_id, failed_through, failed_at,
         )
+        if row is None:
+            return None
+        updated = _gate(row)
+        message = build_message(updated)
         await conn.execute(_ADD_MESSAGE.replace("RETURNING *", ""), *_message_args(task_id, message))
-        if row is not None:
-            return _gate(row)
-        existing = await conn.fetchrow("SELECT * FROM task_user_gates WHERE step_id = $1", step_id)
-        return _gate(existing) if existing is not None else None
+        return updated
 
 
 # --- Channels: what Looper posts of a gate's discussion, and the replies to it (agents/gate_courier, gate_routing) ---
