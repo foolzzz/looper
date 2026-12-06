@@ -20,7 +20,7 @@ How the agent system works today is described in
 
 ## [2.15.63] - 2026-12-05
 
-Frozen at `e3a59b63a54899bbed98a5bc640c53aedc9ce50c`: everything merged to main after the v2.15.62 release merge ([#2160](https://github.com/foolzzz/looper/pull/2160)): #2123, #2159, #2127, #2155, #2158, #2161, #2104, #2162, #2092, #2163, #2166, #2167, #2165, #2171. Three migrations (2340, 2380 and 2390, additive); no dependency change.
+Frozen at `3b43efa190e067ab04adc33e42ad33628c768240`: everything merged to main after the v2.15.62 release merge ([#2160](https://github.com/foolzzz/looper/pull/2160)): #2123, #2159, #2127, #2155, #2158, #2161, #2104, #2162, #2092, #2163, #2166, #2167, #2165, #2171, #2193. Three migrations (2340, 2380 and 2390, additive); no dependency change.
 
 ### Changed
 
@@ -38,6 +38,7 @@ Frozen at `e3a59b63a54899bbed98a5bc640c53aedc9ce50c`: everything merged to main 
 
 - **An API client's task creation accepts `start: false`** ([#2161](https://github.com/foolzzz/looper/pull/2161)): the client write policy treated the explicit boolean `start: false` as an operator-only field and refused the call, although a client-created task never starts in the creation call, so it is the same as omitting the field. It is now normalized away as a no-op and the task is created ready; `start: true` and any non-boolean `start` value stay refused, and no other field is loosened. Operators are unaffected.
 - **A channel stop no longer leaves a sent outbound message undelivered** ([#2165](https://github.com/foolzzz/looper/pull/2165)): the Lark, Telegram and Web outbound loops mark a message delivered only after its send finishes, and the mark lands in memory with no await after the send returned (its journal write is queued and awaited by the bus shutdown), so a stop cannot fall between the send and the mark and a restart never replays (and re-sends) an answer that already went out. Previously the mark ran after the subscription's `yield` and could be cancelled together with the loop. A stop that lands while Telegram, or Lark without the outbound gateway, is finishing an answer it already sent can still send that answer once more after the restart; see the release notes.
+- Hold channel writes during startup until both stop-signal handlers are installed. Journal replay can then send messages without the startup window where an early stop could cause a duplicate on restart. ([#2193](https://github.com/foolzzz/looper/pull/2193)) Lark, Telegram, web and the outbox wait until the service has installed its stop handlers, so a stop during start-up sends nothing before that point and no message is sent twice after the restart. If start-up does not reach that point within 60 s the sends go out anyway, and this is shown as a WARNING log line, a start-up self-check line and the `outbound_startup_gate` field of system health and status. The first sends after a start wait a little longer (median 42.626 ms, was 2.075 ms, +40.551 ms).
 
 ### Internal
 
