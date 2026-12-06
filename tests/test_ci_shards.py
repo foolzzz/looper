@@ -774,8 +774,10 @@ def test_workflow_web_filter_scans_past_backend_changes(tmp_path, path, expected
 def test_canary_reuses_release_wheel_smoke_without_extras() -> None:
     job = _workflow()["jobs"]["wheel-smoke"]
     release = yaml.load((ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
-    release_steps = release["jobs"]["release"]["steps"]
-    assert job["services"]["postgres"] == release["jobs"]["release"]["services"]["postgres"]
+    # The wheel build and the image gate are separate jobs. The installed-wheel
+    # smoke still lives on prepare, and the canary copies those steps.
+    release_steps = release["jobs"]["prepare"]["steps"]
+    assert job["services"]["postgres"] == release["jobs"]["prepare"]["services"]["postgres"]
     for name in ("Build the dashboard", "Check that the installed wheel runs looper serve"):
         step = next(step for step in job["steps"] if step.get("name") == name)
         assert step == next(step for step in release_steps if step.get("name") == name)
