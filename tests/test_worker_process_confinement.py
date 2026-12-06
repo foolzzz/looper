@@ -351,7 +351,7 @@ def test_required_confinement_invariants_refuse_before_spawn(monkeypatch, tmp_pa
         provider = LegacyProviderSpec("prov-codex", "Codex login", AuthKind.OAUTH,
                                       frozenset({ApiProtocol.OPENAI_RESPONSES}), "codex")
         profile = resolved_profile("codex-login", "Codex login", runtime, provider, "synthetic-model")
-        launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, access=Access.CONSULT)
+        launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, use_id="reviewer", access=Access.CONSULT)
     else:
         shell = SimpleNamespace() if case == "inner_seatbelt" else None
         launch = builtin_launch(role=AgentType.WORKER, shell_sandbox=shell)

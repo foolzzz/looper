@@ -589,7 +589,7 @@ def _acp_launch(command, configured):
     runtime = ADAPTERS["acp"]
     profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
                                runtime.capabilities), provider, "review-model")
-    return Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot)
+    return Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, use_id="reviewer", acp_reviewer=snapshot)
 
 
 @pytest.mark.installed
