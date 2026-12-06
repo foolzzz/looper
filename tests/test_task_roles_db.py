@@ -401,6 +401,8 @@ def test_strict_mode_refuses_planner_profile_writes(monkeypatch, tool, arguments
         await model_modes.update_mode("claude", strict=True)
         answer = await planner(tool, {**arguments, "profile_id": model_modes.CLAUDE["explorer"]})
         assert _error(answer) == "forbidden"
+        assert answer["error"]["reason"] == "outside_model_mode"
+        assert answer["error"]["allowed_profile_ids"] == [model_modes.CLAUDE["worker"]]
         assert model_modes.CLAUDE["worker"] in answer["error"]["message"]
         assert await pool.fetchval("SELECT count(*) FROM llm_records") == 0
         assert await pool.fetchval("SELECT count(*) FROM task_planner_profiles") == 0

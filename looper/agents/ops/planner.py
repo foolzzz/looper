@@ -369,7 +369,13 @@ class PlannerOps:
         except OpError as exc:
             if tool.risk is not Risk.READ:
                 await _activity(task_id, f"Planner's {name} refused ({exc.code.value}): {exc}")
-            return _error(exc.code, str(exc))
+            from ..mode_selection import OutsideModelMode
+
+            answer = _error(exc.code, str(exc))
+            if isinstance(exc, OutsideModelMode):
+                answer["error"].update(reason=exc.details["reason"],
+                                       allowed_profile_ids=exc.details["allowed_profile_ids"])
+            return answer
         except Exception as exc:
             logger.exception("task %s: the Planner's call of %s failed", task_id, name)
             return _error(ErrorCode.UNAVAILABLE, f"Looper could not do it now ({type(exc).__name__}: {exc}); try "
@@ -850,7 +856,7 @@ async def _role_set(call: PlannerCall) -> dict[str, Any]:
             dropped = (f" The template's profile {template['profile_name']} is not on the project's list any more: the "
                        "role runs what the built-in role would.")
     profile_id = profile["id"] if profile is not None else None
-    if profile_id is not None and wanted_profile is not None:
+    if profile_id is not None:
         from ..mode_selection import ChoiceSource, check_choice
 
         await check_choice(kind.agent.value, profile_id, ChoiceSource.ROLE, task_id=call.task_id)

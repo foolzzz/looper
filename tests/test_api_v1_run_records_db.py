@@ -255,7 +255,7 @@ def test_mode_selection_round_trips_across_run_read_endpoints(tmp_path, monkeypa
 
     async def check(pool):
         project = await projects.create_project(name="Outside mode", pool=pool)
-        await pool.execute("INSERT INTO tasks(id, project_id, requirement, status) VALUES('task-mode', $1, 'Test', 'ready')",
+        await pool.execute("INSERT INTO tasks(id, project_id, requirement, status) VALUES('task-mode', $1, 'Test', 'running')",
                            project["id"])
         await model_modes.switch_mode("claude", acknowledge=True)
         await model_modes.update_mode("claude", strict=True)

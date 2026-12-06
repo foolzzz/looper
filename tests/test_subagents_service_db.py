@@ -365,7 +365,8 @@ def test_strict_active_mode_refuses_explicit_explorer_before_reservation(tmp_pat
 
     async def check(pool):
         service, parent = await setup(pool, tmp_path, monkeypatch)
-        await pool.execute("UPDATE llm_records SET run_kind=$1 WHERE id=$2", role, parent.parent.record_id)
+        await pool.execute("UPDATE llm_records SET run_kind=$1, agent_id=$2 WHERE id=$3",
+                           role, f"{role}-parent", parent.parent.record_id)
         parent = replace(parent, role=role)
         await model_modes.switch_mode("claude", acknowledge=True)
         await model_modes.update_mode("claude", strict=True)

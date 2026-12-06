@@ -8,7 +8,10 @@ from collections.abc import Collection, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..agents.mode_selection import ModeSelection
 
 import asyncpg
 
@@ -175,7 +178,7 @@ async def start_record(
     metadata: dict[str, Any] | None = None,
     run_kind: str | None = None,
     parent_record_id: int | None = None,
-    mode_selection: dict[str, Any] | None = None,
+    mode_selection: ModeSelection | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> int:
     """Open a ``running`` record for one Claude invocation; returns its id. Its kind is ``run_kind``, else what its
