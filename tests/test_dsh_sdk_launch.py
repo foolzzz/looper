@@ -8,8 +8,6 @@ exercised in test_dsh_sdk_launch_installed.py). Each test that guards a check na
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import hashlib
 import json
@@ -28,6 +26,7 @@ from looper.agents.runtimes import ApiProtocol, AuthKind, dsh_sdk_composition as
 from tests.runtime_model_helpers import resolved_profile
 from tests.test_dsh_plugins import FIXTURES, FakeEngine, Recorder, fresh_baseline, pnpm_on_path  # noqa: F401
 from tests.test_dsh_plugins import _unseal
+from tests.launch_test_support import launch_use_id
 
 PROVIDER = ProviderSpec("gateway", "Messages gateway", AuthKind.API_KEY, frozenset({ApiProtocol.ANTHROPIC_MESSAGES}),
                         base_url="https://gateway.example/anthropic/v1/", api_key="test-dsh-key")

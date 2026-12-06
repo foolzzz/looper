@@ -1,8 +1,6 @@
 """DSH's opt-in binds all roles to private, policy-checked runner sessions."""
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 from dataclasses import replace
 import hashlib
@@ -29,6 +27,7 @@ from looper.agents.runtimes.runner.protocol import ErrorCode, ProtocolError
 from looper.agents.runtimes.runner.session import Descriptor, RunnerSession
 from looper.agents.runtimes.runner.supervisor import RunnerUnavailable
 from tests.runtime_model_helpers import resolved_profile
+from tests.launch_test_support import launch_use_id
 
 KEY = "test-dsh-runner-key"
 MODEL = "deepseek-flash[1m]"

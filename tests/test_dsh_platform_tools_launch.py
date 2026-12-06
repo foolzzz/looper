@@ -6,8 +6,6 @@ runner's own enforcement of an empty built-in set is in tests/test_dsh_runner_pl
 """
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 from pathlib import Path
 
 import pytest
@@ -19,6 +17,7 @@ from looper.agents.runtimes import RuntimeUnsupported, dsh
 from looper.agents.runtimes.dsh_runner import READ_ONLY_TOOLS, RUN_TOOLS
 from looper.agents.runtimes.runner.session import Descriptor
 from tests.test_dsh_runner_opt_in import launch, runtime  # noqa: F401  (the fixture)
+from tests.launch_test_support import launch_use_id
 
 PROJECT_MARKER = "PROJECT-INSTRUCTION-MARKER-7c1e"
 

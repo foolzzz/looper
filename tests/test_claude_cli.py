@@ -8,8 +8,6 @@ Planner's read-only flags, the system prompt file flags, and the run record.
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import json
 from pathlib import Path
@@ -20,6 +18,7 @@ import pytest
 from fake_claude import fake_claude
 from looper.agents.agent_settings import Access, AgentType
 from looper.agents.claude_cli import isolation_args, iter_lines, system_prompt_args
+from tests.launch_test_support import launch_use_id
 
 
 def _priced_launch() -> Any:

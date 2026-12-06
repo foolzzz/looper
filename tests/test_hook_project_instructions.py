@@ -3,8 +3,6 @@ files in its system prompt itself; a run's record names exactly the files that r
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -17,6 +15,7 @@ from looper.agents.profile_registry import BUILTIN_PROVIDER, BUILTIN_RUNTIME
 from looper.agents.runtimes.claude_code import ClaudeCodeRuntime
 from looper.agents.runtimes.instructions import record
 from tests.runtime_model_helpers import resolved_profile
+from tests.launch_test_support import launch_use_id
 
 RUNTIME = ClaudeCodeRuntime()
 HOOK = outbound_hook.ToolHook("echo hi")

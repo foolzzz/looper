@@ -7,8 +7,6 @@ prompt; only a launch without tools replaces it.
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import json
 import os
 import stat
@@ -28,6 +26,7 @@ from looper.agents import runtimes
 from looper.agents.runtimes import Capability, adapter, can_replace_for, dsh
 from tests.test_dsh_no_tools import AUDIT, STEP, _result, _tool_less
 from tests.test_dsh_runtime import PROVIDER, _run_launch
+from tests.launch_test_support import launch_use_id
 
 DSH = adapter("dsh")
 # What a DSH profile served before its tool-less launch, and the roles opened with it, in two stages.

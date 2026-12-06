@@ -4,8 +4,6 @@
 before the explorer implementation (main 9e416f798214). A token, block, section or config entry added since is not
 compared. A changed, reordered or removed recorded item fails.
 """
-from tests.launch_test_support import launch_use_id
-
 from dataclasses import replace
 import ast
 import hashlib
@@ -21,6 +19,7 @@ from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
 from looper.agents.runtimes import ApiProtocol, AuthKind, adapter
 from tests.prompt_sections import assert_sections
 from tests.runtime_model_helpers import builtin_launch, resolved_profile
+from tests.launch_test_support import launch_use_id
 
 
 BASELINE_SHA = "9e416f798214f86ca22097021ee20aa9bd7951ff"
@@ -30,7 +29,7 @@ BASELINE_SHA = "9e416f798214f86ca22097021ee20aa9bd7951ff"
 def surfaces(kind, role):
     runtime = adapter(kind)
     if kind == 'claude-code':
-        launch = replace(builtin_launch(), role=AgentType(role))
+        launch = replace(builtin_launch(), role=AgentType(role), use_id=launch_use_id(AgentType(role)))
     else:
         login = kind in ('coco', 'grok')
         protocol = ApiProtocol.ANTHROPIC_MESSAGES if kind == 'dsh' else ApiProtocol.OPENAI_RESPONSES

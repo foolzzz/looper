@@ -381,7 +381,7 @@ def test_resident_turns_resume_in_a_private_home_and_count_only_their_own_tokens
 def test_planner_coco_launch_approves_its_mcp_server(tmp_path):
     library = AgentLibrary(mcp_config=str(write_config(tmp_path, [
         ("looper", {"type": "stdio", "command": "planner-mcp"})])))
-    launch = replace(_launch(library=library), role=AgentType.PLANNER)
+    launch = replace(_launch(library=library), role=AgentType.PLANNER, use_id="planner")
     command = COCO.resident_command("coco", cwd=tmp_path,
                                    prompt_file=SystemPrompt("Planner").write_file(tmp_path), launch=launch)
     home = Path(command[1].removeprefix("TRAE_HOME="))

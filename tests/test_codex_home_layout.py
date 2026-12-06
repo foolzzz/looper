@@ -191,7 +191,7 @@ def test_instruction_cleanup_reads_the_subclass_config_name(fake_runtime: CodexR
     from looper.agents.runtimes.codex import RUN_HOME_IDLE_SEC, _remove_idle_instructions
 
     launch = _launch()
-    launch = replace(launch, role=AgentType.WORKER,
+    launch = replace(launch, role=AgentType.WORKER, use_id="worker",
                      settings=replace(launch.settings, system_prompt_mode=SystemPromptMode.REPLACE))
     command = fake_runtime.run_command("fake", cwd=tmp_path, prompt_file=_prompt(tmp_path), launch=launch)
     home = Path(command[1].partition("=")[2])

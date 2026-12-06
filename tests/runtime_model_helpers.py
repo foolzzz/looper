@@ -1,7 +1,5 @@
 """Typed launch snapshots for runtime tests starting at the adapter binding boundary."""
 
-from tests.launch_test_support import launch_use_id
-
 from dataclasses import replace
 from typing import Any
 
@@ -11,6 +9,7 @@ from looper.agents.profile_registry import (
     ResolvedAgentProfile, ResolvedModel, RuntimeSpec, builtin_resolved_profile,
 )
 from looper.agents.runtimes import ApiProtocol, AuthKind, VendorType
+from tests.launch_test_support import launch_use_id
 
 
 def resolved_profile(id: str, name: str, runtime: RuntimeSpec, provider: LegacyProviderSpec,

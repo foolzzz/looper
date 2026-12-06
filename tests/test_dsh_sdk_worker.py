@@ -4,8 +4,6 @@ installed-process version of the end-to-end run is tests/test_dsh_sdk_worker_ins
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import json
 import os
@@ -33,6 +31,7 @@ from looper.agents.runtimes.dsh_sdk import process as sdk_process
 from looper.agents.runtimes.dsh_sdk import worker as sdk_worker
 from looper.agents.runtimes.dsh_sdk.runtime import real_role_allowed
 from tests.test_dsh_runtime import _run_launch
+from tests.launch_test_support import launch_use_id
 
 FAKE = Path(__file__).with_name("dsh_sdk_fake_server.py")
 TASK = "Write the answer to answer.txt"

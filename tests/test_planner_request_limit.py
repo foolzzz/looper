@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 from unittest.mock import AsyncMock
 
@@ -15,6 +13,7 @@ from looper.agents.run_usage import Usage
 from looper.agents.tiers import planner as module
 from looper.agents.tiers.planner import PlannerAgent, PlannerTurnError, REQUEST_LIMIT_CONTINUATIONS
 from looper.agents.tiers.planner_protocol import TurnKind
+from tests.launch_test_support import launch_use_id
 
 CAPPED = {"subtype": "error_max_turns", "is_error": True}
 

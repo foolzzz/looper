@@ -8,8 +8,6 @@ the provider endpoints are never contacted.
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import json
 import os
@@ -23,6 +21,7 @@ import pytest
 from fake_claude import fake_claude
 from tests.db_support import run_db
 from tests.test_profile_registry_db import _call, _launch, _ok
+from tests.launch_test_support import launch_use_id
 
 
 KEY = "sk-test-binding-0123456789"

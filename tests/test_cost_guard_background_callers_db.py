@@ -1,6 +1,4 @@
 """Background admission preserves each caller's failure contract and outbound audit boundary."""
-from tests.launch_test_support import launch_use_id
-
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -10,6 +8,7 @@ import pytest
 from looper.agents import cost_guard as cg, cost_guard_settings as settings
 from tests.db_support import DSN, run_db
 from tests.fake_claude import fake_claude
+from tests.launch_test_support import launch_use_id
 
 pytestmark = pytest.mark.skipif(not DSN, reason='LOOPER_TEST_DATABASE_URL is not set')
 FIXTURE = Path(__file__).parent / 'fixtures' / 'cost_guard_background_callers_off.json'

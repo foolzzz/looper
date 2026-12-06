@@ -6,8 +6,6 @@ Missing/mismatched installations are explicit gaps (skips), never substituted ve
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import json
 import os
 import shutil
@@ -31,6 +29,7 @@ from looper.agents.runtimes import dsh
 from tests.dsh_installed_stand_in import (
     FetchMessages, MessagesServer, NETWORK_GUARD, enabled_ids, mcp_command, read_records, tool,
 )
+from tests.launch_test_support import launch_use_id
 
 
 pytestmark = [pytest.mark.installed, pytest.mark.skipif(os.environ.get("LOOPER_TEST_INSTALLED_DSH") != "1",

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -18,6 +16,7 @@ from looper.agents.agent_settings import (
 )
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.system_prompt_mode import SystemPromptMode
+from tests.launch_test_support import launch_use_id
 
 APPEND, REPLACE = SystemPromptMode.APPEND, SystemPromptMode.REPLACE
 

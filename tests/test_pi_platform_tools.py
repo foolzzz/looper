@@ -7,8 +7,6 @@ implementations and vault reads run normally. All files/listeners are disposable
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import json
 import shutil
@@ -40,6 +38,7 @@ from looper.agents.runtimes import ApiProtocol, AuthKind, Capability, RuntimeUns
 from looper.agents.runtimes.pi import PROBE_HELP_TOKENS, PiRuntime
 from looper.agents.vault import VaultConfig
 from tests.role_support import ROLES_WITH_TOOLS
+from tests.launch_test_support import launch_use_id
 
 PI = PiRuntime()
 ROLES = ["manager", "planner", "worker", "reviewer"]

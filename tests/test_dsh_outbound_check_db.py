@@ -8,8 +8,6 @@ timeout, a crash, an empty or an unparseable result BLOCKS (fail-closed), and on
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import json
 import sys
 from dataclasses import replace
@@ -22,6 +20,7 @@ from tests.db_support import DSN, run_db
 from tests.test_dsh_no_tools import AUDIT, STEP, _installation
 from tests.test_dsh_runtime import PROVIDER, _run_launch
 from tests.test_outbound_db import ALLOW, BLOCK, _action, _row, _setup
+from tests.launch_test_support import launch_use_id
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 

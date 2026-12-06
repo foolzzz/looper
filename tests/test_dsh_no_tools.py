@@ -8,8 +8,6 @@ The advisor and its judge select this mode (tests/test_dsh_advisor_roles.py); th
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import dataclasses
 import hashlib
@@ -32,6 +30,7 @@ from tests.dsh_installed_stand_in import enabled_ids
 from looper.agents.profile_registry import RuntimeSpec
 from tests.runtime_model_helpers import resolved_profile
 from tests.test_dsh_runtime import PROVIDER, _node, _run_launch
+from tests.launch_test_support import launch_use_id
 
 LOOPER_TEXT = 'Looper literal {{unknown}} / {{ secrets }} 中文 ${value}'
 ROLES = [pytest.param(role, None if role is AgentType.PROCESSOR else Access.ADVISOR, id=role.value)

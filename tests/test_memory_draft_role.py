@@ -1,7 +1,5 @@
 """The private drafting role has its own profile and no executable tools or harness."""
 
-from tests.launch_test_support import launch_use_id
-
 from pathlib import Path
 from dataclasses import replace
 
@@ -12,6 +10,7 @@ from looper.agents.spawn import ChildRun, SpawnKind
 from looper.agents.system_prompt import SystemPrompt
 from looper.agents.system_prompt_mode import SystemPromptMode
 from looper.db.llm_records import RUN_KINDS
+from tests.launch_test_support import launch_use_id
 
 
 def test_drafting_role_has_an_isolated_builtin_profile_and_no_harness():

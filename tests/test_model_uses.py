@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 from dataclasses import replace
 
 import pytest
@@ -34,6 +32,7 @@ from looper.agents.profile_registry import (
 from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind, ResultShape
 from looper.agents.v1_domains import model_uses as model_uses_api
 from looper.loopercli import build_parser, generated_operations, render
+from tests.launch_test_support import launch_use_id
 
 # What an installation with no setting rows resolves to today. Pinned here so a default change fails this test.
 _OPUS = ("claude-code/opus", "claude-code", "opus", None)

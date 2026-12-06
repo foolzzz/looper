@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import ast
 import hashlib
@@ -22,6 +20,7 @@ import pytest
 from looper.agents.agent_settings import Access
 from looper.agents.consult import CONSULT_CONTRACT, ConsultService, consult_answers, consult_prompt
 from looper.agents.system_prompt import REVIEW_CONTRACT, WORK_CONTRACT
+from tests.launch_test_support import launch_use_id
 
 
 @pytest.fixture(autouse=True)

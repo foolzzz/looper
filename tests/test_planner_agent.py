@@ -7,8 +7,6 @@ pool on the bus that answers each dispatch with a scripted result.
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import hashlib
 import json
@@ -42,6 +40,7 @@ from looper.agents.message import (
 from looper.agents.tiers.planner import PlannerAgent
 from looper.agents.tiers.planner_protocol import DEFAULT_STEP_RETRIES, reply_contract
 from looper.agents.tiers.task import TaskRouter
+from tests.launch_test_support import launch_use_id
 
 WEB = channel_address("web")
 # The reply contract of a task whose project never set user_gates: gates on, by default.

@@ -57,7 +57,11 @@ def test_worker_off_launch_matches_main_bytes(tmp_path, monkeypatch, agent_db):
                       if isinstance(node, ast.ClassDef) and node.name == "WorkerPool")
     method = next(node for node in definition.body
                   if isinstance(node, ast.AsyncFunctionDef) and node.name == "_prepare")
-    namespace = dict(vars(worker))
+    def baseline_launch(*args, role, **kwargs):
+        # The pinned method predates the keyword-only use field.
+        return worker.Launch(*args, role=role, use_id=role.value, **kwargs)
+
+    namespace = dict(vars(worker), Launch=baseline_launch)
     exec(compile(ast.Module(body=[method], type_ignores=[]), "main-worker-prepare", "exec"), namespace)
     project = {"id": "project-subagents", "agent_room": "off", "subagents": "off"}
     pool = _configured_pool(tmp_path, monkeypatch, project)

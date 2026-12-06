@@ -1,7 +1,5 @@
 """Recording routes the API runtime and leaves URL-sensitive runtimes unchanged."""
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import json
 from dataclasses import asdict, replace
@@ -26,6 +24,7 @@ from looper.agents.runtimes.omp import OmpRuntime, models_yml
 from looper.agents.runtimes.pi import PiRuntime, models_json
 from looper.agents.runtimes.pi_runner import PiRunnerRuntime
 from tests.runtime_model_helpers import resolved_profile
+from tests.launch_test_support import launch_use_id
 
 UPSTREAM = "https://model.example.invalid/v1"
 ROUTE = LlmrecRoute("abcdefghijklmnopqrstuv", "http://127.0.0.1:12345/r/abcdefghijklmnopqrstuv", UPSTREAM)

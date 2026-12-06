@@ -1,8 +1,6 @@
 """Per-item output freezes from the fixed pre-retrospective revision."""
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import hashlib
 import json
@@ -12,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.db.activity import ActivityCategory
+from tests.launch_test_support import launch_use_id
 REVISION = "ad62143e7fc02afa840cd6771a730836d72fed89"
 FOUNDATION_REVISION = "5f03d2929d14d21c6cc69ec053e0230370829f44"
 FIXTURE = Path(__file__).parent / "fixtures" / "memory_retro_off.json"

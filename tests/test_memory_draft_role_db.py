@@ -1,7 +1,5 @@
 """The drafting run kind and role upgrade without rewriting old run rows."""
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 
 import pytest
@@ -11,6 +9,7 @@ from looper.agents.serve import seed_role_configs
 from looper.db import connection, llm_records, role_configs
 from looper.db.migrations import memory_draft_role
 from tests.db_support import DSN, fresh_schema
+from tests.launch_test_support import launch_use_id
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 

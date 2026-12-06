@@ -1,10 +1,9 @@
 """Capture individual public contracts on a pinned revision, without launching models."""
 
-from tests.launch_test_support import launch_use_id
-
 import hashlib
 import json
 from pathlib import Path
+from tests.launch_test_support import launch_use_id
 
 BASELINE = "39f329ac444f0f6d9783011b258626dc3679095d"
 

@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import json
 import os
@@ -35,6 +33,7 @@ from looper.agents.runtimes.agy import ARGV_TAIL, CREDENTIAL_VARS, ENABLE_VAR, A
 from looper.agents.runtimes import agy_channel
 from looper.agents.runtimes.agy_channel import FULL_KINDS, READ_ONLY_KINDS, AgyChannel
 from looper.agents.chat_scopes import LaunchMode
+from tests.launch_test_support import launch_use_id
 
 FAKE = Path(__file__).with_name("fake_agy_acp.py")
 AGY = AgyRuntime()

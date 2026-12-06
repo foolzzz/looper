@@ -7,8 +7,6 @@ on main 961070ce4). A runtime added to the matrix is not compared. A change to a
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import hashlib
 import json
 import re
@@ -25,6 +23,7 @@ from looper.agents.agent_settings import Access, AgentSettings, AgentType, Launc
 from looper.agents.profile_registry import LegacyProviderSpec as ProviderSpec, RuntimeSpec, builtin_resolved_profile
 from looper.agents.runtimes import ApiProtocol, AuthKind, RuntimeUnsupported, adapter
 from tests.runtime_model_helpers import resolved_profile
+from tests.launch_test_support import launch_use_id
 
 # Keep the historical snapshot's runtime set fixed; later adapters have their own launch tests.
 BASELINE_RUNTIMES = ("api", "claude-code", "coco", "codex", "cursor-agent", "dsh", "grok", "omp", "pi")
@@ -63,9 +62,9 @@ def _profile(runtime: str) -> Any:
 
 def _launches(runtime: str) -> dict[str, Launch]:
     base = Launch(AgentSettings(profile=_profile(runtime)), use_id="task_manager")
-    launches = {role.value: replace(base, role=role) for role in ROLES}
+    launches = {role.value: replace(base, role=role, use_id=launch_use_id(role)) for role in ROLES}
     launches["none"] = base
-    launches["consult"] = _consult(replace(base, role=AgentType.WORKER))
+    launches["consult"] = _consult(replace(base, role=AgentType.WORKER, use_id="worker"))
     return launches
 
 

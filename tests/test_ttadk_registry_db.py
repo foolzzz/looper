@@ -1,7 +1,5 @@
 """TTADK runtimes register independently and enforce provider pairing on writes."""
 
-from tests.launch_test_support import launch_use_id
-
 from pathlib import Path
 
 import pytest
@@ -11,6 +9,7 @@ from looper.agents import agent_settings, profile_registry as registry, runtimes
 from looper.db import agent_setting_layers, profile_registry as db
 from tests.db_support import DSN, run_db
 from tests.test_profile_registry_db import _version_codex
+from tests.launch_test_support import launch_use_id
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 

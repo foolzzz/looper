@@ -6,8 +6,6 @@ points at a server where it may create (and then drop) a database of its own.
 
 from __future__ import annotations
 
-from tests.launch_test_support import launch_use_id
-
 import asyncio
 import dataclasses
 import json
@@ -42,6 +40,7 @@ from looper.agents.tiers.planner_protocol import TurnKind, WaitPolicy, parse_pla
 from looper.agents.tiers.worker import WorkerConfig, WorkerPool, judge_result
 from looper.agents.waits import WaitLimits
 from tests.db_support import DSN
+from tests.launch_test_support import launch_use_id
 
 
 @pytest.fixture(autouse=True)
