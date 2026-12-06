@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from .... import child_env
 from ... import proc_tree
+from ..dsh_confinement import confined_argv, shell_wire
 from ..runner.protocol import ErrorCode, ProtocolError
 from .errors import LeaseLost, NodeLaunchRefused, ProcessFailed, SessionExists
 from .gateway import SdkGateway
@@ -485,6 +486,9 @@ class SessionManager:
                 if command is not None
                 else sdk_command(executable or self.executable, patch_path, profile)
             )
+            wire = shell_wire(
+                cwd=str(cwd), home=str(home), runtime_root=str(self.runtime_root), role=role)
+            argv = confined_argv(argv, wire)
             process = SdkProcess(
                 session_id=session_id,
                 argv=argv,

@@ -56,7 +56,8 @@ class Client(TurnClient):
 
 def writable(params):
     return {**params, "tools": {"builtin": ["read", "write", "edit", "glob", "grep", "bash"],
-                               "platform": [], "read_only": False}}
+                               "platform": [], "read_only": False},
+            "shell_confinement": {"mode": "off"}}
 
 
 def platform(name):

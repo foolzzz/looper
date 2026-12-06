@@ -17,6 +17,7 @@ from .. import ApiProtocol, StopMethod
 from ..api.adapter import KEY_ENV
 from ..api.loop import TurnTools
 from ..cancel import TurnCancel, TurnCancelled
+from ..dsh_confinement import shell_wire
 from .bridge import ConnectionLost, RpcFailure, _value
 from .protocol import ErrorCode, ProtocolError
 from .supervisor import RunnerSupervisor, _joined
@@ -113,6 +114,19 @@ class Descriptor:
             return cls(**values, builtin=tuple(builtin), add_dirs=tuple(directories), **saved)
         except (ValueError, TypeError, IndexError):
             raise ValueError("not a runner session description") from None
+
+
+def _require_confinement_echo(lease: Any, wire: dict) -> None:
+    """The runner's startup report must echo the confinement this session asked for."""
+    entry = lease.bridge.sessions.get(lease.session_id) if lease.session_id else None
+    report = entry.report if entry is not None else None
+    echoed = report.get("confinement") if report else None
+    expected = {
+        "mode": wire["mode"],
+        "mechanism": wire.get("mechanism") if wire["mode"] == "enforced" else None,
+    }
+    if echoed != expected:
+        raise ValueError("runner confinement handshake did not match")
 
 
 class RunnerSession:
@@ -213,7 +227,15 @@ class RunnerSession:
             "tools": {"builtin": list(descriptor.builtin), "platform": [], "read_only": descriptor.read_only},
             "limits": {"max_requests_per_turn": descriptor.max_requests,
                 "tool_timeout_s": descriptor.tool_timeout_s, "tool_output_bytes": 102400}}
+        wire = None
         try:
+            if descriptor.kind == "dsh" and "bash" in descriptor.builtin:
+                root = getattr(self.supervisor, "root", None)
+                runtime_root = str(root.parent) if isinstance(root, Path) else None
+                wire = shell_wire(
+                    cwd=cwd, add_dirs=list(descriptor.add_dirs), home=str(lease.home),
+                    runtime_root=runtime_root, role=descriptor.role)
+                params["shell_confinement"] = wire
             if descriptor.session is not None:
                 await lease.load_session({**params, "session_id": descriptor.session})
             elif descriptor.fork_from is not None:
@@ -222,6 +244,8 @@ class RunnerSession:
                 await lease.open_session({**params, "fork_from": {"session_id": descriptor.fork_from}})
             else:
                 await lease.open_session(params)
+            if wire is not None:
+                _require_confinement_echo(lease, wire)
         except RpcFailure as error:
             await lease.release()
             if ((descriptor.session is None and descriptor.fork_from is None)

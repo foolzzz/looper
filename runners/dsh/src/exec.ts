@@ -5,11 +5,23 @@ import { createHash } from 'node:crypto';
 import { diagnostic } from '../../common/rpc.ts';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Session } from './session.ts';
+import type { Session, ShellConfinement } from './session.ts';
 
 const TOOL_DEADLINES = JSON.parse(readFileSync(new URL('./tool-deadlines.json', import.meta.url), 'utf8'));
 const KILL_GRACE_MS = 2000, DRAIN_MS = 500;
 const executors = new WeakMap<Session, Set<ChildProcess>>();
+function shellRefusal(input: any): string | undefined {
+  const confinement = input?.confinement;
+  if (!confinement || typeof confinement !== 'object') {
+    return 'LOOPER_CONFINEMENT_MISSING: refusing unsandboxed bash';
+  }
+  if (confinement.mode === 'off' || confinement.mode === 'exempt') return;
+  const prefix = confinement.prefix;
+  if (confinement.mode !== 'enforced' || !Array.isArray(prefix) || !prefix.length
+      || typeof prefix[0] !== 'string' || !isAbsolute(prefix[0])) {
+    return 'LOOPER_CONFINEMENT_MISSING: refusing unsandboxed bash';
+  }
+}
 // A detached group can outlive the runner before the supervisor's first tree
 // snapshot. Its spawning owner therefore survives the runner and owns cleanup
 // on IPC EOF, including a runner killed before the pid acknowledgement arrives.
@@ -22,18 +34,35 @@ if (process.argv[2] === '--looper-bash-executor' && process.send) {
   process.on('SIGHUP', stop);
   process.once('message', (input: any) => {
     if (!process.connected) return;
-    const child = spawn('/bin/bash', ['--noprofile', '--norc', '-c', input.command], {
-      cwd: input.cwd, env: input.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const refusal = shellRefusal(input);
+    if (refusal) {
+      process.send!({ error: refusal }, error => { if (error) stop(); else process.exit(0); });
+      return;
+    }
+    const launched = input.confinement?.mode === 'enforced';
+    // off and exempt keep the unsandboxed spawn. enforced puts the launcher in front of it.
+    const child = !launched
+      ? spawn('/bin/bash', ['--noprofile', '--norc', '-c', input.command], {
+        cwd: input.cwd, env: input.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawn(input.confinement.prefix[0], [...input.confinement.prefix.slice(1), '/bin/bash', '--noprofile', '--norc', '-c', input.command], {
+        cwd: input.cwd, env: input.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     pid = child.pid;
     if (pid !== undefined) process.send!({ pid }, error => { if (error) stop(); });
+    let stderrText = '';
+    child.stderr.on('data', (data: Buffer) => { stderrText += data.toString('utf8'); });
     // One ordered IPC stream keeps the final output ahead of the exit result.
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (data: Buffer) => {
       stream.pause();
       process.send!({ output: data.toString('base64') }, error => { if (error) stop(); else stream.resume(); });
     });
     let finished = false, drain: ReturnType<typeof setTimeout> | undefined;
-    const finish = (result: object) => {
+    const finish = (result: any) => {
       if (finished) return;
+      // The launcher's own failure is the tool error. Never start /bin/bash in its place.
+      const head = stderrText.trimStart();
+      const launcherFailed = launched && (result.code === 65 || result.code === 71)
+        && (head.startsWith('sandbox-exec:') || head.startsWith('bwrap:'));
+      if (launcherFailed) result = { error: 'LOOPER_CONFINEMENT_LAUNCH: refusing unsandboxed bash' };
       finished = true;
       clearTimeout(drain);
       // Stop collecting even if a descendant escaped the process group. Closing
@@ -77,6 +106,7 @@ export function checkedPath(record: Session, path: string): string {
   let target: string;
   try { target = canonical(display); } catch { throw denied(); }
   if (!record.roots.some(root => target === root || target.startsWith(root.endsWith(sep) ? root : root + sep))) throw denied();
+  if ((record.denyPaths ?? []).some(deny => target === deny || target.startsWith(deny.endsWith(sep) ? deny : deny + sep))) throw denied();
   return target;
 }
 export function pathGuard(record: Session, exec: { name: string; arguments: any }): string | undefined {
@@ -211,7 +241,10 @@ export function registerBash(record: Session, createExecutor: () => ChildProcess
           if (pid !== undefined) signalGroup(pid, 'SIGKILL');
           finish({}, new Error('bash executor stopped'));
         });
-        child.send({ cwd, env: { ...record.env, HOME: record.home }, command: args.command }, error => {
+        const payload: { cwd: string; env: NodeJS.ProcessEnv; command: string; confinement?: ShellConfinement } = {
+          cwd, env: { ...record.env, HOME: record.home }, command: args.command };
+        if (record.confinement) payload.confinement = record.confinement;
+        child.send(payload, error => {
           if (error && !stopping) finish({}, error);
         });
         if (exec.signal.aborted) abort();
