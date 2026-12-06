@@ -2156,7 +2156,9 @@ class ManagerAgent:
         library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
             self._runtime_root, AgentType.MANAGER.value, manager_id=self.agent_id))
         library = await token.step("library_server", self._library_with_server(library))
+        background = ask.turn is not None and lanes.manager_lane(ask.turn.origin) is lanes.Lane.BACKGROUND
         launch = Launch(agent_settings, library, role=AgentType.MANAGER,
+                        use_id="manager.background" if background else "manager",
                         access=Access.PLATFORM_TOOLS if restricted else None)
         if scope is not None and scope.mode not in launch.runtime.launch_modes:
             from .. import chat_scope_metrics
@@ -3610,7 +3612,7 @@ class ManagerAgent:
         asked, from which channel and chat); a database error is logged, as for any run."""
         try:
             launch = self._process.launch if self._process is not None else Launch(
-                await self._load_agent_settings(), role=AgentType.MANAGER)
+                await self._load_agent_settings(), role=AgentType.MANAGER, use_id="manager")
             record_id = await db_llm_records.start_record(
                 agent_id=self.agent_id, session_id=previous, input_text=str(envelope.payload.get("text", "")),
                 metadata={**(await asyncio.to_thread(launch.record)), "session_reset": {
@@ -3787,7 +3789,7 @@ class ManagerAgent:
         main = self._sessions[MAIN_SESSION]  # main's: the session profile is main's
         try:
             launch = main.process.launch if main.process is not None else Launch(
-                await self._load_agent_settings(wait=False), role=AgentType.MANAGER)
+                await self._load_agent_settings(wait=False), role=AgentType.MANAGER, use_id="manager")
             record_id = await db_llm_records.start_record(
                 agent_id=self.agent_id, session_id=main.session_id, input_text=input_text,
                 metadata={**(await asyncio.to_thread(launch.record)), "session_profile": {
@@ -3864,7 +3866,7 @@ class ManagerAgent:
         recorder = ClaudeRunRecorder(
             agent_id=self.agent_id, task_id=None, command=process.command, cwd=str(self._session_work_dir()),
             input_text=text, session_id=session.session_id, system_prompt=process.system_prompt,
-            launch=process.launch, pid_of=lambda: self._claude.pid,
+            launch=replace(process.launch, use_id="manager.handoff"), pid_of=lambda: self._claude.pid,
         )
         async with recorder:
             parts: list[str] = []

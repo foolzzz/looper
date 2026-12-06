@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+from tests.launch_test_support import launch_use_id
 
 BASELINE = "39f329ac444f0f6d9783011b258626dc3679095d"
 
@@ -42,7 +43,7 @@ def snapshot():
         else:
             final = system_prompt.build_system_prompt(harness=settings.harness, role_id=role, role=prompt,
                 recommended=True, contract_name=role.upper() + "_CONTRACT", contract=contract).text
-        launch = Launch(settings, role=AgentType(role), access=Access.ADVISOR if role == "processor" else None)
+        launch = Launch(settings, role=AgentType(role), access=Access.ADVISOR if role == "processor" else None, use_id=launch_use_id(AgentType(role)))
         values[f"prompt/{role}"] = final
         values[f"contract/{role}"] = contract
         argv = launch.runtime.launch_args(launch, cwd=Path("/synthetic-work"))

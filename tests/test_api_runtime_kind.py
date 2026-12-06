@@ -40,7 +40,7 @@ def launch_for(runtime, *, mode=SystemPromptMode.APPEND):
                                RuntimeSpec("rt-api", "api", "api", capabilities=runtime.capabilities),
                                PROVIDER, "test-model", "high", custom_prompt="Custom instructions")
     return Launch(AgentSettings(profile=profile, system_prompt_mode=mode,
-                                env=(("SETTINGS_SETTING", "settings-private-value"),)), role=AgentType.MANAGER)
+                                env=(("SETTINGS_SETTING", "settings-private-value"),)), role=AgentType.MANAGER, use_id="manager")
 
 
 def test_api_runtime_is_registered():
@@ -188,7 +188,7 @@ def test_resolved_protocol_controls_descriptor_and_record(runtime, tmp_path, pro
                        catalog=(CatalogModel("test-model[1m]", context_window=1_000_000),))
     profile = resolved_profile("profile-protocol", "Protocol profile", launch_for(runtime).profile.runtime,
                                provider, "test-model[1m]", "high")
-    launch = Launch(AgentSettings(profile=profile), role=AgentType.MANAGER)
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.MANAGER, use_id="manager")
     source = tmp_path / ".local" / "prompts" / "source.md"
     source.parent.mkdir(parents=True)
     source.write_text("Instructions", encoding="utf-8")
@@ -260,5 +260,5 @@ def test_messages_catalog_can_disable_reasoning(runtime, tmp_path, efforts, expe
     source.parent.mkdir(parents=True)
     source.write_text("Instructions", encoding="utf-8")
     command = runtime.resident_command("", cwd=tmp_path, prompt_file=source,
-                                       launch=Launch(AgentSettings(profile=profile), role=AgentType.MANAGER))
+                                       launch=Launch(AgentSettings(profile=profile), role=AgentType.MANAGER, use_id="manager"))
     assert Descriptor.parse(command).effort == expected

@@ -94,7 +94,7 @@ def test_the_manager_launch_command_and_signature_equal_the_main_baseline(tmp_pa
     agent._session_now().session_id = session_id
     monkeypatch.setattr(manager.session_routing, "_routing_enabled", False)
     monkeypatch.setattr(agent, "_session_work_dir", lambda: pytest.fail("the off path used routed workspace code"))
-    launch = agent_settings.Launch(agent_settings.AgentSettings(profile=builtin_resolved_profile()))
+    launch = agent_settings.Launch(agent_settings.AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager")
     namespace = {"Path": Path, "Launch": agent_settings.Launch}
     exec(_MAIN_COMMAND, namespace)
     prompt_file = tmp_path / "system.md"

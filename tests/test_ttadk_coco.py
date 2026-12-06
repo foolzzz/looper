@@ -32,7 +32,7 @@ def _launch(executable="ttadk"):
     runtime = RuntimeSpec("rt-ttadk-coco", "ttadk-coco", "coco", executable, COCO.capabilities,
                           launcher=Launcher.TTADK, version="ttadk 1.0.37 / traecli 0.214.1")
     profile = ResolvedAgentProfile("profile-coco", "Coco", runtime, model.id, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 @pytest.fixture

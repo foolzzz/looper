@@ -332,7 +332,7 @@ def test_the_spawn_tables_refuse_what_their_states_do_not_allow(monkeypatch: pyt
 async def _spawn(pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, mode: str = "answer",
                  budget: float = 1.0, timeout: float = 20, settings: Any = None) -> Any:
     from looper.agents import spawn
-    from looper.agents.agent_settings import load_agent_settings
+    from looper.agents.agent_settings import AgentType, load_agent_settings
     from looper.agents.system_prompt import SystemPrompt
     from looper.db import llm_records
 
@@ -341,7 +341,7 @@ async def _spawn(pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, 
     parent = await llm_records.start_record(agent_id=f"planner-{task}", task_id=task)
     settings = settings or await load_agent_settings("worker", None, task)
     child = spawn.ChildRun(spawn.SpawnKind.ADVISOR, SystemPrompt("ADVISOR CONTRACT", {}),
-                           '{"v": "advice_request/1"}', timeout_s=timeout)
+                           '{"v": "advice_request/1"}', timeout_s=timeout, role=AgentType.ADVISOR, use_id="advisor")
     outcome = await spawn.spawn(spawn.SpawnKind.ADVISOR, spawn.SpawnParent(task, step, parent),
                                 {"source": "optional"}, {"request": {"v": "advice_request/1"}}, settings, budget,
                                 child=child, runtime_root=tmp_path / "runtime",

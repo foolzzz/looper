@@ -924,6 +924,13 @@ async def fallback_settings(settings: AgentSettings, role: AgentType) -> AgentSe
                                                  profile_error=None, pricing_catalog=()), role)
 
 
+def _profile_cost_source(profile: AgentProfile) -> CostSource:
+    # This profile check reads runtime pricing without constructing a run.
+    from .runtimes import adapter
+
+    return adapter(profile.runtime.type).cost_source(profile.provider)
+
+
 async def _check_profile_settings(settings: AgentSettings, role: AgentType, *, wait: bool = True) -> AgentSettings:
     problem = profile_problem(settings.profile, role)
     if problem is None and settings.profile.provider.auth is AuthKind.API_KEY:
@@ -931,7 +938,7 @@ async def _check_profile_settings(settings: AgentSettings, role: AgentType, *, w
     elif problem is None:
         problem = await _login_problem(settings.profile, wait=wait)
     if (problem is None and isinstance(settings.profile, ResolvedAgentProfile)
-            and Launch(settings).cost_source is CostSource.PROVIDER_PRICE):
+            and _profile_cost_source(settings.profile) is CostSource.PROVIDER_PRICE):
         from ..db import profile_registry
 
         selected = settings.resolved_model.model
@@ -1052,6 +1059,16 @@ class Access(str, Enum):
     PLATFORM_TOOLS = "platform_tools"  # routed Manager: only the session-bound server tools, no local tools
 
 
+class LaunchRoleError(ValueError):
+    """The launch role is incompatible with its model use."""
+
+    def __init__(self, use_id: str, role: AgentType | None):
+        self.use_id = use_id
+        self.role = role
+        name = role.value if isinstance(role, AgentType) else role
+        super().__init__(f"Launch use {use_id!r} does not allow role {name!r}")
+
+
 @dataclass(frozen=True)
 class Launch:
     """What one agent run starts with besides its prompt: its settings (the Agent Profile with its effort, the
@@ -1078,8 +1095,15 @@ class Launch:
     # The audit line of a launch that ran without its profile's DSH plugins (an explorer or a consult, which use the
     # writable role's profile); None when it dropped nothing.
     plugins_dropped: str | None = field(default=None, compare=False)
+    use_id: str = field(kw_only=True)
 
     def __post_init__(self) -> None:
+        from .model_uses import LAUNCH_ROLES
+
+        allowed_roles = LAUNCH_ROLES.get(self.use_id, ())
+        if (self.role is not None and not isinstance(self.role, AgentType)) or self.role not in allowed_roles:
+            raise LaunchRoleError(self.use_id, self.role)
+
         profile = self.settings.profile
         options = getattr(profile, "engine_options", None)
         if options is not None and options.dsh_plugins and (

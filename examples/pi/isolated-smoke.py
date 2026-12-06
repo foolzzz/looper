@@ -585,7 +585,7 @@ for protocol, key, expected in [(ApiProtocol.OPENAI_RESPONSES, None, 'no API key
     resolved = ResolvedModel(model, provider, Endpoint(provider.id, protocol, url + '/v1'))
     profile = ResolvedAgentProfile('pi-test', 'pi-test', RuntimeSpec('rt-pi', 'pi', 'pi', executable),
                                    model.id, resolved_model=resolved)
-    launch = Launch(AgentSettings(profile=profile), AgentLibrary())
+    launch = Launch(AgentSettings(profile=profile), AgentLibrary(), use_id="task_manager")
     try:
         PiRuntime().run_command(executable, cwd=Path(root), prompt_file=prompt, launch=launch)
     except (RuntimeUnsupported, RegistryError) as error:

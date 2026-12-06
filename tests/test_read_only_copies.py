@@ -309,7 +309,7 @@ def test_a_pi_home_stays_after_env_has_execed_the_agent(tmp_path: Path, content:
         "pi-test", "pi-test", RuntimeSpec("pi", "pi", "pi"),
         ProviderSpec("test", "test", auth=AuthKind.API_KEY, api_key="test-key",
                      protocols=frozenset({ApiProtocol.OPENAI_RESPONSES}), base_url="https://pi.example.invalid/v1"),
-        "selected")))
+        "selected")), use_id="task_manager")
     prompt = tmp_path / ".local" / "prompts" / "test.md"
     prompt.parent.mkdir(parents=True)
     prompt.write_text("instructions")

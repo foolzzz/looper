@@ -23,6 +23,7 @@ from looper.agents.agent_settings import Access, AgentSettings, AgentType, Launc
 from looper.agents.profile_registry import LegacyProviderSpec as ProviderSpec, RuntimeSpec, builtin_resolved_profile
 from looper.agents.runtimes import ApiProtocol, AuthKind, RuntimeUnsupported, adapter
 from tests.runtime_model_helpers import resolved_profile
+from tests.launch_test_support import launch_use_id
 
 # Keep the historical snapshot's runtime set fixed; later adapters have their own launch tests.
 BASELINE_RUNTIMES = ("api", "claude-code", "coco", "codex", "cursor-agent", "dsh", "grok", "omp", "pi")
@@ -60,10 +61,10 @@ def _profile(runtime: str) -> Any:
 
 
 def _launches(runtime: str) -> dict[str, Launch]:
-    base = Launch(AgentSettings(profile=_profile(runtime)))
-    launches = {role.value: replace(base, role=role) for role in ROLES}
+    base = Launch(AgentSettings(profile=_profile(runtime)), use_id="task_manager")
+    launches = {role.value: replace(base, role=role, use_id=launch_use_id(role)) for role in ROLES}
     launches["none"] = base
-    launches["consult"] = _consult(replace(base, role=AgentType.WORKER))
+    launches["consult"] = _consult(replace(base, role=AgentType.WORKER, use_id="worker"))
     return launches
 
 
@@ -173,7 +174,7 @@ def test_every_role_and_runtime_keeps_its_command_line(fixed_root: Path) -> None
 ])
 def test_a_launch_has_its_roles_access_level_unless_it_names_one(role: AgentType | None, access: Access | None,
                                                                  level: Access) -> None:
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=role, access=access)
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=role, access=access, use_id=launch_use_id(role))
     assert launch.access_level is level
     assert launch.read_only is (level not in (Access.FULL, Access.PLATFORM_TOOLS))
     assert launch.platform_tools_only is (level is Access.PLATFORM_TOOLS)
@@ -186,7 +187,7 @@ def test_an_advisor_launch_has_no_tool_and_replaces_its_system_prompt(fixed_root
     from looper.agents.system_prompt_mode import SystemPromptMode
 
     launch = Launch(AgentSettings(profile=replace(builtin_resolved_profile(), agent_teams=True)),
-                    access=Access.ADVISOR)
+                    access=Access.ADVISOR, use_id="task_manager")
     assert launch.system_prompt_mode is SystemPromptMode.REPLACE and not launch.agent_teams
     prompt = fixed_root / "system.md"
     prompt.write_text("ADVISOR CONTRACT", encoding="utf-8")
@@ -201,7 +202,7 @@ def test_an_advisor_launch_has_no_tool_and_replaces_its_system_prompt(fixed_root
 
 
 def test_a_runtime_without_verified_platform_only_tools_refuses_the_launch() -> None:
-    launch = Launch(AgentSettings(profile=_profile("codex")), role=AgentType.MANAGER)
+    launch = Launch(AgentSettings(profile=_profile("codex")), role=AgentType.MANAGER, use_id="manager")
     assert launch.environment()  # the regular operator path remains available
     with pytest.raises(RuntimeUnsupported, match="platform tools"):
         replace(launch, access=Access.PLATFORM_TOOLS).environment()
@@ -212,7 +213,7 @@ def test_restricted_launches_stay_sealed_and_keep_the_tool_hook(access: Access, 
     from looper.agents.outbound_hook import ToolHook
 
     hook = ToolHook("synthetic-hook-command")
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=access, tool_hook=hook)
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=access, tool_hook=hook, use_id="task_manager")
     argv = launch.runtime.isolation_args(fixed_root, launch=launch)
     settings = json.loads(argv[argv.index("--settings") + 1])
     assert argv[argv.index("--setting-sources") + 1] == ""
