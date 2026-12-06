@@ -1646,7 +1646,14 @@ async def _run_agent_system_watched(
         # a Telegram or Lark question sent earlier is "not running" and stays unsent. The gate is already open.
         # A later unanswered pass retries a send that still fails.
         cost_holds.configure(platform, sender=registry.notify, dashboard_url=dashboard_url)
-        await cost_holds.resume_unanswered_questions(pool=pool)
+
+        async def recover_cost_questions() -> None:
+            # The first unanswered check can retry these same questions. Run recovery
+            # first, in the scheduler's own background task, after writes may proceed.
+            await outbound_gate.wait_until_open()
+            await cost_holds.resume_unanswered_questions(pool=pool)
+
+        scheduler.before_first_tick = recover_cost_questions
         check_starting()
 
         # Receive and persist backlog before listening. Managers wait for HTTP readiness;

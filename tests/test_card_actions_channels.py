@@ -260,10 +260,12 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
     """A stop after the transport accepted a part, before that send's await returns, must not resend it.
 
     The transport records the part and then waits (Lark thread bookkeeping, or a Telegram send whose result a
-    cancellation discards). Restart reads the part from the journal and does not send it again.
+    cancellation discards). Restart reads the accepted part from the journal and does not send it again.
     """
     from looper.agents import chat_settings
     from looper.agents.channels import lark_cli
+    from looper.agents.channels.answer_delivery import journal_answer
+    from looper.agents.channels.base import note_transport_accepted
 
     monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
     chat = "99" if channel == "telegram" else "oc_dm"
@@ -272,7 +274,6 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
     envelope = _reply(channel_id, chat, [])
     envelope.payload["text"] = text
     envelope.payload["autonomous"] = True
-    part = "text:0" if channel == "telegram" else "text"
 
     async def main() -> None:
         sends: list[str] = []
@@ -289,16 +290,14 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
                 sends.append(text)
                 if first_send:
                     first_send = False
-                    bus.mark_send_returned()
+                    note_transport_accepted()
                     deliver_task.cancel()
+                    await asyncio.Event().wait()
                 return SimpleNamespace(message_id=len(sends))
 
             bot.send_message = telegram_send
         else:
-            calls = {"n": 0}
-
             async def run_json(argv: list[str], **kwargs: Any) -> dict[str, Any]:
-                calls["n"] += 1
                 sends.append(text)
                 return {"data": {"message_id": "om_accepted", "chat_id": chat, "thread_id": "omt_accepted"}}
 
@@ -306,7 +305,6 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
                 nonlocal first_send
                 if first_send:
                     first_send = False
-                    bus.mark_send_returned()
                     deliver_task.cancel()
                     await asyncio.Event().wait()
 
@@ -316,21 +314,93 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
             adapter._transport.inner.on_thread_activity = hang
 
         adapter._bus = bus
-        deliver_task = asyncio.create_task(adapter.deliver(envelope))
-        try:
-            async with asyncio.timeout(5):
-                await asyncio.gather(deliver_task, return_exceptions=True)
-        finally:
-            bus.mark_send_returned()
-            await bus.shutdown()
+        with journal_answer(bus):
+            deliver_task = asyncio.create_task(adapter.deliver(envelope))
+            try:
+                async with asyncio.timeout(5):
+                    await asyncio.gather(deliver_task, return_exceptions=True)
+            finally:
+                bus.mark_send_returned()
+                await bus.shutdown()
         assert sends == [text]
 
         restarted = MessageBus(tmp_path)
         try:
             (pending,) = restarted.journal.undelivered()
-            assert part in pending.metadata["delivered_reply_parts"]
-            assert (await adapter.deliver(pending)).success
+            assert pending.metadata["answer_delivery"]["next_part"] >= 1
+            adapter._bus = restarted
+            with journal_answer(restarted):
+                assert (await adapter.deliver(pending)).success
             assert sends == [text]
+        finally:
+            await restarted.shutdown()
+
+    asyncio.run(main())
+
+
+def test_lark_card_text_fallback_accepted_by_the_transport_is_not_sent_twice(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Transport ack, then cancel before the later record, then restart: the fallback text is sent once and kept."""
+    from looper.agents import chat_settings
+    from looper.agents.channels import lark_cli
+    from looper.agents.channels.answer_delivery import journal_answer
+    from looper.agents.channels.base import settle_sent
+    from looper.agents.channels.lark_cli import LarkCliError
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+    chat = "oc_dm"
+    envelope = _reply("channel-lark", chat, [CARD.to_dict()])
+    envelope.payload["text"] = BLOCK
+    envelope.payload["autonomous"] = True
+
+    async def main() -> None:
+        sends: list[str] = []
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        await bus.publish(envelope)
+        first_fallback = True
+
+        async def run_json(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+            if "--msg-type" in argv and argv[argv.index("--msg-type") + 1] == "interactive":
+                raise LarkCliError("card refused", code=999)
+            sends.append(BLOCK)
+            return {"data": {"message_id": "om_fallback", "chat_id": chat, "thread_id": "omt_fallback"}}
+
+        async def hang(chat_id: str, thread_id: str) -> None:
+            nonlocal first_fallback
+            if first_fallback:
+                first_fallback = False
+                deliver_task.cancel()
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(lark_cli, "run_json", run_json)
+        adapter = lark.LarkChannelAdapter(
+            allowlist=SenderAllowlist("channel-lark", frozenset({ASKER})), runtime_root=tmp_path)
+        adapter._transport.inner.on_thread_activity = hang
+        adapter._bus = bus
+        with journal_answer(bus):
+            deliver_task = asyncio.create_task(adapter.deliver(envelope))
+            try:
+                async with asyncio.timeout(5):
+                    await asyncio.gather(deliver_task, return_exceptions=True)
+            finally:
+                await bus.shutdown()
+        assert sends == [BLOCK]
+
+        restarted = MessageBus(tmp_path)
+        try:
+            (pending,) = restarted.journal.undelivered()
+            state = pending.metadata["answer_delivery"]
+            assert state.get("card_fallback") is True
+            assert state.get("next_part", 0) >= 1
+            adapter._bus = restarted
+            with journal_answer(restarted):
+                receipt = await adapter.deliver(pending)
+            assert receipt.success
+            assert sends == [BLOCK]
+            settle_sent(restarted, pending)
+            await restarted.wait_for_delivered()
+            assert restarted.journal.undelivered() == []
         finally:
             await restarted.shutdown()
 

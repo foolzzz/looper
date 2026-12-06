@@ -50,7 +50,10 @@ from .answer_delivery import (
     DirectAnswer, answer_journal, answer_uses_outbox, deliver_cards, first_line, journal_answer, outbox_answer,
 )
 from .. import card_actions, chat_attachments, chat_commands, chat_settings
-from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
+from .base import (
+    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress, await_accepted,
+    settle_sent,
+)
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, observe_chat, log_route
@@ -477,19 +480,26 @@ class TelegramChannelAdapter(ChannelAdapter):
             await store_envelope_body(self.channel_id, envelope,
                                       for_group(notice.text) if notice is not None and notice.target.group
                                       else str(envelope.payload.get("text") or ""))
+            progress = ReplyProgress(self._bus, envelope)
             if notice is None or not notice.target.group:
                 return await self._send_answer(chat, str(envelope.payload.get("text") or ""),
-                                               message_id=envelope.message_id, source=OutboxSource.NOTICE)
+                                               message_id=envelope.message_id, source=OutboxSource.NOTICE,
+                                               progress=progress, part="notice")
             # A group's notice carries the whole summary: several messages in order. A part that fails ends the
             # notice; the parts before it are not sent again.
             parts = split_message(for_group(notice.text))
+            receipt = DeliveryReceipt(channel="telegram", success=True)
             for number, part in enumerate(parts):
+                key = f"notice:{number}"
+                if progress.resumed(key):
+                    continue
                 receipt = await self._send_answer(chat, part, message_id=f'{envelope.message_id}:{number}',
-                                                  source=OutboxSource.NOTICE)
+                                                  source=OutboxSource.NOTICE, progress=progress, part=key)
                 if not receipt.success:
                     logger.warning("%s: part %d of %d of a task's end notice to %s failed: %s", self._channel_id,
                                    number + 1, len(parts), chat, receipt.error)
                     return receipt
+                progress.sent(key)
             return receipt
         corr_id = envelope.correlation_id
         chat_id = self._correlation_chat.get(corr_id)
@@ -537,10 +547,17 @@ class TelegramChannelAdapter(ChannelAdapter):
         if text:
             await store_envelope_body(self.channel_id, envelope, text, chat=str(chat_id), group=chat_id < 0)
         journal = answer_journal()
+        # A direct deliver has no answer journal. Completed parts still stay on the bus until shutdown writes them,
+        # so a restart continues at the first part whose send had not returned.
+        progress = None if journal is not None else ReplyProgress(self._bus, envelope)
         in_cards = "card_index" in envelope.metadata.get("answer_delivery", {})
         receipt = DeliveryReceipt("telegram", True)
         if text and not in_cards:
-            receipt = await self._send_answer(chat_id, text, message_id=envelope.message_id, envelope=envelope)
+            if progress is None or not progress.resumed("text"):
+                receipt = await self._send_answer(chat_id, text, message_id=envelope.message_id, envelope=envelope,
+                                                 progress=progress)
+                if progress is not None and receipt.success:
+                    progress.sent("text")
         target = NotifyTarget(TargetKind.CHAT, str(chat_id))
         if cards and receipt.success and not receipt.pending and journal is not None:
             async def send_card(card: card_actions.Card, index: int, use_outbox: bool) -> DeliveryReceipt:
@@ -557,11 +574,16 @@ class TelegramChannelAdapter(ChannelAdapter):
                                           durable_cards=True)
         elif cards and receipt.success and not receipt.pending:
             for index, card in enumerate(cards):
+                part = f"card:{index}"
+                if progress is not None and progress.resumed(part):
+                    continue
                 gated = chat_settings.outbound_enabled()
                 key = derived_key(self.channel_id, f"card:{envelope.message_id}", index) if gated else None
                 sent = self._delivery_receipt(await self.post_card(target, card, idempotency_key=key))
                 if not sent.success and not gated:
-                    sent = await self._send_answer(chat_id, card.text)
+                    sent = await self._send_answer(chat_id, card.text, progress=progress, part=part)
+                if progress is not None and sent.success:
+                    progress.sent(part)
                 if not text or not sent.success:
                     receipt = sent
                 if not sent.success:
@@ -663,9 +685,41 @@ class TelegramChannelAdapter(ChannelAdapter):
                                error=redact(receipt.error or 'delivery failed'), outcome=outcome)
         return PostReceipt(True, external_ids=tuple(sent))
 
+    async def _send_tracked(self, chat_id: int, text: str, progress: ReplyProgress, part: str) -> DeliveryReceipt:
+        """Send each chunk once. A chunk is kept when its send returns, and a later restart skips those chunks."""
+        import telegram
+
+        async def send_chunks(**kwargs: Any) -> DeliveryReceipt:
+            external_id = None
+            for index, chunk in enumerate(self._split_message(text, max_len=4000)):
+                key = f"{part}:{index}"
+                if progress.resumed(key):
+                    continue
+                with progress.accepting(key):
+                    message = await await_accepted(
+                        self._app.bot.send_message(chat_id=chat_id, text=chunk, **kwargs),
+                        lambda key=key: progress.sent(key))
+                progress.sent(key)
+                external_id = str(message.message_id)
+            return DeliveryReceipt(channel="telegram", success=True, external_id=external_id)
+
+        try:
+            return await send_chunks(parse_mode=telegram.constants.ParseMode.MARKDOWN_V2)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            try:
+                return await send_chunks()
+            except asyncio.CancelledError:
+                raise
+            except Exception as inner:
+                logger.warning("telegram delivery failed: %s", inner)
+                return DeliveryReceipt(channel="telegram", success=False, error=redact(str(inner)))
+
     async def _send_answer(self, chat_id: int, text: str, *, message_id: str | None = None,
                            source: OutboxSource = OutboxSource.ANSWER,
-                           envelope: MessageEnvelope | None = None, formatted: bool = True) -> DeliveryReceipt:
+                           envelope: MessageEnvelope | None = None, formatted: bool = True,
+                           progress: ReplyProgress | None = None, part: str = "text") -> DeliveryReceipt:
         """Send ``text`` as Markdown, or as plain text when Telegram cannot parse it."""
         import telegram
 
@@ -681,6 +735,8 @@ class TelegramChannelAdapter(ChannelAdapter):
                     wait_for_terminal=journal is not None))
 
             return await outbox_answer(journal, envelope, "telegram", send) if journal is not None else await send()
+        if progress is not None and journal is None and not use_outbox:
+            return await self._send_tracked(chat_id, text, progress, part)
         if journal is not None:
             from .telegram_request import classify_write_only
 

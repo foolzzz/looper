@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -92,7 +93,7 @@ def run_to_boundary(root, dsn, boundary, *, terminate_startup=False):
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)
             try:
-                code = process.wait(timeout=10 * time_scale())
+                code = process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
                 pytest.fail(f"SIGTERM did not stop serve\n{log.read_text()}")
@@ -171,6 +172,11 @@ def test_direct_writes_and_early_inbound_replies_wait_for_handlers(database, tmp
 
 
 def test_fallback_is_reported_by_health_and_self_check(database, tmp_path):
+    """A waiter that outlasts the gate deadline is reported on health and the self-check.
+
+    The stand-in below calls ``wait`` itself. A degraded ``looper serve`` does not: it installs the
+    listener and opens the gate when the healthy path continues, so that start does not use the fallback.
+    """
     root = tmp_path / "runtime"
     seed(root)
     result = run_to_boundary(root, database, "fallback")
@@ -186,6 +192,68 @@ def test_fallback_is_reported_by_health_and_self_check(database, tmp_path):
     log = (root / "fallback.log").read_text()
     assert log.count("outbound gate open") == 1
     assert f"outbound gate open by fallback after {gate['waited_seconds']:.3f} s: waiting {gate['fallback_caller']}" in log
+
+
+def test_a_blocked_cost_question_does_not_delay_http(database, tmp_path):
+    """A channel send that does not return must not hold the HTTP listener.
+
+    The question is still sent once after the channel accepts another write. The readiness bound is fixed:
+    it is the behavior under test, not a measure of the machine.
+    """
+    import asyncpg
+
+    root = tmp_path / "runtime"
+    root.mkdir()
+    (root / "notes").mkdir()
+    log = root / "cost_hold.log"
+    blocked = root / "cost-blocked"
+    ready = root / "http.ready"
+    release = root / "release-cost"
+
+    async def cleanup() -> None:
+        connection = await asyncpg.connect(database)
+        try:
+            await connection.execute("DELETE FROM cost_holds WHERE scope_ref = 'sched-blocked'")
+        finally:
+            await connection.close()
+
+    with run_child(root, database, "cost_hold", log) as process:
+        try:
+            deadline = time.monotonic() + 20 * time_scale()
+            while time.monotonic() < deadline and not blocked.exists():
+                assert process.poll() is None, log.read_text()
+                time.sleep(0.02)
+            assert blocked.exists(), log.read_text()
+            limit = time.monotonic() + 2
+            while time.monotonic() < limit and not ready.exists():
+                assert process.poll() is None, log.read_text()
+                time.sleep(0.02)
+            assert ready.exists(), (
+                f"HTTP was not ready while the cost question send was blocked\n{log.read_text()}")
+            release.write_text("1")
+            deadline = time.monotonic() + 20 * time_scale()
+            lines: list[str] = []
+            while time.monotonic() < deadline:
+                lines = [text for text, _when in sent(root, "lark") if str(text).startswith("C-")]
+                if len(lines) == 1:
+                    break
+                assert process.poll() is None, log.read_text()
+                time.sleep(0.02)
+            assert len(lines) == 1 and str(lines[0]).startswith("C-"), (lines, log.read_text())
+            process.send_signal(signal.SIGTERM)
+            try:
+                code = process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                pytest.fail(f"SIGTERM did not stop serve\n{log.read_text()}")
+            assert code == 0, log.read_text()
+            lines = [text for text, _when in sent(root, "lark") if str(text).startswith("C-")]
+            assert len(lines) == 1, lines
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            asyncio.run(cleanup())
 
 
 def test_telegram_outbox_recovery_does_not_claim_while_gate_is_closed(database, tmp_path):
@@ -362,7 +430,8 @@ async def child(root: Path, boundary: str):
     import httpx
     from telegram.request import HTTPXRequest
 
-    from looper.agents import card_actions, cost_holds, profile_registry, serve
+    from looper import db as db_module
+    from looper.agents import card_actions, cost_holds, gate_service, profile_registry, serve
     from looper.agents.channels.allowlist import SenderAllowlist
     from looper.agents.channels.lark import LarkChannelAdapter
     from looper.agents.channels.telegram_request import outbox_attempt
@@ -433,7 +502,12 @@ async def child(root: Path, boundary: str):
             pass
 
         async def send(self, *, text=None, markdown=None, **kwargs):
-            return str(record("lark", text or markdown))
+            body = text or markdown or ""
+            if boundary == "cost_hold" and str(body).startswith("C-"):
+                (root / "cost-blocked").write_text("1")
+                while not (root / "release-cost").exists():
+                    await asyncio.sleep(0.01)
+            return str(record("lark", body))
 
         async def reply(self, message_id, **kwargs):
             return await self.send(**kwargs)
@@ -494,7 +568,7 @@ async def child(root: Path, boundary: str):
     ]
     original_register = serve.ChannelRegistry.register
     original_deliver = MessageBus._deliver
-    original_start = MessageBus._start
+    original_bus_start = MessageBus.start
     original_scheduler_start = serve.Scheduler.start
     original_http_start = serve.AgentHTTPServer.start
     original_settle_soon = MessageBus.settle_soon
@@ -536,8 +610,10 @@ async def child(root: Path, boundary: str):
             for event in platform_waiting.values():
                 await event.wait()
 
-    async def start(self):
-        await original_start(self)
+    async def bus_start(self):
+        # start() holds the journal lock across replay. Answer delivery records progress with that same lock, so
+        # the already-running outbound loops can finish the replay only after start() returns it.
+        await original_bus_start(self)
         if boundary in {"replay", "after_replay"}:
             async with asyncio.timeout(8):
                 await replay_settled.wait()
@@ -587,6 +663,8 @@ async def child(root: Path, boundary: str):
         nonlocal server
         await original_http_start(self)
         server = self
+        if boundary == "cost_hold":
+            (root / "http.ready").write_text("ready\n")
 
     async def mark_sent(row_id, external_id, **kwargs):
         await original_mark_sent(row_id, external_id, **kwargs)
@@ -682,6 +760,23 @@ async def child(root: Path, boundary: str):
 
     original_check_database = serve.self_check.check_database
     original_wait_for_database = serve._wait_for_database
+    original_ensure_schema = db_module.ensure_schema
+    original_dashboard_target = gate_service.dashboard_target
+
+    async def ensure_schema(pool):
+        await original_ensure_schema(pool)
+        if boundary == "cost_hold":
+            await pool.execute(
+                "INSERT INTO cost_holds(scope, scope_ref, reason, pushes) "
+                "VALUES ('schedule', 'sched-blocked', 'unanswered', 3)")
+
+    async def dashboard_target():
+        if boundary != "cost_hold":
+            return await original_dashboard_target()
+        from looper.agents.task_notice import NotifyChannel
+
+        return gate_service.GateChat(
+            NotifyChannel.LARK, NotifyTarget(TargetKind.CHAT, CHATS["lark"]), channel_id="channel-lark")
 
     async def check_database(dsn):
         nonlocal database_failed
@@ -700,31 +795,36 @@ async def child(root: Path, boundary: str):
         async with asyncio.timeout(5):
             while not created_gates:
                 await asyncio.sleep(0)
+        # This stand-in is the waiter. Production degraded start does not wait on the gate.
         await created_gates[0].wait("channel-degraded.send")
         return True
 
     ops = ops_config.load(ops_config.Flags(runtime_root=root, config=root / ops_config.FILE))
-    with (
-        patch.object(serve, "OutboundStartupGate", make_gate),
-        patch.object(serve.self_check, "check_database", check_database),
-        patch.object(serve, "_wait_for_database", wait_for_database),
-        patch.object(serve.ChannelRegistry, "register", register),
-        patch.object(serve.AgentHTTPServer, "start", http_start),
-        patch.object(serve, "_enabled_bot_rows", AsyncMock(return_value=bots)),
-        patch.object(serve, "_lark_adapter", lark_adapter),
-        patch.object(serve, "_advisory_startup_checks", AsyncMock()),
-        patch.object(components, "prepare_loaded_manifest", AsyncMock()),
-        patch.object(profile_registry, "register_found_runtimes", AsyncMock(return_value=[])),
-        patch.object(HTTPXRequest, "do_request", telegram_request),
-        patch.object(channel_outbox, "mark_sent", mark_sent),
-        patch.object(cost_holds, "resume_unanswered_questions", recover_cost_questions),
-        patch.object(MessageBus, "_start", start),
-        patch.object(MessageBus, "_deliver", deliver),
-        patch.object(MessageBus, "settle_soon", settle_soon),
-        patch.object(ManagerAgent, "_receive", receive),
-        patch.object(serve.Scheduler, "start", scheduler_start),
-        patch.object(loop, "add_signal_handler", install),
-    ):
+    with ExitStack() as stack:
+        for patcher in (
+            patch.object(serve, "OutboundStartupGate", make_gate),
+            patch.object(serve.self_check, "check_database", check_database),
+            patch.object(serve, "_wait_for_database", wait_for_database),
+            patch.object(db_module, "ensure_schema", ensure_schema),
+            patch.object(gate_service, "dashboard_target", dashboard_target),
+            patch.object(serve.ChannelRegistry, "register", register),
+            patch.object(serve.AgentHTTPServer, "start", http_start),
+            patch.object(serve, "_enabled_bot_rows", AsyncMock(return_value=bots)),
+            patch.object(serve, "_lark_adapter", lark_adapter),
+            patch.object(serve, "_advisory_startup_checks", AsyncMock()),
+            patch.object(components, "prepare_loaded_manifest", AsyncMock()),
+            patch.object(profile_registry, "register_found_runtimes", AsyncMock(return_value=[])),
+            patch.object(HTTPXRequest, "do_request", telegram_request),
+            patch.object(channel_outbox, "mark_sent", mark_sent),
+            patch.object(cost_holds, "resume_unanswered_questions", recover_cost_questions),
+            patch.object(MessageBus, "start", bus_start),
+            patch.object(MessageBus, "_deliver", deliver),
+            patch.object(MessageBus, "settle_soon", settle_soon),
+            patch.object(ManagerAgent, "_receive", receive),
+            patch.object(serve.Scheduler, "start", scheduler_start),
+            patch.object(loop, "add_signal_handler", install),
+        ):
+            stack.enter_context(patcher)
         await serve._run_agent_system(ops=ops, runtime_root=root, work_dir=root,
                                       claude_bin="missing-test-cli", skip_backup=True)
 

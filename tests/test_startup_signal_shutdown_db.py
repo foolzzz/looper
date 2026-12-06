@@ -144,8 +144,12 @@ def test_signal_during_startup_replay_sends_each_message_once(tmp_path: Path, bo
             first_sends = send_log.read_text(encoding="utf-8").splitlines() if send_log.exists() else []
             if boundary in {"replay", "replay-int"}:
                 assert first_sends == [ids[0]], first_sends
-            if boundary in {"before-bus", "before-adapters", "cost-notices"}:
+            if boundary in {"before-bus", "before-adapters"}:
                 assert first_sends == []
+            if boundary == "cost-notices":
+                # Recovery runs after replay and the listener. Sends already in flight may finish; none repeat.
+                assert len(first_sends) == len(set(first_sends))
+                assert set(first_sends) <= set(ids)
 
             running = _launch("running", runtime, ops.path, work, send_log, running_log)
             procs.append(running)
@@ -238,7 +242,7 @@ def _instrument_startup(mode: str, work: Path) -> object | None:
     from looper.agents import serve
     from looper.agents.bus import MessageBus
 
-    if mode in {"before-bus", "before-adapters", "cost-notices", "replay", "replay-int", "after-replay"}:
+    if mode in {"before-bus", "before-adapters", "replay", "replay-int", "after-replay"}:
         async def unexpected_agent_start(self: object, agent_id: str) -> bool:
             raise AssertionError(f"{agent_id} started after the stop request")
 
@@ -250,13 +254,14 @@ def _instrument_startup(mode: str, work: Path) -> object | None:
             os.kill(os.getpid(), signal.SIGTERM)
             await asyncio.Event().wait()
 
-        async def unexpected_http_start(self: object) -> None:
-            raise AssertionError("HTTP started after the stop request")
-
-        serve.AgentHTTPServer.start = unexpected_http_start
         if mode == "before-adapters":
+            async def unexpected_http_start(self: object) -> None:
+                raise AssertionError("HTTP started after the stop request")
+
+            serve.AgentHTTPServer.start = unexpected_http_start
             serve.WebChannelAdapter.start = signal_at_boundary
         else:
+            # Recovery runs in the scheduler's background round, after agents and HTTP have started.
             cost_holds.resume_unanswered_questions = signal_at_boundary
     if mode == "after-replay":
         start = MessageBus.start

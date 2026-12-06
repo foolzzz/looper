@@ -14,7 +14,7 @@ from ..card_actions import Card
 from ..log_redaction import redact
 from ..message import MessageEnvelope
 from . import outbound
-from .base import DeliveryReceipt, PostOutcome
+from .base import DeliveryReceipt, PostOutcome, transport_receipt
 from .outbound import ErrorClass
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,17 @@ class DirectAnswer:
         self.state = {**self.state, **changes}
         await self.bus.checkpoint_answer(self.envelope, self.state)
 
+    def _note_accepted(self, part: int) -> None:
+        """The transport has this part. Record it before a later await inside the send.
+
+        A card's text fallback keeps the fallback decision already stored on this state and records the accepted
+        text part in the same synchronous journal write. A restart then does not send that part again.
+        """
+        if part < self.state.get("next_part", 0):
+            return
+        self.state = {**self.state, "next_part": part + 1, "in_flight": False}
+        self.bus.journal.checkpoint_answer(self.envelope, self.state)
+
     async def send_part(self, part: int, send: Callable[[bool], Awaitable[str | None]], *,
                         formatted: bool = False, checkpoint_success: bool = True) -> DeliveryReceipt:
         if part < self.state.get("next_part", 0):
@@ -83,19 +94,25 @@ class DirectAnswer:
             remaining = self.deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
+            if part < self.state.get("next_part", 0):
+                return DeliveryReceipt(self.channel, True, external_id=self.state.get("external_id"))
             await self.save(in_flight=True)
             try:
                 async with asyncio.timeout(remaining):
-                    external_id = await send(formatted)
+                    with transport_receipt(lambda: self._note_accepted(part)):
+                        external_id = await send(formatted)
             except Exception as exc:
                 error_class, retry_after = outbound.classify(exc)
                 error = redact(str(exc))
                 if formatted and error_class == ErrorClass.REJECTED:
                     formatted = False
+                    if part < self.state.get("next_part", 0):
+                        return DeliveryReceipt(self.channel, True, external_id=self.state.get("external_id"))
                     await self.save(in_flight=True, plain=True)
                     try:
                         async with asyncio.timeout_at(self.deadline):
-                            external_id = await send(False)
+                            with transport_receipt(lambda: self._note_accepted(part)):
+                                external_id = await send(False)
                     except Exception as fallback:
                         error_class, retry_after = outbound.classify(fallback)
                         error = redact(str(fallback))

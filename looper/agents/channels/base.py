@@ -36,6 +36,16 @@ def note_transport_accepted() -> None:
         record()
 
 
+@contextmanager
+def transport_receipt(record: Callable[[], None]):
+    """Arm ``record`` for the send inside this block. The transport calls ``note_transport_accepted``."""
+    token = _transport_accepted.set(record)
+    try:
+        yield
+    finally:
+        _transport_accepted.reset(token)
+
+
 def _retrieve_task_error(task: asyncio.Task[Any]) -> None:
     if not task.cancelled():
         task.exception()
