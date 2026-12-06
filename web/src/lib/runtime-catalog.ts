@@ -36,7 +36,7 @@ export interface RuntimeLoginHelp {
 export const LOGIN_HELP: Record<string, RuntimeLoginHelp> = {
   codex: { check: "codex login status", signIn: "codex login", how: "with ChatGPT" },
   coco: { check: "coco login status", signIn: "coco login" },
-  agy: { check: "agy models", signIn: "agy" },
+  agy: { signIn: "agy" },
   grok: { signIn: "grok login" },
   "cursor-agent": { check: "cursor-agent status", signIn: "cursor-agent login" },
 };

@@ -23,9 +23,11 @@ def main() -> None:
     parser.add_argument("--version", action="store_true")
     parser.add_argument("command", nargs="?")
     parser.add_argument("--gemini-dir")
+    parser.add_argument("--log-file")
     parser.add_argument("--disable-telemetry", action="store_true")
     args, unknown = parser.parse_known_args()
     if args.version:
+        args.trace.write_text(json.dumps({"argv": sys.argv[5:]}) + "\n")
         print("agy 1.5.22")
         return
     scenario = args.scenario
@@ -72,6 +74,10 @@ def main() -> None:
         trace(message)
         method = message.get("method")
         if method == "initialize":
+            if scenario == "invalid_json":
+                print("ACP diagnostic", file=sys.stderr, flush=True)
+                print("invalid ACP JSON", flush=True)
+                return
             if scenario == "init_timeout":
                 continue
             if scenario == "auth_error":

@@ -9,6 +9,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -51,11 +52,11 @@ def _provider(runtime_type: str = "agy") -> ProviderSpec:
 
 def _launch(*, library: AgentLibrary | None = None, knowledge: AgentKnowledge | None = None, role: AgentType | None = None,
             access: Access | None = None, env: tuple[tuple[str, str], ...] = (),
-            read_dirs: tuple[str, ...] = ()) -> Launch:
+            read_dirs: tuple[str, ...] = (), version: str | None = None) -> Launch:
     provider = _provider()
     model = ModelSpec("model-agy", provider.id, MODEL, ApiProtocol.OPENAI_RESPONSES)
     resolved = ResolvedModel(model, provider, Endpoint(provider.id, model.protocol, ""))
-    profile = ResolvedAgentProfile("agent-agy", "agy/model", RuntimeSpec("rt-agy", "agy", "agy", "", AGY.capabilities),
+    profile = ResolvedAgentProfile("agent-agy", "agy/model", RuntimeSpec("rt-agy", "agy", "agy", "", AGY.capabilities, version=version),
                                    model.id, None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), knowledge or AgentKnowledge(),
                   role=role, access=access, read_dirs=read_dirs)
@@ -199,7 +200,7 @@ def test_the_command_is_pinned_and_never_carries_the_remote_or_skip_permission_f
     prompt.write_text("p")
     command = AGY.run_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=_launch())
     home = Path(command[3])
-    assert command == ["/bin/agy", "acp", "--gemini-dir", str(home), *ARGV_TAIL] and ARGV_TAIL == ("--disable-telemetry",)
+    assert command == ["/bin/agy", "acp", "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), *ARGV_TAIL] and ARGV_TAIL == ("--disable-telemetry",)
     assert home.parent == tmp_path / ".local" / "agy" / "runs"
     banned = ("--remote-agent", "--remote-control", "--dangerously-skip-permissions", "--ide-mcp-port", "-p", "--print",
               "--sandbox", "--effort", "--mode", "--settings")
@@ -287,7 +288,9 @@ def test_one_session_one_prompt_with_the_contract_first_and_the_model_selected(t
                                                {"type": "text", "text": "do the task"}]
     argv = _traced(trace)[0]["argv"]
     tail = argv[argv.index("acp"):]
-    assert tail[:2] == ["acp", "--gemini-dir"] and tail[3:] == ["--disable-telemetry"] and Path(tail[2]) == Path(command[3])
+    home = Path(tail[2])
+    assert tail == ["acp", "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), "--disable-telemetry"]
+    assert home.parent == tmp_path / ".local" / "agy" / "runs" and str(home) == command[3]
     assert not {"--remote-agent", "--remote-control", "--dangerously-skip-permissions"} & set(argv)
 
 
@@ -486,11 +489,55 @@ def test_extra_directories_go_to_session_new_without_duplicates(tmp_path):
 # --- Probe and project files ---
 
 
-def test_probe_reads_the_version_without_a_model_call(tmp_path):
+def test_probe_reads_the_version_inside_the_service_runtime_root(tmp_path, monkeypatch):
+    from looper.agents.runtimes import instructions
+
+    root = tmp_path / "runtime"
+    monkeypatch.setattr(instructions, "_runtime_root", root)
     executable, trace = _executable(tmp_path)
     probe = AGY.probe(executable)
     assert probe.error is None and probe.version == "agy 1.5.22" and probe.capabilities == AGY.capabilities
-    assert AGY.probe(str(tmp_path / "missing")).error and not trace.exists()
+    args = _traced(trace)[0]["argv"]
+    assert args[0:2] == ["--version", "--gemini-dir"]
+    home = Path(args[2]).parent
+    assert home.parent == root / ".local" / "agy" / "probes"
+    assert args[2:] == [str(home / "gemini"), "--log-file", str(home / "cli.log")]
+    assert not home.exists()
+    assert AGY.probe(str(tmp_path / "missing")).error
+
+
+def test_failed_process_run_keeps_acp_output_and_stderr_until_run_cleanup(tmp_path):
+    from looper.agents.runtimes.agy import RUN_HOME_IDLE_SEC, _remove_idle_homes
+    from looper.agents.tiers.worker import ProcessRun
+
+    async def check():
+        executable, _ = _executable(tmp_path, "invalid_json")
+        prompt = tmp_path / ".local" / "prompts" / "abc.md"
+        prompt.parent.mkdir(parents=True)
+        prompt.write_text("contract")
+        launch = _launch()
+        command = AGY.run_command(executable, cwd=tmp_path, prompt_file=prompt, launch=launch)
+        home = Path(command[command.index("--gemini-dir") + 1])
+        handle = ProcessRun(AGY, command, launch=launch, cwd=tmp_path, session_dir=None,
+                            prompt_file=prompt, label="failed Agy")
+        try:
+            await handle.launch()
+            await handle.channel.start("task")
+            async with asyncio.timeout(10):
+                events = [event async for event in handle.channel.events()]
+            assert events[-1]["is_error"]
+        finally:
+            await handle.end()
+        assert "ACP diagnostic" in await handle.error_output()
+        assert (home / "stderr.log").read_text() == "ACP diagnostic\n"
+        assert (home / "acp.stdout.log").read_text() == "invalid ACP JSON\n"
+        assert json.loads((home / "acp.requests.jsonl").read_text()) == {"id": 1, "method": "initialize"}
+        _remove_idle_homes(home.parent, time.time())
+        assert home.exists()
+        _remove_idle_homes(home.parent, time.time() + RUN_HOME_IDLE_SEC + 1)
+        assert not home.exists()
+
+    asyncio.run(check())
 
 
 def test_instruction_file_is_the_work_directorys_agents_md(tmp_path):

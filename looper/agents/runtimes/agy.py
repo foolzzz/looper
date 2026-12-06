@@ -2,7 +2,7 @@
 
 The ACP channel was verified against agy 1.5.22. CI uses a stand-in ACP server.
 
-- **A run** is one ``agy acp --gemini-dir <private> --disable-telemetry`` process: ACP v1 on stdio, one session,
+- **A run** is one ``agy acp --gemini-dir <private> --log-file <private>/cli.log --disable-telemetry`` process: ACP v1 on stdio, one session,
   one prompt (``agy_channel.AgyChannel``). The prompt is Looper's system prompt file, then the task, as two text
   parts: agy has no flag for a system prompt and no print-mode permission gate, so print mode is not used.
 - **Isolation** is ``--gemini-dir``: it points agy at a directory of Looper's own (``write_gemini_dir``) instead of
@@ -33,6 +33,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Iterable, Mapping
@@ -41,6 +42,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from ... import child_env
 from ..chat_scopes import LaunchMode
+from . import instructions
 from . import (ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, PromptBlock, ProviderBinding,
                ReadOnly, ReadOnlyNotEnforced, RunCost, RuntimeAdapter, RuntimeUnsupported)
 from .instructions import InstructionFile
@@ -218,8 +220,16 @@ class AgyRuntime(RuntimeAdapter):
     def probe(self, executable: str) -> Probe:
         """The version, from ``--version``: no model call, no login needed."""
         try:
-            done = subprocess.run([executable, "--version"], capture_output=True, text=True,
-                                  timeout=_PROBE_TIMEOUT_SEC, check=False, env=_base_env())
+            root = instructions.runtime_root().absolute() / ".local" / "agy" / "probes"
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                private = Path(directory)
+                gemini = private / "gemini"
+                gemini.mkdir(mode=0o700)
+                done = subprocess.run(
+                    [executable, "--version", "--gemini-dir", str(gemini), "--log-file", str(private / "cli.log")],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=_PROBE_TIMEOUT_SEC,
+                    check=False, env={**_base_env(), "HOME": directory}, cwd=directory)
         except FileNotFoundError:
             return Probe(None, self.capabilities, f"{executable!r} was not found")
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -229,20 +239,10 @@ class AgyRuntime(RuntimeAdapter):
             return Probe(None, self.capabilities, f"{executable} --version failed (exit code {done.returncode})")
         return Probe(first[:200], self.capabilities)
 
-    async def login_problem(self, provider: ProviderSpec, *, executable: str | None = None,
-                            launcher: Launcher = Launcher.NATIVE, wait: bool = True) -> str | None:
-        """Why a run with agy's own login cannot start now (``agy_login.launch_problem``): signed out, or the check
-        timed out or did not run. The executable is the profile's, else the absolute default, never ``PATH``."""
-        from . import agy_login
-
-        return await agy_login.launch_problem(executable or self.default_executable, wait=wait)
-
     async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
-        """Observe the account's quota windows (``agy_usage``: at most once a minute per process, and only with
-        ``engine.limit_signals.enabled`` on). Nothing to report to the operator."""
         from . import agy_usage
 
-        await agy_usage.observe(launch.profile.provider.id, command[0])
+        await agy_usage.observe(launch.profile.provider.id, command[0], version=launch.profile.runtime.version)
         return []
 
     def isolation_args(self, cwd: str | Path) -> list[str]:
@@ -287,14 +287,14 @@ class AgyRuntime(RuntimeAdapter):
 
     def run_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                     max_turns: int = 0, session_dir: Path | None = None) -> list[str]:
-        """``agy acp --gemini-dir <private> --disable-telemetry``; the prompt, the model, the servers and the
+        """``agy acp --gemini-dir <private> --log-file <private>/cli.log --disable-telemetry``; the prompt, the model, the servers and the
         directories travel over ACP, not on the command line."""
         args = self.launch_args(launch)  # refuses a provider it cannot run with before anything is written
         refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
         if refusal is not None:
             raise refusal
         home = write_gemini_dir(_local_dir(prompt_file))
-        return [executable, args[0], "--gemini-dir", str(home), *args[1:]]
+        return [executable, args[0], "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), *args[1:]]
 
     def run_channel(self, process: asyncio.subprocess.Process, *, launch: Launch, cwd: str | Path,
                     session_dir: Path | None = None, prompt_file: Path | None = None, max_turns: int = 0) -> RunChannel:
@@ -304,7 +304,8 @@ class AgyRuntime(RuntimeAdapter):
         servers, _ = acp_mcp_servers(launch.library, visible)
         directories = [*launch.knowledge.add_dirs, *launch.read_dirs]
         return AgyChannel(process, cwd=str(cwd), prompt_file=prompt_file, model=launch.model, mcp_servers=servers,
-                          directories=list(dict.fromkeys(directories)), read_only=launch.read_only)
+                          directories=list(dict.fromkeys(directories)), read_only=launch.read_only,
+                          run_dir=session_dir)
 
     def resident_session(self, label: str):
         raise RuntimeUnsupported("Agy resident sessions are not supported")

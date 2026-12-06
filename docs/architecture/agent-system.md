@@ -3425,7 +3425,7 @@ Manager tools.
   Code support for the task Manager. Explorer admission reports the same
   `read_only_not_enforced` reason. Agy has no steering, resume, mid-turn input,
   or plugin support and reports token usage. A run is one `agy acp --gemini-dir <private>
-  --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
+  --log-file <private>/cli.log --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
   Looper's prompt file and the task as two text parts, the model by
   `session/set_model`, the run's MCP servers and extra directories in
   `session/new` (never in a file). A refusal of the model or of a directory
@@ -3451,39 +3451,22 @@ Manager tools.
   launch, so the Agent Profile has to use another runtime for that
   repository or the file has to go. Without a repository the check stops
   below the operator's `HOME`. `AGENTS.md` and `.agents/skills` still load.
-  **Login:** agy keeps its login in the macOS login keychain, found through
-  `HOME`, so a run keeps the operator's real `HOME`; Looper never reads,
-  copies or passes the token, and never opens a login page. **Login check:**
-  `agy models` (no model call), run with the Profile's absolute executable
-  and never through `PATH`, 10 s timeout, answer cached for 30 s, is the
-  runtime's `login_problem`. Exit 1 with "Please sign in" is signed out: the
-  launch is refused and the `agy_login` check fails, which Needs-you shows
-  under `logins` as "agy 登录失效，请在终端运行 agy 重新登录". A timeout or any
-  other answer is a separate, unknown state (a warning, never reported as
-  signed out). An authentication error during a run (recognised by the CLI's
-  sign-in wording in the error text; no typed code for it is known) makes
-  the login suspect, not refused: the run's error starts with the notice,
-  the failure is typed `login`, the notice shows at once, and the probe cache
-  is dropped, so the next launch asks `agy models` again and the answer
-  decides (signed in: it starts; signed out: the notice). A successful run
-  ends the suspicion. The probe and the usage poll run in a neutral working
-  directory, and the probe subprocess never runs under a lock the server's
-  event loop takes; callers share one probe in flight. The Agent Profile's
-  executable must be an absolute path (a command name is refused when the
-  Profile is checked). The hooks check runs once, when the launch command is
-  built: a hooks file created during a run is seen at the next launch.
-  Startup checks the login only when an Agent Profile uses Agy. The provider
-  view reports the state for the installed executable. **Limits:** after a run,
-  `agy usage --json` is read at most once a minute per server process
-  (`agy_usage`), only while `engine.limit_signals.enabled` is on, and stores
-  the used share, reset time and window length of each quota group's
-  five-hour and weekly windows as `agy_<group>_5h` and `agy_<group>_weekly`.
-  View these windows in Settings → LLM Providers → agy-login → Quota.
-  The JSON shape is an assumption until it is confirmed against real output;
-  a different shape, a missing or out-of-range field stores nothing for that
-  window (and logs a debug line), never a made-up value. A 429 JSON-RPC
-  error (code or status) or an error message with rate-limit or quota words
-  fails the run as `rate_limit` (typed for the status, text for the words).
+  Agy's ACP log is directed to `cli.log` with `--log-file`. The private run
+  directory also keeps `stderr.log`, the ACP stdout stream, and outgoing
+  request envelopes without parameters. As with Codex run homes, creation
+  of a new run sweeps homes idle for over a day, removing their logs together.
+  Version detection uses an isolated HOME, Gemini directory and log path
+  under the server runtime root and removes the probe directory on completion.
+  **Login:** Agy runs keep the operator's HOME for the macOS login keychain.
+  Looper learns the login status from ACP successes and authentication errors,
+  which surface in Needs you and the provider view. An operator can retry a
+  run after signing back in. Agy 1.5.25's `models` help does not list an
+  isolated Gemini directory or log option, so Looper skips that login probe.
+  **Limits:** no Agy version currently has a verified model-free quota
+  collector. The Agent Runtimes page shows that quota is unavailable and
+  Looper writes no quota windows for Agy. A 429 JSON-RPC error (code or
+  status) or a rate-limit error message still fails the run as `rate_limit`
+  (typed for the status, text for the words).
   **Sandbox:** a task Manager's shell cannot read `~/.gemini` (sessions,
   MCP configuration with its keys, hooks), `~/Library/Application
   Support/antigravity` or `~/Library/Keychains` (the login item). The task

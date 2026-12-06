@@ -634,6 +634,7 @@ class ProcessRun:
         self._runtime_root, self._task_budget_usd = runtime_root, task_budget_usd
         self._runtime, self._command, self._launch = runtime, command, launch
         self._cwd, self._session_dir, self._label = cwd, session_dir, label
+        self._agy_dir = Path(command[command.index("--gemini-dir") + 1]) if runtime.type == "agy" else None
         self._prompt_file, self._max_turns = prompt_file, max_turns
         self.process: asyncio.subprocess.Process | None = None
         self._channel: RunChannel | None = None
@@ -700,15 +701,19 @@ class ProcessRun:
         try:
             if self._runtime.type != "acp":
                 environment = self._launch.environment()
-            self.process = await proc_tree.spawn(
-                *command, cwd=self._cwd, env=environment,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            # Give Agy a file descriptor, so even stderr written before ACP starts is kept without filling a pipe.
+            with contextlib.ExitStack() as stack:
+                stderr = (stack.enter_context((self._agy_dir / "stderr.log").open("xb"))
+                          if self._agy_dir is not None else asyncio.subprocess.PIPE)
+                self.process = await proc_tree.spawn(
+                    *command, cwd=self._cwd, env=environment,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr)
         except OSError as exc:
             raise RunStartError(str(exc)) from exc
         try:
             self._channel = self._runtime.run_channel(self.process, launch=self._launch, cwd=self._cwd,
-                                                       session_dir=self._session_dir, prompt_file=self._prompt_file,
-                                                       max_turns=self._max_turns)
+                                                       session_dir=self._agy_dir or self._session_dir,
+                                                       prompt_file=self._prompt_file, max_turns=self._max_turns)
         except BaseException:
             await self.end()
             raise
@@ -735,6 +740,10 @@ class ProcessRun:
 
     async def error_output(self) -> str:
         assert self.process is not None
+        if self._agy_dir is not None:
+            with (self._agy_dir / "stderr.log").open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4_000))
+                return stream.read(4_000).decode("utf-8", errors="replace")
         return await stderr_tail(self.process.stderr, STDERR_DRAIN_SEC)
 
     def dropped_input(self) -> list[str]:

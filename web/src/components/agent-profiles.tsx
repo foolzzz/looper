@@ -113,7 +113,8 @@ function providerLoginText(login: ProviderLogin | null): string {
 function LoginHint({ provider, typeLabel, claude }: { provider: Provider; typeLabel: string; claude?: SelfCheck | null }) {
   const own = provider.login;
   const text = own ? providerLoginText(own) : loginText(claude);
-  const failing = own ? !loginUsable(own.state) : claude?.status === "fail";
+  const unknownAgyLogin = provider.oauth_runtime_type === "agy" && own?.state === "unknown";
+  const failing = own ? !unknownAgyLogin && !loginUsable(own.state) : claude?.status === "fail";
   const help = LOGIN_HELP[provider.oauth_runtime_type ?? ""] ?? { signIn: "" };
   let fix: React.ReactNode = null;
   if (!own && failing) {

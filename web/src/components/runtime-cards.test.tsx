@@ -219,6 +219,14 @@ describe("Agent Runtimes", () => {
     expect(fact(node, "Roles")).toContain("Worker: can runReviewer: can run");
   });
 
+  it("shows that quota is unavailable for the detected Agy version", async () => {
+    body.runtime_types[0] = { ...body.runtime_types[0], type: "agy", runtime_id: "rt-agy" };
+    body.runtimes = [runtime({ type: "agy", runtime_id: "rt-agy", path: "/bin/agy", version: "1.5.25" })];
+    await show();
+    const node = [...container.querySelectorAll("h3")].find((h) => h.textContent === "Agy CLI")!.closest("li")!;
+    expect(fact(node, "Quota")).toBe("Unavailable for this Agy version");
+  });
+
   it("shows an in-process runtime without PATH guidance", async () => {
     api();
     await show();

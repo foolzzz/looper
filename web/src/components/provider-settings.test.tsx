@@ -500,6 +500,15 @@ it.each([
   expect([...container.querySelectorAll("button")].some((button) => button.textContent?.includes("Use the login again"))).toBe(false);
 });
 
+it("shows that Agy login is checked during runs before any result is available", async () => {
+  data.providers = [account({ vendor_type: "agy-login", auth: "oauth", oauth_runtime_type: "agy",
+    api_key: null, endpoints: [endpoint("openai-responses", "")],
+    login: { state: "unknown", detail: "Checked during an Agy run" } })];
+  await render(false);
+  expect(container.textContent).toContain("Login: Checked during an Agy run");
+  expect(container.textContent).not.toContain("Login not usable");
+});
+
 it("shows Agy's reported login problem and terminal sign-in command", async () => {
   data.providers = [account({ vendor_type: "agy-login", auth: "oauth", oauth_runtime_type: "agy",
     api_key: null, endpoints: [endpoint("openai-responses", "")],

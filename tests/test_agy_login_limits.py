@@ -8,8 +8,6 @@ import json
 import logging
 import os
 import stat
-import threading
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -35,12 +33,8 @@ USAGE = {"groups": [
 
 
 @pytest.fixture(autouse=True)
-def fresh_state():
-    agy_login.forget_probe()
-    agy_usage.forget_polls()
-    yield
-    agy_login.forget_probe()
-    agy_usage.forget_polls()
+def fresh_state(monkeypatch):
+    monkeypatch.setattr(agy_login, "_status", None)
 
 
 def _binary(tmp_path: Path, body: str, name: str = "agy") -> tuple[str, Path]:
@@ -63,257 +57,20 @@ def _calls(counter: Path) -> list[str]:
     return counter.read_text().splitlines() if counter.exists() else []
 
 
-# --- The login probe ---
+def test_login_status_comes_only_from_acp_runs(tmp_path):
+    executable, calls = _binary(tmp_path, "exit 1")
+    assert asyncio.run(agy_login.login_view(executable))["state"] == "unknown"
+    assert asyncio.run(AGY.login_problem(_provider(), executable=executable)) is None
 
+    _, events, _ = _run(tmp_path, "auth_error", "signed-out")
+    assert events[-1]["login_required"] is True
+    assert asyncio.run(agy_login.login_view(executable))["state"] == "not_logged_in"
+    assert asyncio.run(AGY.login_problem(_provider(), executable=executable)) is None
 
-@pytest.mark.parametrize(("body", "state"), [
-    ("echo gemini-4-neon-low", agy_login.LoginState.LOGGED_IN),
-    ("echo 'Please sign in to continue' >&2; exit 1", agy_login.LoginState.NOT_LOGGED_IN),
-    ("echo 'PLEASE SIGN IN' ; exit 1", agy_login.LoginState.NOT_LOGGED_IN),
-    ("echo boom >&2; exit 2", agy_login.LoginState.UNKNOWN),
-    ("echo 'something else' >&2; exit 1", agy_login.LoginState.UNKNOWN),
-])
-def test_agy_models_answers_map_to_login_states(tmp_path, body, state):
-    executable, counter = _binary(tmp_path, body)
-    assert agy_login.probe_login(executable).state is state
-    assert _calls(counter) == ["models"]  # `agy models` and nothing that calls a model
-
-
-def test_a_timeout_is_its_own_state_and_never_signed_out(tmp_path, monkeypatch):
-    monkeypatch.setattr(agy_login, "PROBE_TIMEOUT_SEC", 0.3)
-    executable, _ = _binary(tmp_path, "exec sleep 5")
-    status = agy_login.probe_login(executable)
-    assert status.state is agy_login.LoginState.TIMED_OUT
-    problem = asyncio.run(agy_login.launch_problem(executable))
-    assert problem and problem != agy_login.SIGNED_OUT_NOTICE and "超时" in problem
-
-
-def test_a_missing_binary_is_unknown_not_signed_out(tmp_path):
-    status = agy_login.probe_login(str(tmp_path / "no-agy"))
-    assert status.state is agy_login.LoginState.UNKNOWN and "not found" in status.detail
-
-
-def test_signed_out_gives_the_notice_and_signed_in_gives_none(tmp_path):
-    out, _ = _binary(tmp_path, "echo 'Please sign in' >&2; exit 1", "out")
-    inside, _ = _binary(tmp_path, "echo ok", "inside")
-    assert asyncio.run(agy_login.launch_problem(out)) == "agy 登录失效，请在终端运行 agy 重新登录"
-    assert asyncio.run(agy_login.launch_problem(inside)) is None
-
-
-def test_the_answer_is_cached_for_the_ttl_and_probed_again_after_it(tmp_path, monkeypatch):
-    executable, counter = _binary(tmp_path, "echo ok")
-    for _ in range(3):
-        asyncio.run(agy_login.launch_problem(executable))
-    assert len(_calls(counter)) == 1
-    monkeypatch.setattr(agy_login, "_PROBE_TTL_SEC", -1.0)
-    asyncio.run(agy_login.launch_problem(executable))
-    assert len(_calls(counter)) == 2
-
-
-def test_wait_false_starts_no_probe(tmp_path):
-    executable, counter = _binary(tmp_path, "echo 'Please sign in'; exit 1")
-    assert asyncio.run(agy_login.launch_problem(executable, wait=False)) is None
-    assert _calls(counter) == []
-    asyncio.run(agy_login.launch_problem(executable))
-    assert asyncio.run(agy_login.launch_problem(executable, wait=False)) == agy_login.SIGNED_OUT_NOTICE
-
-
-def test_the_probe_runs_the_profiles_absolute_executable_never_the_one_on_path(tmp_path, monkeypatch):
-    shim_dir = tmp_path / "shim"
-    shim_dir.mkdir()
-    shim, shim_calls = _binary(shim_dir, "echo shim", "agy")
-    mine, my_calls = _binary(tmp_path, "echo ok", "agy")
-    monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
-    assert asyncio.run(AGY.login_problem(_provider(), executable=mine)) is None
-    assert _calls(my_calls) == ["models"] and _calls(shim_calls) == []
-    # With no executable named the adapter uses its absolute default, not a bare "agy".
-    assert os.path.isabs(AgyRuntime.default_executable)
-
-
-def test_the_adapters_login_problem_is_the_signed_out_notice(tmp_path):
-    executable, _ = _binary(tmp_path, "echo 'Please sign in' >&2; exit 1")
-    assert asyncio.run(AGY.login_problem(_provider(), executable=executable)) == agy_login.SIGNED_OUT_NOTICE
-
-
-# --- A run's authentication error and the failure types ---
-
-
-def test_an_acp_authentication_error_in_a_run_shows_the_notice_and_the_next_launch_probes_again(tmp_path):
-    inside, counter = _binary(tmp_path, "echo ok")
-    assert asyncio.run(agy_login.launch_problem(inside)) is None  # the probe says signed in
-    assert len(_calls(counter)) == 1
-    _, events, _ = _run(tmp_path, "auth_error", "failing")
-    result = events[-1]
-    assert result["login_required"] is True and result["errors"][0].startswith(agy_login.SIGNED_OUT_NOTICE)
-    # Never a silent failure: the notice shows at once, from what a view knows without asking agy.
-    assert agy_login.cached_status(inside).state is agy_login.LoginState.NOT_LOGGED_IN
-    # The operator signed in again: the launch is not refused on the run's word, the fresh probe decides and starts.
-    assert asyncio.run(agy_login.launch_problem(inside)) is None
-    assert len(_calls(counter)) == 2
-    assert agy_login.cached_status(inside).state is agy_login.LoginState.LOGGED_IN
-
-
-def test_still_signed_out_after_an_in_run_failure_the_probe_gives_the_notice(tmp_path):
-    outside, counter = _binary(tmp_path, "echo 'Please sign in' >&2; exit 1")
-    _run(tmp_path, "auth_error", "failing")
-    assert asyncio.run(agy_login.launch_problem(outside)) == agy_login.SIGNED_OUT_NOTICE
-    assert len(_calls(counter)) == 1
-
-
-def test_a_probe_in_flight_when_a_run_reports_a_sign_out_does_not_publish_its_old_answer(tmp_path):
-    release = tmp_path / "release"
-    inside, counter = _binary(tmp_path, f'while [ ! -e "{release}" ]; do sleep 0.05; done; echo ok')
-    done = []
-    thread = threading.Thread(target=lambda: done.append(agy_login.cached_probe(inside)))
-    thread.start()
-    deadline = time.monotonic() + 5
-    while not _calls(counter) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    agy_login.note_run_signed_out()
-    release.write_text("go")
-    thread.join(10)
-    assert done and done[0].state is agy_login.LoginState.LOGGED_IN  # its caller gets the answer
-    assert agy_login._probed == {}  # but the cache does not keep it: the next launch asks again
-
-
-def test_a_launch_after_a_mark_never_takes_the_answer_of_a_probe_that_started_before_it(monkeypatch):
-    """Review S1: probe A is in flight, a run reports a sign-out, then a launch begins: it must get its own probe."""
-    started = [threading.Event(), threading.Event()]
-    release_first = threading.Event()
-    calls = []
-
-    def fake_probe(_executable):
-        index = len(calls)
-        calls.append(index)
-        started[index].set()
-        if index == 0:
-            release_first.wait(10)
-            return agy_login.LoginStatus(agy_login.LoginState.LOGGED_IN, "signed in")  # the pre-mark answer
-        return agy_login.LoginStatus(agy_login.LoginState.NOT_LOGGED_IN, agy_login.SIGNED_OUT_NOTICE)
-
-    monkeypatch.setattr(agy_login, "probe_login", fake_probe)
-    answers = {}
-    first = threading.Thread(target=lambda: answers.setdefault("first", agy_login.cached_probe("/x/agy")))
-    first.start()
-    assert started[0].wait(5)
-    agy_login.note_run_signed_out()
-    later = threading.Thread(target=lambda: answers.setdefault("later", agy_login.cached_probe("/x/agy")))
-    later.start()
-    later.join(3)  # with its own probe it answers while the first is still blocked
-    release_first.set()
-    first.join(10)
-    later.join(10)
-    assert answers["later"].state is agy_login.LoginState.NOT_LOGGED_IN
-    assert answers["first"].state is agy_login.LoginState.LOGGED_IN  # its caller still gets what it asked
-    assert len(calls) == 2
-    assert agy_login._probed["/x/agy"][1].state is agy_login.LoginState.NOT_LOGGED_IN  # the stale one never published
-
-
-def test_a_mark_between_a_probes_generation_compare_and_its_publish_is_not_lost(monkeypatch):
-    """Review S2: a mark landing after the compare and before the cache write must survive the publish."""
-
-    class MarkingDict(dict):
-        armed = True
-
-        def __setitem__(self, key, value):  # the cache write: the point after the compare
-            if self.armed:
-                self.armed = False
-                marker = threading.Thread(target=agy_login.note_run_signed_out)
-                marker.start()
-                marker.join(1)  # unlocked it finishes right here; under the lock it waits for the publish
-                self.marker = marker
-            super().__setitem__(key, value)
-
-    marking = MarkingDict()
-    monkeypatch.setattr(agy_login, "_probed", marking)
-    monkeypatch.setattr(agy_login, "probe_login",
-                        lambda _e: agy_login.LoginStatus(agy_login.LoginState.LOGGED_IN, "signed in"))
-    agy_login.cached_probe("/x/agy")
-    marking.marker.join(10)
-    assert agy_login._reported is not None, "the newer suspicion was cleared by the older probe's publish"
-    assert agy_login._probed == {}, "the older answer stayed in the cache after the newer mark"
-
-
-def test_an_unrelated_error_that_mentions_credentials_or_authorization_is_not_a_sign_out(tmp_path):
-    for scenario in ("mcp_authorization_error",):
-        _, events, _ = _run(tmp_path, scenario, scenario)
-        assert "login_required" not in events[-1]
-    assert agy_login.cached_status("x") is None
-
-
-def test_a_probe_that_takes_seconds_never_delays_the_event_loops_notes(tmp_path):
-    slow, counter = _binary(tmp_path, "sleep 2; echo ok")
-    thread = threading.Thread(target=agy_login.cached_probe, args=(slow,))
-    thread.start()
-    deadline = time.monotonic() + 5
-    while not _calls(counter) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert _calls(counter), "the probe subprocess did not start"
-    started = time.monotonic()
-    agy_login.note_run_succeeded()
-    agy_login.note_run_signed_out()
-    agy_login.note_run_succeeded()
-    elapsed = time.monotonic() - started
-    still_probing = thread.is_alive()
-    thread.join(10)
-    assert elapsed < 0.5, f"the notes waited {elapsed:.2f} s for the probe"
-    assert still_probing, "the probe finished before the notes ran: the measurement means nothing"
-
-
-def test_callers_during_a_probe_share_it(tmp_path):
-    release = tmp_path / "release"
-    slow, counter = _binary(tmp_path, f'while [ ! -e "{release}" ]; do sleep 0.05; done; echo ok')
-    answers = []
-    threads = [threading.Thread(target=lambda: answers.append(agy_login.cached_probe(slow))) for _ in range(4)]
-    for thread in threads:
-        thread.start()
-    deadline = time.monotonic() + 5
-    while not _calls(counter) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    time.sleep(0.2)
-    release.write_text("go")
-    for thread in threads:
-        thread.join(10)
-    assert len(_calls(counter)) == 1 and [a.state for a in answers] == [agy_login.LoginState.LOGGED_IN] * 4
-
-
-def test_a_run_success_keeps_a_signed_in_answer_and_drops_a_signed_out_one(tmp_path):
-    inside, counter = _binary(tmp_path, "echo ok")
-    asyncio.run(agy_login.launch_problem(inside))
-    agy_login.note_run_succeeded()
-    asyncio.run(agy_login.launch_problem(inside))
-    assert len(_calls(counter)) == 1  # successful runs do not multiply probes
-    outside, _ = _binary(tmp_path, "echo 'Please sign in'; exit 1", "agy2")
-    asyncio.run(agy_login.launch_problem(outside))
-    agy_login.note_run_succeeded()
-    assert agy_login.cached_status(outside) is None
-
-
-def test_the_probe_and_the_usage_poll_run_in_a_neutral_directory(tmp_path):
-    marker = tmp_path / "cwd.txt"
-    executable, _ = _binary(tmp_path, f'pwd -P >> "{marker}"; echo ok')
-    agy_login.probe_login(executable)
-    agy_usage.run_usage(executable)
-    here = {Path(line).resolve() for line in marker.read_text().splitlines()}
-    assert here == {Path(os.sep).resolve()}
-
-
-def test_a_relative_executable_is_refused_by_the_profile_check_and_never_probed(tmp_path, monkeypatch):
-    with pytest.raises(RuntimeUnsupported, match="absolute"):
-        AGY.check_pairing(_provider(), "gemini-4-neon-low", executable="agy")
-    AGY.check_pairing(_provider(), "gemini-4-neon-low", executable=str(tmp_path / "agy"))
-    AGY.check_pairing(_provider(), "gemini-4-neon-low", executable="")
-    shim, shim_calls = _binary(tmp_path, "echo ok", "agy")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    assert agy_login.probe_login("agy").state is agy_login.LoginState.UNKNOWN
-    assert agy_usage.run_usage("agy") is None
-    assert _calls(shim_calls) == []
-
-
-def test_other_run_failures_leave_the_login_state_alone(tmp_path):
-    _run(tmp_path, "model_error", "failing")
-    assert agy_login.cached_status("x") is None
+    _, events, _ = _run(tmp_path, "success", "signed-in")
+    assert not events[-1]["is_error"]
+    assert asyncio.run(agy_login.login_view(executable))["state"] == "logged_in"
+    assert _calls(calls) == []
 
 
 def test_failure_signals_for_login_and_rate_limits(tmp_path):
@@ -356,16 +113,10 @@ def test_a_signed_out_login_is_a_failing_login_check_that_needs_you_lists():
     assert agy_login.SIGNED_OUT_NOTICE in items[0]["facts"]["detail"]
 
 
-@pytest.mark.parametrize("state", [agy_login.LoginState.TIMED_OUT, agy_login.LoginState.UNKNOWN])
-def test_a_timeout_or_unknown_answer_is_a_warning_not_a_login_failure(state):
-    check = self_check.check_agy_login(1, agy_login.LoginStatus(state, "detail"))
-    assert check.status == self_check.WARN and attention._login_items([check.to_dict()]) == []
-
-
-def test_the_agy_login_check_is_skipped_without_an_agent_profile_or_a_database():
+def test_the_agy_login_check_is_skipped_without_an_observation():
     assert self_check.check_agy_login(0, None).status == self_check.SKIP
     assert self_check.check_agy_login(None, None).status == self_check.SKIP
-    assert self_check.check_agy_login(1, None).status == self_check.PENDING
+    assert self_check.check_agy_login(1, None).status == self_check.SKIP
     ok = self_check.check_agy_login(1, agy_login.LoginStatus(agy_login.LoginState.LOGGED_IN, "signed in"))
     assert ok.status == self_check.OK
 
@@ -388,12 +139,11 @@ def test_startup_login_check_without_profiles_never_probes(monkeypatch, tmp_path
     executable, _ = _binary(tmp_path, "echo gemini-4-neon-low")
     monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", executable)
     monkeypatch.setattr(profile_registry, "login_profile_count", no_profiles)
-    monkeypatch.setattr(agy_login, "cached_probe", lambda *_: pytest.fail("unexpected probe"))
     assert asyncio.run(self_check.agy_login_check()).status == self_check.SKIP
 
 
 @pytest.mark.parametrize("installed", [False, True])
-def test_startup_login_check_only_probes_an_installed_agy_with_profiles(monkeypatch, tmp_path, installed):
+def test_startup_login_check_never_executes_models(monkeypatch, tmp_path, installed):
     from unittest.mock import AsyncMock
 
     from looper.db import profile_registry
@@ -403,8 +153,7 @@ def test_startup_login_check_only_probes_an_installed_agy_with_profiles(monkeypa
     monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", executable)
     monkeypatch.setattr(profile_registry, "login_profile_count", AsyncMock(return_value=1))
     result = asyncio.run(self_check.agy_login_check())
-    assert result.status == (self_check.OK if installed else self_check.SKIP)
-    assert _calls(calls) == (["models"] if installed else [])
+    assert result.status == self_check.SKIP and _calls(calls) == []
 
 
 def test_upgrade_preserves_a_custom_agy_login_name_and_quota_source(monkeypatch):
@@ -527,60 +276,15 @@ def collected(monkeypatch):
     return stored
 
 
-def test_usage_is_polled_once_a_minute_per_process_however_many_runs(tmp_path, collected):
-    executable, counter = _binary(tmp_path, f"echo '{json.dumps(USAGE)}'")
-    first = asyncio.run(agy_usage.observe("prov-a", executable))
-    second = asyncio.run(agy_usage.observe("prov-b", executable))
-    assert len(first) == 4 and second == [] and _calls(counter) == ["usage --json"]
-    assert {provider for provider, _, _ in collected} == {"prov-a"} and len(collected) == 4
+@pytest.mark.parametrize("version", [None, "unparseable", "1.5.25", "9.0.0"])
+def test_after_run_does_not_collect_quota_for_unverified_version(tmp_path, collected, monkeypatch, version):
+    def usage_called(*_):
+        pytest.fail("unverified Agy version attempted to collect quota")
 
-
-def test_a_failed_poll_also_spends_the_interval_and_stores_nothing(tmp_path, collected):
-    executable, counter = _binary(tmp_path, "echo garbage; exit 1")
-    assert asyncio.run(agy_usage.observe("prov-a", executable)) == []
-    assert asyncio.run(agy_usage.observe("prov-a", executable)) == []
-    assert _calls(counter) == ["usage --json"] and collected == []
-
-
-def test_unreadable_output_stores_no_value(tmp_path, collected):
-    executable, _ = _binary(tmp_path, "echo '{\"groups\": [{\"name\": \"Gemini\", \"weekly\": {\"remaining\": 5}}]}'")
-    assert asyncio.run(agy_usage.observe("prov-a", executable)) == [] and collected == []
-
-
-def test_nothing_is_polled_while_limit_signals_are_off(tmp_path, monkeypatch):
-    async def off(**_):
-        return False
-
-    monkeypatch.setattr(limit_signals, "enabled", off)
-    executable, counter = _binary(tmp_path, "echo '{}'")
-    assert asyncio.run(agy_usage.observe("prov-a", executable)) == [] and _calls(counter) == []
-
-
-def test_quota_observation_reaches_the_provider_limits_view(tmp_path, monkeypatch):
-    from looper.agents import limit_signals
-    from looper.db import system_settings
-    from tests.db_support import run_db
-
-    future = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
-    payload = {"groups": [{"name": "Gemini", "five_hour": {"remaining_percent": 91, "resets_at": future},
-                           "weekly": {"remaining_percent": 60, "resets_at": future}}]}
-    executable, calls = _binary(tmp_path, "echo '" + json.dumps(payload) + "'")
-
-    async def check(pool):
-        await system_settings.put_settings({limit_signals.KEY: "true"}, pool=pool)
-        await agy_usage.observe("prov-agy-login", executable)
-        provider, = (await limit_signals.limits("prov-agy-login"))["providers"]
-        assert [(window["window_name"], window["source"]) for window in provider["windows"]] == [
-            ("agy_gemini_5h", "agy_usage"), ("agy_gemini_weekly", "agy_usage")]
-        assert _calls(calls) == ["usage --json"]
-
-    run_db(check, monkeypatch)
-
-
-def test_after_run_observes_with_the_runs_executable_and_reports_nothing(tmp_path, collected):
-    executable, counter = _binary(tmp_path, f"echo '{json.dumps(USAGE)}'")
-    assert asyncio.run(AGY.after_run(_launch(), [executable, "acp"])) == []
-    assert _calls(counter) == ["usage --json"] and {provider for provider, _, _ in collected} == {"prov-agy"}
+    monkeypatch.setattr(agy_usage, "run_usage", usage_called)
+    executable, calls = _binary(tmp_path, "exit 1")
+    assert asyncio.run(AGY.after_run(_launch(version=version), [executable, "acp"])) == []
+    assert _calls(calls) == [] and collected == []
 
 
 # --- The workspace hooks refusal ---

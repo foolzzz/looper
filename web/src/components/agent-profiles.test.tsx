@@ -720,13 +720,16 @@ describe("Agent Profiles", () => {
       ...registry.runtimes[0], type: "agy", type_label: "Agy", runtime_id: "rt-agy",
       protocols: ["openai-responses"], auth_kinds: ["oauth"], roles: [...roles],
     });
-    registry.providers.push(provider("agy-login", { auth: "oauth", oauth_runtime_type: "agy", suggested_models: [] }));
+    registry.providers.push(provider("agy-login", { auth: "oauth", oauth_runtime_type: "agy", suggested_models: [],
+      login: { state: "unknown", detail: "Checked during an Agy run" } }));
     registry.models = registeredModels(["operator-selected-model"], "agy-login", "openai-responses");
     await show(null);
     await input("Name *", "Agy Worker");
     await input("Model *", "operator-selected-model");
     await choose("Protocol *", "openai-responses");
     await choose("Provider *", "agy-login");
+    expect(container.textContent).toContain("Checked during an Agy run");
+    expect(container.textContent).not.toContain("on the server's machine");
     await submit();
     expect(requests[0].body).toMatchObject({
       runtime_id: "rt-agy", model_id: "agy-login-operator-selected-model",

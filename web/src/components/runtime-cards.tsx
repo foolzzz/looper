@@ -111,6 +111,9 @@ function RuntimeCard({ type, runtime, launcher }: { type: RuntimeType | undefine
             </p>
           )}
         </Fact>
+        {agy && !agyMissing && (
+          <Fact label="Quota">Unavailable for this Agy version</Fact>
+        )}
         <Fact label="Roles">
           <span className="flex flex-wrap gap-x-3 gap-y-0.5">
             {ROLES.map((role) => {
