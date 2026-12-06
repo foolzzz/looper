@@ -123,6 +123,7 @@ class _FirstByteWriter:
 # wheel serves the copy staged into the package (looper/web/dashboard).
 _CHECKOUT_DASHBOARD = Path(__file__).resolve().parents[2] / "web" / "dist"
 _PACKAGED_DASHBOARD = Path(__file__).resolve().parents[1] / "web" / "dashboard"
+_DASHBOARD_BUILD_FIX = "Run `npm run build --prefix web` from the source checkout, then restart Looper"
 
 
 def default_static_dir() -> Path:
@@ -320,6 +321,14 @@ class AgentHTTPServer:
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
         self._static_dir = static_dir or default_static_dir()
+        self._dashboard_assets_check: self_check.Check | None = None
+        if (static_dir is None and self._static_dir == _PACKAGED_DASHBOARD
+                and not (self._static_dir / "index.html").is_file()):
+            self._dashboard_assets_check = self_check.Check(
+                "dashboard_assets", "Dashboard assets", self_check.WARN,
+                "No dashboard index.html found in web/dist or looper/web/dashboard",
+                _DASHBOARD_BUILD_FIX,
+            )
         # Dashboard file bytes keyed by the resolved (path, st_mtime_ns, st_size). The stat and any
         # blocking open() run in a worker thread; only files at or below the per-file cap are stored.
         self._static_cache: dict[tuple[Path, int, int], bytes] = {}
@@ -436,6 +445,8 @@ class AgentHTTPServer:
         self._server = await asyncio.start_server(
             self._handle_connection, self._host, self._port
         )
+        if self._dashboard_assets_check is not None:
+            self_check.log_problems([self._dashboard_assets_check])
         catchup: attention.CatchupChecks | None = getattr(self._channels, "catchup_checks", None)
         attention.use_status_checks(self._checks_now, catchup=catchup)
         if self._port == 0:
@@ -1717,6 +1728,8 @@ class AgentHTTPServer:
         checks = [now.get(check.get("id"), check) if check.get("id") in now else
                   self._check_results.get(check.get("id"), check) if check.get("id") in self_check.CLAUDE_CHECK_IDS
                   else check for check in self._self_checks]
+        if self._dashboard_assets_check is not None:
+            checks.append(self._dashboard_assets_check.to_dict())
         if (registry := getattr(self, "_channels", None)) is not None:
             checks.extend(await attention.settle_catchup_checks(registry.start_checks()))
         if (failed_sign_ins := self._login_limiter.recent_failures()) > operator_auth.ATTEMPT_ALERT_FAILURES:
@@ -2368,6 +2381,16 @@ class AgentHTTPServer:
                     file_path = index_path
                     resolved = index_path.resolve()
                     page = True
+                elif (check := self._dashboard_assets_check) is not None:
+                    await self._sign_in_response(
+                        writer, HTTP_503,
+                        '<!doctype html><html lang="en"><meta charset="utf-8">'
+                        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                        "<title>Looper dashboard unavailable</title>"
+                        "<h1>Looper dashboard unavailable</h1>"
+                        f"<p>{html.escape(check.detail)}.</p><p>{html.escape(check.fix)}.</p></html>",
+                    )
+                    return
                 else:
                     writer.write(_json_response(HTTP_404, {"error": "not found"}))
                     await writer.drain()
