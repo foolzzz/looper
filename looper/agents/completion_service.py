@@ -32,6 +32,7 @@ from typing import Any
 
 from ..db import manager_events as store
 from . import completion_events
+from .channels.startup_gate import OutboundStartupGate
 from .completion_events import Target
 from .drain import DrainState
 from .message import manager_address
@@ -57,12 +58,14 @@ def health() -> dict[str, Any] | None:
 class CompletionService:
     def __init__(self, *, bus: Any, manager_running: Callable[[str], bool], running_managers: Callable[[], list[str]],
                  interval: float = TICK_SECONDS, drain: DrainState | None = None,
+                 outbound_gate: OutboundStartupGate | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._bus = bus
         self._manager_running = manager_running
         self._running_managers = running_managers
         self._interval = interval
         self._drain = drain
+        self._outbound_gate = outbound_gate
         self._clock = clock
         self._woken = asyncio.Event()
         self._sent: dict[tuple[str, str, str], float] = {}  # when each chat's wake-up was last queued
@@ -102,6 +105,10 @@ class CompletionService:
         await cancel_tasks([task], again_after=SERVICE_STOP_AGAIN_SEC)
 
     async def _loop(self) -> None:
+        if self._outbound_gate is not None:
+            # Keep notices pending until writes can go out. A claimed notice
+            # left in flight by a restart would be treated as uncertain.
+            await self._outbound_gate.wait_until_open()
         while True:
             self._woken.clear()
             try:
