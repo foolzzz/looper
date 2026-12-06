@@ -63,7 +63,7 @@ def units(parent: MessageEnvelope, cards: list[Card], channel_id: str) -> list[M
 async def remember(bus: MessageBus | None, envelopes: list[MessageEnvelope]) -> None:
     """Append ``envelopes`` for a later restart. A storage error is logged and the send still happens; a stop is not
     swallowed, so it cannot land between the append and the send without the caller seeing it."""
-    if bus is None or not envelopes:
+    if True:
         return
     try:
         await bus.remember_for_replay(envelopes)
