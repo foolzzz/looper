@@ -174,15 +174,15 @@ async def recover(channel_id: str, now: datetime, keyed_window: float, *, pool: 
         """, channel_id, now, now-timedelta(seconds=keyed_window), keyed_window > 0)
 
 
-async def release_before_transport(id: int, at: datetime, *, clear_timestamp: bool = False,
+async def release_before_transport(id: int, at: datetime, *, claim_token: UUID, clear_timestamp: bool = False,
                                    pool: asyncpg.Pool | None = None) -> None:
-    """The worker stopped before the platform call. Drop the claim, not a previous attempt's timestamp."""
+    """Release the original claim even if a retry follows a lost commit acknowledgment."""
     await (pool or get_pool()).execute("""
         UPDATE channel_outbox SET state='pending', next_attempt_at=$2, claim_token=NULL,
           first_possible_at=CASE WHEN $3 THEN NULL ELSE first_possible_at END,
           attempts=CASE WHEN state='sending' THEN greatest(attempts - 1, 0) ELSE attempts END
-        WHERE id=$1 AND state='sending'
-        """, id, at, clear_timestamp)
+        WHERE id=$1 AND state='sending' AND claim_token=$4
+        """, id, at, clear_timestamp, claim_token)
 
 
 async def counts(channel_id: str, *, pool: asyncpg.Pool | None = None) -> dict[str, int]:

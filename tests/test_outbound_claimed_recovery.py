@@ -15,6 +15,8 @@ import re
 import subprocess
 import sys
 
+import pytest
+
 from tests.db_support import run_db
 
 DOC = Path(__file__).resolve().parents[1] / "docs" / "architecture" / "outbound-claimed-recovery.md"
@@ -740,7 +742,8 @@ def test_cancel_keeps_a_timestamp_from_an_earlier_attempt(monkeypatch):
     run_db(check, monkeypatch, timeout=8)
 
 
-def test_a_cancel_before_the_worker_starts_sends_and_unblocks_the_chat(monkeypatch):
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_a_cancel_before_the_worker_starts_sends_and_unblocks_the_chat(monkeypatch, release_fails):
     """A committed claim whose delivery task is cancelled before it runs must not stay sending.
 
     The scanner is still up. It releases that claim and sends the row, then the same chat's
@@ -762,11 +765,23 @@ def test_a_cancel_before_the_worker_starts_sends_and_unblocks_the_chat(monkeypat
                 task.add_done_callback(lambda _task: cancelled.set())
             return task
 
+        original_release = db.release_before_transport
+        release_calls = 0
+
+        async def release_claim(*args, **kwargs):
+            nonlocal release_calls
+            release_calls += 1
+            if release_fails and release_calls == 1:
+                raise ConnectionError("release failed")
+            return await original_release(*args, **kwargs)
+
+        monkeypatch.setattr(db, "release_before_transport", release_claim)
         monkeypatch.setattr(asyncio, "create_task", create_task)
         try:
             async with asyncio.timeout(5):
                 receipt = await box.send(
                     "send", "destination", {"text": "hello"}, None, "before-start", "answer")
+            assert release_calls == (2 if release_fails else 1)
             assert cancelled.is_set()
             assert box._task is not None and not box._task.done()
             row = await db.get(await _only_row(pool))
@@ -852,3 +867,221 @@ def test_lark_key_window_boundary_is_one_hour(monkeypatch):
         assert outside["terminal_at"] == now and outside["error"] == "interrupted while sending"
 
     run_db(check, monkeypatch, timeout=8)
+
+
+def _submit(box, key):
+    return box.send("send", "chat", {"text": key}, None, key, "answer")
+
+
+@pytest.mark.parametrize("protocol", ["lark", "telegram"])
+def test_cancel_retries_failed_release_without_restarting(monkeypatch, protocol):
+    import asyncpg
+
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        stamp, resume_stamp = _pause_after(monkeypatch, db, "mark_attempted")
+        original = db.release_before_transport
+        failed = asyncio.Event()
+
+        async def fail_once(*args, **kwargs):
+            if not failed.is_set():
+                failed.set()
+                raise asyncpg.ConnectionDoesNotExistError("release connection lost")
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(db, "release_before_transport", fail_once)
+        transport = _Transport()
+        box = _box(transport, protocol)
+        async with asyncio.TaskGroup() as submissions:
+            claimed = submissions.create_task(_submit(box, "claimed"))
+            try:
+                await _until_entered(claimed, stamp)
+                row_id = await _row_id(pool, "claimed")
+                assert (await db.get(row_id))["first_possible_at"] is not None
+                scanner = box._task
+                next_send = submissions.create_task(_submit(box, "next"))
+                next(iter(box._workers)).cancel()
+                async with asyncio.timeout(4):
+                    await failed.wait()
+                    assert transport.calls == []
+                    assert (await db.get(row_id))["state"] == "sending"
+                    _, pending = await asyncio.wait({claimed, next_send}, timeout=3)
+                    assert not pending, f"claim remained {(await db.get(row_id))['state']}"
+                    assert claimed.result().success and next_send.result().success
+                    assert box._task is scanner
+                    for key in ("claimed", "next"):
+                        assert (await db.get(await _row_id(pool, key)))["state"] == "sent"
+                        assert (await _submit(box, key)).success
+                    assert _payload(transport.calls) == [
+                        ("chat", "claimed", "claimed"), ("chat", "next", "next")]
+            finally:
+                resume_stamp.set()
+                await box.stop()
+
+    run_db(check, monkeypatch, timeout=8)
+
+
+@pytest.mark.parametrize("protocol", ["lark", "telegram"])
+def test_graceful_stop_joins_release_across_repeated_cancel(monkeypatch, protocol):
+    from looper.agents.supervisor import SERVICE_STOP_AGAIN_SEC
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        transport = _Transport()
+        box = _box(transport, protocol)
+        restarted = None
+        assert (await _submit(box, "already-sent")).success
+        stamp, resume_stamp = _pause_after(monkeypatch, db, "mark_attempted")
+        original = db.release_before_transport
+        release_started = asyncio.Event()
+
+        async def slow_release(*args, **kwargs):
+            release_started.set()
+            await asyncio.sleep(SERVICE_STOP_AGAIN_SEC + 0.2)
+            assert worker.cancelling() >= 2
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(db, "release_before_transport", slow_release)
+        claimed = asyncio.create_task(_submit(box, "claimed"))
+        try:
+            await _until_entered(claimed, stamp)
+            row_id = await _row_id(pool, "claimed")
+            assert (await db.get(row_id))["first_possible_at"] is not None
+            worker = next(iter(box._workers))
+            await box.stop()
+            assert release_started.is_set()
+            assert _payload(transport.calls) == [("chat", "already-sent", "already-sent")]
+            released = await db.get(row_id)
+            assert released["state"] == "pending" and released["first_possible_at"] is None
+            assert released["claim_token"] is None and released["attempts"] == 0
+
+            restarted = _box(transport, protocol)
+            async with asyncio.timeout(4):
+                for key in ("already-sent", "next", "claimed"):
+                    assert (await _submit(restarted, key)).success
+                    assert (await db.get(await _row_id(pool, key)))["state"] == "sent"
+            assert _payload(transport.calls) == [
+                ("chat", "already-sent", "already-sent"),
+                ("chat", "claimed", "claimed"),
+                ("chat", "next", "next"),
+            ]
+        finally:
+            await _finish(claimed, box, resume_stamp, restarted)
+
+    run_db(check, monkeypatch, timeout=8)
+
+
+def test_web_delivers_same_chat_messages_without_an_outbox_claim(monkeypatch):
+    from looper.agents.task_notice import NotifyTarget, TargetKind
+    from looper.agents.channels.web import WebChannelAdapter
+
+    async def check(pool):
+        web = WebChannelAdapter()
+        events = web.iter_chat_events("chat")
+        target = NotifyTarget(TargetKind.WEB_SESSION, "chat")
+        try:
+            async with asyncio.timeout(3):
+                for key in ("first", "next"):
+                    receipt = await web.post(target, key, idempotency_key=key)
+                    assert receipt.success and receipt.external_ids == (key,)
+                    event = await anext(events)
+                    assert event["kind"] == "chat.message"
+                    assert event["payload"]["message_id"] == key and event["payload"]["content"] == key
+            rows = await pool.fetch("SELECT message_id, content FROM chat_messages WHERE session_id='chat'")
+            assert {(r["message_id"], r["content"]) for r in rows} == {("first", "first"), ("next", "next")}
+            assert not await pool.fetchval("SELECT count(*) FROM channel_outbox")
+        finally:
+            await events.aclose()
+
+    run_db(check, monkeypatch, timeout=5)
+
+
+def test_cancel_release_retry_does_not_clear_a_new_claim(monkeypatch):
+    import asyncpg
+
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        original_stamp = db.mark_attempted
+        original_release = db.release_before_transport
+        first_stamp, new_stamp, released, retried, resume = (asyncio.Event() for _ in range(5))
+
+        async def pause_stamps(*args, **kwargs):
+            result = await original_stamp(*args, **kwargs)
+            if not first_stamp.is_set():
+                first_stamp.set()
+            elif not new_stamp.is_set():
+                new_stamp.set()
+            await resume.wait()
+            return result
+
+        async def lose_ack_once(*args, **kwargs):
+            await original_release(*args, **kwargs)
+            if not released.is_set():
+                released.set()
+                await new_stamp.wait()
+                raise asyncpg.ConnectionDoesNotExistError("release committed before connection loss")
+            retried.set()
+
+        monkeypatch.setattr(db, "mark_attempted", pause_stamps)
+        monkeypatch.setattr(db, "release_before_transport", lose_ack_once)
+        transport = _Transport()
+        box = _box(transport, "telegram")
+        async with asyncio.TaskGroup() as submissions:
+            first = submissions.create_task(_submit(box, "claimed"))
+            try:
+                await _until_entered(first, first_stamp)
+                row_id = await _row_id(pool, "claimed")
+                stale_token = (await db.get(row_id))["claim_token"]
+                next(iter(box._workers)).cancel()
+                async with asyncio.timeout(4):
+                    await released.wait()
+                    nxt = submissions.create_task(_submit(box, "next"))
+                    await new_stamp.wait()
+                    current = await db.get(row_id)
+                    assert current["claim_token"] != stale_token
+                    await retried.wait()
+                    assert await db.get(row_id) == current
+                    assert transport.calls == []
+                    resume.set()
+                    assert (await first).success and (await nxt).success
+                    assert _payload(transport.calls) == [
+                        ("chat", "claimed", "claimed"), ("chat", "next", "next")]
+            finally:
+                resume.set()
+                await box.stop()
+
+    run_db(check, monkeypatch, timeout=8)
+
+
+def test_graceful_stop_bounds_retries_when_database_stays_unavailable(monkeypatch):
+    from looper.agents.channels import outbound
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        transport = _Transport()
+        box = _box(transport, "telegram")
+        stamp, resume_stamp = _pause_after(monkeypatch, db, "mark_attempted")
+        attempted_release = asyncio.Event()
+
+        async def fail_release(*args, **kwargs):
+            attempted_release.set()
+            raise ConnectionError("database still unavailable")
+
+        monkeypatch.setattr(db, "release_before_transport", fail_release)
+        task = asyncio.create_task(_submit(box, "claimed"))
+        try:
+            await _until_entered(task, stamp)
+            next(iter(box._workers)).cancel()
+            async with asyncio.timeout(3):
+                await attempted_release.wait()
+                # The service gives a release a bounded chance to finish even during a sustained outage.
+                monkeypatch.setattr(outbound, "STATE_WRITE_TIMEOUT", 0.1)
+                await box.stop()
+            assert transport.calls == []
+            assert (await db.get(await _row_id(pool, "claimed")))["state"] == "sending"
+        finally:
+            await _finish(task, box, resume_stamp)
+
+    run_db(check, monkeypatch, timeout=6)
