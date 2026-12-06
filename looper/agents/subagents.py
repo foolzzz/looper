@@ -400,12 +400,13 @@ class SpawnService:
             await self.cancel(spawn_id, reason=CancelReason.SERVER)
             raise
         except Exception as exc:
+            detail = f"{exc.reason}: {exc}" if isinstance(exc, ReadOnlyNotEnforced) else str(exc)
             logger.warning("explorer %s could not start or finish", spawn_id, exc_info=True)
             current = await agent_spawns.get(spawn_id, pool=self.pool)
             if current["state"] == "queued":
                 return await agent_spawns.move(spawn_id, SpawnState.FAILED,
                     expect=SpawnState(current["state"]), failure_class="environment",
-                    failure_cause="start_failure", detail=str(exc)[:1000], pool=self.pool)
+                    failure_cause="start_failure", detail=detail[:1000], pool=self.pool)
             if current["state"] == "asking":
                 await self._end_process(current)
                 await agent_spawns.move(spawn_id, SpawnState.FINISHING, expect=SpawnState.ASKING,

@@ -1005,7 +1005,7 @@ def servable_roles(capabilities: Iterable[Any], runtime_type: str | None = None)
     adapter = runtimes.ADAPTERS.get(runtime_type)
     if adapter is not None:
         roles = [role for role in roles if runtimes.serves_role(adapter, role)]
-        if "explorer" in roles and adapter.read_only_for(frozenset(map(runtimes.Capability, have))) is runtimes.ReadOnly.CHECK:
+        if adapter.type == "agy" and "explorer" in roles:
             roles.remove("explorer")
     return roles
 

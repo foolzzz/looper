@@ -501,6 +501,8 @@ async def agy_login_check() -> Check:
     from .runtimes import agy_login
     from .runtimes.agy import DEFAULT_EXECUTABLE
 
+    if shutil.which(DEFAULT_EXECUTABLE) is None:
+        return Check("agy_login", "Agy login", SKIP, "not checked: Agy is not installed")
     try:
         profiles = await profile_registry.login_profile_count("agy")
     except Exception:

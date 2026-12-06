@@ -3420,8 +3420,8 @@ Manager tools.
   Agy 1.5.25 advertises the same launch flags over stdio. Create an Agent Profile
   with this runtime and a saved model from the login provider, then select it
   under Worker or Reviewer in **Model uses**. The registry and save API report
-  typed reasons for the other uses: resident-session support for Manager,
-  Planner and their following uses; enforced read-only access for Explorer and
+  typed reasons for the other uses: resident-session and resume support for
+  Manager, Planner and their following uses; enforced read-only access for Explorer and
   Consult; a no-tool launch for processor and other tool-less uses; and Claude
   Code support for the task Manager. Explorer admission reports the same
   `read_only_not_enforced` reason. Agy has no steering, resume, mid-turn input,
@@ -3485,7 +3485,8 @@ Manager tools.
   fails the run as `rate_limit` (typed for the status, text for the words).
   **Sandbox:** a task Manager's shell cannot read `~/.gemini` (sessions,
   MCP configuration with its keys, hooks), `~/Library/Application
-  Support/antigravity` or `~/Library/Keychains` (the login item).
+  Support/antigravity` or `~/Library/Keychains` (the login item). The task
+  Manager sandbox also protects the workspace's auto-loaded `.agents` directory.
   **Permissions:** every permission request is answered by the
   run's access (a read-only gate of `read` and `search` stays in the channel as
   a second line, though no read-only launch reaches it): a full

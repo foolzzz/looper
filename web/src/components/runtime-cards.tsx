@@ -89,7 +89,7 @@ function RuntimeCard({ type, runtime, launcher }: { type: RuntimeType | undefine
             <span className="font-mono">{runtime.path}</span>
           ) : (
             <span className="text-muted-foreground">
-              <span className="font-mono text-foreground">{command}</span>{agy ? " was not found" : " is not on the server’s PATH"}
+              <span className="font-mono text-foreground">{command}</span>{agy ? " was not found" : " is not on the server's PATH"}
             </span>
           )}
         </Fact>}

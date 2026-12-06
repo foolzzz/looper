@@ -1,8 +1,8 @@
-"""A model-free stand-in for ``agy acp``, for tests: ACP v1 on stdio plus the one behaviour of agy's configuration
+"""A model-free stand-in for ``agy acp``, for tests: ACP v1 on stdio plus the behaviour of agy's configuration
 loading that Looper's isolation depends on (measured with agy 1.5.22).
 
 It models agy only where a test needs it: the directory it reads user-level MCP servers from is ``--gemini-dir`` when
-given, else ``$HOME/.gemini``. Everything it receives and what it can see goes to the ``--trace`` file; the tests read
+given, else ``$HOME/.gemini``. It uses that same root for rules and skills. Everything it receives and what it can see goes to the ``--trace`` file; the tests read
 that file. Names of environment variables are traced, never their values.
 """
 
@@ -48,7 +48,9 @@ def main() -> None:
     except (OSError, ValueError):
         pass
     trace({"argv": sys.argv[1:], "unknown": unknown, "env_names": sorted(os.environ), "home": os.environ.get("HOME"),
-           "cwd": os.getcwd(), "user_mcp_servers": servers})
+           "cwd": os.getcwd(), "user_mcp_servers": servers,
+           "user_rules": sorted(path.name for path in (config_dir / "rules").glob("*.md")),
+           "user_skills": sorted(path.parent.name for path in (config_dir / "skills").glob("*/SKILL.md"))})
     if scenario == "early_exit":
         return
     prompt_id = None

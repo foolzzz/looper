@@ -15,8 +15,8 @@ The ACP channel was verified against agy 1.5.22. CI uses a stand-in ACP server.
 - **Login.** agy keeps its login in the macOS login keychain (a generic password item), found through ``HOME``;
   there is no credential file to link. A run therefore keeps the operator's real ``HOME`` (never a private one),
   and Looper never reads, copies or passes the token. The key variables agy would take instead of that login
-  (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login probe, the
-  "sign in again" notice and the sandbox deny list for the keychain item are the next change.
+  (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login status and
+  sign-in notice come from ``agy_login``.
 - **Tools.** agy cannot be started without tools and has no allow-list of them, so the roles with no tool are not
   served. Read-only and explore launches are refused too (``read_only`` is ``ReadOnly.CHECK`` and ``launch_args``
   raises): agy's web tools cannot be switched off and hooks run commands without a request. Every tool call that

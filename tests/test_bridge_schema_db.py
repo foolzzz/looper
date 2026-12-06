@@ -146,7 +146,7 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
                 elif table in ("llm_providers", "llm_provider_endpoints", "llm_models"):
                     # New builtins and additive defaults must leave every historical field intact.
                     key = "id" if table == "llm_providers" else "provider_id"
-                    new_providers = {"prov-cursor-login": 5, "prov-coco-login": 0}
+                    new_providers = {"prov-cursor-login": 5, "prov-coco-login": 0, "prov-agy-login": 1}
                     for provider_id, model_count in new_providers.items():
                         added_rows = [r for r in after[table] if r[key] == provider_id]
                         expected = [r for r in fresh_rows[table] if r[key] == provider_id]

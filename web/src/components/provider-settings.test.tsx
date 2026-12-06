@@ -500,6 +500,15 @@ it.each([
   expect([...container.querySelectorAll("button")].some((button) => button.textContent?.includes("Use the login again"))).toBe(false);
 });
 
+it("shows Agy's reported login problem and terminal sign-in command", async () => {
+  data.providers = [account({ vendor_type: "agy-login", auth: "oauth", oauth_runtime_type: "agy",
+    api_key: null, endpoints: [endpoint("openai-responses", "")],
+    login: { state: "not_logged_in", detail: "sign-in needed" } })];
+  await render(false);
+  expect(container.textContent).toContain("sign-in needed");
+  expect(container.querySelector("code")?.textContent).toBe("agy");
+});
+
 it.each(["not_logged_in", "unavailable"] as const)("explains how to check and sign in to an unusable Coco login (%s)", async (state) => {
   data.providers = [account({ provider_id: "prov-coco-login", name: "Coco login", vendor_type: "coco-login",
     auth: "oauth", oauth_runtime_type: "coco", api_key: null, login: { state, detail: "login needs attention" } })];

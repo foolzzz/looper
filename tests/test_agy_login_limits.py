@@ -378,16 +378,33 @@ def test_status_refresh_and_startup_include_the_supported_runtime(monkeypatch):
     assert "agy_login" in [check.id for group in serve._pending_advisory_checks() for check in group]
 
 
-def test_startup_login_check_without_profiles_never_probes(monkeypatch):
+def test_startup_login_check_without_profiles_never_probes(monkeypatch, tmp_path):
     from looper.db import profile_registry
 
     async def no_profiles(runtime_type):
         assert runtime_type == "agy"
         return 0
 
+    executable, _ = _binary(tmp_path, "echo gemini-4-neon-low")
+    monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", executable)
     monkeypatch.setattr(profile_registry, "login_profile_count", no_profiles)
     monkeypatch.setattr(agy_login, "cached_probe", lambda *_: pytest.fail("unexpected probe"))
     assert asyncio.run(self_check.agy_login_check()).status == self_check.SKIP
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_startup_login_check_only_probes_an_installed_agy_with_profiles(monkeypatch, tmp_path, installed):
+    from unittest.mock import AsyncMock
+
+    from looper.db import profile_registry
+
+    executable, calls = _binary(tmp_path, "echo gemini-4-neon-low") if installed else (
+        str(tmp_path / "agy"), tmp_path / "missing.calls")
+    monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", executable)
+    monkeypatch.setattr(profile_registry, "login_profile_count", AsyncMock(return_value=1))
+    result = asyncio.run(self_check.agy_login_check())
+    assert result.status == (self_check.OK if installed else self_check.SKIP)
+    assert _calls(calls) == (["models"] if installed else [])
 
 
 # --- Quota windows ---
@@ -494,6 +511,27 @@ def test_nothing_is_polled_while_limit_signals_are_off(tmp_path, monkeypatch):
     monkeypatch.setattr(limit_signals, "enabled", off)
     executable, counter = _binary(tmp_path, "echo '{}'")
     assert asyncio.run(agy_usage.observe("prov-a", executable)) == [] and _calls(counter) == []
+
+
+def test_quota_observation_reaches_the_provider_limits_view(tmp_path, monkeypatch):
+    from looper.agents import limit_signals
+    from looper.db import system_settings
+    from tests.db_support import run_db
+
+    future = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
+    payload = {"groups": [{"name": "Gemini", "five_hour": {"remaining_percent": 91, "resets_at": future},
+                           "weekly": {"remaining_percent": 60, "resets_at": future}}]}
+    executable, calls = _binary(tmp_path, "echo '" + json.dumps(payload) + "'")
+
+    async def check(pool):
+        await system_settings.put_settings({limit_signals.KEY: "true"}, pool=pool)
+        await agy_usage.observe("prov-agy-login", executable)
+        provider, = (await limit_signals.limits("prov-agy-login"))["providers"]
+        assert [(window["window_name"], window["source"]) for window in provider["windows"]] == [
+            ("agy_gemini_5h", "agy_usage"), ("agy_gemini_weekly", "agy_usage")]
+        assert _calls(calls) == ["usage --json"]
+
+    run_db(check, monkeypatch)
 
 
 def test_after_run_observes_with_the_runs_executable_and_reports_nothing(tmp_path, collected):

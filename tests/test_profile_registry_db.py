@@ -1526,7 +1526,7 @@ def test_a_provider_keeps_its_model_catalog_and_concurrency_with_unknowns_as_nul
         # Coco discovers its catalog from the CLI; the other logins have pinned models.
         assert {b["provider_id"]: (b["max_concurrency"], b["model_count"]) for b in builtins
                 if b["provider_id"] in FROZEN_PROVIDERS} == {
-            "prov-claude-subscription": (None, 6), "prov-coco-login": (None, 0),
+            "prov-agy-login": (None, 1), "prov-claude-subscription": (None, 6), "prov-coco-login": (None, 0),
             "prov-codex-login": (None, 7), "prov-cursor-login": (None, 5), "prov-grok-login": (None, 4)}
 
     run_db(_test, monkeypatch)

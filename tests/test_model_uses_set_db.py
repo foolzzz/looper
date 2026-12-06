@@ -352,6 +352,7 @@ def test_the_manager_use_warns_but_saves_when_its_runtime_cannot_run_restricted_
 def test_agy_profile_supports_only_worker_and_reviewer(monkeypatch, tmp_path):
     from fake_claude import fake_claude
 
+    from looper import loopercli
     from looper.agents import profile_registry
     from tests.test_profile_registry_db import _ok, _registry
 
@@ -391,9 +392,12 @@ print("1.5.22" if sys.argv[1:] == ["--version"] else "gemini-4-neon-low")
         from looper.agents.profile_registry import PRICE_FIELDS
         await pool.execute("UPDATE llm_models SET " + ", ".join(f"{field} = 1" for field in PRICE_FIELDS)
                            + " WHERE id = $1", model["model_id"])
-        profile = (await _ok("POST", "/api/v1/profiles/create", {
-            "name": "Agy run", "runtime_id": "rt-agy", "model_id": model["model_id"],
-        }))["profile"]
+        args = loopercli.build_parser(api_v1.document()).parse_args([
+            "profiles", "create", "--name", "Agy run", "--runtime-id", "rt-agy", "--model-id", model["model_id"],
+        ])
+        operation = args._generated
+        assert operation.path == "/api/v1/profiles/create"
+        profile = (await _ok(operation.method, operation.path, loopercli.request_body(args, operation)))["profile"]
         assert set(profile["roles"]) == {"worker", "reviewer"}
         profile_id = profile["profile_id"]
         for use in REGISTRY:

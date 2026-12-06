@@ -207,6 +207,18 @@ describe("Agent Runtimes", () => {
     expect(LOGIN_HELP["cursor-agent"]).toEqual({ check: "cursor-agent status", signIn: "cursor-agent login" });
   });
 
+  it.each([false, true])("shows when Agy is missing with a saved runtime: %s", async (saved) => {
+    const roles = ["worker", "reviewer"] as const;
+    body.runtime_types[0] = { ...body.runtime_types[0], type: "agy", runtime_id: "rt-agy",
+      default_executable: "/bin/agy", roles: [...roles] };
+    body.runtimes = saved ? [runtime({ runtime_id: "rt-agy", type: "agy", default_executable: "/bin/agy",
+      path: null, roles: [...roles] })] : [];
+    await show();
+    const node = [...container.querySelectorAll("h3")].find((h) => h.textContent === "Agy CLI")!.closest("li")!;
+    expect(node.textContent).toContain("Not installed");
+    expect(fact(node, "Roles")).toContain("Worker: can runReviewer: can run");
+  });
+
   it("shows an in-process runtime without PATH guidance", async () => {
     api();
     await show();

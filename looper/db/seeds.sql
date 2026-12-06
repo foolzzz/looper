@@ -36,11 +36,19 @@ BEGIN
     END IF;
 END $$;
 
+-- Historical baseline fixtures can seed before the Agy vendor migration.
 DO $$
 DECLARE
     provider_name TEXT := 'agy-login';
     suffix INTEGER := 0;
 BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'llm_providers'::regclass AND conname = 'llm_providers_vendor_type_check'
+          AND strpos(pg_get_constraintdef(oid), '''agy-login''') > 0
+    ) THEN
+        RETURN;
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM llm_providers WHERE id = 'prov-agy-login') THEN
         WHILE EXISTS (SELECT 1 FROM llm_providers WHERE name = provider_name) LOOP
             suffix := suffix + 1;
@@ -49,6 +57,13 @@ BEGIN
         INSERT INTO llm_providers (id, name, vendor_type, auth, oauth_runtime_type, builtin)
         VALUES ('prov-agy-login', provider_name, 'agy-login', 'oauth', 'agy', true);
     END IF;
+    INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url)
+    VALUES ('prov-agy-login', 'openai-responses', '')
+    ON CONFLICT (provider_id, protocol) DO NOTHING;
+
+    INSERT INTO llm_models (id, provider_id, name, protocol, catalog_order, builtin)
+    VALUES ('model-476bbdb1-baa9-52ab-a40c-4a5660d91097', 'prov-agy-login', 'gemini-4-neon-low', 'openai-responses', 0, true)
+    ON CONFLICT (provider_id, name, protocol) DO NOTHING;
 END $$;
 
 DO $$
@@ -71,8 +86,7 @@ VALUES ('prov-claude-subscription', 'anthropic-messages', ''),
        ('prov-codex-login', 'openai-responses', ''),
        ('prov-grok-login', 'openai-responses', ''),
        ('prov-cursor-login', 'openai-responses', ''),
-       ('prov-coco-login', 'openai-responses', ''),
-       ('prov-agy-login', 'openai-responses', '')
+       ('prov-coco-login', 'openai-responses', '')
 ON CONFLICT (provider_id, protocol) DO NOTHING;
 
 -- Fixed UUIDv5 ids for the pinned login suggestions, matched by the complete
@@ -98,7 +112,6 @@ VALUES
     ('model-808ddb80-2937-5334-acb1-d7995fe76a43', 'prov-cursor-login', 'gpt-5.6-sol-high', 'openai-responses', 2, true),
     ('model-624c577e-0484-5d3a-98dc-262aea3b5bd3', 'prov-cursor-login', 'composer-2.5', 'openai-responses', 3, true),
     ('model-8914386b-758a-55e5-a3b1-9d0b9ae97c04', 'prov-cursor-login', 'gemini-3.7-flash-high', 'openai-responses', 4, true),
-    ('model-476bbdb1-baa9-52ab-a40c-4a5660d91097', 'prov-agy-login', 'gemini-4-neon-low', 'openai-responses', 0, true),
     -- The advisor's and its judge's models (the advisor RFC, section 8), named in full: an alias can map to another.
     ('model-5b413173-8c0d-5117-88cc-81d3af0763b9', 'prov-claude-subscription', 'claude-fable-5-2', 'anthropic-messages', 3, true),
     ('model-0cb9a45d-4ee5-5eb7-97c9-a0e88a0c64dd', 'prov-claude-subscription', 'claude-sonnet-5-5', 'anthropic-messages', 4, true),

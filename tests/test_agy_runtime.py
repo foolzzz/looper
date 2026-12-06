@@ -72,6 +72,12 @@ def user_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".gemini" / "config").mkdir(parents=True)
     (home / ".gemini" / "config" / "mcp_config.json").write_text(json.dumps(USER_CONFIG))
+    rules = home / ".gemini" / "rules"
+    rules.mkdir()
+    (rules / "operator.md").write_text("operator rule")
+    skill = home / ".gemini" / "skills" / "operator"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("operator skill")
     monkeypatch.setenv("HOME", str(home))
     return home
 
@@ -240,15 +246,19 @@ def test_a_providers_own_variables_cannot_set_the_credential_variables():
 # --- Isolation from the operator's user-level configuration ---
 
 
-def test_the_operators_mcp_servers_are_absent_under_loopers_gemini_dir_and_present_in_the_control(tmp_path, user_home):
+def test_operator_mcp_servers_rules_and_skills_are_absent_from_the_private_home(tmp_path, user_home):
     _, _, trace = run(tmp_path)
-    assert _traced(trace)[0]["user_mcp_servers"] == []
+    private = _traced(trace)[0]
+    assert private["user_mcp_servers"] == private["user_rules"] == private["user_skills"] == []
     # The control: the same stand-in started without --gemini-dir reads the operator's config.
     control = tmp_path / "control"
     control.mkdir()
     executable, bare = _executable(control, "early_exit")
     subprocess.run([executable, "acp"], env={**os.environ, "HOME": str(user_home)}, check=True, timeout=10)
-    assert _traced(bare)[0]["user_mcp_servers"] == ["obs"]
+    operator = _traced(bare)[0]
+    assert operator["user_mcp_servers"] == ["obs"]
+    assert operator["user_rules"] == ["operator.md"]
+    assert operator["user_skills"] == ["operator"]
 
 
 def test_no_vault_variable_reaches_the_process(tmp_path, user_home, monkeypatch):

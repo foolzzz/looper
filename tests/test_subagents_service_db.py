@@ -35,6 +35,28 @@ def brief():
     return {"goal": "Find the parser", "deliverable": "Paths and evidence", "scope": ["."]}
 
 
+def test_agy_refuses_new_and_queued_explorer_runs(tmp_path, monkeypatch):
+    from tests.test_agy_runtime import _launch
+
+    async def check(pool):
+        service, parent = await setup(pool, tmp_path, monkeypatch)
+        queued = await service.admit(parent, brief(), key="queued-before-profile-change")
+        subagents.load_agent_settings.return_value = _launch().settings
+        run_child = AsyncMock(side_effect=AssertionError("an incompatible Explorer must not start"))
+        monkeypatch.setattr(subagents.spawn, "run_child", run_child)
+        with pytest.raises(subagents.Refused) as caught:
+            await service.admit(parent, brief(), key="new")
+        assert caught.value.reason.value == "read_only_not_enforced"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns") == 1
+        result = await service.run(queued["id"])
+        assert result["state"] == "failed"
+        assert result["detail"].startswith("read_only_not_enforced:")
+        assert result["child_record_id"] is None
+        run_child.assert_not_awaited()
+
+    run_db(check, monkeypatch)
+
+
 def test_same_key_and_different_keys_reserve_without_overselling(tmp_path, monkeypatch):
     async def check(pool):
         service, parent = await setup(pool, tmp_path, monkeypatch, subagent_task_budget_usd=.5)

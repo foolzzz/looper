@@ -1856,7 +1856,7 @@ def _pending_advisory_checks() -> list[list[self_check.Check]]:
         (("cursor_login", "Cursor login"),), (("ttadk", "TTADK"),),
         (("llmrec", "Model request recording"),), (("gateway", "Local gateway"),),
         (("lark_cli", "Lark channel"),), (("git", "git"),), (("projects_root", "Projects root"),),
-        (("provider_limits", "Provider quotas"),), (("agy_login", "Agy login"),),
+        (("agy_login", "Agy login"),), (("provider_limits", "Provider quotas"),),
     )
     if _exposure_check is not None:
         groups += ((("exposure", "Dashboard sign-in"),),)
@@ -1898,8 +1898,8 @@ async def _advisory_startup_checks(snapshot: list[dict[str, str]], database: sel
             asyncio.to_thread(self_check.check_lark_cli, lark_enabled),
             asyncio.to_thread(self_check.check_git),
             asyncio.to_thread(self_check.check_projects_root, projects_root),
-            self_check.provider_limit_checks(),
             self_check.agy_login_check(),
+            self_check.provider_limit_checks(),
         )
         if _exposure_check is not None:
             probes += (asyncio.sleep(0, _exposure_check),)
