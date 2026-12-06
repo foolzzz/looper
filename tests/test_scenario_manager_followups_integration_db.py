@@ -59,7 +59,7 @@ def test_transferred_graph_executes_owned_template_and_reads_back_capabilities(t
             status, exported = await call("/api/v1/config/export", {"include_projects": True})
             assert status == 200, exported
         portable = exported["document"]
-        assert portable["format"] == config_transfer.V4_FORMAT
+        assert portable["format"] == config_transfer.FORMAT
         exported_owner = next(row for row in portable["managers"] if row["id"] == OWNER)
         assert exported_owner["installs"] == document["managers"][0]["installs"]
         assert portable["projects"][0]["schedules"][0]["manager"] == OWNER

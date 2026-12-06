@@ -2819,12 +2819,12 @@ def _template_exported(look: Look) -> str | None:
     if problem := _exported(look):
         return problem
     document = _exports(look)[-1]
-    if document.get("format") != "looper-config/v4":
-        return "the scenario export is not looper-config/v4"
+    if document.get("format") != "looper-config/v5":
+        return "the scenario export is not looper-config/v5"
     if not any(m.get("templates") for m in document.get("managers", [])):
         return "the export lost the scenario Manager task templates"
-    if not look.fake and ("v4" not in look.reply or "0" not in look.reply):
-        return "the answer must name v4 and report zero omitted added bots"
+    if not look.fake and ("v5" not in look.reply or "0" not in look.reply):
+        return "the answer must name v5 and report zero omitted added bots"
     return None
 
 

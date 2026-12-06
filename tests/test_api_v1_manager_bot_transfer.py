@@ -39,10 +39,10 @@ def test_v4_bot_schema_requires_graph_identity_and_config(field):
 def test_v4_bot_schema_is_closed_and_typed(fields):
     document = {"format": "looper-config/v4", "channels": [{**BOT, **fields}]}
     with pytest.raises(OpError):
-        api_v1.validate_arguments(CONFIG_DOCUMENT, document)
+        api_v1.validate_arguments(api_v1.CONFIG_IMPORT_DOCUMENT, document)
 
 
-def test_v4_nullable_display_name_and_export_share_document_projection():
+def test_nullable_display_name_and_export_share_document_projection():
     document = {"format": "looper-config/v5", "channels": [{**BOT, "display_name": None}]}
     assert api_v1.validate_arguments(CONFIG_DOCUMENT, document) == document
     assert api_v1.RESULTS["config.export"]["properties"]["document"]["properties"] == CONFIG_DOCUMENT["properties"]
@@ -53,7 +53,7 @@ def test_retired_builtin_channel_format_is_rejected(version):
     entry = {"channel_id": "channel-telegram", "channel_type": "telegram", "enabled": False, "config": {}}
     document = {"format": version, "channels": [entry]}
     with pytest.raises(OpError):
-        api_v1.validate_arguments(CONFIG_DOCUMENT, document)
+        api_v1.validate_arguments(api_v1.CONFIG_IMPORT_DOCUMENT, document)
 
 
 @pytest.mark.parametrize("kind", ["telegram", "lark", "lark_bot"])

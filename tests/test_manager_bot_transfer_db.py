@@ -65,7 +65,7 @@ def test_same_type_roundtrip_owners_missing_secret_targets_and_readonly_preview(
         await pool.execute("INSERT INTO channel_secrets (channel_id, bot_token) VALUES "
                            "('channel-telegram-2', '222:synthetic-first'), ('channel-telegram-3', '333:synthetic-second')")
         exported = await _export(pool, secrets=True)
-        assert exported["format"] == transfer.V4_FORMAT
+        assert exported["format"] == transfer.FORMAT
         assert [row["channel_id"] for row in exported["channels"] if row["channel_id"].endswith(("-2", "-3"))] == [
             "channel-telegram-2", "channel-telegram-3"]
         assert "synthetic-first" not in json.dumps(exported) and "synthetic-second" not in json.dumps(exported)
@@ -353,7 +353,7 @@ def test_old_v4_backup_defaults_builtin_owners_to_manager(monkeypatch: pytest.Mo
     async def test(pool: Any) -> None:
         await _run(pool, {"format": transfer.V4_FORMAT, "managers": [_manager("manager-first")]})
         document = await _export(pool)
-        assert document["format"] == transfer.V4_FORMAT
+        assert document["format"] == transfer.FORMAT
         for channel in document["channels"]:
             del channel["manager_id"]  # The exporter before Manager bots omitted built-in owners in v4.
         path = tmp_path / "backup.json"

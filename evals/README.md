@@ -935,7 +935,7 @@ instructions or preinstalled task roles. The intended delta is that the schedule
 instructions and use the saved role. All existing cases retain their original launch path.
 
 `template_config_export` checks the affected Manager export description and answer: the file is
-`looper-config/v4`, scenario Manager definitions and task templates travel, and the answer reports the count of
+`looper-config/v5`, scenario Manager definitions and task templates travel, and the answer reports the count of
 omitted added bots. Select only this dialog, with Sonnet at two reps and the Opus xhigh Manager at one rep.
 There is no committed baseline for either new case. During this change's isolated real-mode attempts, Sonnet
 (two reps), Opus (one rep), the prior path (two reps), and the export dialog all stopped without model output:
