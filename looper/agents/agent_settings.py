@@ -1233,7 +1233,13 @@ class Launch:
         self._check_binding()
         # Added here, after the adapter built its environment, so that every runtime has it whatever its own
         # filters drop: ``looper ledger`` refuses to write when it is set (a speed bump, not isolation).
-        return {**self.runtime.environment(self), child_env.AGENT_RUN_ENV: self.role.value if self.role else "agent"}
+        env = {**self.runtime.environment(self), child_env.AGENT_RUN_ENV: self.role.value if self.role else "agent"}
+        # A tool-less DSH run names a handoff token. ``spawn`` turns it into an inherited descriptor.
+        if self.no_tools and self.profile.runtime.type == "dsh":
+            from .dsh_key_handoff import arm
+
+            env = arm(env, self.profile.provider.api_key)
+        return env
 
     def _check_binding(self) -> None:
         from .runtimes import RuntimeUnsupported
