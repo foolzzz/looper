@@ -801,7 +801,7 @@ class SessionRouter:
             return await self._redispatch(item)
         await agent._send_reply(item, OPERATOR_ARCHIVED_REPLY, error="session_archived")
         if agent._bus is not None:
-            agent._bus.settle_handled(item)
+            await agent._bus.settle_handled(item)
         self._principals.pop(item.message_id, None)
         return True
 

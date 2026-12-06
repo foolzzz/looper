@@ -144,6 +144,19 @@ it("selects a profile for the requested manager", async () => {
   expect(fn).toHaveBeenCalledWith("/api/v1/manager_session/select_profile", expect.objectContaining({ body: '{"profile_id":"p1","manager":"manager-scenario"}' }));
 });
 
+it("keeps request bodies without a session id byte-identical to the main-session shape", async () => {
+  const fn = stubFetch(200, ok({ session: {}, choices: [] }));
+  await fetchManagerSession();
+  await fetchManagerSession("manager", undefined, undefined);
+  await fetchManagerSession("manager-scenario");
+  await setManagerSessionProfile("p1");
+  await setManagerSessionProfile(null, "manager", undefined);
+  const bodies = fn.mock.calls.map((call) => call[1]?.body);
+  expect(bodies).toEqual(['{}', '{}', '{"manager":"manager-scenario"}', '{"profile_id":"p1"}', '{"profile_id":null}']);
+  await fetchManagerSession("manager", undefined, "op-3f2a9c0d4b1e4f6a8c7d2e1f0a9b8c7d");
+  expect(fn.mock.calls.at(-1)?.[1]?.body).toBe('{"session_id":"op-3f2a9c0d4b1e4f6a8c7d2e1f0a9b8c7d"}');
+});
+
 it("does not report a pending chat setting update as completed or auto-confirm it", async () => {
   const fn = stubFetch(202, { status: "needs_confirmation", confirmation_id: "pending", impact: "Enable Stop for all chats.", expires_in_seconds: 60 });
   await expect(updateChatSettings({ stop_enabled: true })).rejects.toThrow("Enable Stop for all chats.");

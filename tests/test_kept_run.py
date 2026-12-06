@@ -1356,3 +1356,28 @@ def test_a_successful_keeper_start_logs_the_socket_delay(tmp_path, caplog):
             await clean_directory(directory)
 
     exercise(run())
+
+
+@pytest.mark.parametrize("contents, starts", [(b'{"WORKER_TEST_VALUE":"child"}', True), (b"null", False)])
+def test_keeper_child_environment_is_received_only_on_the_child_descriptor(tmp_path_factory, monkeypatch, contents,
+                                                                          starts):
+    from looper.agents.keeper import __main__ as keeper_main
+
+    tmp_path = tmp_path_factory.mktemp("keeper-env")
+    instances = []
+    monkeypatch.delenv("WORKER_TEST_VALUE", raising=False)
+
+    def keeper_shell(*args, child_environment):
+        instances.append(child_environment)
+        assert "WORKER_TEST_VALUE" not in os.environ
+        return SimpleNamespace(run=AsyncMock(return_value=0))
+
+    monkeypatch.setattr(keeper_main, "Keeper", keeper_shell)
+    with tempfile.TemporaryFile(dir=tmp_path) as environment:
+        environment.write(contents)
+        environment.seek(0)
+        descriptor = os.dup(environment.fileno())
+        code = keeper_main.main(["--dir", str(tmp_path), "--runtime-root", str(tmp_path),
+                                 "--cwd", str(tmp_path), "--child-env-fd", str(descriptor), "--", "agent"])
+    assert code == (0 if starts else 2)
+    assert instances == ([{"WORKER_TEST_VALUE": "child"}] if starts else [])

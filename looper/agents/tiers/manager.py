@@ -160,6 +160,7 @@ from ...db import manager_events as db_manager_events
 from ...db import chat as db_chat
 from ...db import agent_sessions as db_agent_sessions
 from ...db import manager_sessions as db_manager_sessions
+from ...db import operator_sessions as db_operator_sessions
 from ...db import api_sessions as db_api_sessions
 from ...db import llm_records as db_llm_records
 from ...db.llm_records import RecordStatus
@@ -3525,8 +3526,9 @@ class ManagerAgent:
         first. Tasks and their Planners are not touched."""
         session = self._session_now()
         origin = _message_origin(envelope)
-        main = session.key == MAIN_SESSION
-        chosen = (envelope.payload.get("new_session_profile_id") or None) if main else None
+        chosen = None
+        if session.key == MAIN_SESSION or session.route.kind is session_routing.SessionKind.OPERATOR:
+            chosen = envelope.payload.get("new_session_profile_id") or None
         async with self._turn_lock, self._lifecycle_gate:
             name = None
             if chosen is not None:
@@ -3562,8 +3564,10 @@ class ManagerAgent:
         try:
             async with db_connection.transaction() as conn:
                 await self._write_session_state(conn)
-                if main:  # the profile chosen for the session is main's
+                if main:
                     await db_agent_sessions.select_profile(self.agent_id, chosen, pool=conn)
+                elif chosen is not None:  # only a named operator session can make another choice
+                    await db_operator_sessions.select_profile(self.agent_id, session.route.chat, chosen, conn=conn)
         except Exception as exc:
             # Nothing is dropped: the next message resumes the saved session in a new process.
             session.session_id, self._session_totals, self._clean_start = previous
@@ -3760,7 +3764,6 @@ class ManagerAgent:
         """Choose the Agent Profile of one operator session (None: follow the settings), stored in its registry
         row. Same checks and effect text as ``select_session_profile``; an archived session is refused by the
         registry (``WrongState``) before anything is written."""
-        from ...db import operator_sessions as db_operator_sessions
 
         saved = await self._operator_saved(row)
         previous = saved.get("selected_profile_id")
