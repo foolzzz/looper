@@ -26,6 +26,7 @@ from uuid import uuid4
 from .. import chat_settings
 from . import lark_cli
 from .lark_content import ResourceRef
+from .startup_gate import OutboundStartupGate
 
 logger = logging.getLogger(__name__)
 _CONSUMER_STDERR_LINES = 5
@@ -714,6 +715,7 @@ class GatedLarkTransport:
     def __init__(self, inner: LarkTransport, gateway: Any, *, enabled: Callable[[], bool],
                  outbox: Any = None) -> None:
         self.inner = inner
+        self.startup_gate: OutboundStartupGate | None = None
         self.gateway = gateway
         self.outbox = outbox
         self._enabled = enabled
@@ -722,6 +724,10 @@ class GatedLarkTransport:
     @property
     def kind(self) -> LarkTransportKind | None:
         return getattr(self.inner, "kind", None)
+
+    async def _wait_for_startup(self, operation: str) -> None:
+        if self.startup_gate is not None:
+            await self.startup_gate.wait(f"{self.gateway.channel_id}.{operation}")
 
     def __getattr__(self, name: str) -> Any:
         if name in LARK_WRITE_METHODS or name not in _LARK_READ_ATTRIBUTES:
@@ -751,6 +757,7 @@ class GatedLarkTransport:
                 return await self.inner.reply(reply_to, **body)
             return await self.inner.send(**body)
 
+        await self._wait_for_startup(kind)
         if not self._enabled():
             return await direct()
         scope = self._scope.get()
@@ -778,6 +785,7 @@ class GatedLarkTransport:
         return await self._message("reply", kwargs, message_id)
 
     async def edit(self, message_id: str, **kwargs: Any) -> None:
+        await self._wait_for_startup("edit")
         if not self._enabled():
             return await self.inner.edit(message_id, **kwargs)
         await self.gateway.edit(message_id, lambda: self.inner.edit(message_id, **kwargs))
@@ -787,23 +795,27 @@ class GatedLarkTransport:
         await self.inner.aclose()
 
     async def send_card(self, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        await self._wait_for_startup("send_card")
         if not self._enabled():
             return await self.inner.send_card(card, **kwargs)
         return await self.gateway.write("send", lambda: self.inner.send_card(card, **kwargs),
                                         keyed=kwargs.get("idempotency_key") is not None)
 
     async def reply_card(self, message_id: str, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        await self._wait_for_startup("reply_card")
         if not self._enabled():
             return await self.inner.reply_card(message_id, card, **kwargs)
         return await self.gateway.write("reply", lambda: self.inner.reply_card(message_id, card, **kwargs),
                                         keyed=kwargs.get("idempotency_key") is not None)
 
     async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        await self._wait_for_startup("update_card")
         if not self._enabled():
             return await self.inner.update_card(message_id, card)
         await self.gateway.edit(message_id, lambda: self.inner.update_card(message_id, card))
 
     async def react(self, message_id: str) -> None:
+        await self._wait_for_startup("react")
         if not self._enabled():
             return await self.inner.react(message_id)
         await self.gateway.write("react", lambda: self.inner.react(message_id))

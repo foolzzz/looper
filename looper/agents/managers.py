@@ -523,7 +523,7 @@ class ManagerFleet:
         self._retiring.discard(manager_id)
         self._drop(manager_id)
 
-    async def _deal_with(self, manager_id: str, taken: list[MessageEnvelope]) -> None:
+    async def _deal_with(self, manager_id: str, taken: list[MessageEnvelope], *, defer_notices: bool = False) -> None:
         source = manager_address(manager_id)
         for envelope in taken:
             if envelope.message_type == MessageType.USER_MESSAGE:
@@ -534,18 +534,19 @@ class ManagerFleet:
             elif envelope.message_type in _TASK_REPORTS:
                 await self._hand_over(envelope, manager_id)
             elif envelope.message_type == MessageType.COMPLETION_DUE:
-                await self._completion_off(envelope, ("pending",))
+                await self._completion_off(envelope, ("pending",), defer_notice=defer_notices)
             else:
                 await self._bus.settle(envelope.message_id)
 
-    async def _completion_off(self, envelope: MessageEnvelope, states: Sequence[str]) -> None:
+    async def _completion_off(self, envelope: MessageEnvelope, states: Sequence[str], *,
+                              defer_notice: bool = False) -> None:
         """A Manager that no longer runs cannot tell its chats that their tasks ended: their notices go instead
         (``completion_events``, reason ``manager_off``), and only then is the wake-up settled."""
         target = completion_events.Target.from_payload(envelope.payload)
         if target is not None:
             try:
                 await completion_events.fall_back(self._bus, manager_address(target.manager_id), target=target,
-                                                  reason="manager_off", states=states)
+                                                  reason="manager_off", states=states, defer_notice=defer_notice)
             except Exception:
                 logger.exception("could not send the notices of %s's completion events", target.manager_id)
         await self._bus.settle(envelope.message_id)
@@ -575,4 +576,5 @@ class ManagerFleet:
                 continue
             logger.warning("Manager %s does not run; dealing with its %d queued message(s)", manager_id,
                            self._bus.pending_count(manager_id))
-            await self._deal_with(manager_id, self._bus.take_queue(manager_id))
+            # The completion service will deliver any notices once the startup gate opens.
+            await self._deal_with(manager_id, self._bus.take_queue(manager_id), defer_notices=True)
