@@ -179,11 +179,19 @@ def test_raising_a_hold_limit_requires_operator_confirmation(monkeypatch, tmp_pa
     run_db(body,monkeypatch,timeout=30)
 
 
-def test_hold_question_uses_blocking_delivery_and_one_channel_notification(monkeypatch):
+@pytest.mark.parametrize("named", [False, True])
+def test_hold_question_uses_blocking_delivery_and_one_channel_notification(monkeypatch, named):
     from looper.agents import chat_settings, gate_service
 
     async def body(pool):
         await seed(pool)
+        thread = "op-" + "a" * 32
+        if named:
+            from looper.db import operator_sessions
+
+            await operator_sessions.create("manager", thread, "Deployment", "deployment", None, limit=20)
+            await pool.execute("UPDATE tasks SET origin_thread=$1, origin_channel_id='channel-web' WHERE id='t-cost'",
+                               thread)
         sender=AsyncMock(return_value=(True,None))
         monkeypatch.setattr(cost_holds,'_sender',sender)
         monkeypatch.setattr(cost_holds,'_dashboard_url','https://dashboard.example.test')
@@ -193,6 +201,7 @@ def test_hold_question_uses_blocking_delivery_and_one_channel_notification(monke
         first,_=await cost_holds.create_hold('task','t-cost','provider_priced_usd',2,2,task_id='t-cost',pool=pool)
         await cost_holds.create_hold('task','t-cost','provider_priced_usd',2,2,task_id='t-cost',pool=pool)
         sender.assert_awaited_once()
+        assert sender.await_args.args[:2] == ('channel-web', thread if named else 'synthetic-operator')
         question=sender.await_args.args[2]
         assert f"继续 C-{first['id']}" in question and f"停 C-{first['id']}" in question
         assert 'https://dashboard.example.test/#todo' in question
@@ -200,6 +209,26 @@ def test_hold_question_uses_blocking_delivery_and_one_channel_notification(monke
                                 f"cost-hold:{first['id']}")
         assert dict(row)=={'urgency':'blocking','decision':'send','reason':'urgent'}
     run_db(body,monkeypatch,timeout=30)
+
+
+def test_named_task_question_retries_with_the_same_thread_and_key(monkeypatch):
+    from looper.db import operator_sessions
+
+    async def body(pool):
+        await seed(pool)
+        thread = "op-" + "a" * 32
+        await operator_sessions.create("manager", thread, "Deployment", "deployment", None, limit=20)
+        await pool.execute("UPDATE tasks SET origin_thread=$1, origin_channel_id='channel-web' WHERE id='t-cost'",
+                           thread)
+        sender = AsyncMock(side_effect=[(False, "try again"), (True, None)])
+        monkeypatch.setattr(cost_holds, "_sender", sender)
+        await cost_holds.create_hold("task", "t-cost", "provider_priced_usd", 2, 2, pool=pool)
+        await cost_holds.resume_unanswered_questions(pool=pool)
+        await cost_holds.resume_unanswered_questions(pool=pool)
+        first, retry = sender.await_args_list
+        assert first == retry and retry.args[:2] == ("channel-web", thread)
+
+    run_db(body, monkeypatch)
 
 
 def test_expired_hold_cannot_change_an_already_cancelled_task(monkeypatch):

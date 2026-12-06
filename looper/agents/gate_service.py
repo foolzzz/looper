@@ -45,7 +45,7 @@ VIA_DASHBOARD = "dashboard"
 REMINDER_CHECK_SEC = 300
 # The system setting naming the chat the gates of a task asked for on the dashboard go to: {"channel", "chat"}.
 DASHBOARD_TARGET_KEY = "user_gates.dashboard_target"
-_CHANNEL_WORDS = {NotifyChannel.LARK: "Lark", NotifyChannel.LARK_BOT: "Lark (bot token)",
+_CHANNEL_WORDS = {NotifyChannel.WEB: "Dashboard", NotifyChannel.LARK: "Lark", NotifyChannel.LARK_BOT: "Lark (bot token)",
                   NotifyChannel.TELEGRAM: "Telegram"}
 
 
@@ -58,6 +58,9 @@ class GateChat:
     channel_id: str = ""  # the bot's channel id; empty means the built-in row of ``channel``
 
     def __post_init__(self) -> None:
+        if self.channel is NotifyChannel.WEB:
+            object.__setattr__(self, "channel_id", "channel-web")
+            return
         if not self.channel_id:
             object.__setattr__(self, "channel_id", builtin_channel_id(self.channel.value))
             return
@@ -106,6 +109,13 @@ def gate_chat(task: Mapping[str, Any], dashboard: GateChat | None) -> GateChat |
         target = NotifyTarget.from_columns(task)
         return GateChat(channel, target, channel_id=task["origin_channel_id"]) if target is not None else None
     return dashboard
+
+
+async def named_dashboard_chat(task_id: str, *, pool=None) -> GateChat | None:
+    from ..db import operator_sessions
+
+    thread = await operator_sessions.task_thread(task_id, pool=pool)
+    return GateChat(NotifyChannel.WEB, NotifyTarget(TargetKind.CHAT, thread)) if thread else None
 
 
 def _dashboard_chat(raw: Any) -> GateChat | None:
@@ -186,6 +196,9 @@ async def task_gate_chat(task: Mapping[str, Any] | None) -> GateChat | None:
     """``gate_chat`` of a task's row, with the dashboard setting read now."""
     if task is None:
         return None
+    if task.get("origin_channel_id") == "channel-web":
+        if named := await named_dashboard_chat(task["id"]):
+            return named
     if task.get("schedule_id"):
         from .schedules import notify_targets
 

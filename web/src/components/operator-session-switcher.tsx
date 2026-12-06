@@ -264,7 +264,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
   };
 
   return (
-    <div className="relative" ref={panelRef}>
+    <div ref={panelRef}>
       <button
         type="button"
         ref={triggerRef}
@@ -284,7 +284,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
           aria-label="Manager sessions"
           ref={dialogRef}
           tabIndex={-1}
-          className="absolute left-0 top-full z-50 mt-1 w-96 max-w-[calc(100vw-5rem)] rounded-lg border border-border bg-popover p-2 shadow-lg"
+          className="absolute inset-x-2 top-full z-50 mt-1 max-h-[65dvh] overflow-auto rounded-lg border border-border bg-popover p-2 shadow-lg sm:left-auto sm:right-5 sm:w-96"
         >
           {(loadError || actionError) && (
             <p role="alert" className="mb-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -296,7 +296,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
               <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
             </div>
           ) : (
-            <ul className="max-h-[50vh] space-y-1 overflow-y-auto">
+            <ul className="max-h-[45dvh] space-y-1 overflow-y-auto">
               <li>
                 <div className={cnRow(operatorThreadId === null)} aria-current={operatorThreadId === null ? "true" : undefined}>
                   <button

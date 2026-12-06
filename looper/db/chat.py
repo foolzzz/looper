@@ -266,7 +266,7 @@ async def recent_conversations(
     default's) most recently active chat sessions, newest first, each with its last ``messages``
     messages, oldest first: ``[{"session_id", "messages": [{"role", "content", "created_at", "delivery_failure"}]}]``
     (``delivery_failure`` set for an answer its channel could not send). Planner threads and task conversations
-    are left out, and so are the threads of API clients, unless ``client_id`` names one: then only that client's."""
+    and named operator threads are left out, as are the threads of API clients unless ``client_id`` names one."""
     pool = pool or get_pool()
     rows = await pool.fetch(
         """
@@ -277,6 +277,9 @@ async def recent_conversations(
             WHERE NOT starts_with(c.session_id, $3) AND NOT starts_with(c.session_id, $5)
               AND coalesce(t.manager_id, 'manager') = $4
               AND t.client_id IS NOT DISTINCT FROM $6::text
+              AND NOT EXISTS (
+                  SELECT 1 FROM operator_sessions s WHERE s.manager_id = $4 AND s.thread_id = c.session_id
+              )
             GROUP BY c.session_id ORDER BY max(c.id) DESC LIMIT $1
         ) r
         CROSS JOIN LATERAL (

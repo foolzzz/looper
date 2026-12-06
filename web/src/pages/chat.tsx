@@ -665,6 +665,8 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     cancelSteers();
     savedRepliesRef.current.clear();
     setTurnCap(null);
+    setNewPanelOpen(false);
+    setNewPanel(null);
     // A named session's thread has its own pointer (OPERATOR_SESSION_KEY); it must not replace the main
     // session's resumable thread, otherwise a reload would lose the thread "Main session" returns to.
     if (managerId === MANAGER_TARGET.id) {
@@ -1338,7 +1340,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     <div className="flex h-full">
       {managerView && <aside className="hidden w-72 shrink-0 border-r border-border lg:block">{conversationList}</aside>}
       <div className="flex h-full min-w-0 flex-1 flex-col">
-      <div className="border-b border-border px-5 py-2 lg:py-3">
+      <div className="relative border-b border-border px-5 py-2 lg:py-3">
         {/* Wraps on a narrow screen, so the session controls move to a second line instead of off the edge. */}
         <div className="flex flex-wrap items-center gap-2">
           {managerView && (
@@ -1454,7 +1456,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
             {target.kind === "manager" && target.id === MANAGER_TARGET.id && !viewing && (
               <OperatorSessionSwitcher operatorThreadId={operatorThreadId} onSelect={selectOperatorSession} disabled={sending} />
             )}
-            {!viewing && sessionId && (
+            {!viewing && sessionId && (target.id !== MANAGER_TARGET.id || !operatorThreadId) && (
               // Below lg the raw id would push the session controls to a second line, over the messages.
               <span className="hidden font-mono text-[11px] text-muted-foreground lg:inline">{sessionId}</span>
             )}

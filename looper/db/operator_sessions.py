@@ -24,6 +24,17 @@ async def get(manager_id: str, thread_id: str, *,
     return None if record is None else dict(record)
 
 
+async def task_thread(task_id: str, *,
+                      pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str | None:
+    """The named dashboard thread recorded when the task was created, including archived threads."""
+    pool = pool or get_pool()
+    return await pool.fetchval(
+        "SELECT s.thread_id FROM tasks t JOIN operator_sessions s "
+        "ON s.manager_id = t.manager_id AND s.thread_id = t.origin_thread "
+        "WHERE t.id = $1 AND t.origin_channel_id = 'channel-web' AND t.client_id IS NULL",
+        task_id)
+
+
 class SessionNotFound(LookupError):
     """No row of that thread under the Manager."""
 

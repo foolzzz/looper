@@ -28,7 +28,8 @@ from ..message import (
     MessageType,
     channel_address,
 )
-from .base import ChannelAdapter, DeliveryReceipt, settle_sent
+from ..task_notice import NotifyTarget
+from .base import ChannelAdapter, DeliveryReceipt, PostReceipt, settle_sent
 from .proactive import record_delivery, store_envelope_body
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,20 @@ class WebChannelAdapter(ChannelAdapter):
         if self._outbound_task:
             await cancel_tasks([self._outbound_task], raise_errors=True)
         logger.info("web channel adapter stopped")
+
+    async def notify(self, chat: str, text: str, *, idempotency_key: str | None = None) -> DeliveryReceipt:
+        message_id = idempotency_key or uuid.uuid4().hex
+        envelope = MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=self._address, message_type=MessageType.AGENT_REPLY,
+            payload={"text": text, "chat_session_id": chat})
+        receipt = await self.deliver(replace(envelope, message_id=message_id))
+        return replace(receipt, external_id=message_id if receipt.success else None)
+
+    async def post(self, target: NotifyTarget, text: str, *, reply_to: str | None = None,
+                   idempotency_key: str | None = None) -> PostReceipt:
+        receipt = await self.notify(target.id, text, idempotency_key=idempotency_key)
+        return PostReceipt(receipt.success, (receipt.external_id,) if receipt.external_id is not None else (),
+                           error=receipt.error, outcome=receipt.outcome)
 
     async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         paths = envelope.metadata.get("attachment_paths", self._attachment_paths.get(envelope.correlation_id, []))

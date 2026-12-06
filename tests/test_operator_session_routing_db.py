@@ -467,16 +467,17 @@ async def _seed_web(pool: Any, session: str, text: str) -> None:
 
 def test_a_new_operator_session_s_first_turn_carries_none_of_the_other_chats(mode: pytest.MonkeyPatch,
                                                                             tmp_path: Path) -> None:
-    """Main's and another thread's conversation never enter a new operator session's brief; main's own new session,
-    the control, still starts with them."""
+    """Named histories stay out of other sessions' briefs; main still starts with legacy dashboard history."""
     async def test(rig: _Rig, pool: Any) -> None:
         await _register(pool, THREAD_A)
+        await _register(pool, THREAD_B, name="Other session")
         await _seed_web(pool, "session-web-1", f"the codename is {MAIN_SECRET}")
         await _seed_web(pool, THREAD_B, f"the other codename is {OTHER_THREAD_SECRET}")
         a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
-        # Control: main's first turn carries the recent chats, so the isolation below is not an empty read.
+        # Main retains its previous history without drawing from named sessions.
         await rig.reply(await _sent(rig, pool, _web("hello main")))
-        assert MAIN_SECRET in rig.main.turns[0] and OTHER_THREAD_SECRET in rig.main.turns[0]
+        assert MAIN_SECRET in rig.main.turns[0]
+        assert OTHER_THREAD_SECRET not in rig.main.turns[0]
         await rig.reply(await _sent(rig, pool, _on(f"hello {OPERATOR_MARKER}", THREAD_A)))
         assert len(a.turns) == 1 and OPERATOR_MARKER in a.turns[0]
         assert MAIN_SECRET not in a.turns[0] and OTHER_THREAD_SECRET not in a.turns[0]

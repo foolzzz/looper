@@ -55,14 +55,20 @@ async def initialize(*, pool=None):
 
 async def resume_unanswered_questions(*, pool=None):
     """Send questions that were stored but never delivered. A timeout leaves ``asked_at`` null, so a restart retries."""
+    from .gate_service import named_dashboard_chat
+
     pool = pool or get_pool()
     rows = await pool.fetch(
         "SELECT h.*, s.name AS schedule_name FROM cost_holds h "
         "LEFT JOIN schedules s ON h.scope = 'schedule' AND s.id = h.scope_ref "
-        "WHERE h.state = 'pending' AND h.reason = 'unanswered' AND h.asked_at IS NULL ORDER BY h.id")
+        "WHERE h.state = 'pending' AND h.asked_at IS NULL AND (h.reason = 'unanswered' OR h.scope = 'task') "
+        "ORDER BY h.id")
     for row in rows:
         try:
-            await _unanswered_question(dict(row), pool=pool)
+            if row['reason'] == 'unanswered':
+                await _unanswered_question(dict(row), pool=pool)
+            elif await named_dashboard_chat(row['scope_ref'], pool=pool):
+                await _question(dict(row), pool=pool)
         except Exception:
             logger.exception('cannot resume unanswered question %s', row['id'])
 
@@ -120,13 +126,16 @@ async def _schedule_name(row) -> str:
     return _plain(name or row['scope_ref'])
 
 
-async def _send_hold(row, text, *, urgency, dedupe_key, source_ref=None, proactive_dedupe=None) -> bool:
+async def _send_hold(row, text, *, urgency, dedupe_key, source_ref=None, proactive_dedupe=None, pool=None) -> bool:
     from . import chat_settings, proactive_delivery as delivery
-    from .gate_service import dashboard_target
+    from .gate_service import dashboard_target, named_dashboard_chat
     from .turn_metrics import ProactiveSource, proactive_send
 
-    target = await dashboard_target()
-    if target is None or _sender is None:
+    if _sender is None:
+        return False
+    named = await named_dashboard_chat(row['scope_ref'], pool=pool) if row['scope'] == 'task' else None
+    target = named or await dashboard_target()
+    if target is None:
         return False
     if chat_settings.delivery_enabled():
         decision = await delivery.decide(delivery.Delivery(delivery.DeliveryKind.ADVISOR_ALERT, urgency,
@@ -142,6 +151,9 @@ async def _send_hold(row, text, *, urgency, dedupe_key, source_ref=None, proacti
                                    group=target.target.group)
     if not sent:
         logger.warning('cannot send spend hold %s: %s', dedupe_key, error)
+    elif named is not None:
+        await (pool or get_pool()).execute(
+            "UPDATE cost_holds SET asked_at = COALESCE(asked_at, now()) WHERE id = $1", row['id'])
     return bool(sent)
 
 
@@ -163,7 +175,7 @@ async def _question(row, *, pool=None):
             f"{expiry}控制台：{link}")
     logger.warning('spend hold %s waits for the operator', label)
     await _send_hold(row, text, urgency=delivery.Urgency.BLOCKING, dedupe_key=f"cost-hold:{row['id']}",
-                     source_ref=label)
+                     source_ref=label, pool=pool)
 
 
 async def _unanswered_question(row, *, pool=None):

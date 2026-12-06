@@ -112,6 +112,36 @@ def _lark_reply(text: str, *, reply_to: str | None = None, root_id: str | None =
                                   payload={"text": text, "channel_context": context})
 
 
+def test_named_dashboard_gate_is_saved_once_in_its_tasks_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        from looper.agents.channels.web import WebChannelAdapter
+        from looper.agents.gate_courier import GateCourier
+        from looper.db import operator_sessions
+
+        await _task_with_gate(pool, origin="channel-web")
+        thread = "op-" + "a" * 32
+        await operator_sessions.create("manager", thread, "Deployment", "deployment", None, limit=20)
+        await pool.execute("UPDATE tasks SET origin_thread=$1 WHERE id='task-a'", thread)
+        web = WebChannelAdapter()
+        posted = []
+
+        async def post(channel, target, text, **kwargs):
+            posted.append((channel, target.id, text, kwargs))
+            return await web.post(target, text, **kwargs)
+
+        courier = GateCourier(post)
+        assert await courier.run_once() == 1
+        assert await courier.run_once() == 0
+        ((channel, target, text, kwargs),) = posted
+        assert (channel, target) == ("channel-web", thread)
+        await web.post(NotifyTarget(TargetKind.CHAT, thread), text, **kwargs)
+        rows = await pool.fetch("SELECT session_id, content FROM chat_messages")
+        assert [tuple(row) for row in rows] == [(thread, text)]
+        assert "Which database?" in text
+
+    run_db(test, monkeypatch)
+
+
 def test_a_lark_tasks_gate_posts_its_card_and_the_rest_under_it(monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(pool: Any) -> None:
         from looper.agents.gate_courier import GROUP_LINE, GateCourier

@@ -90,6 +90,7 @@ describe("chat operator session switching", () => {
   };
 
   beforeEach(() => {
+    initialQuery = "";
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     localStorage.clear();
     sessionStorage.clear();
@@ -159,6 +160,17 @@ describe("chat operator session switching", () => {
     await say("still in the named session");
     expect(api.sendChat).toHaveBeenLastCalledWith(
       "still in the named session", OP_A, expect.any(String), { kind: "manager" }, expect.anything());
+  });
+
+  it("opens a linked session instead of the stored selection", async () => {
+    initialQuery = `conversation=${OP_B}`;
+    localStorage.setItem("looper-chat-operator-session", OP_A);
+    api.fetchChatSession.mockResolvedValue({ session_id: OP_B, channel: "web", manager_id: "manager" });
+    await mount();
+    expect(api.fetchChatMessages).toHaveBeenLastCalledWith(OP_B, expect.anything(), "manager");
+    expect(api.fetchManagerSession).toHaveBeenLastCalledWith("manager", undefined, OP_B);
+    expect(localStorage.getItem("looper-chat-operator-session")).toBe(OP_B);
+    expect(localStorage.getItem("looper-chat-session-id")).toBe(SID);
   });
 
   it("falls back to the main session, with a notice, when the restored session was archived", async () => {
