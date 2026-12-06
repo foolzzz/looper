@@ -25,6 +25,7 @@ from tests.db_support import DSN, until
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
 from tests.test_manager_client_sessions_db import _client, _client_resident, _run, _sent, _thread
 from tests.test_manager_session_routing_db import LARK, WEB, _Resident, _Rig, _web
+from tests.test_task_agents_db import _profiles
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -83,6 +84,58 @@ def test_a_registered_active_thread_runs_in_its_operator_session(mode: pytest.Mo
         # Main still answers the ordinary dashboard chat, in its own session.
         assert await rig.reply(await _sent(rig, pool, _web("main chat"))) == "sess-main 回复 1"
         assert len(a.turns) == 1
+
+    _run(test, mode, tmp_path)
+
+
+def test_named_reset_stores_the_profile_and_launches_the_next_turn_with_it(
+        mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _profiles(pool)
+        await _register(pool, THREAD_A)
+        resident = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        await rig.reply(await _sent(rig, pool, _on("before reset", THREAD_A)))
+
+        reset = _on("/new", THREAD_A)
+        reset.payload["new_session_profile_id"] = "agent-sonnet"
+        await rig.reply(await _sent(rig, pool, reset))
+        assert (await operator_sessions.get("manager", THREAD_A))["selected_profile_id"] == "agent-sonnet"
+        saved = await manager_sessions.get("manager", _operator_text(THREAD_A))
+        assert saved["session_id"] is None and saved["clean_start"]
+
+        await rig.reply(await _sent(rig, pool, _on("after reset", THREAD_A)))
+        launched = await manager_sessions.get("manager", _operator_text(THREAD_A))
+        assert launched["profile_id"] == "agent-sonnet"
+        assert len(resident.starts) == 2
+        command = resident.starts[-1]
+        assert "--resume" not in command and command[command.index("--model") + 1] == "sonnet"
+
+    _run(test, mode, tmp_path)
+
+
+@pytest.mark.parametrize("profile_id", ["no-such-profile", "agent-one-off"])
+def test_named_reset_refuses_the_same_profiles_as_main_without_resetting(
+        mode: pytest.MonkeyPatch, tmp_path: Path, profile_id: str) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _profiles(pool)
+        await _register(pool, THREAD_A)
+        await operator_sessions.select_profile("manager", THREAD_A, "agent-sonnet")
+
+        async def reset_result(message: MessageEnvelope) -> dict[str, Any]:
+            message.payload["new_session_profile_id"] = profile_id
+            await rig.reply(await _sent(rig, pool, message))
+            return rig.replies[message.message_id][-1].payload
+
+        main = await reset_result(_web("/new"))
+        _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        await rig.reply(await _sent(rig, pool, _on("before reset", THREAD_A)))
+        registry_before = await operator_sessions.get("manager", THREAD_A)
+        session_before = await manager_sessions.get("manager", _operator_text(THREAD_A))
+        named = await reset_result(_on("/new", THREAD_A))
+        assert main["error"] and named["error"] == main["error"]
+        assert named["outcome"] == main["outcome"] == "failed"
+        assert await operator_sessions.get("manager", THREAD_A) == registry_before
+        assert await manager_sessions.get("manager", _operator_text(THREAD_A)) == session_before
 
     _run(test, mode, tmp_path)
 
@@ -467,16 +520,17 @@ async def _seed_web(pool: Any, session: str, text: str) -> None:
 
 def test_a_new_operator_session_s_first_turn_carries_none_of_the_other_chats(mode: pytest.MonkeyPatch,
                                                                             tmp_path: Path) -> None:
-    """Main's and another thread's conversation never enter a new operator session's brief; main's own new session,
-    the control, still starts with them."""
+    """Named histories stay out of other sessions' briefs; main still starts with legacy dashboard history."""
     async def test(rig: _Rig, pool: Any) -> None:
         await _register(pool, THREAD_A)
+        await _register(pool, THREAD_B, name="Other session")
         await _seed_web(pool, "session-web-1", f"the codename is {MAIN_SECRET}")
         await _seed_web(pool, THREAD_B, f"the other codename is {OTHER_THREAD_SECRET}")
         a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
-        # Control: main's first turn carries the recent chats, so the isolation below is not an empty read.
+        # Main retains its previous history without drawing from named sessions.
         await rig.reply(await _sent(rig, pool, _web("hello main")))
-        assert MAIN_SECRET in rig.main.turns[0] and OTHER_THREAD_SECRET in rig.main.turns[0]
+        assert MAIN_SECRET in rig.main.turns[0]
+        assert OTHER_THREAD_SECRET not in rig.main.turns[0]
         await rig.reply(await _sent(rig, pool, _on(f"hello {OPERATOR_MARKER}", THREAD_A)))
         assert len(a.turns) == 1 and OPERATOR_MARKER in a.turns[0]
         assert MAIN_SECRET not in a.turns[0] and OTHER_THREAD_SECRET not in a.turns[0]
@@ -520,7 +574,7 @@ def test_an_unreadable_registry_never_sends_the_message_to_main(mode: pytest.Mon
 
 def test_a_triage_handoff_never_picks_an_operator_session_thread(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Main's triage reply goes to the newest dashboard chat that is not an operator session's thread."""
-    from looper.agents import triage_handoff
+    from looper.db import chat
 
     async def test(rig: _Rig, pool: Any) -> None:
         await _register(pool, THREAD_A)
@@ -528,6 +582,6 @@ def test_a_triage_handoff_never_picks_an_operator_session_thread(mode: pytest.Mo
         await _seed_web(pool, THREAD_A, "newer operator session chat")
         await pool.execute("UPDATE chat_messages SET created_at = created_at + interval '1 day' "
                            "WHERE session_id = $1", THREAD_A)
-        assert await triage_handoff._web_session(pool) == "session-web-1"
+        assert await chat.latest_main_web_thread(pool) == "session-web-1"
 
     _run(test, mode, tmp_path)
