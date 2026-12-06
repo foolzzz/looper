@@ -378,6 +378,7 @@ class DshRuntime(RuntimeAdapter):
     replaces_prompt_without_tools = True
     cache_writes_untimed = True
     read_only = ReadOnly.PERMISSIONS
+    can_fork_consult = True
 
     def capabilities_for(self, version: str | None) -> frozenset[Capability]:
         return self.capabilities if version == SUPPORTED_VERSION else frozenset()
