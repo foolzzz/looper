@@ -64,6 +64,7 @@ markers = [
     "installed: requires an installed runtime CLI or browser; run by the nightly workflow",
     "provenance: clones an old revision to prove where a pinned fixture came from (slow; select with -m provenance)",
     "real_collection: collects the whole test tree in subprocesses several times (slow); the shard partition job deselects it and a dedicated hosted job runs it",
+    "darwin_kernel: exercises macOS kernel enforcement (Seatbelt / sandbox-exec, libproc, BSD file flags) without PostgreSQL; run on GitHub-hosted macos-latest",
 ]
 
 [tool.coverage.run]
