@@ -307,7 +307,7 @@ def test_installed_runtime_gate_jobs_grant_actions_and_pull_request_read():
 
 def test_image_release_manual_lists_the_installed_runtime_gate():
     text = (ROOT / "docs/releases/README.md").read_text(encoding="utf-8")
-    image = text.split("## Image release, from v2.15.64", 1)[1].split("\n## ", 1)[0]
+    image = text.split("## Image release, from v2.15.65", 1)[1].split("\n## ", 1)[0]
     assert "Installed runtime tests" in image
     assert "successful `installed` job" in image
     assert "before it builds a" in image

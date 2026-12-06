@@ -76,9 +76,7 @@ so every release carries one, built from its tag. Users upgrade by running
       completed, successful **Installed runtime tests** run at that PR's
       head SHA with a successful `installed` job in that run attempt. The
       check logs the run link and job state, or reports that no run exists
-      at that head. The wheel-only job and the image prepare job both run
-      this check after the tag and file checks and before the release-body
-      check;
+      at that head;
    3. runs `release-readiness-doc-smoke` on the committed body with its
       surfaces;
    4. builds the dashboard from `web/` into `looper/web/dashboard`
@@ -87,19 +85,13 @@ so every release carries one, built from its tag. Users upgrade by running
       service: it builds the wheel from a clean copy of the tracked files,
       installs it into a fresh virtualenv and runs the installed
       `looper serve`;
-   6. v2.15.63 and earlier skip the Docker wheel export. They build the wheel
-      with `uv build` and publish it from that same job. v2.15.64 and later
-      export the wheel with the Dockerfile `wheel` target (the same bytes the
-      image installs), run `agent-serve-wheel-smoke.py` on that wheel, and
-      upload it;
-   7. v2.15.63 and earlier skip the image gate. v2.15.64 and later build each
-      platform once, run the upgrade acceptance on that pushed image, and
-      assign the version tag only after the index contains those platform
-      digests and their provenance attestations;
-   8. creates the release as a draft with the body and the wheel, reads the
-      body back, checks it again and only then publishes it. For an image
-      release the draft is not created when the image gate fails. A wheel-only
-      release does not wait on that gate.
+   6. builds the wheel and creates the release as a draft with the body and
+      the wheel, reads the body back, checks it again and only then publishes
+      it as the latest release, so the latest release never lacks its wheel.
+
+The wheel-only job and the image prepare job both run this check after the
+tag and file checks and before the release-body check. A tag below v2.15.65
+follows this list. Image releases differ from it as described below.
 
 A failed run can be repeated for the same tag from the Actions tab
 (`workflow_dispatch` with the tag). A rerun reuses an image digest that was
@@ -110,13 +102,25 @@ after the registry lock is held, so a tag that appeared while the attempt
 was queued is not overwritten. It does not turn a published release back
 into a draft.
 
-## Image release, from v2.15.64
+## Image release, from v2.15.65
 
-v2.15.64 is the first release that publishes
-`ghcr.io/foolzzz/looper`. The workflow pushes `linux/amd64` and
+v2.15.65 is the first release that publishes
+`ghcr.io/foolzzz/looper`. v2.15.64 ships wheel-only. A tag below v2.15.65,
+including a `workflow_dispatch` rerun of v2.15.64, stays on the wheel-only
+path. The workflow pushes `linux/amd64` and
 `linux/arm64` as one index, with BuildKit provenance in `mode=min`, and
 moves the `latest` image tag only from the promote job. `latest` is a
 movable tag: a rerun of an older version does not move it backwards.
+
+v2.15.64 and earlier skip the Docker wheel export. They build the wheel
+with `uv build` and publish it from the wheel-only job. v2.15.65 and later
+export the wheel with the Dockerfile `wheel` target (the same bytes the
+image installs), run `agent-serve-wheel-smoke.py` on that wheel, and upload
+it. v2.15.64 and earlier skip the image gate. v2.15.65 and later build each
+platform once, run the upgrade acceptance on that pushed image, and assign
+the version tag only after the index contains those platform digests and
+their provenance attestations. For an image release the draft is not created
+when the image gate fails. A wheel-only release does not wait on that gate.
 
 The image path runs these checks in order and stops before it builds a
 wheel, pushes an image, or publishes the release:
@@ -133,28 +137,40 @@ wheel, pushes an image, or publishes the release:
    surfaces.
 
 The release body for an image release must contain the pull command for
-that version, the sentence `The latest tag is movable.`, and, for v2.15.64
+that version, the sentence `The latest tag is movable.`, and, for v2.15.65
 only, the sentence `The package is permanently public.` The workflow
 rejects the release without them. Point readers at the deployment page for
 the compose setup.
 
 The first image release does not pull a previous GHCR image. Its upgrade
-acceptance installs the locked previous public wheel,
-[v2.15.63](https://github.com/foolzzz/looper/releases/tag/v2.15.63), through
-the image's runtime target. v2.15.64 is the first image release. If a newer
-public release exists below v2.15.64, the job fails until
-`scripts/release/first_image_baseline.json` is updated to that wheel's URL
-and SHA-256. From v2.15.65 on, the job pulls the previous formal image by
-digest. A bootstrap tag, `latest`, the candidate tag, and a release that
-only has a wheel are not that previous image. If the registry query fails,
-or the expected previous image is missing, the job fails instead of
-treating the release as the first one.
+acceptance installs the locked previous public wheel through the image's
+runtime target. `scripts/release/first_image_baseline.json` is still locked
+to the public
+[v2.15.63](https://github.com/foolzzz/looper/releases/tag/v2.15.63) wheel.
+v2.15.65 is the first image release. If a newer public release exists below
+v2.15.65, the job fails until that file is re-locked to that wheel's URL
+and SHA-256.
+
+After v2.15.64 is published and before the v2.15.65 tag, re-lock the
+baseline from the public v2.15.64 wheel asset. Set `first_image_version`
+to `2.15.65`, `wheel_version` to `2.15.64`, and `url` to
+`https://github.com/foolzzz/looper/releases/download/v2.15.64/looper-2.15.64-py3-none-any.whl`.
+Obtain `sha256` from that public asset: download the file and hash its
+bytes. `sha256sum` (or `shasum -a 256`) prints 64 hexadecimal characters
+and the file name; those 64 characters are the `sha256` value. Do not
+invent the digest and do not copy it from an unpublished build.
+
+From v2.15.66 on, the job pulls the previous formal image by digest. A
+bootstrap tag, `latest`, the candidate tag, and a release that only has a
+wheel are not that previous image. If the registry query fails, or the
+expected previous image is missing, the job fails instead of treating the
+release as the first one.
 
 The upgrade acceptance calls
 `docker/acceptance/upgrade.sh --previous-image <ref> --candidate-image <ref>`
 before the version tag is assigned. Each platform is pushed once by digest;
 the candidate ref is that accepted image, tagged locally as
-`looper:candidate`. The previous ref is `looper:previous` for v2.15.64 and
+`looper:candidate`. The previous ref is `looper:previous` for v2.15.65 and
 `ghcr.io/foolzzz/looper@sha256:…` afterwards.
 
 Nothing in a pull request builds or pushes this image. `packages: write`
@@ -169,7 +185,7 @@ publication uses a contents-only token.
 
 ## One-time bootstrap
 
-An administrator publishes the package once, before the v2.15.64 tag,
+An administrator publishes the package once, before the v2.15.65 tag,
 from the default branch of `foolzzz/looper`. Forks cannot run it. The
 maintainer opens Actions → Docker bootstrap image → Run workflow and sets
 both inputs:

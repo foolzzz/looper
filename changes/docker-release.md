@@ -1,6 +1,6 @@
 ### Added
 
-- **GHCR release image**: release jobs publish a multi-arch Docker image to GHCR after an anonymous-pull gate; a one-time bootstrap workflow publishes only `ghcr.io/foolzzz/looper:bootstrap-<run id>`.
+- **GHCR release image**: release jobs publish a multi-arch Docker image to GHCR after an anonymous-pull gate, starting with v2.15.65. v2.15.64 stays wheel-only. A one-time bootstrap workflow publishes only `ghcr.io/foolzzz/looper:bootstrap-<run id>`.
 
 ### Changed
 

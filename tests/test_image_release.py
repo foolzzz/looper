@@ -235,12 +235,12 @@ def test_ubuntu_latest_is_not_the_mutable_tag() -> None:
 
 def test_locked_wheel_baseline_matches_the_published_asset() -> None:
     baseline = _baseline()
-    assert baseline.first_image_version == (2, 15, 64)
+    assert baseline.first_image_version == (2, 15, 65)
     assert baseline.wheel_version == (2, 15, 63)
     assert baseline.sha256 == "298f05eb4557ace19ead5b8eb3a9e45986d24e185356548149e419ecea0e7be1"
     assert baseline.url.endswith("/v2.15.63/looper-2.15.63-py3-none-any.whl")
     chosen = _select(
-        "2.15.64",
+        "2.15.65",
         _state(releases=[((2, 15, 62), False, False), ((2, 15, 63), False, False)]),
     )
     assert chosen.source == "wheel"
@@ -250,12 +250,34 @@ def test_locked_wheel_baseline_matches_the_published_asset() -> None:
 
 def test_versions_before_the_first_image_stay_wheel_only() -> None:
     assert image_release.image_release_enabled((2, 15, 63)) is False
-    assert image_release.image_release_enabled((2, 15, 64)) is True
+    assert image_release.image_release_enabled((2, 15, 64)) is False
+    assert image_release.image_release_enabled((2, 15, 65)) is True
     assert image_release.baseline_source_for((2, 15, 63)) == "none"
-    assert image_release.baseline_source_for((2, 15, 64)) == "wheel"
-    assert image_release.baseline_source_for((2, 15, 65)) == "ghcr"
-    chosen = _select("2.15.63", _state(tags=[("v2.15.62", DIGEST_A)], releases=[((2, 15, 62), False, False)]))
+    assert image_release.baseline_source_for((2, 15, 64)) == "none"
+    assert image_release.baseline_source_for((2, 15, 65)) == "wheel"
+    assert image_release.baseline_source_for((2, 15, 66)) == "ghcr"
+    chosen = _select("2.15.64", _state(tags=[("v2.15.63", DIGEST_A)], releases=[((2, 15, 63), False, False)]))
     assert chosen.source == "none"
+
+
+def test_v2_15_64_is_wheel_only_and_v2_15_65_is_an_image_release() -> None:
+    """Tags below v2.15.65 stay wheel-only, including a workflow_dispatch rerun of v2.15.64."""
+    assert image_release.image_release_enabled((2, 15, 64)) is False
+    assert image_release.baseline_source_for((2, 15, 64)) == "none"
+    assert image_release.release_note_errors("docker pull ghcr.io/foolzzz/looper:v2.15.64", "2.15.64") == []
+    chosen = _select(
+        "2.15.64",
+        _state(tags=[("v2.15.63", DIGEST_A)], releases=[((2, 15, 63), False, False)]),
+    )
+    assert chosen.source == "none"
+    assert image_release.image_release_enabled((2, 15, 65)) is True
+    assert image_release.baseline_source_for((2, 15, 65)) == "wheel"
+    doc = _workflow(WORKFLOWS / "release.yml")
+    assert "workflow_dispatch" in _triggers(doc)
+    assert "image_release != 'true'" in doc["jobs"]["release"]["if"]
+    assert "image_release == 'true'" in doc["jobs"]["image"]["if"]
+    classify_run = "\n".join(str(step.get("run", "")) for step in doc["jobs"]["classify"]["steps"])
+    assert "classify-version" in classify_run
 
 
 def test_counterexample_formal_predecessor_rejects_a_wheel_baseline() -> None:
@@ -264,20 +286,20 @@ def test_counterexample_formal_predecessor_rejects_a_wheel_baseline() -> None:
         releases=[((2, 15, 62), False, False), ((2, 15, 63), False, False)],
     )
     with pytest.raises(image_release.ReleaseFailure) as caught:
-        _select("2.15.64", state, "wheel")
+        _select("2.15.65", state, "wheel")
     assert caught.value.kind == "predecessor"
     assert "baseline source is still the wheel" in str(caught.value)
 
 
 def test_counterexample_bootstrap_tag_is_not_the_first_image_predecessor() -> None:
     assert image_release.excludes_bootstrap("bootstrap-1001") is True
-    assert image_release.accepted_predecessor_version("bootstrap-v2.15.63", (2, 15, 64)) is None
+    assert image_release.accepted_predecessor_version("bootstrap-v2.15.63", (2, 15, 65)) is None
     state = _state(
         tags=[
             ("bootstrap-1001", DIGEST_A),
             ("bootstrap-v2.15.63", DIGEST_B),
             ("latest", DIGEST_A),
-            ("v2.15.64", DIGEST_C),
+            ("v2.15.65", DIGEST_C),
         ],
         releases=[
             ((2, 15, 62), False, False),
@@ -286,7 +308,7 @@ def test_counterexample_bootstrap_tag_is_not_the_first_image_predecessor() -> No
             ((2, 15, 63), False, False),
         ],
     )
-    chosen = _select("2.15.64", state)
+    chosen = _select("2.15.65", state)
     assert chosen.source == "wheel"
     assert chosen.wheel_version == "2.15.63"
     assert chosen.wheel_sha256 == _baseline().sha256
@@ -295,20 +317,39 @@ def test_counterexample_bootstrap_tag_is_not_the_first_image_predecessor() -> No
 def test_a_newer_public_release_below_the_first_image_rejects_the_locked_wheel() -> None:
     state = _state(releases=[((2, 15, 62), False, False), ((2, 15, 63), False, False)])
     stale = image_release.Baseline(
-        (2, 15, 64),
+        (2, 15, 65),
         (2, 15, 62),
         "https://github.com/foolzzz/looper/releases/download/v2.15.62/looper-2.15.62-py3-none-any.whl",
         "19f833aa7b73687c2d0ac317cc7be3db069f85043e2575f7fc1bf09473c64d90",
     )
     with pytest.raises(image_release.ReleaseFailure) as caught:
         image_release.select_predecessor(
-            candidate="2.15.64",
+            candidate="2.15.65",
             state=state,
             baseline_source="wheel",
             baseline=stale,
         )
     assert caught.value.kind == "predecessor"
     assert "2.15.63" in str(caught.value)
+    assert "re-lock" in str(caught.value).lower()
+
+
+def test_public_v2_15_64_rejects_the_locked_v2_15_63_baseline() -> None:
+    """First image 2.15.65 with the locked 2.15.63 wheel fails once 2.15.64 is public."""
+    state = _state(
+        releases=[
+            ((2, 15, 63), False, False),
+            ((2, 15, 64), False, False),
+        ]
+    )
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        _select("2.15.65", state, "wheel")
+    message = str(caught.value)
+    assert caught.value.kind == "predecessor"
+    assert "2.15.63" in message
+    assert "2.15.64" in message
+    assert "re-lock" in message.lower()
+    assert "first_image_baseline.json" in message
 
 
 def test_counterexample_predecessor_query_failure_blocks() -> None:
@@ -323,40 +364,40 @@ def test_counterexample_predecessor_query_failure_blocks() -> None:
 def test_later_image_releases_use_the_previous_formal_digest() -> None:
     state = _state(
         tags=[
-            ("v2.15.64", DIGEST_A),
+            ("v2.15.65", DIGEST_A),
             ("bootstrap-9", DIGEST_B),
             ("latest", DIGEST_A),
-            ("v2.15.65", DIGEST_C),
+            ("v2.15.66", DIGEST_C),
         ],
-        releases=[((2, 15, 62), False, False), ((2, 15, 64), False, False)],
+        releases=[((2, 15, 63), False, False), ((2, 15, 65), False, False)],
     )
-    chosen = _select("2.15.65", state)
+    chosen = _select("2.15.66", state)
     assert chosen.source == "ghcr"
     assert chosen.digest == DIGEST_A
-    assert chosen.wheel_version == "2.15.64"
+    assert chosen.wheel_version == "2.15.65"
     with pytest.raises(image_release.ReleaseFailure) as caught:
-        _select("2.15.65", state, "wheel")
+        _select("2.15.66", state, "wheel")
     assert caught.value.kind == "predecessor"
 
 
 def test_counterexample_wheel_era_ghcr_tag_is_not_a_later_predecessor() -> None:
-    """Candidate 2.15.65 with only a stray v2.15.62 GHCR tag must fail."""
+    """Candidate 2.15.66 with only a stray v2.15.64 GHCR tag must fail."""
     state = _state(
-        tags=[("v2.15.62", DIGEST_A), ("latest", DIGEST_A)],
-        releases=[((2, 15, 62), False, False)],
+        tags=[("v2.15.64", DIGEST_A), ("latest", DIGEST_A)],
+        releases=[((2, 15, 64), False, False)],
     )
     with pytest.raises(image_release.ReleaseFailure) as caught:
-        _select("2.15.65", state)
+        _select("2.15.66", state)
     assert caught.value.kind == "predecessor"
-    assert "2.15.62" not in caught.value.kind
+    assert "2.15.64" not in caught.value.kind
     kept = _state(
-        tags=[("v2.15.62", DIGEST_A), ("v2.15.64", DIGEST_B)],
-        releases=[((2, 15, 62), False, False), ((2, 15, 64), False, False)],
+        tags=[("v2.15.64", DIGEST_A), ("v2.15.65", DIGEST_B)],
+        releases=[((2, 15, 64), False, False), ((2, 15, 65), False, False)],
     )
-    chosen = _select("2.15.65", kept)
+    chosen = _select("2.15.66", kept)
     assert chosen.source == "ghcr"
     assert chosen.digest == DIGEST_B
-    assert chosen.wheel_version == "2.15.64"
+    assert chosen.wheel_version == "2.15.65"
 
 
 def test_a_published_image_release_missing_its_tag_blocks() -> None:
@@ -372,7 +413,7 @@ def test_a_published_image_release_missing_its_tag_blocks() -> None:
 def test_the_first_image_refuses_a_ghcr_source_when_no_formal_tag_exists() -> None:
     state = _state(tags=[("bootstrap-1", DIGEST_A)], releases=[((2, 15, 62), False, False)])
     with pytest.raises(image_release.ReleaseFailure) as caught:
-        _select("2.15.64", state, "ghcr")
+        _select("2.15.65", state, "ghcr")
     assert "locked wheel baseline" in str(caught.value)
 
 
@@ -1297,14 +1338,14 @@ def test_fetch_state_refuses_a_pagination_link_outside_the_api() -> None:
 
 
 def test_release_notes_gain_image_sentences_only_at_the_first_image() -> None:
-    assert image_release.release_note_errors("no image text", "2.15.63") == []
-    errors = image_release.release_note_errors("notes", "2.15.64")
-    assert any("docker pull ghcr.io/foolzzz/looper:v2.15.64" in item for item in errors)
+    assert image_release.release_note_errors("no image text", "2.15.64") == []
+    errors = image_release.release_note_errors("notes", "2.15.65")
+    assert any("docker pull ghcr.io/foolzzz/looper:v2.15.65" in item for item in errors)
     assert any(image_release.MOVABLE_LATEST_SENTENCE in item for item in errors)
     assert any(image_release.PERMANENTLY_PUBLIC_SENTENCE in item for item in errors)
     later = image_release.release_note_errors(
-        "docker pull ghcr.io/foolzzz/looper:v2.15.65\nThe latest tag is movable.\n",
-        "2.15.65",
+        "docker pull ghcr.io/foolzzz/looper:v2.15.66\nThe latest tag is movable.\n",
+        "2.15.66",
     )
     assert later == []
 

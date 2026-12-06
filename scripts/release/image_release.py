@@ -33,7 +33,7 @@ PACKAGE = "looper"
 REGISTRY = "ghcr.io"
 IMAGE = f"{REGISTRY}/{REPOSITORY}"
 BOOTSTRAP_PREFIX = "bootstrap-"
-FIRST_IMAGE_VERSION = (2, 15, 64)
+FIRST_IMAGE_VERSION = (2, 15, 65)
 API = "https://api.github.com"
 API_VERSION = "2026-03-10"
 PACKAGE_SETTINGS_PATH = (
@@ -570,7 +570,9 @@ def select_predecessor(
                 "predecessor",
                 "locked wheel baseline is "
                 f"{format_version(baseline.wheel_version)} but the previous public release is "
-                f"{format_version(expected)}",
+                f"{format_version(expected)}. Re-lock scripts/release/first_image_baseline.json "
+                "from that release's public wheel asset: set url to the asset URL and sha256 "
+                "to the SHA-256 of the downloaded file before the first image tag.",
             )
         return Predecessor(
             source="wheel",
