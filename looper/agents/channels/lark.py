@@ -46,7 +46,8 @@ from .answer_delivery import (
     DirectAnswer, answer_journal, answer_uses_outbox, deliver_cards, first_line, journal_answer, outbox_answer,
 )
 from .base import (
-    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress, settle_sent,
+    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress, current_direct_reply,
+    direct_reply, settle_sent,
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
@@ -464,8 +465,8 @@ class LarkChannelAdapter(ChannelAdapter):
                 return DeliveryReceipt(channel=self.channel_type, success=False, error="a notice without a Lark target")
             text = for_group(notice.text) if notice.target.group else notice.text
             await store_envelope_body(self.channel_id, envelope, text)
-            return await self._send_notice(notice.target, text, progress=ReplyProgress(self._bus, envelope),
-                                           **receipt_kwargs)
+            with direct_reply(ReplyProgress(self._bus, envelope)):
+                return await self._send_notice(notice.target, text, **receipt_kwargs)
         corr_id = envelope.correlation_id
         chat_id = self._correlation_chat.get(corr_id)
         if chat_id is None and envelope.target == self._address:
@@ -784,10 +785,11 @@ class LarkChannelAdapter(ChannelAdapter):
         return await self._transport.send(chat_id=target.id, markdown=body, idempotency_key=idempotency_key,
                                           return_id=return_id)
 
-    async def _send_notice(self, target: NotifyTarget, text: str, *, return_id: bool = False,
-                           progress: ReplyProgress | None = None) -> DeliveryReceipt:
+    async def _send_notice(self, target: NotifyTarget, text: str, *, return_id: bool = False) -> DeliveryReceipt:
         """Send a task's end notice as Markdown, like an answer: to a user in a direct message, or to a group chat
         @-mentioning the requester."""
+        tracked = current_direct_reply()
+        progress = tracked[0] if tracked is not None else None
         try:
             # Rich-text posts render Markdown; keep the durable notice unchanged.
             rendered = re.sub(

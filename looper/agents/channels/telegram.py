@@ -52,7 +52,7 @@ from .answer_delivery import (
 from .. import card_actions, chat_attachments, chat_commands, chat_settings
 from .base import (
     ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress, await_accepted,
-    settle_sent,
+    current_direct_reply, direct_reply, settle_sent,
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
@@ -482,9 +482,9 @@ class TelegramChannelAdapter(ChannelAdapter):
                                       else str(envelope.payload.get("text") or ""))
             progress = ReplyProgress(self._bus, envelope)
             if notice is None or not notice.target.group:
-                return await self._send_answer(chat, str(envelope.payload.get("text") or ""),
-                                               message_id=envelope.message_id, source=OutboxSource.NOTICE,
-                                               progress=progress, part="notice")
+                with direct_reply(progress, "notice"):
+                    return await self._send_answer(chat, str(envelope.payload.get("text") or ""),
+                                                   message_id=envelope.message_id, source=OutboxSource.NOTICE)
             # A group's notice carries the whole summary: several messages in order. A part that fails ends the
             # notice; the parts before it are not sent again.
             parts = split_message(for_group(notice.text))
@@ -493,8 +493,9 @@ class TelegramChannelAdapter(ChannelAdapter):
                 key = f"notice:{number}"
                 if progress.resumed(key):
                     continue
-                receipt = await self._send_answer(chat, part, message_id=f'{envelope.message_id}:{number}',
-                                                  source=OutboxSource.NOTICE, progress=progress, part=key)
+                with direct_reply(progress, key):
+                    receipt = await self._send_answer(chat, part, message_id=f'{envelope.message_id}:{number}',
+                                                      source=OutboxSource.NOTICE)
                 if not receipt.success:
                     logger.warning("%s: part %d of %d of a task's end notice to %s failed: %s", self._channel_id,
                                    number + 1, len(parts), chat, receipt.error)
@@ -554,8 +555,9 @@ class TelegramChannelAdapter(ChannelAdapter):
         receipt = DeliveryReceipt("telegram", True)
         if text and not in_cards:
             if progress is None or not progress.resumed("text"):
-                receipt = await self._send_answer(chat_id, text, message_id=envelope.message_id, envelope=envelope,
-                                                 progress=progress)
+                with direct_reply(progress, "text"):
+                    receipt = await self._send_answer(chat_id, text, message_id=envelope.message_id,
+                                                     envelope=envelope)
                 if progress is not None and receipt.success:
                     progress.sent("text")
         target = NotifyTarget(TargetKind.CHAT, str(chat_id))
@@ -581,7 +583,8 @@ class TelegramChannelAdapter(ChannelAdapter):
                 key = derived_key(self.channel_id, f"card:{envelope.message_id}", index) if gated else None
                 sent = self._delivery_receipt(await self.post_card(target, card, idempotency_key=key))
                 if not sent.success and not gated:
-                    sent = await self._send_answer(chat_id, card.text, progress=progress, part=part)
+                    with direct_reply(progress, part):
+                        sent = await self._send_answer(chat_id, card.text)
                 if progress is not None and sent.success:
                     progress.sent(part)
                 if not text or not sent.success:
@@ -718,11 +721,13 @@ class TelegramChannelAdapter(ChannelAdapter):
 
     async def _send_answer(self, chat_id: int, text: str, *, message_id: str | None = None,
                            source: OutboxSource = OutboxSource.ANSWER,
-                           envelope: MessageEnvelope | None = None, formatted: bool = True,
-                           progress: ReplyProgress | None = None, part: str = "text") -> DeliveryReceipt:
+                           envelope: MessageEnvelope | None = None, formatted: bool = True) -> DeliveryReceipt:
         """Send ``text`` as Markdown, or as plain text when Telegram cannot parse it."""
         import telegram
 
+        tracked = current_direct_reply()
+        reply_progress = tracked[0] if tracked is not None else None
+        reply_name = tracked[1] if tracked is not None else "text"
         text = self._redact(text)
         use_outbox = chat_settings.outbound_enabled()
         journal = answer_journal() if envelope is not None else None
@@ -735,8 +740,8 @@ class TelegramChannelAdapter(ChannelAdapter):
                     wait_for_terminal=journal is not None))
 
             return await outbox_answer(journal, envelope, "telegram", send) if journal is not None else await send()
-        if progress is not None and journal is None and not use_outbox:
-            return await self._send_tracked(chat_id, text, progress, part)
+        if reply_progress is not None and journal is None and not use_outbox:
+            return await self._send_tracked(chat_id, text, reply_progress, reply_name)
         if journal is not None:
             from .telegram_request import classify_write_only
 

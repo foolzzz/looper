@@ -118,6 +118,31 @@ class ReplyProgress:
             _transport_accepted.reset(token)
 
 
+# The no-journal reply being sent on this task, and the part name the send should keep. Unset for every other send.
+_direct_reply: ContextVar[tuple[ReplyProgress, str] | None] = ContextVar("looper_direct_reply", default=None)
+
+
+@contextmanager
+def direct_reply(progress: ReplyProgress | None, part: str = "text"):
+    """Show the in-progress send which no-journal reply part it is working on.
+
+    The send reads this itself. The call keeps the arguments it already had, so a replacement of that send still
+    sees the same call. A send with no tracker records nothing from here.
+    """
+    if progress is None:
+        yield
+        return
+    token = _direct_reply.set((progress, part))
+    try:
+        yield
+    finally:
+        _direct_reply.reset(token)
+
+
+def current_direct_reply() -> tuple[ReplyProgress, str] | None:
+    return _direct_reply.get()
+
+
 class DeliveryFailure(StrEnum):
     """Why a channel did not deliver an answer; stored with it (``chat_history.record_reply``)."""
 
