@@ -21,8 +21,10 @@ logger = logging.getLogger(__name__)
 
 
 class Keeper:
-    def __init__(self, run_dir: Path, runtime_root: Path, cwd: str, argv: list[str]):
+    def __init__(self, run_dir: Path, runtime_root: Path, cwd: str, argv: list[str], *,
+                 child_environment: dict[str, str] | None = None):
         self.run_dir, self.runtime_root, self.cwd, self.argv = run_dir, runtime_root, cwd, argv
+        self.child_environment = child_environment
         self.run_id = run_dir.name
         self.child: asyncio.subprocess.Process | None = None
         self.ready, self.finished = asyncio.Event(), asyncio.Event()
@@ -199,7 +201,8 @@ class Keeper:
                 self._write_state(keeper_started=keeper_started)
                 await self.server.start()
                 proc_tree.own_records(self.runtime_root, run_dir=self.run_dir)
-                self.child = await proc_tree.spawn(*self.argv, cwd=self.cwd, env=dict(os.environ),
+                environment = dict(os.environ) if self.child_environment is None else self.child_environment
+                self.child = await proc_tree.spawn(*self.argv, cwd=self.cwd, env=environment,
                                                   stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                                                   stderr=asyncio.subprocess.PIPE)
                 # spawn already read this identity for its durable agent record.

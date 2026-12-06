@@ -83,9 +83,12 @@ async def read_json_off_loop(path) -> dict | None:
 BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from looper.agents.keeper.__main__ import main; sys.exit(main(sys.argv[2:]))"
 
 
-def boot_argv(executable, package_root, run_dir, runtime_root, cwd, argv) -> list[str]:
+def boot_argv(executable, package_root, run_dir, runtime_root, cwd, argv, *,
+              child_env_fd: int | None = None) -> list[str]:
     return [executable, "-I", "-c", BOOT, str(package_root), "--dir", str(run_dir),
-            "--runtime-root", str(runtime_root), "--cwd", cwd, "--", *argv]
+            "--runtime-root", str(runtime_root), "--cwd", cwd,
+            *(["--child-env-fd", str(child_env_fd)] if child_env_fd is not None else []),
+            "--", *argv]
 
 
 def check_argv(executable, package_root) -> list[str]:
