@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -77,7 +78,11 @@ def test_off_prompts_tools_commands_and_signatures_match_main(tmp_path, monkeypa
     (tmp_path / "tests/__init__.py").touch()
     script = ("import ast, hashlib, inspect, json, textwrap\nfrom pathlib import Path\n"
               + inspect.getsource(off_snapshot) + '\nprint(off_snapshot()["commands"])\n')
-    baseline = subprocess.check_output([sys.executable, "-c", script], cwd=tmp_path, text=True).strip()
+    # The runtime-root guard imports Looper during interpreter startup. Let it see the
+    # archive first so the historical helper and Launch come from the same checkout.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+        filter(None, (str(tmp_path), os.environ.get("PYTHONPATH"))))}
+    baseline = subprocess.check_output([sys.executable, "-c", script], cwd=tmp_path, env=env, text=True).strip()
     assert snapshot["commands"] == baseline
 
 

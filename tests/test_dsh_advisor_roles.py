@@ -85,7 +85,7 @@ def test_a_spawned_run_launches_for_every_opened_role(tmp_path, role):
     launch = Launch(settings, role=AgentType(role), access=None if role == "processor" else Access.ADVISOR, use_id=launch_use_id(AgentType(role)))
     if not extraction:
         assert spawn._problem(settings, launch, role) is None
-    assert processor._problem(settings, AgentType(role)) is None
+    assert processor._problem(settings, launch.role, use_id=launch.use_id) is None
     assert launch.no_tools and can_replace_for(DSH, launch)
 
 
