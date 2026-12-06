@@ -25,6 +25,7 @@ from ..db.agent_spawns import FINISHED, CancelReason, SpawnState
 from ..db.tasks import ACTIVE_STATUSES
 from . import admission, git_jail, spawn
 from .agent_settings import Access, AgentType, Launch, load_agent_settings
+from .model_uses import Incompatibility, cli_command_problem
 from .run_usage import CostStatus, cost_status
 from .runtimes import ReadOnly
 from .spawn import ChildFailure, ChildResult, ChildRun, MIN_RUN_USD, SpawnKind, SpawnParent
@@ -54,7 +55,7 @@ class Delivery(StrEnum):
 
 
 class Refused(ValueError):
-    def __init__(self, reason: RefusalReason, detail: str):
+    def __init__(self, reason: RefusalReason | Incompatibility, detail: str):
         self.reason = reason
         super().__init__(detail)
 
@@ -193,6 +194,8 @@ class SpawnService:
         config = await role_configs.get_config("explorer", pool=self.pool)
         if config is not None and not config.get("enabled", True):
             raise Refused(RefusalReason.PROFILE, "the explorer role is disabled")
+        if problem := cli_command_problem(settings.profile):
+            raise Refused(problem, "Explorer requires a runtime with a CLI command for tool-bearing runs")
         mode = None
         try:
             launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
@@ -288,6 +291,11 @@ class SpawnService:
             role = await role_configs.get_config("explorer", pool=self.pool) or {}
             if not role.get("enabled", True):
                 raise ValueError("the explorer role is disabled")
+            if problem := cli_command_problem(settings.profile):
+                failed = await agent_spawns.move(spawn_id, SpawnState.FAILED, expect=SpawnState.QUEUED,
+                    failure_class="environment", failure_cause="profile",
+                    detail=problem.value, pool=self.pool)
+                return failed or await agent_spawns.get(spawn_id, pool=self.pool)
             knowledge = await load_knowledge(self.runtime_root, project, str(directory),
                                              notes=ProjectExecution.from_row(project).notes_on)
             launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)

@@ -94,6 +94,39 @@ def test_set_writes_the_role_layer_through_update_role(monkeypatch) -> None:
     run_db(check, monkeypatch)
 
 
+def test_set_refuses_dsh_runner_profile_for_explorer(monkeypatch) -> None:
+    from looper.agents.runtimes import ADAPTERS
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from looper.db.profile_registry import insert_provider
+
+    monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
+
+    async def check(pool) -> None:
+        async with pool.acquire() as conn:
+            provider = await insert_provider(conn, {
+                "name": "Synthetic DSH", "vendor_type": "custom", "auth": "api_key",
+                "oauth_runtime_type": None, "max_concurrency": None,
+                "endpoints": [{"protocol": "anthropic-messages", "base_url": "http://127.0.0.1:9/v1"}],
+            }, "synthetic-key")
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) "
+            "VALUES ('rt-test-dsh', 'Test DSH', 'dsh', 'native', $1)",
+            [item.value for item in adapter("dsh").capabilities])
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, name, protocol, input_usd_per_mtok, output_usd_per_mtok, "
+            "cache_read_usd_per_mtok, cache_write_usd_per_mtok) "
+            "VALUES ('model-test-dsh', $1, 'deepseek-flash', 'anthropic-messages', 1, 2, 3, 4)", provider)
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
+            "VALUES ('profile-test-dsh', 'Test DSH', 'rt-test-dsh', 'model-test-dsh')")
+        refused = await _refused("model_uses.set", {"use_id": "explorer", "profile_id": "profile-test-dsh"})
+        assert refused.code is ErrorCode.INVALID
+        assert refused.details["reasons"] == ["runtime_lacks_cli_command"]
+        assert await _role_rows(pool) == []
+
+    run_db(check, monkeypatch)
+
+
 def test_a_use_that_follows_another_has_no_setting_of_its_own(monkeypatch) -> None:
     async def check(pool) -> None:
         followers = [use.id for use in REGISTRY if use.follows is not None]
