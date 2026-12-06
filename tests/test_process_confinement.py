@@ -155,7 +155,10 @@ def test_enforced_plan_prefixes_the_host_tool_without_running_it(tmp_path):
     plan = pc.plan_for(_request(tmp_path))
     if plan.applied:
         wrapped = pc.wrap(["/usr/bin/true"], plan)
-        assert wrapped[0] in {pc.SANDBOX_EXEC, "bwrap"}
+        if plan.mechanism == "linux-bwrap-fs":
+            assert os.path.isabs(wrapped[0]) and wrapped[0] == plan.launcher
+        else:
+            assert wrapped[0] == pc.SANDBOX_EXEC
         assert wrapped[-1] == "/usr/bin/true"
         assert "/usr/bin/true" in wrapped
     else:
@@ -386,3 +389,293 @@ def test_an_invalid_stored_mode_stays_off_without_a_probe(monkeypatch):
     monkeypatch.setattr(pc, "preflight", refuse)
     check = __import__("asyncio").run(self_check.check_process_confinement(True, "postgresql://unused"))
     assert check.status == self_check.OK and "invalid" in check.detail
+
+
+def _passing_probe_report(**overrides):
+    report = {"allowed_read": True, "denied_read": False, "ps_ok": True, "procargs_denied": True,
+              "identity_ok": True}
+    report.update(overrides)
+    return report
+
+
+def _capture_probe(monkeypatch, report):
+    captured: list[list[str]] = []
+
+    def fake_run(command, **_kwargs):
+        command = [str(part) for part in command]
+        captured.append(command)
+        Path(command[-1]).write_text(json.dumps(report), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(pc.subprocess, "run", fake_run)
+    return captured
+
+
+def test_a_refused_generated_policy_is_a_confinement_error(tmp_path, monkeypatch):
+    """A launcher that refuses the generated profile is a typed error, not a bare child exit."""
+    script = tmp_path / "refuse-sandbox"
+    script.write_text("#!/bin/sh\necho 'sandbox_apply: Operation not permitted' >&2\nexit 71\n", encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(pc, "SANDBOX_EXEC", str(script))
+    monkeypatch.setattr(pc.sys, "platform", "darwin")
+    with pytest.raises(pc.ConfinementError) as raised:
+        pc.prepare_launch(_request(tmp_path))
+    assert raised.value.reason is pc.ConfinementReason.PREFLIGHT_FAILED
+    assert "71" in raised.value.detail or "refused" in raised.value.detail
+
+
+def test_prepare_launch_probes_the_generated_profile(tmp_path, monkeypatch):
+    """Launch preparation applies this request's profile, not the reduced host probe."""
+    monkeypatch.setattr(pc.sys, "platform", "darwin")
+    monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
+    captured = _capture_probe(monkeypatch, _passing_probe_report())
+    request = _request(tmp_path)
+    plan = pc.prepare_launch(request)
+    assert plan.applied and captured
+    profile = captured[0][2]
+    runtime = os.path.realpath(request.runtime_root)
+    assert f"(deny file-read* (subpath {json.dumps(runtime)}))" in profile
+    assert '(deny network-outbound (remote tcp "*:59991"))' in profile
+    assert pc.SETUID_PS_EXEC in profile
+    assert "process_alive" in pc._GENERATED_POLICY_PROBE
+    assert "proc_tree" in pc._GENERATED_POLICY_PROBE
+    assert "kern.procargs" in pc._GENERATED_POLICY_PROBE
+
+
+def test_linux_wrapper_uses_the_verified_absolute_bwrap(tmp_path, monkeypatch):
+    """The wrapper keeps the bwrap path checked at plan time. It does not look PATH up again."""
+    monkeypatch.setattr(pc.sys, "platform", "linux")
+    monkeypatch.setattr(pc.shutil, "which", lambda name: "/usr/local/bin/bwrap" if name == "bwrap" else None)
+    original = pc.os.path.realpath
+
+    def realpath(path):
+        if str(path).endswith("bwrap"):
+            return "/opt/bwrap/bin/bwrap"
+        return original(path)
+
+    monkeypatch.setattr(pc.os.path, "realpath", realpath)
+    monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
+    plan = pc.plan_for(_request(tmp_path))
+    assert plan.applied and plan.launcher == "/opt/bwrap/bin/bwrap"
+    wrapped = pc.wrap(["/bin/true"], plan)
+    assert wrapped[0] == "/opt/bwrap/bin/bwrap"
+    assert wrapped[1:4] == ["--dev-bind", "/", "/"]
+
+
+def test_generated_policy_positive_and_negative_controls(tmp_path):
+    """The generated Seatbelt profile can read the task file and cannot read the runtime root."""
+    if sys.platform != "darwin":
+        pytest.skip("generated Seatbelt controls run on macOS only")
+    if not _sandbox_applies():
+        pytest.skip("sandbox-exec cannot apply a profile in this process; nested Seatbelt is refused")
+    plan = pc.prepare_launch(_request(tmp_path))
+    assert plan.applied and plan.reason is pc.ConfinementReason.OK
+
+
+def test_generated_bwrap_policy_positive_and_negative_controls(tmp_path):
+    """The generated bubblewrap plan hides the runtime root and still reads the task file."""
+    if shutil.which("bwrap") is None:
+        pytest.skip("bubblewrap is not installed")
+    monkey_platform = sys.platform
+    if not monkey_platform.startswith("linux"):
+        pytest.skip("bubblewrap policy controls run on Linux")
+    plan = pc.prepare_launch(_request(tmp_path))
+    assert plan.applied and plan.launcher and os.path.isabs(plan.launcher)
+
+
+def test_an_ancestor_or_file_allow_cannot_reopen_a_denied_path(tmp_path):
+    """A directory allow that contains a denied path, or a file allow inside one, is refused."""
+    home, runtime, _work, ops, _token, _prompt = _tree(tmp_path)
+    config = home / ".config"
+    (config / "looper").mkdir(parents=True)
+    (config / "obs-cli").mkdir()
+    ancestor = pc.plan_for(_request(tmp_path, read_dirs=(config,)))
+    assert ancestor.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    secret = ops / "server.toml"
+    secret.write_text("dsn\n", encoding="utf-8")
+    file_allow = pc.plan_for(_request(tmp_path, prompt_file=secret))
+    assert file_allow.reason is pc.ConfinementReason.PATH_OVERLAP_REFUSED
+    login = home / ".codex" / "auth.json"
+    login.parent.mkdir()
+    login.write_text("{}\n", encoding="utf-8")
+    kept = pc.plan_for(_request(tmp_path, auth="codex-login", login_file=login))
+    assert kept.reason is not pc.ConfinementReason.PATH_OVERLAP_REFUSED
+
+
+def test_protected_paths_cover_aliases_client_directories_and_container_sockets(tmp_path):
+    """Every protected spelling is in the Seatbelt profile and the bubblewrap plan."""
+    home, runtime, work, ops, _token, prompt = _tree(tmp_path)
+    real_aws = tmp_path / "real-aws"
+    real_aws.mkdir()
+    (real_aws / "credentials").write_text("secret\n", encoding="utf-8")
+    link = home / ".aws"
+    link.symlink_to(real_aws, target_is_directory=True)
+    xdg = tmp_path / "xdg"
+    (xdg / "looper").mkdir(parents=True)
+    (xdg / "obs-cli").mkdir()
+    (home / ".colima" / "other").mkdir(parents=True)
+    other_colima = home / ".colima" / "other" / "docker.sock"
+    other_colima.write_text("", encoding="utf-8")
+    (home / ".lima" / "other" / "sock").mkdir(parents=True)
+    other_lima = home / ".lima" / "other" / "sock" / "docker.sock"
+    other_lima.write_text("", encoding="utf-8")
+    custom = tmp_path / "engine.sock"
+    custom.write_text("", encoding="utf-8")
+    client = tmp_path / "client.json"
+    client.write_text("{}\n", encoding="utf-8")
+    vault = tmp_path / "vault-token"
+    vault.write_text("token\n", encoding="utf-8")
+    request = pc.ConfinementRequest(
+        mode=pc.ConfinementMode.ENFORCED, runtime_root=runtime, work_dir=work, home=home,
+        database_url="postgresql://postgres@127.0.0.1:59991/app", ops_path=ops, prompt_file=prompt,
+        role="worker", auth="claude-api-key", xdg_config_home=xdg, client_file=client,
+        vault_token_file=vault, docker_host=f"unix://{custom}")
+    profile = pc.seatbelt_profile(request)
+    rendered = pc.render_bwrap(pc._rules(request))
+    required = (
+        os.path.realpath(real_aws), str(link),
+        str(xdg / "looper"), str(xdg / "obs-cli"),
+        str(Path(os.path.realpath(home)) / ".config" / "looper"),
+        str(Path(os.path.realpath(home)) / ".config" / "obs-cli"),
+        str(client), str(vault), os.path.realpath(vault),
+        str(home / ".colima" / "default" / "docker.sock"), str(other_colima),
+        str(home / ".lima" / "default" / "sock" / "docker.sock"), str(other_lima),
+        str(home / ".docker" / "run" / "docker.sock"),
+        str(home / ".orbstack" / "run" / "docker.sock"),
+        "/var/run/docker.sock", "/private/var/run/docker.sock", "/run/docker.sock",
+        str(custom),
+    )
+    for path in required:
+        assert path in profile, path
+    assert ("--tmpfs", os.path.realpath(real_aws)) in list(zip(rendered, rendered[1:]))
+    triples = list(zip(rendered, rendered[1:], rendered[2:]))
+    assert ("--ro-bind", "/dev/null", os.path.realpath(real_aws)) not in triples
+    assert ("--ro-bind", "/dev/null", str(custom)) in triples
+
+
+def test_bwrap_masks_directories_as_directories_and_files_as_files(tmp_path):
+    home, _runtime, _work, _ops, _token, _prompt = _tree(tmp_path)
+    aws = home / ".aws"
+    aws.mkdir()
+    (aws / "credentials").write_text("secret\n", encoding="utf-8")
+    sock = tmp_path / "docker.sock"
+    sock.write_text("", encoding="utf-8")
+    request = _request(tmp_path, docker_host=f"unix://{sock}")
+    args = pc.render_bwrap(pc._rules(request))
+    target = os.path.realpath(aws)
+    assert ("--tmpfs", target) in list(zip(args, args[1:]))
+    triples = list(zip(args, args[1:], args[2:]))
+    assert ("--ro-bind", "/dev/null", target) not in triples
+    assert ("--ro-bind", "/dev/null", os.path.realpath(sock)) in triples
+
+
+def test_the_capability_probe_masks_a_directory(monkeypatch):
+    captured: list[list[str]] = []
+    directory_existed: list[bool] = []
+
+    def capture(command, **_kwargs):
+        command = [str(part) for part in command]
+        captured.append(command)
+        if "--tmpfs" in command:
+            directory_existed.append(os.path.isdir(command[command.index("--tmpfs") + 1]))
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(pc.subprocess, "run", capture)
+    assert pc._run_preflight("linux-bwrap-fs", "/usr/bin/bwrap") is False
+    command = captured[0]
+    assert "--tmpfs" in command
+    directory = command[command.index("--tmpfs") + 1]
+    assert directory_existed == [True]
+    triples = list(zip(command, command[1:], command[2:]))
+    assert ("--ro-bind", "/dev/null", directory) not in triples
+
+
+@pytest.mark.parametrize("dsn,ports,socket_marks", [
+    ("postgresql://db.example,db-b.example/app?port=5432,5433", (5432, 5433), ()),
+    ("postgresql://db.example,,backup.example/app?port=5491,5492,5493", (5491, 5492, 5493), (5492,)),
+    ("postgresql://%2Fvar%2Frun%2Fpostgresql/app", (5432,), ("/var/run/postgresql/.s.PGSQL.5432",)),
+    ("host=db.example,,/tmp port=5491,5492,5493", (5491, 5492, 5493), ("/tmp/.s.PGSQL.5493",)),
+    ("postgresql:///app?host=/tmp&port=5494", (5494,), ("/tmp/.s.PGSQL.5494",)),
+    ("postgresql://[::1]:5495,db.example:5496/app", (5495, 5496), (5495,)),
+])
+def test_database_endpoints_follow_client_list_semantics(dsn, ports, socket_marks):
+    found_ports, sockets = pc.parse_database_endpoints(dsn)
+    assert found_ports == ports
+    for mark in socket_marks:
+        if isinstance(mark, int):
+            assert any(path.endswith(f"/.s.PGSQL.{mark}") for path in sockets), sockets
+        else:
+            directory = os.path.realpath(os.path.dirname(mark))
+            name = os.path.basename(mark)
+            assert os.path.join(directory, name) in sockets, sockets
+
+
+def test_a_readable_procargs_probe_is_refused(tmp_path, monkeypatch):
+    """The ps exception is refused when the generated profile still allows kern.procargs."""
+    monkeypatch.setattr(pc.sys, "platform", "darwin")
+    monkeypatch.setattr(pc.os, "access", lambda *_args, **_kwargs: True)
+    _capture_probe(monkeypatch, _passing_probe_report(procargs_denied=False))
+    with pytest.raises(pc.ConfinementError) as raised:
+        pc.prepare_launch(_request(tmp_path))
+    assert raised.value.reason is pc.ConfinementReason.PREFLIGHT_FAILED
+
+
+def test_confined_profile_runs_process_identity_and_denies_procargs(tmp_path):
+    """Looper's own process-identity checks work under the profile. kern.procargs stays denied."""
+    if sys.platform != "darwin":
+        pytest.skip("process-identity Seatbelt evidence runs on macOS only")
+    if not _sandbox_applies():
+        pytest.skip("sandbox-exec cannot apply a profile in this process; nested Seatbelt is refused")
+    plan = pc.prepare_launch(_request(tmp_path))
+    assert plan.applied
+    script = tmp_path / "identity.py"
+    script.write_text(
+        "import ctypes, ctypes.util, os, sys\n"
+        "from looper.agents import proc_tree\n"
+        "from looper.agents.llmrec import process_alive\n"
+        "parent = os.getppid()\n"
+        "started = proc_tree._start_time(parent)\n"
+        "alive = process_alive(parent, started or '')\n"
+        "libc = ctypes.CDLL(ctypes.util.find_library('c'))\n"
+        "mib = (ctypes.c_int * 3)(1, 49, parent)\n"
+        "size = ctypes.c_size_t(64)\n"
+        "buf = ctypes.create_string_buffer(64)\n"
+        "rc = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0)\n"
+        "print('identity', 'ok' if started and alive is True else 'fail')\n"
+        "print('procargs', 'denied' if rc != 0 else 'open')\n",
+        encoding="utf-8")
+    done = subprocess.run(pc.wrap([sys.executable, str(script)], plan), capture_output=True, timeout=20,
+                          check=False, text=True)
+    assert done.returncode == 0, done.stderr
+    assert "identity ok" in done.stdout
+    assert "procargs denied" in done.stdout
+
+
+def test_enforced_unavailable_host_is_on_the_startup_snapshot(monkeypatch):
+    """The server start-up snapshot carries process confinement when enforced mode cannot be applied."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from looper.agents import serve
+
+    async def run():
+        ok = serve.self_check.Check("test", "Test", "ok", "ready")
+        for name in ("claude_check", "codex_login_check", "grok_login_check", "cursor_login_check",
+                     "ttadk_check", "llmrec_check", "gateway_check", "provider_limit_checks"):
+            monkeypatch.setattr(serve.self_check, name, AsyncMock(return_value=ok))
+        for name in ("check_lark_cli", "check_git", "check_projects_root"):
+            monkeypatch.setattr(serve.self_check, name, lambda *_args, **_kwargs: ok)
+        _patch_settings(monkeypatch, {pc.MODE_KEY: "enforced"})
+        monkeypatch.setattr(pc, "host_status", lambda **_kwargs: {
+            "platform": "darwin", "mechanism": "macos-seatbelt", "self_check": "fail",
+            "detail": "the host cannot enforce process confinement"})
+        snapshot: list[dict[str, str]] = []
+        database = serve.self_check.Check("database", "Database", "ok", "ready")
+        await serve._advisory_startup_checks(snapshot, database, claude_bin="unused", lark_enabled=False,
+                                            projects_root="")
+        found = [item for item in snapshot if item["id"] == "process_confinement"]
+        assert len(found) == 1
+        assert found[0]["status"] == "fail"
+        assert found[0]["detail"] == "the host cannot enforce process confinement"
+
+    asyncio.run(run())
