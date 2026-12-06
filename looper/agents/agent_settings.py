@@ -384,6 +384,8 @@ class LayerValues:
     boundaries: str | None = None  # the system layer's only
     system_prompt_mode: SystemPromptMode | None = None  # a role layer's only
 
+    profile_chosen_by: str | None = None
+
     @classmethod
     def from_row(cls, row: Mapping[str, Any] | None) -> LayerValues:
         """A stored row's values; one that no longer validates is ignored (unset), with a warning."""
@@ -394,6 +396,7 @@ class LayerValues:
         for name, parse in (
             ("harness_prompt", lambda raw: harness_prompt(raw) or None),
             ("profile", _stored_profile),
+            ("profile_chosen_by", str),
             ("env", lambda raw: tuple(environment(raw, unset=row.get("scope") != Layer.SYSTEM.value).items())),
             ("run_budget_usd", budget_usd),
             ("max_concurrency", concurrency),
@@ -571,6 +574,7 @@ class AgentSettings:
     profile_error: str | None = field(default=None, compare=False)
     # Raw model settings for this run; effective fallback prices are never saved as overrides.
     pricing_catalog: tuple[ModelSpec, ...] = ()
+    profile_chosen_by: str | None = field(default=None, compare=False)
 
     @property
     def resolved_model(self) -> ResolvedModel:
@@ -675,6 +679,7 @@ def resolve(role: AgentType | str | None, layers: Mapping[Place, LayerValues],
     agent = AgentType(role) if role is not None else None
     harness = BUILTIN_SETTINGS.harness
     chosen, chosen_source = builtin_profile(agent.value if agent else None), Layer.BUILTIN
+    chosen_by = None
     budget, budget_source = (.50 if agent is AgentType.EXPLORER else None), Layer.BUILTIN
     env: dict[str, tuple[str, Layer]] = {}
     boundaries = layers.get((Layer.SYSTEM, None), EMPTY_LAYER).boundaries
@@ -695,6 +700,7 @@ def resolve(role: AgentType | str | None, layers: Mapping[Place, LayerValues],
         own_profile_layer = layer in (Layer.ROLE, Layer.TASK) if agent is AgentType.TASK_MANAGER else own_role_layer
         if values.profile is not None and own_profile_layer:
             chosen, chosen_source = values.profile, layer
+            chosen_by = values.profile_chosen_by
         if values.run_budget_usd is not None and own_role_layer:
             budget, budget_source = values.run_budget_usd, layer
         for key, value in values.env:
@@ -709,6 +715,7 @@ def resolve(role: AgentType | str | None, layers: Mapping[Place, LayerValues],
         budget, budget_source,
         Boundaries(boundaries, Layer.SYSTEM) if boundaries is not None else BUILTIN_BOUNDARIES,
         system_prompt_mode=mode,
+        profile_chosen_by=chosen_by,
     )
 
 
@@ -1528,7 +1535,8 @@ async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType], 
         raise SettingsError(str(exc)) from None
 
 
-async def update_system(data: Any, *, expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
+async def update_system(data: Any, *, expected_env: Mapping[str, str | None] | None = None,
+                        profile_chosen_by: str | None = None) -> dict[str, Any]:
     from ..db import agent_setting_layers
 
     values = layer_update(data, Layer.SYSTEM)
@@ -1536,7 +1544,8 @@ async def update_system(data: Any, *, expected_env: Mapping[str, str | None] | N
     # profile that cannot run one of them while no role layer of its own overrides it.
     await _check_profile(values, TOOL_ROLES)
     await _check_system_uses(values)
-    await agent_setting_layers.put_layer(Layer.SYSTEM.value, None, None, values, expected_env=expected_env)
+    await agent_setting_layers.put_layer(Layer.SYSTEM.value, None, None, values, expected_env=expected_env,
+                                         profile_chosen_by=profile_chosen_by)
     return await settings_view()
 
 
@@ -1582,7 +1591,7 @@ async def _check_system_uses(values: Mapping[str, Any]) -> None:
 
 
 async def update_role(role: str, data: Any, *, expected_env: Mapping[str, str | None] | None = None,
-                      operator: bool = False) -> dict[str, Any]:
+                      operator: bool = False, profile_chosen_by: str | None = None) -> dict[str, Any]:
     """Set a role's global layer. ``operator`` says the operator is writing (it lets the task Manager's selection
     move to a runtime without a shell sandbox); every other caller, and a caller that does not say, is not."""
     from ..db import agent_setting_layers
@@ -1602,7 +1611,7 @@ async def update_role(role: str, data: Any, *, expected_env: Mapping[str, str | 
         # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
         before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
         await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env,
-                                             pool=locked)
+                                             pool=locked, profile_chosen_by=profile_chosen_by)
     view = await settings_view()
     if agent is AgentType.MANAGER and "profile_id" in values:
         # The default Manager's Agent Profile save: warn, never refuse, when its runtime cannot run the
@@ -1635,7 +1644,8 @@ async def _provider_notices(before: Any, project_id: str | None = None) -> dict[
 
 
 async def update_project(project_id: str, data: Any, role: str | None = None, *,
-                         expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
+                         expected_env: Mapping[str, str | None] | None = None,
+                         profile_chosen_by: str | None = None) -> dict[str, Any]:
     """Set the project's layer, or with ``role`` that role's layer in the project."""
     import asyncpg
 
@@ -1660,7 +1670,7 @@ async def update_project(project_id: str, data: Any, role: str | None = None, *,
               if agent is AgentType.PROCESSOR and "profile_id" in values else None)
     try:
         await agent_setting_layers.put_layer(scope.value, agent.value if agent else None, project_id, values,
-                                             expected_env=expected_env)
+                                             expected_env=expected_env, profile_chosen_by=profile_chosen_by)
     except asyncpg.ForeignKeyViolationError:  # deleted meanwhile
         raise SettingsNotFound(f"project {project_id!r} not found") from None
     return {**await project_settings_view(project_id), **await _provider_notices(before, project_id)}

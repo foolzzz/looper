@@ -590,6 +590,9 @@ async def _profile_set(call: PlannerCall) -> dict[str, Any]:
         if profile is None:
             raise OpError(ErrorCode.FORBIDDEN, f"{wanted!r} is {NOT_ALLOWED[restricted]}; "
                                                f"you may choose: {', '.join(p['name'] for p in allowed) or 'none'}")
+        from ..mode_selection import ChoiceSource, check_choice
+
+        await check_choice(role.value, profile["id"], ChoiceSource.PLANNER, task_id=call.task_id)
         try:
             await check_selection(profile["id"], [role.value])
             if role is AgentType.WORKER:
@@ -847,6 +850,10 @@ async def _role_set(call: PlannerCall) -> dict[str, Any]:
             dropped = (f" The template's profile {template['profile_name']} is not on the project's list any more: the "
                        "role runs what the built-in role would.")
     profile_id = profile["id"] if profile is not None else None
+    if profile_id is not None and wanted_profile is not None:
+        from ..mode_selection import ChoiceSource, check_choice
+
+        await check_choice(kind.agent.value, profile_id, ChoiceSource.ROLE, task_id=call.task_id)
     if "items" in arguments:
         try:
             items = await check_items(project_id, arguments["items"])

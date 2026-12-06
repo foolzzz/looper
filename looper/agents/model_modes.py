@@ -85,6 +85,7 @@ class Snapshot:
         self.present = present
         self.overrides = overrides
         self.active: str | None = None
+        self.strict: set[str] = set()
         resolved_by_role = {use.role: agent_settings.resolve(use.role, layers) for use in SETTABLE.values()}
         self.current: dict[str, str | None] = {}
         for key, use in SETTABLE.items():
@@ -197,6 +198,7 @@ class Snapshot:
             "key": mode.key, "name": mode.name, "builtin": mode.builtin,
             "usable": not any(item["reasons"] for item in items), "items": items,
             "current": self.current_key() == mode.key,
+            "strict": mode.key in self.strict,
             "deviations": self.deviations(mode),
         }
 
@@ -207,6 +209,7 @@ async def snapshot(*, pool=None) -> Snapshot:
     layers = agent_settings.index_layers(await agent_setting_layers.list_layers(pool=pool), None)
     state = Snapshot(rows, layers, await db.api_keys_set(pool=pool), await _stored_overrides(pool=pool))
     state.active = await pool.fetchval("SELECT active_key FROM model_mode_state WHERE singleton")
+    state.strict = {row["mode_id"] for row in await pool.fetch("SELECT mode_id FROM model_mode_strict")}
     state.modes.update({mode.key: mode for mode in await stored_modes(pool)})
     return state
 
@@ -217,6 +220,7 @@ async def list_modes() -> dict:
         return {
             "modes": [await state.view(mode, pool=conn) for mode in state.modes.values()],
             "current_key": state.current_key(),
+            "active_key": state.active,
             "matching_keys": state.matching(),
             "assignments": state.current,
         }
@@ -310,16 +314,24 @@ async def copy_mode(key: str, name: str) -> dict:
                              {key: item.profile_id for key, item in source.assignments.items()}, source)
 
 
-async def update_mode(key: str, *, name: str | None = None, assignments: dict | None = None) -> dict:
+async def update_mode(key: str, *, name: str | None = None, assignments: dict | None = None,
+                      strict: bool | None = None) -> dict:
     async with selection_lock() as conn:
         state = await snapshot(pool=conn)
         old = state.mode(key)
-        _editable(old)
-        mode = Mode(key, old.name if name is None else _custom_name(name),
-                    old.assignments if assignments is None else _assignments(state, assignments, old))
-        view = await state.view(mode, pool=conn)
-        await _store(conn, mode, existing=True)
-        return view
+        mode = old
+        if name is not None or assignments is not None or strict is None:
+            _editable(old)
+            mode = Mode(key, old.name if name is None else _custom_name(name),
+                        old.assignments if assignments is None else _assignments(state, assignments, old))
+            await _store(conn, mode, existing=True)
+        if strict is True:
+            await conn.execute("INSERT INTO model_mode_strict(mode_id) VALUES ($1) ON CONFLICT DO NOTHING", key)
+            state.strict.add(key)
+        elif strict is False:
+            await conn.execute("DELETE FROM model_mode_strict WHERE mode_id=$1", key)
+            state.strict.discard(key)
+        return await state.view(mode, pool=conn)
 
 
 async def delete_mode(key: str) -> dict:
@@ -328,6 +340,7 @@ async def delete_mode(key: str) -> dict:
         _editable(state.mode(key))
         if state.active == key or (state.active is None and state.matching() == [key]):
             raise _invalid("mode_in_use")
+        await conn.execute("DELETE FROM model_mode_strict WHERE mode_id=$1", key)
         await conn.execute("DELETE FROM model_modes WHERE id=$1", key)
         return {"key": key}
 

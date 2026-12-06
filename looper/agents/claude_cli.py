@@ -26,6 +26,7 @@ from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, re
 from .system_prompt_mode import SystemPromptMode
 
 if TYPE_CHECKING:
+    from .mode_selection import ChoiceSource
     from ..db.llm_records import RecordStatus
     from .profile_registry import ProviderSpec
     from .agent_settings import Launch
@@ -2045,7 +2046,9 @@ class ClaudeRunRecorder:
         keep_output: bool = True,
         schedule_id: str | None = None,
         spend: RunSpend | None = None,
+        choice_source: ChoiceSource | None = None,
     ) -> None:
+        self._choice_source = choice_source
         self._agent_id = agent_id
         # What kind of run it is (None: what its agent id says) and the run that started it (``llm_records``).
         self._run_kind = run_kind
@@ -2193,7 +2196,15 @@ class ClaudeRunRecorder:
                 self._spend.cap = reservation.usd
         self._track(datetime.now(timezone.utc))
         try:
+            selection = None
+            if role is not None:
+                from .mode_selection import run_selection, source_for, use_for_role
+
+                use_id = use_for_role(role.value)
+                source = self._choice_source or source_for(self._launch.settings)
+                selection = await run_selection(use_id, self._launch.profile, source)
             self._record_id = await llm_records.start_record(
+                **({"mode_selection": selection} if selection is not None else {}),
                 agent_id=self._agent_id,
                 task_id=self._task_id,
                 session_id=self._session_id,

@@ -3403,8 +3403,20 @@ export async function fetchTaskConversation(
   return { events: data.rows, hasMore: data.has_more };
 }
 
+export interface RunModeSelection {
+  outside_mode: boolean;
+  mode_id: string;
+  use_id: string;
+  assigned_profile_id: string | null;
+  chosen_profile_id: string;
+  source: "planner" | "role" | "operator" | "user";
+  runtime_differs: boolean | null;
+  provider_differs: boolean | null;
+}
+
 /** One run of a task as `runs.for_task` answers: no prompts, metadata body or events. */
 export interface TaskRunRow {
+  mode_selection?: RunModeSelection | null;
   id: number;
   role: TaskRole | "explorer";
   agent_id: string;
@@ -3568,6 +3580,7 @@ export interface ProjectInstructionFile {
 export type FailureClass = "quota" | "transient" | "environment" | "judgment";
 
 export interface LlmRecord {
+  mode_selection?: RunModeSelection | null;
   id: number;
   agent_id: string;
   task_id: string | null;
@@ -3729,6 +3742,7 @@ export async function fetchLlmRecords(params: {
   role?: string;
   limit?: number;
   offset?: number;
+  outside_mode?: boolean;
 }): Promise<LlmRecordSummary[]> {
   const result = await callV1<{ records: LlmRecordSummary[] }>("/api/v1/runs/list", params);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);

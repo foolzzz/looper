@@ -1,0 +1,146 @@
+"""Evaluate and audit explicit profile choices against the active model mode."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TypedDict
+
+from ..db import profile_registry as db
+from ..db.connection import PoolNotInitializedError, get_pool
+from .agent_settings import AgentProfile, AgentSettings, Layer
+from .model_modes import CLAUDE, DEEPSEEK
+from .profile_registry import ResolvedAgentProfile
+from .ops import ErrorCode, OpError, Turn
+from .ops.service import API_CHANNEL
+
+
+class ChoiceSource(StrEnum):
+    PLANNER = "planner"
+    ROLE = "role"
+    OPERATOR = "operator"
+    USER = "user"
+
+
+class ModeSelection(TypedDict):
+    outside_mode: bool
+    mode_id: str
+    use_id: str
+    assigned_profile_id: str | None
+    chosen_profile_id: str
+    source: ChoiceSource
+    runtime_differs: bool | None
+    provider_differs: bool | None
+
+
+@dataclass(frozen=True)
+class Assignment:
+    mode_id: str
+    profile_id: str | None
+    strict: bool
+
+
+class OutsideModelMode(OpError):
+    """A strict mode refused an explicit agent choice."""
+
+
+def source_for(settings: AgentSettings) -> ChoiceSource:
+    if settings.profile_chosen_by:
+        return ChoiceSource(settings.profile_chosen_by)
+    layer = settings.profile_source
+    if layer in (Layer.PLANNER_TASK, Layer.PLANNER_STEP):
+        return ChoiceSource.PLANNER
+    if layer is Layer.SESSION:
+        return ChoiceSource.USER
+    if layer is Layer.TASK_ROLE:
+        return ChoiceSource.ROLE
+    return ChoiceSource.OPERATOR
+
+
+async def assignment_for(use_id: str, *, pool) -> Assignment | None:
+    row = await pool.fetchrow(
+        """SELECT state.active_key, assignment.profile_id, policy.mode_id IS NOT NULL AS strict,
+                  (SELECT id FROM agent_profiles WHERE name = $2) AS deepseek_id
+           FROM model_mode_state state
+           LEFT JOIN model_mode_assignments assignment
+             ON assignment.mode_id = state.active_key AND assignment.use_id = $1
+           LEFT JOIN model_mode_strict policy ON policy.mode_id = state.active_key
+           WHERE state.singleton AND state.active_key IS NOT NULL""",
+        use_id, DEEPSEEK.get(use_id),
+    )
+    if row is None:
+        return None
+    key = row["active_key"]
+    profile_id = row["profile_id"]
+    if key == "claude":
+        profile_id = CLAUDE.get(use_id)
+    elif key == "deepseek":
+        profile_id = row["deepseek_id"]
+    return Assignment(key, profile_id, row["strict"])
+
+
+async def _selection(use_id: str, chosen_id: str, source: ChoiceSource, assignment: Assignment, *,
+                     pool, chosen: AgentProfile | None = None) -> ModeSelection:
+    assigned = await db.get_profile(assignment.profile_id, pool=pool) if assignment.profile_id else None
+    if chosen is None:
+        row = await db.get_profile(chosen_id, pool=pool)
+        runtime_id = row["runtime_id"] if row else None
+        provider_id = row["provider_id"] if row else None
+    else:
+        runtime_id = chosen.runtime.id
+        provider_id = chosen.resolved_model.provider.id if isinstance(chosen, ResolvedAgentProfile) else None
+    return ModeSelection(
+        outside_mode=True, mode_id=assignment.mode_id, use_id=use_id,
+        assigned_profile_id=assignment.profile_id, chosen_profile_id=chosen_id, source=source,
+        runtime_differs=runtime_id != assigned["runtime_id"] if assigned and runtime_id is not None else None,
+        provider_differs=provider_id != assigned["provider_id"] if assigned and provider_id is not None else None,
+    )
+
+
+async def run_selection(use_id: str, profile: AgentProfile, source: ChoiceSource) -> ModeSelection | None:
+    try:
+        pool = get_pool()
+    except PoolNotInitializedError:
+        return None
+    assignment = await assignment_for(use_id, pool=pool)
+    if assignment is None or assignment.profile_id == profile.id:
+        return None
+    return await _selection(use_id, profile.id, source, assignment, pool=pool, chosen=profile)
+
+
+async def check_choice(use_id: str, chosen_id: str, source: ChoiceSource, *, task_id: str | None,
+                       pool=None) -> None:
+    if pool is None:
+        try:
+            pool = get_pool()
+        except PoolNotInitializedError:
+            return
+    assignment = await assignment_for(use_id, pool=pool)
+    if (assignment is None or not assignment.strict or assignment.profile_id == chosen_id
+            or source in (ChoiceSource.OPERATOR, ChoiceSource.USER)):
+        return
+    selection = await _selection(use_id, chosen_id, source, assignment, pool=pool)
+    await pool.execute("INSERT INTO model_mode_refusals(task_id, selection) VALUES ($1, $2::jsonb)",
+                       task_id, json.dumps(selection))
+    allowed = [assignment.profile_id] if assignment.profile_id else []
+    raise OutsideModelMode(
+        ErrorCode.FORBIDDEN,
+        f"Profile {chosen_id!r} is outside the active model mode for {use_id}. "
+        f"Allowed profiles: {', '.join(allowed) or 'none'}.",
+        details={"reason": "outside_model_mode", "allowed_profile_ids": allowed, **selection},
+    )
+
+
+def use_for_role(role: str) -> str:
+    return "processor.subscription" if role == "processor" else role
+
+
+async def check_manager_choices(turn: Turn, profiles: Mapping[str, str | None], *,
+                                task_id: str | None = None) -> None:
+    if turn.channel == API_CHANNEL:
+        return
+    for role, profile_id in profiles.items():
+        if profile_id is not None:
+            await check_choice(use_for_role(role), profile_id, ChoiceSource.ROLE, task_id=task_id)

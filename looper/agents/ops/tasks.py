@@ -414,6 +414,10 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     _placement_in_scope(call, placement)
     name, project, work_dir = placement.name, placement.project, placement.work_dir
     profiles = await _merged_profiles(template, arguments)
+    if arguments.get("profiles"):
+        from ..mode_selection import check_manager_choices
+
+        await check_manager_choices(turn, {role: profiles[role] for role in arguments["profiles"]})
     fallbacks: list[str] = []
     roles = await _template_roles(template, project, fallbacks) if template is not None and project is not None else []
     requirement = arguments["requirement"].strip()
@@ -457,6 +461,7 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     try:
         result = await create_task_core(
             data, task_fields=row, profiles=profiles, roles=roles,
+            profiles_chosen_by_role=tuple(arguments.get("profiles") or ()) if turn.channel != API_CHANNEL else (),
             template_name=template.name if template is not None else None,
             lock_manager=True, named=placement.named, visible_to=call.scope.tasks.manager_id,
             task_filter=call.scope.tasks,
@@ -671,10 +676,16 @@ async def _update(call: Call) -> dict[str, Any]:
         except ValueError as exc:
             raise OpError(ErrorCode.INVALID, f"work_dir: {exc}") from None
     changed: list[str] = []
+    if own_agents.get("profiles") and call.turn.channel != API_CHANNEL:
+        from ..mode_selection import check_manager_choices
+
+        await check_manager_choices(call.turn, await _profile_choices(own_agents["profiles"], clearing=True),
+                                    task_id=task_id)
     if own_agents:
         # As the task page sets them: one check and one write (projects.set_task_agents).
         try:
-            await set_task_agents(task_id, own_agents)
+            await set_task_agents(task_id, own_agents, **({"profiles_chosen_by_role": True}
+                                  if own_agents.get("profiles") and call.turn.channel != API_CHANNEL else {}))
         except RequestError as exc:
             raise _request_error(exc) from None
         changed.extend(own_agents)

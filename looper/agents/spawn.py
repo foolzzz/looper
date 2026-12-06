@@ -47,6 +47,7 @@ from .agent_settings import Access, AgentSettings, AgentType, Launch
 from .system_prompt import SystemPrompt
 
 if TYPE_CHECKING:
+    from .mode_selection import ChoiceSource
     from .runtimes import RuntimeAdapter
 
 logger = logging.getLogger(__name__)
@@ -220,7 +221,8 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
                     cwd: Path | None = None,
                     on_process: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
                     keeper: Any = None, on_handle: Callable[[Any], None] | None = None,
-                    on_stale: Callable[[str], None] | None = None) -> ChildResult:
+                    on_stale: Callable[[str], None] | None = None,
+                    choice_source: ChoiceSource | None = None) -> ChildResult:
     """Run ``child`` once with ``settings``, spending at most ``cap_usd`` (lowered by the layers' per-run cap), as the
     module's notes say; any reason it gives no output is in the result. ``on_record`` is told the run's record id
     once it has one."""
@@ -271,7 +273,8 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
                                          cwd=str(directory), input_text=input_text, step_id=parent.step_id,
                                          system_prompt=child.system_prompt, launch=launch, whole_process=True,
                                          run_kind=run_kind, parent_record_id=parent.record_id,
-                                         keep=typed_events if child.private else None, keep_output=not child.private)
+                                         keep=typed_events if child.private else None, keep_output=not child.private,
+                                         choice_source=choice_source)
             await recorder.start()
             if launch.explore and recorder.record_id is None:
                 return ChildResult(None, failure=ChildFailure.UNAVAILABLE,

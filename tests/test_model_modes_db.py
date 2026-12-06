@@ -330,3 +330,59 @@ def test_builtin_deepseek_switches_with_a_complete_runner_binding(monkeypatch):
         assert any(item["reason"] == "task_manager_runtime_without_sandbox" for item in result["warnings"])
         assert (await model_modes.switch_mode("claude", acknowledge=True))["mode"]["current"]
     run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("source", ["planner", "role", "operator", "user"])
+def test_outside_mode_run_record(monkeypatch, source):
+    from looper.agents.agent_settings import AgentType, Launch, load_agent_settings
+    from looper.agents.claude_cli import ClaudeRunRecorder
+    from looper.agents.mode_selection import ChoiceSource
+    from looper.db import llm_records
+
+    async def check(pool):
+        chosen = model_modes.CLAUDE["explorer"]
+        settings = await load_agent_settings(AgentType.WORKER, profile_id=chosen, static=True)
+        async def record(settings):
+            launch = Launch(settings, role=AgentType.WORKER)
+            recorder = ClaudeRunRecorder(agent_id="worker-fixture", task_id=None, command=[], cwd=".",
+                                         input_text="fixture", launch=launch, choice_source=ChoiceSource(source))
+            await recorder.start()
+            row = await llm_records.get_record(recorder.record_id, pool=pool)
+            await recorder.end_left_open()
+            return row.get("mode_selection")
+
+        assert await record(settings) is None
+        await model_modes.switch_mode("claude", acknowledge=True)
+        assert await record(settings) == {
+            "outside_mode": True, "mode_id": "claude", "use_id": "worker",
+            "assigned_profile_id": model_modes.CLAUDE["worker"], "chosen_profile_id": chosen,
+            "source": source, "runtime_differs": False, "provider_differs": False,
+        }
+        assert await record(await load_agent_settings(AgentType.WORKER, static=True)) is None
+        assert (await llm_records.list_records(pool=pool))[1]["mode_selection"]["source"] == source
+
+    run_db(check, monkeypatch)
+
+
+def test_strict_default_and_operator_override(monkeypatch):
+    from looper.agents.mode_selection import ChoiceSource, check_choice
+
+    async def check(pool):
+        chosen = model_modes.CLAUDE["explorer"]
+        await model_modes.switch_mode("claude", acknowledge=True)
+        assert (await model_modes.get_mode("claude"))["strict"] is False
+        await check_choice("worker", chosen, ChoiceSource.PLANNER, task_id=None)
+        await model_modes.update_mode("claude", strict=True)
+        await check_choice("worker", chosen, ChoiceSource.OPERATOR, task_id=None)
+        with pytest.raises(OpError) as refusal:
+            await check_choice("worker", chosen, ChoiceSource.PLANNER, task_id=None)
+        assert refusal.value.details["reason"] == "outside_model_mode"
+        assert model_modes.CLAUDE["worker"] in str(refusal.value)
+        assert await pool.fetchval("SELECT count(*) FROM llm_records") == 0
+        saved = await pool.fetchval("SELECT selection->>'source' FROM model_mode_refusals")
+        assert saved == "planner"
+        await model_modes.update_mode("claude", strict=False)
+        await check_choice("worker", chosen, ChoiceSource.PLANNER, task_id=None)
+        assert await pool.fetchval("SELECT count(*) FROM model_mode_refusals") == 1
+
+    run_db(check, monkeypatch)

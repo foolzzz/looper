@@ -19,12 +19,12 @@ _DEVIATION = _object({
 }, closed=True)
 _MODE_FIELDS = {
     "key": _STR, "name": _STR, "builtin": _BOOL, "usable": _BOOL, "items": _array(_ITEM),
-    "current": _BOOL, "deviations": _array(_DEVIATION),
+    "current": _BOOL, "deviations": _array(_DEVIATION), "strict": _BOOL,
 }
 _MODE = _object(_MODE_FIELDS, closed=True)
 _DETAIL = _object({**_MODE_FIELDS, "operator": _BOOL}, closed=True)
 _LIST = _object({
-    "modes": _array(_MODE), "current_key": _NULL_STR, "matching_keys": _array(_STR),
+    "modes": _array(_MODE), "current_key": _NULL_STR, "active_key": _NULL_STR, "matching_keys": _array(_STR),
     "assignments": {"type": "object", "additionalProperties": _NULL_STR}, "operator": _BOOL,
 }, closed=True)
 _SWITCH = _object({
@@ -50,8 +50,9 @@ OPERATIONS = (
     _operation("create", "Create a custom model mode.",
                {"name": _NAME, "assignments": _ASSIGNMENTS, "source_key": _KEY},
                _MODE, ("name", "assignments"), write=True),
-    _operation("update", "Edit a custom model mode.",
-               {"key": _KEY, "name": _NAME, "assignments": _ASSIGNMENTS}, _MODE, ("key",), write=True),
+    _operation("update", "Edit mode policy or a custom model mode’s assignments.",
+               {"key": _KEY, "name": _NAME, "assignments": _ASSIGNMENTS,
+                "strict": {**_BOOL, "description": "Refuse explicit agent choices outside this mode."}}, _MODE, ("key",), write=True),
     _operation("delete", "Delete an inactive custom model mode.",
                {"key": _KEY}, _object({"key": _KEY}, closed=True), ("key",), write=True),
     _operation("copy", "Copy a model mode to a new custom mode.",

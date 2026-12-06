@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 
+import { OutsideModeBadge } from "@/components/outside-mode-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import type { ModelUseItem } from "@/lib/api-model-uses";
+import { fetchLlmRecords, type LlmRecordSummary } from "@/lib/api";
 import { callV1, V1Error } from "@/lib/v1";
 
 type Assignments = Record<string, string | null>;
@@ -14,6 +16,7 @@ type Mode = {
   name: string;
   builtin: boolean;
   usable: boolean;
+  strict?: boolean;
   items: (Rejection & { profile_id: string | null; profile_name: string; follows: string | null })[];
   deviations: {
     use_id: string;
@@ -26,6 +29,7 @@ type Mode = {
 type ModeList = {
   modes: Mode[];
   current_key: string | null;
+  active_key?: string | null;
   matching_keys: string[];
   assignments: Assignments;
   operator: boolean;
@@ -67,6 +71,8 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
   onApplied: () => void;
 }) {
   const [data, setData] = useState<ModeList | null>(null);
+  const [outsideRuns, setOutsideRuns] = useState<LlmRecordSummary[]>([]);
+  const [outsideError, setOutsideError] = useState(false);
   const [version, setVersion] = useState(0);
   const [error, setError] = useState("");
   const [issues, setIssues] = useState<Rejection[]>([]);
@@ -91,6 +97,19 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
     });
     return () => controller.abort();
   }, [revision, version]);
+
+  useEffect(() => {
+    if (!data?.operator) return;
+    let cancelled = false;
+    void fetchLlmRecords({ outside_mode: true, limit: 5 }).then((rows) => {
+      if (cancelled) return;
+      setOutsideRuns(rows);
+      setOutsideError(false);
+    }).catch(() => {
+      if (!cancelled) setOutsideError(true);
+    });
+    return () => { cancelled = true; };
+  }, [data?.operator, revision, version]);
 
   useEffect(() => {
     if (hasDialog) dialog.current?.showModal();
@@ -168,6 +187,7 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
           <p className="text-sm text-muted-foreground">
             {data ? <>当前模式 <strong className="break-all text-foreground">{active?.name ?? "自定义未保存"}</strong></> : "正在读取模式…"}
           </p>
+          {data?.active_key === null && active && <p className="text-xs text-muted-foreground">指派匹配，尚未激活模式</p>}
           {!!matching?.length && <p className="text-xs text-muted-foreground">相同指派：{matching.map((mode) => mode.name).join("、")}</p>}
           {data && disabled && !busy && <p className="text-xs text-muted-foreground">仅操作者可更改模式</p>}
         </div>
@@ -190,6 +210,16 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
         </ul>
       </div>}
 
+      {outsideError && <p role="status" className="text-xs text-muted-foreground">无法读取模式外运行。</p>}
+      {!!outsideRuns.length && <div className="space-y-1 rounded-md border border-border p-3">
+        <h3 className="text-sm font-medium">最近的模式外运行</h3>
+        <ul className="space-y-1 break-words text-xs text-muted-foreground">
+          {outsideRuns.map((run) => <li key={run.id} className="flex flex-wrap items-center gap-2">
+            <span>{run.mode_selection?.use_id} #{run.id}</span>
+            <OutsideModeBadge selection={run.mode_selection} />
+          </li>)}
+        </ul>
+      </div>}
       {data && <ul className="divide-y divide-border rounded-md border border-border">
         {data.modes.map((mode) => <li key={mode.key} className="space-y-2 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -199,6 +229,11 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
               {!mode.usable && <Badge variant="warning">不可用</Badge>}
             </div>
             <div className="flex flex-wrap gap-1">
+              <Button size="sm" variant="outline" disabled={disabled} aria-pressed={!!mode.strict}
+                aria-label={`限制代理选择 · ${mode.name}`}
+                onClick={() => void write("update", { key: mode.key, strict: !mode.strict })}>
+                严格限制代理选择{mode.strict ? "：开" : "：关"}
+              </Button>
               <Button size="sm" variant="outline" disabled={disabled || !mode.usable}
                 onClick={() => void write("switch", { key: mode.key })}>切换</Button>
               <Button size="sm" variant="ghost" disabled={disabled} onClick={() => start("create", mode)}>复制</Button>

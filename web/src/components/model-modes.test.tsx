@@ -25,11 +25,12 @@ afterEach(async () => {
   vi.resetAllMocks();
 });
 
-async function render(operator: boolean, selectedMode = mode) {
+async function render(operator: boolean, selectedMode = mode, records: unknown[] = []) {
   root = createRoot(container);
   call.mockResolvedValueOnce({
     modes: [selectedMode], current_key: "claude", assignments: {}, matching_keys: [], operator,
   });
+  if (operator) call.mockResolvedValueOnce({ records });
   await act(async () => root.render(<ModelModes uses={[]} revision={0} locked={false} onApplied={() => {}} />));
 }
 
@@ -77,4 +78,20 @@ it("shows an unusable mode's reasons with its assignments collapsed", async () =
   expect(reason).toBeDefined();
   expect(reason?.closest("details")).toBeNull();
   expect(button("切换").disabled).toBe(true);
+});
+
+
+it("lists recent outside runs with choice source and writes the strict switch through update", async () => {
+  await render(true, mode, [{
+    id: 42, mode_selection: { outside_mode: true, mode_id: "claude", use_id: "worker", source: "operator" },
+  }]);
+  expect(container.textContent).toContain("Outside the mode · Operator");
+  expect(call).toHaveBeenCalledWith("/api/v1/runs/list", { outside_mode: true, limit: 5 });
+  const strict = { ...mode, strict: true };
+  call.mockResolvedValueOnce(strict);
+  call.mockResolvedValueOnce({ modes: [strict], current_key: "claude", assignments: {}, matching_keys: [], operator: true });
+  call.mockResolvedValueOnce({ records: [] });
+  await act(async () => button("严格限制代理选择：关").click());
+  expect(call).toHaveBeenCalledWith("/api/v1/model_modes/update", { key: "claude", strict: true }, { signal: undefined });
+  expect(button("严格限制代理选择：开").getAttribute("aria-pressed")).toBe("true");
 });

@@ -799,7 +799,8 @@ async def check_private_target(sub: Mapping[str, Any], channel: str | None, chat
 
 
 async def create_schedule(project_id: str, data: dict[str, Any], *, created_via: str = "dashboard",
-                          now: datetime | None = None, runtime_root: Path | None = None) -> dict[str, Any]:
+                          now: datetime | None = None, runtime_root: Path | None = None,
+                          profile_chosen_by: str | None = None) -> dict[str, Any]:
     await _existing_project(project_id)
     stream = await _stream_fields(data, update=False)
     data = {key: value for key, value in data.items() if key != "subscription"}
@@ -837,7 +838,8 @@ async def create_schedule(project_id: str, data: dict[str, Any], *, created_via:
                 raise RequestError(HTTP_400, str(exc)) from None
             schedule_id = await db_schedules.create_schedule(conn, project_id=project_id, fields=fields,
                                                              profiles=profiles or {}, task_limits=task_limits,
-                                                             created_via=created_via, manager_id=manager_id)
+                                                             created_via=created_via, manager_id=manager_id,
+                                                             profile_chosen_by=profile_chosen_by)
             if stream is not None:
                 await db_subs.create(conn, schedule_id, stream)
     except ValueError as exc:
@@ -996,23 +998,27 @@ async def get_schedule(schedule_id: str, *, runtime_root: Path | None = None) ->
 
 async def update_schedule(schedule_id: str, data: dict[str, Any], *, now: datetime | None = None,
                           runtime_root: Path | None = None, expected_version: str | None = None,
-                          confirm_version: str | None = None) -> dict[str, Any]:
+                          confirm_version: str | None = None,
+                          profile_chosen_by: str | None = None) -> dict[str, Any]:
     """``_update_schedule``; a save that sets or clears the schedule's profile choices also carries the
     notice of ``processor_provider_notice`` when the provider its next run goes to changed."""
     if not isinstance(data, Mapping) or "profile_overrides" not in data:  # the field replaces every override
         return await _update_schedule(schedule_id, data, now=now, runtime_root=runtime_root,
-                                      expected_version=expected_version, confirm_version=confirm_version)
+                                      expected_version=expected_version, confirm_version=confirm_version,
+                                      profile_chosen_by=profile_chosen_by)
     from . import processor_provider_notice as provider_notice
 
     before = await provider_notice.snapshot(schedule_id=schedule_id)
     answer = await _update_schedule(schedule_id, data, now=now, runtime_root=runtime_root,
-                                    expected_version=expected_version, confirm_version=confirm_version)
+                                    expected_version=expected_version, confirm_version=confirm_version,
+                                    profile_chosen_by=profile_chosen_by)
     return {**answer, **await provider_notice.notices(before, schedule_id=schedule_id)}
 
 
 async def _update_schedule(schedule_id: str, data: dict[str, Any], *, now: datetime | None = None,
                            runtime_root: Path | None = None, expected_version: str | None = None,
-                           confirm_version: str | None = None) -> dict[str, Any]:
+                           confirm_version: str | None = None,
+                           profile_chosen_by: str | None = None) -> dict[str, Any]:
     """Change the fields given. Enabling sets the next fire time from now (nothing missed before runs), as does a
     new rule or zone on an enabled schedule; disabling clears it. A subscription's push target is confirmed by the
     operator: enabling it, or changing its target, rule or zone, clears the confirmation; a caller that has shown
@@ -1104,7 +1110,8 @@ async def _update_schedule(schedule_id: str, data: dict[str, Any], *, now: datet
             from .cost_guard_settings import cached as guard_settings
 
             await db_schedules.update_schedule(conn, schedule_id, fields, profiles=profiles, task_limits=task_limits,
-                                               snooze_days=guard_settings().unanswered.snooze_days)
+                                               snooze_days=guard_settings().unanswered.snooze_days,
+                                               profile_chosen_by=profile_chosen_by)
             if stream_changes:
                 await db_subs.update(conn, schedule_id, stream_changes)
             if kind == Kind.SUBSCRIPTION.value and changes_config(row, fields, stream, profiles):
