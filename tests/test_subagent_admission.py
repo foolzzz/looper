@@ -54,7 +54,7 @@ async def _setup(pool, root, monkeypatch, *, on=True, planner=False, lane=Lane.U
     else:
         seat = Seat("worker@s1", "worker", MemberKind.WORK, "step", "s1", owner, str(root))
         recorder = SimpleNamespace(record_id=record, _usage_so_far=SimpleNamespace(cost_usd=.01))
-        facade.bind("task", seat, recorder, Launch(settings, role=AgentType.WORKER))
+        facade.bind("task", seat, recorder, Launch(settings, role=AgentType.WORKER, use_id="worker"))
         parent = facade._parents[owner]
     return SimpleNamespace(pool=pool, service=service, facade=facade, parent=parent, controller=controller,
                            provider=provider, owner=owner, settings=settings, project=project)
@@ -132,7 +132,7 @@ async def _off_observation(pool, root, monkeypatch):
     first = await _call(case, tools.SPAWN, {"kind": "explorer", "brief": BRIEF}, "complete")
     queued = first["result"]["spawn"]
     spawned = await agent_spawns.get(queued["id"], pool=pool)
-    launch = Launch(case.settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
+    launch = Launch(case.settings, role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
     argv = launch.runtime.run_command("claude", cwd=Path("/workspace"), prompt_file=Path("/runtime/prompt.md"),
                                       launch=launch, max_turns=40)
     async def run(child, **kwargs):

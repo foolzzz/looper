@@ -40,6 +40,7 @@ from looper.agents.tiers.planner_protocol import TurnKind, WaitPolicy, parse_pla
 from looper.agents.tiers.worker import WorkerConfig, WorkerPool, judge_result
 from looper.agents.waits import WaitLimits
 from tests.db_support import DSN
+from tests.launch_test_support import launch_use_id
 
 
 @pytest.fixture(autouse=True)
@@ -214,7 +215,7 @@ print(json.dumps({'type': 'agent_settled', 'aborted': False}))
 
         def launch(self, role: str) -> str:
             kind = agent_settings.AgentType(role)
-            launch = agent_settings.Launch(agent_settings.resolve(kind, self.layers), role=kind)
+            launch = agent_settings.Launch(agent_settings.resolve(kind, self.layers), role=kind, use_id=launch_use_id(kind))
             prompt = tmp_path / "prompt.md"
             prompt.write_text("Disposable eval stand-in", encoding="utf-8")
             command = launch.runtime.run_command(launch.executable("must-not-run-claude"), cwd=self.work,

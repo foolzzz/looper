@@ -1305,6 +1305,7 @@ def usage_text(used_by: Mapping[str, Any]) -> str:
     parts += [f"Manager {name}" for name in used_by.get("managers") or ()]
     parts += [f"template {label.replace(' of ', ' of Manager ', 1)}" for label in used_by.get("manager_templates") or ()]
     parts += [f"workflow {name!r}" for name in used_by.get("workflows") or ()]
+    parts += [f"model use {use_id!r}" for use_id in used_by.get("model_uses") or ()]
     return ", ".join(parts)
 
 

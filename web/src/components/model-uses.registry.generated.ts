@@ -12,7 +12,7 @@ export interface ModelUseRegistryEntry {
 /** The registry rows in registry order. The structural test pins editor coverage to this. */
 export const MODEL_USE_REGISTRY: readonly ModelUseRegistryEntry[] = [
   { id: "manager", role: "manager", group: "conversation", follows: null, setting_scope: "role" },
-  { id: "manager.background", role: "manager", group: "conversation", follows: "manager", setting_scope: "follow" },
+  { id: "manager.background", role: "manager", group: "conversation", follows: "manager", setting_scope: "use" },
   { id: "manager.handoff", role: "manager", group: "conversation", follows: "previous_session", setting_scope: "follow" },
   { id: "planner", role: "planner", group: "task_execution", follows: null, setting_scope: "role" },
   { id: "worker", role: "worker", group: "task_execution", follows: null, setting_scope: "role" },
@@ -30,5 +30,5 @@ export const MODEL_USE_REGISTRY: readonly ModelUseRegistryEntry[] = [
   { id: "outbound_check", role: "outbound_check", group: "review_advice", follows: null, setting_scope: "role" },
   { id: "memory_draft", role: "memory_draft", group: "memory", follows: null, setting_scope: "role" },
   { id: "memory_retro", role: "memory_retro", group: "memory", follows: null, setting_scope: "role" },
-  { id: "gate", role: "planner", group: "task_execution", follows: "planner", setting_scope: "follow" },
+  { id: "gate", role: "planner", group: "task_execution", follows: "planner", setting_scope: "use" },
 ];

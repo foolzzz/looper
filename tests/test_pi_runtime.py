@@ -36,6 +36,7 @@ from looper.agents.runtimes import (
 from looper.agents.runtimes.pi import PROBE_HELP_TOKENS, PiRuntime
 from tests.pi_runtime_support import KEY, launch as _launch, provider as _provider
 from tests.role_support import ROLES_WITH_TOOLS
+from tests.launch_test_support import launch_use_id
 
 PI = PiRuntime()
 
@@ -302,7 +303,7 @@ def test_bridge_uses_the_scoped_library_credentials_only(tmp_path: Path, role: s
         library = asyncio.run(ManagerOps(None, url=url, token=token).library_with_server(AgentLibrary(), tmp_path))
     else:
         library = asyncio.run(PlannerOps(None, url=url).library_with_server(AgentLibrary(), tmp_path, token))
-    launch = replace(_launch(_provider()), library=library, role=AgentType(role))
+    launch = replace(_launch(_provider()), library=library, role=AgentType(role), use_id=launch_use_id(AgentType(role)))
     assert launch.env == ()
     env = launch.environment()
     assert env["LOOPER_AGENT_URL"] == url

@@ -242,7 +242,7 @@ async def create_task(
     workflow: Mapping[str, Any] | None = None,
     origin_session: str | None = None,
     origin_thread: str | None = None,
-    origin_reply_route: Mapping[str, str] | None = None,
+    origin_reply_route: Mapping[str, Any] | None = None,
     client_id: str | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any]:

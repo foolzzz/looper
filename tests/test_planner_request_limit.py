@@ -13,6 +13,7 @@ from looper.agents.run_usage import Usage
 from looper.agents.tiers import planner as module
 from looper.agents.tiers.planner import PlannerAgent, PlannerTurnError, REQUEST_LIMIT_CONTINUATIONS
 from looper.agents.tiers.planner_protocol import TurnKind
+from tests.launch_test_support import launch_use_id
 
 CAPPED = {"subtype": "error_max_turns", "is_error": True}
 
@@ -27,7 +28,7 @@ async def _exchange(agent, tmp_path, runtime_caps: bool, monkeypatch):
     agent._ops = SimpleNamespace(begin_turn=Mock(), end_turn=Mock())
     agent._claude = SimpleNamespace(set_turn_tools=Mock(), set_turn_budget=Mock(), totals=Usage(), started=False,
                                     pid=None, run_turn=AsyncMock(return_value=ResidentTurn(dict(CAPPED))))
-    launch = Launch(AgentSettings(), role=module.AgentType.PLANNER)
+    launch = Launch(AgentSettings(), role=module.AgentType.PLANNER, use_id=launch_use_id(module.AgentType.PLANNER))
     monkeypatch.setattr(launch.runtime, "caps_turn_requests", runtime_caps, raising=False)
     process = module._Process([], None, module.SystemPrompt("Plan it"), launch)
     return await agent._exchange("Plan it", process, 2)

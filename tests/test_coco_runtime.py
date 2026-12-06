@@ -43,7 +43,7 @@ def _launch(*, model="GPT-5.5", executable="coco", library=None, env=()):
     resolved = ResolvedModel(catalog_model, account, Endpoint(account.id, catalog_model.protocol, ""))
     profile = ResolvedAgentProfile("profile-coco", "Coco", RuntimeSpec("rt-coco", "coco", "coco", executable,
                                    COCO.capabilities), catalog_model.id, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary())
+    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), use_id="task_manager")
 
 
 @pytest.fixture(autouse=True)
@@ -169,7 +169,7 @@ def test_explicit_environment_cannot_replace_loopers_coco_home(name, source):
         profile = launch.profile
         legacy = LegacyAgentProfile(profile.id, profile.name, profile.runtime,
                                     replace(profile.provider, env=setting), profile.model)
-        launch = Launch(AgentSettings(profile=legacy))
+        launch = Launch(AgentSettings(profile=legacy), use_id="task_manager")
     with pytest.raises(RuntimeUnsupported, match=name):
         launch.environment()
 
@@ -381,7 +381,7 @@ def test_resident_turns_resume_in_a_private_home_and_count_only_their_own_tokens
 def test_planner_coco_launch_approves_its_mcp_server(tmp_path):
     library = AgentLibrary(mcp_config=str(write_config(tmp_path, [
         ("looper", {"type": "stdio", "command": "planner-mcp"})])))
-    launch = replace(_launch(library=library), role=AgentType.PLANNER)
+    launch = replace(_launch(library=library), role=AgentType.PLANNER, use_id="planner")
     command = COCO.resident_command("coco", cwd=tmp_path,
                                    prompt_file=SystemPrompt("Planner").write_file(tmp_path), launch=launch)
     home = Path(command[1].removeprefix("TRAE_HOME="))
