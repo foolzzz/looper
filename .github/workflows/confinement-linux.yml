@@ -3,11 +3,17 @@ name: Linux confinement
 # Proves the generated bubblewrap plan on a GitHub-hosted Linux runner.
 # ubuntu-latest is Ubuntu 26.04. A run on this repository showed bubblewrap
 # 0.11.1 already installed, mode 755 (not setuid), and
-# kernel.apparmor_restrict_unprivileged_userns=1. The image's
-# bwrap-userns-restrict profile lets `bwrap --ro-bind / / true` exit 0 and then
-# drops every capability from the program bwrap runs, which refuses the
-# generated-plan probe. This job disables that profile and loads one that
-# grants userns to /usr/bin/bwrap only. It does not set the sysctl to 0.
+# kernel.apparmor_restrict_unprivileged_userns=1. `bwrap --ro-bind / / true`
+# exits 0 with that sysctl left at 1 once /usr/bin/bwrap has a userns rule.
+# The image profile bwrap-userns-restrict is attached to the same binary, so
+# this job unloads it and loads one unconfined profile that grants userns.
+# It does not set the sysctl to 0 and it refuses a setuid bwrap.
+#
+# bubblewrap creates a destination's parents after pivot_root, while / is
+# still the setup tmpfs. /var/run is an absolute symlink to /run, so a
+# destination under /var/run resolves outside that tmpfs and the generated
+# plan exits with "Can't mkdir parents". This job bind-mounts /run on a
+# real directory at /var/run before the tests.
 on:
   pull_request:
     paths:
@@ -78,6 +84,27 @@ jobs:
           echo "loading /etc/apparmor.d/bwrap"
           sudo apparmor_parser -r /etc/apparmor.d/bwrap
           echo "sysctl-after=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo missing)"
+          # /var/run -> /run is absolute. During bwrap setup, / is the setup
+          # tmpfs, so mkdir of a dest under /var/run looks for /run there and
+          # fails with ENOENT. A real directory bind-mounted from /run keeps
+          # the walk inside the new root.
+          echo "var-run-before=$(stat -c '%F %N' /var/run)"
+          sudo mkdir -p /run/postgresql
+          if [[ -L /var/run ]]; then
+            stage=$(sudo mktemp -d /var/run-bind.XXXXXX)
+            sudo mount --bind /run "${stage}"
+            sudo rm /var/run
+            sudo mkdir /var/run
+            sudo mount --move "${stage}" /var/run
+            sudo rmdir "${stage}"
+          fi
+          if [[ -L /var/run ]]; then
+            echo "var-run is still a symlink"
+            exit 1
+          fi
+          sudo mkdir -p /var/run/postgresql
+          echo "var-run-after=$(stat -c '%F %N' /var/run)"
+          echo "pg-after=$(stat -c '%F %N' /var/run/postgresql)"
 
       - name: Positive control
         run: |
@@ -94,7 +121,7 @@ jobs:
             tests/test_process_confinement.py || rc=$?
           if [[ "${rc}" -ne 0 ]]; then
             uv run --extra test python - <<'PY' || true
-          import subprocess, sys, tempfile
+          import os, subprocess, sys, tempfile
           from pathlib import Path
           from looper.agents import process_confinement as pc
           root = Path(tempfile.mkdtemp(prefix="bwrap-diag-"))
@@ -110,12 +137,15 @@ jobs:
               database_url="postgresql://postgres@127.0.0.1:59991/app", ops_path=ops,
               prompt_file=prompt, role="worker", auth="claude-api-key")
           plan = pc.plan_for(request)
-          print("diag applied", plan.applied, "launcher", plan.launcher)
+          interesting = [arg for arg in plan.bwrap_args if "/var/run" in arg or "postgresql" in arg]
+          print("diag applied", plan.applied, "launcher", plan.launcher, "var-run-link", os.path.islink("/var/run"), flush=True)
+          print("diag mounts", interesting, flush=True)
           report = Path(tempfile.mkdtemp(prefix="bwrap-report-")) / "report.json"
           command = pc._probe_command(plan, str(prompt), str(ops / "operator-token"), str(report))
           done = subprocess.run(command, capture_output=True, timeout=20)
-          print("diag-exit", done.returncode)
-          sys.stdout.buffer.write(b"diag-stderr:\n" + done.stderr)
+          err = done.stderr.decode("utf-8", "replace")
+          print("diag-exit", done.returncode, flush=True)
+          print("diag-stderr:", err, flush=True)
           PY
           fi
           python - <<'PY'
