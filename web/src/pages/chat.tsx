@@ -15,6 +15,8 @@ import {
 import { ChatComposer } from "@/components/chat-composer";
 import { NewSessionPanel } from "@/components/new-session-panel";
 import { ManagerSessionProfile } from "@/components/manager-session-profile";
+import { OperatorSessionSwitcher } from "@/components/operator-session-switcher";
+import { isOperatorRow, isOperatorThread, listManagerSessions } from "@/lib/operator-sessions";
 import { Markdown } from "@/components/markdown";
 import { ChannelBadge, ConversationList } from "@/components/chat-conversations";
 import { channelLabel, undeliveredText } from "@/lib/chat-channels";
@@ -65,6 +67,8 @@ interface ChatMessage {
 }
 
 const STORAGE_SESSION_KEY = "looper-chat-session-id";
+// The named dashboard session open in the Manager chat; its thread id (`op-…`) is the chat's session selector.
+const OPERATOR_SESSION_KEY = "looper-chat-operator-session";
 const messagesKey = (sessionId: string) => `looper-chat-messages-${sessionId}`;
 const stagedKey = (sessionId: string) => `looper-chat-staged-${sessionId}`;
 const draftKey = (managerId: string, sessionId: string) => `looper-chat-draft:${managerId}:${sessionId}`;
@@ -329,10 +333,18 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const wantTarget = urlParams.get("target") || MANAGER_TARGET.id;
   const wantConversation = urlParams.get("conversation") || "";
   const [sessionId, setSessionId] = useState(getOrCreateSessionId);
+  // The open operator session's thread id, or null for the main session. Restored across reloads; an archived row is
+  // never selectable in the switcher, and registry rows are never deleted, so a stored id still names a row.
+  const [operatorThreadId, setOperatorThreadId] = useState<string | null>(() => {
+    const stored = localStorage.getItem(OPERATOR_SESSION_KEY);
+    return stored && isOperatorThread(stored) ? stored : null;
+  });
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInputState] = useState(() => readDraft(MANAGER_TARGET.id, sessionId));
   const inputRef = useRef(input);
   const [notice, setNotice] = useState("");
+  // Shown after an archived session fell back to main; the next switch or send clears it.
+  const [fallbackNotice, setFallbackNotice] = useState("");
   const [staged, setStagedState] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   // The id of the message this page's own reply stream answers.
@@ -646,12 +658,24 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   }, [viewingId]);
 
   // The web thread to continue; the address names it too, so it is kept by a link, a refresh, Back and Forward.
+  // The conversation in the address that is already applied (or chosen here), so the address is applied once.
+  const appliedConversation = useRef("");
   const switchWebSession = (id: string, managerId: string = currentRef.current.managerId) => {
     reply.cancel();
     cancelSteers();
     savedRepliesRef.current.clear();
     setTurnCap(null);
-    localStorage.setItem(sessionKey(managerId), id);
+    setNewPanelOpen(false);
+    setNewPanel(null);
+    // A named session's thread has its own pointer (OPERATOR_SESSION_KEY); it must not replace the main
+    // session's resumable thread, otherwise a reload would lose the thread "Main session" returns to.
+    if (managerId === MANAGER_TARGET.id) {
+      const named = isOperatorThread(id);
+      setOperatorThreadId(named ? id : null);
+      if (named) localStorage.setItem(OPERATOR_SESSION_KEY, id);
+      else localStorage.removeItem(OPERATOR_SESSION_KEY);
+    }
+    if (!isOperatorThread(id)) localStorage.setItem(sessionKey(managerId), id);
     currentRef.current = { managerId, sessionId: id };
     setSessionId(id);
     setInput(readDraft(managerId, id));
@@ -659,8 +683,32 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     setSending(false);
     setPhase("");
   };
-  // The conversation in the address that is already applied (or chosen here), so the address is applied once.
-  const appliedConversation = useRef("");
+  const selectOperatorSession = (id: string | null) => {
+    setFallbackNotice("");
+    const thread = id ?? getOrCreateSessionId();
+    if (thread === currentRef.current.sessionId) return;
+    appliedConversation.current = thread;
+    onQuery?.(chatQuery(MANAGER_TARGET.id, thread));
+    switchWebSession(thread, MANAGER_TARGET.id);
+  };
+  // A reload restores the named session: its thread is the chat's session selector, so history and send follow it.
+  const restoredOperatorRef = useRef(operatorThreadId);
+  useEffect(() => {
+    const id = restoredOperatorRef.current;
+    restoredOperatorRef.current = null;
+    if (!id || wantTarget !== MANAGER_TARGET.id || (wantConversation && wantConversation !== id)) return;
+    if (id !== sessionId) switchWebSession(id);
+    // The stored session may have been archived since (here or elsewhere): an archived thread refuses new messages,
+    // so go back to the main session and say so. A failed lookup leaves the restored session open.
+    listManagerSessions().then((list) => {
+      const row = list.sessions.filter(isOperatorRow).find((r) => r.session_id === id);
+      if (row?.state !== "archived" || currentRef.current.managerId !== MANAGER_TARGET.id ||
+          currentRef.current.sessionId !== id) return;
+      selectOperatorSession(null);
+      setFallbackNotice(`"${row.name}" was archived, so the main session is open. Restore it from the session switcher to continue there.`);
+    }).catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // Pin the shown thread to this history entry before New conversation pushes the next one.
   useEffect(() => {
     if (query === undefined || target.kind !== "manager" || !targetSettled || wantConversation || !threadOwned) return;
@@ -712,7 +760,11 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       setNewPanelOpen(false);
       setNewPanel(null);
     }
-    const nextSession = sessionFor(next);
+    // Returning to the default Manager resumes the open named session; every other Manager keeps its own thread.
+    const nextSession =
+      next.kind === "manager" && next.id === MANAGER_TARGET.id && operatorThreadId
+        ? operatorThreadId
+        : sessionFor(next);
     currentRef.current = { managerId: next.id, sessionId: nextSession };
     setInput(readDraft(next.id, nextSession));
     setTarget(next);
@@ -1013,6 +1065,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     const steerId = randomId();
     const replyId = `${steerId}:reply`;
     setNotice("");
+    setFallbackNotice("");
     setMessages((prev) => [
       ...prev,
       { id: steerId, role: "user", content: text, timestamp: Date.now(), steerState: "merging" },
@@ -1120,7 +1173,9 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       !controller.signal.aborted &&
       requested.managerId === currentRef.current.managerId &&
       requested.sessionId === currentRef.current.sessionId;
-    fetchManagerSession(target.id, controller.signal).then((view) => fresh() && setNewPanel(view)).catch((err) => {
+    fetchManagerSession(
+      target.id, controller.signal, target.id === MANAGER_TARGET.id ? operatorThreadId ?? undefined : undefined,
+    ).then((view) => fresh() && setNewPanel(view)).catch((err) => {
       if (!fresh() || (err instanceof Error && err.name === "AbortError")) return;
       setNewPanel({
       session: { active: false, runtime: null, profile_id: null }, selected: null,
@@ -1139,6 +1194,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     stopPoll();
     setServerTurn(null);
     setNotice("");
+    setFallbackNotice("");
     setSending(true);
     const changesProfile = text.toLowerCase() === NEW_SESSION_COMMAND || /^\/profile(\s|$)/i.test(text);
     setPhase("");
@@ -1284,7 +1340,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     <div className="flex h-full">
       {managerView && <aside className="hidden w-72 shrink-0 border-r border-border lg:block">{conversationList}</aside>}
       <div className="flex h-full min-w-0 flex-1 flex-col">
-      <div className="border-b border-border px-5 py-2 lg:py-3">
+      <div className="relative border-b border-border px-5 py-2 lg:py-3">
         {/* Wraps on a narrow screen, so the session controls move to a second line instead of off the edge. */}
         <div className="flex flex-wrap items-center gap-2">
           {managerView && (
@@ -1397,11 +1453,22 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
                 Read-only
               </span>
             )}
-            {!viewing && sessionId && (
+            {target.kind === "manager" && target.id === MANAGER_TARGET.id && !viewing && (
+              <OperatorSessionSwitcher operatorThreadId={operatorThreadId} onSelect={selectOperatorSession} disabled={sending} />
+            )}
+            {!viewing && sessionId && (target.id !== MANAGER_TARGET.id || !operatorThreadId) && (
               // Below lg the raw id would push the session controls to a second line, over the messages.
               <span className="hidden font-mono text-[11px] text-muted-foreground lg:inline">{sessionId}</span>
             )}
-            {target.kind === "manager" && !viewing && <ManagerSessionProfile active={active} refreshKey={profileRefresh} managerId={target.id} />}
+            {target.kind === "manager" && !viewing && (
+              <ManagerSessionProfile
+                key={operatorThreadId ?? "main"}
+                active={active}
+                refreshKey={profileRefresh}
+                managerId={target.id}
+                sessionId={target.id === MANAGER_TARGET.id ? operatorThreadId ?? undefined : undefined}
+              />
+            )}
             {target.kind === "manager" && !viewing && (
               <button
                 type="button"
@@ -1409,13 +1476,14 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
                 onClick={toggleNewPanel}
                 disabled={sending}
                 className="flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-border px-2 text-xs text-muted-foreground hover:text-foreground hover:bg-accent transition-colors disabled:opacity-50"
-                title="Start a new Manager session, optionally on another Agent Profile"
+                title="Reset this Manager session and start clean, optionally on another Agent Profile"
+                aria-label="Reset session"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                New session
+                Reset session
               </button>
             )}
-            {target.kind === "manager" && !viewing && (
+            {target.kind === "manager" && !viewing && (target.id !== MANAGER_TARGET.id || !operatorThreadId) && (
               <button
                 type="button"
                 onClick={handleNewChat}
@@ -1700,7 +1768,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
             void handleSend(text);
           }}
           onStop={() => void handleStop()}
-          notice={notice || undefined}
+          notice={notice || fallbackNotice || undefined}
         />
         )}
       </div>

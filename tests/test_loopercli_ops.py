@@ -233,6 +233,33 @@ def test_generated_card_actions_commands_use_operator_credentials(tmp_path, caps
         server.close()
 
 
+@pytest.mark.parametrize("group, action, flags, expected", [
+    ("manager-sessions", "list", [], {}),
+    ("manager-sessions", "create", ["--name", "Release notes"], {"name": "Release notes"}),
+    ("operator-chat", "messages", ["--session-id", "named-thread"], {"session_id": "named-thread"}),
+    ("operator-chat", "send", ["--session-id", "named-thread", "--text", "Hello"],
+     {"session_id": "named-thread", "text": "Hello"}),
+])
+def test_generated_named_session_commands(tmp_path, group, action, flags, expected):
+    token_file = tmp_path / "operator-token"
+    token_file.write_text("operator-test-token\n")
+    token_file.chmod(0o600)
+
+    def respond(handler, request):
+        assert request[2]["authorization"] == "Bearer operator-test-token"
+        _send(handler, 200, api_v1.document() if request[1].endswith("openapi.json") else
+              {"status": "ok", "result": {}})
+
+    server = Server(respond)
+    try:
+        assert loopercli.main(["--client-file", str(tmp_path / "unused.json"), "--json", group, action,
+            "--url", server.url, "--operator-token-file", str(token_file), *flags]) == 0
+        assert server.requests[-1][0:2] == ("POST", f"/api/v1/{group.replace('-', '_')}/{action}")
+        assert server.requests[-1][3] == expected
+    finally:
+        server.close()
+
+
 @pytest.mark.parametrize("action", ["preview", "apply", "confirm"])
 @pytest.mark.parametrize("as_json", [False, True])
 def test_config_import_prints_the_complete_plan(config_cli, tmp_path, capsys, action, as_json):
