@@ -74,8 +74,9 @@ class Database:
     async def replace_rejected_body(self, id, body):
         row = self.rows[id]
         if row['state'] == 'failed' and row.get('error_class') == 'rejected' and row.get('body') != body:
-            row.update(body=body, state='pending', next_attempt_at=datetime.now(timezone.utc),
-                       error_class=None, error=None, first_possible_at=None, claim_token=None)
+            row.update(body=body, state='pending', next_attempt_at=datetime.now(timezone.utc), attempts=0,
+                       created_at=datetime.now(timezone.utc),
+                       error_class=None, error=None, first_possible_at=None, claim_token=None, terminal_at=None)
         return dict(row)
 
     async def reopen_rejected(self, id):

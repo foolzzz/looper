@@ -568,22 +568,28 @@ class LarkChannelAdapter(ChannelAdapter):
         """Send the one card a restart still owes, then mark it. No status line: the answer's already ended."""
         card = card_actions.Card.from_dict(follow["card"])
         key = follow.get("key") if isinstance(follow.get("key"), str) else None
-        receipt = await self._answer_card(correlation_id, chat_id, card, idempotency_key=key)
+        # The chat cache may already have been filled by an earlier envelope that was not in this thread.
+        # This card, and the text used when the card cannot be sent, keep the flag stored on the card.
+        receipt = await self._answer_card(correlation_id, chat_id, card, idempotency_key=key,
+                                          reply_in_thread=follow.get("reply_in_thread") is True)
         if on_sent is not None:
             await on_sent(receipt)
         return receipt
 
-    async def _reply(self, message_id: str, **kwargs: Any) -> str | None:
-        if message_id in self._thread_messages:
+    async def _reply(self, message_id: str, *, reply_in_thread: bool | None = None, **kwargs: Any) -> str | None:
+        in_thread = message_id in self._thread_messages if reply_in_thread is None else reply_in_thread
+        if in_thread:
             kwargs["reply_in_thread"] = True
         return await self._transport.reply(message_id, **kwargs)
 
     async def _answer(self, correlation_id: str, *, text: str | None = None,
-                      markdown: str | None = None, return_id: bool = False) -> str | None:
+                      markdown: str | None = None, return_id: bool = False,
+                      reply_in_thread: bool | None = None) -> str | None:
         """Answer the triggering group message, or send to its direct chat."""
         message_id = self._group_message.get(correlation_id)
         if message_id is not None:
-            return await self._reply(message_id, text=text, markdown=markdown, return_id=return_id)
+            return await self._reply(message_id, text=text, markdown=markdown, return_id=return_id,
+                                     reply_in_thread=reply_in_thread)
         return await self._transport.send(chat_id=self._correlation_chat[correlation_id], text=text, markdown=markdown,
                                           return_id=return_id)
 
@@ -595,10 +601,12 @@ class LarkChannelAdapter(ChannelAdapter):
             logger.warning("%s: sent a message without a readable receipt", self.channel_id)
             return None
 
-    async def _send_reply(self, correlation_id: str, text: str, *, return_id: bool = False) -> DeliveryReceipt:
+    async def _send_reply(self, correlation_id: str, text: str, *, return_id: bool = False,
+                          reply_in_thread: bool | None = None) -> DeliveryReceipt:
         """Answer a group message with a Markdown reply to it."""
         try:
-            send = self._answer(correlation_id, markdown=text, **({"return_id": True} if return_id else {}))
+            send = self._answer(correlation_id, markdown=text, reply_in_thread=reply_in_thread,
+                                **({"return_id": True} if return_id else {}))
             message_id = await self._metrics_id(send) if return_id else await send
         except LarkCliError as exc:
             logger.warning("%s: a reply in a group chat failed: %s", self.channel_id, exc)
@@ -608,24 +616,30 @@ class LarkChannelAdapter(ChannelAdapter):
         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
 
     async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card, *,
-                           idempotency_key: str | None = None) -> DeliveryReceipt:
+                           idempotency_key: str | None = None,
+                           reply_in_thread: bool | None = None) -> DeliveryReceipt:
         """Send a card a reply carries where the reply went (under the group message it answers); its text alone
         when the card cannot be sent, so the user can still answer it by typing. ``idempotency_key`` is set only
-        when the outbound loop owns the send: a direct caller stays on the command it already ran."""
+        when the outbound loop owns the send: a direct caller stays on the command it already ran.
+
+        ``reply_in_thread`` None uses the live thread cache. A replay passes the flag stored on that card, including
+        false, and the text fallback uses the same flag.
+        """
         assert self._cards is not None
         content = card_actions.lark_card(replace(card, text=files.redact(card.text, self._runtime_root)))
         message_id = self._group_message.get(correlation_id)
+        in_thread = (message_id in self._thread_messages) if reply_in_thread is None and message_id is not None \
+            else bool(reply_in_thread)
         keyed = {"idempotency_key": idempotency_key} if idempotency_key else {}
         try:
             if message_id is not None:
-                sent = await self._cards.reply(message_id, content, reply_in_thread=message_id in self._thread_messages,
-                                               **keyed)
+                sent = await self._cards.reply(message_id, content, reply_in_thread=in_thread, **keyed)
             else:
                 sent = await self._cards.send(content, chat_id=chat_id, **keyed)
         except LarkCliError as exc:
             logger.warning("%s: a card failed, sending its text: %s", self.channel_id, exc)
             if message_id is not None:
-                return await self._send_reply(correlation_id, card.text)
+                return await self._send_reply(correlation_id, card.text, reply_in_thread=in_thread)
             return await self._send_message(chat_id, card.text)
         await card_actions.bind(card, *sent)
         return DeliveryReceipt(channel=self.channel_type, success=True)

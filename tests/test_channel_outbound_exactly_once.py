@@ -32,9 +32,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import shutil
 import threading
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -896,5 +898,203 @@ def test_a_lark_card_replay_keeps_the_thread_it_was_answered_in(
             await bus2.shutdown()
             if restart == "crash":
                 await bus1.shutdown()
+
+    asyncio.run(main())
+
+
+def _card_unit(adapter: Any, *, message_id: str, index: int, reply_in_thread: bool = False) -> MessageEnvelope:
+    """One journaled card. ``message_id`` is fixed so a torn append can be recognised on the next start."""
+    thread = {"reply_in_thread": True} if reply_in_thread else {}
+    return replace(MessageEnvelope.create(
+        source=MANAGER_ADDRESS, target=channel_address(adapter.channel_type, adapter.channel_id),
+        message_type=MessageType.AGENT_REPLY, payload={}, correlation_id=_CORR,
+        metadata={"reply_route": {"chat_id": "oc_synthetic" if adapter.channel_type == "lark" else "12345",
+                                  "reply_to": "om_parent"},
+                  "card_follow_up": {"parent_id": "parent-synthetic", "index": index, "card": _CARD,
+                                     "key": f"card-{index}", **thread}}),
+        message_id=message_id)
+
+
+def test_a_partial_second_card_still_reaches_the_outbound_queue(tmp_path: Path) -> None:
+    """A crash while the second card is being appended leaves a torn journal line and the intent. The next start
+    recovers every complete card before it validates the journal, and the outbound queue receives each card once."""
+
+    async def main() -> None:
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter = _adapter("telegram", tmp_path)
+        first = _card_unit(adapter, message_id="parent-synthetic:card:0", index=0)
+        second = _card_unit(adapter, message_id="parent-synthetic:card:1", index=1)
+        bus.journal.stage_sent_with_cards("parent-synthetic", [first.to_dict(), second.to_dict()])
+        bus.journal.append(first)
+        with bus.journal._journal_path.open("a", encoding="utf-8") as stream:
+            stream.write('{"message_id":')  # the second card's line, torn before its newline
+        await bus.start()
+        try:
+            assert bus.pending_count(adapter.channel_id) == 2
+            assert [item.message_id for item in bus.take_queue(adapter.channel_id)] == [
+                first.message_id, second.message_id]
+            stored = [json.loads(line)["message_id"] for line in
+                      bus.journal._journal_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert stored == [first.message_id, second.message_id]
+            assert [item.message_id for item in bus.journal.undelivered()] == [first.message_id, second.message_id]
+            assert list(bus.journal._sent_with_cards_dir().glob("*.json")) == []
+        finally:
+            await bus.shutdown()
+
+    asyncio.run(main())
+
+
+def test_a_torn_journal_line_without_an_intent_still_refuses_replay(tmp_path: Path) -> None:
+    """A torn line that no card intent can explain is still corruption. Startup refuses it instead of dropping it."""
+
+    async def main() -> None:
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter = _adapter("telegram", tmp_path)
+        kept = _card_unit(adapter, message_id="parent-synthetic:card:0", index=0)
+        bus.journal.append(kept)
+        with bus.journal._journal_path.open("a", encoding="utf-8") as stream:
+            stream.write('{"message_id":')
+        before = bus.journal._journal_path.read_bytes()
+        with pytest.raises(ValueError, match="invalid journal envelope"):
+            await bus.start()
+        assert bus.journal._journal_path.read_bytes() == before
+        await bus.shutdown()
+        assert bus.journal._journal_path.read_bytes() == before
+
+    asyncio.run(main())
+
+
+class _RecordingBot:
+    def __init__(self, sends: list[str], *, refuse_cards: bool) -> None:
+        self._sends, self._refuse = sends, refuse_cards
+
+    async def send_message(self, **kwargs: Any) -> SimpleNamespace:
+        if self._refuse and kwargs.get("reply_markup") is not None:
+            raise RuntimeError("synthetic refusal")
+        self._sends.append(str(kwargs.get("text") or ""))
+        return SimpleNamespace(message_id=len(self._sends), chat_id=kwargs.get("chat_id"))
+
+
+@pytest.mark.parametrize("restart", ["graceful", "crash"])
+@pytest.mark.parametrize("path", ["card", "text"])
+def test_a_stop_while_telegram_acceptance_waits_on_the_journal_lock_does_not_resend(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: str, path: str) -> None:
+    """The platform has the card, or its plain-text fallback. Acceptance is durable before the journal lock is
+    waited on, so a stop in that wait does not send the same card again."""
+    from looper.agents import chat_settings
+    from looper.agents.channels import telegram as telegram_module
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+    finished = asyncio.Event()
+    arm = {"on": False}
+    real_settle = telegram_module.settle_sent
+
+    def spy(bus: MessageBus, envelope: MessageEnvelope) -> None:
+        real_settle(bus, envelope)
+        if arm["on"]:
+            finished.set()
+
+    monkeypatch.setattr(telegram_module, "settle_sent", spy)
+
+    async def main() -> None:
+        sends: list[str] = []
+        bus1 = MessageBus(runtime_root=tmp_path)
+        bus1._journal_lock = _ContendedLock()
+        await bus1.start()
+        adapter = _adapter("telegram", tmp_path)
+        adapter._bus, adapter._running = bus1, True
+        adapter._app = SimpleNamespace(bot=_RecordingBot(sends, refuse_cards=path == "text"))
+        unit = _card_unit(adapter, message_id="parent-synthetic:card:0", index=0)
+        await bus1.publish(unit)
+        assert isinstance(bus1._journal_lock, _ContendedLock)
+        await bus1._journal_lock.acquire()
+        outbound = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await bus1._journal_lock.contended.wait()
+            outbound.cancel()
+            await asyncio.wait({outbound})
+            assert sends == [_CARD["text"]]
+            snap = tmp_path / "crash-copy"
+            if restart == "crash":
+                _snapshot_runtime(tmp_path, snap)
+            bus1._journal_lock.release()
+            if restart == "graceful":
+                await bus1.shutdown()
+                runtime = tmp_path
+            else:
+                await bus1.shutdown()
+                runtime = snap
+            bus2 = MessageBus(runtime_root=runtime)
+            again = _adapter("telegram", runtime)
+            again._bus, again._running = bus2, True
+            again._app = SimpleNamespace(bot=_RecordingBot(sends, refuse_cards=path == "text"))
+            arm["on"] = True
+            await bus2.start()
+            if bus2.pending_count(again.channel_id):
+                replay = asyncio.create_task(again._outbound_loop())
+                try:
+                    async with asyncio.timeout(_BOUND):
+                        await finished.wait()
+                finally:
+                    replay.cancel()
+                    await asyncio.wait({replay})
+            try:
+                assert sends == [_CARD["text"]], f"telegram sent {sends}"
+            finally:
+                await bus2.shutdown()
+        finally:
+            if bus1._journal_lock.locked():
+                bus1._journal_lock.release()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("path", ["card", "text"])
+@pytest.mark.parametrize("persisted", [True, False])
+def test_a_lark_card_uses_the_thread_flag_stored_on_it_when_the_chat_is_cached(
+        tmp_path: Path, lark_cli_stand_in: Path, path: str, persisted: bool) -> None:
+    """The chat was already restored for this correlation, without this card's thread flag. The card and its text
+    fallback use the flag stored on the card."""
+    from looper.agents.channels.lark_cli import LarkCliError
+
+    async def main() -> None:
+        flags: list[bool] = []
+        seen = asyncio.Event()
+        bus = MessageBus(runtime_root=tmp_path)
+        await bus.start()
+        adapter = _adapter("lark", tmp_path)
+        adapter._bus, adapter._running = bus, True
+        adapter._correlation_chat[_CORR] = "oc_synthetic"
+        adapter._group_message[_CORR] = "om_parent"
+        if not persisted:
+            adapter._thread_messages["om_parent"] = None
+
+        async def card_reply(message_id: str, content: dict[str, Any], *, reply_in_thread: bool = False,
+                             idempotency_key: str | None = None) -> tuple[str, str]:
+            if path == "text":
+                raise LarkCliError("synthetic")
+            flags.append(reply_in_thread)
+            seen.set()
+            return ("om_card", "oc_synthetic")
+
+        async def text_reply(message_id: str, **kwargs: Any) -> str:
+            flags.append(bool(kwargs.get("reply_in_thread")))
+            seen.set()
+            return "om_fallback"
+
+        adapter._cards = SimpleNamespace(reply=card_reply, send=card_reply)
+        adapter._transport.reply = text_reply
+        unit = _card_unit(adapter, message_id="parent-synthetic:card:0", index=0, reply_in_thread=persisted)
+        await bus.publish(unit)
+        outbound = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await seen.wait()
+            assert flags == [persisted]
+        finally:
+            outbound.cancel()
+            await asyncio.wait({outbound})
+            await bus.shutdown()
 
     asyncio.run(main())

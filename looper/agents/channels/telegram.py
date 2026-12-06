@@ -598,9 +598,10 @@ class TelegramChannelAdapter(ChannelAdapter):
                                  on_sent: Callable[[DeliveryReceipt], Awaitable[None]] | None) -> DeliveryReceipt:
         """Send the one card a restart still owes, unless the platform already accepted it.
 
-        Acceptance is durable before binding. The unit stays unmarked until the missing-card clear lands, so a stop
-        while binding does not send the card again and does not drop the clear. A text fallback that arrives counts
-        as that card having gone out.
+        Acceptance is written down before the journal lock is waited on, and before binding. A stop in that wait
+        keeps the acceptance, so the next start does not send the card again. The unit stays unmarked until the
+        missing-card clear lands. The plain-text fallback records acceptance at the same wait. A text fallback that
+        arrives counts as that card having gone out.
         """
         card = card_actions.Card.from_dict(follow["card"])
         key = follow.get("key") if isinstance(follow.get("key"), str) else None

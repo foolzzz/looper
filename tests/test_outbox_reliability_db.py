@@ -130,6 +130,60 @@ def test_reopening_an_expired_rejection_sends_once_on_the_same_key(monkeypatch):
     run_db(check, monkeypatch)
 
 
+def test_replacing_an_expired_rejected_body_refreshes_the_deadline(monkeypatch):
+    """A new body for an explicitly rejected row is a new delivery. The same update that makes it pending starts a
+    new deadline, so an expired refusal is not failed again before the transport is called. A sent row, an uncertain
+    row, and a failure that is not an explicit rejection keep the timestamp they had."""
+    from looper.agents.channels import outbound
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        now = datetime.now(timezone.utc)
+        rejected = await db.insert_or_get(dict(channel_id='app', idempotency_key='card-key', kind='send',
+                                               chat='chat', body={'text': 'old'}, source='post'))
+        await db.mark_failed(rejected['id'], 'rejected', 'refused')
+        sent = await db.insert_or_get(dict(channel_id='app', idempotency_key='sent-key', kind='send',
+                                           chat='chat', body={'text': 'sent'}, source='post'))
+        await db.mark_sent(sent['id'], 'om_sent')
+        uncertain = await db.insert_or_get(dict(channel_id='app', idempotency_key='uncertain-key', kind='send',
+                                               chat='other', body={'text': 'maybe'}, source='post'))
+        await db.mark_uncertain(uncertain['id'], 'lost')
+        unknown = await db.insert_or_get(dict(channel_id='app', idempotency_key='unknown-key', kind='send',
+                                             chat='third', body={'text': 'unknown'}, source='post'))
+        await db.mark_failed(unknown['id'], 'unknown', 'lost')
+        old = now - timedelta(seconds=outbound.DELIVERY_DEADLINE + 30)
+        kept_ids = [sent['id'], uncertain['id'], unknown['id']]
+        await pool.execute('UPDATE channel_outbox SET created_at=$1 WHERE id = ANY($2::bigint[])',
+                           old, [rejected['id'], *kept_ids])
+        for row_id in kept_ids:
+            await db.replace_rejected_body(row_id, {'text': 'replacement'})
+            kept = await db.get(row_id)
+            assert kept['created_at'] == old
+            assert kept['body']['text'] != 'replacement'
+        calls: list[str] = []
+
+        class Transport:
+            async def send(self, **kwargs):
+                calls.append(kwargs['text'])
+                return 'om_card'
+
+        box = outbound.Outbox('app', Transport(), outbound.Gateway('app'),
+                              protocol=outbound.OutboundProtocol.TELEGRAM)
+        try:
+            replayed = await asyncio.wait_for(
+                box.send('send', 'chat', {'text': 'new'}, None, 'card-key', 'post', retry_rejected=True), 5)
+            assert replayed.success and replayed.external_ids == ('om_card',)
+            assert calls == ['new']
+            replaced = await db.get(rejected['id'])
+            assert replaced['state'] == 'sent' and replaced['body'] == {'text': 'new'}
+            assert replaced['created_at'] > old
+            for row_id in kept_ids:
+                assert (await db.get(row_id))['created_at'] == old
+        finally:
+            await box.stop()
+    run_db(check, monkeypatch)
+
+
 def test_total_deadline_releases_unsent_chat_head(monkeypatch, fixed_clock):
     from looper.agents.channels import outbound
     from looper.db import channel_outbox as db

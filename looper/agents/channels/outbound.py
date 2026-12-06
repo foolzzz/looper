@@ -522,6 +522,8 @@ class Outbox:
         # A card replay may try a definitive rejection again. A sent or uncertain row still deduplicates.
         if retry_rejected and row['state'] == 'failed' and row.get('error_class') == ErrorClass.REJECTED:
             try:
+                # A different body becomes pending in the same update that starts a new deadline. An unchanged
+                # body still goes through reopen, which refreshes that deadline itself.
                 if row.get('body') != body:
                     row = await self.db.replace_rejected_body(row['id'], body)
                 if row['state'] == 'failed' and row.get('error_class') == ErrorClass.REJECTED:
