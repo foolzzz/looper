@@ -43,7 +43,8 @@ jobs:
         ports:
           - 5432:5432
         # The same memory limit as a pool shard's database: the pod's Docker container (15 GiB) holds the database and
-        # the Docker daemon, so a runaway review database fails in its own cgroup first. Its data stays on disk.
+        # the Docker daemon, so a runaway review database fails in its own cgroup first. Its data stays on disk
+        # (no tmpfs): a restart keeps the cluster, so the pool's init-script tuning would not run here.
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
@@ -71,18 +72,34 @@ jobs:
           git ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${REVIEW_REF}" > /dev/null \
             || { echo "refused: ${REVIEW_REF} is not a branch of this repository"; exit 1; }
 
+      - name: Fetch the database tuning script from this workflow
+        # The branch under test is checked out below and may not contain the script. This copy is the workflow's own commit.
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/tune_test_postgres.sh
+          sparse-checkout-cone-mode: false
+          path: ci-workflow
+
       - name: Increase PostgreSQL lock capacity
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
         run: |
-          # Concurrent schema creation/drop locks every table and index until commit.
-          docker exec "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
-          docker restart "${{ job.services.postgres.id }}"
-          for attempt in {1..30}; do
-            if docker exec "${{ job.services.postgres.id }}" pg_isready -U postgres -d postgres; then
+          # The data directory is on disk, not a tmpfs, so a restart keeps the cluster and does not run init
+          # scripts. Apply the same settings as the pool shards with ALTER SYSTEM, from this workflow's script.
+          cp ci-workflow/scripts/ci/tune_test_postgres.sh "$RUNNER_TEMP/tune_test_postgres.sh"
+          chmod 755 "$RUNNER_TEMP/tune_test_postgres.sh"
+          "$RUNNER_TEMP/tune_test_postgres.sh" alter-system "$PG_ID"
+          docker restart "$PG_ID"
+          for attempt in {1..60}; do
+            if [ "$(docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'SHOW max_locks_per_transaction' 2>/dev/null)" = 1024 ]; then
               break
             fi
             sleep 1
           done
-          test "$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
+          test "$(docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
 
       - uses: actions/checkout@v7
         with:
@@ -141,6 +158,14 @@ jobs:
           workers=auto
           if [[ "${quota:-max}" =~ ^[0-9]+$ && "${period:-}" =~ ^[0-9]+$ ]]; then workers=$(( quota / period )); fi
           echo "PYTEST_WORKERS=${workers}" >> "$GITHUB_ENV"
+
+      - name: Report the database tuning in effect
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          set -o pipefail
+          # Read from the running server. Fail when max_connections is below 400: the setting did not apply.
+          "$RUNNER_TEMP/tune_test_postgres.sh" show-line "$PG_ID" "$PYTEST_WORKERS" 400 | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Run the selected tests
         # Always succeeds on its own; the next step judges the outcome against `expect`.

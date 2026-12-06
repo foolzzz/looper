@@ -75,14 +75,32 @@ def test_inputs_reach_the_shell_only_through_the_environment() -> None:
         assert "inputs." not in str(step.get("if", "")), step["name"]
 
 
+def _checkouts() -> list[dict]:
+    return [step for step in _steps() if str(step.get("uses", "")).startswith("actions/checkout@")]
+
+
+def _code_checkout() -> dict:
+    return next(step for step in _checkouts() if (step.get("with") or {}).get("ref") == "refs/heads/${{ inputs.ref }}")
+
+
 def test_only_branches_of_this_repository_are_checked_out() -> None:
-    checkout = next(step for step in _steps() if step.get("uses", "").startswith("actions/checkout@"))
-    assert checkout["with"]["repository"] == "${{ github.repository }}"
-    assert checkout["with"]["ref"] == "refs/heads/${{ inputs.ref }}"
-    assert checkout["with"]["persist-credentials"] is False
+    checkouts = _checkouts()
+    assert len(checkouts) == 2
+    script_checkout, code_checkout = checkouts
+    # The tuning script comes from the workflow commit, not from the branch under test.
+    assert script_checkout["with"]["repository"] == "${{ github.repository }}"
+    assert script_checkout["with"]["ref"] == "${{ github.sha }}"
+    assert script_checkout["with"]["persist-credentials"] is False
+    assert script_checkout["with"]["sparse-checkout"] == "scripts/ci/tune_test_postgres.sh"
+    assert script_checkout["with"]["sparse-checkout-cone-mode"] is False
+    assert script_checkout["with"]["path"] == "ci-workflow"
+    assert code_checkout["with"]["repository"] == "${{ github.repository }}"
+    assert code_checkout["with"]["persist-credentials"] is False
     validate = _step("Validate the inputs")["run"]
     assert 'git ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git"' in validate
-    assert _steps().index(_step("Validate the inputs")) < _steps().index(checkout)
+    steps = _steps()
+    assert steps.index(_step("Validate the inputs")) < steps.index(code_checkout)
+    assert steps.index(script_checkout) < steps.index(_step("Increase PostgreSQL lock capacity")) < steps.index(code_checkout)
 
 
 def test_artifact_carries_junit_and_logs() -> None:
@@ -182,8 +200,7 @@ def test_expect_fail_is_accepted_for_a_review_branch_and_pass_for_any_ref() -> N
 def test_the_run_summary_records_the_commit_and_the_inputs() -> None:
     steps = _steps()
     record = _step("Record what was checked out")
-    checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
-    assert steps.index(checkout) < steps.index(record)
+    assert steps.index(_code_checkout()) < steps.index(record)
     for needle in ("git rev-parse HEAD", "$REVIEW_REF", "$REVIEW_PYTEST_ARGS", "$REVIEW_EXPECT", "$GITHUB_STEP_SUMMARY"):
         assert needle in record["run"] or "${" + needle[1:] + "}" in record["run"]
 
@@ -220,6 +237,34 @@ def _judge(tmp_path: Path, expect: str, rc: str | None, junit: str | None) -> su
 def _junit(failures: int = 0, errors: int = 0) -> str:
     return (f'<?xml version="1.0"?><testsuites><testsuite name="pytest" errors="{errors}" failures="{failures}" '
             'skipped="0" tests="3"></testsuite></testsuites>')
+
+
+def test_review_applies_the_pool_tuning_with_alter_system_and_fails_below_400_connections() -> None:
+    # No tmpfs: the data directory survives docker restart, so an init script would not run.
+    options = _doc()["jobs"]["review"]["services"]["postgres"]["options"]
+    assert "tmpfs" not in options
+    tune = _step("Increase PostgreSQL lock capacity")["run"]
+    assert '"$RUNNER_TEMP/tune_test_postgres.sh" alter-system "$PG_ID"' in tune
+    assert "init-script" not in tune and "docker-entrypoint-initdb.d" not in tune
+    assert tune.index("alter-system") < tune.index("docker restart")
+    assert "SHOW max_locks_per_transaction" in tune and "-h 127.0.0.1" in tune
+    report = _step("Report the database tuning in effect")
+    steps = _steps()
+    pick = _step("Pick the pytest worker count")
+    tests = _step("Run the selected tests")
+    assert steps.index(pick) < steps.index(report) < steps.index(tests)
+    run = report["run"]
+    assert run.startswith("set -o pipefail\n")
+    assert '"$RUNNER_TEMP/tune_test_postgres.sh" show-line "$PG_ID" "$PYTEST_WORKERS" 400' in run
+    assert 'tee -a "$GITHUB_STEP_SUMMARY"' in run
+    assert report["env"]["PG_ID"] == "${{ job.services.postgres.id }}"
+    # Calls use the copy taken from the workflow commit. The repo path appears only as that copy's source.
+    for step in steps:
+        run = step.get("run") or ""
+        if "scripts/ci/tune_test_postgres.sh" not in run:
+            continue
+        assert 'cp ci-workflow/scripts/ci/tune_test_postgres.sh "$RUNNER_TEMP/tune_test_postgres.sh"' in run
+        assert run.count("scripts/ci/tune_test_postgres.sh") == 1
 
 
 def test_the_judge_step_always_runs_and_the_test_step_never_fails_on_its_own() -> None:

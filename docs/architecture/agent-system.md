@@ -12025,7 +12025,10 @@ run (`git push origin --delete review/<pr>-<mutation>`), and never gets a pull r
 regular CI on mutated code and could be merged by mistake.
 With `expect=pass` (the default) the job succeeds only when pytest exits 0.
 
-The run uses the same PostgreSQL service and Python version as the CI shards. `pytest_args` accepts only plain
+The run uses the same PostgreSQL service and Python version as the CI shards. The review job's database is not on
+a tmpfs, so it applies the pool shards' tuning (`scripts/ci/tune_test_postgres.sh`) with `ALTER SYSTEM` before the
+restart. After the restart it prints one `db-tuning:` line with the live `max_connections`, `max_locks_per_transaction`
+and pytest worker count, and fails if `max_connections` is below 400. `pytest_args` accepts only plain
 characters (letters, digits and `_ . / : = , @ [ ] - ` and space).
 
 ## Configuration
