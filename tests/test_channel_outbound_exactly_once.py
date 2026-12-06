@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 
 from lark_cli_stand_in import BOT_OPEN_ID, OPEN_ID
-from looper.agents.bus import MessageBus
+from looper.agents.bus import MessageBus, MessageJournal
 from looper.agents.channels.allowlist import SenderAllowlist
 from looper.agents.channels.base import DeliveryReceipt
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
@@ -141,5 +141,52 @@ def test_a_message_sent_as_the_loop_stopped_is_not_sent_again_after_a_restart(
             await bus2.shutdown()
             if restart == "crash":
                 await bus1.shutdown()
+
+    asyncio.run(main())
+
+
+def test_startup_shutdown_retries_returned_send_mark_after_compaction(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compaction captured its input before the returned send was marked, and the queued mark fails."""
+    async def main() -> None:
+        bus = MessageBus(tmp_path)
+        envelope = MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=channel_address("web"), message_type=MessageType.AGENT_REPLY,
+            payload={"text": "already sent"})
+        journal = bus.journal
+        journal.append(envelope)
+        journal.transition()
+        replacing = asyncio.Event()
+        release = threading.Event()
+        replace = journal._replace
+        loop = asyncio.get_running_loop()
+        marks = 0
+        mark = journal.mark_delivered_many
+
+        def pause_compaction(path: Path, text: str) -> None:
+            loop.call_soon_threadsafe(replacing.set)
+            assert release.wait(_BOUND)
+            replace(path, text)
+
+        def fail_first_mark(ids: tuple[str, ...]) -> None:
+            nonlocal marks
+            marks += 1
+            if marks == 1:
+                raise OSError("synthetic failure writing the first mark")
+            mark(ids)
+
+        monkeypatch.setattr(journal, "_replace", pause_compaction)
+        monkeypatch.setattr(journal, "mark_delivered_many", fail_first_mark)
+        starting = asyncio.create_task(bus.start())
+        try:
+            async with asyncio.timeout(_BOUND):
+                await replacing.wait()
+                bus.note_send_returned(envelope.message_id)
+                bus.mark_send_returned()
+        finally:
+            release.set()
+            await starting
+            await bus.shutdown()
+        assert MessageJournal(journal._dir).undelivered() == []
 
     asyncio.run(main())

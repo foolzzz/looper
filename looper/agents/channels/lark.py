@@ -42,7 +42,7 @@ from ..ops.leads import for_group
 from .. import chat_settings
 from ..supervisor import RECANCEL_SEC, cancel_and_wait
 from .allowlist import SenderAllowlist
-from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
+from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyProgress, settle_sent
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
@@ -515,18 +515,25 @@ class LarkChannelAdapter(ChannelAdapter):
             await store_envelope_body(self.channel_id, envelope, text, chat=chat_id,
                                       group=corr_id in self._group_message)
         receipt = DeliveryReceipt(channel=self.channel_type, success=True)
-        if text and corr_id in self._group_message:
+        progress = ReplyProgress(self._bus, envelope)
+        if text and not progress.resumed("text") and corr_id in self._group_message:
             receipt = await self._send_reply(corr_id, text, **receipt_kwargs)
-        elif text:
+        elif text and not progress.resumed("text"):
             receipt = await self._send_message(chat_id, text, **receipt_kwargs)
-        note = None if self._bus is None else getattr(self._bus, "note_send_returned", None)
-        if text and receipt.success and note is not None:
-            # Before the card sends and the status-line await: a stop there must not replay a reply already sent.
-            note(envelope.message_id)
-        for card in cards:
-            sent = await self._answer_card(corr_id, chat_id, card)
+        if text and receipt.success:
+            progress.sent("text")
+        all_sent = receipt.success
+        for i, card in enumerate(cards):
+            part = f"card:{i}"
+            if progress.resumed(part):
+                continue
+            sent = await self._answer_card(corr_id, chat_id, card, on_sent=lambda: progress.sent(part))
+            all_sent = all_sent and sent.success
             if not text:
                 receipt = sent
+        note = None if self._bus is None else getattr(self._bus, "note_send_returned", None)
+        if all_sent and note is not None:
+            note(envelope.message_id)
         if not envelope.payload.get("autonomous"):
             await self._status.finish(corr_id, error=envelope.payload.get("error"),
                                       stopped=envelope.payload.get("outcome") == "stopped")
@@ -566,7 +573,8 @@ class LarkChannelAdapter(ChannelAdapter):
                                             else PostOutcome.UNKNOWN))
         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
 
-    async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card) -> DeliveryReceipt:
+    async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card, *,
+                           on_sent: Callable[[], None]) -> DeliveryReceipt:
         """Send a card a reply carries where the reply went (under the group message it answers); its text alone
         when the card cannot be sent, so the user can still answer it by typing."""
         assert self._cards is not None
@@ -580,8 +588,13 @@ class LarkChannelAdapter(ChannelAdapter):
         except LarkCliError as exc:
             logger.warning("%s: a card failed, sending its text: %s", self.channel_id, exc)
             if message_id is not None:
-                return await self._send_reply(correlation_id, card.text)
-            return await self._send_message(chat_id, card.text)
+                receipt = await self._send_reply(correlation_id, card.text)
+            else:
+                receipt = await self._send_message(chat_id, card.text)
+            if receipt.success:
+                on_sent()
+            return receipt
+        on_sent()
         await card_actions.bind(card, *sent)
         return DeliveryReceipt(channel=self.channel_type, success=True)
 

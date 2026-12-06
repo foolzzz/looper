@@ -139,6 +139,99 @@ def test_telegram_a_reply_sends_its_card_with_an_inline_keyboard(tmp_path: Path)
         [("确认", "tok:confirm"), ("取消", "tok:cancel")]]
 
 
+@pytest.mark.parametrize(("channel", "body", "interrupt_at"), [
+    ("lark_bot", "text", 1), ("telegram", "text", 1), ("telegram", "split", 1), ("telegram", "split", 2),
+    ("lark_bot", "cards", 1), ("telegram", "cards", 1),
+])
+def test_startup_stop_resumes_unsent_reply_parts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str, body: str, interrupt_at: int) -> None:
+    """Use real adapter delivery, cancel a transport call before it sends, then replay the journal."""
+    from looper.agents import chat_settings
+    from looper.agents.channels.base import settle_sent
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+    monkeypatch.setattr(card_actions, "bind", AsyncMock())
+    chat = "99" if channel == "telegram" else "oc_dm"
+    envelope = _reply(f"channel-{channel}", chat, [CARD.to_dict()])
+    if body == "cards":
+        second = card_actions.Card("Another card", (card_actions.Button("Confirm", "another:confirm"),))
+        envelope.metadata["cards"].append(second.to_dict())
+        envelope.payload["text"] = f"{BLOCK}\n\n{second.text}"
+        expected = [BLOCK, second.text]
+    elif body == "split":
+        chunk = "x" * 4000
+        envelope.payload["text"] = f"{chunk}y\n\n{BLOCK}"
+        expected = [chunk, "y", BLOCK]
+    else:
+        envelope.payload["text"] = f"reply\n\n{BLOCK}"
+        expected = ["reply", BLOCK]
+    envelope.payload["autonomous"] = True
+
+    async def main() -> None:
+        sends = []
+        reached = asyncio.Event()
+
+        async def record(value: str) -> None:
+            if first_attempt and len(sends) == interrupt_at:
+                reached.set()
+                await asyncio.Event().wait()
+            sends.append(value)
+
+        async def telegram_send(*, text: str, **kwargs: Any) -> Any:
+            await record(text)
+            return SimpleNamespace(message_id=len(sends))
+
+        async def lark_send(*, markdown: str, **kwargs: Any) -> str:
+            await record(markdown)
+            return "om_text"
+
+        async def lark_card(content: dict[str, Any], **kwargs: Any) -> str:
+            await record(content["body"]["elements"][0]["content"])
+            return "om_card"
+
+        def adapter_for(bus: MessageBus) -> Any:
+            if channel == "telegram":
+                adapter, bot = _telegram(tmp_path)
+                bot.send_message = telegram_send
+            else:
+                adapter = lark.LarkChannelAdapter(
+                    allowlist=SenderAllowlist("channel-lark_bot", frozenset({ASKER})),
+                    runtime_root=tmp_path, channel_type="lark_bot",
+                    transport=SimpleNamespace(send=lark_send, send_card=lark_card))
+            adapter._bus = bus
+            return adapter
+
+        first_attempt = True
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        await bus.publish(envelope)
+        first = asyncio.create_task(adapter_for(bus).deliver(envelope))
+        try:
+            async with asyncio.timeout(5):
+                await reached.wait()
+        finally:
+            bus.mark_send_returned()
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            await bus.shutdown()
+        assert sends == expected[:interrupt_at]
+
+        first_attempt = False
+        restarted = MessageBus(tmp_path)
+        try:
+            await restarted.start()
+            (pending,) = restarted.journal.undelivered()
+            assert (await adapter_for(restarted).deliver(pending)).success
+            settle_sent(restarted, pending)
+            await restarted.wait_for_delivered()
+            assert restarted.journal.undelivered() == []
+            assert sends == expected
+        finally:
+            await restarted.shutdown()
+
+    asyncio.run(main())
+
+
 @pytest.mark.parametrize("presser", [7, 8])
 def test_telegram_a_press_is_answered_and_its_card_edited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                          presser: int) -> None:

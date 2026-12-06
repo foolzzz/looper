@@ -270,6 +270,21 @@ class MessageJournal:
         self._delivered.clear()
         self._delivered_path().unlink(missing_ok=True)
 
+    def save_reply_parts(self, parts: dict[str, set[str]]) -> None:
+        """Keep completed parts on the remaining envelopes across restart."""
+        entries = self._entries()
+        changed = False
+        for _, raw in entries:
+            sent = parts.get(raw["message_id"])
+            if sent:
+                metadata = raw["metadata"]
+                metadata["delivered_reply_parts"] = sorted(
+                    sent.union(metadata.get("delivered_reply_parts", ())))
+                changed = True
+        if changed:
+            self._replace(self._journal_path, "".join(
+                json.dumps(raw, ensure_ascii=False) + "\n" for _, raw in entries))
+
 
 class MessageBus:
     """In-process async message bus with filesystem durability."""
@@ -290,6 +305,8 @@ class MessageBus:
         # ids into ``_sent_during_shutdown``, which compaction does not clear, so shutdown can mark them again.
         self._send_returned: set[str] = set()
         self._sent_during_shutdown: set[str] = set()
+        self._reply_parts: dict[str, set[str]] = {}
+        self._save_reply_parts = False
 
     @property
     def journal(self) -> MessageJournal:
@@ -317,6 +334,9 @@ class MessageBus:
                                exc_info=True)
 
         ids = tuple(message_ids)
+        for message_id in ids:
+            self._send_returned.discard(message_id)
+            self._reply_parts.pop(message_id, None)
         # Counts as delivered in this process at once, so a shutdown compaction does not depend on the write having
         # finished; the queued write is what a restart after a crash sees.
         self._journal.note_delivered(ids)
@@ -328,9 +348,8 @@ class MessageBus:
         """The channel's send has returned. A stop before ``settle_sent`` still counts this id as delivered."""
         self._send_returned.add(message_id)
 
-    def discard_send_returned(self, message_id: str) -> None:
-        """``settle_sent`` took the id: shutdown no longer needs the in-flight note."""
-        self._send_returned.discard(message_id)
+    def note_reply_part(self, message_id: str, part: str) -> None:
+        self._reply_parts.setdefault(message_id, set()).add(part)
 
     def mark_send_returned(self) -> None:
         """Settle every send that has returned and not yet been settled. No await: a signal handler can call it.
@@ -338,6 +357,7 @@ class MessageBus:
         Startup compaction can clear the in-memory delivered set. The ids stay in ``_sent_during_shutdown`` so
         ``shutdown`` marks them again after that compaction releases the journal lock.
         """
+        self._save_reply_parts = True
         if not self._send_returned:
             return
         ids = tuple(self._send_returned)
@@ -378,8 +398,6 @@ class MessageBus:
 
         Messages for per-task agents are dropped instead: replaying them would
         re-run work for tasks that were stopped when the server restarted.
-        A second call does nothing: start-up replays once, before the supervisor starts, and ``start_all``
-        calls ``start`` again.
         """
         if self._started:
             return
@@ -576,10 +594,14 @@ class MessageBus:
                 if pending:
                     self._journal.note_delivered(pending)
                     await self._journal.mark_delivered_many_async(pending)
-                if self._started or pending:
+                if self._started or self._save_reply_parts:
                     await self._journal.run_exclusive(self._journal.compact)
+                if self._save_reply_parts and self._reply_parts:
+                    await self._journal.run_exclusive(self._journal.save_reply_parts, self._reply_parts)
                 self._started = False
                 self._sent_during_shutdown.clear()
+                self._save_reply_parts = False
+                self._reply_parts.clear()
             finally:
                 if self._journal_executor is not None:
                     self._journal_executor.shutdown(wait=False)

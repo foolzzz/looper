@@ -28,8 +28,23 @@ def settle_sent(bus: MessageBus, envelope: MessageEnvelope) -> None:
     transient envelope (a status) was never journaled and is not marked, as ``subscribe`` would not mark it.
     """
     if _journaled(envelope):
-        bus.discard_send_returned(envelope.message_id)
         bus.settle_soon([envelope.message_id])
+
+
+class ReplyProgress:
+    """Track completed parts of a journaled reply until the channel settles it."""
+
+    def __init__(self, bus: MessageBus | None, envelope: MessageEnvelope) -> None:
+        self._message_id = envelope.message_id
+        self._resumed = frozenset(envelope.metadata.get("delivered_reply_parts", ()))
+        self._record = getattr(bus, "note_reply_part", None)
+
+    def resumed(self, part: str) -> bool:
+        return part in self._resumed
+
+    def sent(self, part: str) -> None:
+        if self._record is not None:
+            self._record(self._message_id, part)
 
 
 class DeliveryFailure(StrEnum):
