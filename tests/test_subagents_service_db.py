@@ -11,6 +11,7 @@ import pytest
 from looper.agents import subagents
 from looper.agents.agent_settings import AgentSettings
 from looper.agents.profile_registry import builtin_resolved_profile
+from looper.agents.runtimes import adapter
 from looper.agents.spawn import ChildResult, SpawnParent
 from looper.db import agent_spawns, llm_records
 from tests.db_support import run_db
@@ -33,6 +34,35 @@ async def setup(pool, root, monkeypatch, **project_values):
 
 def brief():
     return {"goal": "Find the parser", "deliverable": "Paths and evidence", "scope": ["."]}
+
+
+@pytest.mark.parametrize("runtime_type,reason,detail", [
+    ("agy", "read_only_not_enforced", "read_only_not_enforced: Agy cannot launch a read-only explorer"),
+    ("cursor-agent", "profile", "Cursor Agent cannot launch a read-only explorer"),
+])
+def test_runtimes_without_read_only_refuse_new_and_queued_explorer_runs(
+        tmp_path, monkeypatch, runtime_type, reason, detail):
+    from tests.test_agy_runtime import _launch
+
+    async def check(pool):
+        service, parent = await setup(pool, tmp_path, monkeypatch)
+        queued = await service.admit(parent, brief(), key="queued-before-profile-change")
+        settings = _launch().settings
+        runtime = replace(settings.profile.runtime, type=runtime_type, capabilities=adapter(runtime_type).capabilities)
+        subagents.load_agent_settings.return_value = replace(settings, profile=replace(settings.profile, runtime=runtime))
+        run_child = AsyncMock(side_effect=AssertionError("an incompatible Explorer must not start"))
+        monkeypatch.setattr(subagents.spawn, "run_child", run_child)
+        with pytest.raises(subagents.Refused) as caught:
+            await service.admit(parent, brief(), key="new")
+        assert caught.value.reason.value == reason
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns") == 1
+        result = await service.run(queued["id"])
+        assert result["state"] == "failed"
+        assert result["detail"] == detail
+        assert result["child_record_id"] is None
+        run_child.assert_not_awaited()
+
+    run_db(check, monkeypatch)
 
 
 def test_dsh_runner_refuses_explorer_before_starting(tmp_path, monkeypatch):

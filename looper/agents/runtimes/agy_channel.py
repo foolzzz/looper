@@ -20,6 +20,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
+from .. import file_io
 from ..claude_cli import iter_lines
 from .acp_channel import INIT_TIMEOUT_SEC, PROTOCOL_VERSION, SESSION_TIMEOUT_SEC
 from .channel import DeliveryResult
@@ -62,12 +63,13 @@ class AgyChannel:
 
     def __init__(self, process: asyncio.subprocess.Process, *, cwd: str, prompt_file: Path | None, model: str | None,
                  mcp_servers: Sequence[Mapping[str, Any]] = (), directories: Sequence[str] = (),
-                 read_only: bool = False) -> None:
+                 read_only: bool = False, run_dir: Path | None = None) -> None:
         self._process, self._cwd = process, cwd
         self._prompt_file, self._model = prompt_file, model
         self._mcp_servers = [dict(server) for server in mcp_servers]
         self._directories = list(directories)
         self._allowed = READ_ONLY_KINDS if read_only else FULL_KINDS
+        self._run_dir = run_dir
         self._step = _Step.NEW
         self._session: str | None = None
         self._deadline: float | None = None
@@ -85,12 +87,19 @@ class AgyChannel:
 
     # --- Output ---
 
+    async def _record_request(self, message: Mapping[str, Any]) -> None:
+        if self._run_dir is not None:
+            # Keep the RPC flow without copying prompts or MCP credentials from request parameters.
+            envelope = {key: message[key] for key in ("id", "method", "result", "error") if key in message}
+            await file_io.append_text(self._run_dir / "acp.requests.jsonl", json.dumps(envelope) + "\n")
+
     async def _write(self, message: dict[str, Any]) -> None:
         stdin = self._process.stdin
         if stdin is None or stdin.is_closing():
             raise BrokenPipeError("agy stdin is closed")
         stdin.write((json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False) + "\n").encode("utf-8"))
         await stdin.drain()
+        await self._record_request(message)
 
     async def _request(self, method: str, params: dict[str, Any]) -> None:
         self._ids += 1
@@ -260,7 +269,10 @@ class AgyChannel:
         assert self._process.stdout is not None
         lines = iter_lines(self._process.stdout)
         succeeded = False
+        transcript = self._run_dir / "acp.stdout.log" if self._run_dir is not None else None
         try:
+            if transcript is not None:
+                await file_io.append_bytes(transcript, b"")
             if self._startup_error:
                 raise RuntimeError(self._startup_error)
             if self._step is _Step.NEW:
@@ -271,6 +283,8 @@ class AgyChannel:
                         line = await anext(lines)
                 except StopAsyncIteration:
                     raise RuntimeError("agy exited before its session/prompt result") from None
+                if transcript is not None:
+                    await file_io.append_bytes(transcript, line)
                 try:
                     message = json.loads(line)
                 except (ValueError, UnicodeError):
