@@ -374,33 +374,82 @@ def test_cli_first_upstream_error_scrubs_every_echoed_form_before_it_is_returned
     assert key in preserved and standard in preserved
 
 
-def _state_bytes(root: Path) -> tuple[list[Path], bytes]:
-    files = [path for path in root.rglob("*") if path.is_file()]
-    chunks = []
-    for path in files:
-        data = path.read_bytes()
-        if data.startswith(b"\x28\xb5\x2f\xfd") or path.name.endswith(".zstd"):
-            zstd = shutil.which("zstd")
-            if zstd is None:
-                raise AssertionError(
-                    "runner state is zstd-compressed and zstd is not on PATH"
-                )
-            data = subprocess.run(
-                [zstd, "-dc"], input=data, capture_output=True, timeout=10, check=True
-            ).stdout
-        chunks.append(data)
-    return files, b"\n".join(chunks)
+def _secret_forms(key: str) -> list[str]:
+    """The forms the DSH scrubber registers, including encodings an error can echo."""
+    if not key:
+        return []
+    raw = key.encode()
+    standard = base64.b64encode(raw).decode("ascii")
+    url = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    forms = {key, standard, standard.rstrip("="), url, json.dumps(key)[1:-1]}
+    forms.add(url + ("=" * ((4 - len(url) % 4) % 4)))
+    uri = quote(key, safe="-_.!~*'()")
+    forms.add(uri)
+    forms.add("".join(f"%{ord(char):02X}" if char in "!'()*" else char for char in uri))
+    echoed = set()
+    for form in forms:
+        if not form or (form != key and len(form) < 8):
+            continue
+        echoed.add(form)
+        for wrapped in (f"Bearer {form}", f"bearer {form}", f"Authorization: Bearer {form}",
+                        f"x-api-key: {form}", f"x-api-key:{form}"):
+            if len(wrapped) >= 8:
+                echoed.add(wrapped)
+    return sorted(echoed, key=len, reverse=True)
+
+
+def _echoed_upstream(key: str) -> str:
+    """A local 401 body that repeats the key in each encoding the scrubber handles."""
+    raw = key.encode()
+    standard = base64.b64encode(raw).decode("ascii")
+    url = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    parts = [key, standard, standard.rstrip("="), url, url + ("=" * ((4 - len(url) % 4) % 4)),
+             quote(key, safe="-_.!~*'()"), json.dumps(key)[1:-1]]
+    unique = []
+    for part in parts:
+        if part and part not in unique:
+            unique.append(part)
+    return "rejected " + " ".join(unique)
+
+
+def _read_session_log(path: Path) -> str:
+    """The JSONL text a session-recorder file stores, including a zstd generation."""
+    data = path.read_bytes()
+    if path.name.endswith(".zstd") or data.startswith(b"\x28\xb5\x2f\xfd"):
+        done = subprocess.run(
+            ["node", "-e",
+             "const {zstdDecompressSync}=require('node:zlib');"
+             "process.stdout.write(zstdDecompressSync(require('node:fs').readFileSync(0)))"],
+            input=data, capture_output=True, timeout=20, check=False,
+        )
+        if done.returncode != 0:
+            raise AssertionError("session recorder JSONL could not be decoded")
+        data = done.stdout
+    return data.decode("utf-8")
+
+
+def _assert_no_key_forms(text: str, forms: list[str], where: str) -> None:
+    for form in forms:
+        if form in text:
+            raise AssertionError(f"{where} stored a raw key form")
 
 
 @pytest.mark.installed
 def test_first_upstream_error_is_scrubbed_before_it_is_stored(tmp_path):
-    """A 401 on the first attempt echoes the key; runner state and host events must not."""
+    """A local 401 is scrubbed in the installed session log and in the host update, separately.
+
+    (a) Every JSONL file the session recorder writes under the state root contains the redaction
+    marker and none of the key's raw or encoded forms. (b) The settled ``session/update`` does too.
+    The marker in only one of those places is not enough.
+    """
     from dsh_installed_stand_in import MessagesServer, Reply
     from dsh_runner_support import guard_env, raw_runner, require_dsh
+    from looper.agents.runtimes.runner import dsh_command
     from test_dsh_runner_turns import Client, params_for, run
 
-    key = "DUMMY-DSH-KEY-" + secrets.token_hex(8)
-    echoed = f"rejected {key}"
+    key = "DUMMY-DSH-KEY-" + secrets.token_hex(8) + "a+b/c="
+    forms = _secret_forms(key)
+    echoed = _echoed_upstream(key)
 
     async def exercise():
         _, installed = require_dsh()
@@ -414,19 +463,31 @@ def test_first_upstream_error_is_scrubbed_before_it_is_stored(tmp_path):
                 sid = (await client.call("session/new", params))["session_id"]
                 await client.prompt(sid)
                 await client.settled(sid)
-                wire = json.dumps(client.frames)
-                if echoed in wire or key in wire:
-                    raise AssertionError(
-                        "provider key was in an event sent to the host"
-                    )
-        roots = list(tmp_path.glob("dsh-runner-*"))
-        assert roots, "the runner left no state directory"
-        files, blob = _state_bytes(roots[0])
-        assert files, "the runner state directory was empty"
-        if echoed.encode() in blob or key.encode() in blob:
-            raise AssertionError("provider key was stored under the runner state root")
-        if b"[redacted]" not in blob and b"[redacted]" not in wire.encode():
-            raise AssertionError("the upstream error was not stored in scrubbed form")
+                # Flush runs before the settled frame, so the recorder's files are durable here.
+                roots = sorted(path for path in tmp_path.glob("dsh-runner-*") if path.is_dir())
+                if len(roots) != 1:
+                    raise AssertionError("the runner left no single state directory")
+                state = dsh_command.state_root(roots[0])
+                logs = sorted(path for path in state.rglob("*")
+                              if path.is_file() and path.name.startswith("session") and ".jsonl" in path.name)
+                if not logs:
+                    raise AssertionError("the session recorder wrote no JSONL file under the state root")
+                for path in logs:
+                    text = _read_session_log(path)
+                    if "[redacted]" not in text:
+                        raise AssertionError("session recorder JSONL is missing the redaction marker")
+                    _assert_no_key_forms(text, forms, "session recorder JSONL")
+                updates = [frame for frame in client.frames if frame.get("method") == "session/update"]
+                settled_frames = [frame for frame in updates if frame.get("params", {}).get("kind") == "settled"]
+                if len(settled_frames) != 1:
+                    raise AssertionError("host session/update settlement was not one settled frame")
+                if settled_frames[0]["params"].get("error", {}).get("kind") != "PROVIDER_AUTH":
+                    raise AssertionError("host session/update was not the upstream authentication failure")
+                host = json.dumps(settled_frames[0], ensure_ascii=False)
+                if "[redacted]" not in host:
+                    raise AssertionError("host session/update is missing the redaction marker")
+                for frame in updates:
+                    _assert_no_key_forms(json.dumps(frame, ensure_ascii=False), forms, "host session/update")
 
     run(exercise())
 
