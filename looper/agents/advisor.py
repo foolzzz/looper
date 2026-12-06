@@ -158,10 +158,14 @@ async def open_consult(brief: Brief, *, budget_usd: float) -> int:
     from .advisor_profile import snapshot_profiles_for_consult
 
     advisor_profile_id, judge_profile_id = await snapshot_profiles_for_consult(brief.task_id)
+    extra: dict[str, Any] = {}
+    if advisor_profile_id is not None:
+        extra["profile_id"] = advisor_profile_id
+    if judge_profile_id is not None:
+        extra["judge_profile_id"] = judge_profile_id
     row = await agent_spawns.create(kind=SpawnKind.ADVISOR.value, task_id=brief.task_id, step_id=brief.step_id,
                                     parent_record_id=brief.parent_record_id, brief=brief.row(), inputs={},
-                                    budget_usd=budget_usd, profile_id=advisor_profile_id,
-                                    judge_profile_id=judge_profile_id)
+                                    budget_usd=budget_usd, **extra)
     return int(row["id"])
 
 
