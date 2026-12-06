@@ -8,6 +8,7 @@ import re
 import signal
 import socket
 import sys
+import traceback
 
 STATE = Path("/var/lib/looper/acceptance")
 PLAN = {"steps": [{"id": "notify", "instruction": "Send the confirmation", "review": False,
@@ -37,7 +38,7 @@ def worker(step):
     sys.stdin.readline()
     task = (STATE / "task-id").read_text().strip()
     key = hashlib.sha256(f"{task}:{step}:confirmation".encode()).hexdigest()[:48]
-    submission = {"task_id": task, "step_id": step, "key": key}
+    submission = {"task_id": task, "step_key": step, "key": key}
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(25)
         connection.connect(str(STATE / "bridge.sock"))
@@ -80,4 +81,9 @@ def main(args):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    try:
+        main(sys.argv[1:])
+    except Exception:
+        with (STATE / "agent-errors.log").open("a") as log:
+            traceback.print_exc(file=log)
+        raise
