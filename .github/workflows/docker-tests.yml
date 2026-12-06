@@ -1,6 +1,6 @@
 name: Docker Image Tests
 
-# Build-only verification of the root Dockerfile and wheel export pipeline.
+# Verify the wheel, runtime image, and Compose lifecycle.
 # No registry login, no image push, and no packages write permission: this
 # workflow only builds locally on ubuntu-latest (amd64) and inspects the result.
 on:
@@ -8,7 +8,11 @@ on:
     paths:
       - "Dockerfile"
       - ".dockerignore"
+      - "compose.yaml"
+      - ".env.example"
       - "docker/**"
+      - "docs/deploy/docker*.md"
+      - "tests/test_docker_compose.py"
       - ".github/workflows/docker-tests.yml"
       - "scripts/ci/check_docker_image.py"
       - "pyproject.toml"
@@ -31,6 +35,79 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  compose:
+    name: Compose first install and upgrade (amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - name: Prepare the previous official wheel
+        id: previous
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin=docker/acceptance/previous-wheel.json
+          version="$(jq -er .version "$pin")"
+          url="$(jq -er .url "$pin")"
+          sha="$(jq -er .sha256 "$pin")"
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+          filename="looper-$version-py3-none-any.whl"
+          test "$url" = "https://github.com/foolzzz/looper/releases/download/v$version/$filename"
+          folder="$RUNNER_TEMP/previous-wheel"
+          mkdir "$folder"
+          curl --fail --silent --show-error --location --max-time 120 "$url" -o "$folder/$filename"
+          printf '%s  %s\n' "$sha" "$filename" > "$folder/$filename.sha256"
+          (cd "$folder" && sha256sum --check "$filename.sha256")
+          printf 'Verified previous release: v%s (%s)\n' "$version" "$sha" >> "$GITHUB_STEP_SUMMARY"
+          printf 'folder=%s\nversion=%s\ncutoff=%s\n' "$folder" "$version" "$(git log -1 --format=%cI)" \
+            >> "$GITHUB_OUTPUT"
+
+      - name: Build the candidate runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          build-args: DEPS_EXCLUDE_NEWER=${{ steps.previous.outputs.cutoff }}
+          load: true
+          tags: looper:compose-candidate
+          cache-from: type=gha,scope=docker-runtime-amd64
+
+      - name: Build the previous runtime from the verified public wheel
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          build-contexts: wheel=${{ steps.previous.outputs.folder }}
+          build-args: |
+            DEPS_EXCLUDE_NEWER=${{ steps.previous.outputs.cutoff }}
+            LOOPER_VERSION=${{ steps.previous.outputs.version }}
+          load: true
+          tags: looper:compose-previous
+          cache-from: type=gha,scope=docker-runtime-amd64
+
+      - name: Verify the installed baseline version
+        shell: bash
+        env:
+          PREVIOUS_VERSION: ${{ steps.previous.outputs.version }}
+          PREVIOUS_FOLDER: ${{ steps.previous.outputs.folder }}
+        run: |
+          test "$(docker run --rm looper:compose-previous --version)" = "looper $PREVIOUS_VERSION"
+          cmp <(docker run --rm --entrypoint cat looper:compose-previous /usr/share/looper/wheel.sha256) \
+              "$PREVIOUS_FOLDER/looper-$PREVIOUS_VERSION-py3-none-any.whl.sha256"
+
+      - name: Check first install, authentication and restart
+        run: python3 docker/acceptance/smoke.py --candidate-image looper:compose-candidate
+
+      - name: Verify SIGTERM and forced-stop upgrades across both images
+        env:
+          ACCEPTANCE_PROVE_LADDER: "1"
+        run: |
+          docker/acceptance/upgrade.sh \
+            --previous-image looper:compose-previous --candidate-image looper:compose-candidate
+
   docker-build-and-verify:
     name: Build and verify amd64 base image
     runs-on: ubuntu-latest
