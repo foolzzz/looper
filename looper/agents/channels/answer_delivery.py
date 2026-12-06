@@ -1,4 +1,4 @@
-"""Track answer bodies independently of status messages and card follow-ups."""
+"""Track answer bodies and card fallback independently of status messages."""
 from __future__ import annotations
 
 import asyncio
@@ -10,6 +10,7 @@ from dataclasses import replace
 
 from ...db import channel_outbox
 from ..bus import MessageBus
+from ..card_actions import Card
 from ..log_redaction import redact
 from ..message import MessageEnvelope
 from . import outbound
@@ -58,7 +59,7 @@ class DirectAnswer:
         self.channel_id = envelope.target.agent_id
         self.preview = first_line(text)
         self.key = outbound.derived_key(self.channel_id, f"direct-failure:{envelope.message_id}", 0)
-        self.state = {**envelope.metadata.get("answer_delivery", {}), "outbox": False}
+        self.state = {"outbox": False, **envelope.metadata.get("answer_delivery", {})}
         self.deadline = asyncio.get_running_loop().time() + outbound.DELIVERY_DEADLINE
 
     async def save(self, **changes) -> None:
@@ -126,15 +127,74 @@ class DirectAnswer:
         return receipt
 
     async def fail(self, error_class: ErrorClass, error: str) -> DeliveryReceipt:
-        pending = error_class in _RETRYABLE
-        logger.warning("%s answer delivery failed (%s): %s", self.channel_id, error_class, error)
-        await self.save(in_flight=False, terminal=None if pending else error_class, error=error, alert=True)
-        try:
-            await channel_outbox.record_answer_failure(self.channel_id, self.key, self.chat, self.preview,
-                                                       error_class, error)
-        except Exception:
-            logger.exception("could not persist an answer delivery failure")
-            pending = True
-        return DeliveryReceipt(self.channel, False, error=error, pending=pending,
+        if not self.state.get("alert_recorded"):
+            logger.warning("%s answer delivery failed (%s): %s", self.channel_id, error_class, error)
+            await self.save(in_flight=False, terminal=error_class, error=error, alert=True)
+            try:
+                await channel_outbox.record_answer_failure(self.channel_id, self.key, self.chat, self.preview,
+                                                           error_class, error)
+            except Exception:
+                logger.exception("could not persist an answer delivery failure")
+                return DeliveryReceipt(self.channel, False, error=error, pending=True)
+            await self.save(alert_recorded=True)
+        return DeliveryReceipt(self.channel, False, error=error,
                                outcome=PostOutcome.UNKNOWN if error_class == ErrorClass.UNKNOWN
                                else PostOutcome.REJECTED)
+
+
+async def outbox_answer(bus: MessageBus, envelope: MessageEnvelope, channel: str,
+                        send: Callable[[], Awaitable[DeliveryReceipt]]) -> DeliveryReceipt:
+    """Keep the terminal receipt after the outbox row ages out."""
+    state = envelope.metadata.get("answer_delivery", {})
+    if (failure := state.get("outbox_failure")) is not None:
+        return DeliveryReceipt(channel, False, error=failure["error"], outcome=PostOutcome(failure["outcome"]))
+    receipt = await send()
+    if not receipt.success and not receipt.pending:
+        await bus.checkpoint_answer(envelope, {**state, "outbox_failure": {
+            "error": redact(receipt.error) if receipt.error else None, "outcome": receipt.result,
+        }})
+    return receipt
+
+
+async def deliver_cards(
+    bus: MessageBus, envelope: MessageEnvelope, channel: str, chat: str, cards: list[Card],
+    send_card: Callable[[Card, int, bool], Awaitable[DeliveryReceipt]],
+    send_text: Callable[[str, int], Awaitable[DeliveryReceipt]],
+    *, body: DeliveryReceipt | None, enabled: bool, durable_cards: bool = False,
+) -> DeliveryReceipt:
+    """Preserve the sent body, completed cards and the decision to use a card's text on replay."""
+    state = envelope.metadata.get("answer_delivery", {})
+    if "card_index" not in state:
+        state = {"card_index": 0, "outbox": state.get("outbox", enabled),
+                 "body_external_id": body.external_id if body is not None else None}
+        await bus.checkpoint_answer(envelope, state)
+    use_outbox = state["outbox"]
+    receipt = DeliveryReceipt(channel, True, external_id=state.get("card_external_id"))
+    for index in range(state["card_index"], len(cards)):
+        card = cards[index]
+        if state.get("card_fallback"):
+            receipt = await send_text(card.text, index)
+        elif state.get("card_in_flight") or state.get("terminal"):
+            failure = DirectAnswer(bus, envelope, channel, chat, card.text)
+            return await failure.fail(ErrorClass.UNKNOWN, state.get("error") or "interrupted while sending a card")
+        else:
+            if not (durable_cards and use_outbox):
+                await bus.checkpoint_answer(envelope, {**state, "card_in_flight": True})
+            receipt = await send_card(card, index, use_outbox)
+            if receipt.pending:
+                return receipt
+            if receipt.result == PostOutcome.REJECTED:
+                state = {**state, "card_fallback": True}
+                await bus.checkpoint_answer(envelope, state)
+                receipt = await send_text(card.text, index)
+            elif not receipt.success:
+                failure = DirectAnswer(bus, envelope, channel, chat, card.text)
+                return await failure.fail(ErrorClass.UNKNOWN, redact(receipt.error or "card delivery failed"))
+        if not receipt.success or receipt.pending:
+            return receipt
+        state = {"card_index": index + 1, "outbox": use_outbox, "card_external_id": receipt.external_id,
+                 "body_external_id": state["body_external_id"]}
+        await bus.checkpoint_answer(envelope, state)
+    if body is not None:
+        return replace(body, external_id=state["body_external_id"])
+    return receipt

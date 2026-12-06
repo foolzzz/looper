@@ -12438,7 +12438,7 @@ implementation supplies it and is retested.
   turns with attachments show the final answer without streaming text deltas,
   so a path split across chunks cannot escape redaction. With `channels.outbound.enabled` off (the default),
   Lark and Telegram send answers directly. A definite pre-send failure or rate limit retries within the outbox
-  limits. An exhausted retryable answer stays in its original journal position for restart. The journal records
+  limits. An exhausted retryable answer stays unsettled with a terminal checkpoint. The journal records
   completed Telegram chunks so replay resumes from the next chunk. An unkeyed send whose outcome is unknown
   is surfaced as uncertain. Failed answers close any open status line with a send failure and record a
   terminal row for Needs you. Successful direct sends create no outbox rows. Settings → Chat reads and updates
@@ -12467,8 +12467,8 @@ implementation supplies it and is retested.
   retries; a database failure releases the app's shared slot and defers the unsent row without spending a retry
   or tripping the platform breaker. A successful send retries its state write independently without another
   platform call; claim tokens make a lost claim acknowledgement safe to retry. Restart recovery reuses the same
-  key within the window. Journaled answer bodies wait for a final receipt before closing the status line and
-  settling. Other callers wait at most 30 seconds for a receipt. Queued work continues after the switch is
+  key within the window. Journaled answer bodies, including text sent after a rejected card, wait for a final receipt before closing
+  the status line. Only success settles the answer. A terminal failure checkpoint keeps replay from sending again. Other callers wait at most 30 seconds for a receipt. Queued work continues after the switch is
   turned off. Failed and uncertain answer rows appear in Needs you, where the operator can acknowledge them.
   Startup also recovers unfinished
   rows with the switch off in a background task with a 30-second probe/recovery deadline; unavailability adds no warning
