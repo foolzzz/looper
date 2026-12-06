@@ -188,6 +188,34 @@ def _sandbox_applies() -> bool:
     return done.returncode == 0 and done.stdout.strip() == b"ok"
 
 
+def test_the_profile_lets_setuid_ps_leave_the_sandbox(tmp_path):
+    """Every Seatbelt profile allows /bin/ps to exec outside the sandbox. Bubblewrap does not hide it."""
+    request = _request(tmp_path)
+    rule = '(allow process-exec (literal "/bin/ps") (with no-sandbox))'
+    assert pc.SETUID_PS_EXEC == rule
+    assert rule in pc.seatbelt_profile(request)
+    reviewer = pc.seatbelt_profile(_request(tmp_path / "reviewer", role="reviewer", auth="claude-subscription"))
+    assert rule in reviewer
+    bwrap = pc.render_bwrap(pc._rules(request))
+    assert bwrap[:3] == ("--dev-bind", "/", "/")
+    assert "/bin/ps" not in bwrap
+
+
+def test_a_confined_launch_can_run_ps(tmp_path):
+    """Run the process-identity command inside a confined launch. Skip off macOS."""
+    if sys.platform != "darwin":
+        pytest.skip("setuid /bin/ps outside Seatbelt applies on macOS only")
+    if not _sandbox_applies():
+        pytest.skip("sandbox-exec cannot apply a profile in this process")
+    request = _request(tmp_path)
+    plan = pc.plan_for(request)
+    assert plan.applied and pc.SETUID_PS_EXEC in plan.profile
+    wrapped = pc.wrap(["ps", "-o", "stat=,lstart=", "-p", str(os.getpid())], plan)
+    done = subprocess.run(wrapped, capture_output=True, timeout=20, check=False, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip()
+
+
 def test_live_seatbelt_can_read_the_prompt_and_not_the_runtime_root(tmp_path):
     """Profile assertions above do not need this. Skip the launch when the kernel refuses sandbox_apply."""
     if not _sandbox_applies():
