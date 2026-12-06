@@ -922,6 +922,65 @@ def test_cancel_retries_failed_release_without_restarting(monkeypatch, protocol)
     run_db(check, monkeypatch, timeout=8)
 
 
+@pytest.mark.parametrize("protocol", ["lark", "telegram"])
+def test_cancel_retries_timed_out_release_without_restarting(monkeypatch, caplog, protocol):
+    from looper.agents.channels import outbound
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        stamp, resume_stamp = _pause_after(monkeypatch, db, "mark_attempted")
+        original = db.release_before_transport
+        transport = _Transport()
+        box = _box(transport, protocol)
+        release_states = []
+        calls = 0
+
+        async def slow_first_release(row_id, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await asyncio.Event().wait()
+            # Read the released row before the scanner can see the commit.
+            async with pool.acquire() as connection, connection.transaction():
+                await original(row_id, *args, pool=connection, **kwargs)
+                row = await db.get(row_id, pool=connection)
+                release_states.append((row["state"], list(transport.calls)))
+
+        monkeypatch.setattr(outbound, "STATE_WRITE_TIMEOUT", 0.1)
+        monkeypatch.setattr(db, "release_before_transport", slow_first_release)
+        async with asyncio.TaskGroup() as submissions:
+            claimed = submissions.create_task(_submit(box, "claimed"))
+            try:
+                await _until_entered(claimed, stamp)
+                row_id = await _row_id(pool, "claimed")
+                assert (await db.get(row_id))["state"] == "sending"
+                scanner = box._task
+                next_send = submissions.create_task(_submit(box, "next"))
+                worker = next(iter(box._workers))
+                worker.cancel()
+                _, pending = await asyncio.wait({claimed, next_send}, timeout=3)
+                assert not pending, f"claim remained {(await db.get(row_id))['state']}"
+                assert worker.cancelled()
+                assert claimed.result().success and next_send.result().success
+                assert box._task is scanner
+                assert calls == 2
+                assert release_states == [("pending", [])]
+                assert _payload(transport.calls) == [
+                    ("chat", "claimed", "claimed"), ("chat", "next", "next")]
+                retries = [
+                    record for record in caplog.records
+                    if record.name == outbound.__name__ and record.levelname == "WARNING"
+                    and "retrying without resending" in record.getMessage()
+                ]
+                assert len(retries) == 1
+                assert retries[0].exc_info[0] is TimeoutError
+            finally:
+                resume_stamp.set()
+                await box.stop()
+
+    run_db(check, monkeypatch, timeout=8)
+
+
 @pytest.mark.parametrize("worker_entered", [False, True])
 def test_cancel_release_stops_on_programming_error(monkeypatch, caplog, worker_entered):
     from looper.agents.channels import outbound
