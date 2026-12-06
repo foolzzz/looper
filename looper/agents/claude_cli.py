@@ -2658,8 +2658,8 @@ class ClaudeRunRecorder:
 
         # A run that failed, or whose own report says its step failed, gets a failure class; one Looper stopped
         # does not.
-        basis = (self._failure_basis or (self._result, outcome, None)) \
-            if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
+        settlement = self._failure_basis or (self._result, outcome, None)
+        basis = settlement if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
         if not self._keep_output:
             output_text = None
         from .llmrec.control import release
@@ -2673,6 +2673,8 @@ class ClaudeRunRecorder:
 
                 cost = replace(cost, source=CostSource.PROVIDER_PRICE)
             usage = cost.usage
+            has_call_evidence = (self._request_observed or settlement[0] is not None or self._result is not None
+                                 or usage.cost_usd is not None or any(usage.to_dict().values()))
             if self._spend is not None and self._spend.unknown_models:
                 from .runtimes import CostSource
 
@@ -2706,7 +2708,7 @@ class ClaudeRunRecorder:
                 "context_tokens": self._context_tokens,
                 "compactions": self._compactions,
                 "duration_ms": int((_clock() - self._started) * 1000),
-                "model": self._model or launch_model,
+                "model": self._model or self._model_reported or (launch_model if has_call_evidence else None),
                 "error": error,
                 "outcome": outcome,
                 **({"metadata": metadata} if metadata else {}),

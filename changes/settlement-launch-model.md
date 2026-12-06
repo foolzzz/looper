@@ -1,3 +1,3 @@
 ### Fixed
 
-- Codex and Coco runs now use their launch model in settlement records and by-model cost views when the runtime omits the model from its init event.
+- Settlement records and by-model cost views use a model reported later in the run when the init event omits it. If the runtime reports no model, runs with evidence of a model call or spend use the launch model. Runs that fail before calling a model still rebuild in the cost guard ledger as known zero spend.
