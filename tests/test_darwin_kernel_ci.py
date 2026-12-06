@@ -74,10 +74,26 @@ def test_darwin_kernel_workflow_wiring() -> None:
     assert any("pip install uv" in str(s.get("run", "")) for s in steps)
 
     marker_step = next(s for s in steps if "check-markers" in str(s.get("run", "")))
+    mark_started_step = next(s for s in steps if s.get("id") == "mark-tests-started")
+    upload_started_step = next(
+        s for s in steps
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        and str(s.get("with", {}).get("name", "")).startswith("darwin-kernel-tests-started-")
+    )
     run_step = next(s for s in steps if "pytest" in str(s.get("run", "")) and "darwin_kernel" in str(s.get("run", "")))
     junit_step = next(s for s in steps if "check-junit" in str(s.get("run", "")))
 
-    assert steps.index(marker_step) < steps.index(run_step) < steps.index(junit_step)
+    assert (
+        steps.index(marker_step)
+        < steps.index(mark_started_step)
+        < steps.index(upload_started_step)
+        < steps.index(run_step)
+        < steps.index(junit_step)
+    )
+    assert job["outputs"]["tests_started"] == "${{ steps.mark-tests-started.outputs.started }}"
+    assert upload_started_step["with"]["name"] == "darwin-kernel-tests-started-attempt-${{ github.run_attempt }}"
+    assert upload_started_step["with"]["path"] == "darwin-kernel-tests-started.txt"
+    assert int(upload_started_step["with"]["retention-days"]) <= 7
     assert "-m darwin_kernel" in run_step["run"]
     assert "-rs" in run_step["run"]
     assert "--junitxml=darwin-kernel-junit.xml" in run_step["run"]
@@ -86,34 +102,84 @@ def test_darwin_kernel_workflow_wiring() -> None:
     assert '"$MIN_DARWIN_KERNEL_TESTS"' in junit_step["run"]
     assert int(job["env"]["MIN_DARWIN_KERNEL_TESTS"]) > 0
 
-    # Wired into the required aggregate check so a macOS kernel failure fails CI.
+    # Wired into the required aggregate check so a macOS kernel failure or post-start cancel fails CI,
+    # while a pre-test cancel warns without failing.
     summary = jobs["agent-system-result"]
     assert "darwin-kernel" in summary["needs"]
-    summary_step = summary["steps"][0]
+    download_step = next(
+        s for s in summary["steps"]
+        if str(s.get("uses", "")).startswith("actions/download-artifact@")
+    )
+    summary_step = next(
+        s for s in summary["steps"]
+        if s.get("name") == "Require shards and any enabled checks to succeed"
+    )
+    assert summary["steps"].index(download_step) < summary["steps"].index(summary_step)
+    assert download_step["if"] == "needs.darwin-kernel.result == 'cancelled'"
+    assert download_step["continue-on-error"] is True
+    assert download_step["with"]["name"] == "darwin-kernel-tests-started-attempt-${{ github.run_attempt }}"
+    assert download_step["with"]["path"] == "darwin-kernel-started"
     assert summary_step["env"]["DARWIN_KERNEL_RESULT"] == "${{ needs.darwin-kernel.result }}"
+    assert summary_step["env"]["DARWIN_KERNEL_TESTS_STARTED"] == "${{ needs.darwin-kernel.outputs.tests_started }}"
     assert '"$DARWIN_KERNEL_RESULT"' in summary_step["run"]
 
 
-@pytest.mark.parametrize("darwin_result,expected_ok", [
-    ("success", True),
-    ("skipped", True),
-    ("failure", False),
-    ("cancelled", False),
-])
-def test_aggregate_check_enforces_darwin_kernel_result(darwin_result: str, expected_ok: bool) -> None:
+_PRETEST_CANCEL_LINE = "darwin-kernel: cancelled before tests ran — not a pass; rerun the job"
+
+
+@pytest.mark.parametrize(
+    "darwin_result,tests_started_output,has_started_artifact,expected_ok,expect_warning",
+    [
+        ("success", "true", False, True, False),
+        ("skipped", "", False, True, False),
+        ("failure", "true", True, False, False),
+        ("failure", "", False, False, False),
+        ("cancelled", "", False, True, True),
+        ("cancelled", "true", False, False, False),
+        ("cancelled", "", True, False, False),
+        ("cancelled", "true", True, False, False),
+    ],
+)
+def test_aggregate_check_enforces_darwin_kernel_result(
+    tmp_path: Path,
+    darwin_result: str,
+    tests_started_output: str,
+    has_started_artifact: bool,
+    expected_ok: bool,
+    expect_warning: bool,
+) -> None:
     summary = _workflow()["jobs"]["agent-system-result"]
-    step = summary["steps"][0]
+    step = next(
+        s for s in summary["steps"]
+        if s.get("name") == "Require shards and any enabled checks to succeed"
+    )
+    if has_started_artifact:
+        marker_dir = tmp_path / "darwin-kernel-started"
+        marker_dir.mkdir()
+        (marker_dir / "darwin-kernel-tests-started.txt").write_text("started\n", encoding="utf-8")
     env = os.environ.copy()
-    for name, expr in step["env"].items():
-        env[name] = darwin_result if name == "DARWIN_KERNEL_RESULT" else "success"
+    for name in step["env"]:
+        if name == "DARWIN_KERNEL_RESULT":
+            env[name] = darwin_result
+        elif name == "DARWIN_KERNEL_TESTS_STARTED":
+            env[name] = tests_started_output
+        else:
+            env[name] = "success"
     result = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
         timeout=10,
     )
     assert (result.returncode == 0) is expected_ok, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    if expect_warning:
+        assert _PRETEST_CANCEL_LINE in lines, result.stdout
+        assert f"::warning::{_PRETEST_CANCEL_LINE}" in lines, result.stdout
+    else:
+        assert f"::warning::{_PRETEST_CANCEL_LINE}" not in lines, result.stdout
 
 
 # --- Synthetic marker-audit unit tests (every guard pattern) ----------------------------------

@@ -632,6 +632,8 @@ jobs:
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: macos-latest
     timeout-minutes: 15
+    outputs:
+      tests_started: ${{ steps.mark-tests-started.outputs.started }}
     env:
       MIN_DARWIN_KERNEL_TESTS: "105"
     steps:
@@ -652,6 +654,20 @@ jobs:
         run: python -m pip install uv
       - name: Check that every darwin/sandbox-exec test is marked
         run: uv run --extra test python scripts/ci/darwin_kernel_ci.py check-markers --min-tests "$MIN_DARWIN_KERNEL_TESTS"
+      # Produce both a job output and a tiny pre-test artifact right before pytest starts so agent-system-result
+      # can distinguish a pre-test/queued cancellation from a cancellation or timeout-minutes stop after tests began.
+      - name: Mark tests started
+        id: mark-tests-started
+        run: |
+          echo "started=true" >> "$GITHUB_OUTPUT"
+          printf '%s\n' started > darwin-kernel-tests-started.txt
+      - name: Upload tests-started marker
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-kernel-tests-started-attempt-${{ github.run_attempt }}
+          path: darwin-kernel-tests-started.txt
+          retention-days: 1
+          overwrite: true
       - name: Run the macOS kernel tests
         run: uv run --extra test python -m pytest -q -n auto --dist worksteal -rs -m darwin_kernel --junitxml=darwin-kernel-junit.xml -o junit_family=xunit1 -o junit_duration_report=total
       - name: Enforce zero skips and minimum test count
@@ -668,6 +684,14 @@ jobs:
     runs-on: ${{ (needs.route.outputs.summary_runner == 'phy-looper' && needs.agent-system.result == 'success') && 'phy-looper' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
+      - name: Check for macOS kernel tests-started marker
+        id: darwin-started-artifact
+        if: needs.darwin-kernel.result == 'cancelled'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: darwin-kernel-tests-started-attempt-${{ github.run_attempt }}
+          path: darwin-kernel-started
       - name: Require shards and any enabled checks to succeed
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
@@ -679,6 +703,7 @@ jobs:
           PARTITION_RESULT: ${{ needs.shard-partition.result }}
           REAL_COLLECTION_RESULT: ${{ needs.real-collection-shards.result }}
           DARWIN_KERNEL_RESULT: ${{ needs.darwin-kernel.result }}
+          DARWIN_KERNEL_TESTS_STARTED: ${{ needs.darwin-kernel.outputs.tests_started }}
           CHANGELOG_RESULT: ${{ needs.changelog-fragment.result }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
@@ -686,12 +711,29 @@ jobs:
           test "$SHARDS_RESULT" = success
           test "$CHANGELOG_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
-          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT" "$REAL_COLLECTION_RESULT" "$DARWIN_KERNEL_RESULT"; do
+          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT" "$REAL_COLLECTION_RESULT"; do
             case "$result" in
               success|skipped) ;;
               *) echo "Enabled check did not succeed: $result"; exit 1 ;;
             esac
           done
+          # darwin-kernel runs on hosted macOS and can be cancelled while still queued after Linux shards pass.
+          # Fail on real test failures and on cancellation/timeout after tests started; only warn if cancelled before tests ran.
+          case "$DARWIN_KERNEL_RESULT" in
+            success|skipped) ;;
+            cancelled)
+              if [ "${DARWIN_KERNEL_TESTS_STARTED:-}" = true ] || [ -f darwin-kernel-started/darwin-kernel-tests-started.txt ]; then
+                echo "darwin-kernel: cancelled or timed out after tests started"
+                exit 1
+              fi
+              echo "darwin-kernel: cancelled before tests ran — not a pass; rerun the job"
+              echo "::warning::darwin-kernel: cancelled before tests ran — not a pass; rerun the job"
+              ;;
+            *)
+              echo "Enabled check did not succeed: $DARWIN_KERNEL_RESULT"
+              exit 1
+              ;;
+          esac
 
   dashboard:
     name: Dashboard tests

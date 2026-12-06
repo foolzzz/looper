@@ -517,8 +517,12 @@ def test_partition_tests_run_in_their_own_hosted_job_and_not_on_a_shard() -> Non
     partition_run = next(step for step in own["steps"] if "tests/test_ci_shards.py" in str(step.get("run", "")))["run"]
     # The slow real-collection check is deselected here and runs in its own hosted job.
     assert '-m "not real_collection"' in partition_run
+    summary_step = next(
+        step for step in jobs["agent-system-result"]["steps"]
+        if step.get("name") == "Require shards and any enabled checks to succeed"
+    )
     assert "shard-partition" in jobs["agent-system-result"]["needs"]  # the required check still covers it
-    assert jobs["agent-system-result"]["steps"][0]["env"]["PARTITION_RESULT"] == "${{ needs.shard-partition.result }}"
+    assert summary_step["env"]["PARTITION_RESULT"] == "${{ needs.shard-partition.result }}"
     real = jobs["real-collection-shards"]
     assert real["runs-on"] == "ubuntu-24.04" and real["needs"] == "changes"  # hosted, parallel with the partition job
     assert real["if"] == "needs.changes.outputs.docs_only != 'true'"
@@ -526,8 +530,7 @@ def test_partition_tests_run_in_their_own_hosted_job_and_not_on_a_shard() -> Non
                     if step.get("name") == "Check collection-time shards against the post-collection assignment")["run"]
     assert "test_collection_time_assignment_matches_post_collection_on_real_tree" in real_run
     assert "real-collection-shards" in jobs["agent-system-result"]["needs"]
-    assert (jobs["agent-system-result"]["steps"][0]["env"]["REAL_COLLECTION_RESULT"]
-            == "${{ needs.real-collection-shards.result }}")
+    assert summary_step["env"]["REAL_COLLECTION_RESULT"] == "${{ needs.real-collection-shards.result }}"
 
 
 def test_shard_hang_names_itself_and_is_interrupted_before_the_job_limit() -> None:
@@ -708,22 +711,33 @@ def test_workflow_optional_job_conditions(event, ref, head, web, docs, canary, d
 ] + [
     {name: result} for name in ("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard", "wheel-smoke")
     for result in ("failure", "cancelled")
-] + [{name: "skipped"} for name in ("changes", "agent-system")])
-def test_required_check_uses_actual_needs_results(results) -> None:
+] + [{name: "skipped"} for name in ("changes", "agent-system")] + [
+    {"darwin-kernel": "failure"},
+    {"darwin-kernel": "cancelled"},
+])
+def test_required_check_uses_actual_needs_results(tmp_path: Path, results) -> None:
     job = _workflow()["jobs"]["agent-system-result"]
     assert job["if"] == "always()"  # Still execute after a failed or skipped dependency.
     all_results = {name: "success" for name in job["needs"]}
     all_results.update(results)
-    step, = job["steps"]
+    step, = [item for item in job["steps"] if "run" in item]
     env = os.environ.copy()
     for name, expression in step["env"].items():
+        if expression == "${{ needs.darwin-kernel.outputs.tests_started }}":
+            env[name] = ""
+            continue
         match = re.fullmatch(r"\$\{\{ needs\.([\w-]+)\.result \}\}", expression)
         assert match, expression
         env[name] = all_results[match[1]]
     result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
-                            env=env, capture_output=True, text=True, timeout=10)
-    expected = (all(all_results[name] == "success" for name in ("changes", "agent-system"))
-                and all(value in ("success", "skipped") for value in all_results.values()))
+                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+    expected = (
+        all(all_results[name] == "success" for name in ("changes", "agent-system"))
+        and all(
+            value in (("success", "skipped", "cancelled") if dep == "darwin-kernel" else ("success", "skipped"))
+            for dep, value in all_results.items()
+        )
+    )
     assert (result.returncode == 0) is expected, result.stdout + result.stderr
 
 
