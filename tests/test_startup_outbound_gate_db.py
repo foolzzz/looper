@@ -242,7 +242,7 @@ def test_manager_sweep_leaves_schedule_notice_pending_until_gate_opens(tmp_path,
             row = await pool.fetchrow("SELECT state, delivery FROM manager_events WHERE id=$1", event.row["id"])
             assert tuple(row) == ("fallback", "pending")
             assert sent == []
-            gate.open()
+            gate.release()
             async with asyncio.timeout(3 * time_scale()):
                 await posted.wait()
             assert sent == ["completion"]
@@ -281,7 +281,7 @@ def test_web_reply_and_task_event_wait_for_handlers(tmp_path):
                     assert replies.empty() and events.empty()
                     assert gate.status()["held_sends"] == 2
                 finally:
-                    gate.open()
+                    gate.release()
             assert replies.get_nowait()["payload"]["text"] == "answer"
             assert events.get_nowait()["payload"]["text"] == "event"
         finally:
@@ -313,7 +313,7 @@ def test_lark_callback_content_waits_for_handlers(tmp_path, monkeypatch):
                 assert not reply.done()
                 assert gate.status()["held_sends"] == 1
             finally:
-                gate.open()
+                gate.release()
         assert reply.result() == response
 
     asyncio.run(run())

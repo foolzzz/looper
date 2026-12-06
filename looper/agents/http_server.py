@@ -46,6 +46,7 @@ from .message import AgentAddress
 from .channels.web import WebChannelAdapter
 from .channels.chat_routing import log_refusal
 from .channels.registry import ChannelRegistry
+from .channels.startup_gate import outbound_startup_status
 from .scheduler import Scheduler
 from .supervisor import AgentSupervisor, cancel_tasks
 from .task_roles import record_role
@@ -1766,10 +1767,6 @@ class AgentHTTPServer:
             records[path.parent.name] = record
         return sum(kept_dirs.live(records).values()) if records else 0
 
-    def outbound_startup_status(self) -> dict[str, Any]:
-        gate = getattr(getattr(self, "_channels", None), "outbound_gate", None)
-        return {"outbound_startup_gate": gate.status()} if gate is not None else {}
-
     async def _status_result(self, headers: Mapping[str, str]) -> dict[str, Any]:
         agents = self._supervisor.agent_status()
         web_health = self._web_adapter.healthcheck()
@@ -1792,7 +1789,7 @@ class AgentHTTPServer:
             "channels": {"web": web_health},
             "checks": await self._checks_now(),
             "can_sign_out": await self._has_session(headers),
-            **self.outbound_startup_status(),
+            **outbound_startup_status(getattr(self, "_channels", None)),
         }
         channels: Callable[[], list[dict[str, Any]]] = getattr(getattr(self, "_channels", None), "list_channels", list)
         status["channels"].update({channel["channel_id"]: channel for channel in channels() if "catchup" in channel})

@@ -1683,7 +1683,7 @@ async def _run_agent_system_watched(
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop_signal_handler(
                 stop_event, exit_now=fence.exit, prepare_stop=lambda sig=sig: prepare_stop(sig)))
-        outbound_gate.open()
+        outbound_gate.release()
 
         async def check_recording_proxy() -> None:
             suspend_detector = _SuspendDetector()

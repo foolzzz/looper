@@ -8,6 +8,7 @@ from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 
 from .. import completion_service
 from ..channels.lark_inbox import CatchupDropReason
+from ..channels.startup_gate import outbound_startup_status
 from .drain import DRAIN
 
 ORDER = 1
@@ -103,7 +104,7 @@ async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "system.health":
         return {
             "completion": completion_service.health(),
-            **server.outbound_startup_status(),
+            **outbound_startup_status(getattr(server, "_channels", None)),
             "status": "ok", "version": __version__, "pid": os.getpid(),
             "started_at": server._started_at.isoformat(), "now": datetime.now(timezone.utc).isoformat(),
             "scheduler": server._scheduler.health() if server._scheduler else {

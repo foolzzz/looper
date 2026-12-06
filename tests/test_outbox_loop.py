@@ -99,7 +99,7 @@ def test_startup_gate_does_not_spend_the_outbox_receipt_timeout(monkeypatch):
                     assert not sending.done()
                 finally:
                     monkeypatch.setattr(outbound, "SEND_WAIT_SECONDS", 30)
-                    gate.open()
+                    gate.release()
             assert sending.result().external_ids == ("receipt",)
         finally:
             await box.stop()

@@ -23,7 +23,7 @@ class OutboundStartupGate:
     def is_open(self) -> bool:
         return self._open.is_set()
 
-    def open(self, *, fallback_caller: str | None = None) -> None:
+    def release(self, *, fallback_caller: str | None = None) -> None:
         if self.is_open:
             return
         self._waited = self._loop.time() - self._created
@@ -43,7 +43,7 @@ class OutboundStartupGate:
             async with asyncio.timeout(max(0.0, self._deadline - self._loop.time())):
                 await self._open.wait()
         except TimeoutError:
-            self.open(fallback_caller=caller)
+            self.release(fallback_caller=caller)
 
     async def wait_until_open(self) -> None:
         """Wait for the gate before a background worker looks for work."""
@@ -68,3 +68,8 @@ class OutboundStartupGate:
             "detail": f"Opened by fallback after {self._waited:.3f} s while waiting for {self._fallback_caller}",
             "fix": "Check startup for work waiting on a channel write before stop handler installation.",
         }]
+
+
+def outbound_startup_status(registry: Any) -> dict[str, Any]:
+    gate = getattr(registry, "outbound_gate", None)
+    return {"outbound_startup_gate": gate.status()} if gate is not None else {}
