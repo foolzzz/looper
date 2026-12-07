@@ -494,14 +494,20 @@ eval's server, which says what is missing. Every Claude Code
 run gets `--max-budget-usd` (default 0.25), and the run stops once its tasks
 have spent `--total-cap-usd` (default 0.80); a task that reaches the cap is
 cancelled and the rest are skipped. `--model` sets the model in the system
-settings layer of the run's database, so every agent uses it. Passing `--model haiku`
-explicitly still selects the `haiku` alias and looks up an alias-named baseline
-(`real-haiku.json` / `dialogs-real-haiku.json`, which is no longer committed
-after the rename); the default comparison uses the renamed pinned baselines
-(`baselines/real-claude-haiku-4-5-20251001.json` and
-`baselines/dialogs-real-claude-haiku-4-5-20251001.json`), so pass
-`--baseline <path>` to compare against an older alias-named baseline or to
-compare a `--model haiku` run against a renamed baseline. The pinned default is
+settings layer of the run's database, so every agent uses it. The default
+comparison looks up the committed baseline named after the compared model: the
+selected model for `run` (`--model` unless overridden by `--agent`,
+`--provider-preset` or `--register-agent`), and for `dialogs` the Manager's
+model (`--manager-model` or `--manager-agent` when given, otherwise `--model`
+unless overridden by `--agent` or `--register-agent`). With the default model
+and no model, agent or provider override for the compared role, that is the
+renamed pinned baseline (`baselines/real-claude-haiku-4-5-20251001.json` or
+`baselines/dialogs-real-claude-haiku-4-5-20251001.json`). When the compared
+model is the `haiku` alias (for example `--model haiku` with no model, agent or
+provider override for the compared role), the lookup is for `real-haiku.json`
+or `dialogs-real-haiku.json`, which are no longer committed after the rename;
+pass `--baseline <path>` to compare against an older alias-named baseline or to
+compare a `haiku` run against a renamed baseline. The pinned default is
 only a default: the eval does not check before starting whether the provider
 still serves that model. Measured at
 `c9ac42d5c` with `--reps 3 --jobs 4` (the committed baselines): all 35 tasks
