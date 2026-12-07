@@ -56,10 +56,20 @@ def task_access(task: Mapping[str, Any] | None, role: AgentType | None) -> Acces
 
 
 async def access_for(task_id: str | None, role: AgentType | None) -> Access | None:
-    """``task_access`` for the task ``task_id`` as stored now; None without a task."""
+    """``task_access`` for the task ``task_id`` as stored now; None without a task.
+
+    A process that has not opened the database has no row to read, so the launch keeps its own access. Any other
+    failure still propagates: a research task is not started as an ordinary one when its row cannot be read.
+    """
     if not task_id:
         return None
-    return task_access(await db_tasks.get_task(task_id), role)
+    from ..db.connection import PoolNotInitializedError
+
+    try:
+        task = await db_tasks.get_task(task_id)
+    except PoolNotInitializedError:
+        return None
+    return task_access(task, role)
 
 
 def result_path(runtime_root: str | os.PathLike[str], task_id: str) -> Path:

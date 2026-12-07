@@ -365,7 +365,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "host_admission.get", "host_admission.update", "host_admission.release",
         # Process confinement is stored only. These operations do not confine a launch and have no Manager tool.
         "process_confinement.get", "process_confinement.update",
-        "project_sandbox.get", "project_sandbox.update"}
+        "project_sandbox.get", "project_sandbox.update",
+        # Lead research is operator-only and off until it is switched on. It has no Manager tool.
+        "intents.research", "intents.research_settings_get", "intents.research_settings_put"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
