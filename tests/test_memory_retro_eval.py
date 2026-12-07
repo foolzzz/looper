@@ -437,9 +437,12 @@ def test_cli_runtime_root_refuses_live_looper_dir_and_accepts_throwaway(monkeypa
     from pathlib import Path
     from evals.processor import __main__ as runner
 
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
     out = tmp_path / "run.json"
     monkeypatch.setattr("sys.argv", ["processor", "--mode", "fake", "--cases", "memory_retro_environment",
-        "--runtime-root", str(Path.home() / ".looper"), "--out", str(out)])
+        "--runtime-root", str(fake_home / ".looper"), "--out", str(out)])
     with pytest.raises(SystemExit) as exc:
         runner.main()
     assert exc.value.code != 0

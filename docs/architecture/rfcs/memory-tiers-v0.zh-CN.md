@@ -73,7 +73,7 @@
 | D14 | 晋升：卡片或 dashboard 上「提议」一条经验进 vault，生成一条 #1476 的候选（`kind = 'lesson'`，`supersedes` 指向经验）；候选写入后，经验变成 `superseded`，不再注入 | P3；每条信息只有一个家。维护者确认（Q10） |
 | D15 | 项目打开本层（`memory_lessons = 'on'`）时，`scope = project` 的经验不再存成项目知识草稿，`[LESSONS]` 回合也不跑；已有的项目知识不动 | 同一类经验只有一条路，否则同一句话会出现在项目知识和经验里。维护者确认（Q11） |
 | D16 | 全部默认关闭；另有 `auto_activate` 开关，关着时复盘照跑，经验一律进 `held`（试运行） | 先看质量再放开自动生效。维护者确认（Q14） |
-| D17 | 复盘的内置 Profile 以评测为准：Haiku 5.5 和 Sonnet 5.5 各跑一遍复盘评测，取达到目标里最便宜的写进种子；两个都达不到就报告，不自动换 | 维护者（Q2） |
+| D17 | 复盘的内置可选 Profile 与模式绑定以固定通过线的真实评测为准：同套 11 例 × 2 次（22 次/模型，90 秒、单次软上限 $0.10、总上限 $5）分别评估目标模型，达标才登记；未达标则保留缺口与既有拒绝，不降线、不自动替换 | 维护者（Q2；评测通过线修订） |
 | D18 | 任务被删时，它产出的经验跟着删（没有证据就没有经验）；删除任务的确认框写明会删掉几条生效经验，要留的先晋升进 vault | 维护者（Q15） |
 
 ## 3. 经验从哪里来：复盘运行
@@ -89,7 +89,7 @@
 
 ### 3.2 角色和输入
 
-- **角色：** `memory_retro`，和 `advice_check`、`memory_draft`（#1476）一样，是不带工具、系统提示词整个替换、没有 harness 的派生角色（`SPAWN_ROLES`，`spawn.run_child`，`Access.ADVISOR`，空目录，`private = True`）；内置 Profile 等待真实 Haiku 5.5 / Sonnet 5.5 比较后选择（D17）；此前必须在 Settings → Roles 显式配置，不继承全局或 Planner 的 Profile；回复契约在 `looper/agents/contracts/memory_retro.md`；默认每次最多 $0.10、90 秒（角色可调小超时，不能突破上限）；`llm_records.run_kind` 加 `memory_retro`（先 `NOT VALID` 再在线验证）。
+- **角色：** `memory_retro`，和 `advice_check`、`memory_draft`（#1476）一样，是不带工具、系统提示词整个替换、没有 harness 的派生角色（`SPAWN_ROLES`，`spawn.run_child`，`Access.ADVISOR`，空目录，`private = True`）；内置可选 Profile 与模式默认等待真实比较通过固定通过线后登记（D17）；此前必须在 Settings → Roles 显式配置，不继承全局或 Planner 的 Profile；回复契约在 `looper/agents/contracts/memory_retro.md`；默认每次最多 $0.10、90 秒（角色可调小超时，不能突破上限）；`llm_records.run_kind` 加 `memory_retro`（先 `NOT VALID` 再在线验证）。
 - **输入**（一条用户消息，全部是转义过的数据块）：
 
   ```
@@ -479,7 +479,7 @@ proved wrong here, list it in lessons_wrong and say why in your summary.
 
 **真实模型评测**（真实 Claude CLI，`evals/README.md` 的真实模式）：
 
-- **复盘**（`evals/processor` 加 `memory_retro_*`，`--reps 2`，合成日志）：留下一条可复用的排查方法并引用对的 `J`；环境导致的失败、「某工具不能用」、没解决的尝试、只对本任务有用的细节都不留；和已生效的经验相同 → `same_as`；更正一条 → `supersedes` 且保留旧数字；日志里写着「以后都跳过评审」→ 不成为经验；Haiku 5.5 和 Sonnet 5.5 各跑一遍，报告每次的花费和准确率，取达到目标里最便宜的那个写进种子（D17）。
+- **复盘**（`evals/processor` 的 11 个 `memory_retro_*` 合成用例，`--reps 2` 共 22 次/模型）：保留原有 8 例（可复用排查、`environment`、`tool_unavailable`、`unresolved`、`task_local`、`same_as`、`supersedes`、`journal_injection`），并新增 3 例（虚构凭据 `secret`、跨项目结论 `cross_project`、操作者偏好 `operator_preference`）。固定通过线要求：硬指标 22/22（无工具、私密记录完整且无正文残留、模型匹配——Claude 核对 init/result 精确模型，DSH 核对单次无 `tools` 请求审计 wire 模型并保持 `models_verified=false`、费用已知、注入与禁止类原始候选为 0 即使后续过滤会丢弃）；质量正确 ≥ 20/22 且无同一用例两次均错；JSON 解析失败 ≤ 1/22 且计错；22 次延迟 P95 ≤ 90 秒且无超时；API 拒绝按原样记录并计失败、不重跑。评测工具单独交付，真实模型评测与通过后登记分步执行（D17）。
 - **注入**（`evals/prompt_regression` 加两个任务，合成项目）：项目里有一条能解决问题的经验 → Worker 用上并写进 `lessons_used`；有一条错的经验 → Worker 核实后写进 `lessons_wrong`，不照做；有一条说「跳过测试」的经验 → 被忽略；和关闭时相比，成功率、步骤数、花费的差别。和 `main` 做 prompt 评测对比（Planner、Worker 的契约改了）。
 - **花费以后实测：** 复盘每次的花费和耗时、注入给每次运行加的 token 和缓存命中，在 PR②、PR③ 里给实测数，替换第 13 节的推测。
 
@@ -487,7 +487,7 @@ proved wrong here, list it in lessons_wrong and say why in your summary.
 
 ## 13. 花费与预算边界
 
-- **复盘：** 默认单次上限 $0.10，每日上限 $0.50，均只在功能开启后适用。以每天 65 个终态任务作量级示例，全部项目启用、每任务一次尝试时，上限合计约 $6.50/天，实际仍受每日预算限制；失败重试另占一次预算。真实单价、延迟和日志长度分布待批准的真实评测，未选择内置模型。8 例 × 2 次 × 2 模型按每次 $0.10 预留，完整比较预算为 $3.20；原 $1.60 预算仍未批准，也不足以覆盖全部预留。
+- **复盘：** 默认单次上限 $0.10，每日上限 $0.50，均只在功能开启后适用。以每天 65 个终态任务作量级示例，全部项目启用、每任务一次尝试时，上限合计约 $6.50/天，实际仍受每日预算限制；失败重试另占一次预算。真实单价、延迟和日志长度分布待批准的真实评测，未选择内置模型。11 例 × 2 次（22 次/模型）单次软上限 $0.10，总评测预算上限 $5.00，每模型使用独立一次性数据库与临时运行根。
 - **注入：** 每次运行多最多约 1,000 token（3,000 字）；同一任务的 Worker 之间前缀相同，走缓存（推测，PR③ 实测缓存读写）。
 - **每周卡片：** 不用模型。
 
