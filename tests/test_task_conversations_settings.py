@@ -126,11 +126,13 @@ def test_resident_cap_persists_and_null_restores_default(monkeypatch):
 
 
 def test_failed_setting_write_keeps_memory(monkeypatch):
+    """The requested value differs from memory, so a persist that updates memory first cannot pass."""
     monkeypatch.setattr(settings.db_settings, "put_settings", AsyncMock(side_effect=RuntimeError("offline")))
     async def check():
+        assert settings.enabled() is True
         with pytest.raises(RuntimeError, match="offline"):
-            await settings.update(True)
-        assert settings.enabled() is settings.DEFAULT_ENABLED
+            await settings.update(False)
+        assert settings.enabled() is True
     asyncio.run(check())
 
 
