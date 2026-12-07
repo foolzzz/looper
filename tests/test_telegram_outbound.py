@@ -682,6 +682,82 @@ def test_replay_with_outbox_enabled_keeps_uncertain_direct_part(tmp_path, monkey
     run_db(check, monkeypatch)
 
 
+@pytest.mark.skipif(not DSN, reason='disposable PostgreSQL required')
+@pytest.mark.parametrize(('cause', 'written'), [
+    (httpx.PoolTimeout, False),
+    (httpx.ConnectTimeout, False),
+    (httpx.ConnectError, False),
+    (httpx.ReadTimeout, True),
+    (httpx.WriteTimeout, True),
+])
+def test_replay_with_outbox_enabled_respects_direct_send_boundary(
+    tmp_path, monkeypatch, telegram_http, cause, written,
+):
+    from telegram.error import NetworkError, TimedOut
+    from looper.agents.channels.base import PostOutcome, ReplyPartStage
+
+    async def check(pool):
+        monkeypatch.setattr(chat_settings, '_outbound_enabled', False)
+        message = MessageEnvelope(
+            'outbox-replay-boundary', 'corr', '2026-12-06T00:00:00Z', MANAGER_ADDRESS,
+            channel_address('telegram'), MessageType.AGENT_REPLY, {'text': 'a' * 4000 + 'b'},
+            metadata={'reply_route': {'chat_id': '7'}},
+        )
+        original = telegram_http.request
+        attempted_formats = []
+
+        async def fail_send(**kwargs):
+            if kwargs['url'].endswith('/sendMessage'):
+                data = kwargs['request_data'].parameters
+                attempted_formats.append(bool(data.get('parse_mode')))
+                if written:
+                    telegram_http.calls.append(('sendMessage', data))
+                error = TimedOut if issubclass(cause, httpx.TimeoutException) else NetworkError
+                raise error('synthetic transport failure') from cause('synthetic cause')
+            return await original(**kwargs)
+
+        def sends():
+            return [(data['text'][0], bool(data.get('parse_mode')))
+                    for method, data in telegram_http.calls if method == 'sendMessage']
+
+        telegram_http.request = fail_send
+        bus1, bot1 = MessageBus(tmp_path), adapter()
+        try:
+            await bus1.start()
+            await bot1.start(bus1)
+            bus1.journal.append(message)
+            first = await bot1.deliver(message)
+            assert not first.success
+            assert attempted_formats == [True]
+            assert sends() == ([('a', True)] if written else [])
+        finally:
+            bus1.mark_send_returned()
+            await bot1.stop()
+            await bus1.shutdown()
+
+        monkeypatch.setattr(chat_settings, '_outbound_enabled', True)
+        telegram_http.request = original
+        bus2, bot2 = MessageBus(tmp_path), adapter()
+        try:
+            pending, = bus2.journal.undelivered()
+            await bot2.start(bus2)
+            receipt = await bot2.deliver(pending)
+            if written:
+                assert first.result is PostOutcome.UNKNOWN
+                assert not receipt.success and receipt.result is PostOutcome.UNKNOWN
+                assert pending.metadata['reply_part_stages']['text:0'] == ReplyPartStage.UNCERTAIN
+                assert sends() == [('a', True)]
+                assert await pool.fetchval('SELECT count(*) FROM channel_outbox') == 0
+            else:
+                assert receipt.success, (receipt, pending.metadata, sends())
+                assert sends() == [('a', True), ('b', True)]
+                assert await pool.fetchval("SELECT count(*) FROM channel_outbox WHERE state = 'sent'") == 2
+        finally:
+            await bot2.stop()
+            await bus2.shutdown()
+    run_db(check, monkeypatch)
+
+
 def test_request_classifies_http_408_as_unknown():
     from looper.agents.channels.outbound import ErrorClass, classify
     from looper.agents.channels.telegram_request import GatedRequest, TelegramWriteError

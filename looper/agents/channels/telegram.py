@@ -737,6 +737,7 @@ class TelegramChannelAdapter(ChannelAdapter):
     async def _send_tracked(self, chat_id: int, text: str, progress: ReplyProgress, part: str) -> DeliveryReceipt:
         """Send each chunk once. A chunk is kept when its send returns, and a later restart skips those chunks."""
         import telegram
+        from .telegram_request import failed_before_send
 
         card_fallback = progress.stage(part) is ReplyPartStage.FALLBACK
 
@@ -758,7 +759,7 @@ class TelegramChannelAdapter(ChannelAdapter):
                             self._app.bot.send_message(chat_id=chat_id, text=chunk, **kwargs),
                             lambda key=key: progress.sent(key))
                 except Exception as exc:
-                    outcome = _post_outcome(exc)
+                    outcome = PostOutcome.REJECTED if failed_before_send(exc) else _post_outcome(exc)
                     if not progress.accepted(key):
                         progress.finish_part(key, outcome)
                     if formatted and not progress.accepted(key) and _can_fallback_plain_text(exc):

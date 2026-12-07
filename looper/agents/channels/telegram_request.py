@@ -58,6 +58,13 @@ class TelegramWriteError(TelegramError):
         self.retry_after = retry_after
 
 
+def failed_before_send(exc: Exception) -> bool:
+    if isinstance(exc, TelegramWriteError):
+        return exc.error_class is ErrorClass.TRANSIENT
+    cause = exc.__cause__ or exc
+    return isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+
+
 class GatedRequest(HTTPXRequest):
     def __init__(self, gateway, *, enabled, inner=None, startup_gate=None, **kwargs):
         super().__init__(**kwargs)
@@ -81,8 +88,7 @@ class GatedRequest(HTTPXRequest):
             try:
                 code, payload = await raw(url=url, **kwargs)
             except Exception as exc:
-                cause = exc.__cause__ or exc
-                safe = isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+                safe = failed_before_send(exc)
                 raise TelegramWriteError(str(exc), ErrorClass.TRANSIENT if safe else ErrorClass.UNKNOWN) from exc
             if code >= 400:
                 try:
