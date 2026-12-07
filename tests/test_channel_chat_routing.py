@@ -41,6 +41,10 @@ def telegram(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, channel_id: str
 def test_bound_only_silences_every_telegram_entry_before_effects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                                handler: str) -> None:
     async def main() -> None:
+        from looper.agents import status_card
+
+        # Admission is what this test measures. With the card stored off, /status is still the progress question.
+        monkeypatch.setattr(status_card, "_enabled", False)
         resolver = Mock(return_value=RouteDecision(RouteAction.SILENT, "manager"))
         adapter, bus, bot, observed = telegram(tmp_path, monkeypatch, resolve_chat=resolver)
         if handler == "_cmd_help":

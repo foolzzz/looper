@@ -115,6 +115,9 @@ def test_completion_handler_routes_the_recorded_group_requester(monkeypatch, tmp
             return active
 
         async def claim(*args, **kwargs):
+            # Delivery on claims triage first. This test supplies a task-end row, not a triage event.
+            if kwargs.get("kind") == "triage":
+                return []
             nonlocal active
             row, active = active, None
             return [row]

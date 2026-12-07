@@ -4,17 +4,19 @@ from .. import chat_settings
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _object
 
-VIEW = _object({"enabled": _BOOL}, closed=True)
+_SOURCE = {"type": "string", "enum": ["default", "stored"]}
+VIEW = _object({"enabled": _BOOL, "source": _SOURCE}, closed=True)
 RESULTS = {}
 OPERATIONS = (
     Operation("proactive_delivery.get", "POST", "/api/v1/proactive_delivery/get",
               "Read whether proactive messages pass the delivery layer.",
-              "Read whether proactive messages pass the delivery layer. It is off by default.",
+              "Read whether proactive messages pass the delivery layer. The source is stored when the "
+              "delivery.enabled row exists. Otherwise the source is default and the layer is on.",
               _object({}, closed=True), VIEW, operator_only=True,
               level=ActionLevel.INSIDE),  # Reads Looper's own delivery setting.
     Operation("proactive_delivery.update", "POST", "/api/v1/proactive_delivery/update",
               "Turn the delivery layer for proactive messages on or off.",
-              "Turn the delivery layer for proactive messages on or off. Null restores the default, off.",
+              "Turn the delivery layer for proactive messages on or off. Null restores the default, on.",
               _object({"enabled": {"type": ["boolean", "null"]}}, closed=True), VIEW,
               risk="high", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # Stores only Looper's own delivery setting; sends nothing.

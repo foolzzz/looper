@@ -454,6 +454,9 @@ def test_a_wake_up_whose_events_cannot_be_read_is_queued_again(monkeypatch, tmp_
     real_claim, failures = store.claim, []
 
     async def claim(*args: Any, **kwargs: Any) -> Any:
+        # Delivery on claims triage on the same wake, before the task-end claim this test cuts.
+        if kwargs.get("kind") == "triage":
+            return await real_claim(*args, **kwargs)
         if not failures:
             failures.append(1)
             raise ConnectionError("the database went away")

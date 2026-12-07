@@ -123,9 +123,11 @@ def test_recognition_off_keeps_the_frozen_catalog_and_operator_tools(monkeypatch
     from looper.agents import leads_model
     from looper.agents.ops import Turn
     from looper.agents.ops import intents_recognize
-    from tests.db_support import explicit_message_switches_off, run_db
+    from tests.db_support import explicit_message_switches_off, explicit_proactive_switches_off, run_db
 
     async def test(pool):
+        # Pin the now default-on switches off so the frozen catalog is an explicit opt-out's listing.
+        await explicit_proactive_switches_off(pool)
         await explicit_message_switches_off(pool)
         await pool.execute("UPDATE system_settings SET value = 'true' WHERE key = 'intents.enabled'")
         await pool.execute("UPDATE system_settings SET value = $2 WHERE key = $1",

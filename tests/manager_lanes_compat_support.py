@@ -36,6 +36,9 @@ def _sha(value: Any) -> str:
 
 async def capture(pool, root, monkeypatch, *, routing: bool, legacy_router=None):
     """Compare actual resident inputs, complete record columns, replies and acknowledgement order."""
+    from tests.db_support import explicit_proactive_switches_off
+
+    await explicit_proactive_switches_off(pool)
     monkeypatch.setattr(lanes_settings, "enabled", lambda: False)
     monkeypatch.setattr(session_routing, "routes", lambda _: routing)
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)

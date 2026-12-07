@@ -94,7 +94,9 @@ def _flags(catalog: dict) -> dict[str, bool]:
     return {"enabled": values.get(leads_model.INTENTS_RULES_ENABLED_KEY) == "true",
             "intents_enabled": leads_model.stored_switch_on(
                 values.get(leads_model.INTENTS_ENABLED_KEY), default=True),
-            "delivery_enabled": values.get(chat_settings.DELIVERY_ENABLED_KEY) == "true"}
+            "delivery_enabled": leads_model.stored_switch_on(
+                values.get(chat_settings.DELIVERY_ENABLED_KEY),
+                default=chat_settings.DEFAULT_DELIVERY_ENABLED)}
 
 
 def _preconditions(config: dict, catalog: dict, executor_available: bool) -> list[dict]:

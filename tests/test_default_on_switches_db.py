@@ -11,7 +11,7 @@ import pytest
 from looper.agents import api_v1, attention, chat_settings
 from looper.agents.tiers import state_view
 from looper.db import ledger
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, explicit_proactive_switches_off, run_db
 from tests.manager_surface_support import assert_main_surfaces
 from tests.test_manager_persona_default_off import BASELINE, observe
 
@@ -79,6 +79,7 @@ def test_explicit_off_is_byte_identical_to_the_old_default(monkeypatch, tmp_path
     only in the variant that compares against the stable baseline)."""
 
     async def check(pool):
+        await explicit_proactive_switches_off(pool)
         for key in KEYS.values():
             await setting(pool, key, "false")
         if stable:
@@ -139,6 +140,7 @@ def test_the_shipped_default_changes_what_the_model_sees(monkeypatch, tmp_path, 
     """
 
     async def check(pool):
+        await explicit_proactive_switches_off(pool)
         for other, key in KEYS.items():
             if other != name:
                 await setting(pool, key, "false")
@@ -159,6 +161,7 @@ def test_the_shipped_default_changes_what_the_model_sees(monkeypatch, tmp_path, 
 def test_switches_without_model_visible_text_leave_the_manager_input_unchanged(monkeypatch, tmp_path,
                                                                                shipped_defaults, name):
     async def check(pool):
+        await explicit_proactive_switches_off(pool)
         for other, key in KEYS.items():
             if other != name:
                 await setting(pool, key, "false")

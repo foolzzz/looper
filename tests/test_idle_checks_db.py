@@ -549,14 +549,24 @@ def test_the_switch_is_the_operators_alone_and_turning_it_on_needs_its_prerequis
             status, answer = await call("idle_check_settings.get", {})
             assert (status, answer["result"]) == (200, {"enabled": False})
 
+            # delivery and attention default on, so a fresh install is missing only lanes.
             status, answer = await call("idle_check_settings.update", {"enabled": True})
             assert status == 409 and answer["error"]["code"] == "conflict"
-            for missing in ("delivery.enabled", "attention.enabled", "manager.lanes.enabled"):
-                assert missing in answer["error"]["message"]
+            assert "manager.lanes.enabled" in answer["error"]["message"]
+            assert "delivery.enabled" not in answer["error"]["message"]
+            assert "attention.enabled" not in answer["error"]["message"]
             assert await idle_check_settings.enabled() is False
 
-            await pool.execute("INSERT INTO system_settings (key, value) VALUES ('delivery.enabled', 'true'), "
-                               "('attention.enabled', 'true')")
+            # An explicit off restores the old prerequisite failure for each default-on key.
+            await pool.execute("INSERT INTO system_settings (key, value) VALUES ('delivery.enabled', 'false'), "
+                               "('attention.enabled', 'false')")
+            status, answer = await call("idle_check_settings.update", {"enabled": True})
+            assert status == 409
+            for missing in ("delivery.enabled", "attention.enabled", "manager.lanes.enabled"):
+                assert missing in answer["error"]["message"]
+
+            await pool.execute("UPDATE system_settings SET value = 'true' "
+                               "WHERE key IN ('delivery.enabled', 'attention.enabled')")
             status, answer = await call("idle_check_settings.update", {"enabled": True})
             assert status == 409 and "manager.lanes.enabled" in answer["error"]["message"]
             assert "delivery.enabled" not in answer["error"]["message"]

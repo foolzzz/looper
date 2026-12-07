@@ -268,6 +268,10 @@ def test_the_api_is_the_operators_validates_and_conflicts_while_off(monkeypatch,
     async def check(pool):
         await sup.seed(pool)
         await schedule(pool, "nightly", enabled=True, consecutive_failures=3)
+        # "While off" is an explicit stored false. A missing row is the built-in on default.
+        await pool.execute(
+            "INSERT INTO system_settings (key, value) VALUES ($1, 'false') "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", attention.ENABLED_KEY)
         body = {"keys": ["schedule:nightly"]}
         async with v1_api(tmp_path, pool) as call:
             for action, arguments in (("attention.ack", body), ("attention.undo", {"keys": ["schedule:nightly"]}),
@@ -276,7 +280,9 @@ def test_the_api_is_the_operators_validates_and_conflicts_while_off(monkeypatch,
                 assert status == 403, (action, answer)
                 status, answer = await call(action, arguments)
                 assert status == 409 and "not enabled" in str(answer), (action, answer)
-            await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'true')", attention.ENABLED_KEY)
+            await pool.execute(
+                "INSERT INTO system_settings (key, value) VALUES ($1, 'true') "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", attention.ENABLED_KEY)
             for action, arguments in (("attention.ack", body), ("attention.undo", {"keys": ["schedule:nightly"]})):
                 status, answer = await call(action, arguments, client=True)
                 assert status == 403, (action, answer)

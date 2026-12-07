@@ -65,6 +65,8 @@ def test_isolated_serve_bridge_collect_parity_alert_and_rollback(tmp_path):
                     json.dumps({"profile": "cli_main", "allowlist_app_id": "cli_main", "allowed_open_ids": [OPEN_ID],
                                 "operator_sender_id": OPEN_ID}))
                 await conn.execute("INSERT INTO system_settings(key,value) VALUES('attention.enabled','true')")
+                # Alert delivery is what this serve waits on. Delivery on defers a normal send during quiet hours.
+                await conn.execute("INSERT INTO system_settings(key,value) VALUES('delivery.enabled','false')")
             finally:
                 await conn.close()
         asyncio.run(seed())

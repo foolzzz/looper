@@ -1,9 +1,9 @@
 """What needs the operator ("needs you"): one read-only summary, gathered by code from what Looper already keeps.
 It calls no model and stores nothing.
 
-Off until the system setting ``attention.enabled`` is ``true`` (no row is off). While it is off, ``attention.summary``
-(``POST /api/v1/attention/summary``) answers ``conflict``, the dashboard shows no page for it, and ``/todo`` is an
-ordinary message: no prompt, tool list or command line changes either way.
+On unless the system setting ``attention.enabled`` has an explicit row other than ``true``. While it is off,
+``attention.summary`` (``POST /api/v1/attention/summary``) answers ``conflict``, the dashboard shows no page for it,
+and ``/todo`` is an ordinary message: no prompt, tool list or command line changes either way.
 
 The sections, in this order (``KINDS``):
 
@@ -57,6 +57,7 @@ from .ops import OpError
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "attention.enabled"
+DEFAULT_ENABLED = True
 KINDS = ("gates", "confirmations", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs", "host_holds")
 SHOWN = 20
 READ_MAX = attention_acks.READ_MAX  # items read before the acknowledged ones are split off
@@ -81,18 +82,24 @@ _status_checks: StatusChecks | None = None
 _catchup_checks: CatchupChecks | None = None
 
 
+async def view() -> db_settings.SwitchView:
+    """One read of the switch: ``enabled`` is the effective value, ``source`` is ``default`` or ``stored``."""
+    value = (await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY)
+    return db_settings.switch_view(value, DEFAULT_ENABLED)
+
+
 async def enabled() -> bool:
-    """Whether the summary is on (``attention.enabled`` is ``true``)."""
-    return (await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY) == "true"
+    """Whether the summary is on: no row takes ``DEFAULT_ENABLED``, a row is on only when it is ``true``."""
+    return (await view())["enabled"]
 
 
-async def update(value: bool | None) -> dict[str, bool]:
-    """Persist the operator's choice; null removes the row and restores off."""
+async def update(value: bool | None) -> db_settings.SwitchView:
+    """Persist the operator's choice; null removes the row and restores the built-in default (on)."""
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     await db_settings.put_settings({ENABLED_KEY: None if value is None else str(value).lower()})
-    logger.info("attention setting updated enabled=%s reset=%s", value is True, value is None)
-    return {"enabled": await enabled()}
+    logger.info("attention setting updated enabled=%s reset=%s", DEFAULT_ENABLED if value is None else value, value is None)
+    return await view()
 
 
 def use_status_checks(read: StatusChecks | None, *, owner: StatusChecks | None = None,

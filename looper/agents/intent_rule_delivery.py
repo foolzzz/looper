@@ -13,7 +13,7 @@ import logging
 from typing import Any, Mapping
 
 from ..db import connection, intent_rules as rule_store, proactive_deliveries
-from . import leads_model, links, proactive_delivery as delivery, turn_metrics
+from . import chat_settings, leads_model, links, proactive_delivery as delivery, turn_metrics
 from .channels.base import PostOutcome
 from .message import channel_thread_id
 from .operator_identity import operator_dm_target, operator_sender_id
@@ -202,9 +202,13 @@ class NoticeDispatcher:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     async def _enabled(self, conn: Any) -> bool:
-        return ((self._drain is None or not self._drain.draining)
-                and await leads_model.rules_enabled(db=conn)
-                and await conn.fetchval("SELECT value='true' FROM system_settings WHERE key='delivery.enabled'") is True)
+        if self._drain is not None and self._drain.draining:
+            return False
+        if not await leads_model.rules_enabled(db=conn):
+            return False
+        value = await conn.fetchval("SELECT value FROM system_settings WHERE key='delivery.enabled'")
+        delivery_on = chat_settings.DEFAULT_DELIVERY_ENABLED if value is None else value == "true"
+        return delivery_on
 
     async def run_once(self) -> None:
         pool = connection.get_pool()

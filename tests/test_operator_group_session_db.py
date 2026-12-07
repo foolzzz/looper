@@ -30,7 +30,7 @@ from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.runtimes import CLAUDE_CODE
 from looper.agents.tiers.manager import ManagerAgent
 from looper.db import manager_sessions, system_settings
-from tests.db_support import DSN, run_db, until
+from tests.db_support import DSN, explicit_proactive_switches_off, run_db, until
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
 from tests.test_manager_session_routing_db import GROUP_A, GROUP_B, LARK, _lark, _published, _Resident, _Rig, _web
 
@@ -124,6 +124,8 @@ def _group(rig: _Rig, text: str, chat: str, sender: str, kind: str | None = "per
 def _run(test: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, profile: bool = True,
          operator: str | None = OPEN_ID, stub_profile: bool = True) -> None:
     async def body(pool: Any) -> None:
+        # These routing checks freeze main's launch bytes; the now default-on proactive switches stay explicitly off.
+        await explicit_proactive_switches_off(pool)
         rig = _Rig(tmp_path)
         captured, ops = _install(monkeypatch, tmp_path, rig, profile=profile, operator=operator,
                                  stub_profile=stub_profile)

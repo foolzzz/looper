@@ -10,14 +10,17 @@ VIEW = _object({"enabled": _BOOL, "time": {"type": "string", "pattern": "^([01][
                 "cutoff": {"oneOf": [{"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"},
                                      _object({"kind": {"const": "end_of_day"}}, closed=True)]},
                 "cutoff_source": {"type": "string", "enum": ["stored", "derived"]},
-                "task_sections": _BOOL},
+                "task_sections": _BOOL,
+                "source": {"type": "string", "enum": ["default", "stored"]}},
                closed=True)
 RESULTS = {}
 OPERATIONS = (
     Operation("morning_brief.get", "POST", "/api/v1/morning_brief/get",
               "Read the morning brief: its switch, local send time, catch-up cutoff and task sections.",
               "Read the morning brief: its switch, local send time, catch-up cutoff and task sections. "
-              "It is off by default, with send time 09:15 and cutoff 12:00. cutoff_source is stored or derived. "
+              "source is default when no morning_brief.enabled row is stored and stored when a row exists. "
+              "It is on by default (an install without an operator direct chat stays quiet), with send time 09:15 "
+              "and cutoff 12:00. cutoff_source is stored or derived. "
               'An end-of-day cutoff is {"kind":"end_of_day"}, meaning local 24:00, exclusive.',
               _object({}, closed=True), VIEW, operator_only=True,
               level=ActionLevel.INSIDE),  # Reads Looper's own morning-brief setting.
@@ -27,7 +30,8 @@ OPERATIONS = (
               "Cutoff must be later than send time. Null cutoff derives noon for sends before noon, otherwise "
               "send time plus three hours, capped at local 24:00 (exclusive), read back as "
               '{"kind":"end_of_day"}. task_sections adds the code-written anomalies and ended-tasks sections, '
-              "off by default. Other null fields restore defaults. Off sends nothing.",
+              "off by default. Other null fields restore defaults. Off sends nothing; on, a brief goes "
+              "only to a configured operator direct chat.",
               _object({"enabled": {"type": ["boolean", "null"]}, "time": _TIME, "cutoff": _TIME,
                        "task_sections": {"type": ["boolean", "null"]}}, required=[], closed=True), VIEW,
               risk="high", confirms=True, operator_only=True,

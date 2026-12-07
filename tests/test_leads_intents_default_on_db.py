@@ -19,6 +19,7 @@ from looper.agents import attention, extraction, intent_push, intent_recognition
 from looper.agents.ops import Turn
 from looper.agents.ops import intents_recognize
 from looper.agents.ops import leads as ops_leads
+from looper.agents.ops.reminders import TOOLS as REMINDER_TOOLS
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform
 from tests import leads_support as sup
 from tests import subscription_support as stream
@@ -26,6 +27,17 @@ from tests.db_support import DSN, explicit_message_switches_off, recognition_rea
 from tests.test_manager_tools_db import _converse
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+
+
+def _default_manager_tools() -> list[str]:
+    """The default Manager's catalog when the proactive switches are at their built-in on and nothing else is.
+
+    Reminders are on when the row is missing, and an operator turn lists those three tools. Leads and on-request
+    recognition stay absent until a message source gives them something to do. The contract name stays
+    ``TOOLS_CONTRACT``: the reminder tools add no prompt text.
+    """
+    return [tool.name for tool in (*MANAGER_TOOLS, *REMINDER_TOOLS)]
+
 
 _KEYS = {
     "leads.enabled": leads_model.leads_enabled,
@@ -123,7 +135,8 @@ async def _assert_byte_identical_to_explicit_off(pool, prepared: list, tmp_path,
     seen, seen_turn = await _turn_input(prepared, tmp_path, name)
     await explicit_message_switches_off(pool)
     off, off_turn = await _turn_input(prepared, tmp_path, "off")
-    assert seen.tools == off.tools == [tool.name for tool in MANAGER_TOOLS]
+    assert seen.tools == off.tools == _default_manager_tools()
+    assert ops_leads.LEADS_TOOL not in seen.tools and intents_recognize.TOOL_NAME not in seen.tools
     assert seen_turn.system_prompt.text == off_turn.system_prompt.text
     assert seen_turn.system_prompt.layers["contract"]["name"] == "TOOLS_CONTRACT"
     # The command line (the prompt file's hash, the tool config) names each run's own directory; masked, it is
@@ -201,7 +214,8 @@ def test_explicit_off_hides_both_even_with_a_source_and_leads(monkeypatch: pytes
                        source_id="src")
         await explicit_message_switches_off(pool)
         off, turn = await _turn_input(prepared, tmp_path, "off")
-        assert off.tools == [tool.name for tool in MANAGER_TOOLS]
+        assert off.tools == _default_manager_tools()
+        assert ops_leads.LEADS_TOOL not in off.tools and intents_recognize.TOOL_NAME not in off.tools
         assert turn.system_prompt.layers["contract"]["name"] == "TOOLS_CONTRACT"
 
     run_db(check, monkeypatch, timeout=60)
@@ -255,7 +269,8 @@ def test_explicit_off_hides_on_request_recognition(monkeypatch: pytest.MonkeyPat
         await explicit_message_switches_off(pool)
         ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok")
         listing = await ops.current_listing(Turn(channel="web", chat="c", message_id="m"))
-        assert [tool["name"] for tool in listing] == [tool.name for tool in MANAGER_TOOLS]
+        assert [tool["name"] for tool in listing] == _default_manager_tools()
+        assert ops_leads.LEADS_TOOL not in [tool["name"] for tool in listing]
         assert not await intents_recognize.enabled()
         await recognition_ready(pool, "src")
         await pool.execute("DELETE FROM system_settings WHERE key = $1", leads_model.INTENTS_ON_REQUEST_KEY)

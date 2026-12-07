@@ -164,7 +164,15 @@ def test_rule_enable_preconditions_and_external_action_acceptance(monkeypatch):
             initial = await service.settings_get(principal=OPERATOR, db=conn)
             assert initial["enabled"] is False and initial["runtime_ready"] is False
             assert initial["adapter"] is None and initial["generation"] == 0
-            for settings in ({}, {"intents.enabled": "true"}, {"intents.enabled": "true", "delivery.enabled": "true"}):
+            # delivery defaults on: a missing row no longer fails the delivery precondition, only an explicit row does.
+            assert {item["code"]: item["ok"] for item in initial["preconditions"]}["delivery_enabled"] is True
+            await conn.execute("INSERT INTO system_settings(key,value) VALUES('delivery.enabled','false') "
+                               "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            delivery_off = await service.settings_get(principal=OPERATOR, db=conn)
+            assert {item["code"]: item["ok"] for item in delivery_off["preconditions"]}["delivery_enabled"] is False
+            for settings in ({"delivery.enabled": "false"},
+                             {"intents.enabled": "true", "delivery.enabled": "false"},
+                             {"intents.enabled": "true", "delivery.enabled": "true"}):
                 for key, value in settings.items():
                     await conn.execute("INSERT INTO system_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key,value)
                 with pytest.raises(OpError) as conflict:

@@ -642,7 +642,12 @@ class TestTelegramAllowlist:
         assert bot_commands() == chat_commands.available()
         assert all(f"/{n} — {d}" in chat_commands.help_text() for n, d in bot_commands())
 
-    def test_status_names_only_its_chat(self, tmp_path: Path) -> None:
+    def test_status_names_only_its_chat(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # This assertion is the progress-question path, which is what /status does when the card is stored off.
+        # A missing row is on and forwards the command with the full channel context; status-card tests cover that.
+        from looper.agents import status_card
+
+        monkeypatch.setattr(status_card, "_enabled", False)
         (message,) = self._run(tmp_path, "_cmd_status", _tg_update(7, "/status", replies_to=17), "7")
         assert message.payload["channel_context"] == {"chat_id": 99}
 

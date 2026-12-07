@@ -340,6 +340,7 @@ def test_the_brief_names_what_waits_what_is_due_today_and_what_was_deferred(
         monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(pool: Any) -> None:
         await _zone(pool)
+        chat_settings.set_delivery_enabled(False)
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ('attention.enabled', 'false')")
         await _operator(pool)
         await _operator(pool, "channel-telegram", TG)
@@ -658,6 +659,7 @@ def test_a_refusal_is_retried_and_a_lost_answer_is_not(monkeypatch: pytest.Monke
 def test_delivery_on_records_an_uncounted_send_and_off_records_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(pool: Any) -> None:
         await _zone(pool)
+        chat_settings.set_delivery_enabled(False)
         await _operator(pool)
         monkeypatch.setattr(attention, "collect", _collect(_summary("error", "db down")))
         channel = _Channel()

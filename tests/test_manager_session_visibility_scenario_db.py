@@ -17,7 +17,7 @@ from looper.agents.library import ItemKind, ScannedItem, SnapshotFile
 from looper.agents.ops.service import ManagerOps, Platform, scope_for
 from looper.agents.tiers.manager import ManagerAgent
 from looper.db import agent_sessions, library, manager_installs, manager_sessions
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, explicit_proactive_switches_off, run_db
 from tests.test_manager_session_routing_db import GROUP_A, OTHER, _Resident, _lark, _published
 from tests.test_manager_session_routing_default_off import _command
 from tests.test_scenario_session_routing_db import MANAGER, _scenario, _to
@@ -51,6 +51,8 @@ def test_scenario_group_keeps_main_launch_library_prompt_and_tool_bytes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, default_routing: bool,
 ) -> None:
     async def body(pool: Any) -> None:
+        # The recorded fixture freezes the pre-default-on Manager bytes; an explicit opt-out keeps them.
+        await explicit_proactive_switches_off(pool)
         rig = await _scenario(pool, tmp_path, mode)
         monkeypatch.setattr(session_routing, "_routing_enabled", default_routing)
         await pool.execute(

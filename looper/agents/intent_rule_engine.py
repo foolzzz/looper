@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from ..db import connection, intent_rules as rules, intents as db_intents, tasks as db_tasks
 from ..db import intent_rule_execution as ledger
-from . import intent_rules as management, leads_model, projects
+from . import chat_settings, intent_rules as management, leads_model, projects
 from .intent_rule_evaluation import (PreparedCandidate, PreparedMRBatch, RuleDecision, evaluate,
                                      prepare_message_candidates)
 from .intent_rule_verifier import VerifiedFact, VerificationUnavailable, parse_target, verify
@@ -290,10 +290,14 @@ async def claim_and_create(conn, candidate, decision, fresh_facts, versions, *, 
     flags = {row["key"]: row["value"] for row in await conn.fetch(
         "SELECT key,value FROM system_settings WHERE key=ANY($1::text[])",
         ["intents.rules.enabled", "intents.enabled", "delivery.enabled", "user.timezone"])}
+    # A missing row is on for intents.enabled and for delivery.enabled. Rules stay opt-in.
+    # A stored value other than "true" is off. Manual admission still ignores rules and delivery.
     reason = None
-    for key, code in (("intents.rules.enabled", "switch_off"), ("intents.enabled", "intents_off"), ("delivery.enabled", "delivery_off")):
-        # intents.enabled follows the switch: a missing row is on. The other two stay opt-in.
-        off = not leads_model.stored_switch_on(flags.get(key), default=key == "intents.enabled")
+    for key, code, default in (
+            ("intents.rules.enabled", "switch_off", False),
+            ("intents.enabled", "intents_off", True),
+            ("delivery.enabled", "delivery_off", chat_settings.DEFAULT_DELIVERY_ENABLED)):
+        off = not leads_model.stored_switch_on(flags.get(key), default=default)
         if off and (not manual or key == "intents.enabled"):
             reason = code
             break

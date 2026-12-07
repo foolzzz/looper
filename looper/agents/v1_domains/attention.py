@@ -1,7 +1,7 @@
 """``attention.summary``: what needs the operator now (``agents.attention``), for the dashboard's Needs you page.
 
 The summary is read-only and the operator's alone: it lists intents and the Manager's confirmations, which an API
-client does not see. The operator can change its default-off switch through ``attention.settings_update``.
+client does not see. The operator can change its default-on switch through ``attention.settings_update``.
 """
 
 from .. import attention, attention_acks
@@ -32,18 +32,21 @@ REJECT_RESULT = _object({"count": _INT, "rejected": _array(_object({"key": _STR,
 SUMMARY = _object({"read_at": _STR, "total": _INT, "sections": _array(_SECTION)}, closed=True)
 
 RESULTS = {}
+_SETTINGS_VIEW = _object({"enabled": _BOOL, "source": {"type": "string", "enum": ["default", "stored"]}},
+                         closed=True)
 OPERATIONS = (
     Operation("attention.settings_get", "POST", "/api/v1/attention/settings_get",
               "Read whether the needs-you summary is enabled.",
-              "Read whether the needs-you summary is enabled. Disabled by default; reads no summary sources.",
-              _object({}, closed=True), _object({"enabled": _BOOL}, closed=True), operator_only=True,
+              "Read whether the needs-you summary is enabled. The source is stored when the attention.enabled "
+              "row exists. Otherwise the source is default and the summary is on. Explicit off reads no summary sources.",
+              _object({}, closed=True), _SETTINGS_VIEW, operator_only=True,
               level=ActionLevel.INSIDE),  # reads only Looper's own feature setting
     Operation("attention.settings_update", "POST", "/api/v1/attention/settings_update",
               "Turn the needs-you summary on or off.",
-              "Turn the needs-you summary on or off. Null restores the default, off. On, the dashboard's Needs you "
+              "Turn the needs-you summary on or off. Null restores the default, on. On, the dashboard's Needs you "
               "page and the operator's /todo read the summary assembled by code, without a model call.",
               _object({"enabled": {"type": ["boolean", "null"]}}, closed=True),
-              _object({"enabled": _BOOL}, closed=True), risk="high", confirms=True, operator_only=True,
+              _SETTINGS_VIEW, risk="high", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # stores only Looper's own feature switch
     Operation("attention.manager_ack_get", "POST", "/api/v1/attention/manager_ack_get",
               "Read whether the Manager may acknowledge needs-you items.",
@@ -111,14 +114,15 @@ async def impact(server, operation, arguments, principal, headers):
     if operation.operation_id != "attention.settings_update":
         return None
     value = arguments["enabled"]
-    return (f"Set attention.enabled to {str(value is True).lower()}"
+    enabled = attention.DEFAULT_ENABLED if value is None else value is True
+    return (f"Set attention.enabled to {str(enabled).lower()}"
             f"{' (built-in default)' if value is None else ''}? "
             "This controls the Needs you page, attention.summary and the operator's code-only /todo reply.")
 
 
 async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "attention.settings_get":
-        return {"enabled": await attention.enabled()}
+        return await attention.view()
     if operation.operation_id == "attention.settings_update":
         return await attention.update(arguments["enabled"])
     if operation.operation_id == "attention.manager_ack_get":

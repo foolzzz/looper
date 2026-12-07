@@ -22,7 +22,7 @@ from looper.agents.ops import Call, ErrorCode, OpError, Turn
 from looper.agents.ops import leads as ops_leads
 from looper.agents.ops import manager_vault
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform, scope_for
-from tests.db_support import DSN, run_db, run_with_channel_configs
+from tests.db_support import DSN, explicit_proactive_switches_off, run_db, run_with_channel_configs
 from tests.test_manager_tools_db import _converse
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -100,6 +100,7 @@ def test_without_manager_read_on_a_holding_setting_the_manager_has_no_vault_tool
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, setting: str,
 ) -> None:
     async def test(pool: Any) -> None:
+        await explicit_proactive_switches_off(pool)
         if setting != "absent":
             root = await _setting(tmp_path, manager_read=setting == "gone")
             if setting == "gone":
@@ -118,6 +119,7 @@ def test_with_manager_read_on_the_users_own_turns_get_search_and_read_and_never_
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     async def test(pool: Any) -> None:
+        await explicit_proactive_switches_off(pool)
         await _setting(tmp_path, manager_read=True)
         await _operator(pool)
         await pool.execute("UPDATE channel_configs SET config = $1 WHERE channel_id = 'channel-telegram'",
@@ -270,6 +272,7 @@ def test_off_the_manager_is_launched_as_before_and_on_only_the_vault_reads_are_a
     main's tool list, prompt and signature shape; manager_read on adds the two reads, the contract and the hash."""
     async def test(pool: Any) -> None:
         prepared = _prepared(monkeypatch)
+        await explicit_proactive_switches_off(pool)
         root = await _setting(tmp_path, manager_read=False)
         off = await _converse(tmp_path / "off", [[("looper_overview", {})]], ["hi"])
         await vault.update_settings({"path": str(root), "writable": ["agent"], "rules_file": None,

@@ -15,6 +15,31 @@ LA = "America/Los_Angeles"
 NOW = datetime(2026, 11, 20, 18, 0, tzinfo=UTC)
 
 
+def test_an_autonomous_turn_keeps_the_resident_listing_of_the_users_turn():
+    from looper.agents.ops.service import resident_lists_operator_tools
+    from looper.agents.session_routing import (
+        SessionKey, SessionKind, client_key, operator_key,
+    )
+
+    assert resident_lists_operator_tools(SessionKey(SessionKind.MAIN))
+    assert resident_lists_operator_tools(operator_key("op-" + "ab" * 16))
+    assert resident_lists_operator_tools(
+        SessionKey(SessionKind.GROUP, "channel-lark", "oc_group", "0123456789abcdef"))
+    assert not resident_lists_operator_tools(SessionKey(SessionKind.GROUP, "channel-lark", "oc_group"))
+    assert not resident_lists_operator_tools(SessionKey(SessionKind.DM, "channel-lark", "ou_other"))
+    assert not resident_lists_operator_tools(client_key("client-1"))
+
+
+def test_a_missing_task_router_has_no_planner():
+    from types import SimpleNamespace
+
+    from looper.agents.tiers.manager import planner_probe
+
+    assert planner_probe(None)("task-1") is False
+    probe = planner_probe(SimpleNamespace(has_planner=lambda task_id: task_id == "live"))
+    assert probe("live") is True and probe("other") is False
+
+
 @pytest.mark.parametrize(("at", "in_minutes", "zone", "due"), [
     ("15:00", None, LA, datetime(2026, 11, 20, 23, 0, tzinfo=UTC)),  # later today
     ("09:30", None, LA, datetime(2026, 11, 21, 17, 30, tzinfo=UTC)),  # passed today: tomorrow

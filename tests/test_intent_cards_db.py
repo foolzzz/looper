@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from looper.agents import card_actions as cards, intent_cards, intent_push, intent_routing, intents
+from looper.agents import card_actions as cards, chat_settings, intent_cards, intent_push, intent_routing, intents
 from looper.agents.channels.base import PostOutcome, PostReceipt
 from looper.agents.message import AgentAddress, MessageEnvelope, MessageType, manager_address
 from looper.db import card_actions as db_cards
@@ -16,7 +16,8 @@ from tests import leads_support as leads, subscription_support as stream
 from tests.db_support import DSN, run_db
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
-NOW = datetime.now(timezone.utc)
+# Daytime UTC: the push goes through the delivery layer, which defers local 22:00–08:00.
+NOW = datetime(2026, 11, 22, 14, tzinfo=timezone.utc)
 
 
 async def seed(pool, monkeypatch, tmp_path, *, channel="lark_bot", on=True, project=True):
@@ -32,8 +33,10 @@ async def seed(pool, monkeypatch, tmp_path, *, channel="lark_bot", on=True, proj
     await pool.execute("INSERT INTO schedules(id,project_id,name,cron,timezone,requirement,kind) "
                        "VALUES('schedule-card','project-card','Synthetic','*/10 * * * *','UTC','Read','subscription')")
     seq = await stream.add(pool, "Synthetic request", sent_at=NOW)
-    iid = await leads.intent(pool, [seq], schedule_id="schedule-card", project_id="project-card" if project else None)
+    iid = await leads.intent(pool, [seq], schedule_id="schedule-card", project_id="project-card" if project else None,
+                             created_at=NOW)
     monkeypatch.setattr(intent_push, "target_for", AsyncMock(return_value=(channel_id, sender)))
+    monkeypatch.setattr(chat_settings, "_timezone", "UTC")
     posts, card_posts = [], []
 
     async def post(channel, target, text, **kwargs):

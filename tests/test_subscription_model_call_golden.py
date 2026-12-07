@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from looper.agents import subscription_runs, subscriptions
+from looper.agents import chat_settings, subscription_runs, subscriptions
 from looper.agents.serve import seed_role_configs
 from looper.db import schedules as db_schedules, subscriptions as db_subs
 from tests.db_support import DSN, run_db
@@ -51,6 +51,7 @@ def test_subscription_preserves_launch_records_delivery_and_failure_mapping(
                             uuid_modules=(db_schedules,))
 
     async def test(pool: Any) -> None:
+        chat_settings.set_delivery_enabled(False)
         await lark_targets(pool)
         await _seed(pool)
         seq = await add(pool, "The build passed.", sent_at=_NOW - timedelta(minutes=5), ingested_at=_NOW)

@@ -92,11 +92,15 @@ def capture(monkeypatch, agent_db, root, *, mode="off"):
     legacy_starts = copy.deepcopy(llm_records.start_record.await_args_list)
     legacy_finishes = copy.deepcopy(llm_records.finish_record.await_args_list)
     # "off" is an explicit row. "default" is no row, which is the built-in record.
-    # Other keys stay absent, matching a database that stores only this setting.
+    # reminders.enabled stays explicitly off so the frozen pre-proactive Manager tool list stays byte-identical.
+    # Other keys stay absent, matching a database that stores only these settings.
     async def get_settings(keys, *, pool=None):
-        if mode == "default" or failures.SETTING_KEY not in keys:
-            return {}
-        return {failures.SETTING_KEY: mode}
+        stored = {}
+        if "reminders.enabled" in keys:
+            stored["reminders.enabled"] = "false"
+        if mode != "default" and failures.SETTING_KEY in keys:
+            stored[failures.SETTING_KEY] = mode
+        return stored
 
     monkeypatch.setattr(system_settings, "get_settings", get_settings)
 

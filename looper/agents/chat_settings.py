@@ -33,11 +33,11 @@ running user turn; disabled by default, configured only through ``mid_turn_input
 second copy. Turning it on names the enabled bots that have no operator id.
 
 ``delivery.enabled``: whether proactive messages pass the delivery layer (``proactive_delivery``) before they go
-out; off by default (proactive delivery RFC section 2). Operator-only, through ``proactive_delivery.get`` and
+out; on by default (proactive delivery RFC section 2). Operator-only, through ``proactive_delivery.get`` and
 ``proactive_delivery.update``, like the delivery guard.
 
 ``morning_brief.enabled``, ``morning_brief.time`` and ``morning_brief.cutoff``: the weekday morning brief
-(off by default, 09:15 to 12:00 local).
+(on by default, 09:15 to 12:00 local; it sends only to a configured operator direct chat).
 Operator-only, through ``morning_brief.get`` and ``morning_brief.update``. Not part of the chat settings clients see.
 
 ``morning_brief.task_sections``: whether the brief also renders the code-written "anomalies" and "tasks that ended"
@@ -54,9 +54,9 @@ Turn context, timezone and reply language have separate operator-only
 
 Stop, completion turns, research order, metrics, delivery guard, outbound writes, turn context, the delivery
 layer, session routing and the morning brief are kept in memory: ``load`` reads them at startup and updates
-refresh them. Until loaded, research order, metrics, the delivery guard and turn context are on; stopping a
-reply, outbound writes, the delivery layer, session routing and the morning brief are off, and the brief's
-time is 09:15. Completion turns are ``dm_only``.
+refresh them. Until loaded, research order, metrics, the delivery guard, turn context, the delivery layer
+and the morning brief are on; stopping a reply, outbound writes, session routing and morning brief task
+sections are off, and the brief's time is 09:15. Completion turns are ``dm_only``.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ from dataclasses import asdict
 from datetime import time
 from enum import Enum
 import math
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import session_routing
@@ -103,12 +103,12 @@ OUTBOUND_DEFAULTS = dict(send_qps=5, write_qps=15, edit_interval_seconds=1, max_
 # Rate and edit defaults are conservative platform assumptions, to verify (RFC section 7).
 OUTBOUND_FIELDS = ("outbound_enabled", *OUTBOUND_DEFAULTS)
 DELIVERY_ENABLED_KEY = "delivery.enabled"
-DEFAULT_DELIVERY_ENABLED = False
+DEFAULT_DELIVERY_ENABLED = True
 MORNING_BRIEF_ENABLED_KEY = "morning_brief.enabled"
 MORNING_BRIEF_TIME_KEY = "morning_brief.time"
 MORNING_BRIEF_CUTOFF_KEY = "morning_brief.cutoff"
 MORNING_BRIEF_TASK_SECTIONS_KEY = "morning_brief.task_sections"
-DEFAULT_MORNING_BRIEF_ENABLED = False
+DEFAULT_MORNING_BRIEF_ENABLED = True
 DEFAULT_MORNING_BRIEF_TIME = "09:15"
 DEFAULT_MORNING_BRIEF_CUTOFF = "12:00"
 DEFAULT_MORNING_BRIEF_TASK_SECTIONS = False
@@ -176,7 +176,9 @@ _shell_sandbox_domains = DEFAULT_SHELL_SANDBOX_DOMAINS
 _mid_turn_input_enabled = DEFAULT_MID_TURN_INPUT_ENABLED
 _mid_turn_on_demand = DEFAULT_MID_TURN_ON_DEMAND
 _delivery_enabled = DEFAULT_DELIVERY_ENABLED
+_delivery_source: db_settings.SettingSource = "default"
 _morning_brief_enabled = DEFAULT_MORNING_BRIEF_ENABLED
+_morning_brief_enabled_source: db_settings.SettingSource = "default"
 _morning_brief_time = DEFAULT_MORNING_BRIEF_TIME
 _morning_brief_cutoff: str | None = None
 _morning_brief_task_sections = DEFAULT_MORNING_BRIEF_TASK_SECTIONS
@@ -439,16 +441,20 @@ def set_delivery_enabled(value: bool) -> None:
     _delivery_enabled = value
 
 
-def delivery_view() -> dict[str, bool]:
-    return {"enabled": _delivery_enabled}
+def delivery_view() -> db_settings.SwitchView:
+    """``source`` is ``default`` when no row is stored and ``stored`` when a row exists."""
+    return {"enabled": _delivery_enabled, "source": _delivery_source}
 
 
-async def update_delivery(value: bool | None) -> dict[str, bool]:
-    """Persist the operator's choice; null restores the default, off."""
+async def update_delivery(value: bool | None) -> db_settings.SwitchView:
+    """Persist the operator's choice; null restores the built-in default (on)."""
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
-    await db_settings.put_settings({DELIVERY_ENABLED_KEY: None if value is None else ("true" if value else "false")})
+    global _delivery_source
+    stored = None if value is None else str(value).lower()
+    await db_settings.put_settings({DELIVERY_ENABLED_KEY: stored})
     set_delivery_enabled(DEFAULT_DELIVERY_ENABLED if value is None else value)
+    _delivery_source = db_settings.setting_source(stored)
     return delivery_view()
 
 
@@ -510,10 +516,22 @@ def set_morning_brief_task_sections(value: bool) -> None:
     _morning_brief_task_sections = value
 
 
-def morning_brief_view() -> dict[str, Any]:
-    return {"enabled": _morning_brief_enabled, "time": _morning_brief_time, "cutoff": _morning_brief_cutoff_view(morning_brief_cutoff()),
-            "cutoff_source": "stored" if _morning_brief_cutoff is not None else "derived",
-            "task_sections": _morning_brief_task_sections}
+class MorningBriefView(db_settings.SwitchView):
+    time: str
+    cutoff: str | dict[str, str]
+    cutoff_source: Literal["stored", "derived"]
+    task_sections: bool
+
+
+def morning_brief_view() -> MorningBriefView:
+    return {
+        "enabled": _morning_brief_enabled,
+        "time": _morning_brief_time,
+        "cutoff": _morning_brief_cutoff_view(morning_brief_cutoff()),
+        "cutoff_source": "stored" if _morning_brief_cutoff is not None else "derived",
+        "task_sections": _morning_brief_task_sections,
+        "source": _morning_brief_enabled_source,
+    }
 
 
 def checked_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -545,7 +563,8 @@ def checked_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
                               if "task_sections" in body else _morning_brief_task_sections)}
 
 
-async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
+async def update_morning_brief(body: Mapping[str, Any]) -> MorningBriefView:
+    global _morning_brief_enabled_source
     """Persist a validated choice; null cutoff restores derivation from the send time."""
     checked_morning_brief(body)
     stored: dict[str, str | None] = {}
@@ -562,6 +581,7 @@ async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
     await db_settings.put_settings(stored)
     if "enabled" in body:
         set_morning_brief_enabled(DEFAULT_MORNING_BRIEF_ENABLED if enabled is None else enabled)
+        _morning_brief_enabled_source = db_settings.setting_source(stored[MORNING_BRIEF_ENABLED_KEY])
     if "time" in body:
         when = body["time"]
         set_morning_brief_time(DEFAULT_MORNING_BRIEF_TIME if when is None else when)
@@ -594,6 +614,7 @@ async def load() -> bool:
 
     global _turn_context_enabled, _turn_context_explicit, _timezone, _reply_language
     global _metrics_explicit, _research_order_explicit, _delivery_guard_explicit
+    global _delivery_source, _morning_brief_enabled_source
     try:
         stored = await db_settings.get_settings([
             STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY, DELIVERY_GUARD_KEY,
@@ -636,8 +657,10 @@ async def load() -> bool:
                               _stored_shell_sandbox_domains(stored.get(SHELL_SANDBOX_DOMAINS_KEY)))
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")
     set_mid_turn_on_demand(stored.get(MID_TURN_ON_DEMAND_KEY) == "true")
-    set_delivery_enabled(stored.get(DELIVERY_ENABLED_KEY) == "true")
-    set_morning_brief_enabled(stored.get(MORNING_BRIEF_ENABLED_KEY) == "true")
+    set_delivery_enabled(_stored_flag(stored, DELIVERY_ENABLED_KEY, DEFAULT_DELIVERY_ENABLED))
+    _delivery_source = db_settings.setting_source(stored.get(DELIVERY_ENABLED_KEY))
+    set_morning_brief_enabled(_stored_flag(stored, MORNING_BRIEF_ENABLED_KEY, DEFAULT_MORNING_BRIEF_ENABLED))
+    _morning_brief_enabled_source = db_settings.setting_source(stored.get(MORNING_BRIEF_ENABLED_KEY))
     raw_time = stored.get(MORNING_BRIEF_TIME_KEY)
     set_morning_brief_time(raw_time if isinstance(raw_time, str) and _MORNING_BRIEF_TIME.fullmatch(raw_time)
                            else DEFAULT_MORNING_BRIEF_TIME)

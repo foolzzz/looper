@@ -49,8 +49,12 @@ ops_config.write_private(config.path, ops_config.render(config))
                 answers = list(workers.map(confirm, tokens))
             assert sum(isinstance(answer, dict) for answer in answers) == 1
             assert any("409" in str(answer) and "conflict" in str(answer) for answer in answers)
+            # Delivery and intents are on when their rows are missing, and this serve's runtime is ready, so
+            # enabling rules at the current generation is allowed. A stale generation is still a conflict.
+            enabled = call("preview", {"expected_generation": 2, "change": {"kind": "settings", "enabled": True}})
+            assert enabled["generation"] == 2 and enabled["preview_id"]
             with pytest.raises(runner.EvalError, match="409"):
-                call("preview", {"expected_generation": 2, "change": {"kind": "settings", "enabled": True}})
+                call("preview", {"expected_generation": 1, "change": {"kind": "settings", "enabled": True}})
             assert call("list")["generation"] == 2
 
 
@@ -107,6 +111,8 @@ sys.exit(main(['serve','--host','127.0.0.1','--port',sys.argv[1],'--runtime-root
                 await stream.source(pool)
                 await stream.lark_targets(pool)
                 await pool.execute("UPDATE channel_configs SET config=config || jsonb_build_object('operator_sender_id',$1::text) WHERE channel_id='channel-lark'", stream.DM)
+                # Delivery on defers this push during quiet hours. The test is that rules-off still pushes.
+                await pool.execute("INSERT INTO system_settings (key, value) VALUES ('delivery.enabled', 'false')")
                 return await stream.add(pool, "Synthetic review request", kind="p2p", chat_id="ou_peer_smoke",
                                         sent_at=datetime.now(timezone.utc))
         seq = asyncio.run(seed())

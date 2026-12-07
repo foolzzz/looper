@@ -92,6 +92,8 @@ def test_off_gate_and_subscription_keep_the_sent_text_and_record_bodies(
     from looper.agents import gate_courier, subscription_runs, subscriptions
 
     monkeypatch.setattr(chat_settings, "_metrics_enabled", False)
+    # The test name is the off path: bodies are recorded and the layer is not consulted. A missing row is on.
+    monkeypatch.setattr(chat_settings, "_delivery_enabled", False)
 
     async def run(pool):
         adapter = LarkChannelAdapter(runtime_root=tmp_path,

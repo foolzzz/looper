@@ -75,12 +75,14 @@ def test_registry_metrics_share_the_digest_decision(monkeypatch, tmp_path, metri
     scenario(check, monkeypatch, tmp_path, reply=TEXT)
 
 
-@pytest.mark.parametrize("explicit_off,channel,chat", [(False, "lark", DM), (True, "lark", DM),
+@pytest.mark.parametrize("persisted_off,channel,chat", [(False, "lark", DM), (True, "lark", DM),
                                                        (False, "telegram", TELEGRAM_CHAT)])
-def test_disabled_digest_keeps_exact_posts_and_existing_writes(monkeypatch, tmp_path, explicit_off, channel, chat):
+def test_disabled_digest_keeps_exact_posts_and_existing_writes(monkeypatch, tmp_path, persisted_off, channel, chat):
     async def check(env, poster, fake):
         sid, top = await configured(env, channel=channel, chat=chat)
-        if explicit_off:
+        if persisted_off:
+            await chat_settings.update_delivery(False)
+        else:
             chat_settings.set_delivery_enabled(False)
 
         async def forbidden(*args, **kwargs):

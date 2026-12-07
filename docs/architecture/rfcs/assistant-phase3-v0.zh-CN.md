@@ -65,8 +65,8 @@
 
 ## 3. 四项共用的约定
 
-- **一项一个开关，默认关。** 四个系统设置：`manager.idle_checks.enabled`、`manager.lanes.enabled`、`manager.action_receipts.enabled`、`status_card.enabled`。只有 `'true'` 是开，没有这一行就是关。
-- **只由操作者用独立的操作读写。** 每个开关一对 v1 操作（`get` 是 `{}`，`update` 是 `{"enabled": true|false|null}`，`null` 恢复默认关），都是 `operator_only`；`update` 为 `risk="high"`、`confirms=True`，确认文字写明打开以后会改变什么。不扩展 `chat_settings`，管家的 `looper_settings` 不列它们。`loopercli` 由 v1 目录自动生成对应命令。Settings → Chat 的开关是非核心待办（送达层、投递守卫、待办汇总现在也只有操作，没有界面开关）。
+- **一项一个开关。** 四个系统设置：`manager.idle_checks.enabled`、`manager.lanes.enabled`、`manager.action_receipts.enabled`、`status_card.enabled`。前三项仍默认关：只有 `'true'` 是开，没有这一行就是关。`status_card.enabled` 现已默认开：没有这一行时按内置默认（开）处理，存了值时只有 `'true'` 是开，其他值都关；显式关闭时 `/status` 的行为与最初默认关闭时逐字节一致。
+- **只由操作者用独立的操作读写。** 每个开关一对 v1 操作（`get` 是 `{}`，`update` 是 `{"enabled": true|false|null}`，`null` 恢复该开关的内置默认；前三项默认关，`status_card.enabled` 默认开），都是 `operator_only`；`update` 为 `risk="high"`、`confirms=True`，确认文字写明打开以后会改变什么。不扩展 `chat_settings`，管家的 `looper_settings` 不列它们。`loopercli` 由 v1 目录自动生成对应命令。Settings → Chat 的开关是非核心待办（送达层、投递守卫、待办汇总现在也只有操作，没有界面开关）。
 - **动作级别。** 新的 v1 操作都声明 `level=ActionLevel.INSIDE`（只改 Looper 自己的设置或只读 Looper 自己的数据），并登记进 `tests/operation_levels.json`。本文不加管家工具，所以 `ops/levels.py` 的 `TOOL_LEVELS` 不变；P3.6 加一份平行的类别清单（第 6.3 节）。
 - **后台回合共用一个入口。** 收尾回合现在的写法（合成一个目标会话的信封、登记令牌、占锁、`_prepare_turn`、限时、超时收尾）抽成一个只给后台回合用的帮助函数，收尾回合、空闲检查（和以后的分流回合）都走它；车道按它的 `TurnOrigin` 分类。抽取本身不改行为，由收尾回合的现有测试覆盖。
 - **不靠子串。** 是不是命令、回合是哪一类、回复是不是「不说」，都由类型化的字段或精确匹配决定。
@@ -603,7 +603,7 @@ D1–D23 是本文的选择；维护者对第 14 节问题的答复是 D24–D35
 | `manager.idle_checks.enabled` | 布尔 | 关 | 操作者（`idle_check_settings.update`，要求送达层、汇总和车道已开） | 不检查 |
 | `manager.lanes.enabled` | 布尔 | 关 | 操作者（`manager_lanes.update`） | 现在的派发：路由关时在消息循环里，路由开时每会话一条队列；不抢占 |
 | `manager.action_receipts.enabled` | 布尔 | 关 | 操作者（`action_receipts.update`） | 没有新的回执行，不写新列 |
-| `status_card.enabled` | 布尔 | 关 | 操作者（`status_card_settings.update`） | `/status` 照旧，控制台没有卡片 |
+| `status_card.enabled` | 布尔 | 开（没有设置行即开；显式存非 `true` 才关） | 操作者（`status_card_settings.update`） | `/status` 照旧，控制台没有卡片 |
 
 ## 10. 观测与失败语义
 

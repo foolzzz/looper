@@ -1,6 +1,7 @@
 """Operator-only status card: the switch, and the snapshot the dashboard reads.
 
-The card is off until ``status_card.enabled`` is true. ``status_card.get`` is the same snapshot ``/status`` sends.
+The card is on by default, unless an explicit ``status_card.enabled`` row turns it off. ``status_card.get`` is the
+same snapshot ``/status`` sends.
 """
 
 from datetime import datetime, timezone
@@ -10,7 +11,7 @@ from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _BOOL, _NULL_STR, _STR
 from ..ops import ErrorCode, OpError
 
-VIEW = _object({"enabled": _BOOL}, closed=True)
+VIEW = _object({"enabled": _BOOL, "source": {"type": "string", "enum": ["default", "stored"]}}, closed=True)
 _SECTION = _object({"name": _STR, "state": {"type": "string", "enum": ["ok", "error", "unknown"]},
                     "error": _NULL_STR}, required=["name", "state", "error"], closed=False)
 CARD = _object({"read_at": _STR, "text": _STR, "sections": _array(_SECTION)}, closed=True)
@@ -19,9 +20,10 @@ _GET = ("Read the status card snapshot.",
         "Read the status card snapshot. Code assembles it from Managers, running tasks, schedules, what needs the "
         "operator, and the next reminder. Answers conflict while status_card.enabled is off.")
 _READ = ("Read whether the status card is on.",
-         "Read whether the status card is on. It is off by default. Operator-only.")
+         "Read whether the status card is on. The source is stored when the status_card.enabled row exists. "
+         "Otherwise the source is default and the card is on. Operator-only.")
 _UPDATE = ("Turn the status card on or off.",
-           "Turn the status card on or off. Null restores the default, off. On, /status is answered by code at once, "
+           "Turn the status card on or off. Null restores the default, on. On, /status is answered by code at once, "
            "only for the operator, and is not stored. Off, /status stays an ordinary message.")
 OPERATIONS = (
     Operation("status_card_settings.get", "POST", "/api/v1/status_card_settings/get", _READ[0], _READ[1],
@@ -35,7 +37,7 @@ OPERATIONS = (
 
 
 def _impact_text(value: bool | None) -> str:
-    enabled = False if value is None else bool(value)
+    enabled = status_card.DEFAULT_ENABLED if value is None else bool(value)
     default = " (built-in default)" if value is None else ""
     return (f"Set status_card.enabled to {str(enabled).lower()}{default}? "
             "Turning it on makes /status a code snapshot for the operator only: Telegram stops asking the model, "
