@@ -435,6 +435,12 @@ def scan_secrets_and_paths(image: OciImage) -> list[Finding]:
 
     for layer in _select_app_layers(image.layers):
         for layer_tar, member in _iter_layer_members(image, layer):
+            rel = _normalize_tar_path(member.name)
+            # The published DSH package ships example paths and sample strings in
+            # its docs, tests and dependencies. Those are not build credentials.
+            # Cache prefixes under this tree are still rejected separately.
+            if rel == "opt/looper-dsh" or rel.startswith("opt/looper-dsh/"):
+                continue
             if not member.isfile() or member.size == 0 or member.size > 10 * 1024 * 1024:
                 continue
             extracted = layer_tar.extractfile(member)
@@ -444,7 +450,6 @@ def scan_secrets_and_paths(image: OciImage) -> list[Finding]:
             if b"\x00" in raw[:8192]:
                 continue
             text = raw.decode("utf-8", errors="ignore")
-            rel = _normalize_tar_path(member.name)
             loc = f"layer[{layer.index}]:/{rel}"
             findings.extend(_find_secrets(text, loc))
             findings.extend(_find_local_paths(text, loc, ALLOWED_APP_FILE_HOMES))

@@ -773,6 +773,29 @@ _UNBUNDLED_MARKERS = (
 )
 
 
+def test_published_dsh_package_examples_are_not_scanned_as_secrets(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    payload = b"https://deploy:s3cr3tp4ss@registry.example.com/simple\n/home/runner/work/looper\n"
+    packaged = _make_oci_tar(tmp_path / "dsh.oci.tar", layers=[
+        *_clean_layers(),
+        ("COPY dsh /opt/looper-dsh", {
+            "opt/looper-dsh/lib/node_modules/zod/string.test.ts": payload,
+        }),
+    ])
+    assert scanner.main(["scan-secrets-paths", str(packaged)]) == 0
+
+    both = _make_oci_tar(tmp_path / "both.oci.tar", layers=[
+        *_clean_layers(),
+        ("COPY dsh /opt/looper-dsh", {
+            "opt/looper-dsh/lib/node_modules/zod/string.test.ts": payload,
+            "var/lib/looper/leaked.txt": payload,
+        }),
+    ])
+    assert scanner.main(["scan-secrets-paths", str(both)]) == 1
+    err = capsys.readouterr().err
+    assert "leaked.txt" in err
+    assert "string.test.ts" not in err
+
+
 def test_dockerfile_run_lines_do_not_download_unbundled_clis() -> None:
     text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     for line in _dockerfile_logical_lines(text):
