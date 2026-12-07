@@ -453,12 +453,25 @@ async def for_task(task_id: str) -> tuple[VaultConfig | None, str]:
     return config, "" if config else problem or "the knowledge vault is not configured"
 
 
+def _redact_probe_problem(text: str, config: VaultConfig) -> str:
+    """Strip the configured obs-srv token if a server error echoed it back."""
+    secret = config.token
+    if not secret and config.token_file is not None:
+        try:
+            secret = vault_obs_srv.read_token(None, config.token_file)
+        except OpError:
+            secret = None
+    if secret and secret in text:
+        text = " ".join(text.replace(secret, "[redacted]").split())
+    return text[:300]
+
+
 async def _probe(config: VaultConfig) -> dict:
     """One small search through the obs-srv backend: does its URL answer and does the token (and vault name) work."""
     try:
         await vault_obs_srv.call(config, "/v1/search", {"query": "looper", "limit": 1}, "probe")
     except OpError as exc:
-        return {"ok": False, "problem": str(exc)[:300]}
+        return {"ok": False, "problem": _redact_probe_problem(str(exc), config)}
     return {"ok": True, "problem": None}
 
 

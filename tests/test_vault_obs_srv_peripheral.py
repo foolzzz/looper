@@ -160,6 +160,21 @@ def test_a_rejected_token_and_an_unreachable_service_are_a_failed_probe(monkeypa
     assert down["ok"] is False and "unreachable" in down["problem"]
 
 
+@pytest.mark.parametrize("via", ["stored", "file"])
+def test_probe_redacts_a_stored_or_file_token_echoed_in_an_error(monkeypatch, tmp_path, fake, via):
+    token_file = tmp_path / "token"
+    token_file.write_text(f"{TOKEN}\n")
+    raw = {"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url,
+           **({"obs_srv_token": TOKEN} if via == "stored" else {"obs_srv_token_file": str(token_file)})}
+    config = vault.check_config(raw)
+    monkeypatch.setattr(vault, "load_any", AsyncMock(return_value=(config, None)))
+    fake.respond = lambda route, body: (401, {"error": {"code": "unauthorized", "message": f"bad bearer {TOKEN}"}})
+    probed = asyncio.run(vault.settings_view(probe=True))["probe"]
+    assert probed["ok"] is False
+    assert TOKEN not in probed["problem"]
+    assert "[redacted]" in probed["problem"]
+
+
 def test_the_files_backend_has_nothing_to_probe(monkeypatch, tmp_path):
     config = vault.check_config({"path": str(tmp_path), "writable": []})
     monkeypatch.setattr(vault, "load_any", AsyncMock(return_value=(config, None)))
