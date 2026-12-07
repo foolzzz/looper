@@ -9,9 +9,27 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from typing import Literal, TypedDict
+
 import asyncpg
 
 from .connection import get_pool
+
+
+SettingSource = Literal["default", "stored"]
+
+
+class SwitchView(TypedDict):
+    enabled: bool
+    source: SettingSource
+
+
+def setting_source(value: str | None) -> SettingSource:
+    return "default" if value is None else "stored"
+
+
+def switch_view(value: str | None, default: bool) -> SwitchView:
+    return {"enabled": default if value is None else value == "true", "source": setting_source(value)}
 
 
 async def get_settings(keys: Sequence[str], *, pool: asyncpg.Pool | None = None) -> dict[str, str]:

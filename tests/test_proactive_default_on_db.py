@@ -264,3 +264,43 @@ def test_a_default_on_status_card_refuses_a_non_operator_quietly(monkeypatch: py
         assert reply == status_card.FORBIDDEN
 
     run_with_channel_configs(test, monkeypatch)
+
+
+@pytest.mark.parametrize(("key", "operation"), [
+    ("delivery.enabled", "proactive_delivery.get"),
+    ("morning_brief.enabled", "morning_brief.get"),
+    ("reminders.enabled", "reminders_settings.get"),
+    ("status_card.enabled", "status_card_settings.get"),
+    ("attention.enabled", "attention.settings_get"),
+])
+@pytest.mark.parametrize(("stored", "enabled", "source"), [
+    (None, True, "default"),
+    ("false", False, "stored"),
+    ("true", True, "stored"),
+], ids=["missing", "stored-false", "stored-true"])
+def test_each_read_names_default_or_stored(monkeypatch: pytest.MonkeyPatch, tmp_path: Any,
+                                           key: str, operation: str, stored: str | None,
+                                           enabled: bool, source: str) -> None:
+    async def test(pool: Any) -> None:
+        if stored is not None:
+            await _put(pool, key, stored)
+        await chat_settings.load()
+        async with v1_api(tmp_path, pool) as call:
+            status, answer = await call(operation)
+            assert status == 200, answer
+            assert answer["result"]["enabled"] is enabled
+            assert answer["result"]["source"] == source
+
+    run_db(test, monkeypatch)
+
+
+def test_attention_reset_logs_effective_value(monkeypatch: pytest.MonkeyPatch,
+                                               caplog: pytest.LogCaptureFixture) -> None:
+    async def test(pool: Any) -> None:
+        await _put(pool, attention.ENABLED_KEY, "false")
+        caplog.set_level(logging.INFO, logger="looper.agents.attention")
+        assert await attention.update(None) == {"enabled": True, "source": "default"}
+        assert any(record.name == "looper.agents.attention" and record.getMessage()
+                   == "attention setting updated enabled=True reset=True" for record in caplog.records)
+
+    run_db(test, monkeypatch)

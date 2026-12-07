@@ -5,12 +5,13 @@ from .. import reminders
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _object
 
-VIEW = _object({"enabled": _BOOL}, closed=True)
+VIEW = _object({"enabled": _BOOL, "source": {"type": "string", "enum": ["default", "stored"]}}, closed=True)
 RESULTS = {}
 OPERATIONS = (
     Operation("reminders_settings.get", "POST", "/api/v1/reminders_settings/get",
               "Read whether one-time reminders are on.",
-              "Read whether one-time reminders are on. They are on by default.",
+              "Read whether one-time reminders are on. The source is stored when the reminders.enabled row "
+              "exists. Otherwise the source is default and reminders are on.",
               _object({}, closed=True), VIEW, risk="read", operator_only=True,
               level=ActionLevel.INSIDE),  # reads only Looper's feature setting
     Operation("reminders_settings.update", "POST", "/api/v1/reminders_settings/update",
@@ -38,4 +39,4 @@ async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "reminders_settings.update":
         value = arguments["enabled"]
         await system_settings.put_settings({reminders.ENABLED_KEY: None if value is None else str(value).lower()})
-    return {"enabled": await reminders.enabled()}
+    return await reminders.view()

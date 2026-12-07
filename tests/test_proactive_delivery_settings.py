@@ -48,14 +48,14 @@ def test_the_switch_is_on_by_default_stored_loaded_and_reset(settings):
     async def check():
         await chat_settings.load()
         assert chat_settings.delivery_enabled() is True
-        assert await chat_settings.update_delivery(False) == {"enabled": False}
+        assert await chat_settings.update_delivery(False) == {"enabled": False, "source": "stored"}
         assert stored["delivery.enabled"] == "false"
         # An explicit off is the old default-off path, byte for byte, and survives a restart.
         await chat_settings.load()
         assert chat_settings.delivery_enabled() is False
         await chat_settings.update_delivery(None)
         assert "delivery.enabled" not in stored and chat_settings.delivery_enabled() is True
-        assert await chat_settings.update_delivery(True) == {"enabled": True}
+        assert await chat_settings.update_delivery(True) == {"enabled": True, "source": "stored"}
         assert stored["delivery.enabled"] == "true"
         chat_settings.set_delivery_enabled(False)  # a restart
         await chat_settings.load()
@@ -117,11 +117,13 @@ def test_the_operator_reads_and_changes_it_through_v1(tmp_path, monkeypatch, set
         await chat_settings.load()
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            for action, body, expected in (("get", {}, True), ("update", {"enabled": True}, True),
-                                           ("get", {}, True), ("update", {"enabled": None}, True)):
+            for action, body, expected, source in (("get", {}, True, "default"),
+                                                   ("update", {"enabled": True}, True, "stored"),
+                                                   ("get", {}, True, "stored"),
+                                                   ("update", {"enabled": None}, True, "default")):
                 status, _, answer = await _send(server, f"POST /api/v1/proactive_delivery/{action}",
                                                 _bearer(TOKEN), json.dumps(body))
-                assert status == 200 and answer["result"] == {"enabled": expected}, answer
+                assert status == 200 and answer["result"] == {"enabled": expected, "source": source}, answer
             status, _, answer = await _send(server, "POST /api/v1/proactive_delivery/update", _bearer(TOKEN),
                                             json.dumps({"enabled": "yes"}))
             assert status == 400

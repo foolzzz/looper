@@ -32,18 +32,21 @@ REJECT_RESULT = _object({"count": _INT, "rejected": _array(_object({"key": _STR,
 SUMMARY = _object({"read_at": _STR, "total": _INT, "sections": _array(_SECTION)}, closed=True)
 
 RESULTS = {}
+_SETTINGS_VIEW = _object({"enabled": _BOOL, "source": {"type": "string", "enum": ["default", "stored"]}},
+                         closed=True)
 OPERATIONS = (
     Operation("attention.settings_get", "POST", "/api/v1/attention/settings_get",
               "Read whether the needs-you summary is enabled.",
-              "Read whether the needs-you summary is enabled. Enabled by default; an explicit off reads no summary sources.",
-              _object({}, closed=True), _object({"enabled": _BOOL}, closed=True), operator_only=True,
+              "Read whether the needs-you summary is enabled. The source is stored when the attention.enabled "
+              "row exists. Otherwise the source is default and the summary is on. Explicit off reads no summary sources.",
+              _object({}, closed=True), _SETTINGS_VIEW, operator_only=True,
               level=ActionLevel.INSIDE),  # reads only Looper's own feature setting
     Operation("attention.settings_update", "POST", "/api/v1/attention/settings_update",
               "Turn the needs-you summary on or off.",
               "Turn the needs-you summary on or off. Null restores the default, on. On, the dashboard's Needs you "
               "page and the operator's /todo read the summary assembled by code, without a model call.",
               _object({"enabled": {"type": ["boolean", "null"]}}, closed=True),
-              _object({"enabled": _BOOL}, closed=True), risk="high", confirms=True, operator_only=True,
+              _SETTINGS_VIEW, risk="high", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # stores only Looper's own feature switch
     Operation("attention.manager_ack_get", "POST", "/api/v1/attention/manager_ack_get",
               "Read whether the Manager may acknowledge needs-you items.",
@@ -119,7 +122,7 @@ async def impact(server, operation, arguments, principal, headers):
 
 async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "attention.settings_get":
-        return {"enabled": await attention.enabled()}
+        return await attention.view()
     if operation.operation_id == "attention.settings_update":
         return await attention.update(arguments["enabled"])
     if operation.operation_id == "attention.manager_ack_get":

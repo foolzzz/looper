@@ -46,10 +46,15 @@ _LOCK = (741925, 1)  # (namespace, key) of the session advisory lock a tick hold
 _WEEKDAYS = "一二三四五六日"
 
 
+async def view(db: Any = None) -> system_settings.SwitchView:
+    """One read of the switch: ``enabled`` is the effective value, ``source`` is ``default`` or ``stored``."""
+    value = (await system_settings.get_settings([ENABLED_KEY], pool=db)).get(ENABLED_KEY)
+    return system_settings.switch_view(value, DEFAULT_ENABLED)
+
+
 async def enabled(db: Any = None) -> bool:
     """Whether reminders are on: no row takes ``DEFAULT_ENABLED``, a row is on only when it is ``true``."""
-    value = (await system_settings.get_settings([ENABLED_KEY], pool=db)).get(ENABLED_KEY)
-    return DEFAULT_ENABLED if value is None else value == "true"
+    return (await view(db))["enabled"]
 
 
 async def reminders_on() -> bool:

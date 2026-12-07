@@ -11,7 +11,7 @@ from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _BOOL, _NULL_STR, _STR
 from ..ops import ErrorCode, OpError
 
-VIEW = _object({"enabled": _BOOL}, closed=True)
+VIEW = _object({"enabled": _BOOL, "source": {"type": "string", "enum": ["default", "stored"]}}, closed=True)
 _SECTION = _object({"name": _STR, "state": {"type": "string", "enum": ["ok", "error", "unknown"]},
                     "error": _NULL_STR}, required=["name", "state", "error"], closed=False)
 CARD = _object({"read_at": _STR, "text": _STR, "sections": _array(_SECTION)}, closed=True)
@@ -20,7 +20,8 @@ _GET = ("Read the status card snapshot.",
         "Read the status card snapshot. Code assembles it from Managers, running tasks, schedules, what needs the "
         "operator, and the next reminder. Answers conflict while status_card.enabled is off.")
 _READ = ("Read whether the status card is on.",
-         "Read whether the status card is on. It is on by default. Operator-only.")
+         "Read whether the status card is on. The source is stored when the status_card.enabled row exists. "
+         "Otherwise the source is default and the card is on. Operator-only.")
 _UPDATE = ("Turn the status card on or off.",
            "Turn the status card on or off. Null restores the default, on. On, /status is answered by code at once, "
            "only for the operator, and is not stored. Off, /status stays an ordinary message.")

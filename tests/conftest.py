@@ -1183,7 +1183,7 @@ def _clean_dsh_key_handoff() -> Iterator[None]:
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test starts with the chat's settings at their built-in defaults (``chat_settings``: stopping a reply
     and completion turns off; the delivery layer and the morning brief on), whatever an earlier one set."""
-    from looper.agents import chat_settings, persona, session_routing
+    from looper.agents import chat_settings, persona, session_routing, status_card
 
     monkeypatch.setattr(session_routing, "_scenario_routing", {})
 
@@ -1194,7 +1194,9 @@ def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chat_settings, "_completion_turns_explicit", False)
     monkeypatch.setattr(chat_settings, "_metrics_enabled", chat_settings.DEFAULT_METRICS_ENABLED)
     monkeypatch.setattr(chat_settings, "_delivery_enabled", chat_settings.DEFAULT_DELIVERY_ENABLED)
+    monkeypatch.setattr(chat_settings, "_delivery_source", "default")
     monkeypatch.setattr(chat_settings, "_morning_brief_enabled", chat_settings.DEFAULT_MORNING_BRIEF_ENABLED)
+    monkeypatch.setattr(chat_settings, "_morning_brief_enabled_source", "default")
     monkeypatch.setattr(chat_settings, "_morning_brief_time", chat_settings.DEFAULT_MORNING_BRIEF_TIME)
     monkeypatch.setattr(chat_settings, "_morning_brief_cutoff", None)
     monkeypatch.setattr(persona, "_current", persona.Persona())
@@ -1202,6 +1204,8 @@ def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chat_settings, "_turn_context_enabled", False)
     monkeypatch.setattr(chat_settings, "_timezone", None)
     monkeypatch.setattr(chat_settings, "_reply_language", "zh-CN")
+    monkeypatch.setattr(status_card, "_enabled", status_card.DEFAULT_ENABLED)
+    monkeypatch.setattr(status_card, "_source", "default")
 
 
 @pytest.fixture(scope="session", autouse=True)

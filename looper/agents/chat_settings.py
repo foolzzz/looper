@@ -62,7 +62,7 @@ from dataclasses import asdict
 from datetime import time
 from enum import Enum
 import math
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import session_routing
@@ -156,7 +156,9 @@ _shell_sandbox_domains = DEFAULT_SHELL_SANDBOX_DOMAINS
 _mid_turn_input_enabled = DEFAULT_MID_TURN_INPUT_ENABLED
 _mid_turn_on_demand = DEFAULT_MID_TURN_ON_DEMAND
 _delivery_enabled = DEFAULT_DELIVERY_ENABLED
+_delivery_source: db_settings.SettingSource = "default"
 _morning_brief_enabled = DEFAULT_MORNING_BRIEF_ENABLED
+_morning_brief_enabled_source: db_settings.SettingSource = "default"
 _morning_brief_time = DEFAULT_MORNING_BRIEF_TIME
 _morning_brief_cutoff: str | None = None
 
@@ -418,16 +420,20 @@ def set_delivery_enabled(value: bool) -> None:
     _delivery_enabled = value
 
 
-def delivery_view() -> dict[str, bool]:
-    return {"enabled": _delivery_enabled}
+def delivery_view() -> db_settings.SwitchView:
+    """``source`` is ``default`` when no row is stored and ``stored`` when a row exists."""
+    return {"enabled": _delivery_enabled, "source": _delivery_source}
 
 
-async def update_delivery(value: bool | None) -> dict[str, bool]:
+async def update_delivery(value: bool | None) -> db_settings.SwitchView:
     """Persist the operator's choice; null restores the built-in default (on)."""
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
-    await db_settings.put_settings({DELIVERY_ENABLED_KEY: None if value is None else ("true" if value else "false")})
+    global _delivery_source
+    stored = None if value is None else str(value).lower()
+    await db_settings.put_settings({DELIVERY_ENABLED_KEY: stored})
     set_delivery_enabled(DEFAULT_DELIVERY_ENABLED if value is None else value)
+    _delivery_source = db_settings.setting_source(stored)
     return delivery_view()
 
 
@@ -479,9 +485,20 @@ def set_morning_brief_cutoff(value: str | None) -> None:
     _morning_brief_cutoff = value
 
 
-def morning_brief_view() -> dict[str, Any]:
-    return {"enabled": _morning_brief_enabled, "time": _morning_brief_time, "cutoff": _morning_brief_cutoff_view(morning_brief_cutoff()),
-            "cutoff_source": "stored" if _morning_brief_cutoff is not None else "derived"}
+class MorningBriefView(db_settings.SwitchView):
+    time: str
+    cutoff: str | dict[str, str]
+    cutoff_source: Literal["stored", "derived"]
+
+
+def morning_brief_view() -> MorningBriefView:
+    return {
+        "enabled": _morning_brief_enabled,
+        "time": _morning_brief_time,
+        "cutoff": _morning_brief_cutoff_view(morning_brief_cutoff()),
+        "cutoff_source": "stored" if _morning_brief_cutoff is not None else "derived",
+        "source": _morning_brief_enabled_source,
+    }
 
 
 def checked_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -508,7 +525,8 @@ def checked_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
             "time": effective_time, "cutoff": _morning_brief_cutoff_view(effective_cutoff)}
 
 
-async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
+async def update_morning_brief(body: Mapping[str, Any]) -> MorningBriefView:
+    global _morning_brief_enabled_source
     """Persist a validated choice; null cutoff restores derivation from the send time."""
     checked_morning_brief(body)
     stored: dict[str, str | None] = {}
@@ -522,6 +540,7 @@ async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
     await db_settings.put_settings(stored)
     if "enabled" in body:
         set_morning_brief_enabled(DEFAULT_MORNING_BRIEF_ENABLED if enabled is None else enabled)
+        _morning_brief_enabled_source = db_settings.setting_source(stored[MORNING_BRIEF_ENABLED_KEY])
     if "time" in body:
         when = body["time"]
         set_morning_brief_time(DEFAULT_MORNING_BRIEF_TIME if when is None else when)
@@ -550,7 +569,7 @@ async def load() -> bool:
     from . import operator_profile, receipts_settings, status_card
     from .browser import browser_settings
 
-    global _turn_context_enabled, _timezone, _reply_language
+    global _turn_context_enabled, _timezone, _reply_language, _delivery_source, _morning_brief_enabled_source
     try:
         stored = await db_settings.get_settings([
             STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY, DELIVERY_GUARD_KEY,
@@ -589,7 +608,9 @@ async def load() -> bool:
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")
     set_mid_turn_on_demand(stored.get(MID_TURN_ON_DEMAND_KEY) == "true")
     set_delivery_enabled(_stored_flag(stored, DELIVERY_ENABLED_KEY, DEFAULT_DELIVERY_ENABLED))
+    _delivery_source = db_settings.setting_source(stored.get(DELIVERY_ENABLED_KEY))
     set_morning_brief_enabled(_stored_flag(stored, MORNING_BRIEF_ENABLED_KEY, DEFAULT_MORNING_BRIEF_ENABLED))
+    _morning_brief_enabled_source = db_settings.setting_source(stored.get(MORNING_BRIEF_ENABLED_KEY))
     raw_time = stored.get(MORNING_BRIEF_TIME_KEY)
     set_morning_brief_time(raw_time if isinstance(raw_time, str) and _MORNING_BRIEF_TIME.fullmatch(raw_time)
                            else DEFAULT_MORNING_BRIEF_TIME)

@@ -9,13 +9,15 @@ _TIME = {"type": ["string", "null"], "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$
 VIEW = _object({"enabled": _BOOL, "time": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"},
                 "cutoff": {"oneOf": [{"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"},
                                      _object({"kind": {"const": "end_of_day"}}, closed=True)]},
-                "cutoff_source": {"type": "string", "enum": ["stored", "derived"]}},
+                "cutoff_source": {"type": "string", "enum": ["stored", "derived"]},
+                "source": {"type": "string", "enum": ["default", "stored"]}},
                closed=True)
 RESULTS = {}
 OPERATIONS = (
     Operation("morning_brief.get", "POST", "/api/v1/morning_brief/get",
               "Read the morning brief: whether it is on, its local send time and catch-up cutoff.",
               "Read the morning brief: whether it is on, its local send time and catch-up cutoff. "
+              "source is default when no morning_brief.enabled row is stored and stored when a row exists. "
               "It is on by default (an install without an operator direct chat stays quiet), with send time 09:15 "
               "and cutoff 12:00. cutoff_source is stored or derived. "
               'An end-of-day cutoff is {"kind":"end_of_day"}, meaning local 24:00, exclusive.',

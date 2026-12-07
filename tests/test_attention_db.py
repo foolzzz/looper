@@ -330,7 +330,7 @@ def test_settings_read_on_a_fresh_database_without_operator_identity(monkeypatch
             status, answer = await call("attention.settings_get")
             assert status == 200, answer
             # No row takes the built-in default (on); an explicit row is on only when it is "true".
-            assert answer["result"] == {"enabled": expected}
+            assert answer["result"] == {"enabled": expected, "source": "default" if value is None else "stored"}
             status, answer = await call("attention.settings_get", client=True)
             assert status == 403, answer
 

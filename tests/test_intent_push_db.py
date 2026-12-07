@@ -15,7 +15,14 @@ from tests.leads_support import intent
 from tests.subscription_support import DM, GROUP, add, lark_targets, source
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
-NOW = datetime.now(timezone.utc)
+# Daytime UTC, so a default-on delivery layer does not defer these pushes in local quiet hours.
+NOW = datetime(2026, 11, 22, 14, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _delivery_daytime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Quiet hours follow this zone. Pinning UTC keeps 14:00 outside 22:00–08:00 whatever TZ the process has."""
+    monkeypatch.setattr(chat_settings, "_timezone", "UTC")
 
 
 @pytest.mark.parametrize("enabled", [None, False, True])
@@ -26,12 +33,13 @@ def test_delivery_keeps_the_exact_intent_channel_calls(monkeypatch, enabled):
     from dataclasses import asdict
 
     async def check(pool):
-        monkeypatch.setattr(f"{__name__}.NOW", datetime(2026, 11, 22, 14, tzinfo=timezone.utc))
         if enabled is not None:
-            monkeypatch.setattr(chat_settings, "_delivery_enabled", enabled)
-        else:
-            assert not chat_settings.delivery_enabled()
-        if not enabled:
+            await pool.execute("INSERT INTO system_settings(key, value) VALUES('delivery.enabled', $1)",
+                               str(enabled).lower())
+            await chat_settings.load()
+            monkeypatch.setattr(chat_settings, "_timezone", "UTC")
+        assert chat_settings.delivery_enabled() is (enabled is not False)
+        if enabled is False:
             async def unexpected_decision(*args, **kwargs):
                 pytest.fail("delivery is disabled")
             monkeypatch.setattr(delivery, "decide", unexpected_decision)
@@ -59,7 +67,7 @@ def test_delivery_keeps_the_exact_intent_channel_calls(monkeypatch, enabled):
                 ("final", "sent", 1, "om_push_3")]
         decisions = await pool.fetch("SELECT source,urgency,decision,sent_at IS NOT NULL AS sent "
                                      "FROM proactive_deliveries ORDER BY id")
-        assert [tuple(row) for row in decisions] == ([("intent", "normal", "send", True)] * 2 if enabled else [])
+        assert [tuple(row) for row in decisions] == ([("intent", "normal", "send", True)] * 2 if enabled is not False else [])
     run_db(check, monkeypatch)
 
 
@@ -287,9 +295,11 @@ class Channels:
         self.edit_ok = True
         self.crash = False
         self.wait = None
+        self.posted = asyncio.Event()
 
     async def post(self, channel, target, text, **kwargs):
         self.posts.append((channel, target, text, kwargs))
+        self.posted.set()
         if self.wait:
             await self.wait.wait()
         if self.crash:
@@ -321,6 +331,7 @@ async def setup(pool, monkeypatch):
     channels = Channels()
     service = intent_push.IntentPushService(channels, clock=lambda: NOW)
     async def create(**kwargs):
+        kwargs.setdefault("created_at", NOW)
         return await intent(pool, [seq], schedule_id="schedule-push", project_id="project-push", **kwargs)
     return SimpleNamespace(create=create, channels=channels, service=service, seq=seq)
 
@@ -379,12 +390,14 @@ def test_multi_instance_and_crash_never_resend(monkeypatch):
         iid = await env.create()
         env.channels.wait = asyncio.Event()
         first = asyncio.create_task(env.service.run_once())
-        while not env.channels.posts:
-            await asyncio.sleep(0)
-        second = intent_push.IntentPushService(env.channels, clock=lambda: NOW)
-        await second.run_once()
-        env.channels.wait.set()
-        await first
+        async with asyncio.timeout(5):
+            try:
+                await env.channels.posted.wait()
+                second = intent_push.IntentPushService(env.channels, clock=lambda: NOW)
+                await second.run_once()
+            finally:
+                env.channels.wait.set()
+                await first
         assert len(env.channels.posts) == 1
         await pool.execute("UPDATE intent_posts SET state='sending', external_id=NULL WHERE intent_id=$1", iid)
         await second.run_once()
@@ -631,6 +644,13 @@ def test_failed_push_expires_from_creation_even_without_a_receipt(monkeypatch, l
 def test_final_notice_retries_with_backoff_and_reports_exhaustion(monkeypatch, legacy, recovery):
     from looper.agents import attention
 
+    class AttentionClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    monkeypatch.setattr(attention, "datetime", AttentionClock)
+
     async def check(pool):
         env = await setup(pool, monkeypatch)
         iid = await env.create(created_at=NOW)
@@ -815,6 +835,8 @@ def test_invalid_final_notice_target_defers_without_spending_attempts(monkeypatc
 @pytest.mark.parametrize("phase", ["push", "final"])
 def test_push_backlog_drains_oldest_first_over_passes(monkeypatch, phase):
     async def check(pool):
+        # The pass size here is the push service's own batch, not the delivery layer's five-a-day cap.
+        monkeypatch.setattr(chat_settings, "_delivery_enabled", False)
         env = await setup(pool, monkeypatch)
         ids = [await env.create(created_at=NOW) for _ in range(51)]
         if phase == "final":

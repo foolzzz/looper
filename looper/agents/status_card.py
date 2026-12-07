@@ -19,6 +19,8 @@ from enum import Enum, StrEnum
 from typing import Any, Literal, NotRequired, TypedDict, cast
 from zoneinfo import ZoneInfo
 
+from ..db import system_settings as db_settings
+
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "status_card.enabled"
@@ -33,6 +35,7 @@ _WAITING = {"gates": "关卡", "confirmations": "确认", "schedules": "失败�
 _BACKGROUND = {"completion": "收尾", "own": "自己发起"}
 
 _enabled = DEFAULT_ENABLED
+_source: db_settings.SettingSource = "default"
 
 # A reply marked with this is shown on the live stream and stored in no chat a later session reads.
 EPHEMERAL_CHAT = "ephemeral_chat"
@@ -201,8 +204,10 @@ def enabled() -> bool:
 
 def apply_stored(value: str | None) -> None:
     """Apply a stored ``status_card.enabled`` value: no row takes the built-in default, a row is on only when
-    it is ``true``."""
+    it is ``true``. ``source`` is ``default`` when the row is missing and ``stored`` when it exists."""
+    global _source
     set_enabled(DEFAULT_ENABLED if value is None else value == "true")
+    _source = db_settings.setting_source(value)
 
 
 def set_enabled(value: bool) -> None:
@@ -222,18 +227,18 @@ def ephemeral_status(text: str, *, target_type: str) -> bool:
     return target_type == "manager" and is_status(text) and enabled()
 
 
-def view() -> dict[str, bool]:
-    return {"enabled": enabled()}
+def view() -> db_settings.SwitchView:
+    """``source`` is ``default`` when no row is stored and ``stored`` when a row exists."""
+    return {"enabled": enabled(), "source": _source}
 
 
-async def update(value: bool | None) -> dict[str, bool]:
+async def update(value: bool | None) -> db_settings.SwitchView:
     """Persist the operator's choice. Null deletes the row and restores the built-in default (on)."""
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
-    from ..db import system_settings as db_settings
-
-    await db_settings.put_settings({ENABLED_KEY: None if value is None else ("true" if value else "false")})
-    set_enabled(DEFAULT_ENABLED if value is None else value)
+    stored = None if value is None else str(value).lower()
+    await db_settings.put_settings({ENABLED_KEY: stored})
+    apply_stored(stored)
     return view()
 
 

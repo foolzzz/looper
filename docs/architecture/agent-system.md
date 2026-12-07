@@ -7701,7 +7701,7 @@ were before; direct-chat provenance is recorded only if idle checks are on.
 on; a stored value other than `true` is off), `current_scope`
 adds the three reminder tools to the default Manager's tools; they are `RestrictedTool`s with `audience` `operator`,
 listed and run as the leads search is. The operator-only `reminders_settings.get/update` operations read and write
-the switch (`enabled`: true, false or null to restore the built-in on default). Turning it off keeps existing reminders; turning it on
+the switch (`enabled`: true, false or null to restore the built-in on default). Both return `source`: `default` when the row is missing, `stored` when a row exists. Turning it off keeps existing reminders; turning it on
 resumes processing under the same catch-up rules. Nothing is added to the system prompt. A reminder set in the user's direct chat
 goes back to it (the bot and the user's sender id there); one set on the dashboard goes to the user's direct chat with
 the first enabled bot of the default Manager that names an `operator_sender_id`, and is refused (`conflict`) when there
@@ -9588,7 +9588,7 @@ a catch-up window until midnight; quiet hours still block it and preserve its
 unconsumed digest for the next eligible workday.
 On load, a stored cutoff not later than send time is ignored with one warning and
 the same derivation applies. Readback includes the effective `cutoff` and
-`cutoff_source` (`stored` or `derived`). The `cutoff` result is either an `HH:MM`
+`cutoff_source` (`stored` or `derived`). `source` names the enabled row: `default` when it is missing, `stored` when it exists. The `cutoff` result is either an `HH:MM`
 string or the typed boundary `{"kind":"end_of_day"}` for exclusive local 24:00;
 it is never a `"24:00"` time string. Internally that boundary is
 `MorningBriefBoundary.END_OF_DAY`, distinct from a wall-clock `time`.
@@ -9758,10 +9758,10 @@ list or command line changes either way.
 - **API:** `POST /api/v1/attention/summary`, read-only and operator-only:
   `{read_at, total, sections: [{kind, state, count, items, error}]}`, each
   item `{key, title, context, since, href, ref, facts}`.
-  `POST /api/v1/attention/settings_get` returns `{enabled}` to the operator,
-  including while off, without reading summary sources.
+  `POST /api/v1/attention/settings_get` returns `{enabled, source}` to the operator,
+  including while off, without reading summary sources. `source` is `default` when the row is missing and `stored` when a row exists.
   `POST /api/v1/attention/settings_update` accepts `{"enabled": true}`, false
-  or null and returns the effective `{enabled}` value after persistence.
+  or null and returns the effective `{enabled, source}` value after persistence.
   The generated CLI is `loopercli attention settings-update --enabled true|false|null`.
   Like `status_card_settings.update`, this and the reminder, stable-context,
   decision-snapshot and lead-search settings writes declare high risk and

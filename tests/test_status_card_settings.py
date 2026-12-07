@@ -64,18 +64,18 @@ def test_setting_is_on_by_default_persisted_loaded_and_reset(settings) -> None:
 
     async def check() -> None:
         await chat_settings.load()
-        assert status_card.enabled() is True and status_card.view() == {"enabled": True}
-        assert await status_card.update(False) == {"enabled": False}
+        assert status_card.enabled() is True and status_card.view() == {"enabled": True, "source": "default"}
+        assert await status_card.update(False) == {"enabled": False, "source": "stored"}
         assert stored[status_card.ENABLED_KEY] == "false" and status_card.enabled() is False
         # An explicit off is the old default-off path, byte for byte, and survives a restart.
         await chat_settings.load()
         assert status_card.enabled() is False
-        assert await status_card.update(True) == {"enabled": True}
+        assert await status_card.update(True) == {"enabled": True, "source": "stored"}
         assert stored[status_card.ENABLED_KEY] == "true"
         status_card.set_enabled(False)
         await chat_settings.load()
         assert status_card.enabled() is True
-        assert await status_card.update(None) == {"enabled": True}
+        assert await status_card.update(None) == {"enabled": True, "source": "default"}
         assert status_card.ENABLED_KEY not in stored and status_card.enabled() is True
         stored[status_card.ENABLED_KEY] = "garbage"
         await chat_settings.load()
@@ -177,11 +177,13 @@ def test_operator_reads_and_updates_through_v1(tmp_path, monkeypatch, settings) 
         await chat_settings.load()
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            for action, body, expected in (("get", {}, True), ("update", {"enabled": False}, False),
-                                           ("get", {}, False), ("update", {"enabled": None}, True)):
+            for action, body, expected, source in (("get", {}, True, "default"),
+                                                   ("update", {"enabled": False}, False, "stored"),
+                                                   ("get", {}, False, "stored"),
+                                                   ("update", {"enabled": None}, True, "default")):
                 status, _, answer = await _send(server, f"POST /api/v1/status_card_settings/{action}",
                                                 _bearer(TOKEN), json.dumps(body))
-                assert status == 200 and answer["result"] == {"enabled": expected}, answer
+                assert status == 200 and answer["result"] == {"enabled": expected, "source": source}, answer
             assert status_card.enabled() is True
 
     asyncio.run(check())
@@ -228,12 +230,12 @@ def test_get_conflicts_while_off_and_returns_the_snapshot_while_on(tmp_path, mon
             # An explicit off is the old default-off path: the snapshot keeps answering conflict, byte for byte.
             status, _, answer = await _send(server, "POST /api/v1/status_card_settings/update", _bearer(TOKEN),
                                             json.dumps({"enabled": False}))
-            assert status == 200 and answer["result"] == {"enabled": False}
+            assert status == 200 and answer["result"] == {"enabled": False, "source": "stored"}
             status, _, answer = await _send(server, "POST /api/v1/status_card/get", _bearer(TOKEN), "{}")
             assert status == 409 and answer["error"]["code"] == "conflict"
             status, _, answer = await _send(server, "POST /api/v1/status_card_settings/update", _bearer(TOKEN),
                                             json.dumps({"enabled": True}))
-            assert status == 200 and answer["result"] == {"enabled": True}
+            assert status == 200 and answer["result"] == {"enabled": True, "source": "stored"}
             status, _, answer = await _send(server, "POST /api/v1/status_card/get", _bearer(TOKEN), "{}")
             assert status == 200, answer
             card = answer["result"]

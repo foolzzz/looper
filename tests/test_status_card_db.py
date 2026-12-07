@@ -78,10 +78,24 @@ def test_an_empty_database_reads_as_empty_and_writes_no_switch(monkeypatch: pyte
             assert not [section for section in frozen["sections"]
                         if section["name"] in ("waiting", "reminders")]
             # No rows restore the built-in defaults: the same empty install now renders the two zero sections.
+            # Confirmations and logins are unknown unless this process has the readers production wires up
+            # (a fleet ops() and attention status checks). The product text for that gap is correct; this
+            # empty database supplies those readers so the card can render the real empty line.
+            from looper.agents import attention
+
+            async def no_failing_checks() -> list[Any]:
+                return []
+
+            class _ReadableFleet(_Fleet):
+                def ops(self, _agent_id: str) -> Any:
+                    return SimpleNamespace(waiting_confirmations=lambda **_kwargs: [])
+
+            monkeypatch.setattr(attention, "_status_checks", no_failing_checks)
             await system_settings.put_settings(
                 {"attention.enabled": None, "reminders.enabled": None}, pool=pool)
             card = await status_card.snapshot(
-                fleet=_Fleet(), task_router=SimpleNamespace(running_planners=lambda: []), worker_pool=None, now=NOW)
+                fleet=_ReadableFleet(), task_router=SimpleNamespace(running_planners=lambda: []),
+                worker_pool=None, now=NOW)
         finally:
             db_tasks.names_and_projects_of, db_projects.names_of = saved
         assert name_reads == []
@@ -214,11 +228,11 @@ def test_get_conflicts_while_off_and_returns_the_card_once_on(monkeypatch: pytes
         operation = SimpleNamespace(operation_id="status_card.get")
         server = SimpleNamespace(_managers=None, _task_router=None, _worker_pool=None)
         # An explicit off keeps the old default-off conflict answer, byte for byte.
-        assert await status_card.update(False) == {"enabled": False}
+        assert await status_card.update(False) == {"enabled": False, "source": "stored"}
         with pytest.raises(OpError) as caught:
             await domain.run(server, operation, {}, None, {})
         assert caught.value.code == ErrorCode.CONFLICT
-        assert await status_card.update(True) == {"enabled": True}
+        assert await status_card.update(True) == {"enabled": True, "source": "stored"}
         card = await domain.run(server, operation, {}, None, {})
         assert card["text"].startswith("截至 ")
         assert "recent" not in card and "lanes" not in card

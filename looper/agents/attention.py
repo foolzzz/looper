@@ -82,19 +82,24 @@ _status_checks: StatusChecks | None = None
 _catchup_checks: CatchupChecks | None = None
 
 
+async def view() -> db_settings.SwitchView:
+    """One read of the switch: ``enabled`` is the effective value, ``source`` is ``default`` or ``stored``."""
+    value = (await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY)
+    return db_settings.switch_view(value, DEFAULT_ENABLED)
+
+
 async def enabled() -> bool:
     """Whether the summary is on: no row takes ``DEFAULT_ENABLED``, a row is on only when it is ``true``."""
-    value = (await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY)
-    return DEFAULT_ENABLED if value is None else value == "true"
+    return (await view())["enabled"]
 
 
-async def update(value: bool | None) -> dict[str, bool]:
+async def update(value: bool | None) -> db_settings.SwitchView:
     """Persist the operator's choice; null removes the row and restores the built-in default (on)."""
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     await db_settings.put_settings({ENABLED_KEY: None if value is None else str(value).lower()})
-    logger.info("attention setting updated enabled=%s reset=%s", value is True, value is None)
-    return {"enabled": await enabled()}
+    logger.info("attention setting updated enabled=%s reset=%s", DEFAULT_ENABLED if value is None else value, value is None)
+    return await view()
 
 
 def use_status_checks(read: StatusChecks | None, *, owner: StatusChecks | None = None,
