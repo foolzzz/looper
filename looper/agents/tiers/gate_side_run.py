@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from ...db import llm_records as db_llm_records, user_gates as db_user_gates
-from .. import failures, untrusted
+from .. import failures, turn_admission, untrusted
 from ..llmrec import control as llmrec
 from ..agent_settings import EMPTY_LIBRARY, Access, AgentSettings, AgentType, Launch
 from ..claude_cli import ClaudeRunRecorder, TurnBlocked
@@ -286,7 +286,7 @@ async def ask_gate(
     last_record_id: int | None = None
     limit = settings.timeout_seconds
 
-    async def run_side_turn(turn_text: str) -> str:
+    async def _one_gate_turn(turn_text: str) -> str:
         nonlocal last_record_id
         if not side_claude.started:
             try:
@@ -397,6 +397,15 @@ async def ask_gate(
             output = str(result_event.get("result") or "")
             await recorder.finish(output_text=output or None, result_event=result_event, error=None, usage=turn.usage)
             return output
+
+    async def run_side_turn(turn_text: str) -> str:
+        # Same account slot as a main [GATE] exchange. timeout_seconds starts only after the slot is held, so a
+        # frozen window does not consume the model limit. Each repair turn takes the slot again.
+        async def admitted(agent, text, process, limit, *, maintenance=False, **kwargs):
+            del agent, process, limit, maintenance, kwargs
+            return await _one_gate_turn(text)
+
+        return await turn_admission.admitted_planner_exchange(admitted)(planner, turn_text, process, limit)
 
     accepted_raw = ""
 
