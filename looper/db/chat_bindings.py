@@ -329,6 +329,16 @@ async def catchup_chats(channel_id: str, limit: int, *, pool: _Reader | None = N
     return [row["chat_id"] for row in rows]
 
 
+async def chat_names(channel_id: str, chat_ids: Sequence[str], *, pool: _Reader | None = None) -> dict[str, str]:
+    """The names observed for ``chat_ids`` on one bot; a chat never seen with a name is left out."""
+    if not chat_ids:
+        return {}
+    rows = await (pool or get_pool()).fetch(
+        "SELECT chat_id, name FROM channel_seen_chats WHERE channel_id = $1 AND chat_id = ANY($2::text[]) "
+        "AND name IS NOT NULL", channel_id, list(dict.fromkeys(chat_ids)))
+    return {row["chat_id"]: row["name"] for row in rows}
+
+
 async def list_channel_chats(channel_id: str, limit: int = 100, after: str | None = None, *,
                              pool: _Reader | None = None) -> list[ChannelChat]:
     """Page the full observed catalog plus explicit bindings, by chat_id ASC.

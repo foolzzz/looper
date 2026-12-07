@@ -18,6 +18,244 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.66] - 2026-12-07
+
+### Fixed
+
+- When enforcement is on, Cost Guard retries failed terminal run writes after database recovery so finished runs release their budget reservations without a service restart.
+
+- When enforcement is on, Cost Guard caps its failed terminal write queue. A database outage pauses retries briefly. Any other failure that is not a permanent data error waits behind the other queued writes and uses that same pause, so one stuck write cannot block the queue or be retried on every admission. A new failure is logged again after a write is reconciled or the queue drains; repeats during the same incident stay on the hourly warning, with a debug line in between. Scheduler ticks refresh history after reconciliation or a day rollover. The operator API reports the number of queued writes.
+
+- **Image publication provenance**: a recorded image is accepted only for one full git ref, so a branch and a tag that share a short name are different sources. The publication record stores the run's full execution ref, event, workflow and commit, and a later move of the default branch does not drop that record. A dispatch from the default branch may reuse a tag only while that tag still points at the recorded commit. An existing record is refused when the target ref does not exist. The first move-or-keep plan comes from a packages-read job. The mutable tag is left in place when the candidate is already the newest image it names, and the job that can move it logs in only after a fresh read still says to move.
+- **Installed runtime gate on image releases**: an image release requires the same successful Installed runtime tests run as a wheel release, after the tag checks and before the release body, the image build, and publication.
+
+- **Stop gracefully during start-up** ([#2190](https://github.com/foolzzz/looper/pull/2190)). `looper serve` handles SIGINT and SIGTERM before it starts channels or opens the normal HTTP listener, and the outbound startup gate opens at that same installation, before the bus, channel adapters, the HTTP listener, and cost-confirmation notices. Nothing in a healthy start waits on a closed gate, so that start does not use the gate's fallback. A degraded start does not wait on the gate either: the healthy continuation opens it, and the fallback stays for a waiter that outlasts its deadline. Unanswered cost questions are recovered in the scheduler's first background round, after the listener is up. A signal interrupts start-up and runs the regular bounded shutdown, including keeper handover in turns-drain mode. After a graceful stop during startup or normal operation, Lark and Telegram keep the transport receipts for interrupted replies and task notices. On restart they skip accepted parts and resume unsent parts. An in-flight text fallback interrupted before its receipt is treated as uncertain. An uninterrupted start retains its existing service and replay order.
+
+- **Suppress false model-mismatch INFO log for Claude Code aliases**: closing a run record now checks the account's alias map before logging a difference between the requested launch model and the runtime's reported init model, so aliases such as `opus` resolving to `claude-opus-5-5` are not logged as mismatches.
+
+- **Outbox claim release**: Lark and Telegram retry releasing a claim after a send is cancelled before calling the platform if the database is temporarily unavailable. If the release is saved before shutdown, the next start can deliver the queued message. Otherwise, the existing restart recovery rules apply.
+
+- Settlement records and by-model cost views use a model reported later in the run when the init event omits it. If the runtime reports no model, runs with evidence of a model call or spend use the launch model. Runs that fail before calling a model, including those that emit an error result without usage, rebuild in the cost guard ledger as known zero spend.
+
+- A Stop sent immediately after Start follows it through the task queue, even while the task still shows as Ready. Repeated requests stop that run only once.
+
+### Added
+
+- **GHCR release image**: release jobs publish a multi-arch Docker image to GHCR after an anonymous-pull gate, starting with v2.15.66. v2.15.64 stayed wheel-only; v2.15.66 is the first image release. A one-time bootstrap workflow publishes only `ghcr.io/foolzzz/looper:bootstrap-<run id>`.
+
+### Changed
+
+- **Docker base image updates**: Dependabot opens at most one weekly pull request for the Docker base image.
+
+- **Prompt eval default real-mode model**: pinned the default `--model` of `evals.prompt_regression` (`run` and `dialogs`) from the moving `haiku` alias to `claude-haiku-4-5-20251001` (#2232), renamed the matching committed baselines to `real-claude-haiku-4-5-20251001.json` and `dialogs-real-claude-haiku-4-5-20251001.json`, and flagged per-case resolved-model differences on the comparison table's first line while suppressing regression markers for differing cases and suite-level regression markers when any shared case differs.
+
+- Document how to interpret an `uncertain` Telegram outbox receipt after graceful shutdown, including when the message may already be in the chat, and clarify that Lark retries with the original key only while both the delivery deadline and deduplication window are open.
+
+- Default behaviour change: Graceful shutdown waits up to five seconds for in-flight Telegram outbox sends to be recorded as sent with their message IDs. The shutdown wait never resends a message.
+
+- The graceful stop now logs when it waits for Telegram sends in flight, how long, and whether they settled. Default behaviour is unchanged apart from the two log lines.
+
+- **`looper service upgrade --dry-run` lists the runs a FULL upgrade would end** ([#2242](https://github.com/foolzzz/looper/pull/2242)). When the plan is FULL and runs are in progress, the dry run prints one line per run that would be ended if it is still active at the drain deadline, keepable and non-keepable, with its task, step, role and how long it has been running, then the total. It also says that runs still active at the deadline are ended and dispatched again as the same attempt after the restart. A FULL dry run with nothing in progress, and every other plan, prints the same text as before.
+
+- **obs-srv knowledge vault settings view and read-only connection check** ([#2009](https://github.com/foolzzz/looper/pull/2009)): the Manager's compact settings view now reports `backend`, `obs_srv_url`, `obs_srv_scope` and `obs_srv_root` for an obs-srv vault instead of `path: null` while excluding tokens, token file paths, admin URLs and probe data; Settings → Knowledge vault displays the saved obs-srv backend address and runs a read-only Test connection probe (`knowledge_vault.get` with `probe: true`) without saving edits or sending credentials, with server-side token redaction on probe errors.
+
+## [2.15.64] - 2026-12-06
+
+### Added
+
+- **Agy Worker and Reviewer profiles.** The built-in `agy-login` provider shows
+  sign-in status based on runs. Agy quota is unavailable. Add an exact model ID under the
+  provider's Models list, then select an Agy profile for Worker or Reviewer in
+  Model uses. Other uses report the capabilities they require.
+- **Default registration.** Agy now appears in Agent Runtimes on every installation.
+  A missing executable is shown as uninstalled.
+- **Task Manager sandbox.** Its protected workspace configuration includes the
+  Agy `.agents` directory.
+- **Agy launch checks.** Looper refuses workspace hooks and agent definitions in
+  the work directory, added directories, and their subdirectories, and names the
+  configuration path in the refusal.
+
+- **Agy diagnostics.** ACP output, stderr and the CLI log stay in the private
+  run directory until it is cleaned up. Version detection uses an isolated
+  probe directory.
+
+- **Independent Agent Profile overrides for `manager.background` and `gate`**: operators can pin a dedicated read-only-enforcing Agent Profile for background Manager turns (completion, idle check, triage) and Planner user-gate turns via `model_uses.set` / `model_uses.clear` and `loopercli model-uses`, stored in `model_use_profile_overrides` and carried by configuration export/import (`model_use_overrides`). When set, those turns execute in a short-lived read-only side session without changing the main session's resident process or binding, and main flows validate scope/generation/snapshots before committing results and injecting provenance-tagged summaries into the next main turn. When unset, default behavior is unchanged.
+
+- Worker and Reviewer subprocesses use OS process confinement when enabled by an operator. The run record shows the confinement decision, including project exemptions and launch refusals.
+- Enforced confinement refuses hosted Pi and DSH runs unless the project has an explicit exemption.
+
+- Operators can pin an Agent Profile for read-only consults through the model-use API and CLI. A consult checks the chosen Profile against the source session's runtime and provider. Clearing the pin restores seat inheritance.
+- The model-use API reports that Manager handoffs require the previous session to author them.
+
+- Add a Docker example for building a Looper image with a pinned Claude Code CLI
+  and a dedicated login volume.
+
+- Docker Compose deployment with PostgreSQL 16, persistent volumes, and English and Chinese deployment guides. Build the image locally from the repository.
+
+### Changed
+
+- `looper service` in the Looper image directs operators to Docker Compose for lifecycle management.
+
+- **Docker image build definition**: added a multi-stage `Dockerfile`, `.dockerignore`, and PR build verification workflow for building the Looper wheel and non-root base image (no published image yet).
+
+- Open named sessions in the default Manager's dashboard chat. Switch between separate histories, rename or archive a session, and return to the existing main conversation.
+- Task completions, gates and task budget questions follow the named session that started the task.
+- When named sessions are in use, briefs and global budget questions without a configured destination can reach the main dashboard conversation.
+
+- Operators can read and store a global process-confinement mode and a per-project exemption with a reason. The mode defaults to off, so current runs are unchanged. The engine can build a macOS Seatbelt or Linux bubblewrap policy that would refuse reads of the runtime root and outbound connections to the configured database port. A read grant whose resolved path is the runtime root, an ancestor of it, or anything inside it is refused, including built-in auth directories, login files and Keychain exceptions. A directory is not accepted as a prompt, Claude settings, or mcp file grant. A prompt, Claude settings, or mcp path that exists but whose type cannot be determined is refused. A path that is not there yet is unchanged. macOS Seatbelt denies that database TCP port on every address. Linux bubblewrap does not kernel-block the TCP port; it confines the filesystem and unix sockets only. The Seatbelt policy lets setuid `ps` run outside the sandbox so a confined process can still identify processes. Nothing launches under that policy yet. When enforced mode is stored and the host cannot apply it, the dashboard start-up checks include that failure.
+
+### Changed
+
+- A source install without built dashboard assets explains the missing build at start-up and on the dashboard URL.
+
+### Fixed
+
+- **DSH tool-less roles keep the provider key out of the child environment** (`looper/agents/runtimes/dsh.py`, `looper/agents/runtimes/dsh_runner.py`, `looper/agents/runtimes/dsh_bootstrap.mjs`): `[runtimes] dsh = "runner"` and `[runtimes] dsh = "cli"` both omit it. The child reads the key from an inherited descriptor at process start, before its packages load, and supplies it through the credentials service.
+- **The first upstream error is scrubbed before it is stored or emitted** (`looper/agents/runtimes/dsh.py`, `looper/agents/single_run.py`, `runners/dsh/src/failure.ts`, `runners/dsh/src/provider.ts`, `runners/dsh/src/turn.ts`): the raw key and the encodings an error can echo are removed from the message and from every other error field, on the CLI path and the runner path, including an attempt that is not retried.
+- **The DSH session and its bash command each drop provider-key variable names** (`runners/dsh/src/session.ts`, `runners/dsh/src/exec.ts`, `runners/dsh/src/key-env.ts`).
+- **The inherited descriptor is readable only by that child.** The key is not kept for a later launch. A launch that never starts drops its key 30 seconds after it was armed, even while the process is otherwise idle. A key that does not fit in one bounded write is refused.
+- **Encoded forms are registered for DSH only.** Other runners keep the previous diagnostic text for a secret registered as itself.
+
+- Settings → Model uses marks DSH runner profiles as incompatible with Explorer. Explorer requires a CLI launch command, and the spawn tool now reports that requirement before reserving a run.
+
+- Failed Lark and Telegram answers now retry when safe, including with the outbound outbox disabled. Failed answers, including failed card text fallbacks, stay unsettled. Terminal failures stop replay before sending again and appear in Needs you and on the chat status line. Telegram sends with an unknown outcome are shown as uncertain and are never resent.
+
+- **Retrying a send the platform explicitly refused starts a new delivery deadline** ([#2203](https://github.com/foolzzz/looper/pull/2203)): The same outbox row is used again, with the same idempotency key. A new body and the same body both leave the refused state in one update, and that update sets the deadline. A scanner that is already running delivers that committed row even if the caller is cancelled after the update. A retry that cannot read its row does not call the platform. A sent row, an uncertain row, or a failure that was not an explicit refusal is left unchanged. Callers that do not ask for the retry keep the previous behavior, except that replacing a refused body uses the same update and therefore the same new deadline.
+
+- **A claimed outbox send that never reached the platform is sent once** ([#2208](https://github.com/foolzzz/looper/pull/2208)). A `sending` row with no attempt timestamp returns to pending on recovery, for Telegram and Lark, and does not use up a retry. A graceful stop or a cancellation after the timestamp is written, but before the platform call, also sends once and drops that timestamp when this attempt wrote it. If that delivery task is cancelled before it starts, the running scanner releases the claim and sends the row; a cancel after the platform has accepted the call does not. A timestamp left by a kill stays: Telegram becomes `uncertain` and is not sent again, and Lark retries the same idempotency key while its one-hour window holds. A timestamp exactly one hour old is outside that window. A timestamp stored by an earlier attempt is kept.
+
+- The Planner starts work only after saving the plan. If the save still fails after retrying, the task reports a planning failure and can be retried.
+
+- **Lark thread replies stay in their thread across restarts and cache evictions** ([#2200](https://github.com/foolzzz/looper/issues/2200)): inbound Lark messages now record `reply_in_thread` on their persisted `reply_route` (and task `origin_reply_route` copies keep it), and outbound Lark sends (answers, cards, status lines, task progress, and restart replays) treat the envelope's `reply_route` as authoritative over the in-memory `_correlation_chat`, `_group_message` and `_thread_messages` caches. Envelopes stored without the flag keep the existing cache fallback; answers and live task progress outside threads remain unchanged.
+
+- **Tool schemas declare array items**
+  ([#2224](https://github.com/foolzzz/looper/issues/2224)): every array in a
+  tool schema Looper hands to a model now declares its `items` (room post
+  `to`/`files`/`commits`, catalog `roles`, ledger `refs`, settings
+  `add`/`remove`). Backends that validate tool declarations strictly, such as
+  the Gemini backend behind agy, rejected the whole request with HTTP 400
+  before. A test walks every model-facing tool schema and fails on an array
+  without `items`. Accepted tool arguments do not change: the tool argument
+  check already refused non-string entries in these arrays.
+
+### Internal
+
+Validate each agent launch's role against its model use when constructing the launch.
+
+- **RFC 0001: model uses are configurable** ([#2177](https://github.com/foolzzz/looper/pull/2177)): adds `rfc/0001-model-uses-are-configurable.md` and its module-level static check (`tests/test_model_use_launch_sites.py`), while documenting the static check's known gaps (untyped-helper `replace` dict/`**changes` updates, local `replace` aliases, `functools.partial`, `getattr`, and reflective `Launch` lookups) for runtime enforcement at the `Launch` construction boundary in [#2205](https://github.com/foolzzz/looper/issues/2205).
+
+## [2.15.63] - 2026-12-05
+
+Frozen at `3b43efa190e067ab04adc33e42ad33628c768240`: everything merged to main after the v2.15.62 release merge ([#2160](https://github.com/foolzzz/looper/pull/2160)): #2123, #2159, #2127, #2155, #2158, #2161, #2104, #2162, #2092, #2163, #2166, #2167, #2165, #2171, #2193. Three migrations (2340, 2380 and 2390, additive); no dependency change.
+
+### Changed
+
+- **The cost guard separates a missing price from a run without a reported cost** ([#2155](https://github.com/foolzzz/looper/pull/2155)): a scope that showed `unknown` only because of interrupted, token-bearing records of a priced model now shows `estimated`, and the estimated dollars count toward caps; a subscription run without a per-token price no longer makes a scope `unknown`; only a genuine missing catalog price on a priced account stays `unknown`. The cost guard snapshot gains additive fields (`unpriced_models`, `estimated_runs`, `subscription_unpriced_runs`, `costless_runs`); `unknown_models` stays. The dashboard headroom line and the settings table show the typed states. Nothing is written back to stored records.
+- **The model-request limit of a resident turn now follows the role's `max_turns`, and its default rises from 30 to 10000** ([#2104](https://github.com/foolzzz/looper/pull/2104)): on DSH, Pi and API runtimes a Manager or Planner turn used to stop at 30 model requests (one-shot runs at 1000). An installation that never set `max_turns` changes too: its limit becomes 10000. An installation that set `max_turns` for Claude Code now gets the same value as the request limit on these runtimes and may reach it at once. A planning turn at the limit is continued up to 3 more times; if planning is still at the limit, the task is stopped with `planner_request_cap` instead of failed, and Start (or `task_control.restart`, mode `continue`) continues it. Migration 2340 widens the `tasks.fail_kind` check. Set a role's Max Turns in Settings → Roles to choose another limit.
+- **An unreachable database no longer stops `looper serve`** ([#2162](https://github.com/foolzzz/looper/pull/2162)): when PostgreSQL cannot be reached at start (connection refused or reset, a timeout, DNS failure, or the server still starting up or shutting down) the process stays up in a degraded state that answers liveness and retries with capped backoff, then finishes the normal start-up once the database answers, with no restart. A wrong password, a missing database or a malformed connection string is a configuration error and still exits with the same message as before. The degraded log records the redacted original cause once on entry and once whenever the error class changes, never the password, host, port or connection URL.
+
+### Added
+
+- **Host-level admission for heavy work** ([#2127](https://github.com/foolzzz/looper/pull/2127)): operator-only `host_admission.get`, `.update` and `.release`; mode `off` (default), `observe` (counts and logs what it would hold, never delays) or `enforce` (delays new Worker and Reviewer starts, acceptance checks and wait-command checks while the host is overloaded). Background work gives up after 30 minutes with the transient failure cause `host_overload`; a user task is never failed automatically, appears in "needs you" after 10 minutes and can be released. Manager and Planner turns are never gated. Migration 2380 widens the `llm_records` failure check.
+- **Escalation ladder, first layer** ([#2123](https://github.com/foolzzz/looper/pull/2123)): operator-only `ladder_settings.get` and `.update` (project `ladder` off/on, `ladder_strong_profile`, `ladder_repeat` 2 to 3), the typed five-level state machine, and a nullable `step_attempts.ladder_level`. Default off, and nothing in the Planner uses it yet, so no run changes. Migration 2390 adds four nullable columns.
+- **The task Manager can run on the DSH runner path** ([#2092](https://github.com/foolzzz/looper/pull/2092)): a task's own Manager session can use a profile on the DSH runner (`[runtimes] dsh = "runner"`), with file tools limited to the task directory, no MCP, and the same direct-mode environment cleanup as the Claude Code session; the CLI path (`dsh = "cli"`) is refused with a typed reason. The session's reported tools and roots are checked against what was asked and a mismatch stops it with `runner_setup_mismatch`. New typed refusals on this path: `mcp_unsupported_on_runtime`, `outbound_review_unavailable`, `sandbox_required_runtime_unsupported`. Choosing a runtime without a shell sandbox for the task Manager stays an operator act. Nothing changes until a profile on the DSH runner is chosen for the task Manager.
+
+### Fixed
+
+- **An API client's task creation accepts `start: false`** ([#2161](https://github.com/foolzzz/looper/pull/2161)): the client write policy treated the explicit boolean `start: false` as an operator-only field and refused the call, although a client-created task never starts in the creation call, so it is the same as omitting the field. It is now normalized away as a no-op and the task is created ready; `start: true` and any non-boolean `start` value stay refused, and no other field is loosened. Operators are unaffected.
+- **A channel stop no longer leaves a sent outbound message undelivered** ([#2165](https://github.com/foolzzz/looper/pull/2165)): the Lark, Telegram and Web outbound loops mark a message delivered only after its send finishes, and the mark lands in memory with no await after the send returned (its journal write is queued and awaited by the bus shutdown), so a stop cannot fall between the send and the mark and a restart never replays (and re-sends) an answer that already went out. Previously the mark ran after the subscription's `yield` and could be cancelled together with the loop. A stop that lands while Telegram, or Lark without the outbound gateway, is finishing an answer it already sent can still send that answer once more after the restart; see the release notes.
+- Hold channel writes during startup until both stop-signal handlers are installed. Journal replay can then send messages without the startup window where an early stop could cause a duplicate on restart. ([#2193](https://github.com/foolzzz/looper/pull/2193)) Lark, Telegram, web and the outbox wait until the service has installed its stop handlers, so a stop during start-up sends nothing before that point and no message is sent twice after the restart. If start-up does not reach that point within 60 s the sends go out anyway, and this is shown as a WARNING log line, a start-up self-check line and the `outbound_startup_gate` field of system health and status. The first sends after a start wait a little longer (median 42.626 ms, was 2.075 ms, +40.551 ms).
+
+### Internal
+
+- **Changelog fragments, one file per pull request** ([#2158](https://github.com/foolzzz/looper/pull/2158)): each pull request adds a Markdown file under `changes/` instead of editing `CHANGELOG.md`; the release step assembles every fragment and the remaining `Unreleased` entries into the new version section, and a pull-request check asks for a fragment when code under `looper/` or `web/src/` changes. Tooling, tests and documentation only; no runtime behaviour change.
+- **CI: shard 4 of the runner pool back on tmpfs, memory breakdown in the CI report** ([#2159](https://github.com/foolzzz/looper/pull/2159)): CI only; no product behaviour.
+- **CI: each shard imports only the test files it can run** ([#2163](https://github.com/foolzzz/looper/pull/2163)): under xdist the shard plan is built once at collection time and each worker skips files its shard never owns, with every test's shard assignment unchanged; CI only, no product behaviour.
+
+## [2.15.62] - 2026-12-05
+
+Frozen at `1b85a9e708fd31714fdf7535e3c86ec0d85d07d7`: everything merged to main after the v2.15.61 release merge ([#2154](https://github.com/foolzzz/looper/pull/2154)): #2124, #2133, #2086, #2147, #2156, #2157, #2114, #2015, #2134, #2149, #2096, #2153, #2151, #2143, #2102, #2111. Two migrations (2410 and 2420, each adds a nullable column); no dependency change.
+
+### Changed
+
+- **API clients read and control only their own tasks** ([#2124](https://github.com/foolzzz/looper/pull/2124)): every other change an API client token made is refused with 403 `forbidden` ("This change needs the operator: use the dashboard, or the CLI with the operator token."); eight kinds (configuration export and import, the system check, provider endpoints and environment, gateway aliases, model routing, commands and environment variables, concurrency, discarding a workspace, schedule cursor) are never open to a client. `loopercli task-create --no-start` from a client is refused; drop `--no-start`.
+- **A configuration export without secrets keeps environment variable names only** ([#2133](https://github.com/foolzzz/looper/pull/2133)); importing it keeps the stored values.
+
+### Added
+
+- **Operator session operations** ([#2086](https://github.com/foolzzz/looper/pull/2086)): create, rename, archive and restore named dashboard sessions of the default Manager (operator only).
+- **Profile fallbacks are visible, and a switch can refuse a cross-runtime fallback** ([#2147](https://github.com/foolzzz/looper/pull/2147)): `model_uses.cross_runtime_fallback`, `allow` by default.
+- **Task container memory cap and removal after 7 days** ([#2149](https://github.com/foolzzz/looper/pull/2149)): only with the task container guard on (default off); migrations 2410 and 2420.
+- **One operator notice after a Lark catch-up that dropped messages** ([#2156](https://github.com/foolzzz/looper/pull/2156)).
+- **`looper service status` says when the database's Docker is not running** ([#2157](https://github.com/foolzzz/looper/pull/2157)).
+- **Needs-you: a read-only list tool, and every acknowledge or reject confirms** ([#2114](https://github.com/foolzzz/looper/pull/2114)): with `attention.manager_ack.enabled` on, default off.
+
+### Fixed
+
+- **obs-srv vault peripheral behaviours** ([#2015](https://github.com/foolzzz/looper/pull/2015)), **the interruption hint after an operator stop and restart** ([#2134](https://github.com/foolzzz/looper/pull/2134), `worker.interrupted_hint.enabled`, default off), **delivery marks off the event loop** ([#2096](https://github.com/foolzzz/looper/pull/2096)), **a resume that died before the readback** ([#2151](https://github.com/foolzzz/looper/pull/2151)) and **the subscription recorder's unparsable streams** ([#2153](https://github.com/foolzzz/looper/pull/2153)).
+
+### Internal
+
+- **Tests, CI and evals** ([#2143](https://github.com/foolzzz/looper/pull/2143), [#2102](https://github.com/foolzzz/looper/pull/2102), [#2111](https://github.com/foolzzz/looper/pull/2111)): shared test schema, scaled speed bounds, new eval cases. No product behaviour.
+
+## [2.15.61] - 2026-12-05
+
+Frozen at `0dbd491d75dbe40926cdc25e44020c2ebf3b4543`: everything merged to main after the v2.15.60 cut `a5ad0bd1f` except the v2.15.60 release merge ([#2142](https://github.com/foolzzz/looper/pull/2142)): #2140, #2132, #2120, #2112, #2148, #2144, #2150, #2115, #2145, #2131, #2138. No migration and no dependency change.
+
+### Added
+
+- **Card buttons on the lark-cli channel** ([#2144](https://github.com/foolzzz/looper/pull/2144)): with `cards.actions.enabled` on, the lark-cli channel sends cards with buttons, updates them with the result of a press and reads presses from a second lark-cli consumer. Default off; nothing changes until enabled.
+- **The number of daily message backups kept is configurable** ([#2145](https://github.com/foolzzz/looper/pull/2145)): `[backup] messages_keep` in the ops file, 1 to 60, default 7 (unchanged). An existing backup directory with group or other permissions is tightened to 0700 before the next backup.
+- **Usage-limit pauses and refusals are visible** ([#2138](https://github.com/foolzzz/looper/pull/2138)): with `engine.admission.enabled` on, one alert when an account's background lane pauses and one when it resumes, held firings stay due with a typed `usage_hold`, and a synthetic refusal freezes the account until its reset; `engine.limit_signals.enabled` also records the rejected window. Both default off; nothing changes until enabled.
+
+### Internal
+
+- **CI pool and evals** ([#2140](https://github.com/foolzzz/looper/pull/2140), [#2148](https://github.com/foolzzz/looper/pull/2148), [#2150](https://github.com/foolzzz/looper/pull/2150), [#2112](https://github.com/foolzzz/looper/pull/2112), [#2115](https://github.com/foolzzz/looper/pull/2115), [#2131](https://github.com/foolzzz/looper/pull/2131)): pool-job workarounds removed, a pod reserved for the summary job, a memory breakdown in the CI report, and eval expectations and the `worker_interrupted` grader corrected. No product behaviour.
+
+### Changed
+
+- API clients can read and work on their own tasks; every other change needs the operator, in the dashboard or the CLI with the operator token. A client may create a task in an existing project from its requirement and title (the task runs in the project's default directory; a directory, Agent Profiles, a workflow or other task options are the operator's choice), add to it, start, stop, restart or cancel it and answer its user gates — only for tasks that client created; a task created before, or by the operator, is not its own — and probe a runtime or reset a schedule's Planner session. It can no longer change projects, Agent Profiles, role and harness prompts, settings, skills and installs, Managers and their templates, project knowledge, schedules, providers and models, other tasks or a task's requirement and configuration. A request-and-confirm flow for clients follows for some of these changes; configuration export and import, the system check, provider endpoints and environment, gateway aliases, model routing, commands and environment variables, concurrency, discarding a workspace and moving a schedule's cursor stay the operator's alone, and a client's call that carries any of them is refused whole with a message that names which.
+- **A configuration export without secrets no longer contains env values (provider, settings layers, MCP, command schedules); it keeps the names.** Each value is the secret placeholder; "include secrets" writes them as before. Importing such a file keeps the values already stored; a variable the file has no stored value for is left out and listed under the secrets still to fill in.
+- **Sign-in is separate from the operator token, and credentials are accepted from this machine only** ([#2120](https://github.com/foolzzz/looper/pull/2120)). Every item below has a way to undo or adjust it:
+  - Browser sessions are now signed with their own key (`session-key` in the runtime root), no longer with the operator token. After the upgrade every browser signs in once (a new password sign-in or "looper dashboard"). From then on, changing the operator token no longer signs browsers out. To sign everyone out later, delete `session-key` and restart.
+  - The operator token (as a Bearer token), agent tokens, `lmr_` and `lpc_` tokens are accepted only on a direct connection from this machine: the caller is on loopback or on the address the server itself listens on, the Host names this machine, and the request carries no reverse-proxy header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `Via`). A request from another machine, or one that passed through a reverse proxy, now gets 401 with these credentials. Browsers keep working through a proxy with their password session. Looper's own agents, keeper, runners and schedules run on this machine and are unchanged. To manage a remote server, sign in to its dashboard, or run `loopercli` on the server itself; there is no switch that accepts these tokens from other machines.
+  - An API client token (`lpc_`) can no longer export or import the configuration (including the export file the Manager tool writes) or run `system.check`. Use the operator token: `loopercli config ...` and `loopercli doctor` now need `--operator-token-file <file>`.
+  - A server on a non-loopback address now refuses requests whose Host is not an IP address, `localhost`, the host of `public_url`, or a name listed in the new `allowed_hosts` of the `[server]` section of the ops file (file only, for example `allowed_hosts = ["mac.local"]`); the refusal names the setting. A loopback server now also accepts the host of `public_url` and the names in `allowed_hosts`. To undo, list the name you use in `allowed_hosts`.
+  - Failed password sign-ins are limited per source and the counts survive a restart (`login-limits` in the runtime root): five failures lock that source for 60 seconds, doubling up to 900. There is no longer one global lock, so one source's failures never lock another source or the owner signing in on this machine; many failures within ten minutes only log a warning and show as `sign-in attempts` in the startup self-check. A forwarding header never chooses the source: requests that arrive through a proxy on this machine share one count, or, if the proxy appends `X-Forwarded-For` and you set `trusted_proxy = true` in the `[server]` section of the ops file, count per client address. If the owner is locked out, sign in at this machine with "looper dashboard", or delete `login-limits` and restart.
+- **An API client chat with a scenario Manager runs in the client's own session with that Manager** ([#2132](https://github.com/foolzzz/looper/pull/2132)): the Manager's persona and task scope stay in the turn, the tools are the Manager's own tools that the API client allowlist names, and a client turn never confirms a pending operation (a high-risk call is refused; only the operator can authorize it). The operator's own chats and a client's chat with the default Manager are unchanged.
+
+## [2.15.60] - 2026-12-04
+
+Frozen at `a5ad0bd1f4eece694d0c265ef3e179508169e84a`: everything merged to main after the v2.15.59 cut `d9494e899` except the v2.15.59 release merge ([#2130](https://github.com/foolzzz/looper/pull/2130)): #2135, #2136, #2106, #2122 (merged as #2141), #2137. One migration (`task_containers`, order 2360) and no dependency change.
+
+### Changed
+
+- **A control-plane lock check that times out or errors keeps the service in its degraded mode instead of ending it** ([#2135](https://github.com/foolzzz/looper/pull/2135)): it exits only when another server is seen holding the lock or nobody holds it; the service exited once under database stalls and no longer does.
+- **A planned restart no longer waits for subscription runs that wait for a model slot** ([#2136](https://github.com/foolzzz/looper/pull/2136)): they are interrupted, the next firing reads the same window.
+- **Internal/CI: pool shard 4's test database keeps its data on the node's disk instead of the 10 GB tmpfs** ([#2137](https://github.com/foolzzz/looper/pull/2137)): CI only, no user-facing behaviour.
+- **A stopped task's own containers are paused by an operator switch, default off; container registry and lifecycle** ([#2106](https://github.com/foolzzz/looper/pull/2106), [#2122](https://github.com/foolzzz/looper/pull/2122)): `task_containers.guard.enabled`, new table `task_containers` (migration order 2360), one background steward, stop after `stop_after_hours` (default 24), no removal unless `remove_after_days` is set.
+
+## [2.15.59] - 2026-12-04
+
+Frozen at `d9494e899`: everything merged to main after the v2.15.58 cut `c1f7f9d5d` except the v2.15.58 release merge ([#2113](https://github.com/foolzzz/looper/pull/2113)): #2019, #2022, #2052, #2091, #2101, #2118, #1920, #2038, #2049, #2064, #2098, #2110 and #2128. No migration and no dependency change.
+
+### Changed
+
+- **Leads and intents extraction, and on-request intent recognition, now default to on** ([#2038](https://github.com/foolzzz/looper/pull/2038)): `leads.enabled`, `intents.enabled` and `intents.on_request.enabled` are on when no value has ever been stored. An installation with a confirmed, enabled leads or intents subscription that never stored the switch starts paid model extraction after the upgrade; installations without such a subscription are unchanged. New spend is bounded at $18 per day with one subscription of each kind: leads $10 plus intents $3 (each subscription's daily budget) plus the on-request recognition cap of $5 over 24 hours (`intents.on_request.daily_cap_usd`, default 5, range 0 to 100). The triage budget of $3 is unchanged. Before the first paid extraction a one-time notice is written to Needs you; if it cannot be written, nothing is extracted. To switch off: `loopercli leads settings-put --no-enabled`, `loopercli intents settings-put --no-enabled`, `loopercli intent-recognitions settings-put --no-enabled`, or `loopercli intent-recognitions settings-put --daily-cap-usd 0`.
+- **A server bound beyond loopback without a dashboard password refuses to start** ([#2110](https://github.com/foolzzz/looper/pull/2110)): also on upgrade (`looper service install`, `restart` and `upgrade` refuse before stopping anything); set a password first with `looper auth set-password`. A loopback bind without a password keeps working and logs one notice. A new install gets a random user name and password, kept in a local 0600 file until the password is changed (`looper auth show-password`); `loopercli login --local` gives `loopercli` its own client token.
+- **Clean kept runs survive an unconfirmed control-plane lock exit** ([#2101](https://github.com/foolzzz/looper/pull/2101)): they are handed to the next server (exit code 75 is a planned restart), and a lock degraded for 10 minutes while still ours restarts the server in a planned way; the delayed resume reads the stored step columns.
+- **Agent processes start on a worker thread** ([#2064](https://github.com/foolzzz/looper/pull/2064)): the event loop is no longer held during the fork and exec of Worker, Planner, keeper, gate and wait-service starts.
+- **The task Manager's runtime checks decide by capability, with a new `task_manager_direct_sandbox` setting** ([#2091](https://github.com/foolzzz/looper/pull/2091)): moving the task Manager's profile onto a runtime without a shell sandbox is refused for the Manager tool and API clients (operator only); default `not_required`, the Claude Code launch is unchanged.
+- **A resumed Claude session with lower reported totals records the turn's own usage** ([#2049](https://github.com/foolzzz/looper/pull/2049)).
+- **Work conversation full screen and a collapsible global sidebar** ([#2019](https://github.com/foolzzz/looper/pull/2019)).
+- **The experimental DSH sdk Worker path gets a read-only guard, pull-only steer and tool deadlines** ([#2022](https://github.com/foolzzz/looper/pull/2022)) (default off).
+- **A bridge pass reads its name files off the event-loop thread** ([#2052](https://github.com/foolzzz/looper/pull/2052)).
+- **CI only: failed pool-shard tests are rerun once and flaky ones recorded** ([#2098](https://github.com/foolzzz/looper/pull/2098)); **the loop-tick timing test is retried once on the pool** ([#2118](https://github.com/foolzzz/looper/pull/2118)); **the pool's PostgreSQL image comes through a Docker Hub mirror** ([#2128](https://github.com/foolzzz/looper/pull/2128)).
+
+### Added
+
+- **A default-off desktop RPC contract and in-memory driver** ([#1920](https://github.com/foolzzz/looper/pull/1920)): nothing in the service starts the listener.
+
 ## [2.15.58] - 2026-12-04
 
 Frozen at `c1f7f9d5d` (the merge of [#2103](https://github.com/foolzzz/looper/pull/2103)): everything merged to main after the v2.15.57 cut `96f53f13c` except the v2.15.57 release merge ([#2109](https://github.com/foolzzz/looper/pull/2109)): [#2103](https://github.com/foolzzz/looper/pull/2103). No migration and no dependency change.

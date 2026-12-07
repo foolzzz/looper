@@ -1,0 +1,62 @@
+services:
+  postgres:
+    # postgres:16-bookworm (multi-architecture index)
+    image: postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    environment:
+      POSTGRES_DB: looper
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+    secrets:
+      - postgres_admin_password
+      - looper_db_password
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./docker/compose/init-db.sh:/docker-entrypoint-initdb.d/10-looper.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "looper"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  looper:
+    image: ${LOOPER_IMAGE:-looper:local}
+    pull_policy: ${LOOPER_PULL_POLICY:-build}
+    build:
+      context: .
+      target: runtime
+      args:
+        DEPS_EXCLUDE_NEWER: ${LOOPER_DEPS_EXCLUDE_NEWER:-2026-12-06T07:05:49Z}
+    user: "10001:10001"
+    init: true
+    environment:
+      LOOPER_CONTAINER: "1"
+      TZ: ${TZ:-UTC}
+    entrypoint: ["python", "/opt/looper-compose/start.py"]
+    command: []
+    secrets:
+      - looper_db_password
+    ports:
+      - "127.0.0.1:${LOOPER_PORT:-8767}:8767"
+    volumes:
+      - runtime:/var/lib/looper
+      - ./docker/compose:/opt/looper-compose:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "/opt/looper-compose/health.py"]
+      interval: 10s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
+
+volumes:
+  database:
+  runtime:
+
+secrets:
+  postgres_admin_password:
+    file: ${LOOPER_SECRETS_DIR:-./docker/secrets}/postgres_admin_password
+  looper_db_password:
+    file: ${LOOPER_SECRETS_DIR:-./docker/secrets}/looper_db_password

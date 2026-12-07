@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from . import failures, live_runs, output_gate, proc_tree
 from .live_runs import LiveRun
-from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, request_context, request_tokens, run_usage
+from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, request_context, request_tokens, run_usage, turn_tokens
 from .system_prompt_mode import SystemPromptMode
 
 if TYPE_CHECKING:
@@ -37,6 +37,11 @@ if TYPE_CHECKING:
     from .system_prompt import SystemPrompt
 
 logger = logging.getLogger(__name__)
+
+# A resumed session's totals fell and the turn's own output is this small a part of the reported total: see
+# ``ResidentClaude._reset_usage``.
+_RESET_OUTPUT_FACTOR = 4
+_RESET_OUTPUT_MARGIN = 2000
 
 
 # --- What an agent's Claude Code loads ---
@@ -1136,6 +1141,23 @@ class ResidentClaude:
         process = self._process
         return process is not None and process.returncode is None and not (self._output is not None and self._output.ended)
 
+    async def gone(self, grace: float) -> bool:
+        """True when no process runs, or one whose stdin is closed has been reaped within ``grace`` seconds.
+
+        A process that exits closes its stdin before the loop reaps it, so ``running`` can still be true for a
+        moment after a control request failed on the closed pipe."""
+        if not self.running:
+            return True
+        process = self._process
+        if process is None or process.stdin is None or not process.stdin.is_closing():
+            return False
+        try:
+            async with asyncio.timeout(grace):
+                await process.wait()
+        except TimeoutError:
+            return not self.running
+        return True
+
     @property
     def command(self) -> list[str]:
         """The running process's command; empty when none runs."""
@@ -1654,8 +1676,43 @@ class ResidentClaude:
         """A turn's own cost and tokens: its result's running totals less the previous ones."""
         own = run_usage(result_event, before=self._totals, price=self._price)
         if result_event is not None:
-            self._totals = self._totals.updated(reported_totals(result_event, self._price))
+            reported = reported_totals(result_event, self._price)
+            if (reset := self._reset_usage(result_event, reported)) is not None:
+                own = reset
+            self._totals = self._totals.updated(reported)
         return own
+
+    def _reset_usage(self, result_event: dict[str, Any], reported: Usage) -> Usage | None:
+        """The turn's own usage when a resumed session reported totals below the previous ones, else None.
+
+        ``Usage.since`` reads a lower total as "counted from zero again", which holds for a fresh session but not for
+        a resume that brought back only part of the history: the whole total would be billed to this turn. A reset
+        is: some reported total field below its previous value, and the reported output more than
+        ``_RESET_OUTPUT_FACTOR`` times the turn's own ``result.usage`` output and ``_RESET_OUTPUT_MARGIN`` above it
+        (a fresh session's first turn reports about its own output). Then the turn is its own main-loop tokens priced
+        as the single model of ``modelUsage``; sub-agent and compaction spend inside the turn is therefore
+        under-counted, and ``cost_reset`` on the result keeps the reported numbers. With several models, no price or
+        no own usage, nothing is changed.
+        """
+        before = self._totals
+        models = result_event.get("modelUsage")
+        own = turn_tokens(result_event)
+        if (self._price is None or not isinstance(models, dict) or len(models) != 1 or own.output_tokens is None
+                or reported.output_tokens is None or not before.output_tokens):
+            return None
+        fell = any(now is not None and prev and now < prev for prev, now in (
+            (getattr(before, name), getattr(reported, name)) for name in
+            ("cost_usd", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")))
+        if not (fell and reported.output_tokens > _RESET_OUTPUT_FACTOR * own.output_tokens
+                and reported.output_tokens - own.output_tokens > _RESET_OUTPUT_MARGIN):
+            return None
+        cost = self._price(str(next(iter(models))), own)
+        if cost is None:
+            return None
+        result_event["cost_reset"] = {"reported_total": reported.cost_usd, "previous_total": before.cost_usd}
+        logger.warning("%s: the session's reported totals fell (cost %s -> %s); recording the turn's own usage",
+                       self.label, before.cost_usd, reported.cost_usd)
+        return replace(own, cost_usd=cost)
 
     def _on_stop(self) -> None:
         """The running turn's cancel was requested: interrupt it (once). The turn is ``run_turn``'s until it returns,
@@ -2026,6 +2083,7 @@ class ClaudeRunRecorder:
         self._model: str | None = None
         self._model_display: str | None = None
         self._model_reported: str | None = None
+        self._models_reported: list[str] = []
         self._context_tokens: int | None = None  # the prompt of the run's latest main-loop request
         self._compactions: list[dict[str, Any]] = []
         self._request_observed = False
@@ -2203,7 +2261,12 @@ class ClaudeRunRecorder:
         rebuilds the run's usage but is not new: its tokens are not counted in the run's TPM again."""
         self._evidence.observe(event)
         self._request_observed = self._request_observed or self._runtime().is_model_event(event)
-        self._model_reported = self._runtime().reported_model(event) or self._model_reported
+        runtime = self._runtime()
+        reported_model = runtime.reported_model(event)
+        self._model_reported = reported_model or self._model_reported
+        if (reported_model and runtime.type == "claude-code" and event.get("parent_tool_use_id") is None
+                and reported_model not in self._models_reported):
+            self._models_reported.append(reported_model)
         if event.get("type") == "system" and event.get("subtype") == "status":
             if event.get("status") == "compacting":
                 self._compacting = True
@@ -2260,7 +2323,7 @@ class ClaudeRunRecorder:
         from . import limit_signals
 
         await output_gate.wait_open()
-        if event.get("type") in ("rate_limit_event", limit_signals.CODEX_EVENT):
+        if limit_signals.is_signal(event):
             await limit_signals.observe(event, self._provider().id, self._record_id)
         if event.get("type") == limit_signals.CODEX_EVENT:
             return
@@ -2472,6 +2535,8 @@ class ClaudeRunRecorder:
         if denials := self._runtime().permission_denials(result_event):
             notes["permission_denials"] = denials
         notes.update(self._runtime().result_notes(result_event))
+        if isinstance(reset := result.get("cost_reset"), dict):
+            notes["cost_reset"] = reset  # set by ResidentClaude.turn_usage: the turn's usage is not the reported total
         await self._close(
             status or (RecordStatus.COMPLETED if succeeded else RecordStatus.FAILED),
             output_text=output_text, session_id=result.get("session_id"), usage=usage,
@@ -2599,8 +2664,8 @@ class ClaudeRunRecorder:
 
         # A run that failed, or whose own report says its step failed, gets a failure class; one Looper stopped
         # does not.
-        basis = (self._failure_basis or (self._result, outcome, None)) \
-            if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
+        settlement = self._failure_basis or (self._result, outcome, None)
+        basis = settlement if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
         if not self._keep_output:
             output_text = None
         from .llmrec.control import release
@@ -2614,6 +2679,8 @@ class ClaudeRunRecorder:
 
                 cost = replace(cost, source=CostSource.PROVIDER_PRICE)
             usage = cost.usage
+            has_call_evidence = (self._request_observed or usage.cost_usd is not None
+                                 or any(usage.to_dict().values()))
             if self._spend is not None and self._spend.unknown_models:
                 from .runtimes import CostSource
 
@@ -2628,8 +2695,19 @@ class ClaudeRunRecorder:
                     metadata["unknown_price_models"] = sorted(self._spend.unknown_models)
             if self._model_reported:
                 metadata = {"model_reported": self._model_reported, **(metadata or {})}
+            if self._models_reported:
+                # Copy so a later reader cannot append to the recorder's own list.
+                metadata = {**(metadata or {}), "models_reported": list(self._models_reported)}
             if self._model_display:
                 metadata = {"model_display": self._model_display, **(metadata or {})}
+            launch_model = self._launch.model if self._launch is not None else None
+            if self._model and launch_model and self._model != launch_model:
+                from .runtimes.pricing import account_aliases, base_model
+
+                resolved = account_aliases(self._provider()).get(base_model(launch_model))
+                if resolved is None or base_model(self._model) != base_model(resolved):
+                    logger.info("%s: runtime init model %r differs from launch model %r for record %s",
+                                self._agent_id, self._model, launch_model, self._record_id)
             fields = {
                 "status": status.value,
                 "output_text": output_text,
@@ -2643,7 +2721,7 @@ class ClaudeRunRecorder:
                 "context_tokens": self._context_tokens,
                 "compactions": self._compactions,
                 "duration_ms": int((_clock() - self._started) * 1000),
-                "model": self._model,
+                "model": self._model or self._model_reported or (launch_model if has_call_evidence else None),
                 "error": error,
                 "outcome": outcome,
                 **({"metadata": metadata} if metadata else {}),
@@ -2684,18 +2762,32 @@ class ClaudeRunRecorder:
                 # Claude Code synthesizes zero cache counts even when upstream omitted them.
                 fields.update(cache_read_tokens=None, cache_creation_tokens=None)
 
-        try:
-            await llm_records.finish_record(self._record_id, **fields)
-        except Exception:
-            logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
-            await asyncio.sleep(_CLOSE_RETRY_SEC)
-            await llm_records.finish_record(self._record_id, **fields)
         from . import cost_guard
 
+        try:
+            try:
+                await llm_records.finish_record(self._record_id, **fields)
+            except Exception:
+                logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
+                await asyncio.sleep(_CLOSE_RETRY_SEC)
+                await llm_records.finish_record(self._record_id, **fields)
+        except (Exception, asyncio.CancelledError):
+            cost_guard.defer_finish(self._record_id, fields)
+            raise
+
+        from .runtimes import AuthKind
+        from .run_usage import Usage
+
+        settled_usage = Usage(input_tokens=fields.get("input_tokens"), output_tokens=fields.get("output_tokens"),
+                              cache_read_tokens=fields.get("cache_read_tokens"),
+                              cache_creation_tokens=fields.get("cache_creation_tokens"))
         await cost_guard.finish(self._record_id, cost_usd=fields.get("cost_usd"),
                                 cost_source=fields.get("cost_source"),
                                 model=self._model_reported or fields.get("model"),
-                                unknown_models=(fields.get("metadata") or {}).get("unknown_price_models", ()))
+                                unknown_models=(fields.get("metadata") or {}).get("unknown_price_models", ()),
+                                usage=settled_usage,
+                                price=self._launch.price if self._launch is not None else None,
+                                subscription=self._provider().auth is AuthKind.OAUTH)
 
     def _closed_write(self, write: asyncio.Task[None]) -> None:
         _closing.discard(write)

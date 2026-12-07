@@ -28,19 +28,6 @@ def dedupe_key(event_id: int) -> str:
     return f"triage:{event_id}"
 
 
-async def _web_session(conn: Any) -> str | None:
-    """The operator's most recently active dashboard chat session with the default Manager: filtered to the
-    operator's dashboard first (not another channel's, not an API client's, not a Planner thread, not an operator
-    session's ``op-`` thread: main's triage reply would not be in that session's context), then the newest."""
-    return await conn.fetchval(
-        "SELECT m.session_id FROM chat_messages m LEFT JOIN chat_threads t USING (session_id) "
-        "WHERE m.channel = 'web' AND NOT starts_with(m.session_id, $2) AND NOT starts_with(m.session_id, 'op-') "
-        "AND t.client_id IS NULL "
-        "AND coalesce(t.manager_id, 'manager') = $1 "
-        "GROUP BY m.session_id ORDER BY max(m.created_at) DESC, max(m.id) DESC LIMIT 1",
-        DEFAULT_MANAGER_ID, db_chat.PLANNER_THREAD_PREFIX)
-
-
 async def hand_off(conn: Any, run_id: str) -> list[int]:
     """Write the handoff of each important event of ``run_id`` that owns a window message and has none yet; the
     ``manager_events`` ids written. Called after the run's window is stored, in the same transaction."""
@@ -50,7 +37,7 @@ async def hand_off(conn: Any, run_id: str) -> list[int]:
     if not events:
         return []
     dm = await operator_dm_target()
-    session = None if dm is not None else await _web_session(conn)
+    session = None if dm is not None else await db_chat.latest_main_web_thread(conn)
     if dm is not None:
         where = {"target_kind": "dm", "channel_id": dm.channel_id, "chat": dm.chat, "session_key": None}
     elif session is not None:

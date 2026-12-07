@@ -123,6 +123,26 @@ async def mark_sent(event_id: int, *, pool: Db | None = None) -> None:
         "WHERE id = $1 AND sent_at IS NULL", event_id)
 
 
+async def skip_pending(event_id: int, *, reason: str, pool: Db | None = None) -> bool:
+    """Move a pending event to ``skipped`` with ``reason`` before any turn or expiry can claim it."""
+    result = await (pool or get_pool()).execute(
+        "UPDATE manager_events SET state = 'skipped', reason = $2, due_at = NULL, "
+        "finished_at = COALESCE(finished_at, now()) WHERE id = $1 AND state = 'pending'",
+        event_id, reason)
+    return result.endswith(" 1")
+
+
+async def skip_sending_fallback(event_id: int, *, reason: str, pool: Db | None = None) -> bool:
+    """Settle a fallback notice currently ``sending`` as ``skipped`` with ``reason`` when a product rule keeps it
+    off the chat, so ``settle_delivery`` and later retry passes do not send it again."""
+    result = await (pool or get_pool()).execute(
+        "UPDATE manager_events SET state = 'skipped', reason = $2, delivery = NULL, delivery_at = NULL, "
+        "delivery_error = NULL, delivery_claim = NULL, finished_at = COALESCE(finished_at, now()) "
+        "WHERE id = $1 AND state = 'fallback' AND delivery = 'sending'",
+        event_id, reason)
+    return result.endswith(" 1")
+
+
 async def pending_one(manager_id: str, channel_id: str, chat: str, *, pool: Db | None = None) -> dict[str, Any] | None:
     """The chat's oldest pending event, unclaimed (what the next completion turn would tell first); None when none."""
     row = await (pool or get_pool()).fetchrow(

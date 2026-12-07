@@ -34,3 +34,9 @@ def _configured_pool(root, monkeypatch, project):
         end_subagents=AsyncMock(), revoke_run=Mock(), export_run=Mock(return_value=None),
     )
     return pool
+
+
+
+def _baseline_launch(*args, role, **kwargs):
+    """Construct a launch for an extracted Worker method predating the use field."""
+    return worker.Launch(*args, role=role, use_id=role.value, **kwargs)

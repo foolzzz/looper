@@ -41,6 +41,7 @@ const DELIVERY_SOURCES: Record<string, string> = {
   subscription: "订阅推送", intent: "意图消息", task_end: "任务结束通知",
   catchup: "飞书补拉丢失",
   message_stream: "消息流采集/对账需处理",
+  message_default_on: "默认开启的消息抽取开始花费",
 };
 
 const SECRET_KEY = /token|secret|password|credential|authorization|cookie|api[_-]?key|private[_-]?key/i;

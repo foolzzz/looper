@@ -52,9 +52,8 @@ A runtime whose CLI runs one turn per process keeps the Manager's and a
 Planner's session by resuming it on every turn (``per_turn.PerTurnSession``);
 Grok keeps one process for it over ACP (``grok_acp``), per turn when it cannot.
 
-The types: ``claude-code`` (``claude_code``), ``codex`` (``codex``), ``omp``
-(``omp``), ``grok`` (``grok``), ``dsh`` (``dsh``), ``pi`` (``pi``) and ``api`` (``api``), and ``agy`` (``agy``)
-when the operator switches it on.
+The runtime types are declared by ``ADAPTERS``. Agy runs a single Worker or
+Reviewer prompt through its ACP channel.
 """
 
 from __future__ import annotations
@@ -176,6 +175,7 @@ class VendorType(str, Enum):
     GROK_LOGIN = "grok-login"
     CURSOR_LOGIN = "cursor-login"
     COCO_LOGIN = "coco-login"
+    AGY_LOGIN = "agy-login"
     ACP_COMMAND = "acp-command"
     CUSTOM = "custom"
 
@@ -201,6 +201,7 @@ _LOGIN_VENDORS = {
     # This protocol is used only for pairing, not for requests.
     VendorType.COCO_LOGIN: ("coco", ApiProtocol.OPENAI_RESPONSES),
     # This protocol is used only for pairing, not for requests.
+    VendorType.AGY_LOGIN: ("agy", ApiProtocol.OPENAI_RESPONSES),
     VendorType.ACP_COMMAND: ("acp", ApiProtocol.OPENAI_RESPONSES),
 }
 
@@ -483,6 +484,12 @@ class RuntimeUnsupported(ValueError):
         self.field = field
 
 
+class ReadOnlyNotEnforced(RuntimeUnsupported):
+    """The runtime cannot enforce the read-only boundary."""
+
+    reason = "read_only_not_enforced"
+
+
 @dataclass(frozen=True)
 class PromptBlock:
     """One ordered prompt input: Looper's full text, or a runtime-owned part's explanation."""
@@ -546,12 +553,21 @@ class RuntimeAdapter(ABC):
     result_shapes: ClassVar[frozenset[ResultShape] | None] = None
     # Runs and calls tools inside looper serve, with no executable to find or probe.
     in_process: ClassVar[bool] = False
+    # A resident session whose model requests per turn are limited by the role's max_turns (``turn_request_cap``):
+    # the runner runtimes and the API runtime. The others pass max_turns on as a CLI flag, or ignore it.
+    caps_turn_requests: ClassVar[bool] = False
     platform_tools_in_process: ClassVar[bool] = False
     # Verified launch modes; narrower modes must be declared explicitly by each runtime.
     launch_modes: ClassVar[frozenset[LaunchMode]] = frozenset({LaunchMode.FULL})
     # Worker, Reviewer and consult runs use hosted_run instead of their own process. Their platform tools
     # are passed in process by the caller, without an MCP entry.
     hosts_runs: ClassVar[bool] = False
+    can_fork_consult: ClassVar[bool] = False
+    # Whether this adapter can build a bridge-free, read-only resident side-run launch (EMPTY_LIBRARY,
+    # Access.READ_ONLY) for independent manager.background and gate overrides.
+    can_side_run: ClassVar[bool] = True
+    # Whether a standalone, tool-bearing child can start through run_command.
+    tool_run_command: ClassVar[bool] = True
     # Its usage events come while a run goes on (each model request, message or step), so the dashboard shows the
     # run's tokens per minute; False: they come only when a turn ends (Codex, Coco, Cursor), or it is not known.
     streams_usage: ClassVar[bool] = False
@@ -945,7 +961,7 @@ def replace_refusal(adapter: RuntimeAdapter) -> str | None:
 
 def _adapters() -> dict[str, RuntimeAdapter]:
     from .acp import AcpRuntime
-    from .agy import AgyRuntime, enabled as agy_enabled
+    from .agy import AgyRuntime
     from .api import ApiRuntime
     from .claude_code import ClaudeCodeRuntime
     from .coco import CocoRuntime
@@ -957,9 +973,8 @@ def _adapters() -> dict[str, RuntimeAdapter]:
     from .pi import PiRuntime
 
     found = (ClaudeCodeRuntime(), CocoRuntime(), CodexRuntime(), OmpRuntime(), GrokRuntime(), CursorAgentRuntime(),
-             DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime())
-    # Agy is off until the operator sets LOOPER_AGY_RUNTIME: absent here, nothing registers, probes or lists it.
-    return {adapter.type: adapter for adapter in (*found, *((AgyRuntime(),) if agy_enabled() else ()))}
+             DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime(), AgyRuntime())
+    return {adapter.type: adapter for adapter in found}
 
 
 # The runtime types, by type id. Code owns this set: a registered runtime of a type missing here cannot run.

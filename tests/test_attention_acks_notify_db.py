@@ -102,6 +102,8 @@ def test_an_undone_or_lapsed_acknowledgement_covers_nothing(monkeypatch, tmp_pat
             await attention_acks.undo(keys=[f"schedule:{sid}"])
         else:
             await env.pool.execute("UPDATE attention_acks SET acked_at = $1", env.clock.now - timedelta(hours=25))
+        # Isolate acknowledgement coverage from the 24-hour failed-run repeat limit opened by run-1.
+        await env.pool.execute("DELETE FROM schedule_notice_pacing WHERE schedule_id = $1", sid)
         await failed(env, sid, "run-2", streak=4)
         assert len(sender.sent) == sent + 1  # the failure message goes out again
 
@@ -114,6 +116,8 @@ def test_the_failure_messages_reach_the_chat_again_once_a_new_kind_of_alert_show
         sid = await configured(env)
         await failed(env, sid, "run-1", streak=3)  # alert kind "failures"
         await attention_acks.acknowledge(keys=[f"schedule:{sid}"], via="web", operator="operator")
+        # Isolate acknowledgement coverage from the 24-hour failed-run repeat limit opened by run-1.
+        await env.pool.execute("DELETE FROM schedule_notice_pacing WHERE schedule_id = $1", sid)
         sent = len(sender.sent)
         await failed(env, sid, "run-2", streak=4)
         assert len(sender.sent) == sent  # same alert kinds: still covered

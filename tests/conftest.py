@@ -38,6 +38,7 @@ from real_runtime_root_guard_plugin import (  # noqa: E402,F401
 from fake_claude import fake_claude  # noqa: E402
 from lark_cli_stand_in import lark_cli_stand_in  # noqa: E402,F401 (a fixture for every test)
 import worker_database  # noqa: E402
+from tests.time_scale_support import time_scale  # noqa: E402,F401 (kept importable from conftest)
 
 
 _TEST_SHARD = pytest.StashKey[tuple[int, int]]()
@@ -49,6 +50,18 @@ _SHARD_BY = pytest.StashKey[str]()
 SHARD_BY_COUNT = "count"
 SHARD_BY_DURATIONS = "durations"
 _SHARD_BY_CHOICES = (SHARD_BY_COUNT, SHARD_BY_DURATIONS)
+# The full, unsharded collection plan an xdist controller hands to each worker:
+# {"strategy", "counts": {path: item count}, "nodes": {path: [node ids]}}.
+_SHARD_PLAN = pytest.StashKey[dict[str, object]]()
+# Node id -> 1-based shard, derived from the full plan with the same assignment
+# math as a non-xdist run, so the selected tests are identical.
+_SHARD_NODEID_SHARD = pytest.StashKey[dict[str, int]]()
+# Test files whose node ids include at least one test owned by this shard.
+_SHARD_OWNED_PATHS = pytest.StashKey[set[str]]()
+# Set in the nested planning session so its conftest does not re-enable sharding.
+_PLAN_COLLECTION_ENV = "LOOPER_TEST_SHARD_PLAN_COLLECTION"
+# workerinput key carrying the controller's plan to each xdist worker.
+_WORKER_SHARD_PLAN = "looper_shard_plan"
 _STAGED_DASHBOARD_DIR = REPO_ROOT / "looper" / "web" / "dashboard"
 
 
@@ -175,6 +188,10 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    # The nested planning session collects the whole tree unsharded, so it must
+    # not read LOOPER_TEST_SHARD again (that would recurse into another plan).
+    if os.environ.get(_PLAN_COLLECTION_ENV):
+        return
     if (shard := os.environ.get("LOOPER_TEST_SHARD")) is not None:
         match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", shard)
         if match is None or int(match[1]) > int(match[2]):
@@ -190,6 +207,11 @@ def pytest_configure(config: pytest.Config) -> None:
             config.stash[_SHARD_DURATIONS] = _load_shard_durations(REPO_ROOT / "tests/shard_durations.json")
             config.stash[_SHARD_TEST_DURATIONS] = _load_shard_test_durations(
                 REPO_ROOT / "tests/shard_test_durations.json")
+        # An xdist worker receives the plan the controller collected once; without it
+        # (a non-xdist shard run) the full tree is collected and selection stays as before.
+        worker_input = getattr(config, "workerinput", None)
+        if isinstance(worker_input, dict) and _WORKER_SHARD_PLAN in worker_input:
+            _adopt_shard_plan(config, worker_input[_WORKER_SHARD_PLAN])
     # Before any test module is imported (several read the URL at import): an xdist worker gets a database of its own.
     worker_database.start(getattr(config, "workerinput", {}).get("workerid"))
 
@@ -421,11 +443,165 @@ def _assign_test_shards_by_count(counts: dict[str, int], total: int) -> dict[str
     return assigned
 
 
+class _CollectionIds:
+    """Records the node ids of a nested, collection-only session."""
+
+    def __init__(self) -> None:
+        self.ids: list[str] = []
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self.ids = [item.nodeid for item in session.items]
+
+
+def _collect_all_nodeids(config: pytest.Config) -> list[str]:
+    """Collect the same paths, ignores and marker/keyword selection once, without shard filtering.
+
+    This hook is trylast and pytest's mark/keyword hooks run before it, so the shard math
+    counts only the selected tests. The planning session must apply the same ``-m``/``-k``
+    selection, or its counts (and therefore every assignment) would differ. Marker names and
+    values are forwarded verbatim; the nested session never sees LOOPER_TEST_SHARD.
+    """
+    args = [str(arg) for arg in config.args]
+    # no:terminal keeps the nested planning collection's node ids and summary out of the real run's output;
+    # it also owns the -q option, so quiet flags are not forwarded.
+    args += ["--collect-only", "-p", "no:cacheprovider", "-p", "no:xdist", "-p", "no:terminal"]
+    if config.getoption("pyargs"):
+        args.append("--pyargs")
+    for ignored in config.getoption("ignore") or []:
+        args += ["--ignore", str(ignored)]
+    for ignored in config.getoption("ignore_glob") or []:
+        args += ["--ignore-glob", str(ignored)]
+    for deselected in config.getoption("deselect") or []:
+        args += ["--deselect", str(deselected)]
+    if (markexpr := config.getoption("markexpr")):
+        args += ["-m", markexpr]
+    if (keyword := config.getoption("keyword")):
+        args += ["-k", keyword]
+    recorder = _CollectionIds()
+    os.environ[_PLAN_COLLECTION_ENV] = "1"
+    try:
+        exit_code = pytest.main(args, plugins=[recorder])
+    finally:
+        os.environ.pop(_PLAN_COLLECTION_ENV, None)
+    if exit_code != pytest.ExitCode.OK:
+        raise pytest.UsageError(
+            f"shard planning collection failed with exit status {exit_code}; refusing to guess the shard files")
+    if not recorder.ids:
+        raise pytest.UsageError("shard planning collection found no tests; refusing an empty shard plan")
+    return recorder.ids
+
+
+def _build_shard_plan(config: pytest.Config) -> dict[str, object]:
+    """Full-tree counts and collection-order node ids, the inputs of the existing assignment math."""
+    counts: dict[str, int] = {}
+    nodes: dict[str, list[str]] = {}
+    for nodeid in _collect_all_nodeids(config):
+        path = nodeid.split("::", 1)[0]
+        counts[path] = counts.get(path, 0) + 1
+        nodes.setdefault(path, []).append(nodeid)
+    return {"strategy": config.stash[_SHARD_BY], "counts": counts, "nodes": nodes}
+
+
+def _nodeid_shards(
+    counts: dict[str, int],
+    nodes: dict[str, list[str]],
+    config: pytest.Config,
+) -> dict[str, int]:
+    """Map every node id of a fully collected tree to its 1-based shard, using the existing assignment math."""
+    _shard, total = config.stash[_TEST_SHARD]
+    strategy = config.stash[_SHARD_BY]
+    node_shard: dict[str, int] = {}
+    if strategy in _SHARD_BY_CHOICES:
+        if strategy == SHARD_BY_DURATIONS:
+            file_shards = _assign_test_shards(counts, config.stash[_SHARD_DURATIONS], total)
+        else:
+            file_shards = _assign_test_shards_by_count(counts, total)
+        for path, owner in file_shards.items():
+            for nodeid in nodes[path]:
+                node_shard[nodeid] = owner
+        return node_shard
+    durations = config.stash[_SHARD_DURATIONS]
+    test_durations = config.stash[_SHARD_TEST_DURATIONS]
+    assigned = _assign_shard_units(counts, durations, total, nodes=nodes, test_durations=test_durations)
+    spans = _file_spans(counts, durations, nodes=nodes, test_durations=test_durations)
+    for path in counts:
+        for chunk, (start, end) in enumerate(spans[path]):
+            owner = assigned[(path, chunk)]
+            for nodeid in nodes[path][start:end]:
+                node_shard[nodeid] = owner
+    return node_shard
+
+
+def _adopt_shard_plan(config: pytest.Config, plan: dict[str, object]) -> None:
+    """Turn the controller's full-tree plan into this worker's node ownership and ignore set."""
+    if plan.get("strategy") != config.stash[_SHARD_BY]:
+        raise pytest.UsageError("shard plan strategy does not match LOOPER_TEST_SHARD_BY")
+    counts = plan["counts"]
+    nodes = plan["nodes"]
+    if set(counts) != set(nodes) or any(len(nodes[path]) != counts[path] for path in counts):
+        raise pytest.UsageError("shard plan counts and node ids disagree")
+    config.stash[_SHARD_PLAN] = plan
+    node_shard = _nodeid_shards(counts, nodes, config)
+    config.stash[_SHARD_NODEID_SHARD] = node_shard
+    shard = config.stash[_TEST_SHARD][0]
+    config.stash[_SHARD_OWNED_PATHS] = {
+        path for path, nodeids in nodes.items() if any(node_shard[nodeid] == shard for nodeid in nodeids)
+    }
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node: Any) -> None:
+    """xdist controller hook: collect the full tree once and ship the plan to every worker.
+
+    optionalhook because the nested planning session runs with xdist disabled.
+    """
+    config = node.config
+    if _TEST_SHARD not in config.stash:
+        return
+    plan = config.stash.get(_SHARD_PLAN, None)
+    if plan is None:
+        plan = _build_shard_plan(config)
+        config.stash[_SHARD_PLAN] = plan
+    node.workerinput[_WORKER_SHARD_PLAN] = plan
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Skip files this shard never owns before pytest imports them.
+
+    Only xdist workers hold a plan. A non-xdist shard run collects everything and
+    deselects in pytest_collection_modifyitems, exactly as before. A file split across
+    shards stays collected here and is partially deselected afterwards.
+    """
+    owned = config.stash.get(_SHARD_OWNED_PATHS, None)
+    if owned is None:
+        return None
+    try:
+        relative = collection_path.relative_to(config.rootpath).as_posix()
+    except ValueError:
+        return None
+    if relative not in config.stash[_SHARD_PLAN]["counts"]:
+        return None
+    return relative not in owned
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if _TEST_SHARD not in config.stash:
         return
     shard, total = config.stash[_TEST_SHARD]
+    node_shard = config.stash.get(_SHARD_NODEID_SHARD, None)
+    if node_shard is not None:
+        # xdist worker: the plan already applied pytest_ignore_collect; split files keep their foreign nodes here.
+        selected, deselected = [], []
+        for item in items:
+            owner = node_shard.get(item.nodeid)
+            if owner is None:
+                raise pytest.UsageError(
+                    f"collected {item.nodeid} but the shard plan does not mention it; refusing to guess its shard")
+            (selected if owner == shard else deselected).append(item)
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
+        return
     paths = [item.path.relative_to(config.rootpath).as_posix() for item in items]
     counts = Counter(paths)
     strategy = config.stash[_SHARD_BY]
@@ -459,6 +635,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
+    from tests import schema_template
+
+    schema_template.discard_reused()
     worker_database.finish()
 
 
@@ -517,6 +696,8 @@ _AGENT_DB_READS = (
     ("user_gates", "open_gates", []),
     ("user_gates", "find_reference", None),
     ("role_templates", "list_templates", []),
+    ("model_use_profiles", "selected", None),
+    ("model_use_profiles", "selections", {}),
 )
 
 # Columns the wait loop writes. A Planner save leaves them as they are.
@@ -701,6 +882,28 @@ class _PlanStore:
     async def gate_thread(self, step_id: str, **_: object) -> list[dict[str, Any]]:
         return [dict(m) for m in self.gate_messages if m["step_id"] == step_id]
 
+    async def record_gate_failure(
+        self, step_id: str, task_id: str, *, failed_through: int, failed_at: Any,
+        build_message: Any, **_: object,
+    ) -> dict[str, Any] | None:
+        stored = self.gates.get(task_id, {}).get(step_id)
+        if stored is None or stored["state"] not in ("open", "discussing"):
+            return None
+        if stored["state"] == "open":
+            stored["state"] = "discussing"
+        prev_through = int(stored.get("failed_through") or 0)
+        stored["failures"] = int(stored.get("failures") or 0) + 1 if int(failed_through) <= prev_through else 1
+        stored["failed_through"] = max(prev_through, int(failed_through))
+        prev_at = stored.get("failed_at")
+        stored["failed_at"] = failed_at if prev_at is None else max(prev_at, failed_at)
+        updated = self._gate_row(task_id, stored)
+        message = build_message(updated)
+        self.gate_messages.append({
+            "id": next(self._ids), "task_id": task_id, "author": None, "via": "",
+            "agenda_item": None, "option": None, "created_at": None, **dict(message),
+        })
+        return updated
+
     async def waits_for_planner(self, task_id: str, **_: object) -> list[dict[str, Any]]:
         """Ready, timed-out and cancel-requested waits, as ``db.waits.for_planner`` lists them, in plan order."""
         steps = self.steps.get(task_id, {})
@@ -807,6 +1010,26 @@ async def _created_project(
 ) -> dict:
     return {"id": "proj-000000000000", "name": name, "description": description, "work_dir": work_dir,
             "background": background}
+
+
+@pytest.fixture(autouse=True)
+def _fallback_switch_without_a_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A launch test with no database pool has unreadable settings, and an unreadable cross-runtime fallback
+    switch counts as refuse (a security switch fails closed), which would stop every such launch. Those tests
+    are about something else, so the switch reads as its default (no row, allow) while no pool exists. A test
+    with a pool reads the real row; a test of the fail-closed read replaces ``get_settings`` itself."""
+    from looper.agents import fallback_policy
+    from looper.db.connection import PoolNotInitializedError
+
+    real = fallback_policy.system_settings.get_settings
+
+    async def get_settings(keys, pool=None):
+        try:
+            return await real(keys, pool=pool)
+        except PoolNotInitializedError:
+            return {}
+
+    monkeypatch.setattr(fallback_policy.system_settings, "get_settings", get_settings)
 
 
 @pytest.fixture(autouse=True)
@@ -925,6 +1148,28 @@ def _own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     own_task_manager_pool(monkeypatch)
 
 
+def clear_dsh_key_handoff() -> None:
+    """Drop armed DSH key handoffs and cancel their expiry timers (the autouse fixture below, and the test that
+    checks it)."""
+    handoff = sys.modules.get("looper.agents.dsh_key_handoff")
+    if handoff is None:
+        return
+    with handoff._lock:
+        handoff._keys.clear()
+        for token in list(handoff._timers):
+            handoff._cancel_timer(token)
+
+
+@pytest.fixture(autouse=True)
+def _clean_dsh_key_handoff() -> Iterator[None]:
+    """Tool-less DSH ``Launch.environment()`` arms a process-wide handoff token and a 30-second expiry timer. A test
+    that inspects the environment without spawning leaves both behind for later tests in the same worker; clear the
+    registry and cancel any leftover timers around each test."""
+    clear_dsh_key_handoff()
+    yield
+    clear_dsh_key_handoff()
+
+
 @pytest.fixture(autouse=True)
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test starts with the chat's settings at their defaults (``chat_settings``: stopping a reply, completion
@@ -934,20 +1179,66 @@ def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session_routing, "_scenario_routing", {})
 
     monkeypatch.setattr(chat_settings, "_stop_enabled", chat_settings.DEFAULT_STOP_ENABLED)
-    # Pinned to the earlier behaviour (off): the suite's notice paths assume it; the real default is pinned in
-    # tests/test_chat_settings_db.py and tests/test_completion_default_on_db.py.
+    # Completion turns ship dm_only. The suite's notice paths assume the earlier off; the real default is pinned in
+    # tests/test_chat_settings_db.py and tests/test_completion_default_on_db.py. The six Manager-context switches
+    # also ship on; this fixture keeps the earlier off, and shipped_defaults restores them.
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.OFF)
     monkeypatch.setattr(chat_settings, "_completion_turns_explicit", False)
-    monkeypatch.setattr(chat_settings, "_metrics_enabled", chat_settings.DEFAULT_METRICS_ENABLED)
+    monkeypatch.setattr(chat_settings, "_metrics_enabled", False)
+    monkeypatch.setattr(chat_settings, "_research_order", False)
+    monkeypatch.setattr(chat_settings, "_delivery_guard_enabled", False)
     monkeypatch.setattr(chat_settings, "_delivery_enabled", chat_settings.DEFAULT_DELIVERY_ENABLED)
     monkeypatch.setattr(chat_settings, "_morning_brief_enabled", chat_settings.DEFAULT_MORNING_BRIEF_ENABLED)
     monkeypatch.setattr(chat_settings, "_morning_brief_time", chat_settings.DEFAULT_MORNING_BRIEF_TIME)
     monkeypatch.setattr(chat_settings, "_morning_brief_cutoff", None)
+    monkeypatch.setattr(chat_settings, "_morning_brief_task_sections",
+                        chat_settings.DEFAULT_MORNING_BRIEF_TASK_SECTIONS)
     monkeypatch.setattr(persona, "_current", persona.Persona())
     monkeypatch.setattr(persona, "_warned", None)
     monkeypatch.setattr(chat_settings, "_turn_context_enabled", False)
+    monkeypatch.setattr(chat_settings, "_turn_context_explicit", False)
+    monkeypatch.setattr(chat_settings, "_research_order_explicit", False)
+    monkeypatch.setattr(chat_settings, "_delivery_guard_explicit", False)
+    monkeypatch.setattr(chat_settings, "_metrics_explicit", False)
     monkeypatch.setattr(chat_settings, "_timezone", None)
     monkeypatch.setattr(chat_settings, "_reply_language", "zh-CN")
+
+
+def _pre_default_on_switches() -> tuple[tuple[Any, str], ...]:
+    from looper.agents import chat_settings
+    from looper.agents.tiers import state_view
+    from looper.db import ledger
+
+    return ((chat_settings, "DEFAULT_RESEARCH_ORDER"), (chat_settings, "DEFAULT_METRICS_ENABLED"),
+            (chat_settings, "DEFAULT_DELIVERY_GUARD_ENABLED"), (chat_settings, "DEFAULT_TURN_CONTEXT_ENABLED"),
+            (state_view, "DEFAULT_ENABLED"), (ledger, "DEFAULT_ENABLED"))
+
+
+@pytest.fixture(autouse=True)
+def _pre_default_on_world(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[Any, str], bool]:
+    """Six switches (stable context, turn context, research order, delivery guard, ledger, metrics) ship on by
+    default. A test written against the old default (off) sees an empty settings table the way an explicit stored
+    ``false`` made it behave, which the default-on change promises is unchanged. Returns the shipped values; tests
+    of the shipped default use the ``shipped_defaults`` fixture."""
+    shipped: dict[tuple[Any, str], bool] = {}
+    for module, name in _pre_default_on_switches():
+        shipped[(module, name)] = getattr(module, name)
+        monkeypatch.setattr(module, name, False)
+    return shipped
+
+
+@pytest.fixture
+def shipped_defaults(monkeypatch: pytest.MonkeyPatch,
+                     _pre_default_on_world: dict[tuple[Any, str], bool]) -> None:
+    """The six default-on switches at their shipped values (an empty settings table turns them on)."""
+    from looper.agents import chat_settings
+
+    for (module, name), value in _pre_default_on_world.items():
+        monkeypatch.setattr(module, name, value)
+    for attr, name in (("_metrics_enabled", "DEFAULT_METRICS_ENABLED"), ("_research_order", "DEFAULT_RESEARCH_ORDER"),
+                       ("_delivery_guard_enabled", "DEFAULT_DELIVERY_GUARD_ENABLED"),
+                       ("_turn_context_enabled", "DEFAULT_TURN_CONTEXT_ENABLED")):
+        monkeypatch.setattr(chat_settings, attr, getattr(chat_settings, name))
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -1257,6 +1548,7 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
         (user_gates, "pending_gate_messages", "pending", store.pending_gate_messages),
         (user_gates, "gate_thread", "thread", store.gate_thread),
         (user_gates, "add_gate_message", "add_user_message", store.add_gate_message),
+        (user_gates, "record_gate_failure", "record_failure", store.record_gate_failure),
     ):
         mock = AsyncMock(side_effect=method)
         monkeypatch.setattr(module, function, mock)

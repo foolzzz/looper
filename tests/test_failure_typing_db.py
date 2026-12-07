@@ -91,20 +91,54 @@ def test_engine_settings_switch_failure_typing(tmp_path, monkeypatch):
             async with v1_api(tmp_path, pool) as call:
                 status, answer = await call("engine_settings.get")
                 assert status == 200 and answer["result"] == {"failure_typing": {
-                    "value": "off", "source": "built-in", "built_in": "off"}}
+                    "value": "record", "source": "built-in", "built_in": "record"}}
                 status, answer = await call("engine_settings.get", client=True)
                 assert status == 403
-                for mode in ("record", "act", None):
+                for mode in ("record", "act", "off", None):
                     status, answer = await call("engine_settings.update", {"failure_typing": mode})
                     assert status == 202
                     status, answer = await call("confirm", {"confirmation_id": answer["confirmation_id"]})
-                    assert status == 200 and answer["result"]["failure_typing"]["value"] == (mode or "off")
-                    assert service.mode.value == (mode or "off")
+                    assert status == 200 and answer["result"]["failure_typing"]["value"] == (mode or "record")
+                    assert answer["result"]["failure_typing"]["built_in"] == "record"
+                    assert service.mode.value == (mode or "record")
+                    if mode == "off":
+                        assert answer["result"]["failure_typing"]["source"] == "setting"
                 assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key = 'engine.failure_typing'") == 0
                 status, answer = await call("engine_settings.update", {"failure_typing": "sometimes"})
                 assert status == 400
                 status, answer = await call("engine_settings.update", {})
                 assert status == 400
+        finally:
+            await service.close()
+
+    run_db(body, monkeypatch, timeout=60)
+
+
+@pytest.mark.parametrize("stored", ["off", "record", "act"])
+def test_existing_explicit_stored_value_is_kept(tmp_path, monkeypatch, stored):
+    from looper.agents import failure_handling, failures
+    from looper.db import connection, system_settings
+
+    async def body(pool):
+        await system_settings.put_settings({failures.SETTING_KEY: stored}, pool=pool)
+        await connection.ensure_schema(pool)
+        assert (await system_settings.get_settings([failures.SETTING_KEY], pool=pool)).get(failures.SETTING_KEY) == stored
+        mode = await failures.typing_mode(pool=pool)
+        assert mode.value == stored
+        service = failure_handling.FailureHandlingService(pool=pool, mode=mode)
+        monkeypatch.setattr(failure_handling, "_service", service)
+        try:
+            async with v1_api(tmp_path, pool) as call:
+                status, answer = await call("engine_settings.get")
+                assert status == 200 and answer["result"] == {"failure_typing": {
+                    "value": stored, "source": "setting", "built_in": "record"}}
+                status, answer = await call("runs.failures")
+                assert status == 200 and answer["result"]["failure_typing"] == stored
+            found = await failures.recorded(None, None, failures.Evidence(), given=failures.TIMED_OUT)
+            if stored == "off":
+                assert found is None
+            else:
+                assert found == failures.TIMED_OUT
         finally:
             await service.close()
 
@@ -126,7 +160,7 @@ def test_failure_counts_and_run_reads(tmp_path, monkeypatch, fixed_clock):
             status, answer = await call("runs.failures")
             assert status == 200, answer
             stats = answer["result"]
-            assert stats["failure_typing"] == "off"
+            assert stats["failure_typing"] == "record"
             assert stats["runs"] == 4
             assert stats["by_class"] == {"quota": 2, "transient": 1, "environment": 0, "judgment": 1}
             # The Workers' and Reviewers' failures go to their Planner: two of their three were not a judgment.

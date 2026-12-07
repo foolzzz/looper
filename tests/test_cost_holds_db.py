@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents import cost_holds
+from looper.agents.channels.base import PostReceipt
+from looper.agents.task_notice import NotifyTarget, TargetKind
 from looper.db import cost_holds as store
 from tests.db_support import DSN, run_db, v1_api
 
@@ -179,27 +181,97 @@ def test_raising_a_hold_limit_requires_operator_confirmation(monkeypatch, tmp_pa
     run_db(body,monkeypatch,timeout=30)
 
 
-def test_hold_question_uses_blocking_delivery_and_one_channel_notification(monkeypatch):
+@pytest.mark.parametrize("session", ["legacy", "main", "named", "client"])
+def test_hold_question_uses_blocking_delivery_and_one_channel_notification(monkeypatch, session):
     from looper.agents import chat_settings, gate_service
 
     async def body(pool):
+        from looper.db import api_clients, operator_sessions
+
+        named = "op-" + "a" * 32
+        thread = named if session in ("named", "client") else "session-main"
+        if session != "legacy":
+            await operator_sessions.create("manager", named, "Deployment", "deployment", None, limit=20)
         await seed(pool)
-        sender=AsyncMock(return_value=(True,None))
-        monkeypatch.setattr(cost_holds,'_sender',sender)
+        if session == "legacy":
+            await operator_sessions.create("manager", named, "Deployment", "deployment", None, limit=20)
+        await pool.execute("UPDATE tasks SET origin_thread=$1, origin_channel_id='channel-web' WHERE id='t-cost'",
+                           thread)
+        if session == "client":
+            client, _ = await api_clients.create("Synthetic client", pool=pool)
+            await pool.execute("UPDATE tasks SET client_id=$1 WHERE id='t-cost'", client["id"])
+        sender = AsyncMock(return_value=(True, None))
+        poster = AsyncMock(return_value=PostReceipt(True))
+        monkeypatch.setattr(cost_holds, '_sender', sender)
+        monkeypatch.setattr(cost_holds, '_poster', poster)
         monkeypatch.setattr(cost_holds,'_dashboard_url','https://dashboard.example.test')
         monkeypatch.setattr(chat_settings,'delivery_enabled',lambda:True)
         monkeypatch.setattr(gate_service,'dashboard_target',AsyncMock(return_value=SimpleNamespace(
-            channel_id='channel-web',target=SimpleNamespace(id='synthetic-operator',group=False))))
+            channel_id='channel-lark',target=SimpleNamespace(id='synthetic-operator',group=False))))
         first,_=await cost_holds.create_hold('task','t-cost','provider_priced_usd',2,2,task_id='t-cost',pool=pool)
         await cost_holds.create_hold('task','t-cost','provider_priced_usd',2,2,task_id='t-cost',pool=pool)
-        sender.assert_awaited_once()
-        question=sender.await_args.args[2]
+        if session in ("main", "named"):
+            sender.assert_not_awaited()
+            poster.assert_awaited_once()
+            assert poster.await_args.args[:2] == ("channel-web", NotifyTarget(TargetKind.WEB_SESSION, thread))
+            question = poster.await_args.args[2]
+        else:
+            poster.assert_not_awaited()
+            sender.assert_awaited_once()
+            assert sender.await_args.args[:2] == ("channel-lark", "synthetic-operator")
+            question = sender.await_args.args[2]
         assert f"继续 C-{first['id']}" in question and f"停 C-{first['id']}" in question
         assert 'https://dashboard.example.test/#todo' in question
         row=await pool.fetchrow('SELECT urgency,decision,reason FROM proactive_deliveries WHERE dedupe_key=$1',
                                 f"cost-hold:{first['id']}")
         assert dict(row)=={'urgency':'blocking','decision':'send','reason':'urgent'}
     run_db(body,monkeypatch,timeout=30)
+
+
+def test_named_task_question_retries_with_the_same_thread_and_key(monkeypatch):
+    from looper.db import operator_sessions
+
+    async def body(pool):
+        thread = "op-" + "a" * 32
+        await operator_sessions.create("manager", thread, "Deployment", "deployment", None, limit=20)
+        await seed(pool)
+        await pool.execute("UPDATE tasks SET origin_thread=$1, origin_channel_id='channel-web' WHERE id='t-cost'",
+                           thread)
+        monkeypatch.setattr(cost_holds, "_sender", AsyncMock())
+        poster = AsyncMock(side_effect=[PostReceipt(False, error="try again"), PostReceipt(True)])
+        monkeypatch.setattr(cost_holds, "_poster", poster)
+        await cost_holds.create_hold("task", "t-cost", "provider_priced_usd", 2, 2, pool=pool)
+        await cost_holds.resume_unanswered_questions(pool=pool)
+        await cost_holds.resume_unanswered_questions(pool=pool)
+        first, retry = poster.await_args_list
+        assert first == retry and retry.args[:2] == ("channel-web", NotifyTarget(TargetKind.WEB_SESSION, thread))
+
+    run_db(body, monkeypatch)
+
+
+@pytest.mark.parametrize("has_named", [False, True])
+def test_a_global_question_without_a_configured_target_uses_main_after_session_opt_in(monkeypatch, has_named):
+    from looper.agents import gate_service
+    from looper.db import chat, operator_sessions
+
+    async def body(pool):
+        await chat.save_message(session_id="session-main", message_id="main", role="user", content="Main")
+        if has_named:
+            named = "op-" + "a" * 32
+            await operator_sessions.create("manager", named, "Deployment", "deployment", None, limit=20)
+            await chat.save_message(session_id=named, message_id="named", role="user", content="Named")
+        monkeypatch.setattr(cost_holds, "_sender", AsyncMock())
+        poster = AsyncMock(return_value=PostReceipt(True))
+        monkeypatch.setattr(cost_holds, "_poster", poster)
+        monkeypatch.setattr(gate_service, "dashboard_target", AsyncMock(return_value=None))
+        await cost_holds.create_hold("global_day", "global", "provider_priced_usd", 2, 2, pool=pool)
+        if has_named:
+            poster.assert_awaited_once()
+            assert poster.await_args.args[:2] == ("channel-web", NotifyTarget(TargetKind.WEB_SESSION, "session-main"))
+        else:
+            poster.assert_not_awaited()
+
+    run_db(body, monkeypatch)
 
 
 def test_expired_hold_cannot_change_an_already_cancelled_task(monkeypatch):

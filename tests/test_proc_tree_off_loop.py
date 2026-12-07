@@ -151,14 +151,14 @@ def test_cancelling_a_spawn_during_the_record_write_leaves_no_record(
         await proc_tree.sweep(runtime_root)
         monkeypatch.setattr(proc_tree, "_write_record", slow_write)
         spawned: list[asyncio.subprocess.Process] = []
-        create = asyncio.create_subprocess_exec
+        create = proc_tree._start_process
 
         async def remember(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
             process = await create(*args, **kwargs)
             spawned.append(process)
             return process
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", remember)
+        monkeypatch.setattr(proc_tree, "_start_process", remember)
         spawning = asyncio.create_task(proc_tree.spawn("/bin/sleep", "30"))
         try:
             while not writing.is_set():

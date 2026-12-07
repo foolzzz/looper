@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, ArrowRight, Folder, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { Button } from "@/components/ui/button";
 import { ClampedText } from "@/components/clamped-text";
 import { ProjectAgentSettingsSection } from "@/components/project-agent-settings";
@@ -456,6 +457,7 @@ export function ProjectPage({ sub, onNavigate }: ProjectPageProps) {
         <h1 className="flex items-center gap-2 text-2xl font-bold">
           <Folder className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="min-w-0 break-words">{project.name}</span>
+          <SandboxExemptBadge project={project} />
         </h1>
         {project.description && (
           <p className="whitespace-pre-wrap text-sm text-muted-foreground">{project.description}</p>

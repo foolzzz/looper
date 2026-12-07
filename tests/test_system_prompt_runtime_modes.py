@@ -17,6 +17,7 @@ from looper.agents.profile_registry import Endpoint, ModelSpec, ProviderSpec, Re
 from looper.agents.runtimes import ApiProtocol, AuthKind, SystemPromptMode, VendorType, adapter, replace_refusal
 from looper.agents.runtimes import codex, grok, omp, pi
 from looper.agents.system_prompt import SystemPrompt, compose_system_prompt
+from tests.launch_test_support import launch_use_id
 
 
 @pytest.fixture
@@ -56,7 +57,7 @@ def _launch(runtime_type: str, mode: SystemPromptMode | None = None, *, oauth: b
     profile = ResolvedAgentProfile("profile", "test", RuntimeSpec("runtime", "test", runtime_type,
                                   capabilities=runtime.capabilities), model.id, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, system_prompt_mode=mode or SystemPromptMode.APPEND),
-                  role=AgentType.WORKER)
+                  role=AgentType.WORKER, use_id="worker")
 
 
 def _sent_looper_text(runtime_type: str, mode: SystemPromptMode, command: list[str]) -> str:
@@ -421,7 +422,7 @@ def test_dsh_effective_append_preserves_saved_replace_and_other_runtime_defaults
     original = dict(BUILTIN_SYSTEM_PROMPT_MODE)
     launch = _prompt_launch(monkeypatch)
     settings = replace(resolve(role, {}), profile=launch.profile, system_prompt_mode=SystemPromptMode.REPLACE)
-    launch = replace(launch, settings=settings, role=role)
+    launch = replace(launch, settings=settings, role=role, use_id=launch_use_id(role))
     assert not launch.runtime.can_replace_system_prompt
     # A launch with tools appends whatever it saved; only one without tools (the processor's) replaces.
     assert launch.system_prompt_mode is (SystemPromptMode.REPLACE if launch.no_tools else SystemPromptMode.APPEND)

@@ -177,7 +177,7 @@ def test_cancelling_the_spawn_start_time_read_reaps_the_process(
         loop = asyncio.get_running_loop()
         reading = asyncio.Event()
         processes = []
-        create = asyncio.create_subprocess_exec
+        create = proc_tree._start_process
 
         async def remember(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
             process = await create(*args, **kwargs)
@@ -189,7 +189,7 @@ def test_cancelling_the_spawn_start_time_read_reaps_the_process(
             release.wait()
             return "started"
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", remember)
+        monkeypatch.setattr(proc_tree, "_start_process", remember)
         monkeypatch.setattr(proc_tree, "_start_time", start_time)
         spawning = asyncio.create_task(proc_tree.spawn("/bin/sleep", "30"))
         try:
@@ -777,7 +777,7 @@ def test_fenced_end_waits_for_inflight_spawns(
         await proc_tree.sweep(runtime_root)
         created, release = asyncio.Event(), asyncio.Event()
         processes = []
-        real_create = asyncio.create_subprocess_exec
+        real_create = proc_tree._start_process
 
         async def create(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
             process = await real_create(*args, **kwargs)
@@ -787,7 +787,7 @@ def test_fenced_end_waits_for_inflight_spawns(
             await release.wait()  # A real process exists, but spawn has not recorded it yet.
             return process
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+        monkeypatch.setattr(proc_tree, "_start_process", create)
         spawns = [asyncio.create_task(proc_tree.spawn("/bin/sleep", "60")) for _ in range(4)]
         ending = None
         try:
@@ -823,7 +823,7 @@ def test_fenced_spawn_starts_no_process(monkeypatch: pytest.MonkeyPatch) -> None
     async def create(*args: Any, **kwargs: Any) -> None:
         pytest.fail("fenced spawn reached process creation")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    monkeypatch.setattr(proc_tree, "_start_process", create)
 
     async def run() -> None:
         proc_tree.fence_spawns()
@@ -883,7 +883,7 @@ def test_cancelled_spawn_does_not_hold_up_fenced_end(monkeypatch: pytest.MonkeyP
             creating.set()
             await asyncio.Event().wait()
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+        monkeypatch.setattr(proc_tree, "_start_process", create)
         spawning = asyncio.create_task(proc_tree.spawn("/bin/sleep", "60"))
         await creating.wait()
         proc_tree.fence_spawns()
@@ -904,7 +904,7 @@ def test_end_owned_shares_its_deadline_between_spawning_and_ending(
         await proc_tree.sweep(runtime_root)
         created, release = asyncio.Event(), asyncio.Event()
         processes = []
-        real_create = asyncio.create_subprocess_exec
+        real_create = proc_tree._start_process
         real_wait = asyncio.wait
         real_end = proc_tree._end
         real_loop = asyncio.get_running_loop()
@@ -954,7 +954,7 @@ def test_end_owned_shares_its_deadline_between_spawning_and_ending(
         def get_running_loop() -> _SharedDeadline:
             return shared_deadline
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+        monkeypatch.setattr(proc_tree, "_start_process", create)
         monkeypatch.setattr(proc_tree, "_end", record_end)
         spawning = asyncio.create_task(proc_tree.spawn(
             sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
