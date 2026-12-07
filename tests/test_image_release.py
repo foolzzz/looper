@@ -1997,9 +1997,23 @@ def test_release_fragment_records_the_image_and_the_dependabot_limit() -> None:
             re.MULTILINE | re.DOTALL,
         )
         assert section_match is not None, __version__
-        added = section_match.group("body").find("### Added\n")
-        assert added >= 0, __version__
-        text = section_match.group("body")[added:]
+        body = section_match.group("body")
+        # After release assembly the subsection order is set by the assembler, so the fragment's startswith("### Added") has no literal counterpart; subsection membership replaces it.
+        headings = list(re.finditer(r"^### (?P<name>.+)\n", body, re.MULTILINE))
+        subsections = {
+            match.group("name"): body[
+                match.end() : headings[index + 1].start() if index + 1 < len(headings) else len(body)
+            ]
+            for index, match in enumerate(headings)
+        }
+        added = subsections.get("Added")
+        changed = subsections.get("Changed")
+        assert added is not None, __version__
+        assert changed is not None, __version__
+        assert "anonymous-pull gate" in added
+        assert "bootstrap-" in added
+        assert "at most one weekly pull request" in changed
+        return
     assert text.startswith("### Added\n")
     assert "\n### Changed\n" in text
     assert "anonymous-pull gate" in text
