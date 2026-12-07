@@ -852,7 +852,8 @@ def test_repricing_keeps_historical_spend_and_other_protocol_price(monkeypatch, 
     look = observed(monkeypatch, registry, actions, row=row)
     history = [{"model": dialogs.DUAL_MODEL, "input_tokens": 1000, "output_tokens": 100, "cost_usd": 0.0013,
                 "cost_source": "provider_price", "metadata": {
-                    "pricing": {"input_usd_per_mtok": 1, "output_usd_per_mtok": 3}}}]
+                    "pricing": {"input_usd_per_mtok": 1, "output_usd_per_mtok": 3},
+                    dialogs.EVAL_SEED_METADATA_KEY: True}}]
     monkeypatch.setattr(dialogs, "_price_history", lambda *_: deepcopy(history))
     check = dialogs.select(["model_price_history"])[0].says[0].check
     assert check(look) is None
