@@ -256,3 +256,44 @@ def test_coco_login_check_outcomes(profiles, problem, state, expected, detail):
     assert result.id == 'coco_login' and result.status == expected and detail in result.detail
     if expected in (self_check.FAIL, self_check.WARN):
         assert result.fix == PROBLEM_FIX
+
+
+class _StoredSettings:
+    """A pool stand-in: ``rows`` is what ``system_settings.get_settings`` reads; ``error`` is a read failure."""
+
+    def __init__(self, rows, error=None):
+        self._rows = rows
+        self._error = error
+
+    async def fetch(self, query, keys):
+        if self._error is not None:
+            raise self._error
+        return self._rows
+
+
+@pytest.mark.parametrize(('stored', 'count'), [
+    (None, 0),
+    ('true', 0),
+    ('false', 1),
+])
+def test_turn_context_off_is_a_health_problem_only_when_stored_false(stored, count):
+    """The quota-style advisory list gains one warning only for a stored false turn-context row."""
+    import asyncio
+
+    rows = [] if stored is None else [{'key': 'manager.turn_context.enabled', 'value': stored}]
+    found = asyncio.run(self_check.turn_context_off_checks(pool=_StoredSettings(rows)))
+    assert len(found) == count
+    if count:
+        check = found[0]
+        assert check.id == 'turn_context_off' and check.status == self_check.WARN
+        assert check.detail == self_check.TURN_CONTEXT_OFF_DETAIL
+        assert 'manager.turn_context.enabled' in check.detail
+        assert 'loopercli turn-context-settings update --turn-context-enabled true' in check.detail
+        assert 'Settings → Chat' in check.detail
+
+
+def test_a_failed_turn_context_read_adds_no_health_problem():
+    import asyncio
+
+    found = asyncio.run(self_check.turn_context_off_checks(pool=_StoredSettings([], OSError('down'))))
+    assert found == []

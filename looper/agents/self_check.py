@@ -81,6 +81,13 @@ GROK_LOGIN_FIX = "run `grok login` on this machine, or give the Agent Profiles a
 GIT_FIX = "install git 2.40 or later: https://git-scm.com/downloads"
 STEP_WORKTREES_FIX = ("put the project's default directory on a branch of a git checkout with nothing in progress, "
                       "or set its parallel steps to share the task directory")
+# Shown with the provider-quota warnings: one paragraph, only when the row is stored false.
+TURN_CONTEXT_OFF_DETAIL = (
+    "manager.turn_context.enabled is stored off. It is currently the only gate that asks the operator "
+    "to confirm authorization for risky actions. While it is off, those confirmations are not requested. "
+    "Turn it on with `loopercli turn-context-settings update --turn-context-enabled true`, "
+    "or in Settings → Chat, enable 「每轮上下文」."
+)
 
 _COMMAND_TIMEOUT_SECONDS = 15.0
 _DATABASE_TIMEOUT_SECONDS = 5.0
@@ -769,6 +776,42 @@ async def failure_handling_checks(*, pool=None) -> list[Check]:
                   "Review typed failure history and recovery decisions" if count > 5 else "")]
 
 
+async def turn_context_off_checks(*, pool=None) -> list[Check]:
+    """One warning when ``manager.turn_context.enabled`` is stored as ``false``.
+
+    A missing row is on and adds nothing. A stored ``true`` adds nothing. A read failure adds nothing.
+    Same list and warning status as a provider quota problem (``provider_limit_checks``).
+    """
+    from ..db import system_settings
+    from ..db.connection import get_pool
+    from .chat_settings import TURN_CONTEXT_KEY
+
+    try:
+        stored = await system_settings.get_settings([TURN_CONTEXT_KEY], pool=pool or get_pool())
+    except Exception:
+        logger.warning("cannot read manager.turn_context.enabled for the health check", exc_info=True)
+        return []
+    if stored.get(TURN_CONTEXT_KEY) != "false":
+        return []
+    return [Check("turn_context_off", "Turn context", WARN, TURN_CONTEXT_OFF_DETAIL,
+                  "loopercli turn-context-settings update --turn-context-enabled true")]
+
+
+async def turn_context_off_checks_for_database(database_url: str) -> list[Check]:
+    """``turn_context_off_checks`` on a short connection, for ``looper doctor``. A failed open adds nothing."""
+    import asyncpg
+
+    conn = None
+    try:
+        conn = await asyncpg.connect(database_url, timeout=_DATABASE_TIMEOUT_SECONDS)
+        return await turn_context_off_checks(pool=conn)
+    except (asyncpg.PostgresError, OSError, TimeoutError):
+        return []
+    finally:
+        if conn is not None:
+            await conn.close()
+
+
 async def provider_limit_checks(*, pool=None) -> list[Check]:
     """One advisory line per enabled account whose runtime can emit a quota signal.
 
@@ -1114,6 +1157,7 @@ async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: boo
             pg_dump, git, check_projects_root(ops.projects_root),
             await check_step_worktrees(facts.worktree_projects),
             *(await provider_limit_checks_for_database(ops.database_url) if database.status == OK else []),
+            *(await turn_context_off_checks_for_database(ops.database_url) if database.status == OK else []),
             await check_process_confinement(database.status == OK, ops.database_url)]
 
 
