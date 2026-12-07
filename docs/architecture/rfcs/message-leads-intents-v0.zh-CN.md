@@ -298,7 +298,7 @@ tasked、rejected、merged 是终态。
 
   撤销就是删掉 `intent_group_reads` 的那一行；再加入是新的一行，开始时间是再加入的时刻。计数表只留 30 天：写计数的事务顺手删掉更早的行。
 - **迁移 `intent_recognitions`**（`order = 1810`、`pending_order = 1810`，在持续识别的 1800 之后），随第二个实现 PR：建 `intent_recognitions`（11.7），`intents` 加 `recognition_id BIGINT REFERENCES intent_recognitions(id) ON DELETE CASCADE`，从 `intents_via_check` 的当前值放宽到含 `on_request`，保留 `followed_group` 等已有值，并加约束 `(via = 'on_request') = (recognition_id IS NOT NULL)`。
-- **开关：** `intents.group_read.enabled`（持续识别）和 `intents.on_request.enabled`（识别一次），都只有字符串 `true` 是开，读法和 `intents.enabled` 一样；键名和读取函数放在 `leads_model`。两个都要 `intents.enabled` 开着才起作用。打开持续识别时，`delivery.enabled` 不是开就拒绝，并说明原因。开关只管读不读，不动名单；关着也能维护名单。
+- **开关：** `intents.group_read.enabled`（持续识别）仍只有字符串 `true` 是开，没有这一行就是关。`intents.on_request.enabled`（识别一次）和 `intents.enabled` 一样：没有这一行是开，存了非 `true` 是关。键名和读取函数放在 `leads_model`。两个都要意图总开关开着才起作用。打开持续识别时，`delivery.enabled` 不是开就拒绝，并说明原因。开关只管读不读，不动名单；关着也能维护名单。
 - **能加什么：** `source_chats.kind` 为 `group` 或 `topic` 的会话（私聊本来就整段读；`unknown` 等采集认出类型再加），会话已在消息流里，并且没有被消息流或抽取排除。每个来源最多 10 个群。加入以后才被排除的，名单行留着但不读，列表里标出来。「识别一次」对会话的要求相同，不要求在名单上。
 - **不导出：** 配置导出（`config_transfer`）不含名单、开关和识别记录。
 
@@ -359,7 +359,7 @@ OR (e.sender_kind = 'user' AND e.origin = 'live' AND EXISTS (
 - **上限：** 每次最多 2,000 条消息、$1。范围内超过 2,000 条时只识别最新的 2,000 条，预览里写明实际的起点。按窗口（最多 500 条、60,000 字）从旧到新调用处理器，每次调用的花费上限是剩下的预算；花完就停，记 `truncated = 'budget'`，说明识别到了哪里。
 - **运行：** `start` 写一行 `intent_recognitions`（`running`），在服务进程里后台执行，立刻返回识别编号（`R-12`）。每个窗口走第 4 节同样的渲染、处理器契约、解析和第 11.1 节的类型检查，入库用 `store_intents`，`via = 'on_request'`、`recognition_id`、`schedule_id` 为那个意图订阅；`run_id` 为空。服务重启时，还在 `running` 的记为 `failed`（「被重启打断，请重新识别」），已入库的留着。
 - **结果：** 识别出的意图从不逐条推送（推送服务跳过 `via = 'on_request'`，合并产生的新进展也不推）。完成后由代码拼一条消息：会话、范围、读了多少条、识别出的意图（编号、类型、标题，最多 20 条，其余见意图页）、是否截断、怎么「建」和「驳回」。从操作者私聊发起的，发到那个私聊；这是对操作者请求的回答，不经送达层。从控制台聊天或仪表盘按钮发起的，结果在意图页的识别记录里；控制台聊天没有主动发消息的路径，Manager 可以用 `status` 读结果。之后的建任务、驳回、24 小时没处理就过期（过期的仍可以建），都和别的意图一样。
-- **花费：** 每次调用都记在 `llm_records`，识别记录汇总 `cost_usd`；不计入意图订阅的每日预算（每次都要操作者确认，且有 $1 的硬上限）。
+- **花费：** 每次调用都记在 `llm_records`，识别记录汇总 `cost_usd`；不计入意图订阅的每日预算（每次都要操作者确认，且有 $1 的硬上限）。所有识别合计受 `intents.on_request.daily_cap_usd` 约束（默认 $5，0 到 100，`settings_put` 的 `daily_cap_usd` 修改；低于 $1 的上限拒绝所有识别）：准入在一把跨来源的锁下计所有来源最近 24 小时已开始的识别，完成的按实际花费、运行中的按 $1 上限；再加一次会超过上限就以 `conflict` 拒绝。
 
 `intent_recognitions` 的列：`id`（显示成 `R-12`）、`source_id`、`chat_id`（外键到 `source_chats`，级联删除）、`schedule_id`、`range_from`、`range_to`、`requested_via`（`manager`、`dashboard`）、`reply_channel` 和 `reply_chat`（发结果的私聊；为空就是仪表盘）、`state`（`running`、`done`、`failed`）、`events_in_range`、`events_read`、`truncated`（`messages`、`budget` 或空）、`cost_usd`、`counts`、`error`、`created_at`、`finished_at`；约束 `range_from < range_to`、`(state = 'running') = (finished_at IS NULL)`，以及每个来源最多一行 `running`（部分唯一索引）。
 
@@ -393,7 +393,7 @@ v1 操作都是 `operator_only`：只接受操作者身份（仪表盘），API 
 ### 11.9 关闭时
 
 - `intents.group_read.enabled` 不是 `true` 或名单为空时：读取的 SQL、前文、渲染、指令和契约、运行快照、`extract_counts`、计数行、确认文字、`config_version`、推送都和 `main` 一样。
-- `intents.on_request.enabled` 不是 `true` 时：默认 Manager 的工具列表、契约和进程签名不变，v1 的识别操作拒绝（`conflict`），推送服务不变。
+- `intents.on_request.enabled` 存了非 `true` 时：默认 Manager 的工具列表、契约和进程签名不变，v1 的识别操作拒绝（`conflict`），推送服务不变。没有这一行则是开，但只有操作者点名会话和时间窗才花钱。
 - 迁移只建空表、给 `intents` 加一个有默认值的列；已有的行不改写。
 
 **钉住的方式：** 第一个实现 PR 的第一个提交只加测试和基线，不改生产代码：在当时的 `main` 上截取一次完整意图运行的 golden（`tests/fixtures/model_calls/intents-group-read-off.json`）：处理器的启动参数、system prompt 和输入，`llm_records`、`schedule_runs`、`subscriptions`、`subscription_runs`、`intents`、`intent_sources` 的行，确认文字和 24 小时估算；窗口所在的来源里有一个群，群里有一条普通的人发消息，以及机器人、导入、`history` 的消息。之后「名单上有这个群、开关没设」「名单上有这个群、开关为 false」「开关为 true、名单为空」三种情况都必须和这份 golden 逐字节相同。第二个 PR 在 `tests/test_intents_default_off.py` 的冻结目录（`fixtures/catalog_default_off.json`）上证明开关关闭时 Manager 的工具和契约不变。

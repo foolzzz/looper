@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NeedsYouPage } from "@/pages/needs-you";
-import { attentionSettingsGet, fetchAttention, type AttentionSummary } from "@/lib/api-attention";
+import { attentionSettingsGet, fetchAttention, type AttentionItem, type AttentionSection, type AttentionSummary } from "@/lib/api-attention";
 import { callV1, confirmV1, V1Error } from "@/lib/v1";
 
 vi.mock("@/lib/api-attention", async (original) => ({
@@ -246,7 +246,10 @@ describe("Needs you page", () => {
     const section = host.querySelector('section[aria-label="Failing schedules"]')!;
     expect(section.textContent).toContain("nobody replied, paused automatically");
     expect(section.textContent).toContain("恢复");
-    await act(async () => { (section.querySelector("button") as HTMLButtonElement).click(); });
+    // An auto-paused schedule waits to be resumed; turning it off would mean nothing, so 停用 is not offered.
+    expect(Array.from(section.querySelectorAll("button"), (node) => node.textContent)).not.toContain("停用");
+    const resume = Array.from(section.querySelectorAll("button")).find((node) => node.textContent === "恢复")!;
+    await act(async () => { resume.click(); });
     expect(callV1).toHaveBeenCalledWith("/api/v1/schedule_admin/update", {
       schedule_id: "sched-paused", fields: { enabled: true },
     });
@@ -271,5 +274,250 @@ describe("Needs you page", () => {
     if (source === "settings") expect(fetchAttention).not.toHaveBeenCalled();
     await act(async () => { (alert.querySelector("button") as HTMLButtonElement).click(); });
     expect(host.querySelector('section[aria-label="Gates waiting for your answer"]')).not.toBeNull();
+  });
+});
+
+const ACK_COPY = "「知道了」只停止提醒，这一项本身不变，可以撤销。";
+const REJECT_COPY = "「拒绝」把意图标成已驳回：同一诉求 30 天内不再提出。";
+const ACK_INTENT_COPY = "只点「知道了」的意图仍是待处理，24 小时后过期。";
+const CLOSE_COPY = "「完成」会关闭这条账本事项。";
+const DISABLE_COPY = "「停用」会关掉这条日程，它离开这个列表。";
+const CHECKED_COPY = "单条投递的「已核对」同样只停止提醒，投递本身不变，可以撤销。";
+
+function attentionItem(over: Partial<AttentionItem> & Pick<AttentionItem, "key" | "title">): AttentionItem {
+  return { context: "", since: null, href: null, ref: null, facts: {}, ...over };
+}
+
+function okSection(kind: AttentionSection["kind"], items: AttentionItem[], extra: Partial<AttentionSection> = {}): AttentionSection {
+  return { kind, state: "ok", count: extra.count ?? items.length, error: null, items,
+    acknowledged_count: 0, acknowledged: [], ...extra };
+}
+
+async function showSections(sections: AttentionSection[]) {
+  vi.mocked(fetchAttention).mockResolvedValue({
+    read_at: "2026-11-20T08:00:00Z",
+    total: sections.reduce((sum, section) => sum + (section.state === "ok" ? section.count : 0), 0),
+    sections,
+  });
+  await render();
+}
+
+function buttonNamed(root: ParentNode, name: string): HTMLButtonElement {
+  const found = Array.from(root.querySelectorAll("button")).find((node) => node.textContent === name);
+  if (!found) throw new Error(`no button ${name}`);
+  return found as HTMLButtonElement;
+}
+
+describe("Needs you actions", () => {
+  it("acknowledges one item, builds or rejects an intent, and says what each action does", async () => {
+    await showSections([okSection("intents", [
+      attentionItem({ key: "intent:42", title: "Write the parser", ref: "I-0042", facts: { priority: "normal" } }),
+    ])]);
+    const section = host.querySelector('section[aria-label="Intents 意图"]')!;
+    expect(section.textContent).toContain(ACK_COPY);
+    expect(section.textContent).toContain(ACK_INTENT_COPY);
+    expect(section.textContent).toContain(REJECT_COPY);
+    expect(section.textContent).not.toContain("「确认」");
+    vi.mocked(callV1).mockResolvedValue({ intent: {}, task_id: "task-1" });
+    await act(async () => { buttonNamed(section, "建任务").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/intents/build", { intent_id: "I-0042" });
+    await act(async () => { buttonNamed(section, "拒绝").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/intents/reject", { intent_id: "I-0042" });
+    await act(async () => { buttonNamed(section, "知道了").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/attention/ack", { keys: ["intent:42"] });
+  });
+
+  it("closes a ledger item and disables a schedule through their own operations", async () => {
+    await showSections([
+      okSection("ledger", [attentionItem({ key: "ledger:3", title: "Write the report", ref: "L-0003",
+        facts: { kind: "work_item", overdue: false } })]),
+      okSection("schedules", [attentionItem({ key: "schedule:sched-1", title: "Nightly", href: "#schedules/sched-1",
+        facts: { alerts: ["failures"], failures: 2 } })]),
+    ]);
+    const ledger = host.querySelector('section[aria-label="Ledger items waiting for you"]')!;
+    expect(ledger.textContent).toContain(CLOSE_COPY);
+    expect(ledger.textContent).toContain(ACK_COPY);
+    vi.mocked(callV1).mockResolvedValue({ item: { id: "L-0003" } });
+    await act(async () => { buttonNamed(ledger, "完成").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/ledger/action", { item: "L-0003", action: "close" });
+    const schedules = host.querySelector('section[aria-label="Failing schedules"]')!;
+    expect(schedules.textContent).toContain(DISABLE_COPY);
+    vi.mocked(callV1).mockResolvedValueOnce({ status: "needs_confirmation", confirmation_id: "confirm-off",
+      expires_in_seconds: 60, impact: "Disable the schedule.", session: "disable-session" });
+    vi.mocked(confirmV1).mockResolvedValue({ id: "sched-1" });
+    await act(async () => { buttonNamed(schedules, "停用").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/schedule_admin/update", {
+      schedule_id: "sched-1", fields: { enabled: false },
+    });
+    expect(confirmV1).toHaveBeenCalledWith("confirm-off", "disable-session");
+  });
+
+  it("labels a single delivery 已核对 and a catch-up or message-stream item 知道了", async () => {
+    await showSections([okSection("deliveries", [
+      attentionItem({ key: "delivery:subscription:1", title: "Push may be missing",
+        facts: { source: "subscription", channel: "lark" } }),
+      attentionItem({ key: "message-stream:1", title: "采集要处理",
+        facts: { source: "message_stream", kind: "auth" } }),
+    ])]);
+    const section = host.querySelector('section[aria-label="Messages that may not have arrived"]')!;
+    expect(section.textContent).toContain(CHECKED_COPY);
+    const rows = section.querySelectorAll(":scope > ul > li, ul > li");
+    const push = Array.from(rows).find((row) => row.textContent?.includes("Push may be missing"))!;
+    const stream = Array.from(rows).find((row) => row.textContent?.includes("采集要处理"))!;
+    expect(buttonNamed(push, "已核对")).toBeTruthy();
+    expect(Array.from(push.querySelectorAll("button"), (node) => node.textContent)).not.toContain("知道了");
+    expect(buttonNamed(stream, "知道了")).toBeTruthy();
+    vi.mocked(callV1).mockResolvedValue({ count: 1, acknowledged: [], not_ackable: [], not_found: [] });
+    await act(async () => { buttonNamed(push, "已核对").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/attention/ack", { keys: ["delivery:subscription:1"] });
+  });
+
+  it("lists titles in the bulk dialog, sends the frozen count, and keeps the snapshot open on a count conflict", async () => {
+    await showSections([okSection("reminders", [
+      attentionItem({ key: "reminder:1", title: "First reminder" }),
+      attentionItem({ key: "reminder:2", title: "Second reminder" }),
+    ], { count: 4 })]);
+    const section = host.querySelector('section[aria-label="未确认送达的提醒"]')!;
+    await act(async () => { buttonNamed(section, "全部知道了（4）").click(); });
+    const dialog = host.querySelector("[role=dialog]")!;
+    expect(dialog.textContent).toContain("First reminder");
+    expect(dialog.textContent).toContain("Second reminder");
+    expect(dialog.textContent).toContain("另有 2 项");
+    expect(dialog.textContent).toContain(ACK_COPY);
+    expect(Array.from(dialog.querySelectorAll("button"), (node) => node.textContent)).toEqual(["取消", "知道了"]);
+    vi.mocked(callV1).mockResolvedValue({ count: 4, acknowledged: [], not_ackable: [], not_found: [] });
+    await act(async () => { buttonNamed(dialog, "知道了").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/attention/ack", {
+      filter: { kinds: ["reminders"] }, expect_count: 4,
+    });
+    expect(host.querySelector("[role=dialog]")).toBeNull();
+    expect(fetchAttention).toHaveBeenCalledTimes(2);
+
+    await act(async () => { buttonNamed(section, "全部知道了（4）").click(); });
+    const again = host.querySelector("[role=dialog]")!;
+    vi.mocked(callV1).mockRejectedValueOnce(new V1Error(409, "conflict", "3 items match now, not 4: read the list again"));
+    await act(async () => { buttonNamed(again, "知道了").click(); });
+    // The dialog stays open on its unchanged snapshot; the list behind it has been re-read.
+    const kept = host.querySelector("[role=dialog]")!;
+    expect(kept.getAttribute("aria-label")).toBe("全部知道了（4）");
+    expect(kept.textContent).toContain("列表已经变了，请取消后重新核对。");
+    expect(kept.textContent).toContain("First reminder");
+    expect(fetchAttention).toHaveBeenCalledTimes(3);
+    await act(async () => { buttonNamed(kept, "取消").click(); });
+    expect(host.querySelector("[role=dialog]")).toBeNull();
+  });
+
+  it("freezes the count and titles a 15-second poll changes while the bulk dialog is open", async () => {
+    vi.useFakeTimers();
+    try {
+      const two = [
+        attentionItem({ key: "reminder:1", title: "First reminder" }),
+        attentionItem({ key: "reminder:2", title: "Second reminder" }),
+      ];
+      await showSections([okSection("reminders", two, { count: 2 })]);
+      const section = host.querySelector('section[aria-label="未确认送达的提醒"]')!;
+      await act(async () => { buttonNamed(section, "全部知道了（2）").click(); });
+      expect(host.querySelector("[role=dialog]")!.getAttribute("aria-label")).toBe("全部知道了（2）");
+
+      // A poll lands a third item while the operator is still reading the dialog.
+      vi.mocked(fetchAttention).mockResolvedValue({
+        read_at: "2026-11-20T08:00:15Z", total: 3, sections: [
+          okSection("reminders", [...two, attentionItem({ key: "reminder:3", title: "Third reminder" })], { count: 3 }),
+        ],
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(buttonNamed(section, "全部知道了（3）")).toBeTruthy();
+      const dialog = host.querySelector("[role=dialog]")!;
+      expect(dialog.getAttribute("aria-label")).toBe("全部知道了（2）");
+      expect(dialog.textContent).toContain("First reminder");
+      expect(dialog.textContent).toContain("Second reminder");
+      expect(dialog.textContent).not.toContain("Third reminder");
+
+      vi.mocked(callV1).mockRejectedValueOnce(
+        new V1Error(409, "conflict", "3 items match now, not 2: read the list again"));
+      await act(async () => { buttonNamed(dialog, "知道了").click(); });
+      expect(callV1).toHaveBeenCalledWith("/api/v1/attention/ack", {
+        filter: { kinds: ["reminders"] }, expect_count: 2,
+      });
+      const kept = host.querySelector("[role=dialog]")!;
+      expect(kept).not.toBeNull();
+      expect(kept.getAttribute("aria-label")).toBe("全部知道了（2）");
+      expect(kept.textContent).toContain("列表已经变了，请取消后重新核对。");
+      // Mount read, the 15-second poll and the re-read after the conflict each fetched the summary.
+      expect(fetchAttention).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the server's reason for a 409 that is not a count mismatch", async () => {
+    await showSections([okSection("reminders", [attentionItem({ key: "reminder:1", title: "Ping" })])]);
+    await act(async () => { buttonNamed(host, "全部知道了（1）").click(); });
+    vi.mocked(callV1).mockRejectedValueOnce(new V1Error(409, "conflict", "cannot read: reminders"));
+    await act(async () => { buttonNamed(host.querySelector("[role=dialog]")!, "知道了").click(); });
+    const dialog = host.querySelector("[role=dialog]")!;
+    expect(dialog.textContent).toContain("cannot read: reminders");
+    expect(dialog.textContent).not.toContain("列表已经变了");
+  });
+
+  it("rejects every pending intent from the same kind of dialog", async () => {
+    await showSections([okSection("intents", [
+      attentionItem({ key: "intent:7", title: "Ship the note", ref: "I-0007" }),
+    ])]);
+    await act(async () => { buttonNamed(host, "全部拒绝（1）").click(); });
+    const dialog = host.querySelector("[role=dialog]")!;
+    expect(dialog.textContent).toContain("Ship the note");
+    expect(dialog.textContent).toContain(REJECT_COPY);
+    expect(dialog.textContent).toContain(ACK_INTENT_COPY);
+    vi.mocked(callV1).mockResolvedValue({ count: 1, rejected: [], skipped: [] });
+    await act(async () => { buttonNamed(dialog, "拒绝").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/attention/intents_reject", {
+      filter: { kinds: ["intents"] }, expect_count: 1,
+    });
+  });
+
+  it("keeps acknowledged items collapsed and undoes one by its key", async () => {
+    await showSections([okSection("vault_commits", [], {
+      count: 0,
+      acknowledged_count: 2,
+      acknowledged: [{ ...attentionItem({ key: "vault:1", title: "Kept commit" }),
+        acknowledged_at: "2026-11-20T07:00:00Z", via: "web" }],
+    })]);
+    const details = host.querySelector("details")!;
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain("已确认（2）");
+    expect(details.textContent).toContain("另有 1 项已确认");
+    expect(details.textContent).toContain("超出的项没有逐条撤销入口");
+    expect(host.textContent).toContain("Nothing waits for you");
+    vi.mocked(callV1).mockResolvedValue({ count: 1, undone: [] });
+    await act(async () => { buttonNamed(details, "撤销").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/attention/undo", { keys: ["vault:1"] });
+    expect(fetchAttention).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not offer 知道了 on gates, confirmations, spend holds or failure holds", async () => {
+    await showSections([
+      okSection("gates", [attentionItem({ key: "gate:1", title: "Pick one", href: "#tasks/t" })]),
+      okSection("confirmations", [attentionItem({ key: "confirmation:1", title: "Send it" })]),
+      okSection("cost", [attentionItem({ key: "cost:1", title: "Spend" })]),
+      okSection("failure_holds", [attentionItem({ key: "failure:1", title: "Held", href: "#tasks/held" })]),
+      okSection("task_manager_refs", [attentionItem({ key: "tm_refs:4", title: "别的分支",
+        facts: { refs: ["refs/heads/other"], count: 1 } })]),
+    ]);
+    const labels = Array.from(host.querySelectorAll("button"), (node) => node.textContent);
+    expect(labels).not.toContain("知道了");
+    expect(labels).not.toContain("已核对");
+    expect(labels.some((label) => label?.startsWith("全部知道了"))).toBe(false);
+    expect(labels).toContain("标为已处理");
+    expect(host.textContent).not.toContain(ACK_COPY);
+  });
+
+  it("closes the bulk dialog with Escape before anything is sent", async () => {
+    await showSections([okSection("reminders", [attentionItem({ key: "reminder:9", title: "Ping" })])]);
+    await act(async () => { buttonNamed(host, "全部知道了（1）").click(); });
+    expect(host.querySelector("[role=dialog]")).not.toBeNull();
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(host.querySelector("[role=dialog]")).toBeNull();
+    expect(callV1).not.toHaveBeenCalled();
   });
 });

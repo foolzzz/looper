@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkConversation } from "@/components/work-conversation";
 import { useWorkManagerConversation } from "@/lib/use-work-manager-conversation";
 import { ForeignConversationError, type DbChatMessage } from "@/lib/api";
+import { V1Error } from "@/lib/v1";
 
 import { clearWorkConversationMemory, createWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
 
@@ -19,8 +20,8 @@ const POINTER = "looper-chat-session-id";
 const row = (id: string, content: string, role = "assistant"): DbChatMessage => ({
   message_id: id, role, content, created_at: "2026-01-01T00:00:00Z",
 });
-const turn = (id = "running", can = true) => ({
-  message_id: `envelope-${id}`, client_message_id: id, can_interrupt: can,
+const turn = (id = "running", can = true, canSteer = false) => ({
+  message_id: `envelope-${id}`, client_message_id: id, can_interrupt: can, can_steer: canSteer,
   channel: "web", state: "running", method: null, stopping: false, started_at: "2026-01-01T00:00:00Z",
 });
 function deferred<T>() {
@@ -243,5 +244,226 @@ describe("Work default Manager", () => {
     for (const method of ["getItem", "setItem", "removeItem"] as const) vi.spyOn(Storage.prototype, method).mockImplementation(() => { throw new Error("blocked"); });
     await mount(); await send("first"); stage(); await event("answer.final", { text: "failed", outcome: "failed" });
     expect(input().value).toBe("queued"); expect(api.sendChat).toHaveBeenCalledOnce();
+  });
+
+  describe("per-message steer", () => {
+    const type = (text: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input(), text);
+      input().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const steerBtn = () =>
+      [...host.querySelectorAll("button")].find(b => b.textContent === "立即并入") as HTMLButtonElement | undefined;
+
+    it("shows Chinese hints (and Mac ⌘+Enter), >=44px 立即并入 button, joins staged+draft, keeps A stream & Stop targeting A", async () => {
+      const closeA = vi.fn();
+      const closeS = vi.fn();
+      let streamCount = 0;
+      api.streamChatReply.mockImplementation(() => (++streamCount === 1 ? closeA : closeS));
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first ? turn(first[2], true, true) : null;
+      });
+      await mount();
+      await send("turn A");
+      const idA = api.sendChat.mock.calls[0][2];
+      expect(adapter.canSteer).toBe(true);
+      expect(input().placeholder).toMatch(/^正在回复… Enter 排队，(Ctrl|⌘)\+Enter 立即并入，Esc 停止$/);
+      const btn = steerBtn()!;
+      expect(btn).toBeTruthy();
+      expect(btn.className).toContain("h-11");
+      expect(btn.className).toContain("min-w-11");
+      expect(btn.getAttribute("aria-label")).toMatch(/^立即并入（(Ctrl|⌘)\+Enter）$/);
+
+      stage();
+      type("second part");
+      act(() => btn.click());
+      await flush();
+
+      expect(closeA).not.toHaveBeenCalled();
+      expect(api.sendChat).toHaveBeenCalledTimes(2);
+      expect(api.sendChat.mock.calls[1][0]).toBe("queued\n\nsecond part");
+      expect(api.sendChat.mock.calls[1][4]).toMatchObject({ delivery: "steer" });
+      expect(adapter.staged).toEqual([]);
+      expect(input().value).toBe("");
+
+      const idS = api.sendChat.mock.calls[1][2];
+      const rowS = () => host.querySelector(`[data-message-id="${idS}"]`);
+      expect(rowS()?.getAttribute("data-steer-state")).toBe("merging");
+      expect(rowS()?.textContent).toContain("并入中…");
+
+      // Stop still targets A, never S.
+      await act(async () => adapter.onStop?.());
+      expect(api.stopChatReply).toHaveBeenCalledWith(idA);
+
+      // Steer merged -> 已并入本轮; A gets merged answer; S gets its final.
+      act(() => api.streamChatReply.mock.calls[1][1]({ kind: "agent.phase", payload: { label: "已并入当前回复", steer: "merged" } }));
+      await flush();
+      expect(rowS()?.getAttribute("data-steer-state")).toBe("merged");
+      expect(rowS()?.textContent).toContain("已并入本轮");
+
+      act(() => {
+        api.streamChatReply.mock.calls[0][1]({ kind: "answer.final", payload: { text: "合并后的回答", outcome: "answered" } });
+        api.streamChatReply.mock.calls[1][1]({ kind: "answer.final", payload: { text: "（已并入上一条的回复）", outcome: "answered" } });
+        api.streamChatReply.mock.calls[1][2]();
+      });
+      await flush();
+      expect(host.textContent).toContain("合并后的回答");
+      expect(rowS()?.textContent).toContain("已并入本轮");
+    });
+
+    it("polls can_steer even when stop_enabled is false, and renders 排队中 / 重启断流 / 已停止 states", async () => {
+      api.fetchChatSettings.mockResolvedValue({ stop_enabled: false });
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first ? turn(first[2], true, true) : null;
+      });
+      await mount();
+      await send("turn A");
+      expect(adapter.canSteer).toBe(true);
+      expect(input().placeholder).toMatch(/^正在回复… Enter 排队，(Ctrl|⌘)\+Enter 立即并入$/);
+
+      // 1) Queued steer then answered on its own turn
+      type("queued steer");
+      act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })));
+      await flush();
+      const idQ = api.sendChat.mock.calls[1][2];
+      act(() => api.streamChatReply.mock.calls[1][1]({ kind: "agent.phase", payload: { label: "排队", steer: "queued" } }));
+      await flush();
+      expect(host.querySelector(`[data-message-id="${idQ}"]`)?.textContent).toContain("排队中");
+      act(() => {
+        api.streamChatReply.mock.calls[1][1]({ kind: "answer.delta", payload: { text: "单独回答" } });
+        api.streamChatReply.mock.calls[1][1]({ kind: "answer.final", payload: { text: "单独回答", outcome: "answered" } });
+        api.streamChatReply.mock.calls[1][2]();
+      });
+      await flush();
+      expect(host.textContent).toContain("单独回答");
+      expect(host.querySelector(`[data-message-id="${idQ}"]`)?.getAttribute("data-steer-state")).toBeNull();
+
+      // 2) Restart case: S stream disconnects without answer.final
+      type("lost steer");
+      act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true })));
+      await flush();
+      const idD = api.sendChat.mock.calls[2][2];
+      act(() => api.streamChatReply.mock.calls[2][1]({ kind: "agent.phase", payload: { label: "已并入当前回复", steer: "merged" } }));
+      act(() => api.streamChatReply.mock.calls[2][2]());
+      await flush();
+      expect(host.querySelector(`[data-message-id="${idD}"]`)?.getAttribute("data-steer-state")).toBe("disconnected");
+      expect(host.querySelector(`[data-message-id="${idD}"]`)?.textContent).toContain("连接中断，未确认是否回答；没看到回答请重发");
+
+      // 3) Stopped case: A stopped -> merged steer receives stopped outcome
+      type("stopped steer");
+      act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })));
+      await flush();
+      const idSt = api.sendChat.mock.calls[3][2];
+      act(() => {
+        api.streamChatReply.mock.calls[3][1]({ kind: "agent.phase", payload: { label: "已并入当前回复", steer: "merged" } });
+        api.streamChatReply.mock.calls[3][1]({ kind: "answer.final", payload: { text: "", outcome: "stopped" } });
+        api.streamChatReply.mock.calls[3][2]();
+      });
+      await flush();
+      expect(host.querySelector(`[data-message-id="${idSt}:reply"]`)?.textContent).toContain("已停止");
+    });
+
+    it("hides hint and button when can_steer is false, keeps draft, and shows 中途并入未启用", async () => {
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first ? turn(first[2], true, false) : null;
+      });
+      await mount();
+      await send("turn A");
+      expect(adapter.canSteer).toBe(false);
+      expect(input().placeholder).toBe("正在回复… 按 Enter 加入队列，Esc 停止");
+      expect(steerBtn()).toBeUndefined();
+
+      type("保留草稿");
+      act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })));
+      await flush();
+      expect(api.sendChat).toHaveBeenCalledOnce();
+      expect(input().value).toBe("保留草稿");
+      expect(host.textContent).toContain("中途并入未启用");
+    });
+
+    it("restores draft and staged and shows 中途并入未启用 on 409 mid_turn_input_off", async () => {
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first ? turn(first[2], true, true) : null;
+      });
+      api.sendChat
+        .mockResolvedValueOnce({ correlation_id: "corr-A" })
+        .mockRejectedValueOnce(new V1Error(409, "mid_turn_input_off", "off"));
+      await mount();
+      await send("turn A");
+      stage();
+      type("未发草稿");
+      act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })));
+      await flush();
+
+      expect(adapter.staged).toEqual(["queued"]);
+      expect(input().value).toBe("未发草稿");
+      expect(host.textContent).toContain("中途并入未启用");
+      expect(steerBtn()).toBeUndefined();
+    });
+
+    it("shows ⌘+Enter on macOS and Ctrl+Enter elsewhere in Chinese Work placeholders and button aria-label", async () => {
+      const spy = vi.spyOn(window.navigator, "platform", "get");
+      try {
+        spy.mockReturnValue("MacIntel");
+        api.fetchChatTurn.mockImplementation(async () => {
+          const first = api.sendChat.mock.calls[0];
+          return first ? turn(first[2], true, true) : null;
+        });
+        await mount();
+        await send("turn A");
+        expect(input().placeholder).toBe("正在回复… Enter 排队，⌘+Enter 立即并入，Esc 停止");
+        expect(steerBtn()?.getAttribute("aria-label")).toBe("立即并入（⌘+Enter）");
+
+        spy.mockReturnValue("Win32");
+        act(() => adapter.onDraft("x"));
+        expect(input().placeholder).toBe("正在回复… Enter 排队，Ctrl+Enter 立即并入，Esc 停止");
+        expect(steerBtn()?.getAttribute("aria-label")).toBe("立即并入（Ctrl+Enter）");
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("cancels in-flight steer stream on thread switch without stopping the server", async () => {
+      const closeS = vi.fn();
+      let calls = 0;
+      api.streamChatReply.mockImplementation(() => (++calls === 1 ? vi.fn() : closeS));
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first ? turn(first[2], true, true) : null;
+      });
+      await mount();
+      await send("turn A");
+      type("in flight");
+      act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })));
+      await flush();
+      await changeThread("session-b");
+      expect(closeS).toHaveBeenCalledOnce();
+      expect(api.stopChatReply).not.toHaveBeenCalled();
+    });
+
+    it("clears 并入中… when steer runs directly as its own turn without a steer phase event", async () => {
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first ? turn(first[2], true, true) : null;
+      });
+      await mount();
+      await send("turn A");
+      type("晚到的 steer");
+      act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })));
+      await flush();
+      const idS = api.sendChat.mock.calls[1][2];
+      expect(host.querySelector(`[data-message-id="${idS}"]`)?.getAttribute("data-steer-state")).toBe("merging");
+      act(() => {
+        api.streamChatReply.mock.calls[1][1]({ kind: "answer.delta", payload: { text: "直接回答" } });
+        api.streamChatReply.mock.calls[1][1]({ kind: "answer.final", payload: { text: "直接回答", outcome: "answered" } });
+        api.streamChatReply.mock.calls[1][2]();
+      });
+      await flush();
+      expect(host.textContent).toContain("直接回答");
+      expect(host.querySelector(`[data-message-id="${idS}"]`)?.getAttribute("data-steer-state")).toBeNull();
+    });
   });
 });

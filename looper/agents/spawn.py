@@ -116,6 +116,7 @@ class ChildRun:
     # only as typed events (``processor.typed_events``), no output and no process output in its errors. A judge's
     # run is private: what it reads may be a request it sends back.
     private: bool = False
+    use_id: str = field(kw_only=True)
 
     @property
     def record_kind(self) -> str:
@@ -176,7 +177,7 @@ def _problem(settings: AgentSettings, launch: Launch, role: str) -> str | None:
     """Why ``launch``, for ``role``, cannot run as a child: its settings, its runtime's roles and modes, its model's
     price or its route."""
     from .llmrec.gateway import unrecorded_run_problem
-    from .runtimes import ADAPTERS, Capability, can_replace_for
+    from .runtimes import ADAPTERS, Capability, can_replace_for, served_roles, serves_role
 
     if settings.error:
         return settings.error
@@ -186,9 +187,9 @@ def _problem(settings: AgentSettings, launch: Launch, role: str) -> str | None:
     if adapter is None or (not launch.explore and Capability.NO_TOOLS not in adapter.capabilities):
         return (f"Agent Profile {settings.profile.name!r} cannot run a spawned run: its runtime "
                 f"{settings.profile.runtime.type!r} has no mode without tools")
-    if adapter.roles is not None and role not in adapter.roles:
+    if not serves_role(adapter, role):
         return (f"Agent Profile {settings.profile.name!r} cannot run the {role}: its runtime "
-                f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(adapter.roles))}")
+                f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(served_roles(adapter)))}")
     if not launch.explore and not can_replace_for(adapter, launch):
         return (f"Agent Profile {settings.profile.name!r} cannot run a spawned run: its runtime "
                 f"{settings.profile.runtime.type!r} cannot replace its system prompt")
@@ -237,7 +238,7 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
     if cap < MIN_RUN_USD:
         return ChildResult(None, failure=ChildFailure.BUDGET,
                            detail=f"{cap:.2f} USD is left, less than the {MIN_RUN_USD:.2f} USD a run needs to start")
-    launch = Launch(replace(settings, max_budget_usd=cap), role=child.role, access=access)
+    launch = Launch(replace(settings, max_budget_usd=cap), role=child.role, access=access, use_id=child.use_id)
     if problem := _problem(settings, launch, child.role.value if child.role is not None else run_kind):
         return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail=problem)
     if child.kind is SpawnKind.EXPLORER and cwd is None:
@@ -407,6 +408,8 @@ async def run_kept_child(handle: Any, recorder: Any, *, launch: Launch, prompt: 
     timed_out = False
     error = None
     started = False
+    if (mark_dirty := getattr(handle, "mark_dirty", None)) is not None:
+        recorder.on_persist_failure = mark_dirty  # a dropped write: the handle must not be detached past it
 
     async def consume():
         nonlocal result, started

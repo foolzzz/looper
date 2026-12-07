@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from dsh_installed_stand_in import MessagesServer, Reply, tool
-from dsh_runner_support import dsh_supervisor, guard_env, raw_runner, require_dsh, session_params
+from dsh_runner_support import bare, dsh_supervisor, guard_env, raw_runner, require_dsh, session_params
 from looper.agents.runtimes.runner import dsh_command
 from looper.agents.runtimes.runner.supervisor import RunnerUnavailable
 from looper.agents.runtimes.runner.turn import RunnerTurn
@@ -403,7 +403,7 @@ rpc.method('test/history', p => ({{messages: sessions.get(p.session_id).agent.se
                 assert len(server.requests) == 2
                 if resume:
                     await client.call("session/close", {"session_id": sid})
-                    assert await client.call("session/load", {**params, "session_id": sid}) == {
+                    assert bare(await client.call("session/load", {**params, "session_id": sid})) == {
                         "session_id": sid, "resumed": True}
                 client.auto_authorize = True
                 await client.prompt(sid, trace="next", text="NEXT-PROMPT")

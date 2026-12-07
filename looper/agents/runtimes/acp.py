@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from . import (ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, PromptBlock,
-               ProviderBinding, RunCost, RuntimeAdapter, RuntimeUnsupported)
+               ProviderBinding, ResultShape, RunCost, RuntimeAdapter, RuntimeUnsupported)
 
 if TYPE_CHECKING:
     from ..agent_settings import Launch
@@ -68,7 +68,7 @@ class AcpRuntime(RuntimeAdapter):
     type = "acp"
     label = "ACP reviewer (pilot)"
     default_executable = ""
-    roles = frozenset({"reviewer"})
+    result_shapes = frozenset({ResultShape.REVIEW_RUN})
     capabilities = frozenset({Capability.RUN})
     # Pairing only: the command owns its model transport and authentication.
     protocols = frozenset({ApiProtocol.OPENAI_RESPONSES})

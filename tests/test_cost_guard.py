@@ -265,7 +265,9 @@ def test_unknown_spend_warns_once_for_each_affected_cap(monkeypatch, caplog, mod
     async def check():
         rows = [dict(id=1, run_kind=kind.value, task_id='task-a', schedule_id='schedule-a', created_at=NOW,
                      model='claude-haiku-5-5', status='completed', cost_usd=None,
-                     currency=cg.Currency.PROVIDER.value, metadata={})]
+                     input_tokens=None, output_tokens=None, cache_read_tokens=None, cache_creation_tokens=None,
+                     currency=cg.Currency.PROVIDER.value,
+                     metadata={'unknown_price_models': ['claude-haiku-5-5']})]
         g = guard(monkeypatch, rows=rows)
         g.config = Config(mode=mode, daily_usd=10, roles={'processor': RoleLimits(daily_usd=10)})
         cg.store.limits.return_value = {'tasks': {'task-a': {'cap': 10, 'schedule_id': 'schedule-a'}},
@@ -274,6 +276,7 @@ def test_unknown_spend_warns_once_for_each_affected_cap(monkeypatch, caplog, mod
         snapshot = g.snapshot()
         assert 'claude-haiku-5-5' in snapshot['problem']
         assert all(row['cost_status'] == 'unknown' and row['unknown_models'] == ['claude-haiku-5-5']
+                   and row['unpriced_models'] == {'claude-haiku-5-5': 1}
                    for row in snapshot['counters'])
         assert {row['scope'] for row in snapshot['counters']} == (
             {'schedule_day', 'global_day', 'role_day'} if kind is cg.RunKind.PROCESSOR else

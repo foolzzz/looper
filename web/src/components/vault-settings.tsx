@@ -5,7 +5,8 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { fetchResidentProfileSettings, updateResidentProfileSettings,
-  fetchVaultSettings, updateVaultSettings, type VaultSettings } from "@/lib/api";
+  fetchVaultSettings, updateVaultSettings, type MissingOperatorBot, type SettingWarning, type VaultSettings } from "@/lib/api";
+import { SettingWarnings } from "@/components/setting-warnings";
 import { errorText } from "@/lib/use-action";
 
 export function VaultSettingsSection() {
@@ -243,13 +244,20 @@ export function VaultSettingsSection() {
 function ResidentProfileSwitch() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [isolation, setIsolation] = useState<string | null>(null);
+  const [missingBots, setMissingBots] = useState<MissingOperatorBot[]>([]);
+  const [warnings, setWarnings] = useState<SettingWarning[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
     fetchResidentProfileSettings().then((value) => {
-      if (alive) { setEnabled(value.enabled); setIsolation(value.group_isolation_reason); setError(""); }
+      if (alive) {
+        setEnabled(value.enabled);
+        setIsolation(value.group_isolation_reason);
+        setMissingBots(value.missing_operator_ids ?? []);
+        setError("");
+      }
     }).catch((err: unknown) => { if (alive) setError(errorText(err)); });
     return () => { alive = false; };
   }, [attempt]);
@@ -264,6 +272,8 @@ function ResidentProfileSwitch() {
       const view = await updateResidentProfileSettings(next);
       setEnabled(view.enabled);
       setIsolation(view.group_isolation_reason);
+      setMissingBots(view.missing_operator_ids ?? []);
+      setWarnings(next ? (view.warnings ?? []) : []);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -281,6 +291,18 @@ function ResidentProfileSwitch() {
       <Switch label="管家常驻画像" checked={enabled ?? false} disabled={enabled === null || saving}
               onChange={(next) => void save(next)} />
     </div>
+    {enabled && missingBots.length > 0 && (
+      <div role="alert" className="space-y-1 text-sm text-muted-foreground">
+        <p>以下机器人没有设置「My ID」：画像开启后，你在这些群里的消息也会进入受限共享会话，只能使用 Looper 的平台工具。</p>
+        <ul className="list-disc space-y-1 pl-5">
+          {missingBots.map((bot) => (
+            <li key={bot.channel_id} className="break-words">{bot.name} ({bot.channel_type})</li>
+          ))}
+        </ul>
+        <p>请在<a href="#settings/channels" className="text-primary hover:underline">Settings → Channels</a>为机器人设置 My ID。</p>
+      </div>
+    )}
+    <SettingWarnings warnings={warnings} />
     {error && <div className="space-y-2">
       <p role="alert" className="break-words text-sm text-destructive">{error}</p>
       {enabled === null && <Button type="button" variant="outline" onClick={() => setAttempt((n) => n + 1)}>重试画像设置</Button>}

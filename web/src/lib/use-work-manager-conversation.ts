@@ -6,6 +6,7 @@ import {
 } from "@/lib/api";
 import { historyFrom, joinStaged, pullBack, turnAnswers } from "@/lib/composer";
 import { randomId } from "@/lib/ids";
+import { isMidTurnInputOff, restoreSteerInput, startSteer, type SteerRollback } from "@/lib/steer";
 import { useWorkConversationState } from "@/lib/use-work-conversation-state";
 import { useReplyStream } from "@/lib/use-reply-stream";
 
@@ -14,6 +15,8 @@ const POLL_MS = 3000;
 const STOP_DISABLED = "停止回复未开启（设置 → 对话）。";
 const OTHER_MESSAGE = "管家正在回答另一条消息，本条尚未开始。";
 const CANNOT_INTERRUPT = "此运行时无法中断回复。";
+const STEER_OFF = "中途并入未启用";
+const STEER_UNSUPPORTED = "当前运行时不支持中途并入";
 const FOREIGN = "保存的对话属于另一位管家，已新建对话。";
 const newThread = () => `session-${randomId().slice(0, 8)}`;
 
@@ -29,10 +32,14 @@ function currentThread(fallback?: string): string {
 }
 function merge(rows: WorkPaneMessage[], saved: DbChatMessage[]): WorkPaneMessage[] {
   const next = new Map(rows.map(row => [row.id, row]));
-  for (const row of saved) next.set(row.message_id, {
-    id: row.message_id, role: row.role, content: row.content, created_at: row.created_at, streaming: false,
-    outcome: next.get(row.message_id)?.outcome,
-  });
+  for (const row of saved) {
+    const prev = next.get(row.message_id);
+    next.set(row.message_id, {
+      id: row.message_id, role: row.role, content: row.content, created_at: row.created_at, streaming: false,
+      outcome: prev?.outcome,
+      steerState: prev?.steerState,
+    });
+  }
   return [...next.values()];
 }
 
@@ -48,7 +55,7 @@ interface Thread {
   sending: boolean;
   ownId: string | null;
   serverTurn: string[] | null;
-  interrupt: { ids: string[]; can: boolean } | null;
+  turnCap: { ids: string[]; canInterrupt: boolean; canSteer: boolean } | null;
   phase: string;
   notice: string;
 }
@@ -56,7 +63,7 @@ function empty(sid: string): Thread {
   return {
     sid, owned: false, history: "loading", error: "", messages: [], saved: new Set(),
     draft: "", staged: [], sending: false, ownId: null,
-    serverTurn: null, interrupt: null, phase: "", notice: "",
+    serverTurn: null, turnCap: null, phase: "", notice: "",
   };
 }
 
@@ -74,7 +81,8 @@ export function useWorkManagerConversation(): WorkConversationProps {
   const [stopEnabled, setStopEnabled] = useState(false);
   const [view, setView] = useState(() => empty(sid));
   const active = useRef<{
-    thread: Thread; publish: () => void; send: (text: string) => void; stop: () => Promise<void>;
+    thread: Thread; publish: () => void; send: (text: string) => void;
+    steer: (text: string, rollback: SteerRollback) => void; steerUnavailable: () => void; stop: () => Promise<void>;
   } | null>(null);
   const stopEnabledRef = useRef(stopEnabled);
   stopEnabledRef.current = stopEnabled;
@@ -111,6 +119,11 @@ export function useWorkManagerConversation(): WorkConversationProps {
     let closeWatch: (() => void) | undefined;
     let poll: { ids: string[]; stopped: boolean; timer?: ReturnType<typeof setTimeout> } | null = null;
     let capabilityTimer: ReturnType<typeof setTimeout> | undefined;
+    const steers = new Set<() => void>();
+    const cancelSteers = () => {
+      for (const cancel of [...steers]) cancel();
+      steers.clear();
+    };
     const fresh = () => alive && sidRef.current === sid;
     const publish = () => {
       if (!fresh()) return;
@@ -130,8 +143,12 @@ export function useWorkManagerConversation(): WorkConversationProps {
       const items = [...extra, ...thread.staged];
       if (items.length) { setDraft(pullBack(items, thread.draft)); setStaged([]); }
     };
-    const readInterrupt = (turn: ChatTurn) => {
-      thread.interrupt = { ids: [turn.message_id, turn.client_message_id].filter((id): id is string => !!id), can: turn.can_interrupt };
+    const readTurnCap = (turn: ChatTurn) => {
+      thread.turnCap = {
+        ids: [turn.message_id, turn.client_message_id].filter((id): id is string => !!id),
+        canInterrupt: turn.can_interrupt,
+        canSteer: turn.can_steer === true,
+      };
     };
     const stopPoll = () => {
       if (poll) { poll.stopped = true; clearTimeout(poll.timer); poll = null; }
@@ -151,7 +168,7 @@ export function useWorkManagerConversation(): WorkConversationProps {
       const tick = async () => {
         const turn = await fetchChatTurn(sid).catch(() => undefined);
         if (!fresh() || running.stopped) return;
-        if (turn && turnAnswers(turn, ids)) readInterrupt(turn);
+        if (turn && turnAnswers(turn, ids)) readTurnCap(turn);
         if (turn === undefined || turnAnswers(turn, ids)) {
           publish(); running.timer = setTimeout(tick, POLL_MS); return;
         }
@@ -166,13 +183,13 @@ export function useWorkManagerConversation(): WorkConversationProps {
       const turn = await fetchChatTurn(sid).catch(() => undefined);
       if (!fresh() || thread.sending || turn === undefined) return;
       if (turn) {
-        readInterrupt(turn);
+        readTurnCap(turn);
         followTurn(turn.client_message_id ? [turn.message_id, turn.client_message_id] : [turn.message_id]);
       } else { stopPoll(); thread.serverTurn = null; pullStaged(); }
       publish();
     };
     const runningId = () => thread.sending ? thread.ownId : thread.serverTurn?.at(-1) ?? null;
-    const interruptible = (id: string) => !thread.interrupt?.ids.includes(id) || thread.interrupt.can;
+    const interruptible = (id: string) => !thread.turnCap?.ids.includes(id) || thread.turnCap.canInterrupt;
     const stop = async () => {
       const id = runningId();
       if (!fresh() || !thread.owned || !id) return;
@@ -184,9 +201,92 @@ export function useWorkManagerConversation(): WorkConversationProps {
         if (result.state === "disabled") thread.notice = STOP_DISABLED;
         else if (result.state === "other_message") thread.notice = OTHER_MESSAGE;
         else if (result.state === "cannot_interrupt") {
-          thread.interrupt = { ids: [id], can: false }; thread.notice = CANNOT_INTERRUPT;
+          thread.turnCap = { ids: [id], canInterrupt: false, canSteer: thread.turnCap?.canSteer ?? false };
+          thread.notice = CANNOT_INTERRUPT;
         }
       } catch (error) { if (fresh()) thread.notice = error instanceof Error ? error.message : String(error); }
+      publish();
+    };
+    const steerUnavailable = () => {
+      if (!fresh() || !thread.owned) return;
+      const id = runningId();
+      const unsupported = !!id && !!thread.turnCap?.ids.includes(id) && !thread.turnCap.canInterrupt;
+      thread.notice = unsupported ? STEER_UNSUPPORTED : STEER_OFF;
+      publish();
+    };
+    const steer = (text: string, rollback: SteerRollback) => {
+      if (!fresh() || !thread.owned || !text.trim()) return;
+      thread.notice = "";
+      const steerId = randomId();
+      const replyId = `${steerId}:reply`;
+      const createdAt = new Date().toISOString();
+      thread.messages = [...thread.messages, { id: steerId, role: "user", content: text, created_at: createdAt, steerState: "merging" }];
+      const updateUser = (update: (message: WorkPaneMessage) => WorkPaneMessage) => {
+        thread.messages = thread.messages.map(message => message.id === steerId ? update(message) : message);
+      };
+      const upsertReply = (update: (existing: WorkPaneMessage | undefined) => WorkPaneMessage) => {
+        if (thread.saved.has(replyId)) return;
+        const found = thread.messages.some(message => message.id === replyId);
+        thread.messages = found
+          ? thread.messages.map(message => message.id === replyId ? update(message) : message)
+          : [...thread.messages, update(undefined)];
+      };
+      let cancel!: () => void;
+      cancel = startSteer({
+        target: { kind: "manager" },
+        threadId: sid,
+        messageId: steerId,
+        text,
+        isCurrent: fresh,
+        onState: state => {
+          updateUser(message => ({ ...message, steerState: state }));
+          publish();
+        },
+        onDelta: chunk => {
+          updateUser(message => (message.steerState === "queued" || message.steerState === "merging") ? { ...message, steerState: undefined } : message);
+          upsertReply(existing => existing
+            ? { ...existing, content: existing.content + chunk, streaming: true }
+            : { id: replyId, role: "assistant", content: chunk, created_at: new Date().toISOString(), streaming: true });
+          publish();
+        },
+        onFinal: (finalText, outcome, state) => {
+          if (state !== "merged") updateUser(message => ({ ...message, steerState: undefined }));
+          upsertReply(existing => ({
+            id: replyId,
+            role: "assistant",
+            content: finalText || existing?.content || (outcome === "stopped" ? "" : "已完成。"),
+            created_at: existing?.created_at ?? new Date().toISOString(),
+            streaming: false,
+            outcome: outcome === "stopped" ? "stopped" : undefined,
+          }));
+          publish();
+        },
+        onStreamEnd: finalSeen => {
+          steers.delete(cancel);
+          if (thread.messages.some(message => message.id === replyId && message.streaming)) {
+            thread.messages = thread.messages.map(message => message.id === replyId ? { ...message, streaming: false } : message);
+          }
+          if (!finalSeen && !thread.saved.has(replyId)) {
+            updateUser(message => ({ ...message, steerState: "disconnected" }));
+          }
+          publish();
+        },
+        onError: error => {
+          steers.delete(cancel);
+          thread.messages = thread.messages.filter(message => message.id !== steerId && message.id !== replyId);
+          const restored = restoreSteerInput(rollback, thread.staged, thread.draft, thread.sending || thread.serverTurn !== null);
+          setStaged(restored.staged);
+          setDraft(restored.draft);
+          if (isMidTurnInputOff(error)) {
+            thread.notice = STEER_OFF;
+            if (thread.turnCap) thread.turnCap = { ...thread.turnCap, canSteer: false };
+          } else {
+            thread.notice = error instanceof TypeError || !(error instanceof Error) ? "连接失败，请检查服务器是否运行。" : error.message;
+          }
+          publish();
+        },
+      });
+      steers.add(cancel);
       publish();
     };
     const send = (text: string) => {
@@ -205,11 +305,9 @@ export function useWorkManagerConversation(): WorkConversationProps {
       };
       const readCapability = async () => {
         if (!current() || !thread.sending) return;
-        if (stopEnabledRef.current) {
-          const turn = await fetchChatTurn(sid).catch(() => null);
-          if (!current() || !thread.sending) return;
-          if (turn && turnAnswers(turn, [id])) { readInterrupt(turn); publish(); }
-        }
+        const turn = await fetchChatTurn(sid).catch(() => null);
+        if (!current() || !thread.sending) return;
+        if (turn && turnAnswers(turn, [id])) { readTurnCap(turn); publish(); }
         capabilityTimer = setTimeout(readCapability, POLL_MS);
       };
       replyRef.current.start({
@@ -255,7 +353,7 @@ export function useWorkManagerConversation(): WorkConversationProps {
       });
       void readCapability(); publish();
     };
-    active.current = { thread, publish, send, stop };
+    active.current = { thread, publish, send, steer, steerUnavailable, stop };
     publish();
     fetchChatMessages(sid, controller.signal, "manager").then(rows => {
       if (!fresh()) return;
@@ -281,7 +379,7 @@ export function useWorkManagerConversation(): WorkConversationProps {
     const visible = () => { if (document.visibilityState === "visible") void syncTurn(); };
     document.addEventListener("visibilitychange", visible);
     return () => {
-      alive = false; controller.abort(); closeWatch?.(); replyRef.current.cancel(); stopPoll(); clearTimeout(capabilityTimer);
+      alive = false; controller.abort(); closeWatch?.(); replyRef.current.cancel(); cancelSteers(); stopPoll(); clearTimeout(capabilityTimer);
       document.removeEventListener("visibilitychange", visible);
       if (active.current?.thread === thread) active.current = null;
     };
@@ -290,7 +388,8 @@ export function useWorkManagerConversation(): WorkConversationProps {
   const shown = view.sid === sid ? view : empty(sid);
   const owner = active.current?.thread.sid === sid ? active.current : null;
   const runningId = shown.sending ? shown.ownId : shown.serverTurn?.at(-1) ?? null;
-  const interruptible = !runningId || !shown.interrupt?.ids.includes(runningId) || shown.interrupt.can;
+  const interruptible = !runningId || !shown.turnCap?.ids.includes(runningId) || shown.turnCap.canInterrupt;
+  const canSteer = runningId !== null && !!shown.turnCap?.ids.includes(runningId) && shown.turnCap.canSteer;
   return {
     identity: { kind: "manager", sessionId: sid }, messages: shown.owned ? shown.messages : [],
     canSend: shown.owned, history: shown.history, historyError: shown.error,
@@ -301,12 +400,21 @@ export function useWorkManagerConversation(): WorkConversationProps {
     phase: shown.phase, replying: shown.sending || shown.serverTurn !== null,
     canStop: stopEnabled && runningId !== null && interruptible,
     stopRefusal: stopEnabled && runningId !== null && !interruptible ? CANNOT_INTERRUPT : undefined,
+    canSteer,
     notice: shown.notice,
     onDraft: draft => { if (owner && active.current === owner) { owner.thread.draft = draft; store.patch(cacheKey, { draft }); owner.publish(); } },
     onStaged: staged => { if (owner && active.current === owner) { owner.thread.staged = staged; store.patch(cacheKey, { staged: [...staged] }); owner.publish(); } },
     onSend: text => {
       if (!owner?.thread.owned || active.current !== owner || sidRef.current !== sid) return;
       owner.thread.draft = ""; store.patch(cacheKey, { draft: "" }); owner.send(text);
+    },
+    onSteer: (text, rollback) => {
+      if (!owner?.thread.owned || active.current !== owner || sidRef.current !== sid) return;
+      owner.steer(text, rollback);
+    },
+    onSteerUnavailable: () => {
+      if (!owner?.thread.owned || active.current !== owner || sidRef.current !== sid) return;
+      owner.steerUnavailable();
     },
     onStop: () => owner?.stop(),
   };

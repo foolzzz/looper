@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from manager_mcp_stand_in import manager_endpoint, mcp_manager_claude
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, run_db, stored_lead
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -40,6 +40,7 @@ async def _setup(case: str, root: Path, pool: Any) -> tuple[Any, dict[str, Any]]
         return ManagerDefinition.from_row(row), payload
     if case == "leads":
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
+        await stored_lead(pool)  # the leads search needs a source and a lead
     if case == "custom_prompt":
         await pool.execute("INSERT INTO role_configs (role, system_prompt) VALUES ('manager', $1) ON CONFLICT (role) "
                            "DO UPDATE SET system_prompt = EXCLUDED.system_prompt", "You are a terse Manager.")

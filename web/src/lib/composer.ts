@@ -31,6 +31,21 @@ export function isStopCommand(text: string): boolean {
   return text.trim().toLowerCase() === "/stop";
 }
 
+export type SteerState = "merging" | "merged" | "queued" | "disconnected";
+
+export function isMacPlatform(
+  nav: { platform?: string; userAgent?: string; userAgentData?: { platform?: string } } | undefined =
+    typeof navigator !== "undefined" ? (navigator as { platform?: string; userAgent?: string; userAgentData?: { platform?: string } }) : undefined,
+): boolean {
+  if (!nav) return false;
+  const platform = nav.userAgentData?.platform || nav.platform || nav.userAgent || "";
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+export function steerShortcutLabel(mac = isMacPlatform()): string {
+  return mac ? "⌘+Enter" : "Ctrl+Enter";
+}
+
 export interface ComposerState {
   draft: string;
   caretStart: number;
@@ -40,6 +55,10 @@ export interface ComposerState {
   browsing: { index: number; saved: string } | null;
   replying: boolean;
   canStop: boolean;
+  /** True only on Manager composers that expose a steer entry; omitted/false keeps modifiers untouched. */
+  hasSteer?: boolean;
+  /** True while the active turn accepts `delivery: "steer"`. */
+  canSteer?: boolean;
 }
 
 export interface ComposerKey {
@@ -50,11 +69,14 @@ export interface ComposerKey {
   metaKey: boolean;
   isComposing: boolean;
   keyCode: number;
+  repeat?: boolean;
 }
 
 export type Action =
   | { type: "none" }
   | { type: "send"; text: string }
+  | { type: "steer"; text: string }
+  | { type: "steer_unavailable" }
   | { type: "stage"; text: string }
   | { type: "stop"; clearDraft: boolean }
   | { type: "pull"; draft: string }
@@ -67,6 +89,25 @@ const NONE: Action = { type: "none" };
 
 export function composerKeyAction(state: ComposerState, k: ComposerKey): Action {
   if (k.isComposing || k.keyCode === 229) return NONE;
+  if (
+    state.hasSteer &&
+    k.key === "Enter" &&
+    (k.ctrlKey || k.metaKey) &&
+    !k.shiftKey &&
+    !k.altKey &&
+    !k.repeat
+  ) {
+    const joined = joinStaged([...state.staged, state.draft]);
+    if (state.replying) {
+      if (state.canSteer) {
+        if (joined === "") return { type: "ignore" };
+        return { type: "steer", text: joined };
+      }
+      return { type: "steer_unavailable" };
+    }
+    if (joined === "") return { type: "ignore" };
+    return { type: "send", text: joined };
+  }
   if (k.ctrlKey || k.altKey || k.metaKey) return NONE;
   // Shift+arrow extends the native selection; never treat it as history navigation.
   if (k.shiftKey && (k.key === "ArrowUp" || k.key === "ArrowDown")) return NONE;

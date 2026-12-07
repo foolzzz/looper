@@ -17,6 +17,12 @@ export interface AttentionItem {
   facts: Record<string, unknown>;
 }
 
+/** An item the operator acknowledged. The summary adds it beside the pending item; older servers omit it. */
+export interface AcknowledgedAttentionItem extends AttentionItem {
+  acknowledged_at: string;
+  via: string;
+}
+
 /** `ok`: read (maybe empty); `error`: its source could not be read; `unknown`: this server cannot tell. */
 export interface AttentionSection {
   kind: AttentionKind;
@@ -24,6 +30,9 @@ export interface AttentionSection {
   count: number;
   items: AttentionItem[];
   error: string | null;
+  /** Pending items the operator has acknowledged. Absent when the server has not added the field. */
+  acknowledged_count?: number;
+  acknowledged?: AcknowledgedAttentionItem[];
 }
 
 export interface AttentionSummary {

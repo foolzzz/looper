@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from looper.agents.session_routing import MAIN_KEY
 from looper.agents import chat_settings
 from looper.agents.library import AgentLibrary, ItemKind, LoadedItem
 from looper.agents.research_order import ResearchSources, section
@@ -88,12 +89,12 @@ def _claude_launch(library: AgentLibrary, *, base_url: str | None = None, env: t
     from tests.runtime_model_helpers import resolved_profile
 
     if base_url is None:
-        return Launch(AgentSettings(profile=builtin_resolved_profile(), env=env), library)
+        return Launch(AgentSettings(profile=builtin_resolved_profile(), env=env), library, use_id="task_manager")
     provider = LegacyProviderSpec("compatible", "Compatible", AuthKind.API_KEY, frozenset({ApiProtocol.ANTHROPIC_MESSAGES}),
                                   base_url=base_url, api_key="synthetic-key")
     profile = resolved_profile("compatible-agent", "Compatible agent",
                                RuntimeSpec("rt-claude", "Claude Code", "claude-code"), provider, "model-x")
-    return Launch(AgentSettings(profile=profile, env=env), library)
+    return Launch(AgentSettings(profile=profile, env=env), library, use_id="task_manager")
 
 
 def test_the_installed_tools_are_what_the_runtime_really_loads(library: AgentLibrary) -> None:
@@ -160,7 +161,7 @@ def _composed(research: ResearchSources | None, *, leads: bool = False, agent_id
     settings = AgentSettings(profile=replace(builtin_resolved_profile(), custom_prompt=""))
     manager = SimpleNamespace(agent_id=agent_id, _system_prompt="ROLE", _prompt_recommended=False,
                               _config=SimpleNamespace(source_dir=None),
-                              _session_now=lambda: SimpleNamespace(key="main", scope=None),
+                              _session_now=lambda: SimpleNamespace(key="main", route=MAIN_KEY, scope=None),
                               _leads_on=leads, **({"_research": research} if research is not None else {}))
     return ManagerAgent._composed_prompt(manager, settings)
 
@@ -225,6 +226,6 @@ def _composed_with(research: ResearchSources, **fields: Any) -> Any:
     settings = AgentSettings(profile=replace(builtin_resolved_profile(), custom_prompt=""))
     manager = SimpleNamespace(agent_id="manager", _system_prompt="ROLE", _prompt_recommended=False,
                               _config=SimpleNamespace(source_dir=None), _leads_on=False,
-                              _session_now=lambda: SimpleNamespace(key="main", scope=None),
+                              _session_now=lambda: SimpleNamespace(key="main", route=MAIN_KEY, scope=None),
                               _research=research, **fields)
     return ManagerAgent._composed_prompt(manager, settings)

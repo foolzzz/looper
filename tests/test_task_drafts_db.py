@@ -232,8 +232,9 @@ def test_draft_console_http_lifecycle(monkeypatch, tmp_path):
                     assert response.status_code == 200, response.text
                     response = await client.post("/api/v1/ops/task_control/start", json={"task_id": task_id},
                         headers={"Authorization": f"Bearer {client_token}"})
-                    assert response.status_code == 409, response.text
-                    assert response.json()["error"]["code"] == "conflict"
+                    # a client starts only a task it created: this draft is the operator's, so the policy refuses it
+                    assert response.status_code == 403, response.text
+                    assert response.json()["error"]["code"] == "forbidden"
                     assert (await tasks.get_task(task_id))["status"] == "draft"
                     response = await client.post("/api/v1/ops/task_control/start", json={"task_id": task_id})
                     assert response.status_code == 200, response.text
@@ -353,14 +354,20 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
     ids = {item["operationId"] for methods in api_v1.document()["paths"].values() for item in methods.values()}
     old = set(frozen["operation_ids"])
     assert ids - old == {
+        "attention.ack", "attention.undo", "attention.intents_reject",  # operator-only, no Manager tool
+        "attention.manager_ack_get", "attention.manager_ack_update",  # operator-only switch of the Manager's tools
         "model_uses.list",  # read-only registry of where a model is called
         "model_uses.set", "model_uses.clear",  # write the global profile of one use (the role layer's own write)
         "mid_turn_steer.get", "mid_turn_steer.update",  # operator-only, no Manager tool
+        "task_manager_direct_sandbox.get", "task_manager_direct_sandbox.update",  # operator-only, no Manager tool
         "tasks.create_draft", "task_conversations.get", "task_conversations.update", "tasks.done",
         "tasks.task_manager_profile_get", "tasks.task_manager_profile_set",
         "tasks.task_manager_branch_set", "tasks.task_manager_ref_report_resolve",  # operator-only, no Manager tool
         "projects.task_manager_sandbox_get", "projects.task_manager_sandbox_update",  # operator-only, no Manager tool
         "network_pause.get", "network_pause.update",
+        "cross_runtime_fallback.get", "cross_runtime_fallback.update",  # operator-only, no Manager tool
+        "task_container_guard.get", "task_container_guard.update",  # operator-only, no Manager tool
+        "task_container_memory_cap.get", "task_container_memory_cap.update",  # operator-only, no Manager tool
         "manager_shell_sandbox.get", "manager_shell_sandbox.update",  # operator-only, no Manager tool
         # worker.interrupted_hint.enabled (default off; these only read and store it)
         "worker_interrupted_hint.get", "worker_interrupted_hint.update",
@@ -372,7 +379,14 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Local DSH plugin registration: operator-only, no Manager tool.
         "dsh_plugins.list", "dsh_plugins.register", "dsh_plugins.select", "dsh_plugins.unregister",
         # The experimental switch for plugins on an Agent Profile: operator-only, no Manager tool.
-        "dsh_plugins.switch_get", "dsh_plugins.switch_update"}
+        "dsh_plugins.switch_get", "dsh_plugins.switch_update",
+        # The escalation ladder's project settings: operator-only, no Manager tool.
+        "ladder_settings.get", "ladder_settings.update",
+        # Host-level heavy-work admission: operator-only, no Manager tool.
+        "host_admission.get", "host_admission.update", "host_admission.release",
+        # Process confinement is stored only. These operations do not confine a launch and have no Manager tool.
+        "process_confinement.get", "process_confinement.update",
+        "project_sandbox.get", "project_sandbox.update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

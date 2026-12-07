@@ -8,11 +8,14 @@ const builtinNames = new Set(['read', 'glob', 'grep', 'write', 'edit', 'bash']);
 function object(value: unknown): value is Record<string, any> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
+// The task Manager's task-bound token serves exactly these two tools; nothing else may be registered for it.
+const taskManagerTools = new Set(['task_status', 'task_requirement_set']);
 export function applyTools(record: Session, snapshot: unknown[]): void {
   const next = new Map<string, PlatformTool>();
   for (const tool of snapshot) {
     if (!object(tool) || typeof tool.name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(tool.name)
         // DSH reserves run_code even when its PTC presentation is disabled.
+        || (record.role === 'task_manager' && !taskManagerTools.has(tool.name))
         || next.has(tool.name) || builtinNames.has(tool.name) || tool.name === 'run_code' || typeof tool.description !== 'string'
         || !object(tool.inputSchema) || (tool.inputSchema.type !== undefined && tool.inputSchema.type !== 'object')) {
       throw new RpcError(-32602, 'invalid platform tool snapshot');
