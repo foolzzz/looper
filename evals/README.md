@@ -494,7 +494,16 @@ eval's server, which says what is missing. Every Claude Code
 run gets `--max-budget-usd` (default 0.25), and the run stops once its tasks
 have spent `--total-cap-usd` (default 0.80); a task that reaches the cap is
 cancelled and the rest are skipped. `--model` sets the model in the system
-settings layer of the run's database, so every agent uses it. Measured at
+settings layer of the run's database, so every agent uses it. Passing `--model haiku`
+explicitly still selects the `haiku` alias and looks up an alias-named baseline
+(`real-haiku.json` / `dialogs-real-haiku.json`, which is no longer committed
+after the rename); the default comparison uses the renamed pinned baselines
+(`baselines/real-claude-haiku-4-5-20251001.json` and
+`baselines/dialogs-real-claude-haiku-4-5-20251001.json`), so pass
+`--baseline <path>` to compare against an older alias-named baseline or to
+compare a `--model haiku` run against a renamed baseline. The pinned default is
+only a default: the eval does not check before starting whether the provider
+still serves that model. Measured at
 `c9ac42d5c` with `--reps 3 --jobs 4` (the committed baselines): all 35 tasks
 with haiku cost $12.30 in about 29 minutes, about $4.10 a rep, the costliest
 being `roles_multi_platform` (about $0.42) and `many_steps` (about $0.30); the
