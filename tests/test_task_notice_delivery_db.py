@@ -71,6 +71,7 @@ async def prepare(pool, tmp_path, monkeypatch, channel="lark", group=False, stat
 ])
 def test_off_keeps_exact_envelope_and_channel_calls(tmp_path, monkeypatch, channel, group, status):
     async def check(pool):
+        chat_settings.set_delivery_enabled(False)
         adapter, sender, notice, queued, _ = await prepare(pool, tmp_path, monkeypatch, channel, group, status)
         decide = AsyncMock(side_effect=RuntimeError("off must not decide"))
         monkeypatch.setattr(delivery, "decide", decide)
@@ -215,6 +216,7 @@ def test_failed_send_reuses_decision_on_completion_fallback(tmp_path, monkeypatc
 
 def test_completion_reply_and_other_chat_notices_do_not_use_task_delivery(tmp_path, monkeypatch):
     async def check(pool):
+        chat_settings.set_delivery_enabled(False)
         adapter, sender, _, queued, _ = await prepare(pool, tmp_path, monkeypatch)
         chat_settings.set_delivery_enabled(True)
         decide = AsyncMock(side_effect=RuntimeError("unmarked notice"))

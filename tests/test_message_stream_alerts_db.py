@@ -16,6 +16,11 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 NOW = datetime(2026, 11, 22, 12, tzinfo=timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _delivery_timezone(monkeypatch):
+    monkeypatch.setattr(chat_settings, "_timezone", "UTC")
+
+
 async def seed(pool, *, target=True):
     await stream.source(pool)
     await stream.lark_targets(pool)

@@ -177,13 +177,13 @@ def test_brief_and_reminder_senders_use_their_record_keys_and_exact_text(
     from tests.test_morning_brief_db import MONDAY, OP, _zone, _operator, _summary, _collect
 
     monkeypatch.setattr(chat_settings, "_metrics_enabled", False)
-    monkeypatch.setattr(chat_settings, "_delivery_enabled", False)
     monkeypatch.setattr(attention, "collect", _collect(_summary("empty")))
     if storage_fails:
         monkeypatch.setattr(store, "store_body", AsyncMock(side_effect=RuntimeError("synthetic write failure")))
 
     async def check(pool):
         await _zone(pool)
+        chat_settings.set_delivery_enabled(False)
         await _operator(pool)
         registry = ChannelRegistry(SimpleNamespace())
         registry._channels["channel-lark"] = LarkChannelAdapter(runtime_root=tmp_path,

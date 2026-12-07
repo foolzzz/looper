@@ -91,8 +91,10 @@ def capture(monkeypatch, agent_db, root, *, mode="off"):
     legacy = turn_capture(monkeypatch)
     legacy_starts = copy.deepcopy(llm_records.start_record.await_args_list)
     legacy_finishes = copy.deepcopy(llm_records.finish_record.await_args_list)
-    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value=(
-        {failures.SETTING_KEY: "record"} if mode == "record" else {})))
+    stored = {"reminders.enabled": "false"}
+    if mode == "record":
+        stored[failures.SETTING_KEY] = "record"
+    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value=stored))
 
     async def run():
         agent = planner.PlannerAgent(task_id="synthetic-task", runtime_root=root / "runtime")
