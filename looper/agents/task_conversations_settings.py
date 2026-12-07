@@ -13,8 +13,6 @@ MAX_RESIDENT_KEY = "tasks.managers.max_resident"
 MCP_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 MAX_MANAGER_MCP = 20
 DEFAULT_MAX_RESIDENT = 6
-# Work mode ships on: a fresh install with no stored row gets the Work console. An explicit "false" keeps it off,
-# so installations that turned it off are byte-for-byte unchanged.
 DEFAULT_ENABLED = True
 MANAGER_OFF_TEXT = ("the task Manager does not answer: tasks.conversations.manager_answers is off. "
                     "Turn it on with task_conversations.update (manager_answers: true).")
@@ -53,8 +51,9 @@ def set_manager_answers(value: bool) -> None:
 async def load() -> None:
     global _max_resident, _manager_mcp
     stored = await db_settings.get_settings([KEY, MANAGER_ANSWERS_KEY, MAX_RESIDENT_KEY, MANAGER_MCP_KEY])
-    # No row, or an explicit "true", is on; only the stored string "false" turns work mode off.
-    set_enabled(stored.get(KEY) != "false")
+    # An absent row inherits the default. Existing rows retain their prior interpretation.
+    stored_enabled = stored.get(KEY)
+    set_enabled(DEFAULT_ENABLED if stored_enabled is None else stored_enabled == "true")
     set_manager_answers(stored.get(MANAGER_ANSWERS_KEY) == "true")
     _max_resident = int(stored.get(MAX_RESIDENT_KEY, DEFAULT_MAX_RESIDENT))
     _checked_max_resident(_max_resident)

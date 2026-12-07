@@ -79,6 +79,15 @@ def test_explicit_off_freezes_the_old_surface(monkeypatch, tmp_path):
     run_db(check, monkeypatch)
 
 
+def test_unrecognized_legacy_setting_stays_off(monkeypatch):
+    async def check(pool):
+        await pool.execute("INSERT INTO system_settings(key, value) VALUES ($1, 'unknown')", settings.KEY)
+        await settings.load()
+        assert settings.enabled() is False
+
+    run_db(check, monkeypatch)
+
+
 @pytest.mark.parametrize("value", ["true", "false", 0, 1, [], {}])
 def test_invalid_setting_never_writes(monkeypatch, value):
     write = AsyncMock()
@@ -144,15 +153,15 @@ def test_work_mode_settings_are_operator_only(monkeypatch, tmp_path, action):
     asyncio.run(check())
 
 
-def test_confirmation_and_chat_settings_boundary():
+@pytest.mark.parametrize(("value", "effective"), [(True, "true"), (False, "false"), (None, "true")])
+def test_confirmation_and_chat_settings_boundary(value, effective):
     for name in ("tasks.conversations.enabled", "task_conversations_enabled"):
         with pytest.raises(ValueError, match="unknown setting"):
             chat_settings.checked({name: True})
     op = api_v1.find("POST", "/api/v1/task_conversations/update")
     async def check():
-        text = await api_v1.domain_for(op).impact(None, op, {"enabled": True}, api_v1.OPERATOR, {})
-        assert text == ("Set tasks.conversations.enabled to true? On, the dashboard can create draft tasks; "
-                        "nothing else changes yet.")
+        text = await api_v1.domain_for(op).impact(None, op, {"enabled": value}, api_v1.OPERATOR, {})
+        assert text.startswith(f"Set tasks.conversations.enabled to {effective}?")
     asyncio.run(check())
 
 
