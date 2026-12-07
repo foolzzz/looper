@@ -11375,9 +11375,16 @@ SPA uses `#page/sub` format for deep linking that survives browser refresh:
 
 `looper service upgrade --dry-run [--to <git ref | wheel path>]` compares the
 running service's startup manifest with a Git tree (default `origin/main` of
-the current checkout) or a wheel, without installing files or restarting.
-It prints `NOOP`, `WEB_ONLY`, `CONTROL_PLANE` or `FULL`, the changed components
-and the reason. With keeper mode on, the preview also prints the mode and the
+the current checkout) or a wheel, without restarting the service or changing
+the checkout. It prints `NOOP`, `WEB_ONLY`, `CONTROL_PLANE` or `FULL`, the
+changed components and the reason. A checkout plan that syncs Python
+dependencies (`FULL` or `CONTROL_PLANE`) also resolves the target in a
+throwaway environment, the same preparation a real upgrade runs before the
+drain, and then prints `dependency sync would skip: …` or
+`dependency sync would run: …` with the reason. Any uncertain or failed
+comparison is `would run`. `--full-sync` (default off) skips that resolution
+and prints `dependency sync would run: --full-sync forces the sync inside the
+outage`; the real upgrade then runs the sync while the service is stopped. With keeper mode on, the preview also prints the mode and the
 number of live keepers. A control-plane change plans `CONTROL_PLANE` only when
 the running service has keeper mode on, the service manager preserves keepers
 (launchd, or systemd with `KillMode=process`), every live keeper offers at least
@@ -11416,10 +11423,49 @@ dependency sync (`FULL` and `CONTROL_PLANE`) first runs the same `uv sync` for
 the target tree, exported from the target commit, into a throwaway environment.
 It proves that the target installs, including building the package itself, and
 leaves every wheel and the build backend in the uv cache; a failure leaves the
-service running and the checkout unchanged. The stopped interval then contains
-the fast-forward merge, the dependency sync of the real environment with
-`UV_OFFLINE=1` (it cannot depend on the network) and publication of the prepared
-dashboard by atomic directory swap. If that sync still fails, the checkout is
+service running and the checkout unchanged. Still before the drain, the upgrade
+decides whether the sync after the stop would change anything but looper's own
+editable install. Only an exact match leaves it out of the stopped interval: the
+lock preparation resolved for the target equals the checkout's local `uv.lock`
+apart from looper's own version (every dependency's version, source, hashes,
+markers and extras), every dependency comes from a package index (a lock does not
+pin the content of a path, a directory or another editable), the editable
+install's inputs are unchanged between the checkout's HEAD and the target
+(`pyproject.toml` apart from its version; `setup.py`, `setup.cfg` and
+`MANIFEST.in` by content; every top-level directory and module of the tree,
+since `setup.py` may discover packages itself; and every directory the
+pyproject's `[tool.setuptools.packages.find]` installs, matched as setuptools
+matches it, so a new top-level `looper*` package counts; any other discovery
+configuration is not trusted), the environment's `looper` is the editable
+install of this checkout, and
+`uv sync --check --dry-run --frozen --no-install-project` reports the real
+environment in sync with the target's lock. Any difference, unreadable input or
+error keeps the sync. The stopped interval then contains the fast-forward merge,
+the dependency sync of the real environment with `UV_OFFLINE=1` (it cannot
+depend on the network) or, on the exact match, only a re-check of the inputs the
+decision was taken on: the local `uv.lock` (read after the merge, as the sync
+would read it) by digest, the HEAD the target was merged onto, and the
+environment's distribution records (a listing and a stat each). Any of them
+changed during the drain keeps the sync. `--full-sync` (default off) keeps the
+sync even when the match holds. Publication of the prepared dashboard by
+atomic directory swap follows. If the target fails to start after the sync was
+left out, the upgrade does not sync the new lock under a version that has not
+served: it resets the checkout to the commit from before the merge, restores
+the local `uv.lock`, re-syncs the previous environment and restarts the previous
+version. The command fails and names `looper service upgrade --full-sync`.
+On the exact match the same offline sync runs once the target serves and is verified, to refresh
+looper's editable install metadata, but only while the local lock and the
+distribution records are still the checked ones; otherwise it is left out, so it
+cannot add or remove dependencies under the serving service, and an alert names
+the repair command. The refresh never fails the upgrade: afterwards, also when
+it is interrupted, the service's interpreter must still import `looper` from
+the checkout, the sync runs once more if it does not, and a failure becomes an
+alert in the command's output. The command prints one deploy readback line,
+`dependency sync skipped: …` or `dependency sync full: …`, and the same text is
+the report's `dependency_sync` (failure reports included). `editable_refresh`
+says how the refresh ended. `rollback` and `rolled_back_to` record a start that
+failed after a skipped sync. If the sync inside the
+stopped interval fails, the checkout is
 reset to the commit it had before the merge, its local `uv.lock` is restored,
 the previous environment is re-synced from the cache, the previous version is
 restarted and the command fails naming the step; the target is never started on
