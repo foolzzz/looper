@@ -1,5 +1,6 @@
 /** One host trace owns one DSH turn and exactly one settled update. */
-import { diagnostic, RpcError, scrub, update } from '../../common/rpc.ts';
+import { diagnostic, RpcError, update } from '../../common/rpc.ts';
+import { settledError } from './failure.ts';
 import { ctx, dsh } from './sdk.ts';
 import { getSession, release, type Session } from './session.ts';
 import { endRequest } from './provider.ts';
@@ -47,7 +48,7 @@ export function prompt(params: Record<string, any>): object {
   // Start after the acceptance frame; controls can cancel an input still in the inbox.
   record.agent.followup(message);
   setImmediate(() => { void run(record, turn); });
-  return { session_id: record.id, trace_id: turn.trace, accepted: true };
+  return { session_id: record.id, trace_id: turn.trace, accepted: true, tools: [...record.allowed].sort() };
 }
 export function steer(params: Record<string, unknown>): object {
   const record = getSession(params), turn = record.turn;
@@ -179,7 +180,7 @@ export function settle(record: Session, turn: Turn, failure?: Failure): Promise<
     await update(record.id, turn.trace, 'settled', { outcome,
       final_text: (turn.last ?? []).filter((b: any) => b.type === 'text').map((b: any) => b.text).join(''),
       requests: turn.ended, usage_complete: turn.complete,
-      ...(outcome === 'failed' && error ? { error: { ...error, message: scrub(error.message).replace(/[\r\n]+/g, ' ').slice(0, 512) } } : {}) });
+      ...(outcome === 'failed' && error ? { error: settledError(error) } : {}) });
     turn.finished.resolve();
   })();
   return turn.settling;

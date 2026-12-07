@@ -108,3 +108,71 @@ def test_refuses_while_a_user_turn_runs() -> None:
             await resident.control({"subtype": "get_status"})
 
     asyncio.run(run())
+
+
+class _Proc:
+    """A process stand-in: ``wait`` returns once ``exit`` is called, and sets the return code."""
+
+    def __init__(self, stdin: _Writer) -> None:
+        self.stdin = stdin
+        self.returncode: int | None = None
+        self._exited = asyncio.Event()
+
+    def exit(self) -> None:
+        self.returncode = 0
+        self._exited.set()
+
+    async def wait(self) -> int:
+        await self._exited.wait()
+        return self.returncode or 0
+
+
+def _with_process() -> tuple[ResidentClaude, _Writer, _Proc]:
+    resident = ResidentClaude(label="synthetic-gone")
+    writer = _Writer()
+    process = _Proc(writer)
+    resident._process = process
+    resident._output = _Output(resident, asyncio.StreamReader(), None)
+    return resident, writer, process
+
+
+def test_gone_is_true_when_no_process_runs() -> None:
+    async def run() -> None:
+        assert await ResidentClaude(label="synthetic-gone").gone(5) is True
+
+    asyncio.run(run())
+
+
+def test_gone_is_true_when_stdin_is_closed_and_the_process_is_reaped_within_the_grace() -> None:
+    async def run() -> None:
+        resident, writer, process = _with_process()
+        writer.closing = True
+        asyncio.get_running_loop().call_later(0.05, process.exit)
+        started = asyncio.get_running_loop().time()
+        assert await resident.gone(5) is True
+        assert asyncio.get_running_loop().time() - started < 2
+
+    asyncio.run(run())
+
+
+def test_gone_is_false_within_the_grace_when_stdin_is_closed_but_the_process_stays_alive() -> None:
+    async def run() -> None:
+        resident, writer, process = _with_process()
+        writer.closing = True
+        started = asyncio.get_running_loop().time()
+        assert await resident.gone(0.2) is False
+        elapsed = asyncio.get_running_loop().time() - started
+        assert 0.15 <= elapsed < 1.5
+        assert process.returncode is None  # the wait was cancelled, the process untouched
+
+    asyncio.run(run())
+
+
+def test_gone_is_false_at_once_when_stdin_is_open() -> None:
+    async def run() -> None:
+        resident, _, _ = _with_process()
+        started = asyncio.get_running_loop().time()
+        assert await resident.gone(5) is False
+        assert asyncio.get_running_loop().time() - started < 0.5
+
+    asyncio.run(run())

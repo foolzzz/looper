@@ -80,6 +80,7 @@ class ApiRuntime(RuntimeAdapter):
     auth_kinds = frozenset({AuthKind.API_KEY})
     result_shapes = frozenset({ResultShape.MANAGER_TURNS})
     in_process = True
+    caps_turn_requests = True
     launch_modes = frozenset({LaunchMode.PLATFORM_TOOLS, LaunchMode.FULL})
     isolation_id = "api-v1"
     can_replace_system_prompt = True

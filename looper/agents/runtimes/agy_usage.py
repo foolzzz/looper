@@ -1,38 +1,17 @@
-"""Quota windows from ``agy usage --json``, as provider limit observations (``limit_signals``).
-
-The account's quota groups have a weekly and a five-hour remaining share, each with a reset time (seen in agy
-1.5.22's output). The exact JSON was not recorded, so this module parses ONE documented shape and nothing else:
-
-    {"groups": [{"name": "Gemini",
-                 "five_hour": {"remaining_percent": 91, "resets_at": "2026-12-03T20:00:00Z"},
-                 "weekly":    {"remaining_percent": 60, "resets_at": "2026-12-07T00:00:00Z"}}]}
-
-ASSUMPTION, to be confirmed against the real output in the real-path evaluation: group and window names, the key
-spellings and the ISO-8601 reset. Anything else (not JSON, another shape, a missing or out-of-range number) yields no
-observation for that window and one debug line, never a made-up value. A window whose reset is missing or unreadable
-is kept without a reset.
-
-The command is polled at most once per ``POLL_INTERVAL_SEC`` per process, whatever the number of runs or profiles.
-"""
+"""Provider-limit observations for versions with a verified model-free quota collector."""
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import math
-import os
 import re
-import subprocess
-import threading
-import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-POLL_INTERVAL_SEC = 60.0
-TIMEOUT_SEC = 10.0
 SOURCE = "agy_usage"
 # Window key in the output -> (suffix of Looper's window name, minutes).
 WINDOWS = {"five_hour": ("5h", 300), "weekly": ("weekly", 7 * 24 * 60)}
@@ -98,58 +77,29 @@ def parse(text: str, *, now: datetime | None = None) -> list[tuple[str, dict[str
     return list(found.items())
 
 
-_lock = threading.Lock()
-_last_poll: float | None = None
+
+# 1.5.25 documents the usage command but does not establish that it is model-free.
+# No version currently has a verified, isolated collector.
+_VERIFIED_COLLECTORS: dict[str, Callable[[str], str | None]] = {}
 
 
-def _due() -> bool:
-    """Claim the poll slot: True for the one caller per interval (a failed poll also spends it)."""
-    global _last_poll
-    with _lock:
-        now = time.monotonic()
-        if _last_poll is not None and now - _last_poll < POLL_INTERVAL_SEC:
-            return False
-        _last_poll = now
-        return True
+def run_usage(executable: str, version: str | None) -> str | None:
+    collector = _VERIFIED_COLLECTORS.get(version or "")
+    return collector(executable) if collector is not None else None
 
 
-def forget_polls() -> None:
-    global _last_poll
-    with _lock:
-        _last_poll = None
-
-
-def run_usage(executable: str) -> str | None:
-    """The output of ``<executable> usage --json`` (an absolute path); None when it did not run or exited non-zero."""
-    from .agy import _base_env
-    from . import agy_login
-
-    if not os.path.isabs(executable):
-        logger.debug("agy usage: the executable is not an absolute path; no limit signal")
-        return None
-    try:
-        done = subprocess.run([executable, "usage", "--json"], capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=TIMEOUT_SEC, check=False, env=_base_env(),
-                              cwd=agy_login.NEUTRAL_CWD)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        logger.debug("agy usage: did not run (%s); no limit signal", type(exc).__name__)
-        return None
-    if done.returncode != 0:
-        logger.debug("agy usage: exited %s; no limit signal", done.returncode)
-        return None
-    return done.stdout
-
-
-async def observe(provider_id: str, executable: str, record_id: int | None = None) -> list[str]:
-    """Poll ``agy usage --json`` if this process has not in the last minute and collection is on, and store the
-    windows. Returns the names written. Never raises: this is observation only."""
+async def observe(provider_id: str, executable: str, *, version: str | None,
+                  record_id: int | None = None) -> list[str]:
+    """Store quota windows only for an explicitly verified, exact CLI version."""
+    if (version or "") not in _VERIFIED_COLLECTORS:
+        return []
     from .. import limit_signals
     from ...db import provider_limits
 
     try:
-        if not await limit_signals.enabled() or not _due():
+        if not await limit_signals.enabled():
             return []
-        text = await asyncio.to_thread(run_usage, executable)
+        text = await asyncio.to_thread(run_usage, executable, version)
         windows = parse(text) if text is not None else []
         try:
             for name, fields in windows:

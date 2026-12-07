@@ -344,7 +344,7 @@ async def _judge(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *
                                                        "JUDGE_CONTRACT"),
                      judge_turn(request), timeout_s=min(JUDGE_TIMEOUT_SEC, config.timeout_seconds or JUDGE_TIMEOUT_SEC,
                                                         JUDGE_TIMEOUT_SEC if deadline is None else _time_left(deadline)),
-                     max_turns=1, role=AgentType.ADVICE_CHECK, run_kind="advice_check", private=True)
+                     max_turns=1, role=AgentType.ADVICE_CHECK, use_id="advice_check", run_kind="advice_check", private=True)
     called, spent = await _run(child, spawn_id=row["id"], brief=brief, settings=settings, cap_usd=_left(row),
                                runtime_root=runtime_root, claude_bin=claude_bin, parse=parse_verdict, deadline=deadline)
     done = called.execution
@@ -383,7 +383,7 @@ async def _ask(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *, 
     child = ChildRun(SpawnKind.ADVISOR, _system_prompt(AgentType.ADVISOR, settings, config, ADVISOR_CONTRACT,
                                                        "ADVISOR_CONTRACT"),
                      advisor_turn(request), timeout_s=min(timeout_s, config.timeout_seconds or timeout_s),
-                     max_turns=2, role=AgentType.ADVISOR)
+                     max_turns=2, role=AgentType.ADVISOR, use_id="advisor")
     called, spent = await _run(child, spawn_id=row["id"], brief=brief, settings=settings, cap_usd=_left(row),
                                runtime_root=runtime_root, claude_bin=claude_bin,
                                parse=lambda text: parse_response(text, request), deadline=deadline)

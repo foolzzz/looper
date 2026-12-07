@@ -281,6 +281,7 @@ async def _backfill(database_url: str, *, days: int | None, schedule_id: str | N
 
             async def ask(reminder: str, budget: float, timeout_s: float) -> processor.ProcessorRun:
                 return model_call.processor_result(await model_call.call(model_call.ProcessorCall(
+                    use_id="processor.leads_backfill",
                     owner=f"{sid}:backfill",
                     instructions=schedule["requirement"] + (f"\n\n{reminder}" if reminder else ""),
                     input_text=found.text, input_ref=reference, quiet_word=extraction.QUIET_WORD, budget_usd=budget,
@@ -448,6 +449,7 @@ async def _retry_skipped(pool: Any, schedule: dict[str, Any], progress: dict[str
 
             async def ask(reminder: str, budget: float, timeout_s: float) -> processor.ProcessorRun:
                 return model_call.processor_result(await model_call.call(model_call.ProcessorCall(
+                    use_id="processor.leads_backfill",
                     owner=f"{sid}:backfill",
                     instructions=schedule["requirement"] + (f"\n\n{reminder}" if reminder else ""),
                     input_text=found.text, input_ref=reference, quiet_word=extraction.QUIET_WORD, budget_usd=budget,

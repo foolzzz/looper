@@ -240,7 +240,7 @@ def test_todays_spend_keeps_money_apart_from_the_subscription_equivalent(
                          status: str = "completed", at: datetime | None = None) -> None:
             metadata = {"profile": {"provider": {"auth": auth}}} if auth else {"accounting_basis": "subscription_equivalent"}
             if model_metadata:
-                snapshot = Launch(AgentSettings(profile=builtin_resolved_profile())).record()
+                snapshot = Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager").record()
                 metadata.update({k: snapshot[k] for k in ("llm_model", "pricing")})
             record_id = await llm_records.start_record(
                 agent_id="worker-1", task_id="task-1", pool=pool,

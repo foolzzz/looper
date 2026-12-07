@@ -3,13 +3,24 @@
 import pytest
 
 from looper.agents import agent_settings, projects as project_service
+from looper.agents.ops import client_policy
 from looper.db import agent_setting_layers, projects, tasks
 from tests.db_support import DSN, run_db
-from tests.test_api_v1_auth import CLIENT, _bearer, _send
+from tests.test_api_v1_auth import _bearer, _send
 from tests.test_api_v1_auth import clients as clients
 from tests.test_api_v1_global_role_settings_db import _configured, _post, _result
 from tests.test_operator_auth import TOKEN
 from tests.test_task_agents_db import _profiles
+
+MESSAGE = client_policy.MESSAGE
+MODEL_ROUTING = client_policy.never_message(client_policy.Never.MODEL_ROUTING)
+
+
+def _refused(status, body, message=MESSAGE):
+    """The client policy's typed refusal: nothing is staged for confirmation."""
+    assert (status, body["error"]["code"], body["error"]["message"]) == (403, "forbidden", message), body
+    assert "confirmation_id" not in body
+
 
 pytestmark = [pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set"),
               pytest.mark.usefixtures("clients")]
@@ -53,7 +64,7 @@ def test_project_role_system_precedence_and_null_inheritance_readback(tmp_path, 
             assert {entry["key"]: entry["value"] for entry in worker["effective"]["env"]} == {
                 "BASE": "system", "MODE": "project"}
             status, body = await _post(server, "project_agent_settings/update", {"project_id": project_id,
-                "values": {"harness_prompt": None}})
+                "values": {"harness_prompt": None}}, operator=True)
             assert status == 200 and body["result"]["roles"]["worker"]["effective"]["harness_prompt"] == {
                 "value": "Global worker", "source": "role"}
             assert body["result"]["roles"]["planner"]["effective"]["harness_prompt"] == {
@@ -95,7 +106,7 @@ def test_project_manager_role_and_concurrency_are_rejected_without_writes(tmp_pa
 
 @pytest.mark.parametrize("role", [None, "worker"])
 @pytest.mark.parametrize("budget", [6, None], ids=["raised", "lifted"])
-def test_budget_raise_or_lift_waits_for_client_confirmation_but_operator_executes(tmp_path, monkeypatch, role, budget):
+def test_budget_raise_or_lift_is_refused_for_a_client_and_the_operator_executes(tmp_path, monkeypatch, role, budget):
     async def run(pool):
         project_id = await _project(pool)
         if budget is not None:
@@ -108,22 +119,18 @@ def test_budget_raise_or_lift_waits_for_client_confirmation_but_operator_execute
         path = "project_agent_settings/update_role" if role else "project_agent_settings/update"
         data = {"project_id": project_id, "values": {"run_budget_usd": budget}, **({"role": role} if role else {})}
         async with _configured(tmp_path) as server:
-            status, pending = await _post(server, path, data)
-            assert status == 202 and pending["status"] == "needs_confirmation" and pending["impact"]
+            # A client's budget change is the operator's: refused by the policy, nothing staged or written.
+            status, body = await _post(server, path, data)
+            _refused(status, body)
             assert await agent_settings.project_settings_view(project_id) == before
+            assert await pool.fetchval("SELECT count(*) FROM manager_actions WHERE status='needs_confirmation'") == 0
             server._worker_pool.recheck.assert_not_awaited()
-            status, body = await _post(server, "confirm", {"confirmation_id": pending["confirmation_id"]})
-            result = _result(path.replace("/", "."), body)
-            layer = result["roles"][role] if role else result["project"]
-            assert status == 200 and layer["values"]["run_budget_usd"] == budget
-            assert result["roles"][role or "planner"]["effective"]["run_budget_usd"]["value"] == budget
-            trail = await pool.fetch("SELECT status, risk, client_id, confirmation_id FROM manager_actions "
-                                     "WHERE tool=$1 ORDER BY id", path.replace("/", "."))
-            assert [(row["status"], row["risk"], row["client_id"], row["confirmation_id"]) for row in trail] == [
-                (state, "high", CLIENT["id"], pending["confirmation_id"]) for state in ("needs_confirmation", "ok")]
-            await agent_settings.update_project(project_id, {"run_budget_usd": 2 if role else parent_budget}, role)
             status, body = await _post(server, path, data, operator=True)
             assert status == 200 and body["status"] == "ok"
+            result = _result(path.replace("/", "."), body)
+            layer = result["roles"][role] if role else result["project"]
+            assert layer["values"]["run_budget_usd"] == budget
+            assert result["roles"][role or "planner"]["effective"]["run_budget_usd"]["value"] == budget
             operator = await pool.fetchrow("SELECT status, risk, client_id, confirmation_id FROM manager_actions "
                                            "ORDER BY id DESC LIMIT 1")
             assert dict(operator) == {"status": "ok", "risk": "high", "client_id": None, "confirmation_id": None}
@@ -132,7 +139,7 @@ def test_budget_raise_or_lift_waits_for_client_confirmation_but_operator_execute
 
 
 @pytest.mark.parametrize("role", [None, "worker"], ids=["overridden-project", "unchanged-project-role"])
-def test_budget_update_without_an_effective_increase_does_not_require_confirmation(tmp_path, monkeypatch, role):
+def test_budget_update_without_an_effective_increase_needs_no_confirmation_from_the_operator(tmp_path, monkeypatch, role):
     async def run(pool):
         project_id = await _project(pool)
         await agent_settings.update_project(project_id, {"run_budget_usd": 4})
@@ -140,8 +147,11 @@ def test_budget_update_without_an_effective_increase_does_not_require_confirmati
             await agent_settings.update_project(project_id, {"run_budget_usd": 2}, project_role)
         async with _configured(tmp_path) as server:
             path = "project_agent_settings/update_role" if role else "project_agent_settings/update"
-            status, body = await _post(server, path, {"project_id": project_id,
-                "values": {"run_budget_usd": 2 if role else 6}, **({"role": role} if role else {})})
+            data = {"project_id": project_id, "values": {"run_budget_usd": 2 if role else 6},
+                    **({"role": role} if role else {})}
+            status, body = await _post(server, path, data)
+            _refused(status, body)  # a client's settings change waits for the operator, whatever it changes
+            status, body = await _post(server, path, data, operator=True)
             result = _result(path.replace("/", "."), body)
             assert status == 200 and body["status"] == "ok"
             assert all(state["effective"]["run_budget_usd"]["value"] == 2 for state in result["roles"].values())
@@ -161,6 +171,9 @@ def test_allowed_profile_replacement_removes_previous_choices_and_empty_is_unres
                     {"step_id": "", "kind": "profile_choice", "summary": "Choose example profile", "learnings": []}, pool=pool)
                 status, body = await _post(server, "allowed_profiles/replace", {"project_id": project_id,
                     "profile_ids": wanted})
+                _refused(status, body, MODEL_ROUTING)  # model routing is the operator's alone
+                status, body = await _post(server, "allowed_profiles/replace", {"project_id": project_id,
+                    "profile_ids": wanted}, operator=True)
                 result = _result("allowed_profiles.replace", body)
                 assert status == 200 and result["restricted"] == bool(wanted)
                 assert [profile["profile_id"] for profile in result["profiles"]] == wanted
@@ -172,7 +185,7 @@ def test_allowed_profile_replacement_removes_previous_choices_and_empty_is_unres
                 choices = await agent_setting_layers.planner_profiles("task-profile-choice", pool=pool)
                 assert [choice["profile"]["id"] for choice in choices] == ([retained] if retained else [])
             status, body = await _post(server, "allowed_profiles/get", {"project_id": project_id})
-            assert status == 200 and _result("allowed_profiles.get", body) == result
+            assert status == 200 and _result("allowed_profiles.get", body) == result  # reads stay open to clients
             assert {"agent-sonnet", "agent-one-off"} <= {profile["profile_id"] for profile in result["choosable"]}
     run_db(run, monkeypatch, timeout=30)
 
@@ -190,7 +203,7 @@ def test_invalid_or_incompatible_profile_rejects_the_entire_replacement(tmp_path
         before = await project_service.allowed_profiles_view(project_id)
         async with _configured(tmp_path) as server:
             status, body = await _post(server, "allowed_profiles/replace", {"project_id": project_id,
-                "profile_ids": ["agent-replacement", invalid]})
+                "profile_ids": ["agent-replacement", invalid]}, operator=True)
             assert status == 400 and body["error"]["code"] == "invalid"
             assert await project_service.allowed_profiles_view(project_id) == before
     run_db(run, monkeypatch, timeout=30)
@@ -202,14 +215,14 @@ def test_existing_add_remove_operation_keeps_compact_schema_and_semantics(tmp_pa
         await projects.set_allowed_profiles(project_id, ["agent-sonnet"], pool=pool)
         async with _configured(tmp_path) as server:
             status, body = await _post(server, "ops/settings/allowed_profiles", {"project": "Example",
-                "add": ["agent-one-off"], "remove": ["claude-code/sonnet"]})
+                "add": ["agent-one-off"], "remove": ["claude-code/sonnet"]}, operator=True)
             result = _result("settings.allowed_profiles", body)
             assert status == 200 and result["project"] == "Example" and result["before"] == ["claude-code/sonnet"]
             assert [profile["profile_id"] for profile in result["allowed_profiles"]] == ["agent-one-off"]
             assert set(result) == {"project", "before", "allowed_profiles", "note"}
             assert [profile["id"] for profile in await projects.allowed_profiles(project_id)] == ["agent-one-off"]
             status, body = await _post(server, "ops/settings/allowed_profiles", {"project": "Example",
-                "remove": ["agent-sonnet"]})
+                "remove": ["agent-sonnet"]}, operator=True)
             assert status == 404 and body["error"]["code"] == "not_found"
             assert [profile["id"] for profile in await projects.allowed_profiles(project_id)] == ["agent-one-off"]
     run_db(run, monkeypatch, timeout=30)

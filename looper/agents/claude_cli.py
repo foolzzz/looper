@@ -1146,6 +1146,23 @@ class ResidentClaude:
         process = self._process
         return process is not None and process.returncode is None and not (self._output is not None and self._output.ended)
 
+    async def gone(self, grace: float) -> bool:
+        """True when no process runs, or one whose stdin is closed has been reaped within ``grace`` seconds.
+
+        A process that exits closes its stdin before the loop reaps it, so ``running`` can still be true for a
+        moment after a control request failed on the closed pipe."""
+        if not self.running:
+            return True
+        process = self._process
+        if process is None or process.stdin is None or not process.stdin.is_closing():
+            return False
+        try:
+            async with asyncio.timeout(grace):
+                await process.wait()
+        except TimeoutError:
+            return not self.running
+        return True
+
     @property
     def command(self) -> list[str]:
         """The running process's command; empty when none runs."""
@@ -2305,7 +2322,7 @@ class ClaudeRunRecorder:
         from . import limit_signals
 
         await output_gate.wait_open()
-        if event.get("type") in ("rate_limit_event", limit_signals.CODEX_EVENT):
+        if limit_signals.is_signal(event):
             await limit_signals.observe(event, self._provider().id, self._record_id)
         if event.get("type") == limit_signals.CODEX_EVENT:
             return
@@ -2646,8 +2663,8 @@ class ClaudeRunRecorder:
 
         # A run that failed, or whose own report says its step failed, gets a failure class; one Looper stopped
         # does not.
-        basis = (self._failure_basis or (self._result, outcome, None)) \
-            if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
+        settlement = self._failure_basis or (self._result, outcome, None)
+        basis = settlement if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
         if not self._keep_output:
             output_text = None
         from .llmrec.control import release
@@ -2661,6 +2678,8 @@ class ClaudeRunRecorder:
 
                 cost = replace(cost, source=CostSource.PROVIDER_PRICE)
             usage = cost.usage
+            has_call_evidence = (self._request_observed or usage.cost_usd is not None
+                                 or any(usage.to_dict().values()))
             if self._spend is not None and self._spend.unknown_models:
                 from .runtimes import CostSource
 
@@ -2677,6 +2696,14 @@ class ClaudeRunRecorder:
                 metadata = {"model_reported": self._model_reported, **(metadata or {})}
             if self._model_display:
                 metadata = {"model_display": self._model_display, **(metadata or {})}
+            launch_model = self._launch.model if self._launch is not None else None
+            if self._model and launch_model and self._model != launch_model:
+                from .runtimes.pricing import account_aliases, base_model
+
+                resolved = account_aliases(self._provider()).get(base_model(launch_model))
+                if resolved is None or base_model(self._model) != base_model(resolved):
+                    logger.info("%s: runtime init model %r differs from launch model %r for record %s",
+                                self._agent_id, self._model, launch_model, self._record_id)
             fields = {
                 "status": status.value,
                 "output_text": output_text,
@@ -2690,7 +2717,7 @@ class ClaudeRunRecorder:
                 "context_tokens": self._context_tokens,
                 "compactions": self._compactions,
                 "duration_ms": int((_clock() - self._started) * 1000),
-                "model": self._model,
+                "model": self._model or self._model_reported or (launch_model if has_call_evidence else None),
                 "error": error,
                 "outcome": outcome,
                 **({"metadata": metadata} if metadata else {}),
@@ -2731,18 +2758,32 @@ class ClaudeRunRecorder:
                 # Claude Code synthesizes zero cache counts even when upstream omitted them.
                 fields.update(cache_read_tokens=None, cache_creation_tokens=None)
 
-        try:
-            await llm_records.finish_record(self._record_id, **fields)
-        except Exception:
-            logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
-            await asyncio.sleep(_CLOSE_RETRY_SEC)
-            await llm_records.finish_record(self._record_id, **fields)
         from . import cost_guard
 
+        try:
+            try:
+                await llm_records.finish_record(self._record_id, **fields)
+            except Exception:
+                logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
+                await asyncio.sleep(_CLOSE_RETRY_SEC)
+                await llm_records.finish_record(self._record_id, **fields)
+        except (Exception, asyncio.CancelledError):
+            cost_guard.defer_finish(self._record_id, fields)
+            raise
+
+        from .runtimes import AuthKind
+        from .run_usage import Usage
+
+        settled_usage = Usage(input_tokens=fields.get("input_tokens"), output_tokens=fields.get("output_tokens"),
+                              cache_read_tokens=fields.get("cache_read_tokens"),
+                              cache_creation_tokens=fields.get("cache_creation_tokens"))
         await cost_guard.finish(self._record_id, cost_usd=fields.get("cost_usd"),
                                 cost_source=fields.get("cost_source"),
                                 model=self._model_reported or fields.get("model"),
-                                unknown_models=(fields.get("metadata") or {}).get("unknown_price_models", ()))
+                                unknown_models=(fields.get("metadata") or {}).get("unknown_price_models", ()),
+                                usage=settled_usage,
+                                price=self._launch.price if self._launch is not None else None,
+                                subscription=self._provider().auth is AuthKind.OAUTH)
 
     def _closed_write(self, write: asyncio.Task[None]) -> None:
         _closing.discard(write)

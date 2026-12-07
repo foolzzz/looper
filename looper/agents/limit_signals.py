@@ -84,12 +84,36 @@ def _window(raw: Mapping[str, Any], *, status: str, source: str, now: datetime, 
     return fields
 
 
+def _rejected(info: Any) -> bool:
+    return isinstance(info, Mapping) and info.get("status") == "rejected" and isinstance(info.get("rateLimitType"), str)
+
+
+def refusal_info(event: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The rejected window info of Claude Code's synthetic refusal, or None: an ``assistant`` event whose typed
+    ``error`` is ``rate_limit`` and whose ``api_error_params.rate_limit_info`` (stream-json) or
+    ``apiErrorParams.rate_limit_info`` / ``quotaLimits`` (the session transcript's spelling) says ``rejected``.
+    Typed fields only: the message text is never read."""
+    if event.get("type") != "assistant" or event.get("error") != "rate_limit":
+        return None
+    for key in ("api_error_params", "apiErrorParams"):
+        params = event.get(key)
+        if isinstance(params, Mapping) and _rejected(params.get("rate_limit_info")):
+            return params["rate_limit_info"]
+    return event["quotaLimits"] if _rejected(event.get("quotaLimits")) else None
+
+
+def is_signal(event: Mapping[str, Any]) -> bool:
+    """Whether the stream reader hands ``event`` to ``observe``."""
+    return event.get("type") in ("rate_limit_event", CODEX_EVENT) or refusal_info(event) is not None
+
+
 def parse(event: Mapping[str, Any], *, now: datetime | None = None) -> list[tuple[str, dict[str, Any]]]:
     """Valid windows only. Bad siblings cannot erase good observations; no raw text is retained."""
     now = now or datetime.now(timezone.utc)
     found: dict[str, dict[str, Any]] = {}
-    if event.get("type") == "rate_limit_event":
-        info = event.get("rate_limit_info")
+    refused = refusal_info(event)
+    if event.get("type") == "rate_limit_event" or refused is not None:
+        info = event.get("rate_limit_info") if refused is None else refused
         if not isinstance(info, Mapping):
             return []
         top_status = _STATUS.get(info.get("status")) if isinstance(info.get("status"), str) else None
@@ -132,7 +156,8 @@ def parse(event: Mapping[str, Any], *, now: datetime | None = None) -> list[tupl
 
 
 async def observe(event: Mapping[str, Any], provider_id: str, record_id: int | None) -> None:
-    if event.get("type") not in ("rate_limit_event", CODEX_EVENT):
+    """Save the windows of a limit signal. A synthetic refusal also tells admission the call was refused."""
+    if not is_signal(event):
         return
     try:
         # Internal Codex events have already passed the reader's cached switch.
@@ -148,7 +173,10 @@ async def observe(event: Mapping[str, Any], provider_id: str, record_id: int | N
             from . import admission
 
             if admission.enabled():
-                await admission.observed(provider_id, windows, record_id)
+                if refusal_info(event) is not None:
+                    await admission.observed(provider_id, windows, record_id, refused=True)
+                else:
+                    await admission.observed(provider_id, windows, record_id)
     except Exception:
         # No payload or exception text: either may contain provider/account details.
         _warn("write", "could not save provider limit signal")

@@ -4,11 +4,13 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
 from looper.agents.channels import outbound
 from looper.agents.channels.base import PostOutcome
+from looper.agents.channels.startup_gate import OutboundStartupGate
 
 
 class Database:
@@ -51,6 +53,7 @@ class Database:
 
     async def mark_sending(self, id, *, claim_token=None):
         self.rows[id]['state'] = 'sending'
+        self.rows[id]['claim_token'] = claim_token
         self.rows[id]['attempts'] += 1
         return True
 
@@ -68,6 +71,15 @@ class Database:
         row.update(state='pending', next_attempt_at=at,
                    attempts=row['attempts'] - (row['state'] == 'sending'))
 
+    async def release_before_transport(self, id, at, *, claim_token, clear_timestamp=False):
+        row = self.rows[id]
+        if row.get('state') != 'sending' or row.get('claim_token') != claim_token:
+            return
+        if clear_timestamp:
+            row['first_possible_at'] = None
+        row.update(state='pending', next_attempt_at=at, claim_token=None,
+                   attempts=max(0, row['attempts'] - 1))
+
     async def retry_later(self, id, at, error_class, error):
         self.rows[id].update(state='pending', next_attempt_at=at, error_class=error_class, error=error)
 
@@ -77,6 +89,55 @@ async def until(predicate):
         while not predicate():
             await asyncio.sleep(.005)
     await asyncio.wait_for(wait(), 2)
+
+
+def test_startup_gate_does_not_spend_the_outbox_receipt_timeout(monkeypatch):
+    monkeypatch.setattr(outbound, "SEND_WAIT_SECONDS", 0)
+
+    async def run():
+        gate = OutboundStartupGate()
+        transport = AsyncMock()
+        transport.send.return_value = "receipt"
+        box = outbound.Outbox("app", transport, outbound.Gateway("app"), Database())
+        box.startup_gate = gate
+        try:
+            async with asyncio.TaskGroup() as group:
+                sending = group.create_task(box.send("send", "chat", {"text": "held"}, None, "key", "notify"))
+                await until(lambda: gate.status()["held_sends"] > 0 or sending.done())
+                try:
+                    transport.send.assert_not_awaited()
+                    assert gate.status()["held_sends"] == 1
+                    assert not sending.done()
+                finally:
+                    monkeypatch.setattr(outbound, "SEND_WAIT_SECONDS", 30)
+                    gate.release()
+            assert sending.result().external_ids == ("receipt",)
+        finally:
+            await box.stop()
+
+    asyncio.run(run())
+
+
+def test_insert_failure_still_waits_at_the_outbox_transport_boundary():
+    async def run():
+        gate = OutboundStartupGate()
+        db = AsyncMock()
+        db.insert_or_get.side_effect = RuntimeError("insert failed")
+        transport = AsyncMock()
+        transport.send.return_value = "receipt"
+        box = outbound.Outbox("app", transport, outbound.Gateway("app"), db)
+        box.startup_gate = gate
+        async with asyncio.TaskGroup() as group:
+            sending = group.create_task(box.send("send", "chat", {"text": "held"}, None, "key", "notify"))
+            await until(lambda: gate.status()["held_sends"] > 0 or sending.done())
+            try:
+                transport.send.assert_not_awaited()
+                assert gate.status()["held_sends"] == 1
+            finally:
+                gate.release()
+        assert sending.result().external_ids == ("receipt",)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize('finish', ['deadline', 'stop'])
@@ -223,6 +284,41 @@ def test_switch_off_does_not_pause_persisted_work():
     asyncio.run(run())
 
 
+def test_cancel_before_transport_releases_the_claim(monkeypatch):
+    async def run():
+        db = Database()
+        transport = AsyncMock()
+        attempted = asyncio.Event()
+
+        async def pause_attempt(id, now):
+            attempted.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(db, 'mark_attempted', pause_attempt)
+        row = await db.insert_or_get(dict(channel_id='test', chat='chat', kind='send', body={'text': 'queued'},
+                                          reply_to=None, idempotency_key='key', source='answer'))
+        row['claim_token'] = uuid4()
+        await db.mark_sending(row['id'], claim_token=row['claim_token'])
+        row['attempts'] = 1
+        box = outbound.Outbox('test', transport, outbound.Gateway('test'), db)
+        async with asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(box._deliver(row))
+            try:
+                async with asyncio.timeout(1):
+                    await attempted.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            finally:
+                await box.stop()
+
+        transport.send.assert_not_awaited()
+        stored = await db.get(row['id'])
+        assert (stored['state'], stored['claim_token'], stored['attempts']) == ('pending', None, 0)
+
+    asyncio.run(run())
+
+
 def test_running_breaker_returns_unattempted_claims_without_spending_retries():
     async def run():
         db = Database()
@@ -238,7 +334,8 @@ def test_running_breaker_returns_unattempted_claims_without_spending_retries():
                 return 'om_sent'
         row = await db.insert_or_get(dict(channel_id='test', chat='other', kind='send', body={'text': 'queued'},
                                           reply_to=None, idempotency_key='key', source='answer'))
-        await db.mark_sending(row['id'])
+        row['claim_token'] = uuid4()
+        await db.mark_sending(row['id'], claim_token=row['claim_token'])
         row['attempts'] = 1
         box = outbound.Outbox('test', Transport(), gateway, db)
         task = asyncio.create_task(box._deliver(row))

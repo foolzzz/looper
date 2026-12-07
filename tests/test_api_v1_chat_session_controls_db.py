@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents import api_v1, chat_settings, profile_registry
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
 from looper.db import agent_sessions, api_clients
@@ -36,6 +37,11 @@ async def _api(tmp_path, pool, manager):
         yield call, client
 
 
+def _refused(status, answer):
+    assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+    assert "confirmation_id" not in answer
+
+
 def _manager(tmp_path, monkeypatch):
     from looper.agents import agent_settings, session_profile
     from looper.agents.tiers import manager
@@ -49,7 +55,7 @@ def _manager(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("previous_runtime,effect", [(None, "starts"), ("claude-code", "resumes"), ("codex", "new_session")])
-def test_session_selection_and_follow_settings_have_real_effects_and_client_provenance(
+def test_session_selection_and_follow_settings_have_real_effects_and_operator_provenance(
         tmp_path, monkeypatch, previous_runtime, effect):
     async def run(pool):
         await _profiles(pool)
@@ -60,19 +66,25 @@ def test_session_selection_and_follow_settings_have_real_effects_and_client_prov
         async with _api(tmp_path, pool, manager) as (call, client):
             status, answer = await call("manager_session.get", client=True)
             assert status == 200 and answer["result"]["choices"] and answer["result"]["effective"]["profile"]
-            status, answer = await call("manager_session.select_profile", {"profile_id": "agent-sonnet"}, client=True)
+            before = await agent_sessions.get_session("manager")
+            _refused(*await call("manager_session.select_profile", {"profile_id": "agent-sonnet"}, client=True))
+            assert await agent_sessions.get_session("manager") == before
+            status, answer = await call("manager_session.select_profile", {"profile_id": "agent-sonnet"})
             assert status == 200 and answer["result"]["effect"] == effect
             assert (await agent_sessions.get_session("manager"))["selected_profile_id"] == "agent-sonnet"
             metadata = json.loads(await pool.fetchval("SELECT metadata FROM llm_records ORDER BY id DESC LIMIT 1"))
-            assert metadata["session_profile"] == {
-                "from": None, "to": "agent-sonnet", "effect": effect, "channel": "api", "chat": None,
-                "sender": client["id"], "group": False, "client": {"id": client["id"], "name": client["name"]},
-                "via": "client:session controls"}
+            profile = metadata["session_profile"]
+            assert (profile["from"], profile["to"], profile["effect"]) == (None, "agent-sonnet", effect)
+            assert (profile["channel"], profile["chat"], profile["sender"], profile["group"], profile["via"]) == (
+                "web", None, "dashboard", False, "api")
+            assert "client" not in profile
             assert (await call("manager_session.select_profile", {"profile_id": "agent-sonnet"}))[1]["result"]["effect"] == "current"
             status, answer = await call("manager_session.select_profile", {"profile_id": None})
             assert status == 200 and answer["result"]["selected"] is None
             assert (await agent_sessions.get_session("manager"))["selected_profile_id"] is None
             assert await pool.fetchval("SELECT count(*) FROM manager_actions WHERE tool='manager_session.select_profile' AND status='ok'") == 3
+            assert await pool.fetchval("SELECT count(*) FROM manager_actions WHERE tool='manager_session.select_profile' "
+                                       "AND status='error' AND error_code='forbidden' AND client_id=$1", client["id"]) == 1
             from looper.agents.bus import MessageBus
             from tests.test_manager_new_session import _web
             await call("manager_session.select_profile", {"profile_id": "agent-sonnet"})
@@ -100,18 +112,16 @@ def test_incompatible_or_missing_profiles_preserve_session(tmp_path, monkeypatch
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_client_setting_update_waits_for_confirmation_and_null_restores_default(tmp_path, monkeypatch):
+def test_client_setting_update_is_refused_and_operator_null_restores_default(tmp_path, monkeypatch):
     async def run(pool):
         monkeypatch.setattr(chat_settings, "_stop_enabled", False)
         async with _api(tmp_path, pool, _Manager(turn=_turn())) as (call, _):
-            status, asked = await call("chat_settings.update", {"stop_enabled": True}, client=True)
-            assert status == 202 and asked["status"] == "needs_confirmation"
-            assert "chat.stop_enabled" in asked["impact"] and "Telegram" in asked["impact"]
+            _refused(*await call("chat_settings.update", {"stop_enabled": True}, client=True))
             assert await chat_settings.load() is False
             status, readback = await call("chat_settings.get", client=True)
             assert status == 200 and readback["result"]["stop_enabled"] is False
-            status, answer = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
-            assert status == 200 and answer["result"] == {"stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
+            status, answer = await call("chat_settings.update", {"stop_enabled": True})
+            assert status == 200 and answer["result"]["stop_enabled"] is True, answer
             assert await chat_settings.load() is True
             status, answer = await call("chat_settings.update", {"stop_enabled": None})
             assert status == 200 and answer["result"] == {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
@@ -121,15 +131,14 @@ def test_client_setting_update_waits_for_confirmation_and_null_restores_default(
 
 
 @pytest.mark.parametrize("field,value", [("completion_turns", "dm_only"), ("research_order", True)])
-def test_existing_chat_fields_remain_available_to_clients(tmp_path, monkeypatch, field, value):
+def test_chat_fields_are_refused_for_clients_and_available_to_the_operator(tmp_path, monkeypatch, field, value):
     async def run(pool):
         async with _api(tmp_path, pool, _Manager()) as (call, _):
             previous = (await chat_settings.settings_view())[field]
-            status, asked = await call("chat_settings.update", {field: value}, client=True)
-            assert status == 202 and asked["status"] == "needs_confirmation"
+            _refused(*await call("chat_settings.update", {field: value}, client=True))
             assert (await chat_settings.settings_view())[field] == previous
-            status, answer = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
-            assert status == 200 and answer["result"][field] == value
+            status, answer = await call("chat_settings.update", {field: value})
+            assert status == 200 and answer["result"][field] == value, answer
     run_db(run, monkeypatch, timeout=30)
 
 

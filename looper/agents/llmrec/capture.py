@@ -162,7 +162,9 @@ def _anthropic(events):
             return {'type': 'error', 'error': error}
         raise ValueError('missing message_start')
     for index, fragment in fragments.items():
-        blocks[index]['input'] = json.loads(fragment)
+        # A tool call without arguments streams only empty fragments; the block keeps the input it started with.
+        if fragment:
+            blocks[index]['input'] = json.loads(fragment)
     if blocks:
         message['content'] = [blocks[k] for k in sorted(blocks)]
     if error is not None:
@@ -340,6 +342,9 @@ def build_capture(*, request_body, response_data, decoded_response=None, encodin
                 capture.stream = stream if isinstance(stream, bool) else None
     except (ValueError, TypeError):
         capture.record_gap = 'unparsable_request'
+    if not response_data and capture.error:
+        # No response arrived; the recorded transport error already says why.
+        return capture
     if encoding_gap:
         capture.response_raw = response_data[:MIB].decode('utf-8', errors='replace')
         capture.record_gap = capture.record_gap or 'body_encoding_unparsed'

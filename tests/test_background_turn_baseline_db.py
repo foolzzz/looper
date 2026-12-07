@@ -52,10 +52,10 @@ def test_completion_failures_keep_record_input_metadata_notice_and_settle_order(
                     observations.append(("notice", envelope.payload))
                 await publish(envelope)
 
-            def settling(envelope):
+            async def settling(envelope):
                 if envelope.message_id == due.message_id:
                     observations.append(("settled", envelope.message_type.value))
-                settle(envelope)
+                await settle(envelope)
 
             monkeypatch.setattr(chat.bus, "publish", publishing)
             monkeypatch.setattr(chat.bus, "settle_handled", settling)

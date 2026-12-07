@@ -264,8 +264,59 @@ async def set_acceptance_checks(project_id: str, mode: str | None, *, pool: Any 
     return result == "UPDATE 1"
 
 
+async def set_sandbox_exemption(project_id: str, exemption: str | None, reason: str | None, *,
+                                pool: Any = None) -> bool:
+    """Store the operator's process-confinement exemption. NULL follows the global mode.
+
+    ``exemption`` is ``exempt`` or None. The reason is required with an exemption and cleared with it.
+    """
+    if exemption is not None and exemption != "exempt":
+        raise ValueError("sandbox_exemption must be exempt or null")
+    if (exemption is None) != (reason is None):
+        raise ValueError("sandbox exemption and its reason must both be set or both be null")
+    if reason is not None and (not reason.strip() or len(reason.strip()) > 200):
+        raise ValueError("reason must be 1 to 200 characters")
+    stored = None if reason is None else reason.strip()
+    result = await (pool or get_pool()).execute(
+        "UPDATE projects SET sandbox_exemption = $2, sandbox_exemption_reason = $3, "
+        "sandbox_exemption_updated_at = now(), updated_at = now() WHERE id = $1",
+        project_id, exemption, stored)
+    return result == "UPDATE 1"
+
+
 async def set_memory_closeout(project_id: str, mode: str | None, *, pool: Any = None) -> bool:
     """Store the operator's memory-closeout switch; NULL means off. ``mode`` is ``'on'`` or None."""
     result = await (pool or get_pool()).execute(
         "UPDATE projects SET memory_closeout = $2, updated_at = now() WHERE id = $1", project_id, mode)
+    return result == "UPDATE 1"
+
+
+async def agent_profile_exists(name: str, *, pool: Any = None) -> bool:
+    return bool(await (pool or get_pool()).fetchval(
+        "SELECT EXISTS (SELECT 1 FROM agent_profiles WHERE name = $1)", name))
+
+
+async def set_ladder_settings(project_id: str, *, ladder: Any = ..., ladder_strong_profile: Any = ...,
+                              ladder_repeat: Any = ..., pool: Any = None) -> bool:
+    """Store the operator's escalation ladder settings; an omitted argument keeps its column, NULL inherits.
+
+    The columns are operator-only and never part of the agent-writable execution fields.
+    """
+    values = {"ladder": ladder, "ladder_strong_profile": ladder_strong_profile,
+              "ladder_repeat": ladder_repeat}
+    settings = {column: value for column, value in values.items() if value is not ...}
+    if not settings:
+        raise ValueError("set_ladder_settings needs at least one column")
+    assignments = ", ".join(f"{column} = ${index}" for index, column in enumerate(settings, start=2))
+    result = await (pool or get_pool()).execute(
+        f"UPDATE projects SET {assignments}, updated_at = now() WHERE id = $1",
+        project_id, *settings.values())
+    return result == "UPDATE 1"
+
+
+async def set_task_container_memory_cap(project_id: str, cap: str | None, *, pool: Any = None) -> bool:
+    """Store a project's task-container memory cap override: NULL inherits the computed default, ``'none'``
+    removes the cap, and a digit string is an explicit byte limit."""
+    result = await (pool or get_pool()).execute(
+        "UPDATE projects SET task_container_memory_cap = $2, updated_at = now() WHERE id = $1", project_id, cap)
     return result == "UPDATE 1"
