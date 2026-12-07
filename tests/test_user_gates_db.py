@@ -263,11 +263,13 @@ def test_the_first_reminder_comes_at_the_projects_interval_while_the_gate_waits_
         # Just reminded: the next backoff point (two intervals since it opened) has not passed.
         assert await reminders.run_once() == 0
 
-        # A message of the user's waits for the Planner, not for the user: no reminder.
+        # A message of the user's waits for the Planner, not for the user: no reminder even past the 2x point.
+        await pool.execute("UPDATE task_user_gates SET opened_at = now() - interval '49 hours'")
         await _user("task-a", "PostgreSQL")
         await pool.execute("UPDATE task_user_gate_messages SET created_at = $1", long_ago)
         assert await user_gates.due_reminders(pool=pool) == []
         await pool.execute("UPDATE task_user_gates SET delivered_through = (SELECT max(id) FROM task_user_gate_messages)")
+        assert len(await user_gates.due_reminders(pool=pool)) == 1
         # A project that reminds every 48 hours, or never, and a stopped task get none.
         await pool.execute("UPDATE projects SET gate_reminder_hours = 48")
         assert await user_gates.due_reminders(pool=pool) == []

@@ -483,9 +483,10 @@ class Notifier:
                 elif completion_events.waits_for_turn(recorded):
                     completion_events.poke()  # the default Manager's completion turn tells it, or its fallback does
                 elif recorded is None or recorded.send_fallback:
-                    if await self._deliver(schedule, Kind.RUN, text, run_id=run_id) != "failed":
+                    delivered = await self._deliver(schedule, Kind.RUN, text, run_id=run_id)
+                    if delivered != "failed":
                         await completion_events.mark_sent(recorded)
-                        if status in db_schedules.FAILURES:
+                        if delivered == "sent" and status in db_schedules.FAILURES:
                             await db_pacing.record_push(db_connection.get_pool(), schedule["id"], "run", self._clock())
         now = self._clock()
         if status in db_schedules.FAILURES and schedule["consecutive_failures"] >= alert_policy(schedule).failures_after:
@@ -609,6 +610,8 @@ class Notifier:
         channel = parsed.channel_type
         if not send:
             await self._record_once(schedule, run_id, channel, chat, text, "sent", None, manager_event_id)
+            if run["status"] in db_schedules.FAILURES:
+                await db_pacing.record_push(db_connection.get_pool(), schedule["id"], "run", self._clock())
             return PostOutcome.SENT, None
         try:
             allowed = any((t["channel"], t["chat"]) == (channel, chat) for t in await notify_targets())

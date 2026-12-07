@@ -18,8 +18,8 @@ from typing import Any
 import pytest
 
 from tests.db_support import DSN
-from tests.schedule_support import ScheduleEnv, run_scheduled
-from tests.test_schedule_notice_retry_db import Channel, _fire, _outbox, _pass, _recover, _retries, _setup
+from tests.schedule_support import TELEGRAM_CHAT, ScheduleEnv, run_scheduled
+from tests.test_schedule_notice_retry_db import TARGET, Channel, _fire, _outbox, _pass, _recover, _retries, _setup
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -129,5 +129,64 @@ def test_failed_run_messages_share_the_schedules_24_hour_window(
             "SELECT status, error FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'run' "
             "ORDER BY created_at DESC, id DESC LIMIT 1", sid)
         assert (untargeted["status"], untargeted["error"]) == ("dashboard", None)
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_dashboard_only_failed_run_does_not_open_the_24_hour_window(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env, notify="failures", alert_failures_after=10)
+        # First failure while the schedule has no chat target: recorded on the dashboard only, never sent.
+        await env.ok("POST", "/api/v1/schedule_admin/update",
+                     {"schedule_id": sid, "fields": {"notify_target": None}})
+        await _fire(env, sid)
+        assert channel.attempts == []
+        assert await env.pool.fetchrow(
+            "SELECT * FROM schedule_notice_pacing WHERE schedule_id = $1 AND kind = 'run'", sid) is None
+
+        # Once a chat target is configured, the next failure still reaches the chat and opens the 24-hour window.
+        await env.ok("POST", "/api/v1/schedule_admin/update",
+                     {"schedule_id": sid, "fields": {"notify_target": TARGET}})
+        await _fire(env, sid)
+        assert len(channel.attempts) == 1
+        notes = await env.pool.fetch(
+            "SELECT status, error FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'run' "
+            "ORDER BY created_at, id", sid)
+        assert [(r["status"], r["error"]) for r in notes] == [("dashboard", None), ("sent", None)]
+        assert await env.pool.fetchrow(
+            "SELECT * FROM schedule_notice_pacing WHERE schedule_id = $1 AND kind = 'run'", sid) is not None
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_batched_completion_reply_for_failed_run_opens_the_24_hour_window(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        from looper.agents.channels.base import PostOutcome
+
+        sid, channel = await _setup(env, notify="failures", alert_failures_after=10)
+        await env.ok("POST", "/api/v1/schedule_admin/update",
+                     {"schedule_id": sid, "fields": {"notify_target": None}})
+        await _fire(env, sid)
+        run_id = await env.pool.fetchval("SELECT id FROM schedule_runs WHERE schedule_id = $1", sid)
+        await env.ok("POST", "/api/v1/schedule_admin/update",
+                     {"schedule_id": sid, "fields": {"notify_target": TARGET}})
+        event_id = await env.pool.fetchval(
+            "INSERT INTO manager_events (manager_id, kind, state, payload) "
+            "VALUES ('default', 'schedule_run', 'sending', '{}'::jsonb) RETURNING id")
+        outcome, error = await env.scheduler._notifier.post_run_message(
+            run_id, "channel-telegram", TELEGRAM_CHAT, "failed run text", event_id, send=False)
+        assert (outcome, error) == (PostOutcome.SENT, None)
+        assert await env.pool.fetchrow(
+            "SELECT * FROM schedule_notice_pacing WHERE schedule_id = $1 AND kind = 'run'", sid) is not None
+        # A subsequent failed run within 24 hours now stays on the dashboard.
+        await _fire(env, sid)
+        assert channel.attempts == []
+        [latest] = await env.pool.fetch(
+            "SELECT status, error FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'run' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", sid)
+        assert (latest["status"], latest["error"]) == (
+            "dashboard", "a run message of this schedule reached the chat within 24 hours")
 
     run_scheduled(test, monkeypatch, tmp_path)
