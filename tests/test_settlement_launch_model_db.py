@@ -162,3 +162,37 @@ def test_grok_later_reported_model_groups_priced_settlement(init_model, monkeypa
         assert [(entry["model"], entry["cost_usd"]) for entry in costs["manager_by_model"]] == [(expected, .25)]
 
     run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize(("launch_model", "init_model", "auth", "vendor", "expect_diff"), [
+    ("opus", "claude-opus-5-5", AuthKind.OAUTH, VendorType.CLAUDE_SUBSCRIPTION, False),
+    ("opus[1m]", "claude-opus-5-5[1m]", AuthKind.OAUTH, VendorType.CLAUDE_SUBSCRIPTION, False),
+    ("opus", "claude-sonnet-5-5", AuthKind.OAUTH, VendorType.CLAUDE_SUBSCRIPTION, True),
+    ("opus", "claude-opus-5-5", AuthKind.API_KEY, VendorType.CUSTOM, True),
+], ids=["oauth-alias-same", "oauth-alias-1m-same", "oauth-alias-different", "api-key-no-alias-map"])
+def test_claude_code_alias_matching_reported_model_logs_no_difference(
+    launch_model, init_model, auth, vendor, expect_diff, monkeypatch, tmp_path, caplog,
+):
+    provider = ProviderSpec("provider", "Provider", vendor, auth,
+                            "claude-code" if auth is AuthKind.OAUTH else None)
+    spec = ModelSpec("model", provider.id, launch_model, ApiProtocol.ANTHROPIC_MESSAGES)
+    endpoint = Endpoint(provider.id, spec.protocol, "https://example.invalid" if auth is AuthKind.API_KEY else "")
+    resolved = ResolvedModel(spec, provider, endpoint)
+    profile = ResolvedAgentProfile("profile", "Profile", RuntimeSpec("runtime", "claude-code", "claude-code", "claude-code"),
+                                   spec.id, resolved_model=resolved)
+    launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
+
+    async def test(pool):
+        recorder = ClaudeRunRecorder(agent_id="manager", task_id=None, command=[],
+                                     cwd=str(tmp_path), input_text="test", launch=launch)
+        await recorder.start()
+        await recorder.record({"type": "system", "subtype": "init", "session_id": "s1", "model": init_model})
+        await recorder.finish(output_text="done", result_event={"type": "result", "subtype": "success", "total_cost_usd": 0.01})
+        row = await llm_records.get_record(recorder.record_id, pool=pool)
+        assert row["model"] == init_model
+        differences = [record for record in caplog.records if record.name == "looper.agents.claude_cli"
+                       and "differs from launch model" in record.getMessage()]
+        assert len(differences) == int(expect_diff)
+
+    with caplog.at_level(logging.INFO, logger="looper.agents.claude_cli"):
+        run_db(test, monkeypatch)

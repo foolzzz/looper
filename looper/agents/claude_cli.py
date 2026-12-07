@@ -2693,8 +2693,12 @@ class ClaudeRunRecorder:
                 metadata = {"model_display": self._model_display, **(metadata or {})}
             launch_model = self._launch.model if self._launch is not None else None
             if self._model and launch_model and self._model != launch_model:
-                logger.info("%s: runtime init model %r differs from launch model %r for record %s",
-                            self._agent_id, self._model, launch_model, self._record_id)
+                from .runtimes.pricing import account_aliases, base_model
+
+                resolved = account_aliases(self._provider()).get(base_model(launch_model))
+                if resolved is None or base_model(self._model) != base_model(resolved):
+                    logger.info("%s: runtime init model %r differs from launch model %r for record %s",
+                                self._agent_id, self._model, launch_model, self._record_id)
             fields = {
                 "status": status.value,
                 "output_text": output_text,
