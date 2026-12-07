@@ -937,6 +937,13 @@ class GoalSnapshot:
     last_update: str = ""
 
 
+def planner_probe(router: Any):
+    """``has_planner(task_id)`` for gate routing. No task router means no Planner is running."""
+    if router is None:
+        return lambda _task_id: False
+    return router.has_planner
+
+
 def reply_envelope(original: MessageEnvelope, text: str, source: AgentAddress, *, error: str | None = None,
                    outcome: ReplyOutcome | None = None, record: dict[str, Any] | None = None,
                    snapshot: str | None = None, cards: list[dict[str, Any]] | None = None,
@@ -1986,6 +1993,16 @@ class ManagerAgent:
         if isinstance(self._claude, ResidentClaude):
             await self._claude.settle_reserved_inputs(keep_message_id=token.message_id)
 
+    async def _resident_listing(self, turn: Turn) -> list[dict[str, Any]]:
+        """The tool listing a user turn of this session would have, for the resident process signature.
+
+        The model is still shown only this turn's own listing. Passing the session key keeps a group or client
+        session on that session's tools; ``resident`` adds the operator-only tools only where a user turn of
+        this session would list them. A call of one on this autonomous turn is still refused.
+        """
+        assert self.ops is not None
+        return await self.ops.current_listing(turn, session_key=self._session_now().key, resident=True)
+
     async def _prepare_turn(self, token: TurnToken, envelope: MessageEnvelope, *, ask: Ask | None = None) -> Prepared:
         """Everything a turn needs before its process starts, every await a stoppable ``token.step`` or a
         ``token.keep`` that runs to its end: the message is classified (a command or a gate reply that Code answers
@@ -2212,11 +2229,13 @@ class ManagerAgent:
         if ask.turn is not None:
             ask.turn.runtime = launch.runtime.type  # named in what the turn binding logs
         # The turn's own tools: a change of them between turns (a group turn after the user's own) restarts the process.
-        tools = await token.step("tool_listing", self.ops.current_listing(ask.turn)) if self.ops is not None else []
-        self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
-        self._memory_contract = ops_memory.contract_for(tools)
-        self._attention_contract = ops_attention_ack.contract_for(tools)
-        self._research = self._research_sources(tools, launch)
+        # Prompt contracts follow the tools this turn is shown. The process signature hashes the listing a user
+        # turn of this session would have, so a turn Claude runs on its own keeps the resident process.
+        shown = await token.step("tool_listing", self.ops.current_listing(ask.turn)) if self.ops is not None else []
+        self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in shown)
+        self._memory_contract = ops_memory.contract_for(shown)
+        self._attention_contract = ops_attention_ack.contract_for(shown)
+        self._research = self._research_sources(shown, launch)
         system_prompt = self._composed_prompt(agent_settings)
         if launch.shell_sandbox is not None:
             system_prompt = await token.step("shell_sandbox", asyncio.to_thread(
@@ -2239,6 +2258,9 @@ class ManagerAgent:
         components = dict(zip(("launch_args", "system_prompt", "env", "library", "provider_binding", "llmrec_url"),
                               signature))
         components["tools"] = None
+        tools = shown
+        if ask.turn is not None and ask.turn.autonomous and self.ops is not None:
+            tools = await token.step("tool_listing", self._resident_listing(ask.turn))
         has_workflows = any("workflow" in t["inputSchema"].get("properties", {}) for t in tools)
         has_leads = any(t["name"] in (ops_leads.LEADS_TOOL, *ops_vault.TOOL_NAMES) for t in tools)
         has_ledger = any(t["name"].startswith("looper_ledger_") for t in tools)
@@ -4559,9 +4581,10 @@ class ManagerAgent:
         if self._bus is None or self.ops is None or not gate_commands.is_command(text):
             return None
         try:
-            return await gate_commands.handle(envelope, text, has_planner=self.ops.platform.task_router.has_planner,
-                                              bus=self._bus, source=self.agent_address,
-                                              manager_id=self.agent_id, scope=await self._listed())
+            return await gate_commands.handle(
+                envelope, text, has_planner=planner_probe(self.ops.platform.task_router),
+                bus=self._bus, source=self.agent_address,
+                manager_id=self.agent_id, scope=await self._listed())
         except Exception as exc:
             logger.exception("%s: the gate command %r failed", self._log, text[:40])
             return f"关卡命令出错：{exc}"
@@ -4585,10 +4608,10 @@ class ManagerAgent:
         """Where a reply to a user gate's message goes (``gate_routing``); any other message is the Manager's."""
         if self._bus is None or self.ops is None:
             return NOT_A_REPLY
-        router = self.ops.platform.task_router
         try:
-            return await route_to_gate(envelope, has_planner=router.has_planner, bus=self._bus,
-                                       source=self.agent_address)
+            return await route_to_gate(
+                envelope, has_planner=planner_probe(self.ops.platform.task_router), bus=self._bus,
+                source=self.agent_address)
         except Exception:
             logger.warning("%s: could not route %s to a gate; answering it", self._log, envelope.message_id, exc_info=True)
             return NOT_A_REPLY

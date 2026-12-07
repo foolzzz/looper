@@ -12,3 +12,8 @@
 - 默认行为变更：**需要你**（`attention.enabled`）在没有这一行时为开。操作员在自己的聊天里发送 `/todo` 得到一条代码写成的汇总，不调用模型。其他人（含群）得到拒绝，且不生成汇总。没有人发送 `/todo` 就不会发消息。存成 `false` 时 `/todo` 仍是普通消息，「需要你」页面保持关闭。关闭：`loopercli attention settings-update --enabled false`，或 `POST /api/v1/attention/settings_update`，正文 `{"enabled": false}`。「需要你」只读取开关，没有关闭开关。删掉这一行会重新打开。（[#2057](https://github.com/foolzzz/looper/pull/2057)）
 - The five get operations (`proactive_delivery.get`, `morning_brief.get`, `reminders_settings.get`, `status_card_settings.get`, `attention.settings_get`) return the effective `enabled` value and `source`: `default` when the row is missing, `stored` when a row exists. ([#2057](https://github.com/foolzzz/looper/pull/2057))
 - 这五个读取操作（`proactive_delivery.get`、`morning_brief.get`、`reminders_settings.get`、`status_card_settings.get`、`attention.settings_get`）同时返回有效的 `enabled` 和 `source`：没有这一行时是 `default`，有这一行时是 `stored`。（[#2057](https://github.com/foolzzz/looper/pull/2057)）
+
+### Fixed
+
+- With reminders on by default, a completion, idle, triage, or own turn keeps the resident Manager process. The process signature hashes the tool listing a user turn of that same session would have, while the turn itself is still shown only its own tools and an operator-only call on an autonomous turn is still refused. A group turn after the user's own still restarts the process. A gate reply when no task router is running is treated as no Planner, instead of failing the attribute lookup. ([#2057](https://github.com/foolzzz/looper/pull/2057))
+- 提醒默认开启时，收尾、空闲检查、分拣和管家自己发起的回合会留在原来的常驻 Manager 进程里。进程签名使用同一会话里用户回合会看到的工具清单；这一回合本身仍只看到自己的工具，自主回合调用仅操作员可用的工具仍会被拒绝。用户自己的回合之后的群回合仍会重启进程。没有任务路由器时，关卡回复按没有 Planner 处理，不再在属性查找上报错。（[#2057](https://github.com/foolzzz/looper/pull/2057)）

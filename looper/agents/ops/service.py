@@ -474,10 +474,12 @@ class ManagerOps:
         return [task_directory_tool(project_tool(tool)).listing() for tool in self._scope.tools.values()
                 if _audience(tool) is Audience.ANY]
 
-    async def current_listing(self, turn: Turn | None = None, *, session_key: str | None = None) -> list[dict[str, Any]]:
+    async def current_listing(self, turn: Turn | None = None, *, session_key: str | None = None,
+                              resident: bool = False) -> list[dict[str, Any]]:
         """The tools the Manager has now (``current_scope``), as ``tools/list`` names them, for ``turn`` (by default
         the one running, as MCP's ``tools/list`` and the API runtime ask): a tool only the user's own turns run is
-        listed only in such a turn, never with no turn running."""
+        listed only in such a turn, never with no turn running. ``resident`` is the process signature: it lists what
+        a user turn of this session would, so a turn Claude runs on its own keeps that process."""
         turn = (turn or self._turn) if session_key is None else (
             self._session_turns.get(session_key) or Turn(channel=None, chat=None))
         key = session_key if session_key is not None else self._session_of(turn)
@@ -492,8 +494,11 @@ class ManagerOps:
             tools = [tool for tool in tools if tool.name not in denied]
         if policy is not None:  # an API client's session: the Manager's tools its allowlist names, nothing else
             tools = [tool for tool in tools if tool.name in policy.tools]
+        # A completion or other own turn is not the operator's, but the process it keeps was started by a user
+        # turn of this session. The signature hashes that listing; the model is still shown only this turn's tools.
+        operator_listing = resident and resident_lists_operator_tools(self.route_of(key))
         if any(_audience(tool) is Audience.OPERATOR for tool in tools) and not (
-                turn is not None and await _operator_turn(turn)):
+                operator_listing or (turn is not None and await _operator_turn(turn))):
             tools = [tool for tool in tools if _audience(tool) is Audience.ANY]
         return [task_directory_tool(project_tool(tool)).listing() for tool in tools]
 
@@ -1779,6 +1784,16 @@ def _check_answering(turn: Turn) -> None:
     if turn.state is TurnState.ENDED:
         raise OpError(ErrorCode.EXPIRED, "the turn this call came in is over: it did not run and asks the user "
                                          "nothing")
+
+
+def resident_lists_operator_tools(route: SessionKey) -> bool:
+    """Whether a user turn of ``route`` lists operator-only tools.
+
+    The resident process signature uses that listing. A turn the Manager runs on its own is not itself the
+    operator's, and it still keeps the process a user turn of this session started. Any other session's user
+    turns omit those tools, and so does the signature.
+    """
+    return session_routing.full_capability(route) or session_routing.operator_group(route)
 
 
 def tools_down_reply(problem: str) -> str:
