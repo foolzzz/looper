@@ -1,9 +1,10 @@
-"""A critical step's checkpoint reply: one closed JSON block may have one short plain sentence on each side.
+"""A critical step's checkpoint reply is a JSON object or exactly one fence.
 
-A block in a markdown quote or another fence is not the checkpoint. More prose or a second fence after the
-block fails closed. Two JSON blocks, an unclosed block and invalid JSON stay contract failures. When the
-repair round still fails, the step goes ahead as before, and the step record and the task activity keep the
-parse error.
+After leading and trailing whitespace is removed, the reply is that object, or one ```json or ``` block
+that holds it and nothing else. A lead-in, a trailing sentence, a markdown quote, or a second fence is not
+the checkpoint: parsing fails and the repair round still applies. Two JSON blocks, an unclosed block and
+invalid JSON stay contract failures. When the repair round still fails, the step goes ahead as before, and
+the step record and the task activity keep the parse error.
 """
 
 from __future__ import annotations
@@ -57,21 +58,30 @@ PROCEED = {
 }
 
 
-def test_one_json_block_plus_trailing_text_parses() -> None:
-    parsed = parse_checkpoint(_block(_advise_body()) + "\n\nI hope this helps.", CONTEXT, VIEW)
+def test_you_sent_prefix_before_received_json_is_not_proceed() -> None:
+    """A short lead-in before a received proceed fence is not the checkpoint."""
+    text = "You sent:\n" + _block(PROCEED)
+    with pytest.raises(ProtocolError, match="not the checkpoint"):
+        parse_checkpoint(text, ANSWERED, VIEW)
+
+
+def test_one_trailing_sentence_is_not_the_checkpoint() -> None:
+    with pytest.raises(ProtocolError, match="not the checkpoint"):
+        parse_checkpoint(_block(_advise_body()) + "\n\nI hope this helps.", CONTEXT, VIEW)
+
+
+@pytest.mark.parametrize("opening", ["```json", "```"])
+def test_lone_fenced_block_with_surrounding_whitespace_parses(opening: str) -> None:
+    text = f"\n\n{opening}\n" + json.dumps(_advise_body()) + "\n```\n\n"
+    parsed = parse_checkpoint(text, CONTEXT, VIEW)
     assert parsed.decision is Decision.ADVISE
     assert parsed.advice_request == {"kind": "plan_review"}
 
 
-def test_leading_text_plus_one_json_block_parses() -> None:
-    parsed = parse_checkpoint("Here is the checkpoint.\n\n" + _block(_advise_body()), CONTEXT, VIEW)
+def test_bare_json_object_parses() -> None:
+    parsed = parse_checkpoint("\n" + json.dumps(_advise_body()) + "\n", CONTEXT, VIEW)
     assert parsed.decision is Decision.ADVISE
-
-
-def test_one_short_sentence_on_each_side_parses() -> None:
-    text = "Here is the checkpoint.\n\n" + _block(_advise_body()) + "\n\nI hope this helps."
-    parsed = parse_checkpoint(text, CONTEXT, VIEW)
-    assert parsed.decision is Decision.ADVISE
+    assert parsed.advice_request == {"kind": "plan_review"}
 
 
 @pytest.mark.parametrize(
@@ -99,6 +109,7 @@ def test_a_quote_prefixed_fence_is_not_parsed_as_proceed() -> None:
     [
         _block(_advise_body()) + "\n\nI hope this helps. The step should still wait for a plan review.",
         _block(_advise_body()) + "\n```\nquoted file\n```",
+        _block(PROCEED) + "\n```\n" + json.dumps({"decision": "fail", "reason": "stop"}) + "\n```",
     ],
 )
 def test_trailing_prose_or_a_second_fence_fails(text: str) -> None:
@@ -120,9 +131,10 @@ def test_checkpoint_contract_failures_stay(text: str, error: str) -> None:
 
 
 def test_two_json_blocks_still_fail() -> None:
-    text = _block(_advise_body()) + "\n" + _block({"decision": "fail", "reason": "no"})
+    """Two fences, the second a different decision, are not parsed as proceed."""
+    text = _block(PROCEED) + "\n" + _block({"decision": "fail", "reason": "stop"})
     with pytest.raises(ProtocolError, match="2 ```json blocks"):
-        parse_checkpoint(text, CONTEXT, VIEW)
+        parse_checkpoint(text, ANSWERED, VIEW)
 
 
 def test_an_unclosed_block_still_fails() -> None:

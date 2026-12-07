@@ -7,6 +7,7 @@ here (``tests/test_advisor_db.py`` covers them on PostgreSQL and a Claude Code s
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -26,6 +27,12 @@ NEEDS = {"status": "needs_info", "answers": [], "options": [], "next_steps": [],
          "needs_info": [{"id": "n1", "question": "How many keys repeat?", "why": "sizing", "blocking": True}]}
 ADOPTION = {"adoption": "adopted", "items": [{"ref": "q1", "use": "adopted", "steps": ["s1"], "why": "it fits"},
                                              {"ref": "s1", "use": "rejected", "why": "not yet"}]}
+
+
+def _checkpoint_decide(decision: str, **fields: Any) -> str:
+    """A checkpoint reply the parser keeps: one JSON fence and nothing else."""
+    body = {"decision": decision, **{key: value for key, value in fields.items() if value is not None}}
+    return "```json\n" + json.dumps(body) + "\n```"
 
 
 class FakeConsults:
@@ -158,8 +165,8 @@ def test_a_critical_step_starts_after_the_advisor_reviewed_its_plan_with_the_pla
     consults = FakeConsults(_answered())
     consults.install(monkeypatch)
     claude = planner_claude(plan(_critical("s1")),
-                            decide("advise", advice_request=_request("plan_review")),
-                            decide("proceed", feedback="read each key once", advice_adoption=ADOPTION),
+                            _checkpoint_decide("advise", advice_request=_request("plan_review")),
+                            _checkpoint_decide("proceed", feedback="read each key once", advice_adoption=ADOPTION),
                             decide("accept"))
     h = drive(claude, lambda envelope: WORK_OK)
     texts = _texts(claude)
@@ -187,7 +194,8 @@ def test_a_checkpoint_without_an_answer_starts_the_step_as_planned(
     planner_claude: Any, agent_db: Any, advisor_on: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     FakeConsults(_ended("blocked", SpawnState.BLOCKED)).install(monkeypatch)
-    claude = planner_claude(plan(_critical("s1")), decide("advise", advice_request=_request("plan_review")),
+    claude = planner_claude(plan(_critical("s1")),
+                            _checkpoint_decide("advise", advice_request=_request("plan_review")),
                             decide("accept"))
     h = drive(claude, lambda envelope: WORK_OK)
     assert len(claude.turns()) == 3 and h.dispatched_at_turn == [2]

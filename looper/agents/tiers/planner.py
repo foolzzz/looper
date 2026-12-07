@@ -118,7 +118,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 from . import planner_budget
 from ..acceptance_checks import Check, parse_checks
@@ -773,14 +773,15 @@ def _clip(text: Any, limit: int) -> str:
 # How much of a failed checkpoint's parse error is kept on the step and in the task activity.
 CHECKPOINT_SKIP_REASON_CHARS = 240
 _REPAIR_MARKER = "invalid reply after a repair turn: "
-# The same fence the reply contract uses (a ```json line, closed by ```).
+# A ```json fence opening a line. The same fence the reply contract uses.
 _CHECKPOINT_OPEN = re.compile(r"^```json[ \t]*\n", re.MULTILINE)
 _CHECKPOINT_CLOSE = re.compile(r"\s*```")
-# One short plain-text sentence on a side of the checkpoint block. Longer text is not the reply's own checkpoint.
-_CHECKPOINT_ASIDE_CHARS = 160
+# The whole reply, after trimming, is one fence: a ```json or ``` line, the object, and a closing ``` line.
+_EXACT_FENCE_OPEN = re.compile(r"```(?:json)?[ \t]*\n")
+_EXACT_FENCE_CLOSE = re.compile(r"[ \t]*\n[ \t]*```[ \t]*\Z")
 _CHECKPOINT_SHAPE = (
-    "the checkpoint reply must be one ```json block with at most one short plain-text sentence "
-    "before it and one after it; a block in a quote or another fence is not the checkpoint"
+    "the checkpoint reply must be a JSON object or one fenced block and nothing else; "
+    "text before or after it, a quote, or another fence is not the checkpoint"
 )
 
 
@@ -792,64 +793,94 @@ def checkpoint_skip_reason(exc: BaseException) -> str:
     return _clip(text, CHECKPOINT_SKIP_REASON_CHARS)
 
 
-def _short_plain_sentence(text: str) -> bool:
-    """True when ``text`` is empty or one short plain-text sentence.
-
-    A markdown quote (a line starting with ``>``) or a fence is not plain text. More than one sentence, a line
-    break inside the sentence, or more than ``_CHECKPOINT_ASIDE_CHARS`` characters is not short: the reply then
-    fails closed instead of treating a quoted block as the checkpoint.
-    """
-    body = text.strip()
-    if not body:
-        return True
-    if "\n" in body or "```" in body or len(body) > _CHECKPOINT_ASIDE_CHARS or body.lstrip().startswith(">"):
-        return False
-    terminators = sum(body.count(mark) for mark in ".!?…")
-    if terminators > 1:
-        return False
-    return terminators == 0 or body.rstrip(" \t\"'`)]").endswith((".", "!", "?", "…"))
-
-
-def _one_closed_json_block(text: str) -> tuple[str, str, str] | None:
-    """The one closed ```json object and the text before and after it, or None when that is not the reply's shape.
-
-    None leaves the reply unchanged, so two or more blocks, an unclosed block, invalid JSON or a non-object
-    fail the contract exactly as they do for every other turn. The text on each side is not dropped here: the
-    caller keeps the block only when each side is one short plain-text sentence.
-    """
-    openings = list(_CHECKPOINT_OPEN.finditer(text))
-    if len(openings) != 1:
-        return None
-    opening = openings[0]
-    json_at = len(text) - len(text[opening.end():].lstrip())
+def _json_object_at(text: str, index: int) -> tuple[dict[str, Any], int] | None:
+    """The JSON object at ``index``, or None when that is not one object."""
     try:
-        value, end = json.JSONDecoder().raw_decode(text, json_at)
+        value, end = json.JSONDecoder().raw_decode(text, index)
     except json.JSONDecodeError:
         return None
     if not isinstance(value, dict):
         return None
-    closing = _CHECKPOINT_CLOSE.match(text, end)
-    if closing is None:
+    return value, end
+
+
+def _exact_checkpoint_object(text: str) -> dict[str, Any] | None:
+    """The reply's object when the trimmed reply is that object or exactly one fence around it.
+
+    A lead-in, a trailing sentence, a quote or a second fence is None. The caller fails closed. Whitespace
+    inside the fence, around the object, is part of the fence.
+    """
+    body = text.strip()
+    if not body:
         return None
-    return text[opening.start():closing.end()], text[:opening.start()], text[closing.end():]
+    if body.startswith("```"):
+        opening = _EXACT_FENCE_OPEN.match(body)
+        if opening is None:
+            return None
+        rest = body[opening.end():]
+        found = _json_object_at(rest, len(rest) - len(rest.lstrip()))
+        if found is None:
+            return None
+        value, end = found
+        if _EXACT_FENCE_CLOSE.fullmatch(rest[end:]) is None:
+            return None
+        return value
+    found = _json_object_at(body, 0)
+    if found is None:
+        return None
+    value, end = found
+    if body[end:].strip():
+        return None
+    return value
+
+
+def _reject_checkpoint(text: str) -> NoReturn:
+    """Raise for a checkpoint reply that is not one object or one fence.
+
+    Two or more ```json blocks, an unclosed block and invalid JSON keep the errors every other turn reports.
+    Any other shape, including text around one block, is not the checkpoint.
+    """
+    if not text.strip():
+        raise ProtocolError("the reply was empty")
+    openings = list(_CHECKPOINT_OPEN.finditer(text))
+    if len(openings) > 1:
+        raise ProtocolError(f"the reply has {len(openings)} ```json blocks; it must have exactly one")
+    if len(openings) == 1:
+        opening = openings[0]
+        before = text[:opening.start()]
+        rest = text[opening.end():]
+        try:
+            value, end = json.JSONDecoder().raw_decode(rest, len(rest) - len(rest.lstrip()))
+        except json.JSONDecodeError as exc:
+            if before.strip():
+                raise ProtocolError(_CHECKPOINT_SHAPE) from None
+            raise ProtocolError(f"the ```json block is not valid JSON: {exc}") from None
+        if not isinstance(value, dict):
+            if before.strip():
+                raise ProtocolError(_CHECKPOINT_SHAPE)
+            raise ProtocolError("the ```json block must hold one JSON object")
+        if _CHECKPOINT_CLOSE.match(rest, end) is None:
+            if before.strip():
+                raise ProtocolError(_CHECKPOINT_SHAPE)
+            raise ProtocolError("the ```json block must hold one JSON value and close with ```")
+        raise ProtocolError(_CHECKPOINT_SHAPE)
+    raise ProtocolError("the reply has no ```json fenced block")
 
 
 def parse_checkpoint(text: str, context: DecisionContext, plan: PlanView, *,
                      lessons_enabled: bool = False) -> DecisionReply:
     """Parse a checkpoint reply.
 
-    One closed ```json block is the checkpoint when each side of it is empty or one short plain-text sentence.
-    A block in a ``>`` quote or another fence, or a block with more prose after it, is not taken: the reply
-    fails closed, so the repair round and the review gate still apply. Two or more blocks, an unclosed block
-    and invalid JSON stay contract failures.
+    After leading and trailing whitespace is removed, the reply must be a JSON object or exactly one fenced
+    block: a ```json or ``` opening line, the object, and a closing ``` line. Any other text fails closed, so
+    the repair round and the review gate still apply. Two or more blocks, an unclosed block and invalid JSON
+    stay contract failures.
     """
-    found = _one_closed_json_block(text)
-    if found is not None:
-        block, before, after = found
-        if not (_short_plain_sentence(before) and _short_plain_sentence(after)):
-            raise ProtocolError(_CHECKPOINT_SHAPE)
-        text = block
-    return parse_decision(text, context, plan, lessons_enabled=lessons_enabled)
+    found = _exact_checkpoint_object(text)
+    if found is None:
+        _reject_checkpoint(text)
+    fenced = "```json\n" + json.dumps(found) + "\n```"
+    return parse_decision(fenced, context, plan, lessons_enabled=lessons_enabled)
 
 
 def _keep_review_skipped(previous: Mapping[str, Any] | None, result: dict[str, Any]) -> dict[str, Any]:
