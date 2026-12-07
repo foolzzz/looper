@@ -614,9 +614,11 @@ class MessageBus:
         result: list[MessageEnvelope] = []
         while not q.empty():
             try:
-                result.append(q.get_nowait())
+                envelope = q.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            self.finish_task_start(envelope.message_id)
+            result.append(envelope)
         await self._journal.mark_delivered_many_async([envelope.message_id for envelope in result])
         return result
 
@@ -627,9 +629,11 @@ class MessageBus:
         result: list[MessageEnvelope] = []
         while q is not None and not q.empty():
             try:
-                result.append(q.get_nowait())
+                envelope = q.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            self.finish_task_start(envelope.message_id)
+            result.append(envelope)
         return result
 
     def queue_ids(self) -> list[str]:
@@ -665,6 +669,7 @@ class MessageBus:
                         self._journal.save_reply_parts, self._reply_parts, self._reply_part_stages)
                 self._started = False
                 self._sent_during_shutdown.clear()
+                self._pending_task_starts.clear()
                 self._save_reply_parts = False
                 self._reply_parts.clear()
                 self._reply_part_stages.clear()

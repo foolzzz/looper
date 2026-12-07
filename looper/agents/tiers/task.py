@@ -348,6 +348,8 @@ class TaskRouter:
         try:
             async for envelope in self._bus.subscribe("task-router"):
                 if not self._running:
+                    if envelope.message_type is MessageType.TASK_START:
+                        self._bus.finish_task_start(envelope.message_id)
                     break
                 self._handling_message = True
                 try:

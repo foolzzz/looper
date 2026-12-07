@@ -194,6 +194,42 @@ def test_stop_after_start_before_router_claim(tmp_path, monkeypatch, window):
     run_db(run, monkeypatch, timeout=20)
 
 
+@pytest.mark.parametrize(("discard", "state"), [
+    ("router_exit", "init"),
+    ("shutdown", "draft"),
+    ("drain_queue", "init"),
+    ("take_queue", "draft"),
+])
+def test_stop_refuses_after_pending_start_is_discarded(tmp_path, monkeypatch, discard, state):
+    async def run(pool):
+        await _task(pool, state)
+        async with _controls(tmp_path) as (_, bus, post):
+            body = {"task_id": "task-a"}
+            try:
+                status, answer = await post("/api/v1/ops/task_control/start", body)
+                assert status == 200, answer
+                assert bus.has_pending_task_start("task-a")
+                if discard == "router_exit":
+                    router = TaskRouter(runtime_root=tmp_path)
+                    router._bus = bus
+                    await router._message_loop()
+                    assert bus.get_queue("task-router").empty()
+                elif discard == "shutdown":
+                    await bus.shutdown()
+                elif discard == "drain_queue":
+                    assert len(await bus.drain_queue("task-router")) == 1
+                else:
+                    assert len(bus.take_queue("task-router")) == 1
+
+                status, answer = await post("/api/v1/ops/task_control/stop", body)
+                assert status == 409 and answer["error"]["code"] == "conflict", answer
+                assert not bus._pending_task_starts
+            finally:
+                await bus.shutdown()
+
+    run_db(run, monkeypatch, timeout=20)
+
+
 @pytest.mark.parametrize(("action", "state"), [("cancel", "executing"), ("start_over", "failed")])
 def test_client_control_of_a_task_it_did_not_create_is_refused_and_its_own_task_runs(
         tmp_path, monkeypatch, action, state):
