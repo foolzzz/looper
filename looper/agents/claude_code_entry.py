@@ -423,12 +423,18 @@ def edit_settings(change: Callable[[dict], tuple[dict, str] | None], *, yes: boo
         return USAGE
 
 
+# The five reasons ``knowledge_vault.get`` returns for ``unattended_writes``. Anything else is not a state.
+_UNATTENDED_REASONS = frozenset((
+    "registered", "no_generated_folders", "no_writable_folder", "not_configured", "setting_invalid",
+))
+
+
 def _unattended_line(vault: dict) -> str:
     """One deploy-readback line: enabled or disabled, plus the typed reason from ``knowledge_vault.get``."""
     state = vault.get("unattended_writes")
     enabled = state.get("enabled") if isinstance(state, dict) else None
     reason = state.get("reason") if isinstance(state, dict) else None
-    if type(enabled) is not bool or not isinstance(reason, str) or not reason:
+    if type(enabled) is not bool or reason not in _UNATTENDED_REASONS:
         return "  unattended vault writes: unknown"
     return f"  unattended vault writes: {'enabled' if enabled else 'disabled'} ({reason})"
 

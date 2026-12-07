@@ -275,6 +275,14 @@ def test_status_reports_unattended_vault_writes(monkeypatch, tmp_path):
     assert "unattended vault writes: unknown" in text
 
 
+def test_an_undefined_unattended_reason_prints_unknown(monkeypatch, tmp_path):
+    """A reason outside the five ``knowledge_vault.get`` values is not shown as a real state."""
+    _, text = _status(monkeypatch, tmp_path, {
+        **_REMOTE, "unattended_writes": {"enabled": True, "reason": "not-a-reason"}})
+    assert "unattended vault writes: unknown" in text
+    assert "not-a-reason" not in text
+
+
 def test_status_of_a_files_vault_is_unchanged(monkeypatch, tmp_path):
     code, text = _status(monkeypatch, tmp_path, {"configured": True, "path": "/srv/notes", "manager_read": True,
                                                   "problem": None})

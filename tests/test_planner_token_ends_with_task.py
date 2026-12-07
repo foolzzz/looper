@@ -224,15 +224,22 @@ class _Writer:
         pass
 
 
-def _tools_stand_ins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ops: PlannerOps) -> SimpleNamespace:
-    """The room, the vault and the explorers as stand-ins that record what runs."""
+def _tools_stand_ins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ops: PlannerOps, *,
+                     writable: tuple[str, ...] = ("notes",)) -> SimpleNamespace:
+    """The room, the vault and the explorers as stand-ins that record what runs.
+
+    ``writable`` is also the registered generated folder, so a running task's
+    ``looper_vault_write`` of ``notes/build.md`` targets it. An empty tuple is a vault
+    with no writable folder, and that write is refused.
+    """
     from looper.agents import vault
 
     ran = SimpleNamespace(room=AsyncMock(return_value={"posted": 1}), vault=AsyncMock(return_value={"bytes": 1}),
                           explorers=AsyncMock(return_value={"status": "ok", "result": {}}))
     ops.room = SimpleNamespace(enabled=AsyncMock(return_value=True))
     monkeypatch.setattr(planner_ops, "run_room_tool", ran.room)
-    monkeypatch.setattr(vault, "for_task", AsyncMock(return_value=(vault.VaultConfig(tmp_path, ("notes",), None), "")))
+    monkeypatch.setattr(vault, "for_task", AsyncMock(return_value=(
+        vault.VaultConfig(tmp_path, writable, None, generated=writable), "")))
     monkeypatch.setattr(vault_tools, "run_tool", ran.vault)
     monkeypatch.setattr(vault_tools, "note_refusal", AsyncMock())
     ops.subagents = SimpleNamespace(call=ran.explorers)
@@ -280,6 +287,20 @@ def test_a_running_tasks_token_reaches_the_tool(tmp_path, monkeypatch, name, arg
     answer = asyncio.run(ops.call(f"Bearer {token}", name, arguments))
     assert answer["status"] == "ok", answer
     assert ran.room.await_count + ran.vault.await_count + ran.explorers.await_count == 1
+
+
+def test_a_running_tasks_vault_write_is_refused_with_no_writable_folder(tmp_path, monkeypatch) -> None:
+    """The same write is refused when the vault has no writable folder."""
+    ops = _ops()
+    ran = _tools_stand_ins(monkeypatch, tmp_path, ops, writable=())
+    monkeypatch.setattr(planner_ops.db_tasks, "get_task", AsyncMock(return_value={"id": "t1", "status": "executing"}))
+    token = ops.issue("t1")
+    ops.begin_turn(token)
+    name, arguments = next(pair for pair in CALLS if pair[0] == vault_tools.WRITE)
+    answer = asyncio.run(ops.call(f"Bearer {token}", name, arguments))
+    assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", answer
+    assert answer["error"]["message"] == "the knowledge vault is read only: no folder is writable"
+    assert ran.vault.await_count == 0
 
 
 @pytest.mark.parametrize("status", (*ENDED, "executing"))
