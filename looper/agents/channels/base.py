@@ -109,6 +109,9 @@ class ReplyProgress:
         self._record_stage = getattr(bus, "note_reply_part_stage", None)
 
     def resumed(self, part: str) -> bool:
+        return part in self._resumed
+
+    def accepted(self, part: str) -> bool:
         return part in self._resumed or part in self._sent
 
     def stage(self, part: str) -> ReplyPartStage | None:

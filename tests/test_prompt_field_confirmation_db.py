@@ -587,8 +587,10 @@ def test_telegram_falls_back_to_plain_text_with_the_whole_page(
         formatted = 0
 
         async def send_message(self, *, chat_id: int, text: str, parse_mode: str | None = None) -> Any:
+            from telegram.error import BadRequest
+
             if parse_mode is not None and "- " in text:
-                raise RuntimeError("Bad Request: can't parse entities")
+                raise BadRequest("Bad Request: can't parse entities")
             if parse_mode is not None:
                 self.formatted += 1
             delivered.append(text)

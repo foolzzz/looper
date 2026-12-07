@@ -446,7 +446,7 @@ def test_direct_chunks_format_fallback_does_not_resend_delivered_parts(tmp_path,
 
     async def run():
         bot, bus = adapter(), MessageBus(tmp_path)
-        text = 'a' * 4000 + 'b' * 10
+        text = 'a' * 4000 + 'b' * 4000 + 'c' * 10
         try:
             await bot.start(bus)
             telegram_http.calls.clear()
@@ -477,11 +477,83 @@ def test_direct_chunks_format_fallback_does_not_resend_delivered_parts(tmp_path,
                     receipt = await bot._send_answer(7, text)
             assert receipt.success
             sends = [data for method, data in telegram_http.calls if method == 'sendMessage']
-            expected = [('a', True), ('b', True), ('b', False)]
+            expected = [('a', True), ('b', True), ('b', False), ('c', False)]
             if path == 'card_fallback':
                 assert sends[0].get('reply_markup')
                 sends = sends[1:]
             assert [(d['text'][0], bool(d.get('parse_mode'))) for d in sends] == expected
+        finally:
+            await bot.stop()
+            await bus.shutdown()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('path', ['tracked', 'untracked', 'card_fallback'])
+def test_direct_chunks_write_timeout_does_not_fallback_or_resend(tmp_path, monkeypatch, telegram_http, path):
+    from unittest.mock import AsyncMock
+    from telegram.error import TimedOut
+    from looper.agents import card_actions
+    from looper.agents.channels.base import PostOutcome
+
+    monkeypatch.setattr(chat_settings, '_outbound_enabled', False)
+    monkeypatch.setattr(card_actions, 'bind', AsyncMock())
+
+    async def run():
+        bot, bus = adapter(), MessageBus(tmp_path)
+        text = 'a' * 4000 + 'b' * 4000 + 'c' * 10
+        timeout_chunk2 = True
+        try:
+            await bot.start(bus)
+            telegram_http.calls.clear()
+            original = telegram_http.request
+
+            async def accept_then_timeout_chunk2(**kwargs):
+                nonlocal timeout_chunk2
+                data = kwargs['request_data'].parameters if kwargs.get('request_data') else {}
+                if kwargs['url'].endswith('/sendMessage'):
+                    if path == 'card_fallback' and data.get('reply_markup'):
+                        telegram_http.calls.append(('sendMessage', data))
+                        return 400, b'{"ok":false,"description":"Bad Request: invalid keyboard"}'
+                    if timeout_chunk2 and data['text'].startswith('b'):
+                        timeout_chunk2 = False
+                        telegram_http.calls.append(('sendMessage', data))
+                        raise TimedOut('synthetic write timeout after acceptance')
+                return await original(**kwargs)
+
+            telegram_http.request = accept_then_timeout_chunk2
+            message = answer(text)
+            if path == 'card_fallback':
+                card = card_actions.Card(text, (card_actions.Button('Confirm', 'synthetic:confirm'),))
+                message.metadata['cards'] = [card.to_dict()]
+                receipt = await bot.deliver(message)
+            elif path == 'tracked':
+                receipt = await bot.deliver(message)
+            else:
+                receipt = await bot._send_answer(7, text)
+            assert not receipt.success
+            assert receipt.result is PostOutcome.UNKNOWN
+            sends = [data for method, data in telegram_http.calls if method == 'sendMessage']
+            if path == 'card_fallback':
+                assert sends[0].get('reply_markup')
+                sends = sends[1:]
+            assert [(d['text'][0], bool(d.get('parse_mode'))) for d in sends] == [('a', True), ('b', True)]
+
+            if path in {'tracked', 'card_fallback'}:
+                timeout_chunk2 = False
+                replayed = answer(text)
+                replayed.metadata['delivered_reply_parts'] = sorted(bus._reply_parts.get(message.message_id, ()))
+                replayed.metadata['reply_part_stages'] = {
+                    part: str(stage) for part, stage in bus._reply_part_stages.get(message.message_id, {}).items()
+                }
+                if path == 'card_fallback':
+                    replayed.metadata['cards'] = list(message.metadata['cards'])
+                again = await bot.deliver(replayed)
+                assert not again.success
+                assert again.result is PostOutcome.UNKNOWN
+                sends_after = [data for method, data in telegram_http.calls if method == 'sendMessage']
+                if path == 'card_fallback':
+                    sends_after = sends_after[1:]
+                assert [(d['text'][0], bool(d.get('parse_mode'))) for d in sends_after] == [('a', True), ('b', True)]
         finally:
             await bot.stop()
             await bus.shutdown()
