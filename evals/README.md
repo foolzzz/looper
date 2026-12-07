@@ -258,7 +258,8 @@ more. Dialogs do not get these columns or markers. When the two runs used
 different resolved models for a shared role, the first line notes
 `model differs: <old> → <new>`, and differing cases are excluded from
 regression markers (suite-level 「回退」 and 「代价回退」 then cover only
-unchanged-model cases and are marked `(unchanged-model cases)`). Read the errors as well as `k/n`: a task
+cases without a recorded model change and are marked
+`(cases without a recorded model change)`). Read the errors as well as `k/n`: a task
 that never finishes is a `timeout` error, not a fail, so a change that makes
 the Planner loop shows up as more timeouts. The exit code is 0 only
 when every row ran and passed, 1 when a row failed, is an error or was
@@ -493,7 +494,10 @@ eval's server, which says what is missing. Every Claude Code
 run gets `--max-budget-usd` (default 0.25), and the run stops once its tasks
 have spent `--total-cap-usd` (default 0.80); a task that reaches the cap is
 cancelled and the rest are skipped. `--model` sets the model in the system
-settings layer of the run's database, so every agent uses it. Measured at
+settings layer of the run's database, so the roles that inherit the
+system-level model use it (`advisor`, `advice_check`, `explorer` and
+`task_manager` are not constrained when they run on their own built-in
+Profiles). Measured at
 `c9ac42d5c` with `--reps 3 --jobs 4` (the committed baselines): all 35 tasks
 with haiku cost $12.30 in about 29 minutes, about $4.10 a rep, the costliest
 being `roles_multi_platform` (about $0.42) and `many_steps` (about $0.30); the
@@ -519,8 +523,8 @@ uv run --extra test python -m evals.prompt_regression run --mode real \
   --pg-url postgresql://postgres:postgres@127.0.0.1:5432/postgres
 ```
 
-Options: `--model` (default `claude-haiku-4-5-20251001`: every role runs Claude Code with its own login and this
-model, the Agent Profile `claude-code/<model>`; ignored with `--agent` or `--register-agent`), `--agent <name>` (every role
+Options: `--model` (default `claude-haiku-4-5-20251001`: the roles that inherit the system-level model run Claude Code with its own login and this
+model, the Agent Profile `claude-code/<model>`; `advisor`, `advice_check`, `explorer` and `task_manager` are not constrained when they run on their own built-in Profiles; ignored with `--agent` or `--register-agent`), `--agent <name>` (every role
 runs this Agent Profile instead: one registered in the eval's new database,
 such as the built-in `claude-code/opus`; the run records it as `agent`),
 `--provider-preset <id>` (every role runs Claude Code with a provider registered from this

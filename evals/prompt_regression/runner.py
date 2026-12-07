@@ -51,8 +51,15 @@ from typing import Any, Literal
 
 from looper import ops_config
 from looper.agents import operator_auth
+from looper.agents.agent_settings import (
+    AgentType, Layer, LayerValues, resolve as resolve_agent_settings,
+)
+from looper.agents.profile_registry import (
+    BUILTIN_PROVIDER, BUILTIN_ROLE_PROFILES, BUILTIN_RUNTIME, LegacyAgentProfile,
+)
 from looper.agents.project_execution import ProjectExecution
 from looper.agents.provider_presets import api_models
+from looper.agents.runtimes import CLAUDE_CODE as CLAUDE_CODE_RUNTIME
 from looper.agents.runtimes.pricing import CLAUDE_CODE_ALIASES, parse_model_name
 
 from . import metrics
@@ -131,12 +138,49 @@ _MODEL_UNAVAILABLE_RE = re.compile(
 # Metadata marker put on fixture llm_records rows seeded by eval cases, never by real model runs.
 EVAL_SEED_METADATA_KEY = "eval_seed"
 
+_BUILTIN_ROLE_PROFILE_IDS = frozenset(profile.id for profile in BUILTIN_ROLE_PROFILES.values())
+_BUILTIN_ROLE_PROFILE_NAMES = frozenset(profile.name for profile in BUILTIN_ROLE_PROFILES.values())
+_SYSTEM_INHERITANCE_PROBE = LegacyAgentProfile(
+    "eval-system-probe", "eval/system-probe", BUILTIN_RUNTIME, BUILTIN_PROVIDER, "eval-system-probe",
+)
+
 
 def is_pinned_model(model: str | None) -> bool:
     """Whether ``model`` is a pinned model ID rather than a moving Claude Code alias."""
     if not model:
         return False
     return parse_model_name(model).base.lower() not in CLAUDE_CODE_ALIASES
+
+
+def _same_pinned_model(resolved: str, expected: str) -> bool:
+    """Whether ``resolved`` and ``expected`` share the same base model ID (ignoring legacy context suffixes)."""
+    return CLAUDE_CODE_RUNTIME.api_model(resolved) == CLAUDE_CODE_RUNTIME.api_model(expected)
+
+
+def _role_inherits_system_profile(role: str) -> bool:
+    """Whether ``role`` inherits the system layer's Agent Profile in ``agent_settings.resolve``."""
+    try:
+        agent = AgentType(role)
+    except ValueError:
+        return True
+    resolved = resolve_agent_settings(agent, {(Layer.SYSTEM, None): LayerValues(profile=_SYSTEM_INHERITANCE_PROBE)})
+    return resolved.profile_source is Layer.SYSTEM
+
+
+def _call_uses_independent_profile(call: Mapping[str, Any]) -> bool:
+    """Whether ``call`` resolved outside the system-level model (e.g. a built-in role Profile with its own model)."""
+    source = call.get("profile_source")
+    if source == Layer.SYSTEM.value:
+        return False
+    profile_id = call.get("profile_id")
+    profile_name = call.get("profile")
+    is_own_builtin = (
+        (isinstance(profile_id, str) and profile_id in _BUILTIN_ROLE_PROFILE_IDS)
+        or (isinstance(profile_name, str) and profile_name in _BUILTIN_ROLE_PROFILE_NAMES)
+    )
+    if source == Layer.BUILTIN.value and is_own_builtin:
+        return True
+    return not _role_inherits_system_profile(str(call.get("role") or ""))
 
 
 def is_seeded_record(metadata: Any) -> bool:
@@ -158,6 +202,8 @@ def _record_role(record: Mapping[str, Any]) -> str:
     agent_id = str(record.get("agent_id") or "")
     if agent_id == "manager" or agent_id.startswith("manager-"):
         return "manager"
+    if agent_id == "task_manager" or agent_id.startswith("task-manager-"):
+        return "task_manager"
     for name in ("planner", "worker", "reviewer", "consult"):
         if agent_id.startswith(f"{name}-"):
             return name
@@ -194,6 +240,9 @@ def extract_model_calls(records: Iterable[Mapping[str, Any]]) -> list[dict[str, 
             continue
         profile = metadata.get("profile") if isinstance(metadata.get("profile"), Mapping) else {}
         model_choice = metadata.get("model_choice") if isinstance(metadata.get("model_choice"), Mapping) else {}
+        settings_sources = (
+            metadata.get("settings_sources") if isinstance(metadata.get("settings_sources"), Mapping) else {}
+        )
         llm_model = metadata.get("llm_model") if isinstance(metadata.get("llm_model"), Mapping) else {}
         runtime = profile.get("runtime") if isinstance(profile.get("runtime"), Mapping) else {}
         provider = profile.get("provider") if isinstance(profile.get("provider"), Mapping) else {}
@@ -201,6 +250,11 @@ def extract_model_calls(records: Iterable[Mapping[str, Any]]) -> list[dict[str, 
             model_choice.get("model")
             or (profile.get("model") if isinstance(profile.get("model"), str) else None)
             or llm_model.get("name")
+        )
+        profile_source = (
+            profile.get("source")
+            or model_choice.get("source")
+            or settings_sources.get("profile")
         )
         entry: dict[str, Any] = {"role": _record_role(record)}
         if status:
@@ -211,8 +265,12 @@ def extract_model_calls(records: Iterable[Mapping[str, Any]]) -> list[dict[str, 
             entry["model_reported"] = model_reported
         if error is not None:
             entry["error"] = error
+        if isinstance(profile.get("id"), str) and profile["id"]:
+            entry["profile_id"] = profile["id"]
         if isinstance(profile.get("name"), str) and profile["name"]:
             entry["profile"] = profile["name"]
+        if isinstance(profile_source, str) and profile_source:
+            entry["profile_source"] = profile_source
         if isinstance(runtime.get("type"), str) and runtime["type"]:
             entry["runtime"] = runtime["type"]
         if isinstance(provider.get("id"), str) and provider["id"]:
@@ -317,7 +375,12 @@ def check_pinned_model_row(
 
     def expected_for_call(call: Mapping[str, Any]) -> str | None:
         role = str(call.get("role") or "")
-        expected = overrides[role] if role in overrides else expected_default
+        if role in overrides:
+            expected = overrides[role]
+        elif _call_uses_independent_profile(call):
+            expected = None
+        else:
+            expected = expected_default
         if expected is None:
             return None
         profile_name = call.get("profile")
@@ -371,7 +434,7 @@ def check_pinned_model_row(
                 continue
             for field in ("model", "model_reported"):
                 resolved = call.get(field)
-                if isinstance(resolved, str) and resolved and resolved != expected:
+                if isinstance(resolved, str) and resolved and not _same_pinned_model(resolved, expected):
                     role = str(call.get("role") or "?")
                     bucket = wrong_by_role.setdefault((role, expected), [])
                     if resolved not in bucket:
@@ -382,7 +445,12 @@ def check_pinned_model_row(
         if not isinstance(models, Mapping):
             return
         for role, raw in sorted(models.items()):
-            expected = overrides[role] if role in overrides else expected_default
+            if role in overrides:
+                expected = overrides[role]
+            elif not _role_inherits_system_profile(str(role)):
+                expected = None
+            else:
+                expected = expected_default
             if expected is None:
                 continue
             if isinstance(raw, str):
@@ -391,7 +459,7 @@ def check_pinned_model_row(
                 items = [name for name in raw if isinstance(name, str) and name]
             else:
                 continue
-            wrong = [name for name in items if name != expected]
+            wrong = [name for name in items if not _same_pinned_model(name, expected)]
             if wrong:
                 mismatches.append((str(role), expected, wrong))
 

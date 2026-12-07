@@ -398,7 +398,7 @@ def _regression_notes(new: Mapping[str, Any], base: Mapping[str, Any]) -> list[s
     shared = [task_id for task_id in new_groups if task_id in base_groups]
     differing = set(_case_model_diffs(new_groups, base_groups))
     comparable = [task_id for task_id in shared if task_id not in differing]
-    subset_suffix = " (unchanged-model cases)" if differing else ""
+    subset_suffix = " (cases without a recorded model change)" if differing else ""
     lines = []
     if comparable:
         before = {task_id: base_groups[task_id] for task_id in comparable}

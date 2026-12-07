@@ -2710,7 +2710,7 @@ def test_compare_reports_subset_suite_regression_labels_for_unchanged_model_case
     }
     table = compare.markdown(cost_up, base)
     assert "model differs:" in table.splitlines()[0]
-    assert "- 代价回退 (unchanged-model cases)" in table.splitlines()
+    assert "- 代价回退 (cases without a recorded model change)" in table.splitlines()
 
     # Cost jump only on the model-changed case remains suppressed.
     only_changed_cost_up = {
@@ -2731,13 +2731,332 @@ def test_compare_reports_subset_suite_regression_labels_for_unchanged_model_case
         "tasks": [row("case_a", "fail", m1) for _ in range(4)] + [row("case_b", "pass", m2) for _ in range(4)],
     }
     subset_fail_table = compare.markdown(subset_fail, base_reps)
-    assert "- 回退 (unchanged-model cases)" in subset_fail_table.splitlines()
+    assert "- 回退 (cases without a recorded model change)" in subset_fail_table.splitlines()
 
     changed_only_fail = {
         **cost_up,
         "tasks": [row("case_a", "pass", m1) for _ in range(4)] + [row("case_b", "fail", m2) for _ in range(4)],
     }
     assert "- 回退" not in compare.markdown(changed_only_fail, base_reps)
+
+
+def test_pinned_model_allows_independent_builtin_role_profiles_on_real_task_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from looper.agents.agent_settings import AgentType, Launch, Layer, LayerValues, resolve as resolve_settings
+    from looper.agents.profile_registry import BUILTIN_PROVIDER, BUILTIN_RUNTIME, LegacyAgentProfile
+
+    pinned = cli.DEFAULT_REAL_MODEL
+    system_profile = LegacyAgentProfile(
+        "agent-eval-pinned", f"claude-code/{pinned}", BUILTIN_RUNTIME, BUILTIN_PROVIDER, pinned,
+    )
+    layers = {(Layer.SYSTEM, None): LayerValues(profile=system_profile)}
+
+    def resolved_record(rec_id: int, agent_id: str, role: AgentType, *, run_kind: str | None = None) -> dict[str, Any]:
+        settings = resolve_settings(role, layers)
+        launch = Launch(settings, role=role, use_id=role.value)
+        record: dict[str, Any] = {
+            "id": rec_id, "agent_id": agent_id, "status": "completed",
+            "model": settings.model, "error": None,
+            "metadata": {**launch.record(), "model_reported": settings.model},
+        }
+        if run_kind is not None:
+            record["run_kind"] = run_kind
+        return record
+
+    # Real-path task row: planner/worker inherit system pinned model; advisor, advice_check, explorer and
+    # task_manager run on their own built-in Profiles (and a custom agent_id with a built-in role Profile).
+    records_by_id = {
+        1: resolved_record(1, "planner-task-1", AgentType.PLANNER),
+        2: resolved_record(2, "worker-task-1-s1", AgentType.WORKER),
+        3: resolved_record(3, "advisor-abc123def456", AgentType.ADVISOR, run_kind="advisor"),
+        4: resolved_record(4, "advice_check-abc123def456", AgentType.ADVICE_CHECK, run_kind="advice_check"),
+        5: resolved_record(5, "explorer-abc123def456", AgentType.EXPLORER, run_kind="explorer"),
+        6: resolved_record(6, "task-manager-task-1", AgentType.TASK_MANAGER),
+        7: {
+            "id": 7, "agent_id": "helper-abc123def456", "status": "completed",
+            "model": "claude-sonnet-5-5", "error": None,
+            "metadata": {
+                **Launch(resolve_settings(AgentType.EXPLORER, layers), role=AgentType.EXPLORER, use_id="explorer").record(),
+                "model_reported": "claude-sonnet-5-5",
+            },
+        },
+    }
+
+    class StubApi:
+        def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+            if path == "/api/v1/tasks/create":
+                work_dir = Path(body["project"]["work_dir"])
+                (work_dir / "hello.txt").write_text("hello world\n", encoding="utf-8")
+                return {"status": "ok", "result": {"task_id": "task-1", "project_id": "proj-1"}}
+            if path == "/api/v1/tasks/detail":
+                return {"status": "ok", "result": {
+                    "task_id": body["task_id"], "status": "completed", "error": None,
+                    "steps": [{"id": "s1", "step_key": "s1", "status": "completed", "retries": 0}],
+                    "cost": {"cost_usd": 0.03, "runs": len(records_by_id)},
+                }}
+            if path == "/api/v1/runs/list":
+                return {"status": "ok", "result": {
+                    "records": [{"id": rid, "status": "completed"} for rid in sorted(records_by_id)]
+                }}
+            if path == "/api/v1/runs/get":
+                return {"status": "ok", "result": {"record": records_by_id[body["record_id"]]}}
+            if path == "/api/v1/runs/events":
+                return {"status": "ok", "result": {"events": []}}
+            if path == "/api/v1/tasks/activity":
+                return {"status": "ok", "result": {"activity": []}}
+            if path == "/api/v1/metrics/step_attempts":
+                return {"status": "ok", "result": {"steps": []}}
+            return {"status": "ok", "result": {"project": {"project_id": "proj-1"}}}
+
+    @contextmanager
+    def database(*_: Any) -> Any:
+        yield "unused", 0.0
+
+    @contextmanager
+    def server(**_: Any) -> Any:
+        yield StubApi()
+
+    monkeypatch.setattr(runner, "fresh_database", database)
+    monkeypatch.setattr(runner, "running_server", server)
+    monkeypatch.setattr(runner, "install_claude", lambda *_, **__: None)
+    monkeypatch.setattr(runner, "_git", lambda: {})
+    monkeypatch.setattr(runner, "select_agent", lambda _api, *, model=None, **__: {
+        "profile_id": "agent-eval-pinned", "name": f"claude-code/{model or pinned}",
+        "runtime_id": "rt-claude-code", "runtime_type": "claude-code", "model_id": f"model-{model or pinned}",
+        "effort": None,
+        "model": {"name": model or pinned, "protocol": "anthropic-messages",
+                  "model_id": f"model-{model or pinned}", "provider_id": "prov-claude-subscription"},
+    })
+    monkeypatch.setattr(cli, "_ledger", lambda *_: None)
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/claude" if name == "claude"
+                        else real_which(name, *a, **k))
+
+    out_dir = tmp_path / "independent-builtin-ok"
+    capsys.readouterr()
+    code = cli.main(["run", "--mode", "real", "--tasks", "single_step",
+                     "--pg-url", "unused", "--out-dir", str(out_dir)])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert pinned not in captured.err
+    written = json.loads(next(out_dir.glob("*-real.json")).read_text(encoding="utf-8"))
+    assert written["aborted"] is None
+
+
+def test_pinned_model_stops_when_system_inheriting_call_uses_different_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from looper.agents.agent_settings import AgentType, Launch, Layer, LayerValues, resolve as resolve_settings
+    from looper.agents.profile_registry import BUILTIN_PROVIDER, BUILTIN_RUNTIME, LegacyAgentProfile
+
+    pinned = cli.DEFAULT_REAL_MODEL
+    system_profile = LegacyAgentProfile(
+        "agent-eval-pinned", f"claude-code/{pinned}", BUILTIN_RUNTIME, BUILTIN_PROVIDER, pinned,
+    )
+    layers = {(Layer.SYSTEM, None): LayerValues(profile=system_profile)}
+    worker_launch = Launch(resolve_settings(AgentType.WORKER, layers), role=AgentType.WORKER, use_id="worker")
+    planner_launch = Launch(resolve_settings(AgentType.PLANNER, layers), role=AgentType.PLANNER, use_id="planner")
+
+    def make_api(records: list[dict[str, Any]]) -> Any:
+        by_id = {row["id"]: row for row in records}
+
+        class StubApi:
+            def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+                if path == "/api/v1/tasks/create":
+                    work_dir = Path(body["project"]["work_dir"])
+                    (work_dir / "hello.txt").write_text("hello world\n", encoding="utf-8")
+                    return {"status": "ok", "result": {"task_id": "task-1", "project_id": "proj-1"}}
+                if path == "/api/v1/tasks/detail":
+                    return {"status": "ok", "result": {
+                        "task_id": body["task_id"], "status": "completed", "error": None,
+                        "steps": [{"id": "s1", "step_key": "s1", "status": "completed", "retries": 0}],
+                        "cost": {"cost_usd": 0.02, "runs": len(by_id)},
+                    }}
+                if path == "/api/v1/runs/list":
+                    return {"status": "ok", "result": {
+                        "records": [{"id": rid, "status": "completed"} for rid in sorted(by_id)]
+                    }}
+                if path == "/api/v1/runs/get":
+                    return {"status": "ok", "result": {"record": by_id[body["record_id"]]}}
+                if path == "/api/v1/runs/events":
+                    return {"status": "ok", "result": {"events": []}}
+                if path == "/api/v1/tasks/activity":
+                    return {"status": "ok", "result": {"activity": []}}
+                if path == "/api/v1/metrics/step_attempts":
+                    return {"status": "ok", "result": {"steps": []}}
+                return {"status": "ok", "result": {"project": {"project_id": "proj-1"}}}
+
+        return StubApi()
+
+    @contextmanager
+    def database(*_: Any) -> Any:
+        yield "unused", 0.0
+
+    monkeypatch.setattr(runner, "fresh_database", database)
+    monkeypatch.setattr(runner, "install_claude", lambda *_, **__: None)
+    monkeypatch.setattr(runner, "_git", lambda: {})
+    monkeypatch.setattr(runner, "select_agent", lambda _api, *, model=None, **__: {
+        "profile_id": "agent-eval-pinned", "name": f"claude-code/{model or pinned}",
+        "runtime_id": "rt-claude-code", "runtime_type": "claude-code", "model_id": f"model-{model or pinned}",
+        "effort": None,
+        "model": {"name": model or pinned, "protocol": "anthropic-messages",
+                  "model_id": f"model-{model or pinned}", "provider_id": "prov-claude-subscription"},
+    })
+    monkeypatch.setattr(cli, "_ledger", lambda *_: None)
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/claude" if name == "claude"
+                        else real_which(name, *a, **k))
+
+    # Control 1: a Worker inheriting the system layer ran a different model -> stop, exit 2 naming pinned ID.
+    @contextmanager
+    def bad_worker_server(**_: Any) -> Any:
+        yield make_api([
+            {"id": 1, "agent_id": "planner-task-1", "status": "completed", "model": pinned, "error": None,
+             "metadata": {**planner_launch.record(), "model_reported": pinned}},
+            {"id": 2, "agent_id": "worker-task-1-s1", "status": "completed", "model": "claude-sonnet-4-5",
+             "error": None, "metadata": {**worker_launch.record(), "model_reported": "claude-sonnet-4-5"}},
+        ])
+
+    monkeypatch.setattr(runner, "running_server", bad_worker_server)
+    out_worker = tmp_path / "system-worker-mismatch"
+    capsys.readouterr()
+    code = cli.main(["run", "--mode", "real", "--tasks", "single_step",
+                     "--pg-url", "unused", "--out-dir", str(out_worker)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert pinned in err
+    written = json.loads(next(out_worker.glob("*-real.json")).read_text(encoding="utf-8"))
+    assert written["aborted"] and pinned in written["aborted"]
+
+    # Control 2: even an advisor-named record whose metadata says it inherited the system layer is constrained.
+    system_advisor_meta = {**worker_launch.record(), "model_reported": "claude-sonnet-4-5"}
+
+    @contextmanager
+    def bad_system_advisor_server(**_: Any) -> Any:
+        yield make_api([
+            {"id": 1, "agent_id": "planner-task-1", "status": "completed", "model": pinned, "error": None,
+             "metadata": {**planner_launch.record(), "model_reported": pinned}},
+            {"id": 2, "agent_id": "advisor-abc123def456", "run_kind": "advisor", "status": "completed",
+             "model": "claude-sonnet-4-5", "error": None, "metadata": system_advisor_meta},
+        ])
+
+    monkeypatch.setattr(runner, "running_server", bad_system_advisor_server)
+    out_advisor = tmp_path / "system-advisor-mismatch"
+    capsys.readouterr()
+    code2 = cli.main(["run", "--mode", "real", "--tasks", "single_step",
+                      "--pg-url", "unused", "--out-dir", str(out_advisor)])
+    assert code2 == 2
+    assert pinned in capsys.readouterr().err
+
+
+def test_pinned_model_matches_context_suffix_against_base_id_and_stops_on_different_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from looper.agents.claude_cli import ClaudeRunRecorder
+
+    base_id = cli.DEFAULT_REAL_MODEL
+    suffixed_id = f"{base_id}[1m]"
+
+    # Offline real recorder check: init echoes the [1m] launch name, root assistant reports base ID.
+    recorder = ClaudeRunRecorder(
+        agent_id="planner-task-1", task_id="task-1", command=["claude"], cwd=".", input_text="",
+    )
+    recorder.account({"type": "system", "subtype": "init", "model": suffixed_id, "session_id": "s1"})
+    recorder.account({"type": "assistant", "message": {"model": base_id, "content": []}})
+    assert recorder._model == suffixed_id
+    assert recorder._model_reported == base_id
+
+    calls_same = runner.extract_model_calls([{
+        "agent_id": "planner-task-1", "status": "completed",
+        "model": recorder._model, "error": None,
+        "metadata": {
+            "profile": {"name": f"claude-code/{suffixed_id}", "model": suffixed_id, "source": "system",
+                        "runtime": {"type": "claude-code"}},
+            "model_choice": {"model": suffixed_id, "source": "system"},
+            "model_reported": recorder._model_reported,
+        },
+    }])
+    row_same = {"id": "single_step", "outcome": "pass", "success": True, "model_calls": calls_same}
+    # Suffix requested vs base reported (and base requested vs suffix echoed) both pass.
+    runner.check_pinned_model_row(row_same, default_model=suffixed_id)
+    runner.check_pinned_model_row(row_same, default_model=base_id)
+
+    # Reverse: model is base ID, model_reported carries [1m].
+    row_reverse = {
+        "id": "single_step", "outcome": "pass", "success": True,
+        "model_calls": [{
+            "role": "planner", "status": "completed", "profile_source": "system",
+            "model": base_id, "model_reported": suffixed_id,
+        }],
+    }
+    runner.check_pinned_model_row(row_reverse, default_model=suffixed_id)
+    runner.check_pinned_model_row(row_reverse, default_model=base_id)
+
+    # Different base ID (with or without [1m]) must still stop naming the pinned ID.
+    for bad_model, bad_reported in (
+        (suffixed_id, "claude-sonnet-4-5"),
+        ("claude-sonnet-4-5[1m]", "claude-sonnet-4-5"),
+    ):
+        row_bad = {
+            "id": "single_step", "outcome": "pass", "success": True,
+            "model_calls": [{
+                "role": "planner", "status": "completed", "profile_source": "system",
+                "model": bad_model, "model_reported": bad_reported,
+            }],
+        }
+        with pytest.raises(runner.PinnedModelUnavailableError, match=re.escape(suffixed_id)):
+            runner.check_pinned_model_row(row_bad, default_model=suffixed_id)
+        with pytest.raises(runner.PinnedModelUnavailableError, match=re.escape(base_id)):
+            runner.check_pinned_model_row(row_bad, default_model=base_id)
+
+
+def test_compare_missing_model_evidence_case_appears_under_renamed_subset_marker() -> None:
+    def row(task_id: str, outcome: str, models: dict[str, list[str]] | None, *, cost: float = 0.05) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "id": task_id, "outcome": outcome, "success": outcome == "pass",
+            "cost_usd": cost, "attempts": 1, "first_pass_steps": 1, "accepted_steps": 1,
+        }
+        if models is not None:
+            entry["models"] = models
+        return entry
+
+    m1, m2 = "claude-haiku-4-5-20251001", "claude-haiku-5-5"
+    # case_missing has no model evidence on the base side and doubles cost; case_changed swaps models.
+    base = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "c9ac42d5c"},
+        "tasks": [
+            row("case_missing", "pass", None, cost=0.05),
+            row("case_changed", "pass", {"planner": [m1], "worker": [m1]}, cost=0.05),
+        ],
+    }
+    new = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "68f2e550a"},
+        "tasks": [
+            row("case_missing", "pass", {"planner": [m1], "worker": [m1]}, cost=0.10),
+            row("case_changed", "pass", {"planner": [m1], "worker": [m2]}, cost=0.05),
+        ],
+    }
+    table = compare.markdown(new, base)
+    assert "model differs:" in table.splitlines()[0]
+    assert "- 代价回退 (cases without a recorded model change)" in table.splitlines()
+    assert "(unchanged-model cases)" not in table
+
+    # Pass-rate drop on the missing-evidence case also appears under the renamed marker.
+    base_reps = {
+        **base,
+        "tasks": [row("case_missing", "pass", None) for _ in range(4)]
+        + [row("case_changed", "pass", {"planner": [m1], "worker": [m1]}) for _ in range(4)],
+    }
+    new_reps = {
+        **new,
+        "tasks": [row("case_missing", "fail", {"planner": [m1], "worker": [m1]}) for _ in range(4)]
+        + [row("case_changed", "pass", {"planner": [m1], "worker": [m2]}) for _ in range(4)],
+    }
+    fail_table = compare.markdown(new_reps, base_reps)
+    assert "- 回退 (cases without a recorded model change)" in fail_table.splitlines()
+    assert "(unchanged-model cases)" not in fail_table
+
 
 
 # --- The spending cap -----------------------------------------------------------------------------------
