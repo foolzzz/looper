@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from looper.agents import attention, chat_settings, morning_brief
-from looper.agents.morning_brief import digest_dates, digest_dates_through, is_due, render
+from looper.agents.morning_brief import digest_dates, digest_dates_through, is_due, render, triage_window_start
 from looper.db import connection
 
 ZONE = ZoneInfo("America/Los_Angeles")
@@ -97,6 +97,21 @@ def test_a_later_day_keeps_the_first_attempts_window() -> None:
     assert digest_dates_through(tuesday, wednesday) == (tuesday, wednesday)
     assert digest_dates_through(MONDAY, wednesday) == (
         date(2026, 11, 21), date(2026, 11, 22), MONDAY, tuesday, wednesday)
+
+
+def test_triage_window_start_bounds_carry_to_seven_local_days() -> None:
+    day = date(2026, 12, 4)
+    # Within 7 local days: keeps the earliest unread digest date at local midnight.
+    assert triage_window_start(digest_dates_through(date(2026, 11, 30), day), day, ZONE) == datetime(
+        2026, 11, 28, 0, 0, tzinfo=ZONE)
+    assert triage_window_start((date(2026, 12, 2), date(2026, 12, 3), day), day, ZONE) == datetime(
+        2026, 12, 2, 0, 0, tzinfo=ZONE)
+    # Older than 7 local days: clamped to day - 6 at local midnight in the operator's time zone.
+    assert triage_window_start(digest_dates_through(MONDAY, day), day, ZONE) == datetime(
+        2026, 11, 28, 0, 0, tzinfo=ZONE)
+    shanghai = ZoneInfo("Asia/Shanghai")
+    assert triage_window_start(digest_dates_through(MONDAY, day), day, shanghai) == datetime(
+        2026, 11, 28, 0, 0, tzinfo=shanghai)
 
 
 def test_it_is_due_on_a_workday_at_the_configured_time() -> None:

@@ -13,7 +13,7 @@ still read once, on the next brief. A digest row whose schedule is already a lin
 listed again: the line gains how many deferred pushes that schedule has, the row is left out of the digest section, and its id is still
 one of the ids the read returned, so it is claimed and consumed with the rest. With triage enabled, the operator
 DM also gets owned digest and important fallback events, using
-the same window and exact-id claim/settlement/recovery policy. No model sees those rendered fields.
+the same window (bounded to the last 7 local days in the operator's time zone) and exact-id claim/settlement/recovery policy. No model sees those rendered fields.
 Nothing in any section means
 nothing is sent. The switch, the channel and the operator are read again after the summary and again
 immediately before the post. The switch is read once more after the operator query returns: it can be turned
@@ -58,6 +58,7 @@ logger = logging.getLogger(__name__)
 TICK_SECONDS = 30.0
 ATTEMPTS = 3  # refusals before the brief is left failed
 STOP_GRACE_SECONDS = 15.0
+TRIAGE_CARRY_DAYS = 7  # inclusive of the brief's local date (starts at day - 6 local midnight)
 _CANCEL_SHARE = 0.25
 _LOCK = (741926, 1)  # session advisory lock; 741923 is intent push, 741925 is reminders
 _WEEKDAYS = "一二三四五六日"
@@ -86,6 +87,14 @@ def digest_dates_through(origin: date, day: date) -> tuple[date, ...]:
     if day < start:
         return digest_dates(origin)
     return tuple(start + timedelta(days=offset) for offset in range((day - start).days + 1))
+
+
+def triage_window_start(dates: Sequence[date], day: date, tz: ZoneInfo) -> datetime:
+    """Start of the triage read window in ``tz``: earliest unread digest date, bounded to ``TRIAGE_CARRY_DAYS``
+    local days ending on ``day`` (``day - 6`` at local midnight) so carried notes never widen the window."""
+    floor = day - timedelta(days=TRIAGE_CARRY_DAYS - 1)
+    start_day = max(min(dates), floor) if dates else floor
+    return datetime.combine(start_day, time.min, tzinfo=tz)
 
 
 def is_due(local: datetime, send_at: time, cutoff: time | chat_settings.MorningBriefBoundary | None = None) -> bool:
@@ -496,7 +505,7 @@ class MorningBriefService:
         if await triage_settings.enabled(db=conn):
             dm = await operator_dm_target()
             if dm is not None and (channel_id, chat) == (dm.channel_id, dm.chat):
-                dates_start = datetime.combine(min(dates), time.min, tzinfo=policy.timezone)
+                dates_start = triage_window_start(dates, day, policy.timezone)
                 triage, triage_more = await triage_events.for_brief(conn, dates_start=dates_start)
                 triage_has_other = any(not event.operator_own for event in triage) or (
                     triage_more > 0 and await triage_events.has_non_operator_for_brief(conn, dates_start=dates_start))

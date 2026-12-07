@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -410,4 +410,118 @@ def test_second_render_after_rule_digest_filter_refuses_sending_only_own_progres
         assert posts == []
         assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage WHERE event_id = $1", own_id) == 0
         assert await store.get(pool, DAY, CHANNEL, DM) is None
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_carry_window_bounds_own_progress_to_last_seven_local_days(monkeypatch):
+    """Nine consecutive own-only weekdays then a day with other content: only notes from the last 7 local days
+    (starting at day - 6 local midnight) are shown and consumed; older notes never widen the window."""
+    async def check(pool):
+        await configure(pool, monkeypatch, enabled=True)
+        seen_starts: list[datetime] = []
+        orig_for_brief = triage_events.for_brief
+
+        async def spy_for_brief(conn, *, dates_start, limit=10):
+            seen_starts.append(dates_start)
+            return await orig_for_brief(conn, dates_start=dates_start, limit=limit)
+
+        monkeypatch.setattr(triage_events, "for_brief", spy_for_brief)
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        # Nine consecutive own-only weekdays starting Monday 2026-11-23:
+        # 11-23..11-27 (5 days) and 11-30..12-03 (4 days).
+        own_weekdays = [NOW + timedelta(days=offset) for offset in (0, 1, 2, 3, 4, 7, 8, 9, 10)]
+        own_ids: list[tuple[datetime, int]] = []
+        for idx, when in enumerate(own_weekdays):
+            [eid] = await events(pool, 1, sender=DM, run_id=f"own-wd-{idx}", now=when,
+                                 title_prefix=f"Own day {idx}")
+            own_ids.append((when, eid))
+            await morning_brief.MorningBriefService(Channel(), clock=lambda w=when: w).run_once()
+        assert posts == []
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage") == 0
+
+        # Day 10 (Friday 2026-12-04): other content arrives -> brief sends.
+        # 7 local days ending 2026-12-04 start at 2026-11-28 00:00 in America/Los_Angeles.
+        day10_now = NOW + timedelta(days=11)
+        day10 = day10_now.date()
+        expected_start = datetime.combine(day10 - timedelta(days=6), time.min, tzinfo=ZONE)
+        await pool.execute(
+            "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+            "decision, reason, counted, local_date, digest_date, decided_at) VALUES "
+            "(9301, 'day10-digest', 'task_notice', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+            "false, $3, $3, $4)", CHANNEL, DM, day10, day10_now)
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: day10_now).run_once()
+
+        assert len(posts) == 1
+        assert seen_starts[-1] == expected_start
+        expected_kept = [eid for when, eid in own_ids if when >= expected_start]
+        expected_dropped = [eid for when, eid in own_ids if when < expected_start]
+        assert len(expected_kept) == 4 and len(expected_dropped) == 5
+        for eid in expected_kept:
+            assert f"E-{eid} " in posts[0]
+        for eid in expected_dropped:
+            assert f"E-{eid} " not in posts[0]
+        assert "另有" not in posts[0]
+        consumed = {row["event_id"] for row in await pool.fetch("SELECT event_id FROM morning_brief_triage")}
+        assert consumed == set(expected_kept)
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_carry_window_exact_midnight_boundary_in_operator_timezone(monkeypatch):
+    """Exactly at the 7-local-day bound in the operator's timezone: day - 6 at local 00:00:00 is included,
+    day - 7 at local 23:59:59 is excluded (even though both share the same UTC date)."""
+    async def check(pool):
+        await configure(pool, monkeypatch, enabled=True)
+        seen_starts: list[datetime] = []
+        orig_for_brief = triage_events.for_brief
+
+        async def spy_for_brief(conn, *, dates_start, limit=10):
+            seen_starts.append(dates_start)
+            return await orig_for_brief(conn, dates_start=dates_start, limit=limit)
+
+        monkeypatch.setattr(triage_events, "for_brief", spy_for_brief)
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        # Establish an older first_attempt_date (Monday 2026-11-23) via an own-only day.
+        await events(pool, 1, sender=DM, run_id="origin-own", now=NOW, title_prefix="Origin own")
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert posts == []
+
+        # Target brief day: Friday 2026-12-04. day - 6 = 2026-11-28, day - 7 = 2026-11-27.
+        day10_now = NOW + timedelta(days=11)
+        day10 = day10_now.date()
+        bound_start = datetime.combine(day10 - timedelta(days=6), time.min, tzinfo=ZONE)
+        just_before = datetime.combine(day10 - timedelta(days=7), time(23, 59, 59), tzinfo=ZONE)
+        [outside_id] = await events(pool, 1, sender=DM, run_id="just-before", now=just_before,
+                                    title_prefix="Outside bound")
+        [at_bound_id] = await events(pool, 1, sender=DM, run_id="at-bound", now=bound_start,
+                                     title_prefix="At bound")
+        await pool.execute(
+            "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+            "decision, reason, counted, local_date, digest_date, decided_at) VALUES "
+            "(9302, 'bound-digest', 'task_notice', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+            "false, $3, $3, $4)", CHANNEL, DM, day10, day10_now)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: day10_now).run_once()
+        assert len(posts) == 1
+        assert seen_starts[-1] == bound_start
+        assert f"E-{at_bound_id} At bound 0" in posts[0]
+        assert f"E-{outside_id} " not in posts[0]
+        assert "Outside bound" not in posts[0]
+        assert "Origin own" not in posts[0]
+        assert "另有" not in posts[0]
+        consumed = {row["event_id"] for row in await pool.fetch("SELECT event_id FROM morning_brief_triage")}
+        assert consumed == {at_bound_id}
+
     run_with_channel_configs(check, monkeypatch)
