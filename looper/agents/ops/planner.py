@@ -297,8 +297,8 @@ class PlannerOps:
         return None
 
     @staticmethod
-    def _shown(grant: _Grant | None, tools: Sequence[Tool]) -> list[dict[str, Any]]:
-        if grant is not None and grant.read_only:
+    def _shown(grant: _Grant | None, tools: Sequence[Tool], *, researching: bool = False) -> list[dict[str, Any]]:
+        if researching or (grant is not None and grant.read_only):
             tools = [tool for tool in tools if tool.risk is Risk.READ]
         return [tool.listing() for tool in tools]
 
@@ -308,17 +308,18 @@ class PlannerOps:
         """The tools of the Planner whose token ``header`` carries: the role tools only where its project lets it
         define roles."""
         grant = self._grant(header)
+        researching = grant is not None and await _research_task(grant.task_id)
         roles_on = grant is not None and await _roles_on(grant.task_id)
         tools = self._shown(grant, [tool for tool in self._tools.values()
-                                    if roles_on or tool.name not in _ROLE_TOOL_NAMES])
+                                    if roles_on or tool.name not in _ROLE_TOOL_NAMES], researching=researching)
         if grant is not None and self.room is not None and await self.room.enabled(grant.task_id):
-            tools += self._shown(grant, room_tools_for(MemberKind.PLANNER))
+            tools += self._shown(grant, room_tools_for(MemberKind.PLANNER), researching=researching)
         if grant is not None:
             config, _ = await vault.for_task(grant.task_id)
             if config is not None:
-                tools += self._shown(grant, vault_ops.tools_for(config))
+                tools += self._shown(grant, vault_ops.tools_for(config), researching=researching)
             if self.subagents is not None and await _subagents_on(grant.task_id):
-                tools += self._shown(grant, subagent_ops.TOOLS)
+                tools += self._shown(grant, subagent_ops.TOOLS, researching=researching)
         return tools
 
     async def retry_safety(self, header: str | None) -> dict[str, str] | None:
@@ -338,6 +339,10 @@ class PlannerOps:
         task_id = grant.task_id
         if not await self._task_open(task_id):  # every tool, the room's, the vault's and the explorers' included
             return _error(ErrorCode.FORBIDDEN, f"task {task_id} has ended: its Planner's tools no longer work")
+        if await _research_task(task_id) and (risk := self._risk(name)) is not None and risk is not Risk.READ:
+            from .. import research
+
+            return _error(ErrorCode.FORBIDDEN, research.WRITE_REFUSAL)
         if grant.read_only and (risk := self._risk(name)) is not None and risk is not Risk.READ:
             return _error(ErrorCode.FORBIDDEN, "this turn proposes memories for the operator to confirm; it does "
                                                "not write")
@@ -474,6 +479,13 @@ async def _execution(task: Mapping[str, Any]) -> ProjectExecution:
     """The execution settings of ``task``'s project, read now."""
     project = await db_projects.get_project(task["project_id"]) if task.get("project_id") else None
     return ProjectExecution.for_task(project, task)
+
+
+async def _research_task(task_id: str) -> bool:
+    """Whether ``task_id`` is a research task, read now. Its platform tools then only read."""
+    from .. import research
+
+    return research.is_research(await db_tasks.get_task(task_id))
 
 
 async def _roles_on(task_id: str) -> bool:

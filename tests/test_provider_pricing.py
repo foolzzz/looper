@@ -409,7 +409,7 @@ def _launch(resolved: ResolvedModel, catalog: tuple[ModelSpec, ...] = (), runtim
 
     profile = ResolvedAgentProfile("profile-x", "test", RuntimeSpec("rt-x", runtime, runtime),
                                    resolved.model.id, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile, pricing_catalog=catalog, max_budget_usd=0.5))
+    return Launch(AgentSettings(profile=profile, pricing_catalog=catalog, max_budget_usd=0.5), use_id="task_manager")
 
 
 @pytest.mark.parametrize(("name", "expected"), [
@@ -552,22 +552,22 @@ def test_settings_loads_a_fresh_protocol_catalog_or_reports_failure(
             assert first.profile_error and "model prices" in first.profile_error
             from looper.agents.runtimes import RuntimeUnsupported
             with pytest.raises(RuntimeUnsupported, match="model prices"):
-                Launch(first).args()
+                Launch(first, use_id="task_manager").args()
             return
         assert first.profile_error is None
         catalog_read.assert_awaited_once_with(provider_id=resolved.provider.id)
         assert first.pricing_catalog == (auxiliary,)
-        launch = Launch(first)
+        launch = Launch(first, use_id="task_manager")
         assert launch.price("aux", Usage(input_tokens=1_000_000)) == 4
         rows[0]["input_usd_per_mtok"] = 0
         row["model"]["input_usd_per_mtok"] = None
-        second = Launch(await load_agent_settings("worker"))
+        second = Launch(await load_agent_settings("worker"), use_id="task_manager")
         assert second.price("aux", Usage(input_tokens=1_000_000)) == 0
         assert second.price("glm-5.3", Usage(input_tokens=1_000_000)) == 1.4
         assert launch.price("aux", Usage(input_tokens=1_000_000)) == 4
         assert launch.price("glm-5.3", Usage(input_tokens=1_000_000)) == 8
         assert launch.binding_sha256 != second.binding_sha256
-        auxiliary_only = Launch(replace(first, pricing_catalog=(replace(auxiliary, input_usd_per_mtok=0),)))
+        auxiliary_only = Launch(replace(first, pricing_catalog=(replace(auxiliary, input_usd_per_mtok=0),)), use_id="task_manager")
         assert launch.binding_sha256 != auxiliary_only.binding_sha256
 
     asyncio.run(run())

@@ -114,7 +114,7 @@ def test_operator_can_enable_observe_and_read_snapshot(tmp_path, monkeypatch, st
     monkeypatch.setattr(manager_actions, "record", AsyncMock(return_value=1))
     monkeypatch.setattr(cost_guard, "refresh", AsyncMock())
     snapshot = {"counters": [], "recent": [], "recommended_daily_usd": None,
-                "recommended_daily_equivalent_usd": None}
+                "recommended_daily_equivalent_usd": None, "pending_terminal_writes": 0}
     monkeypatch.setattr(cost_guard, "current", lambda: SimpleNamespace(snapshot=lambda: snapshot))
 
     async def check():
@@ -127,6 +127,7 @@ def test_operator_can_enable_observe_and_read_snapshot(tmp_path, monkeypatch, st
                 assert answer["result"]["mode"] == "observe"
                 assert answer["result"]["daily_usd"] == 1
                 assert answer["result"]["recent"] == []
+                assert answer["result"]["pending_terminal_writes"] == 0
         assert cost_guard.refresh.await_count == 1
     asyncio.run(check())
 

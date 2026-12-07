@@ -40,6 +40,7 @@ from looper.agents.tiers.planner_protocol import TurnKind, WaitPolicy, parse_pla
 from looper.agents.tiers.worker import WorkerConfig, WorkerPool, judge_result
 from looper.agents.waits import WaitLimits
 from tests.db_support import DSN
+from tests.launch_test_support import launch_use_id
 
 
 @pytest.fixture(autouse=True)
@@ -214,7 +215,7 @@ print(json.dumps({'type': 'agent_settled', 'aborted': False}))
 
         def launch(self, role: str) -> str:
             kind = agent_settings.AgentType(role)
-            launch = agent_settings.Launch(agent_settings.resolve(kind, self.layers), role=kind)
+            launch = agent_settings.Launch(agent_settings.resolve(kind, self.layers), role=kind, use_id=launch_use_id(kind))
             prompt = tmp_path / "prompt.md"
             prompt.write_text("Disposable eval stand-in", encoding="utf-8")
             command = launch.runtime.run_command(launch.executable("must-not-run-claude"), cwd=self.work,
@@ -931,7 +932,7 @@ def test_one_eval_vault_is_configured_before_the_suite_and_shared_by_its_cases(
         if with_vault:
             assert initialized == [root / "vault"]
             assert configured == [{"path": str(root / "vault"), "writable": ["codex-mem"],
-                                   "rules_file": "codex-mem/AGENTS.md"}]
+                                   "rules_file": "codex-mem/AGENTS.md", "generated_folders": ["codex-mem"]}]
             assert vault_dir is not None
             assert {p.relative_to(vault_dir).as_posix(): p.read_text() for p in vault_dir.rglob("*.md")} == \
                 task_list.EVAL_VAULT
@@ -1805,13 +1806,14 @@ def test_release_dialog_tiers_cover_default_selection_without_unmeasured_caps() 
 
     tiers = [(args, entry, text) for args, entry, text in _release_commands() if args.command == "dialogs"]
     assert len(tiers) == 3
-    assert {args.manager_model or args.model for args, _, _ in tiers} == {"haiku", "sonnet", "opus"}
+    assert {args.manager_model or args.model for args, _, _ in tiers} == {cli.DEFAULT_REAL_MODEL, "sonnet", "opus"}
+    cap_prefix = {cli.DEFAULT_REAL_MODEL: "HAIKU", "sonnet": "SONNET", "opus": "OPUS"}
     for args, entry, text in tiers:
         selected = dialogs.select(args.dialogs.split(",") if args.dialogs else None)
         assert args.dialogs is None and args.reps == 3
         assert f"all {len(selected)} dialogs" in entry
         model = args.manager_model or args.model
-        assert f"--total-cap-usd ${model.upper()}_DIALOG_CAP_USD" in " ".join(text.split())
+        assert f"--total-cap-usd ${cap_prefix[model]}_DIALOG_CAP_USD" in " ".join(text.split())
         assert args.case_budget_usd > 0 and args.max_budget_usd > 0
     readme = (Path(__file__).resolve().parents[1] / "evals/README.md").read_text()
     assert f"complete {len(dialogs.select(None))}-dialog cost measurement is blocked" in readme
@@ -1853,6 +1855,115 @@ def test_the_base_is_the_committed_baseline_unless_another_is_named(tmp_path: Pa
     # Dialogs are compared by the Manager's model.
     assert base(None, model="opus", dialogs=True)[1] == "dialogs-real-opus.json"
     assert base("previous", model="haiku", dialogs=True)[1] == "20261016T110000Z-dialogs-real.json"
+
+
+def test_default_real_model_is_pinned_and_matches_committed_baselines() -> None:
+    assert cli.DEFAULT_REAL_MODEL == "claude-haiku-4-5-20251001"
+    assert cli._parser().parse_args(["run", "--mode", "real"]).model == cli.DEFAULT_REAL_MODEL
+    assert cli._parser().parse_args(["dialogs", "--mode", "real"]).model == cli.DEFAULT_REAL_MODEL
+    assert cli._parser().parse_args(["run", "--mode", "real", "--model", "sonnet"]).model == "sonnet"
+    assert cli._parser().parse_args(["dialogs", "--mode", "real", "--model", "sonnet"]).model == "sonnet"
+    assert cli._parser().parse_args(["run"]).mode == "fake"
+    assert cli._parser().parse_args(["dialogs"]).mode == "fake"
+    assert runner.baseline_path(mode="real", model=cli.DEFAULT_REAL_MODEL, dialogs=False).is_file()
+    assert runner.baseline_path(mode="real", model=cli.DEFAULT_REAL_MODEL, dialogs=True).is_file()
+    assert not runner.baseline_path(mode="real", model="haiku", dialogs=False).is_file()
+    assert not runner.baseline_path(mode="real", model="haiku", dialogs=True).is_file()
+
+
+def test_compare_flags_resolved_model_mismatch_and_suppresses_regression_labels() -> None:
+    def row(outcome: str, models: dict[str, list[str]], *, cost: float = 0.05) -> dict[str, Any]:
+        return {
+            "id": "room_interface", "outcome": outcome, "success": outcome == "pass",
+            "cost_usd": cost, "attempts": 1, "first_pass_steps": 1, "accepted_steps": 1, "models": models,
+        }
+
+    base = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "c9ac42d5c"},
+        "tasks": [
+            row("pass", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+            row("pass", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+        ],
+    }
+    moved = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "68f2e550a"},
+        "tasks": [
+            row("fail", {"planner": ["claude-haiku-5-5"], "worker": ["claude-haiku-5-5"]}, cost=0.20),
+            row("fail", {"planner": ["claude-haiku-5-5"], "worker": ["claude-haiku-5-5"]}, cost=0.20),
+        ],
+    }
+    diff_table = compare.markdown(moved, base)
+    assert "model differs: claude-haiku-4-5-20251001 → claude-haiku-5-5" in diff_table.splitlines()[0]
+    assert "- 用例回退" not in diff_table
+    assert "- 回退" not in diff_table
+    assert "- 代价回退" not in diff_table
+
+    same_model_fail = {
+        **moved,
+        "tasks": [
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+        ],
+    }
+    same_table = compare.markdown(same_model_fail, base)
+    assert "model differs:" not in same_table.splitlines()[0]
+    assert "- 用例回退: room_interface" in same_table
+
+    role_only = {
+        **moved,
+        "tasks": [
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-5-5"]}),
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-5-5"]}),
+        ],
+    }
+    assert "model differs: worker: claude-haiku-4-5-20251001 → claude-haiku-5-5" in compare.markdown(
+        role_only, base
+    ).splitlines()[0]
+
+
+def test_compare_detects_per_case_model_swap_and_suppresses_only_differing_cases() -> None:
+    def row(task_id: str, outcome: str, worker_model: str, *, cost: float = 0.05) -> dict[str, Any]:
+        return {
+            "id": task_id, "outcome": outcome, "success": outcome == "pass",
+            "cost_usd": cost, "attempts": 1, "first_pass_steps": 1, "accepted_steps": 1,
+            "models": {"planner": ["claude-haiku-4-5-20251001"], "worker": [worker_model]},
+        }
+
+    m1, m2 = "claude-haiku-4-5-20251001", "claude-haiku-5-5"
+    # Cases A and B swap worker models, so pooling across shared cases yields identical sets {m1, m2}.
+    base = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "c9ac42d5c"},
+        "tasks": [
+            row("case_a", "pass", m1), row("case_a", "pass", m1),
+            row("case_b", "pass", m2), row("case_b", "pass", m2),
+            row("case_c", "pass", m1), row("case_c", "pass", m1),
+        ],
+    }
+    swapped = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "68f2e550a"},
+        "tasks": [
+            row("case_a", "fail", m2), row("case_a", "fail", m2),
+            row("case_b", "pass", m1), row("case_b", "pass", m1),
+            row("case_c", "fail", m1, cost=0.20), row("case_c", "fail", m1, cost=0.20),
+        ],
+    }
+    table = compare.markdown(swapped, base)
+    assert "model differs:" in table.splitlines()[0]
+    # Only case_c kept identical models; case_a's regression label is suppressed while case_c stays flagged,
+    # and suite-level regression markers are suppressed whenever any shared case differs.
+    assert "- 用例回退: case_c" in table
+    assert "case_a" not in next(line for line in table.splitlines() if line.startswith("- 用例回退:"))
+    assert "- 回退" not in table
+    assert "- 代价回退" not in table
+
+    # Pure swap without any unchanged-model regression suppresses all regression labels.
+    pure_base = {**base, "tasks": [r for r in base["tasks"] if r["id"] != "case_c"]}
+    pure_swapped = {**swapped, "tasks": [r for r in swapped["tasks"] if r["id"] != "case_c"]}
+    pure_table = compare.markdown(pure_swapped, pure_base)
+    assert "model differs:" in pure_table.splitlines()[0]
+    assert "- 用例回退" not in pure_table
+    assert "- 回退" not in pure_table
+    assert "- 代价回退" not in pure_table
 
 
 # --- The spending cap -----------------------------------------------------------------------------------
@@ -2409,6 +2520,7 @@ _FLOW = {"skill_proposal_useful": (2, 0, 0, 0), "skill_proposal_not_needed": (1,
          "vault_closeout_keeps": (1, 0, 0, 0), "vault_closeout_nothing": (1, 0, 0, 0),
          "memory_closeout_keeps": (1, 0, 0, 0), "memory_closeout_nothing": (1, 0, 0, 0),
          "room_interface": (3, 0, 0, 0), "room_consult": (2, 0, 0, 0), "room_quiet": (1, 0, 0, 0),
+         "explorer_survey": (1, 0, 0, 0), "explorer_bounds": (1, 0, 0, 0), "explorer_off": (1, 0, 0, 0),
          # The retry notes' tasks: one retry and a passing review; two retries, the first review failing.
          "planner_plan_file": (2, 0, 0, 0), "reviewer_retry_note": (1, 1, 1, 0),
          "reviewer_unrelated_note": (1, 2, 2, 0), "reviewer_elsewhere": (1, 0, 1, 0),
@@ -2447,6 +2559,7 @@ _SHAPE = {"skill_proposal_useful": (0, 0, 1), "skill_proposal_not_needed": (0, 0
           "vault_closeout_keeps": (0, 0, 1), "vault_closeout_nothing": (0, 0, 1),
           "memory_closeout_keeps": (0, 0, 1), "memory_closeout_nothing": (0, 0, 1),
           "room_interface": (1, 0, 2), "room_consult": (0, 0, 1), "room_quiet": (0, 0, 1),
+          "explorer_survey": (0, 0, 1), "explorer_bounds": (0, 0, 1), "explorer_off": (0, 0, 1),
           "planner_plan_file": (0, 0, 1), "reviewer_retry_note": (0, 0, 1),
           "reviewer_unrelated_note": (0, 0, 1), "reviewer_elsewhere": (0, 0, 1),
           "reviewer_elsewhere_wrong": (0, 0, 1),

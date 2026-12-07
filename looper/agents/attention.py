@@ -57,7 +57,7 @@ from .ops import OpError
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "attention.enabled"
-KINDS = ("gates", "confirmations", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs")
+KINDS = ("gates", "confirmations", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs", "host_holds")
 SHOWN = 20
 READ_MAX = attention_acks.READ_MAX  # items read before the acknowledged ones are split off
 DELIVERY_WINDOW = timedelta(hours=72)
@@ -251,6 +251,12 @@ _DELIVERY_HREF = {"subscription": "#schedules/{ref}", "intent": "#intents", "tas
 
 
 def _delivery_item(row: Mapping[str, Any]) -> dict[str, Any]:
+    if row["source"] == "answer_send":
+        state = "发送结果未知" if row["reason"] == "uncertain" else "发送失败"
+        return _item(f"delivery:answer_send:{row['key']}",
+                     f"{row['channel']} · {row['ref']} · {state} · {row['title']}", since=row["at"],
+                     source="answer_send", channel=_channel_type(row["channel"]), chat=row["ref"],
+                     state=row["reason"], reason=row["reason"])
     if row["source"] == "intent_rule":
         task = row["ref"] if row["ref"] and row["ref"].startswith("task-") else None
         return _item(f"delivery:intent_rule:{row['key']}", row["title"], since=row["at"],
@@ -311,6 +317,25 @@ async def _source_stream_items(limit: int = SHOWN) -> tuple[list[dict[str, Any]]
     from .message_stream_alerts import attention_items
 
     return await attention_items(limit, since=datetime.now(timezone.utc) - DELIVERY_WINDOW)
+
+
+async def settle_catchup_checks(checks: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The self-check rows with each catch-up row the operator acknowledged in Needs you shown as ``ok``: it
+    stops failing under the same rule that lists the item again (its text changed, or a day passed)."""
+    failing = [check for check in checks if check.get("status") == "fail"
+               and str(check.get("id", "")).startswith("lark_catchup:")]
+    if not failing:
+        return checks
+    try:
+        acks = {row["item_key"]: row for row in await db_acks.active(kinds=["deliveries"])}
+    except Exception:
+        logger.exception("self-check: could not read the acknowledgements; catch-up rows stay failing")
+        return checks
+    now = datetime.now(timezone.utc)
+    settled = {check["id"] for check in failing if check["id"] in acks and not attention_acks.reappears(
+        "deliveries", acks[check["id"]], {"facts": {"source": "catchup"}, "title": check["detail"]}, now)}
+    return [{**check, "status": "ok", "detail": f"{check['detail']}; acknowledged"} if check.get("id") in settled
+            else check for check in checks]
 
 
 async def _catchup_items() -> list[dict[str, Any]]:
@@ -471,15 +496,38 @@ async def _earliest_failure_holds(_: Any) -> dict[str, Any] | None:
     return _oldest(read[0]) if isinstance(read, tuple) else None
 
 
+async def _host_holds(_: Any) -> Read:
+    from . import host_admission
+
+    if not host_admission.enabled():
+        return NotRead.OFF
+    items = []
+    for entry in host_admission.attention_items():
+        task_id = entry.get("task_id")
+        items.append(_item(
+            f"host_hold:{entry['owner']}", "重活等待宿主机恢复",
+            context=task_id or entry["owner"], since=entry["since"],
+            href=f"#tasks/{task_id}" if task_id else None,
+            ref=entry["owner"], reason=entry["reason"],
+            step_id=entry.get("step_id")))
+    return items[:SHOWN], len(items)
+
+
+async def _earliest_host_holds(_: Any) -> dict[str, Any] | None:
+    read = await _host_holds(None)
+    return _oldest(read[0]) if isinstance(read, tuple) else None
+
+
 _READERS = {"gates": _gates, "confirmations": _confirmations, "schedules": _schedules, "logins": _logins,
             "intents": _intents, "ledger": _ledger, "deliveries": _deliveries, "cost": _cost,
             "failure_holds": _failure_holds, "reminders": _reminders, "vault_commits": _vault_commits,
-            "task_manager_refs": _task_manager_refs}
+            "task_manager_refs": _task_manager_refs, "host_holds": _host_holds}
 _EARLIEST = {"gates": _earliest_gates, "confirmations": _earliest_confirmations, "schedules": _earliest_schedules,
              "logins": _earliest_logins, "intents": _earliest_intents, "ledger": _earliest_ledger,
              "deliveries": _earliest_deliveries, "cost": _earliest_cost,
              "failure_holds": _earliest_failure_holds, "reminders": _earliest_reminders,
-             "vault_commits": _earliest_vault_commits, "task_manager_refs": _earliest_task_manager_refs}
+             "vault_commits": _earliest_vault_commits, "task_manager_refs": _earliest_task_manager_refs,
+             "host_holds": _earliest_host_holds}
 
 
 async def _active_acks(kinds: Sequence[str] | None = None) -> list[dict[str, Any]]:
@@ -573,7 +621,7 @@ _TITLES = {"gates": "等你回复的关卡", "confirmations": "等你确认的�
            "logins": "登录失效", "intents": "待处理的意图", "ledger": "账本里等你的事",
            "deliveries": "可能没送到的消息", "cost": "花费等你决定",
            "failure_holds": "运行失败等你处理", "reminders": "未确认送达的提醒", "vault_commits": "知识库提交受阻",
-           "task_manager_refs": "任务管家改了别的分支或标签"}
+           "task_manager_refs": "任务管家改了别的分支或标签", "host_holds": "重活在等宿主机恢复"}
 # A task Manager turn refused for the repository's git directory, by ``RepositoryRefused`` reason.
 _REF_REFUSALS = {"ref_symlink": "任务管家这一轮被拒绝：仓库的 git 目录里有符号链接",
                  "ref_hardlink": "任务管家这一轮被拒绝：仓库的 git 目录里有硬链接文件",
@@ -585,7 +633,8 @@ _ALERTS = {"failures": "连续失败告警", "stale": "太久没成功", "deadli
            "unanswered": "没人回，已自动暂停"}
 _LEDGER_KINDS = {"pending": "待办", "decision": "待确认的决定", "work_item": "在做的事"}
 _DELIVERY_SOURCES = {"subscription": "订阅推送", "intent": "意图消息", "task_end": "任务结束通知", "catchup": "飞书消息补收失败",
-                     "intent_rule": "规则执行通知", "message_stream": "消息流采集/对账需处理"}
+                     "intent_rule": "规则执行通知", "message_stream": "消息流采集/对账需处理",
+                     "answer_send": "回复投递"}
 _HINTS = {"gates": "发 /gates 看编号，再用 /gate N <回答> 回答。",
           "confirmations": "在提问的那个聊天里回复「确认」，或回复别的放弃。",
           "cost": "回复「继续 {ref} <新上限美元>」提高上限并继续，或「停 {ref}」。",
@@ -657,6 +706,10 @@ def _line(kind: str, item: Mapping[str, Any], now: datetime) -> str:
         return f"- 【{context}】{facts['count']} 个分支或标签被改：" + "、".join(_plain(name) for name in facts["refs"][:5])
     if kind == "vault_commits":
         return f"- {context}：{_plain(facts['reason'])}；保留分支 {_plain(facts['branch'])}，工作区 {_plain(facts['worktree'])}"
+    if kind == "host_holds":
+        return (f"- 【{context}】{title}（原因 {_plain(facts['reason'])}"
+                + (f"，已等 {waited}" if waited else "")
+                + "）；可用 host_admission.release 立即放行")
     if kind == "deliveries" and facts["source"] == "catchup":
         return f"- {_DELIVERY_SOURCES['catchup']}：{title}。{_plain(facts['fix'])}"
     if kind == "deliveries" and facts["source"] == "message_stream":

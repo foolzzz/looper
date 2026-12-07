@@ -14,6 +14,7 @@ import pytest
 from looper.agents.llmrec import ROUTE_FORMAT
 from looper.agents.llmrec import control
 from looper.db import system_settings
+from tests.time_scale_support import time_scale
 
 
 @pytest.fixture
@@ -87,12 +88,15 @@ def test_loop_tick_attempts_refuses_invalid_values(raw):
 
 
 def test_slow_code_reads_leave_loop_ticking_during_startup_and_health(tmp_path, monkeypatch, healthy_proxy):
+    # A blocked loop shows a gap as long as one read (.5 s); .25 s is that bound at half. Scaling the read and the
+    # allowed gap together keeps the ratio, so a slower runner's scheduling jitter is not mistaken for a stall.
+    scale = time_scale()
     read_bytes = Path.read_bytes
     read_threads = set()
 
     def slow_read(path):
         read_threads.add(threading.get_ident())
-        time.sleep(.5)
+        time.sleep(.5 * scale)
         return read_bytes(path)
 
     monkeypatch.setattr(Path, 'read_bytes', slow_read)
@@ -124,11 +128,11 @@ def test_slow_code_reads_leave_loop_ticking_during_startup_and_health(tmp_path, 
     for attempt in range(1, attempts + 1):
         # Each attempt must read the code again, or the retry would measure nothing.
         monkeypatch.setattr(control, '_code_hash', None, raising=False)
-        gap = asyncio.run(asyncio.wait_for(run(), 30))
-        if gap < .25:
+        gap = asyncio.run(asyncio.wait_for(run(), 30 * scale))
+        if gap < .25 * scale:
             break
-        print(f'loop tick gap {gap:.3f}s >= 0.25s on attempt {attempt}/{attempts}')
-    assert gap < .25
+        print(f'loop tick gap {gap:.3f}s >= {.25 * scale:.3f}s on attempt {attempt}/{attempts}')
+    assert gap < .25 * scale
     assert read_threads and threading.get_ident() not in read_threads
 
 

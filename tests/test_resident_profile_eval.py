@@ -296,8 +296,10 @@ def test_rescore_prints_summary_without_writing(tmp_path, capsys, state, reply, 
 @pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 def test_profile_fake_mode_reads_synthetic_source_and_actual_stable_input(tmp_path, monkeypatch, case):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    # The grader reads the channel line, which is the shape when turn context is stored off.
+    # A missing row is the shipped default (on); that input is pinned below.
     result, path = dialogs.run(mode="fake", dialogs=(case,), admin_url=str(DSN), out_dir=tmp_path,
-                               model="sonnet", stable_context=True)
+                               model="sonnet", stable_context=True, turn_context=False)
     assert result["aborted"] is None
     row, = result["dialogs"]
     assert row["outcome"] == "pass", row
@@ -314,9 +316,26 @@ def test_invented_answer_fails_the_fake_dialog(tmp_path, monkeypatch):
     case = replace(case, says=(replace(case.says[0], fake=(("__capture_context__", {}),
                                     ("__reply__", {"text": "You are Alex."}))),))
     result, _ = dialogs.run(mode="fake", dialogs=(case,), admin_url=str(DSN), out_dir=tmp_path,
-                            model="sonnet", stable_context=True)
+                            model="sonnet", stable_context=True, turn_context=False)
     assert result["aborted"] is None
     assert result["dialogs"][0]["outcome"] == "fail"
+    assert result["dialogs"][0]["problems"] != ["the fresh turn did not receive a whole stable block"]
+
+
+@pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+def test_shipped_turn_context_still_delivers_a_whole_stable_block(tmp_path, monkeypatch):
+    """No turn-context row: the shipped default injects turn context after a whole stable block."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    case = next(item for item in profile.cases() if item.id == "resident_profile_present-on_identity")
+    result, _ = dialogs.run(mode="fake", dialogs=(case,), admin_url=str(DSN), out_dir=tmp_path,
+                            model="sonnet", stable_context=True)
+    assert result["aborted"] is None
+    row, = result["dialogs"]
+    turn, = row["turns"]
+    assert turn["state_block"].startswith("Looper state (rev ")
+    assert "Mira Vale" in turn["state_block"]
+    assert turn["turn_context"].startswith("[Turn context]\n")
+    assert turn["state_block"] not in turn["turn_context"]
 
 
 @pytest.mark.parametrize("opus_outcome", ["fail", "pass", "error"])

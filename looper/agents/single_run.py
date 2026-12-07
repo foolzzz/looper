@@ -19,7 +19,8 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from . import failures, proc_tree
+from . import dsh_key_handoff, failures, proc_tree
+from .secret_text import scrub_text, scrub_value
 
 if TYPE_CHECKING:
     from .agent_settings import Launch
@@ -48,6 +49,39 @@ def unsuccessful(result: Mapping[str, Any], *, errors: bool = True) -> str | Non
     return None
 
 
+def _project_no_tools_event(launch: Launch, event: Mapping[str, Any]) -> dict[str, Any]:
+    """Scrub a tool-less DSH event before it is recorded or returned. Other events are copied unchanged."""
+    projected = dict(event)
+    if not launch.no_tools or launch.profile.runtime.type != "dsh":
+        return projected
+    key = launch.profile.provider.api_key
+    if not isinstance(key, str) or not key:
+        return projected
+    cleaned = scrub_value(projected, (key,))
+    return cleaned if isinstance(cleaned, dict) else projected
+
+
+def _scrub_no_tools_record(launch: Launch, error: str | None,
+                           result: dict[str, Any] | None) -> tuple[str | None, dict[str, Any] | None]:
+    """Scrub a tool-less DSH record before it is stored. Other launches are returned unchanged."""
+    if not launch.no_tools or launch.profile.runtime.type != "dsh":
+        return error, result
+    key = launch.profile.provider.api_key
+    if not isinstance(key, str) or not key:
+        return error, result
+    secrets = (key,)
+    if error:
+        error = scrub_text(error, secrets)
+    if result is not None:
+        cleaned = dict(result)
+        if "errors" in cleaned:
+            cleaned["errors"] = scrub_value(cleaned["errors"], secrets)
+        if "stop_reason" in cleaned:
+            cleaned["stop_reason"] = scrub_value(cleaned["stop_reason"], secrets)
+        result = cleaned
+    return error, result
+
+
 class Finished(NamedTuple):
     result: dict[str, Any] | None  # the run's last result event; None when it gave none
     started: bool  # whether it began a session (Claude Code names it in its init event)
@@ -65,14 +99,22 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
     ``label`` in the log; ``quiet`` keeps what the process wrote out of the record (the module's notes). Raises
     ``StartFailed`` when the process does not start."""
     runtime = launch.runtime
+    # Preparation raises the same OSError as a process that does not start, so it stays
+    # inside this handler. A handoff already returned is still discarded below.
+    env: dict[str, str] | None = None
     try:
-        process = await proc_tree.spawn(*command, cwd=cwd, env=launch.environment(),
+        env = launch.environment()
+        process = await proc_tree.spawn(*command, cwd=cwd, env=env,
                                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                                         stderr=asyncio.subprocess.PIPE)
     except OSError as exc:
         await recorder.finish(output_text=None, result_event=None, error=f"cannot start {what}: {exc}",
                               failure=failures.start_failure(exc))
         raise StartFailed(str(exc)) from None
+    finally:
+        # Take already consumed the token on the way into a live child. A launch that
+        # raised before that still holds the key; drop it now. A later timer is a no-op.
+        dsh_key_handoff.discard(env)
     recorder.track_pid(lambda: process.pid)
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     result: dict[str, Any] | None = None
@@ -106,6 +148,7 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
                 blocked = refused.reason
             if blocked is not None and event.get("type") == "result":
                 event = {key: event[key] for key in BLOCKED_RESULT_FIELDS if key in event}
+            event = _project_no_tools_event(launch, event)
             if event.get("type") == "result":
                 # Read before the record is awaited, which a stop may cut short.
                 known.update(await asyncio.to_thread(proc_tree.tree_of, process))
@@ -160,5 +203,6 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
                 output = output if result is not None and unsuccessful(result) is None else None
             elif error and stderr_tail:
                 error += "\n" + stderr_tail
+            error, result = _scrub_no_tools_record(launch, error, result)
             await recorder.finish(output_text=output, result_event=result, error=error, failure=failure)
     return Finished(result, started, False, blocked)

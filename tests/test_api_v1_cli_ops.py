@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from looper.agents import api_v1, operator_auth, self_check
+from looper.agents.ops import client_policy
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients
 from tests.test_operator_auth import TOKEN, link_session
 

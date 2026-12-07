@@ -26,6 +26,7 @@ from uuid import uuid4
 from .. import chat_settings
 from . import lark_cli
 from .lark_content import ResourceRef
+from .startup_gate import OutboundStartupGate
 
 logger = logging.getLogger(__name__)
 _CONSUMER_STDERR_LINES = 5
@@ -474,8 +475,12 @@ class CliTransport:
 
     async def _message(self, argv: list[str], *, return_id: bool, resolve_thread: bool = False) -> str | None:
         """Remember successful thread sends without turning a bookkeeping error into a send retry."""
+        from .base import note_transport_accepted
+
         if return_id or self.on_thread_activity is not None:
             answer = await lark_cli.run_json(argv, keep_result=True)
+            # The platform has the message. Thread bookkeeping below is another await a stop can land on.
+            note_transport_accepted()
             data = answer.get("data", answer)
             if self.on_thread_activity is not None:
                 try:
@@ -495,6 +500,7 @@ class CliTransport:
                 capture_sent(data)
             return lark_cli.sent_message_id(answer) if return_id else None
         await lark_cli.run(argv, keep_result=True)
+        note_transport_accepted()
         return None
 
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
@@ -691,6 +697,8 @@ class _MessageScope:
     chat: str | None = None
     durable: bool = True
     part: int = 0
+    answer_preview: str | None = None
+    answer_outbox: bool | None = None
 
 
 class OutboundDeliveryError(lark_cli.LarkCliError):
@@ -701,6 +709,7 @@ class OutboundDeliveryError(lark_cli.LarkCliError):
 
         super().__init__(receipt.error or "outbound delivery is still pending",
                          code=230011 if receipt.parent_gone else None)
+        self.receipt = receipt
         self._rejected = receipt.result is PostOutcome.REJECTED
 
     @property
@@ -714,6 +723,7 @@ class GatedLarkTransport:
     def __init__(self, inner: LarkTransport, gateway: Any, *, enabled: Callable[[], bool],
                  outbox: Any = None) -> None:
         self.inner = inner
+        self.startup_gate: OutboundStartupGate | None = None
         self.gateway = gateway
         self.outbox = outbox
         self._enabled = enabled
@@ -722,6 +732,10 @@ class GatedLarkTransport:
     @property
     def kind(self) -> LarkTransportKind | None:
         return getattr(self.inner, "kind", None)
+
+    async def _wait_for_startup(self, operation: str) -> None:
+        if self.startup_gate is not None:
+            await self.startup_gate.wait(f"{self.gateway.channel_id}.{operation}")
 
     def __getattr__(self, name: str) -> Any:
         if name in LARK_WRITE_METHODS or name not in _LARK_READ_ATTRIBUTES:
@@ -737,7 +751,20 @@ class GatedLarkTransport:
         finally:
             self._scope.reset(token)
 
+    @contextmanager
+    def answer_body(self, preview: str | None, *, outbox: bool | None = None):
+        scope = self._scope.get()
+        if scope is None:
+            yield
+            return
+        scope.answer_preview, scope.answer_outbox = preview, outbox
+        try:
+            yield
+        finally:
+            scope.answer_preview = scope.answer_outbox = None
+
     async def _message(self, kind: str, body: dict[str, Any], reply_to: str | None = None) -> str | None:
+        from .base import current_transport_receipt
         from .outbound import derived_key
 
         if body.get("idempotency_key") is not None:
@@ -751,9 +778,11 @@ class GatedLarkTransport:
                 return await self.inner.reply(reply_to, **body)
             return await self.inner.send(**body)
 
-        if not self._enabled():
-            return await direct()
+        await self._wait_for_startup(kind)
         scope = self._scope.get()
+        enabled = scope.answer_outbox if scope is not None and scope.answer_outbox is not None else self._enabled()
+        if not enabled:
+            return await direct()
         if scope is not None and not scope.durable:
             body["idempotency_key"] = body.get("idempotency_key") or derived_key(
                 self.gateway.channel_id, f"status:{scope.message_id}", scope.part)
@@ -766,10 +795,21 @@ class GatedLarkTransport:
         scope.part += 1
         chat = scope.chat or body.get("chat_id") or body.get("user_id") or reply_to
         payload = {k: v for k, v in body.items() if k not in {"idempotency_key", "return_id"} and v is not None}
-        receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source)
+        wait_for_terminal = scope.answer_preview is not None
+        if wait_for_terminal:
+            payload["answer_preview"] = scope.answer_preview
+        with self.outbox.track_transport_receipt(key, current_transport_receipt()):
+            receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source,
+                                             **({"wait_for_terminal": True} if wait_for_terminal else {}))
         if not receipt.success:
             raise OutboundDeliveryError(receipt)
         return receipt.external_ids[0] if body.get("return_id") and receipt.external_ids else None
+
+    def skip_message_part(self) -> None:
+        """Keep the next outbox key in position when the journal already recorded a send."""
+        scope = self._scope.get()
+        if scope is not None and self._enabled() and self.outbox is not None:
+            scope.part += 1
 
     async def send(self, **kwargs: Any) -> str | None:
         return await self._message("send", kwargs)
@@ -778,6 +818,7 @@ class GatedLarkTransport:
         return await self._message("reply", kwargs, message_id)
 
     async def edit(self, message_id: str, **kwargs: Any) -> None:
+        await self._wait_for_startup("edit")
         if not self._enabled():
             return await self.inner.edit(message_id, **kwargs)
         await self.gateway.edit(message_id, lambda: self.inner.edit(message_id, **kwargs))
@@ -787,23 +828,27 @@ class GatedLarkTransport:
         await self.inner.aclose()
 
     async def send_card(self, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        await self._wait_for_startup("send_card")
         if not self._enabled():
             return await self.inner.send_card(card, **kwargs)
         return await self.gateway.write("send", lambda: self.inner.send_card(card, **kwargs),
                                         keyed=kwargs.get("idempotency_key") is not None)
 
     async def reply_card(self, message_id: str, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        await self._wait_for_startup("reply_card")
         if not self._enabled():
             return await self.inner.reply_card(message_id, card, **kwargs)
         return await self.gateway.write("reply", lambda: self.inner.reply_card(message_id, card, **kwargs),
                                         keyed=kwargs.get("idempotency_key") is not None)
 
     async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        await self._wait_for_startup("update_card")
         if not self._enabled():
             return await self.inner.update_card(message_id, card)
         await self.gateway.edit(message_id, lambda: self.inner.update_card(message_id, card))
 
     async def react(self, message_id: str) -> None:
+        await self._wait_for_startup("react")
         if not self._enabled():
             return await self.inner.react(message_id)
         await self.gateway.write("react", lambda: self.inner.react(message_id))

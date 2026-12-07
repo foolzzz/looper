@@ -427,7 +427,7 @@ async def _classify(action: Action, asker: Asker, origin: Origin, context: Seque
     run.model = getattr(settings.profile, "model", None) or None
     child = ChildRun(SpawnKind.OUTBOUND, _system_prompt(settings, config), review_turn(action, asker, context),
                      timeout_s=min(REVIEW_TIMEOUT_SEC, config.timeout_seconds or REVIEW_TIMEOUT_SEC), max_turns=1,
-                     role=AgentType.OUTBOUND_CHECK)
+                     role=AgentType.OUTBOUND_CHECK, use_id="outbound_check")
     done = await call(ChildCall(child, SpawnParent(origin.task_id, origin.step_id, origin.parent_record_id),
                                 settings, REVIEW_BUDGET_USD, runtime_root, claude_bin), parse=parse_verdict)
     run.latency_ms = done.latency_ms

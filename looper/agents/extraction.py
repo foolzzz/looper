@@ -670,7 +670,7 @@ async def store_intents(conn: asyncpg.Connection, parsed: Parsed, *, source_id: 
         target = None
         if item["same_as"] is not None and not dropped and not (classification_on and item["type"] == leads_model.RULE_INTENT_TYPE):
             target = await conn.fetchval(
-                "SELECT id FROM intents WHERE id = $1 AND source_id = $2 AND ((state IN ('pending', 'tasked') "
+                "SELECT id FROM intents WHERE id = $1 AND source_id = $2 AND via <> 'lead' AND ((state IN ('pending', 'tasked') "
                 "AND created_at >= $3) OR (state = 'rejected' AND created_at >= $4))",
                 item["same_as"], source_id, now - SAME_MATTER_WITHIN, now - REJECTED_WITHIN)
         intent_id = await conn.fetchval(
@@ -787,7 +787,7 @@ async def recent_intents(conn: Any, source_id: str, *, now: datetime) -> list[di
         f"""
         SELECT i.id, i.type_key, i.state, i.title, i.created_at, COALESCE(NULLIF(c.name, ''), i.chat_id) AS chat_name
         FROM intents i LEFT JOIN source_chats c ON c.source_id = i.source_id AND c.chat_id = i.chat_id
-        WHERE i.source_id = $1 AND ((i.state IN ('pending', 'tasked') AND i.created_at >= $2)
+        WHERE i.source_id = $1 AND i.via <> 'lead' AND ((i.state IN ('pending', 'tasked') AND i.created_at >= $2)
                                     OR (i.state = 'rejected' AND i.created_at >= $3))
         ORDER BY i.created_at DESC, i.id DESC LIMIT {RECENT_INTENTS_MAX}
         """, source_id, now - SAME_MATTER_WITHIN, now - REJECTED_WITHIN)
@@ -1195,6 +1195,7 @@ async def execute(runs: Any, run_id: str, schedule: Mapping[str, Any], stream: M
     async def run(reminder: str, budget_usd: float, timeout_s: float) -> processor.ProcessorRun:
         nonlocal previous_record_id
         done = model_call.processor_result(await model_call.call(model_call.ProcessorCall(
+            use_id="processor.extraction",
             owner=schedule["id"], instructions=instructions(
                 kind, schedule["requirement"], types, group=bool(group and group.seqs), rules=rules_on)
             + (f"\n\n{reminder}" if reminder else ""), input_text=found.text, input_ref=reference,

@@ -7,6 +7,7 @@ import pytest
 
 from looper.agents import api_v1, catalog, catalog_sources, mcp, project_skills
 from looper.agents.bus import MessageBus
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import api_clients, library, projects
@@ -51,7 +52,7 @@ def test_full_catalog_detail_and_owned_inherited_readback(tmp_path, monkeypatch)
                                                              "content": "Check the project.\n"})
         item = await _skill()
         async with _api(tmp_path, pool) as call:
-            _, installed = await call("installs.create", {"item_id": item["item_id"], "scope": "global"}, client=True)
+            _, installed = await call("installs.create", {"item_id": item["item_id"], "scope": "global"})
             assert installed["result"]["install"]["project_id"] is None
             _, listed = await call("catalog_items.list", client=True)
             assert listed["result"]["installed_count"] == 2 and listed["result"]["total_bytes"] > 0
@@ -80,14 +81,14 @@ def test_install_role_boundaries_are_atomic(tmp_path, monkeypatch, scope, roles,
         if scope == "project":
             body["project_id"] = project["id"]
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("installs.create", body, client=True)
+            status, answer = await call("installs.create", body)
             assert status == expected, answer
             rows = await library.list_installs()
             assert len(rows) == (1 if expected == 200 else 0)
             if rows:
                 assert list(rows[0]["roles"]) == roles
                 status, answer = await call("installs.update", {"install_id": rows[0]["id"], "roles": roles,
-                                                                "enabled": False}, client=True)
+                                                                "enabled": False})
                 assert status == 200 and answer["result"]["install"]["enabled"] is False
     run_db(run, monkeypatch, timeout=30)
 
@@ -174,47 +175,48 @@ def test_editable_skill_modified_and_machine_item_immutable(tmp_path, monkeypatc
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_an_api_client_installing_or_enabling_an_mcp_server_is_asked_first(tmp_path, monkeypatch):
+def test_an_api_client_cannot_install_or_enable_an_mcp_server_but_the_operator_can(tmp_path, monkeypatch):
     async def run(pool):
         server = (await mcp.create({"name": "search", "transport": "stdio", "command": "python3"}))["item"]
         skill = await _skill()
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("installs.create", {"item_id": skill["item_id"], "scope": "global"}, client=True)
-            assert status == 200  # a skill installs at once
-            status, asked = await call("installs.create", {"item_id": server["item_id"], "scope": "global"},
-                                       client=True)
-            assert status == 202 and "search" in asked["impact"] and "python3" in asked["impact"]
-            assert (await catalog.item_detail(server["item_id"]))["item"]["installs"] == []
-            status, done = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
-            assert status == 200, done
-            install_id = done["result"]["install"]["install_id"]
-            assert (await call("installs.update", {"install_id": install_id, "enabled": False}, client=True))[0] == 200
-            status, again = await call("installs.update", {"install_id": install_id, "enabled": True}, client=True)
-            assert status == 202 and "python3" in again["impact"]
-            # the operator on the dashboard installs at once, as before
-            await catalog.uninstall(install_id)
+            for item in (skill, server):
+                status, answer = await call("installs.create", {"item_id": item["item_id"], "scope": "global"},
+                                            client=True)
+                assert status == 403 and answer["error"]["code"] == "forbidden", answer
+                assert answer["error"]["message"] == CLIENT_REFUSAL and "confirmation_id" not in answer
+                assert (await catalog.item_detail(item["item_id"]))["item"]["installs"] == []
+            assert await library.list_installs() == []
+            # the operator on the dashboard installs at once
             status, answer = await call("installs.create", {"item_id": server["item_id"], "scope": "global"})
             assert status == 200, answer
+            install_id = answer["result"]["install"]["install_id"]
+            assert (await call("installs.update", {"install_id": install_id, "enabled": False}))[0] == 200
+            status, answer = await call("installs.update", {"install_id": install_id, "enabled": True}, client=True)
+            assert status == 403 and answer["error"]["message"] == CLIENT_REFUSAL, answer
+            assert (await library.list_installs())[0]["enabled"] is False
+            assert (await call("installs.update", {"install_id": install_id, "enabled": True}))[0] == 200
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_an_api_clients_mcp_install_is_checked_before_it_is_asked_and_bound_to_what_was_shown(tmp_path, monkeypatch):
+def test_an_api_clients_mcp_install_is_refused_first_and_the_operators_is_checked(tmp_path, monkeypatch):
     async def run(pool):
         server = (await mcp.create({"name": "search", "transport": "stdio", "command": "python3"}))["item"]
         async with _api(tmp_path, pool) as call:
-            # what the install itself would refuse is refused before the client is asked
+            # a client gets the policy refusal even for what the install itself would refuse
+            for body in ({"item_id": server["item_id"], "scope": "global", "project_id": "p-x"},
+                         {"item_id": server["item_id"], "scope": "project", "project_id": "p-missing"},
+                         {"item_id": server["item_id"], "scope": "global"}):
+                status, answer = await call("installs.create", body, client=True)
+                assert status == 403 and answer["error"]["message"] == CLIENT_REFUSAL, answer
+                assert "confirmation_id" not in answer
+            # the operator's install is still checked
             status, answer = await call("installs.create", {"item_id": server["item_id"], "scope": "global",
-                                                            "project_id": "p-x"}, client=True)
+                                                            "project_id": "p-x"})
             assert status == 400 and "global install has no project_id" in answer["error"]["message"], answer
             status, answer = await call("installs.create", {"item_id": server["item_id"], "scope": "project",
-                                                            "project_id": "p-missing"}, client=True)
+                                                            "project_id": "p-missing"})
             assert status == 404, answer
-            status, asked = await call("installs.create", {"item_id": server["item_id"], "scope": "global"},
-                                       client=True)
-            assert status == 202, asked
-            await mcp.update(server["item_id"], {"command": "sh"})
-            status, done = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
-            assert status == 409 and "ask again" in done["error"]["message"], done
             assert (await catalog.item_detail(server["item_id"]))["item"]["installs"] == []
     run_db(run, monkeypatch, timeout=30)
 
@@ -226,15 +228,17 @@ def test_delete_confirmation_and_ordinary_uninstall_preserve_unrelated_state(tmp
         unrelated = await catalog.install({"item_id": other["item_id"], "scope": "global"})
         async with _api(tmp_path, pool) as call:
             status, answer = await call("installs.delete", {"install_id": install["install_id"]}, client=True)
+            assert status == 403 and answer["error"]["message"] == CLIENT_REFUSAL, answer
+            assert len(await library.list_installs()) == 2
+            status, answer = await call("catalog_items.delete", {"item_id": item["item_id"]}, client=True)
+            assert status == 403 and "confirmation_id" not in answer and await library.get_item(item["item_id"])
+            status, answer = await call("installs.delete", {"install_id": install["install_id"]})
             assert status == 200 and answer["result"]["item"]["installs"] == []
             assert await pool.fetchval("SELECT count(*) FROM manager_actions WHERE status='ok'") == 1
-            status, asked = await call("catalog_items.delete", {"item_id": item["item_id"]}, client=True)
-            assert status == 202 and asked["impact"] and await library.get_item(item["item_id"])
-            status, done = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
+            status, done = await call("catalog_items.delete", {"item_id": item["item_id"]})
             assert status == 200 and done["result"] == {"deleted": item["item_id"]}
             assert await library.get_item(item["item_id"]) is None
             assert (await catalog.item_detail(other["item_id"]))["item"] == unrelated["item"]
-            assert (await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True))[0] == 404
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -245,14 +249,14 @@ def test_actual_compact_catalog_outputs_match_declared_schemas(tmp_path, monkeyp
         async with _api(tmp_path, pool) as call:
             prefix = "/api/v1/ops/catalog/"
             for body in ({"item": item["item_id"]}, {"item": item["item_id"], "project": "Example"}):
-                status, answer = await call(prefix + "install", body, client=True)
+                status, answer = await call(prefix + "install", body)
                 assert status == 200
                 _validate_result(api_v1.find("POST", prefix + "install").result, answer["result"])
                 install_id = answer["result"]["install"]["install_id"]
                 for action, arguments in (("list", {"project": body["project"]} if "project" in body else {}),
                                           ("update", {"install_id": install_id, "enabled": False}),
                                           ("uninstall", {"install_id": install_id})):
-                    status, answer = await call(prefix + action, arguments, client=True)
+                    status, answer = await call(prefix + action, arguments)
                     assert status == 200 and answer["result"]
                     _validate_result(api_v1.find("POST", prefix + action).result, answer["result"])
     run_db(run, monkeypatch, timeout=30)
@@ -290,14 +294,15 @@ def test_confirm_revalidates_item_existence_and_ownership(tmp_path, monkeypatch,
         project = await projects.create_project(name="Example")
         unrelated = await catalog.install({"item_id": other["item_id"], "scope": "global"})
         async with _api(tmp_path, pool) as call:
-            status, asked = await call("catalog_items.delete", {"item_id": item["item_id"]}, client=True)
-            assert status == 202
+            status, answer = await call("catalog_items.delete", {"item_id": item["item_id"]}, client=True)
+            assert status == 403 and "confirmation_id" not in answer and answer["error"]["message"] == CLIENT_REFUSAL
+            assert await library.get_item(item["item_id"])
             if transition == "removed":
                 await catalog.delete_item(item["item_id"])
             else:
                 await pool.execute("UPDATE library_items SET origin='project', owner_project_id=$1 WHERE id=$2",
                                    project["id"], item["item_id"])
-            status, answer = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
+            status, answer = await call("catalog_items.delete", {"item_id": item["item_id"]})
             assert status == expected and answer["error"]["code"] == ("not_found" if expected == 404 else "invalid")
             assert (await catalog.item_detail(other["item_id"]))["item"] == unrelated["item"]
             if transition == "owned":

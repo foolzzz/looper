@@ -90,7 +90,7 @@ def test_explorer_child_records_identity_parent_step_and_local_reads(tmp_path, m
     async def check(pool):
         directory, parent, settings = await _parent(pool, tmp_path)
         child = spawn.ChildRun(spawn.SpawnKind.EXPLORER, SystemPrompt("EXPLORER CONTRACT"),
-                               "Find source evidence", timeout_s=15, max_turns=40, role=AgentType.EXPLORER)
+                               "Find source evidence", timeout_s=15, max_turns=40, role=AgentType.EXPLORER, use_id="explorer")
         callbacks = []
         identity = {}
 
@@ -136,7 +136,7 @@ def test_timed_out_explorer_reaps_real_process_and_preserves_parent_directory(tm
     async def check(pool):
         directory, parent, settings = await _parent(pool, tmp_path)
         child = spawn.ChildRun(spawn.SpawnKind.EXPLORER, SystemPrompt("Read only"),
-                               "Read source", timeout_s=1, role=AgentType.EXPLORER)
+                               "Read source", timeout_s=1, role=AgentType.EXPLORER, use_id="explorer")
         identity = {}
 
         async def started(value):
@@ -264,7 +264,7 @@ def test_missing_child_record_prevents_process_launch(tmp_path, monkeypatch):
     async def check(pool):
         directory, parent, settings = await _parent(pool, tmp_path)
         child = spawn.ChildRun(spawn.SpawnKind.EXPLORER, SystemPrompt('Read only'),
-                               'Read source', timeout_s=1, role=AgentType.EXPLORER)
+                               'Read source', timeout_s=1, role=AgentType.EXPLORER, use_id="explorer")
         result = await spawn.run_child(child, parent=parent, settings=settings, cap_usd=.5,
             runtime_root=tmp_path / 'runtime', cwd=directory, claude_bin='never-start')
         assert result.failure is spawn.ChildFailure.UNAVAILABLE and result.record_id is None

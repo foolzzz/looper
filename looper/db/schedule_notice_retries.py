@@ -151,13 +151,16 @@ async def _lock_episode(conn: asyncpg.Connection, schedule_id: str, kind: str) -
 
 
 async def fill(db: Db, *, schedule_id: str, kind: str, episode: int, role: str, run_id: str | None, text: str,
-               channel: str | None, chat: str | None, now: datetime, refusal: str | None) -> str | None:
+               channel: str | None, chat: str | None, now: datetime, refusal: str | None,
+               suppressed: bool = False) -> str | None:
     """Write the notice onto the row its flip created, and answer the row's state.
 
     A row still ``pending`` becomes due now. With ``refusal`` the notice does not go to a chat: the row settles as
     ``dashboard``, also when a later flip superseded it before this write, since the chat was never to get it. A row
     a later flip superseded otherwise keeps that state and is not sent. A recovery stores the plain
-    text; its supplement is chosen when it is claimed. None when the row is gone with its schedule.
+    text; its supplement is chosen when it is claimed. ``suppressed`` marks a notice a product rule kept off the
+    chat (the repeat limit or an open failures alert), so the row's recovery is kept on the dashboard too. None when
+    the row is gone with its schedule.
     """
     async with _transaction(db) as conn:
         await _lock_episode(conn, schedule_id, kind)
@@ -173,9 +176,9 @@ async def fill(db: Db, *, schedule_id: str, kind: str, episode: int, role: str, 
             due_at = now
         await conn.execute(
             "UPDATE schedule_notice_retries SET state = $2, next_attempt_at = $3, error = $4, run_id = $5, "
-            "text = $6, channel = $7, chat = $8, updated_at = $9, "
+            "text = $6, channel = $7, chat = $8, updated_at = $9, suppressed = $10, "
             "created_at = CASE WHEN role = 'recovery' THEN $9 ELSE created_at END WHERE id = $1",
-            row["id"], state, due_at, error, run_id, text, channel, chat, now)
+            row["id"], state, due_at, error, run_id, text, channel, chat, now, suppressed)
         return state
 
 

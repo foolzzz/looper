@@ -50,7 +50,8 @@ import logging
 import math
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import MISSING, dataclass, field, fields, replace
 from types import MappingProxyType
 from typing import Any
@@ -927,6 +928,26 @@ async def check_plugin_room(profile_id: str | None, room_on: bool, *, pool: Any 
         raise _plugin_refusal(exc) from None
 
 
+@asynccontextmanager
+async def selection_lock() -> AsyncIterator[Any]:
+    """Hold the registry lock that profile edits and configuration imports take, until the block ends.
+
+    A write that selects a profile for the task Manager decides on the profile's runtime and then stores the choice;
+    an edit decides on the roles that select the profile and then moves its runtime. Run in one block under this lock,
+    either the edit commits first (the selection sees the new runtime) or the selection commits first (the edit sees
+    the role), so both decisions are made on the other's committed state.
+
+    The block yields the connection that holds the lock, in its transaction: every read and write inside it runs on
+    that connection (``pool=conn``) and commits when the block ends. A block that borrowed a second pool connection
+    while holding the lock could never get one once enough requests waiting for the lock hold the rest of the pool.
+    """
+    from ..db.connection import transaction
+
+    async with transaction() as conn:
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('looper.profile_fallbacks'))")
+        yield conn
+
+
 async def _selected_roles(profile_id: str, conn: Any = None, *, role_definitions: bool = False) -> list[str]:
     """Every role ``profile_id`` is selected for, by a layer or a task; with ``role_definitions``, also by a task
     role or a project role template (asked for a profile that loads plugins, so an ordinary profile's checks stay
@@ -984,6 +1005,8 @@ def servable_roles(capabilities: Iterable[Any], runtime_type: str | None = None)
     adapter = runtimes.ADAPTERS.get(runtime_type)
     if adapter is not None:
         roles = [role for role in roles if runtimes.serves_role(adapter, role)]
+        if adapter.type == "agy" and "explorer" in roles:
+            roles.remove("explorer")
     return roles
 
 
@@ -1131,14 +1154,14 @@ LINKED_LOGINS = frozenset({"codex", "grok", "coco"})
 
 def _login_modules() -> dict[str, Any]:
     """The runtimes whose own login the provider views report, by type (each module's ``login_view``)."""
-    from .runtimes import coco_login, codex_login, cursor_login, grok_login
+    from .runtimes import agy_login, coco_login, codex_login, cursor_login, grok_login
 
-    return {"codex": codex_login, "grok": grok_login, "cursor-agent": cursor_login, "coco": coco_login}
+    return {"codex": codex_login, "grok": grok_login, "cursor-agent": cursor_login,
+            "coco": coco_login, "agy": agy_login}
 
 
 async def _logins(providers: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, str | bool]]:
-    """The state of each runtime login a listed OAuth provider stands for, by runtime type (Codex's, Grok's, Cursor's and coco's:
-    their module's ``login_view``; Claude Code's comes from the startup self-check)."""
+    """Read the login state for each listed OAuth provider from its runtime's ``login_view``."""
     types = {row["oauth_runtime_type"] for row in providers if row["auth"] == AuthKind.OAUTH.value}
     return {kind: await module.login_view() for kind, module in _login_modules().items() if kind in types}
 
@@ -1284,6 +1307,7 @@ def usage_text(used_by: Mapping[str, Any]) -> str:
     parts += [f"Manager {name}" for name in used_by.get("managers") or ()]
     parts += [f"template {label.replace(' of ', ' of Manager ', 1)}" for label in used_by.get("manager_templates") or ()]
     parts += [f"workflow {name!r}" for name in used_by.get("workflows") or ()]
+    parts += [f"model use {use_id!r}" for use_id in used_by.get("model_uses") or ()]
     return ", ".join(parts)
 
 
@@ -1492,7 +1516,8 @@ async def probe_runtime(runtime_id: str, *, server_claude: str = "claude") -> di
                 if probe["probe_error"]:
                     raise RegistryNotFound(probe["probe_error"])
             elif shutil.which(executable) is None:
-                raise RegistryNotFound(f"{adapter.label} ({executable}) is not on the server's PATH")
+                missing = "is not installed" if adapter.type == "agy" else "is not on the server's PATH"
+                raise RegistryNotFound(f"{adapter.label} ({executable}) {missing}")
             raise RegistryConflict(f"a runtime named {name!r} exists already, so the built-in "
                                    f"{adapter.label} runtime cannot be added")
         return await _runtime_answer(runtime_id, server_claude)

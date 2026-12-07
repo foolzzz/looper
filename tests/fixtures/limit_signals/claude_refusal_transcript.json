@@ -1,0 +1,38 @@
+{
+  "type": "assistant",
+  "isSidechain": false,
+  "message": {
+    "model": "<synthetic>",
+    "role": "assistant",
+    "stop_reason": "stop_sequence",
+    "type": "message",
+    "usage": {"input_tokens": 0, "output_tokens": 0},
+    "content": [{"type": "text", "text": "You've hit your weekly limit · resets Jan 15 at 8am (UTC)"}]
+  },
+  "apiError": "usage_limit_reached",
+  "apiErrorParams": {
+    "rate_limit_info": {
+      "status": "rejected",
+      "resetsAt": 1800000000,
+      "rateLimitType": "seven_day",
+      "overageStatus": "rejected",
+      "overageDisabledReason": "org_level_disabled",
+      "isUsingOverage": false
+    },
+    "plan_limit_line": "You've hit your weekly limit · resets Jan 15 at 8am (UTC)"
+  },
+  "quotaLimits": {
+    "status": "rejected",
+    "resetsAt": 1800000000,
+    "unifiedRateLimitFallbackAvailable": false,
+    "rateLimitType": "seven_day",
+    "overageStatus": "rejected",
+    "overageDisabledReason": "org_level_disabled",
+    "upgradePaths": ["overage"],
+    "isUsingOverage": false
+  },
+  "error": "rate_limit",
+  "isApiErrorMessage": true,
+  "apiErrorStatus": 429,
+  "apiErrorType": "rate_limit_error"
+}

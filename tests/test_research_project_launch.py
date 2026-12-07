@@ -21,7 +21,7 @@ from tests.test_explorer_launch import flag, launch_for
 
 def _research(kind: str = "claude-code") -> Launch:
     launch = builtin_launch() if kind == "claude-code" else launch_for(kind)
-    return replace(launch, role=AgentType.PLANNER, access=Access.RESEARCH)
+    return replace(launch, role=AgentType.PLANNER, access=Access.RESEARCH, use_id="planner")
 
 
 def _settings(args: list[str]) -> dict:
@@ -50,7 +50,7 @@ def test_a_research_claude_launch_does_not_load_project_settings(tmp_path: Path)
 def test_an_ordinary_claude_planner_still_loads_project_settings(tmp_path: Path) -> None:
     prompt = tmp_path / "prompt.md"
     prompt.write_text("Plan")
-    launch = replace(builtin_launch(), role=AgentType.PLANNER)
+    launch = replace(builtin_launch(), role=AgentType.PLANNER, use_id="planner")
     args = launch.runtime.run_command("claude", cwd=tmp_path, prompt_file=prompt, launch=launch)
     assert flag(args, "--setting-sources") == "project"
     assert _settings(args).get("disableAllHooks") is not True
@@ -79,4 +79,4 @@ def test_an_ordinary_grok_launch_still_trusts_the_checkout(tmp_path: Path) -> No
 
 def test_omp_cannot_launch_a_research_task() -> None:
     with pytest.raises(RuntimeUnsupported, match="project configuration"):
-        replace(launch_for("omp"), role=AgentType.PLANNER, access=Access.RESEARCH)
+        _research("omp")

@@ -26,7 +26,7 @@ async def _limited(db: Db | None, sql: str, order: str, limit: int, *args: Any) 
 _PENDING_INTENTS = """
         SELECT i.id, i.title, i.confidence, i.created_at, i.expires_at, v.name AS type_name, v.priority
         FROM intents i JOIN intent_type_versions v ON v.type_key = i.type_key AND v.version = i.type_version
-        WHERE i.state = 'pending'
+        WHERE i.state = 'pending' AND i.via <> 'lead'
         """
 
 
@@ -99,6 +99,14 @@ _UNCERTAIN_DELIVERIES = """
             FROM intent_final_notices n JOIN intent_posts p ON p.id=n.push_id
             JOIN intents i ON i.id=p.intent_id
             WHERE n.state='failed' AND n.handled_at=i.handled_at AND n.updated_at >= $1
+            UNION ALL
+            SELECT 'answer_send', id::text, chat,
+                   left(split_part(coalesce(body->>'answer_preview', body->>'markdown', body->>'text', ''),
+                                   chr(10), 1), 200),
+                   channel_id, coalesce(terminal_at, created_at), NULL, NULL, state
+            FROM channel_outbox
+            WHERE source='answer' AND state IN ('failed','uncertain')
+              AND coalesce(terminal_at, created_at) >= $1
         """
 
 

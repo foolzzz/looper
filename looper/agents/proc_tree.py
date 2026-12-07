@@ -38,6 +38,8 @@ import os
 import signal
 import subprocess
 import sys
+
+from . import dsh_key_handoff
 import threading
 import time
 import uuid
@@ -623,49 +625,66 @@ async def _start_process(*argv: str, **kwargs: Any) -> asyncio.subprocess.Proces
 
 async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any) -> asyncio.subprocess.Process:
     """Start an agent process in a session of its own, so its children share its process group, and record it
-    until it is reaped (once ``sweep`` has run). Without ``env``, start with ``child_env.inherited()``."""
-    _refuse_if_fenced()
-    loop = asyncio.get_running_loop()
-    spawning = loop.create_future()
-    _spawning.add(spawning)  # No await between the fence check and registering this spawn.
-    try:
-        process = await _start_process(
-            *argv, env=child_env.inherited() if env is None else env, start_new_session=True, **kwargs)
-        _owned.add(process)
-        path, started, writing = None, None, None
-        try:
-            if _records is not None and _server is not None:
-                if (started := await asyncio.to_thread(_start_time, process.pid)) is None:
-                    logger.warning("cannot read the start time of agent pid %s; it is not recorded for the next sweep",
-                                   process.pid)
-                else:
-                    try:
-                        # Off the loop, but spawn returns only once the record exists. Shielded, so a cancel that
-                        # arrives mid-write still finds out below whether the file landed.
-                        writing = asyncio.ensure_future(asyncio.to_thread(
-                            _write_record, _records, process.pid, started, _server, run_dir=_owner_run_dir))
-                        path = await asyncio.shield(writing)
-                    except OSError as exc:
-                        logger.warning("cannot record agent pid %s for the next sweep: %s", process.pid, exc)
-                    else:
-                        _recorded[process.pid] = (path, started)
-        except asyncio.CancelledError:
-            # The caller has not received the handle yet and cannot clean it up.
-            await end(process, label="cancelled agent spawn")
-            if writing is not None:  # the record of a process that was just ended must not outlive it
-                landed, = await asyncio.gather(writing, return_exceptions=True)
-                if isinstance(landed, Path):
-                    await asyncio.shield(asyncio.to_thread(_drop_record, landed, started))
-            raise
-        finally:
-            forget = loop.create_task(_forget(process, path, started))
-            _forgetting.add(forget)
-            forget.add_done_callback(_forgetting.discard)
-        return process  # A fence set during creation must not prevent recording this process.
-    finally:
-        _spawning.discard(spawning)
-        spawning.set_result(None)
+    until it is reaped (once ``sweep`` has run). Without ``env``, start with ``child_env.inherited()``.
 
+    A provider-key handoff in ``env`` is dropped if this launch ends before it is taken. A launch that
+    already took the key makes that drop a no-op, and a later expiry of the same token does nothing.
+    """
+    try:
+        _refuse_if_fenced()
+        loop = asyncio.get_running_loop()
+        spawning = loop.create_future()
+        _spawning.add(spawning)  # No await between the fence check and registering this spawn.
+        read_fd: int | None = None
+        try:
+            child = child_env.inherited() if env is None else dict(env)
+            child, read_fd = dsh_key_handoff.take(child)
+            forwarded = dict(kwargs)
+            if read_fd is not None:
+                forwarded["pass_fds"] = tuple(forwarded.get("pass_fds") or ()) + (read_fd,)
+            process = await _start_process(*argv, env=child, start_new_session=True, **forwarded)
+            if read_fd is not None:
+                os.close(read_fd)
+                read_fd = None
+            _owned.add(process)
+            path, started, writing = None, None, None
+            try:
+                if _records is not None and _server is not None:
+                    if (started := await asyncio.to_thread(_start_time, process.pid)) is None:
+                        logger.warning("cannot read the start time of agent pid %s; it is not recorded for the next sweep",
+                                       process.pid)
+                    else:
+                        try:
+                            # Off the loop, but spawn returns only once the record exists. Shielded, so a cancel that
+                            # arrives mid-write still finds out below whether the file landed.
+                            writing = asyncio.ensure_future(asyncio.to_thread(
+                                _write_record, _records, process.pid, started, _server, run_dir=_owner_run_dir))
+                            path = await asyncio.shield(writing)
+                        except OSError as exc:
+                            logger.warning("cannot record agent pid %s for the next sweep: %s", process.pid, exc)
+                        else:
+                            _recorded[process.pid] = (path, started)
+            except asyncio.CancelledError:
+                # The caller has not received the handle yet and cannot clean it up.
+                await end(process, label="cancelled agent spawn")
+                if writing is not None:  # the record of a process that was just ended must not outlive it
+                    landed, = await asyncio.gather(writing, return_exceptions=True)
+                    if isinstance(landed, Path):
+                        await asyncio.shield(asyncio.to_thread(_drop_record, landed, started))
+                raise
+            finally:
+                forget = loop.create_task(_forget(process, path, started))
+                _forgetting.add(forget)
+                forget.add_done_callback(_forgetting.discard)
+            return process  # A fence set during creation must not prevent recording this process.
+        finally:
+            if read_fd is not None:
+                os.close(read_fd)
+            _spawning.discard(spawning)
+            spawning.set_result(None)
+
+    finally:
+        dsh_key_handoff.discard(env)
 
 async def _forget(process: asyncio.subprocess.Process, path: Path | None, started: str | None) -> None:
     await process.wait()

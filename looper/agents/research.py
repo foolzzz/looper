@@ -44,6 +44,12 @@ def is_research(task: Mapping[str, Any] | None) -> bool:
     return bool(task and task.get("research"))
 
 
+# What a research task's own tools answer when asked to change something. The launches already withhold write,
+# shell and web tools; this is the same promise for Looper's platform tools (configuration and messages).
+WRITE_REFUSAL = ("a research task only reads; it does not write the repository, send messages or change "
+                 "configuration")
+
+
 def task_access(task: Mapping[str, Any] | None, role: AgentType | None) -> Access | None:
     """The access every launch of ``role`` for ``task`` must have; None for an ordinary task (the launch keeps its
     own). Every role of a research task is lowered, so a role added later is read-only until it is placed here."""
@@ -53,10 +59,20 @@ def task_access(task: Mapping[str, Any] | None, role: AgentType | None) -> Acces
 
 
 async def access_for(task_id: str | None, role: AgentType | None) -> Access | None:
-    """``task_access`` for the task ``task_id`` as stored now; None without a task."""
+    """``task_access`` for the task ``task_id`` as stored now; None without a task.
+
+    A process that has not opened the database has no row to read, so the launch keeps its own access. Any other
+    failure still propagates: a research task is not started as an ordinary one when its row cannot be read.
+    """
     if not task_id:
         return None
-    return task_access(await db_tasks.get_task(task_id), role)
+    from ..db.connection import PoolNotInitializedError
+
+    try:
+        task = await db_tasks.get_task(task_id)
+    except PoolNotInitializedError:
+        return None
+    return task_access(task, role)
 
 
 def result_path(runtime_root: str | os.PathLike[str], task_id: str) -> Path:

@@ -1,4 +1,4 @@
-"""Portable config uses the dashboard's export/import implementation and client confirmations."""
+"""Portable config uses the dashboard's export/import implementation; only the operator exports and imports."""
 
 import json
 
@@ -21,7 +21,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
     ("Coordinator", ""),
     ("Manager", "Default coordinator"),
 ])
-def test_config_round_trip_matches_dashboard_and_requires_confirmation(
+def test_config_round_trip_matches_dashboard_and_refuses_client_imports(
     tmp_path, monkeypatch, clients, manager_name, manager_description,
 ):
     async def run(pool):

@@ -24,7 +24,7 @@ RESEARCH = {"id": "t2", "research": MARKER}
 
 def _research_launch(kind: str = "claude-code", **fields):
     launch = builtin_launch() if kind == "claude-code" else launch_for(kind)
-    return replace(launch, role=AgentType.PLANNER, access=Access.RESEARCH, **fields)
+    return replace(launch, role=AgentType.PLANNER, access=Access.RESEARCH, use_id="planner", **fields)
 
 
 # --- The one function that decides ---
@@ -78,7 +78,7 @@ def test_a_research_planner_command_has_no_web_tool_and_no_shell(tmp_path):
 
 
 def test_an_ordinary_planner_keeps_its_web_tools(tmp_path):
-    launch = replace(builtin_launch(), role=AgentType.PLANNER)
+    launch = replace(builtin_launch(), role=AgentType.PLANNER, use_id="planner")
     prompt = tmp_path / "prompt.md"
     prompt.write_text("Plan")
     args = launch.runtime.run_command("claude", cwd=tmp_path, prompt_file=prompt, launch=launch)
@@ -112,14 +112,15 @@ def test_a_runtime_that_only_checks_afterwards_refuses_a_research_planner(kind, 
                        capabilities=adapter(kind).capabilities if capabilities is None else capabilities)
     with pytest.raises(RuntimeUnsupported, match="research"):
         Launch(replace(base.settings, profile=replace(base.settings.profile, runtime=spec)),
-               role=AgentType.PLANNER, access=Access.RESEARCH)
+               role=AgentType.PLANNER, access=Access.RESEARCH, use_id="planner")
 
 
 def test_a_worker_of_a_research_task_has_local_reading_only(tmp_path):
     config = tmp_path / "mcp.json"
     config.write_text(json.dumps({"mcpServers": {"external": {"command": "never-start"}}}))
     launch = Launch(builtin_launch().settings, AgentLibrary(plugin_dirs=("p",), mcp_config=str(config)),
-                    role=AgentType.WORKER, access=research.task_access(RESEARCH, AgentType.WORKER))
+                    role=AgentType.WORKER, use_id="worker",
+                    access=research.task_access(RESEARCH, AgentType.WORKER))
     assert launch.explore and launch.library == AgentLibrary()
     assert flag(launch.args(), "--tools") == "Read,Glob,Grep"
 

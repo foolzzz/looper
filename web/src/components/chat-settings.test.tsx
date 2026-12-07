@@ -312,6 +312,16 @@ describe("Chat settings", () => {
     expect(puts).toHaveLength(3);
   });
 
+  it("says the ledger, metrics and turn context ship on", async () => {
+    await act(async () => root.render(<ChatSettingsSection />));
+    const text = container.textContent ?? "";
+    expect(text).toContain("默认打开。没有存过这一项时是开的；关掉后不再登记新的，已经记下的还在。显式关掉的安装升级后仍是关。");
+    expect(text).toContain("默认打开。没有存过这一项时是开的。每轮记下回执");
+    expect(text).toContain("默认打开。每条用户消息带上本地时间、说话人和回复语言。关掉后模型看不到这段，但代码仍按说话人拒绝非操作者的高风险确认。显式关掉的安装升级后仍是关。");
+    expect(text).not.toContain("每轮上下文功能接入后");
+    expect(text).not.toContain("默认关闭。打开后开始登记");
+  });
+
   it("enables turn context alone and lists bots that cannot identify the operator", async () => {
     context.missing_operator_ids = [{ channel_id: "channel-example", name: "Example bot", channel_type: "lark" }];
     await act(async () => root.render(<ChatSettingsSection />));

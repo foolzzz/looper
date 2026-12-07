@@ -3,6 +3,7 @@ import { Menu } from "lucide-react";
 import { Sidebar, SIDEBAR_ID, type Page } from "@/components/sidebar";
 import { ClaudeCheckBanner } from "@/components/claude-check-banner";
 import { DrainBanner } from "@/components/drain-banner";
+import { DegradedBanner } from "@/components/degraded-banner";
 import { SessionEndedBanner } from "@/components/session-ended-banner";
 import { useSessionEnded } from "@/lib/session";
 import { WaitingGatesProvider } from "@/lib/use-waiting-gates";
@@ -164,6 +165,7 @@ function App() {
         </header>
         <ClaudeCheckBanner />
         <DrainBanner />
+        <DegradedBanner />
         <main className="min-h-0 flex-1 overflow-hidden">
           <div className={route.page === "chat" ? "h-full" : "hidden"}>
             <ChatPage

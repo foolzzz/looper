@@ -294,16 +294,61 @@ def test_not_member_waits_for_daily_rediscovery_and_listing_failure_is_not_succe
 
 def test_deadline_cancels_the_inflight_read_and_leaves_progress_unchanged(monkeypatch):
     import asyncio
+    from contextlib import suppress
+    from types import SimpleNamespace
+
+    from looper.agents import message_collect
 
     async def check(pool):
         cancelled = []
+        started = asyncio.Event()
+        real_monotonic = message_collect.time.monotonic
+        real_wait_for = asyncio.wait_for
+        clock = real_monotonic()
+        started_at = None
+
+        def monotonic():
+            return clock if started_at is None else clock + (real_monotonic() - started_at)
+
+        async def wait_for(awaitable, timeout):
+            if started.is_set():
+                return await real_wait_for(awaitable, timeout)
+            task = asyncio.ensure_future(awaitable)
+            waiter = asyncio.create_task(started.wait())
+            try:
+                done, _ = await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            except BaseException:
+                for pending in (waiter, task):
+                    if not pending.done():
+                        pending.cancel()
+                        with suppress(BaseException):
+                            await pending
+                raise
+            if not waiter.done():
+                waiter.cancel()
+                with suppress(asyncio.CancelledError):
+                    await waiter
+            if task in done:
+                return task.result()
+            return await real_wait_for(task, timeout)
+
+        class _Asyncio:
+            def __getattr__(self, name):
+                return wait_for if name == "wait_for" else getattr(asyncio, name)
+
+        monkeypatch.setattr(message_collect, "time", SimpleNamespace(monotonic=monotonic))
+        monkeypatch.setattr(message_collect, "asyncio", _Asyncio())
 
         class Slow(Backend):
             async def auth_status(self, *args):
+                nonlocal started_at
+                started_at = real_monotonic()
+                started.set()
                 try:
-                    await asyncio.sleep(2)
-                finally:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
                     cancelled.append(True)
+                    raise
 
         before = await pool.fetchval("SELECT watermark_at FROM event_sources")
         report = await run_collect_pass("synthetic", backend=Slow(), now=sup.NOW, db=pool, seconds=0.1)

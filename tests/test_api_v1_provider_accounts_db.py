@@ -9,12 +9,15 @@ import pytest
 
 from looper.agents import api_v1, profile_registry
 from looper.agents.bus import MessageBus
+from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import api_clients, profile_registry as db
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_auth import _bearer, _send, _serving
 from tests.test_operator_auth import TOKEN
+
+CLIENT_REFUSAL = never_message(Never.PROVIDER)  # never an API client's change
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 SECRET = "synthetic-provider-account-key"
@@ -161,8 +164,11 @@ def test_compact_client_results_are_exact_and_still_refuse_keys(tmp_path, monkey
             status, answer = await call("ops.providers.register", _body(api_key=None), client=True)
             assert status == 403 and answer["error"]["code"] == "forbidden", answer
             body = _body(vendor_type="deepseek")
-            del body["api_key"], body["endpoints"]  # a client registers on the vendor's own endpoints
+            del body["api_key"], body["endpoints"]  # on the vendor's own endpoints
             status, answer = await call("ops.providers.register", body, client=True)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+            assert await pool.fetchval("SELECT count(*) FROM llm_providers WHERE vendor_type = 'deepseek'") == 0
+            status, answer = await call("ops.providers.register", body)
             assert status == 200 and answer["result"]["note"] and "warnings" in answer["result"], answer
             provider = answer["result"]["provider"]
             pid = provider["provider_id"]
@@ -173,7 +179,7 @@ def test_compact_client_results_are_exact_and_still_refuse_keys(tmp_path, monkey
             status, answer = await call("ops.providers.update", {"provider": pid, "api_key": SECRET}, client=True)
             assert status == 403 and answer["error"]["code"] == "forbidden", answer
             await profile_registry.update_provider(pid, {"api_key": SECRET})
-            status, answer = await call("ops.providers.update", {"provider": pid, "name": "Compact account"}, client=True)
+            status, answer = await call("ops.providers.update", {"provider": pid, "name": "Compact account"})
             assert status == 200 and answer["result"]["provider"]["api_key"] == "set", answer
             status, answer = await call("ops.providers.list", client=True)
             assert status == 200 and answer["result"]["vendors"] and answer["result"]["providers"], answer

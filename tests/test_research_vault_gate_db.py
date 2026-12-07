@@ -36,7 +36,9 @@ def test_a_research_task_cannot_list_or_write_the_vault(
         await tasks.create_task(task_id="task-r", requirement="Keep a note.", project_id=project["id"],
                                 work_dir="/w", status="running", pool=pool)
         root = _root(tmp_path)
-        await vault.update_settings({"path": str(root), "writable": ["codex-mem"]})
+        await vault.update_settings({
+            "path": str(root), "writable": ["codex-mem"], "generated_folders": ["codex-mem"],
+        })
         await tasks.create_task(task_id="task-research", requirement="Read the notes.", project_id=project["id"],
                                 work_dir="/w", status="running", research=MARKER, pool=pool)
         ops = PlannerOps(SimpleNamespace(), url="http://127.0.0.1:9")

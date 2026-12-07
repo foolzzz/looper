@@ -200,7 +200,7 @@ class IntentPushService:
         rule_held = not await confirmation_allowed(conn, intent_id)
         if row["state"] == "merged" and row["merged_into"] is not None:
             rule_held = rule_held or not await confirmation_allowed(conn, row["merged_into"])
-        held = (rule_held or row["via"] == "on_request"
+        held = (rule_held or row["via"] in ("on_request", "lead")
                 or row["via"] == "followed_group" and not chat_settings.delivery_enabled())
         schedule = await db_schedules.get_schedule(row["schedule_id"], pool=conn) if row["schedule_id"] else None
         target = await target_for(schedule)

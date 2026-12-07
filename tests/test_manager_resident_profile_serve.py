@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from tests.default_on_support import seed_explicit_off
 from evals.prompt_regression import runner
 from evals.prompt_regression.dialogs import _ask
 from fake_claude import fake_claude
@@ -25,6 +26,7 @@ def test_manager_turns_keep_the_whole_profile_while_the_local_command_gets_marke
     discovery = "import sys\nif '--mcp-config' not in sys.argv:\n    print('2.1.0')\n    sys.exit(0)\n"
     fake_claude(bin_dir / "claude", discovery + "TURNS = [[], [], [], []]\n" + _BODY)
     with fresh_database_without_recording(DSN) as (database_url, _):
+        seed_explicit_off(database_url)  # an explicit off keeps the behaviour from before the switches shipped on
         with runner.running_server(database_url=database_url, runtime_root=runtime, bin_dir=bin_dir,
                                    log_path=tmp_path / "serve.log", home=tmp_path / "home") as api:
             expected = []
@@ -51,7 +53,8 @@ def test_manager_turns_keep_the_whole_profile_while_the_local_command_gets_marke
                             conn = await asyncpg.connect(database_url)
                             try:
                                 await conn.execute("INSERT INTO system_settings (key,value) "
-                                    "VALUES ('manager.stable_context','true')")
+                                    "VALUES ('manager.stable_context','true') "
+                                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
                             finally:
                                 await conn.close()
                         asyncio.run(enable_stable())
