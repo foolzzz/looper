@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -14,6 +15,7 @@ from looper.agents.profile_registry import builtin_resolved_profile
 from looper.db import projects, tasks
 from tests.db_support import until
 from evals.prompt_regression.fake_readback import SOURCE as READBACK_SOURCE
+from looper.agents import claude_cli
 from tests.fake_claude import fake_claude
 
 
@@ -191,3 +193,21 @@ async def submit_and_wait(pool, task_id, text="reply", *, message_id="message-on
     await sink.done()
     await until(lambda: not pool.in_turn(task_id), "the task Manager's turn cleanup")
     return sink
+
+
+def resume_dies_before_its_first_readback_write(monkeypatch) -> list[int]:
+    """Kill the resumed process just before the readback's first request, and block the loop until it is dead.
+
+    Its stdin then fails on the first write while the loop has not reaped the exit: the window a real resume that
+    exits at once can hit. Returns the killed pids (empty until it happened)."""
+    real_control, killed = claude_cli.ResidentClaude.control, []
+
+    async def control(self, request, **kwargs):
+        if "--resume" in self.command and not killed:
+            killed.append(self.pid)
+            self._process.kill()
+            time.sleep(0.3)  # blocks the loop: the process is dead, but the loop has not seen the exit yet
+        return await real_control(self, request, **kwargs)
+
+    monkeypatch.setattr(claude_cli.ResidentClaude, "control", control)
+    return killed

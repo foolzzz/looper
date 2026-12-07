@@ -70,6 +70,12 @@ def system_responses(monkeypatch):
     return SimpleNamespace(status=dashboard, health=lambda pid: {**health, "pid": pid})
 
 
+@pytest.fixture(autouse=True)
+def _no_target_ops_check(monkeypatch):
+    # These fake hosts cannot export a target's sources; the check is covered by test_service_upgrade_ops_check.py.
+    monkeypatch.setattr(service, "_check_target_ops_file", lambda *args, **kwargs: None)
+
+
 @pytest.fixture
 def deployment(tmp_path, monkeypatch, system_responses):
     root = tmp_path / "runtime"
@@ -181,7 +187,9 @@ def report(deployment):
 def test_service_deployment_uses_configured_ipv6_host(deployment, monkeypatch, capsys, mode):
     case = deployment
     mgr = service.manager(case.host, "test")
-    mgr.ops = lambda: SimpleNamespace(host="::")
+    # An exposed server: it has a password, or the service commands would refuse before this.
+    operator_auth.set_password(case.root, "admin", "a long private password")
+    mgr.ops = lambda: SimpleNamespace(host="::", path=None, public_url="", runtime_root=case.root)
     operation = case.host.system_operation
     requests, connections = [], []
 

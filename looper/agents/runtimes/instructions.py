@@ -79,6 +79,10 @@ def configure_runtime_root(runtime_root: Path) -> None:
     _runtime_root = runtime_root
 
 
+def runtime_root() -> Path:
+    return _runtime_root or home_runtime_root()
+
+
 class Delivery(str, Enum):
     """How a runtime is given one of a project's instruction files."""
 
@@ -119,7 +123,7 @@ def boundary(cwd: str | Path) -> Path:
     root = repository_root(directory)
     # A repository that holds the operator's home or Looper's runtime root (a versioned home or a directory above
     # it) is not the project's: inside it a link could reach other tools' and other projects' instruction files.
-    own = (Path.home(), _runtime_root or home_runtime_root())
+    own = (Path.home(), runtime_root())
     return directory if any(_is_at_or_below(path, root) for path in own) else root
 
 

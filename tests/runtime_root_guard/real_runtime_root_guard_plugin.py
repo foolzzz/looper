@@ -10,6 +10,15 @@ Refusals recorded under another test or under no test are reported once for
 the whole session, which then exits with a failure status. Under xdist each
 worker hands those refusals to the controller.
 
+When ``PYTEST_LOOPER_SESSION_REPORT`` names a file, the controller writes the
+session's guard failures there as JSON when the session finishes: the refusals
+charged to no test or to another test (they never reach the JUnit file), the
+tests a refusal failed, and the workers that went down without handing over
+their refusals. An empty list means none. The file is removed when the session
+starts, so a session that ends before writing it leaves none, and the variable
+is not passed on to child processes or nested sessions. The pool's rerun of
+failed tests (scripts/ci/flaky_rerun.py) reads it: a rerun cannot clear these.
+
 The session environment also puts the source tree under test on PYTHONPATH,
 ahead of any earlier entries, so a Python subprocess that inherits it imports
 ``looper`` from that tree rather than from wherever the environment's editable
@@ -22,6 +31,7 @@ path contains ``os.pathsep`` cannot be a PYTHONPATH entry and is left out.
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import sys
 import tempfile
@@ -34,7 +44,12 @@ import real_runtime_root_guard as guard
 GUARD_DIR = Path(__file__).resolve().parent
 SOURCE_ROOT = GUARD_DIR.parents[1]
 _WORKER_OUTPUT_KEY = "looper_runtime_root_unattributed"
+_WORKER_FAILED_TESTS_KEY = "looper_runtime_root_failed_tests"
+SESSION_REPORT_ENV = "PYTEST_LOOPER_SESSION_REPORT"
 _unattributed: list[dict[str, object]] = []
+_failed_tests: list[str] = []
+_lost_workers: list[str] = []
+_session_report: str | None = None
 
 
 def session_roots() -> list[str]:
@@ -72,6 +87,10 @@ def _start() -> None:
     the temporary HOME it may run under.
     """
 
+    global _session_report
+    if report := (os.environ.pop(SESSION_REPORT_ENV, None) or "").strip():
+        _session_report = os.path.abspath(report)
+        Path(_session_report).unlink(missing_ok=True)
     inherited = os.environ.get(guard.PROTECTED_ROOTS_ENV)
     roots = inherited.split(os.pathsep) if inherited else session_roots()
     handle, report_path = tempfile.mkstemp(prefix="looper-runtime-root-guard-", suffix=".jsonl")
@@ -106,6 +125,7 @@ def _refuse_real_looper_runtime_root(request: pytest.FixtureRequest):
     own, others = guard.take_violations(request.node.nodeid)
     _unattributed.extend(others)
     if own:
+        _failed_tests.append(request.node.nodeid)
         pytest.fail(guard.describe(request.node.nodeid, own), pytrace=False)
 
 
@@ -114,14 +134,48 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     workeroutput = getattr(session.config, "workeroutput", None)
     if workeroutput is not None:
         workeroutput[_WORKER_OUTPUT_KEY] = list(_unattributed)
+        workeroutput[_WORKER_FAILED_TESTS_KEY] = list(_failed_tests)
         return
     if _unattributed and session.exitstatus in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    if _session_report:
+        _write_session_report(_session_report)
+
+
+def session_failures() -> list[dict[str, str]]:
+    """The guard failures of this session so far, one entry each: ``kind`` and a one-line ``detail``."""
+
+    failures = [{"kind": "refusal_not_charged_to_its_test",
+                 "detail": f"{record.get('event')} {record.get('path')} "
+                           f"(recorded under {guard.record_test_id(record) or 'no test'})"}
+                for record in _unattributed]
+    failures += [{"kind": "test_used_a_real_root", "detail": nodeid} for nodeid in _failed_tests]
+    failures += [{"kind": "worker_lost", "detail": f"{worker}: its refusals were not reported"}
+                 for worker in _lost_workers]
+    return failures
+
+
+def _write_session_report(path: str) -> None:
+    """Replace ``path`` with the session's guard failures; on an OS error no file is left (read as unknown)."""
+
+    partial = f"{path}.partial"
+    try:
+        Path(partial).write_text(json.dumps({"session_failures": session_failures()}, indent=1) + "\n",
+                                 encoding="utf-8")
+        os.replace(partial, path)
+    except OSError:
+        Path(partial).unlink(missing_ok=True)
 
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_testnodedown(node, error) -> None:
-    _unattributed.extend(getattr(node, "workeroutput", {}).get(_WORKER_OUTPUT_KEY, []))
+    output = getattr(node, "workeroutput", None)
+    if error is not None or not isinstance(output, dict) or _WORKER_OUTPUT_KEY not in output:
+        # A worker that crashed or ended without its report took its refusals with it.
+        _lost_workers.append(str(getattr(getattr(node, "gateway", None), "id", None) or "a worker"))
+        return
+    _unattributed.extend(output.get(_WORKER_OUTPUT_KEY, []))
+    _failed_tests.extend(output.get(_WORKER_FAILED_TESTS_KEY, []))
 
 
 def pytest_terminal_summary(terminalreporter) -> None:

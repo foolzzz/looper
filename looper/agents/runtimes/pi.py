@@ -141,6 +141,7 @@ class PiRuntime(RuntimeAdapter):
     isolation_id = HOME_LAYOUT_ID
     can_replace_system_prompt = True
     read_only = ReadOnly.TOOLS
+    can_fork_consult = True
     provider_env_owned: ClassVar[frozenset[str]] = frozenset({
         *_PI_DIRS, *_PI_ENV, *_PLATFORM_ENV, "PI_SHELL_PREFIX", "PI_CONFIG_FILES", "PI_CONFIG_DIR",
     })

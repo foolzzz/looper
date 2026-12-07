@@ -101,6 +101,7 @@ def test_a_completion_turn_runs_in_the_session_of_the_chat_it_tells(monkeypatch,
     import asyncio
 
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
     from looper.agents import chat_settings, completion_events, operator_identity
     from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
@@ -124,7 +125,7 @@ def test_a_completion_turn_runs_in_the_session_of_the_chat_it_tells(monkeypatch,
 
     async def keys() -> list[str]:
         manager._running = True
-        manager._bus = SimpleNamespace(settle_handled=lambda envelope: None)
+        manager._bus = SimpleNamespace(settle_handled=AsyncMock())
         found: list[str] = []
         told = asyncio.Event()
 

@@ -139,11 +139,15 @@ def test_a_planners_token_works_for_its_own_task_and_its_own_tools_only(
         planners.revoke(newer)
         assert (await _endpoint(server, newer, "GET", "tools"))[0] == 401
 
-        # Once the task ends, its Planner's tools stop working, a token still held included.
+        # Once the task ends, its Planner's tools stop working, a token still held included: the call refuses it,
+        # and the endpoint answers 401 to a call and to the listing, each reading the task's status itself.
         held = planners.issue("task-b")
         await pool.execute("UPDATE tasks SET status = 'completed' WHERE id = 'task-b'")
-        status, answer = await _endpoint(server, held, "POST", "ops/looper_task_profiles", {})
+        answer = await planners.call(f"Bearer {held}", "looper_task_profiles", {})
         assert _error(answer) == "forbidden" and "task task-b has ended" in answer["error"]["message"]
+        held = planners.issue("task-b")
+        assert (await _endpoint(server, held, "POST", "ops/looper_task_profiles", {}))[0] == 401
+        held = planners.issue("task-b")
         assert (await _endpoint(server, held, "GET", "tools"))[0] == 401
 
     run_db(test, monkeypatch)

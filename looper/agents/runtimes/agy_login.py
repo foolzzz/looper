@@ -1,0 +1,49 @@
+"""Agy login status observed during ACP runs. Looper starts no separate login subprocess."""
+from __future__ import annotations
+
+import enum
+import shutil
+from dataclasses import dataclass
+
+SIGNED_OUT_NOTICE = "agy 登录失效，请在终端运行 agy 重新登录"
+UNCHECKED_DETAIL = "Checked during an Agy run"
+
+
+class LoginState(str, enum.Enum):
+    LOGGED_IN = "logged_in"
+    NOT_LOGGED_IN = "not_logged_in"
+
+
+@dataclass(frozen=True)
+class LoginStatus:
+    state: LoginState
+    detail: str
+
+
+_status: LoginStatus | None = None
+
+
+def observed_status() -> LoginStatus | None:
+    return _status
+
+
+def note_run_signed_out() -> None:
+    global _status
+    _status = LoginStatus(LoginState.NOT_LOGGED_IN, SIGNED_OUT_NOTICE)
+
+
+def note_run_succeeded() -> None:
+    global _status
+    _status = LoginStatus(LoginState.LOGGED_IN, "signed in")
+
+
+async def login_view(executable: str | None = None) -> dict[str, str | bool]:
+    """Server-side view of the most recent definitive outcome for the shared Agy login."""
+    from .agy import DEFAULT_EXECUTABLE
+
+    if shutil.which(executable or DEFAULT_EXECUTABLE) is None:
+        return {"state": "unknown", "detail": "Agy is not installed"}
+    status = observed_status()
+    if status is None:
+        return {"state": "unknown", "detail": UNCHECKED_DETAIL}
+    return {"state": status.state.value, "detail": status.detail}

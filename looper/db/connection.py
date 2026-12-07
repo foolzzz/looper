@@ -23,7 +23,20 @@ logger = logging.getLogger(__name__)
 
 _pool: asyncpg.Pool | None = None
 _fenced = False
+# Degraded control plane (lock unconfirmed): every transaction a pooled connection starts is read-only.
+_read_only = False
+# Every live pooled connection by server pid, registered at its first checkout (``set_read_only`` ends them all).
+_pooled: dict[int, asyncpg.Connection] = {}
+# Pids whose session this module SET read-only and has not set back: asyncpg's release-time ``RESET ALL`` clears the
+# setting, so it is applied again on every checkout while degraded; this set only makes sure a connection that kept
+# it is set back when the degrade is over.
+_conn_read_only: set[int] = set()
 _FENCED_MESSAGE = "the database pool is fenced: this control plane lost its lock"
+
+
+class PoolFencedError(RuntimeError):
+    """This process lost the control-plane lock and can no longer use the pool."""
+
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SEEDS_PATH = Path(__file__).with_name("seeds.sql")
@@ -33,7 +46,19 @@ async def _check_connection_fence(conn: asyncpg.Connection) -> None:
     # asyncpg < 0.32 can finish connecting after Pool.terminate(). setup runs
     # before every checkout; raising here also makes asyncpg close the connection.
     if _fenced:
-        raise RuntimeError(_FENCED_MESSAGE)
+        raise PoolFencedError(_FENCED_MESSAGE)
+    pid = conn.get_server_pid()
+    if pid not in _pooled:  # registered before the mode is read, so a degrade that follows ends this connection
+        # The pool hands out a proxy that refuses calls once released; the real connection can be ended at any time.
+        _pooled[pid] = conn._con if isinstance(conn, asyncpg.pool.PoolConnectionProxy) else conn
+        conn.add_termination_listener(lambda c: (_pooled.pop(pid, None), _conn_read_only.discard(pid)))
+    if _read_only:
+        # Every checkout, not once per connection: the release-time RESET ALL turns the setting off again.
+        await conn.execute("SET default_transaction_read_only = on")
+        _conn_read_only.add(pid)
+    elif pid in _conn_read_only:
+        await conn.execute("SET default_transaction_read_only = off")
+        _conn_read_only.discard(pid)
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
@@ -44,13 +69,13 @@ async def init_pool(dsn: str, *, min_size: int = 2, max_size: int = 10) -> async
     """The pool for ``dsn``, the ops file's ``database.url`` (``looper.ops_config``)."""
     global _pool
     if _fenced:
-        raise RuntimeError(_FENCED_MESSAGE)
+        raise PoolFencedError(_FENCED_MESSAGE)
     pool = await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size,
                                      init=_init_connection, setup=_check_connection_fence)
     # Loss can happen while create_pool is connecting, before _pool exists.
     if _fenced:
         pool.terminate()
-        raise RuntimeError(_FENCED_MESSAGE)
+        raise PoolFencedError(_FENCED_MESSAGE)
     _pool = pool
     logger.info("database pool created (%s connections)", max_size)
     return _pool
@@ -62,6 +87,23 @@ async def close_pool() -> None:
         await _pool.close()
         _pool = None
         logger.info("database pool closed")
+
+
+def set_read_only(read_only: bool) -> None:
+    """Refuse writes from pooled connections while the control plane cannot confirm it still holds the lock.
+
+    Entering it also ends every live pooled connection (checked out or idle) at once: a transaction already open
+    on one is rolled back and its next statement fails with a connection error, and the pool opens new connections
+    on demand, whose checkout sets the session read-only. A connection that kept its writable session would be the
+    write by a second control plane that this state exists to prevent. A statement the server already received
+    when its connection is ended may still complete there; nothing further can be sent on it. Leaving it only
+    allows writes again; connections are not touched.
+    """
+    global _read_only
+    _read_only = read_only
+    if read_only:
+        for conn in list(_pooled.values()):
+            conn.terminate()
 
 
 def fence() -> None:
@@ -78,7 +120,7 @@ class PoolNotInitializedError(RuntimeError):
 
 def get_pool() -> asyncpg.Pool:
     if _fenced:
-        raise RuntimeError(_FENCED_MESSAGE)
+        raise PoolFencedError(_FENCED_MESSAGE)
     if _pool is None:
         raise PoolNotInitializedError("database pool not initialised — call init_pool() first")
     return _pool

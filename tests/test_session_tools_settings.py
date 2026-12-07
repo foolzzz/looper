@@ -16,10 +16,10 @@ from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clien
 @pytest.mark.parametrize("manager_id", ["manager", "manager-synthetic"])
 @pytest.mark.parametrize("key", ["main", "group:channel-lark:synthetic", "dm:channel-lark:synthetic"])
 def test_tools_switch_only_changes_the_default_managers_non_main_sessions(monkeypatch, enabled, manager_id, key):
-    from looper.agents import session_visibility
+    from looper.agents import session_routing, session_visibility
 
     monkeypatch.setattr(session_tools_settings, "_enabled", enabled)
-    policy = session_visibility.for_session(key, manager_id=manager_id)
+    policy = session_visibility.for_session(session_routing.parse_key_text(key), manager_id=manager_id)
     if manager_id != "manager" or key == "main":
         assert policy is None
     else:

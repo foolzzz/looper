@@ -21,7 +21,9 @@ _ORPHAN = (
     "if child == 0:\n"
     "    os.setsid()\n"
     "    os.execv('/bin/sleep', ['sleep', '311'])\n"
-    "path.write_text(str(child) + '\\n' + str(os.getpid()) + '\\n')\n"
+    "temporary = path.with_name(path.name + '.tmp')\n"
+    "temporary.write_text(str(child) + '\\n' + str(os.getpid()) + '\\n')\n"
+    "os.replace(temporary, path)\n"
     "time.sleep(300)\n"
 )
 
