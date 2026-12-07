@@ -893,6 +893,20 @@ async def _start_degraded_listener(
     return server
 
 
+async def _yield_to_signal_handlers() -> None:
+    """Let CPython's Unix selector loop deliver any signal already written to its wakeup pipe.
+
+    ``loop.add_signal_handler`` writes the signal byte in the C signal handler, then delivers the
+    registered callback across three loop turns: ``select(0)`` queues ``_read_from_self`` behind
+    already-ready tasks; ``_read_from_self`` drains the pipe and queues the signal callback behind
+    ready tasks; and the callback then runs to set ``stop_event`` and cancel the startup task.
+    Three zero-delay yields are bounded (no timer wait) and make any already-arrived signal
+    observable before recovery is committed.
+    """
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+
 async def _wait_for_database(
     dsn: str, state: DatabaseDegraded, stop_event: asyncio.Event,
 ) -> bool:
@@ -916,6 +930,7 @@ async def _wait_for_database(
         else:
             return False
         exc = await self_check.database_connection_error(dsn)
+        await _yield_to_signal_handlers()
         if stop_event.is_set():
             return False
         if exc is None:
@@ -1264,6 +1279,7 @@ async def _run_agent_system_watched(
             database_came_back = await _wait_for_database(dsn, degraded_state, stop_event)
             if not database_came_back:
                 return
+            await _yield_to_signal_handlers()
             check_starting()
             degraded_state.recovered()
             # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
