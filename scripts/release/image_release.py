@@ -25,7 +25,7 @@ import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 REPOSITORY = "foolzzz/looper"
 OWNER = "foolzzz"
@@ -343,37 +343,157 @@ def _error_kind_for_status(status: int, body: bytes) -> tuple[str, str]:
     return "query", f"GitHub API query failed (HTTP {status})"
 
 
-_NAMED_REPOSITORY_PATH = re.compile(r"^/repos/[^/]+/[^/]+/(.+)$")
-_NUMERIC_REPOSITORY_PATH = re.compile(r"^/repositories/[0-9]+/(.+)$")
+def _forbidden_url_character(url: str) -> bool:
+    """True when the raw URL contains whitespace or an ASCII control character.
+
+    ``urlsplit`` drops those characters, so a check after parsing can accept a
+    string that is not the URL the transport will request.
+    """
+    return any(ord(character) < 32 or ord(character) == 127 or character.isspace() for character in url)
 
 
-def _github_collection_tail(path: str) -> str | None:
-    for pattern in (_NAMED_REPOSITORY_PATH, _NUMERIC_REPOSITORY_PATH):
-        match = pattern.fullmatch(path)
-        if match:
-            return match.group(1)
+def _ascii_repository_id(value: str) -> bool:
+    return bool(value) and value[0] != "0" and all("0" <= character <= "9" for character in value)
+
+
+def _canonical_path_segments(path: str) -> tuple[str, ...] | None:
+    """Decoded path segments, or None when a segment is empty, ``.`` or ``..``."""
+    if not path.startswith("/"):
+        return None
+    segments: list[str] = []
+    for raw in path.split("/")[1:]:
+        if raw in {"", ".", ".."}:
+            return None
+        segment = unquote(raw)
+        if segment in {"", ".", ".."} or any(
+            ord(character) < 32 or ord(character) == 127 or character.isspace() or character in {"/", "%", "\\"}
+            for character in segment
+        ):
+            return None
+        segments.append(segment)
+    return tuple(segments)
+
+
+@dataclass(frozen=True)
+class _GitHubCollection:
+    """Parsed owner/repository or package identity, plus the collection tail."""
+
+    form: str
+    owner: str = ""
+    repository: str = ""
+    repository_id: str = ""
+    package_type: str = ""
+    package_name: str = ""
+    tail: tuple[str, ...] = ()
+
+
+def _collection_from_segments(segments: tuple[str, ...]) -> _GitHubCollection | None:
+    if len(segments) >= 3 and segments[0] == "repos":
+        return _GitHubCollection("named", owner=segments[1], repository=segments[2], tail=segments[3:])
+    if len(segments) >= 2 and segments[0] == "repositories" and _ascii_repository_id(segments[1]):
+        return _GitHubCollection("numeric", repository_id=segments[1], tail=segments[2:])
+    if len(segments) >= 5 and segments[0] == "users" and segments[2] == "packages":
+        return _GitHubCollection(
+            "package",
+            owner=segments[1],
+            package_type=segments[3],
+            package_name=segments[4],
+            tail=segments[5:],
+        )
     return None
 
 
-def _same_github_collection(url: str, collection_url: str) -> bool:
+def _api_origin_reason(url: str) -> str | None:
+    if _forbidden_url_character(url):
+        return "the link contains whitespace or a control character"
     parsed = urlsplit(url)
-    collection = urlsplit(collection_url)
-    if parsed.scheme != "https" or parsed.netloc != urlsplit(API).netloc:
-        return False
-    if collection.scheme != "https" or collection.netloc != urlsplit(API).netloc:
-        return False
-    tail = _github_collection_tail(parsed.path)
-    return tail is not None and tail == _github_collection_tail(collection.path)
+    if parsed.username is not None or parsed.password is not None:
+        return "the link carries userinfo credentials"
+    if parsed.fragment:
+        return "the link carries a fragment"
+    if parsed.scheme != "https":
+        return "the link is not https"
+    if parsed.netloc != urlsplit(API).netloc:
+        return "the link host is not the GitHub API host"
+    return None
 
 
-def _next_link(headers: Mapping[str, str], collection_url: str) -> str | None:
+def _parse_github_collection(url: str) -> tuple[_GitHubCollection | None, str | None]:
+    origin = _api_origin_reason(url)
+    if origin is not None:
+        return None, origin
+    segments = _canonical_path_segments(urlsplit(url).path)
+    if segments is None:
+        return None, "the link path is not canonical"
+    collection = _collection_from_segments(segments)
+    if collection is None:
+        return None, "the link is not a repository or package collection"
+    return collection, None
+
+
+def _same_collection_reason(
+    candidate: _GitHubCollection,
+    collection: _GitHubCollection,
+    pinned_repository_id: str | None,
+) -> str | None:
+    if candidate.tail != collection.tail:
+        return "the link addresses a different collection"
+    if candidate.form == "package" or collection.form == "package":
+        if (
+            candidate.form != collection.form
+            or candidate.owner != collection.owner
+            or candidate.package_type != collection.package_type
+            or candidate.package_name != collection.package_name
+        ):
+            return "the link addresses a different package"
+        return None
+    if candidate.form == "named" and collection.form == "named":
+        if candidate.owner != collection.owner or candidate.repository != collection.repository:
+            return "the link addresses a different repository"
+        return None
+    if candidate.form == "numeric" and collection.form == "numeric":
+        if candidate.repository_id != collection.repository_id:
+            return "the link addresses a different repository"
+        return None
+    # GitHub rewrites a named repository URL to /repositories/<id>/... on the
+    # next page. The id is pinned once seen so a later page cannot switch repos.
+    if candidate.form == "numeric" and collection.form == "named":
+        if pinned_repository_id is not None and candidate.repository_id != pinned_repository_id:
+            return "the link addresses a different repository"
+        return None
+    return "the link addresses a different repository"
+
+
+def _pagination_refusal(url: str, collection_url: str, pinned_repository_id: str | None) -> str | None:
+    candidate, candidate_reason = _parse_github_collection(url)
+    if candidate is None:
+        return candidate_reason
+    base, base_reason = _parse_github_collection(collection_url)
+    if base is None:
+        return base_reason
+    return _same_collection_reason(candidate, base, pinned_repository_id)
+
+
+def _numeric_repository_id(url: str) -> str | None:
+    collection, reason = _parse_github_collection(url)
+    if reason is not None or collection is None or collection.form != "numeric":
+        return None
+    return collection.repository_id
+
+
+def _next_link(
+    headers: Mapping[str, str],
+    collection_url: str,
+    pinned_repository_id: str | None = None,
+) -> str | None:
     for part in _header(headers, "link").split(","):
         if 'rel="next"' not in part:
             continue
         url = part.split(";", 1)[0].strip().strip("<>")
-        if _same_github_collection(url, collection_url):
-            return url
-        raise ReleaseFailure("query", "refusing a pagination link outside the GitHub API")
+        reason = _pagination_refusal(url, collection_url, pinned_repository_id)
+        if reason is not None:
+            raise ReleaseFailure("query", f"refusing a pagination link {url!r}: {reason}")
+        return url
     return None
 
 
@@ -391,6 +511,7 @@ def _get_json(transport: Transport, url: str, headers: Mapping[str, str]) -> tup
 def _collect_pages(transport: Transport, url: str, headers: Mapping[str, str], *, what: str) -> list:
     pages: list = []
     collection_url = url
+    pinned_repository_id = _numeric_repository_id(url)
     for _ in range(30):
         status, response_headers, payload = _get_json(transport, url, headers)
         if status != 200:
@@ -399,9 +520,10 @@ def _collect_pages(transport: Transport, url: str, headers: Mapping[str, str], *
         if not isinstance(payload, list):
             raise ReleaseFailure("query", f"{what}: expected a JSON list")
         pages.extend(payload)
-        url = _next_link(response_headers, collection_url) or ""
+        url = _next_link(response_headers, collection_url, pinned_repository_id) or ""
         if not url:
             return pages
+        pinned_repository_id = _numeric_repository_id(url) or pinned_repository_id
     raise ReleaseFailure("query", f"{what}: pagination did not finish")
 
 
@@ -1203,6 +1325,7 @@ def _download_artifact_zip(
 def _artifact_pages(transport: Transport, url: str, headers: Mapping[str, str]) -> list:
     found: list = []
     collection_url = url
+    pinned_repository_id = _numeric_repository_id(url)
     for _ in range(30):
         status, response_headers, payload = _get_json(transport, url, headers)
         if status != 200:
@@ -1212,9 +1335,10 @@ def _artifact_pages(transport: Transport, url: str, headers: Mapping[str, str]) 
         if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
             raise ReleaseFailure("query", "artifact list is not an object")
         found.extend(payload["artifacts"])
-        url = _next_link(response_headers, collection_url) or ""
+        url = _next_link(response_headers, collection_url, pinned_repository_id) or ""
         if not url:
             return found
+        pinned_repository_id = _numeric_repository_id(url) or pinned_repository_id
     raise ReleaseFailure("query", "artifact list pagination did not finish")
 
 
