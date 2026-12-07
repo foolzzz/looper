@@ -40,6 +40,7 @@ from ..bus import MessageBus
 from ..supervisor import cancel_and_wait
 from ..message import (
     MANAGER_ADDRESS,
+    STOP_RUN_NO,
     TASK_ROUTER_ADDRESS,
     AgentAddress,
     CancelBy,
@@ -363,7 +364,11 @@ class TaskRouter:
             case MessageType.TASK_REQUEST:
                 await self._handle_task_request(envelope)
             case MessageType.TASK_START:
-                await self._handle_start(envelope)
+                assert self._bus is not None
+                try:
+                    await self._handle_start(envelope)
+                finally:
+                    self._bus.finish_task_start(envelope.message_id)
             case MessageType.GOAL_STATUS:
                 await self._handle_planner_status(envelope)
             case MessageType.TASK_ACCEPTED:
@@ -810,6 +815,11 @@ class TaskRouter:
     async def _handle_stop(self, envelope: MessageEnvelope) -> None:
         assert self._bus is not None
         task_id = envelope.payload.get("task_id", "")
+        if (run_no := envelope.metadata.get(STOP_RUN_NO)) is not None:
+            # The start may have been refused, or another stop may already have ended this run.
+            row = await db_tasks.get_task(task_id)
+            if row is None or row["status"] not in db_tasks.ACTIVE_STATUSES or row["run_no"] != run_no:
+                return
         # Its Planner's token stops working before the task can show as stopped: a turn still running gets nothing
         # done through it from here on.
         self._end_planner_token(task_id)

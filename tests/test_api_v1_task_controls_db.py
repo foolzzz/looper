@@ -4,15 +4,17 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from looper.agents import api_v1
 from looper.agents.bus import MessageBus
-from looper.agents.message import MessageType, channel_address
+from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType, channel_address
 from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
+from looper.agents.tiers.task import PlannerAgent, TaskRouter
 from looper.db import api_clients, journal, projects, task_changes, tasks
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_auth import _bearer, _send, _serving
@@ -74,7 +76,7 @@ def test_operator_control_replaces_legacy_and_dispatches_once(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize(("action", "state"), [
-    ("start", "stopped"), ("stop", "init"), ("restart", "completed"),
+    ("start", "stopped"), ("stop", "init"), ("stop", "draft"), ("restart", "completed"),
     ("start_over", "verifying"), ("cancel", "init"),
 ])
 def test_invalid_transition_is_409_and_never_dispatches(tmp_path, monkeypatch, action, state):
@@ -84,6 +86,111 @@ def test_invalid_transition_is_409_and_never_dispatches(tmp_path, monkeypatch, a
             status, answer = await post("/api/v1/ops/task_control/" + action, {"task_id": "task-a"})
             assert status == 409 and answer["error"]["code"] == "conflict"
             assert _messages(bus) == []
+    run_db(run, monkeypatch, timeout=20)
+
+
+@pytest.mark.parametrize(("state", "target", "kind"), [
+    ("init", MANAGER_ADDRESS, MessageType.TASK_START),
+    ("init", TASK_ROUTER_ADDRESS, MessageType.STATUS_UPDATE),
+    ("completed", TASK_ROUTER_ADDRESS, MessageType.TASK_START),
+])
+def test_stop_requires_an_active_task_or_its_pending_router_start(tmp_path, monkeypatch, state, target, kind):
+    async def run(pool):
+        await _task(pool, state)
+        async with _controls(tmp_path) as (_, bus, post):
+            envelope = MessageEnvelope.create(
+                source=MANAGER_ADDRESS, target=target, message_type=kind, payload={"task_id": "task-a"})
+            await bus.publish(envelope)
+            status, answer = await post("/api/v1/ops/task_control/stop", {"task_id": "task-a"})
+            assert status == 409 and answer["error"]["code"] == "conflict"
+            assert _messages(bus, target.agent_id) == [envelope]
+            assert _messages(bus) == []
+            await bus.shutdown()
+
+    run_db(run, monkeypatch, timeout=20)
+
+
+@pytest.mark.parametrize("window", ["queued", "queued_draft", "claiming", "declined", "removed", "new_run"])
+def test_stop_after_start_before_router_claim(tmp_path, monkeypatch, window):
+    async def run(pool):
+        initial = "draft" if window == "queued_draft" else "init"
+        queued = window in ("queued", "queued_draft")
+        await _task(pool, initial)
+        if window == "queued":
+            task = await tasks.get_task("task-a", pool=pool)
+            await tasks.create_task(task_id="other", status="init", requirement="other work",
+                                    project_id=task["project_id"], work_dir=task["work_dir"], pool=pool)
+        async with _controls(tmp_path) as (_, bus, post):
+            ended = AsyncMock()
+            router = TaskRouter(runtime_root=tmp_path, on_task_end=ended)
+            monkeypatch.setattr(PlannerAgent, "start", AsyncMock())
+            planner_stop = AsyncMock()
+            monkeypatch.setattr(PlannerAgent, "stop", planner_stop)
+            claiming, release, handled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            claim = tasks.start_ready_task
+            handle = router._handle
+            stops_seen = 0
+
+            async def hold_claim(task_id):
+                claiming.set()
+                await release.wait()
+                if window == "declined":
+                    return None
+                if window == "removed":
+                    await pool.execute("DELETE FROM tasks WHERE id = $1", task_id)
+                    return None
+                row = await claim(task_id)
+                if window == "new_run":
+                    await pool.execute("UPDATE tasks SET run_no = run_no + 1 WHERE id = $1", task_id)
+                return row
+
+            async def observe(envelope):
+                nonlocal stops_seen
+                await handle(envelope)
+                if envelope.message_type is MessageType.TASK_STOP:
+                    stops_seen += 1
+                    if stops_seen == 2:
+                        handled.set()
+
+            monkeypatch.setattr(tasks, "start_ready_task", hold_claim)
+            monkeypatch.setattr(router, "_handle", observe)
+            body = {"task_id": "task-a"}
+            try:
+                if not queued:
+                    await router.start(bus)
+                status, answer = await post("/api/v1/ops/task_control/start", body)
+                assert status == 200, answer
+                async with asyncio.timeout(5):
+                    if not queued:
+                        await claiming.wait()
+                    assert (await tasks.get_task("task-a", pool=pool))["status"] == initial
+                    stop_path = "/api/v1/ops/task_control/stop"
+                    if window == "queued":
+                        status, answer = await post(stop_path, {"task_id": "other"})
+                        assert status == 409 and answer["error"]["code"] == "conflict"
+                    for status, answer in await asyncio.gather(post(stop_path, body), post(stop_path, body)):
+                        assert status == 200 and answer["result"]["stopped"], answer
+                    if queued:
+                        await router.start(bus)
+                    release.set()
+                    await handled.wait()
+
+                row = await tasks.get_task("task-a", pool=pool)
+                if queued or window == "claiming":
+                    assert row["status"] == "stopped"
+                    ended.assert_awaited_once_with("task-a", "stopped")
+                    planner_stop.assert_awaited_once()
+                else:
+                    assert (row and row["status"]) == {"declined": "init", "removed": None, "new_run": "running"}[window]
+                    ended.assert_not_awaited()
+                    planner_stop.assert_not_awaited()
+                if queued or window in ("claiming", "declined"):
+                    status, answer = await post(stop_path, body)
+                    assert status == 409 and answer["error"]["code"] == "conflict"
+            finally:
+                await router.stop()
+                await bus.shutdown()
+
     run_db(run, monkeypatch, timeout=20)
 
 

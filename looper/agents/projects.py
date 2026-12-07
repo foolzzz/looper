@@ -41,7 +41,9 @@ from .agent_settings import concurrency, index_layers, task_agents_view
 from .agent_settings import TASK_ROLES, AgentSettings, Layer, resolve, resolve_task_concurrency
 from . import task_containers
 from .bus import MessageBus
-from .message import CancelBy, TASK_ROUTER_ADDRESS, AgentAddress, MessageEnvelope, MessageType, RestartMode, planner_address
+from .message import (
+    STOP_RUN_NO, TASK_ROUTER_ADDRESS, AgentAddress, CancelBy, MessageEnvelope, MessageType, RestartMode, planner_address,
+)
 from .project_execution import FIELDS as EXECUTION_FIELDS, ProjectExecution, TaskWorkspaces, execution_fields
 from .project_execution import LessonsMode, ReviewPolicy, TaskBudgetAction, format_usd
 from .step_workspaces import _size_text as size_text
@@ -1328,14 +1330,15 @@ async def start_ready_task(task_id: str, bus: MessageBus, source: AgentAddress, 
     return {"started": task_id, "project_id": task["project_id"]}
 
 
-async def check_task_control(task_id: str, action: str, *, pool: Any = None) -> dict[str, Any]:
+async def check_task_control(task_id: str, action: str, *, pool: Any = None,
+                             start_pending: bool = False) -> dict[str, Any]:
     """The task when its state allows a control action, also used before asking for confirmation."""
     task = await db_tasks.get_task(task_id, **({"pool": pool} if pool is not None else {}))
     if task is None:
         raise RequestError(HTTP_404, f"no task {task_id}: find its id with looper_tasks")
     status = task["status"]
     if action == "stop":
-        if status not in db_tasks.ACTIVE_STATUSES:
+        if status not in db_tasks.ACTIVE_STATUSES and not (start_pending and status in (db_tasks.READY, db_tasks.DRAFT)):
             raise RequestError(HTTP_409, f"task {task_id} is {status}: only a running task can be stopped")
     elif action == "cancel":
         if db_tasks.task_group(status) not in (db_tasks.TaskGroup.IN_PROGRESS, db_tasks.TaskGroup.NEEDS_YOU):
@@ -1354,10 +1357,15 @@ async def check_task_control(task_id: str, action: str, *, pool: Any = None) -> 
 async def control_task(task_id: str, action: str, bus: MessageBus, source: AgentAddress, *,
                        by: CancelBy = CancelBy.USER, operator_actor: str | None = None) -> None:
     """Check a stop, cancel or restart and send it once to the TaskRouter."""
-    await check_task_control(task_id, action)
+    # Snapshot before reading the row. The router may finish the start while the read is in flight.
+    start_pending = action == "stop" and bus.has_pending_task_start(task_id)
+    task = await check_task_control(task_id, action, start_pending=start_pending)
     message_type = {"stop": MessageType.TASK_STOP, "cancel": MessageType.TASK_CANCEL,
                     "restart": MessageType.TASK_RESTART, "start_over": MessageType.TASK_RESTART}[action]
     payload: dict[str, Any] = {"task_id": task_id}
+    metadata = {"cancel_by": by.value} if action == "cancel" else None
+    if action == "stop":
+        metadata = {STOP_RUN_NO: task["run_no"]}
     if action in ("restart", "start_over"):
         if operator_actor is not None:
             from .failure_handling import get_service
@@ -1367,7 +1375,7 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
         payload["mode"] = (RestartMode.START_OVER if action == "start_over" else RestartMode.CONTINUE).value
     await bus.publish(MessageEnvelope.create(
         source=source, target=TASK_ROUTER_ADDRESS, message_type=message_type, payload=payload,
-        metadata={"cancel_by": by.value} if action == "cancel" else None,
+        metadata=metadata,
     ))
 
 
