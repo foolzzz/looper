@@ -109,7 +109,7 @@ def test_generic_spawn_failure_is_typed_with_the_built_in_default(monkeypatch: p
         parent = await llm_records.start_record(agent_id="planner-task-golden", task_id="task-golden")
         settings = replace(resolve(AgentType.ADVISOR, {}), profile=builtin_resolved_profile())
         child = spawn.ChildRun(spawn.SpawnKind.ADVISOR, SystemPrompt("Answer from the request alone.", {}),
-                               "Which strategy?", timeout_s=10, role=AgentType.ADVISOR)
+                               "Which strategy?", timeout_s=10, role=AgentType.ADVISOR, use_id="advisor")
         await spawn.spawn(spawn.SpawnKind.ADVISOR, spawn.SpawnParent("task-golden", "step-golden", parent),
                           {"why": "x"}, {"language": "Python"}, settings, 0.2, child=child,
                           runtime_root=tmp_path / "runtime", claude_bin=executable)

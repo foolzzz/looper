@@ -114,6 +114,37 @@ def test_engine_settings_switch_failure_typing(tmp_path, monkeypatch):
     run_db(body, monkeypatch, timeout=60)
 
 
+@pytest.mark.parametrize("stored", ["off", "record", "act"])
+def test_existing_explicit_stored_value_is_kept(tmp_path, monkeypatch, stored):
+    from looper.agents import failure_handling, failures
+    from looper.db import connection, system_settings
+
+    async def body(pool):
+        await system_settings.put_settings({failures.SETTING_KEY: stored}, pool=pool)
+        await connection.ensure_schema(pool)
+        assert (await system_settings.get_settings([failures.SETTING_KEY], pool=pool)).get(failures.SETTING_KEY) == stored
+        mode = await failures.typing_mode(pool=pool)
+        assert mode.value == stored
+        service = failure_handling.FailureHandlingService(pool=pool, mode=mode)
+        monkeypatch.setattr(failure_handling, "_service", service)
+        try:
+            async with v1_api(tmp_path, pool) as call:
+                status, answer = await call("engine_settings.get")
+                assert status == 200 and answer["result"] == {"failure_typing": {
+                    "value": stored, "source": "setting", "built_in": "record"}}
+                status, answer = await call("runs.failures")
+                assert status == 200 and answer["result"]["failure_typing"] == stored
+            found = await failures.recorded(None, None, failures.Evidence(), given=failures.TIMED_OUT)
+            if stored == "off":
+                assert found is None
+            else:
+                assert found == failures.TIMED_OUT
+        finally:
+            await service.close()
+
+    run_db(body, monkeypatch, timeout=60)
+
+
 def test_failure_counts_and_run_reads(tmp_path, monkeypatch, fixed_clock):
     async def body(pool):
         await _failed(pool, "worker-1", "quota", "usage_limit")
