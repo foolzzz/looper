@@ -91,12 +91,12 @@ class DrainState:
             self._poll_timer.cancel()
             self._poll_timer = None
 
-    def poll(self) -> dict[str, Any]:
+    def poll(self, *, pin_keepable: bool = False) -> dict[str, Any]:
         """Renew the controller lease, independently of its deadline to stop the process."""
         self._clear_poll_timer()
         if self.draining and self._poll_timeout is not None:
             self._poll_timer = asyncio.get_running_loop().call_later(self._poll_timeout, self._poll_lost)
-        return self.snapshot()
+        return self.snapshot(pin_keepable=pin_keepable)
 
     def _poll_lost(self) -> None:
         logger.warning("drain controller polls stopped; resuming admission")
@@ -112,7 +112,7 @@ class DrainState:
         logger.info("drain phase=serving")
         return self.snapshot()
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, pin_keepable: bool = False) -> dict[str, Any]:
         waiting: dict[str, Any] = {"runs": [], "manager_turns": [], "planner_turns": [],
                                    "gates": 0, "waits": 0, "consults": 0, "starting": 0}
         for source in self._sources:
@@ -132,8 +132,9 @@ class DrainState:
         status = self._status
         deadline_passed = bool(status.deadline and self._clock() >= status.deadline)
         # Pin before the snapshot is returned, so a keepable run cannot finish between this count and the pin.
+        # pin_keepable commits that pin while a turns drain is still blocked, before drained or the server deadline.
         if (self.draining and status.scope is DrainScope.TURNS
-                and (status.phase is DrainPhase.DRAINED or deadline_passed)):
+                and (status.phase is DrainPhase.DRAINED or deadline_passed or pin_keepable)):
             for pin in list(self._pins):
                 pin()
         return {"phase": status.phase.value, "scope": status.scope.value if status.scope else None,

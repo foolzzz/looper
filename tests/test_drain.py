@@ -406,3 +406,24 @@ def test_replayed_manager_message_waits_for_http_readiness(agent_db, tmp_path, m
             await bus.shutdown()
 
     asyncio.run(run())
+
+
+def test_pin_keepable_pins_only_a_blocked_turns_drain():
+    now = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    drain = DrainState(clock=lambda: now)
+    pinned = []
+    drain.add_pin(lambda: pinned.append("pin"))
+    drain.add_source(lambda: {"manager_turns": ["manager"]})
+    status = drain.begin(DrainScope.TURNS, 180)
+    assert status["phase"] == "draining" and status["deadline_passed"] is False
+    assert pinned == []
+    assert drain.snapshot()["phase"] == "draining" and pinned == []
+    assert drain.poll(pin_keepable=True)["phase"] == "draining"
+    assert pinned == ["pin"]
+    drain.cancel()
+    drain.begin(DrainScope.RUNS, 30)
+    assert drain.poll(pin_keepable=True)["phase"] == "draining"
+    assert pinned == ["pin"]
+    drain.cancel()
+    assert drain.poll(pin_keepable=True)["phase"] == "serving"
+    assert pinned == ["pin"]

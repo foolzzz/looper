@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import logging
+import threading
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock
 
@@ -187,3 +189,322 @@ def test_a_run_that_ended_before_the_snapshot_is_not_counted(tmp_path):
             await bus.shutdown()
 
     asyncio.run(run())
+
+
+def _handover_record(worker_id):
+    return {'worker_id': worker_id, 'outcome': 'finished', 'role': 'worker', 'task_id': 'step-1',
+            'plan_id': 'plan-1', 'parent_task_id': 'task-1', 'message_type': 'work_result',
+            'result': {'status': 'completed', 'summary': 'done'}}
+
+
+def test_every_pinned_run_lands_in_one_typed_bucket(tmp_path):
+    """Detached, busy and a failed detach are three outcomes. The return value stays DetachKind groups."""
+    from looper.agents.kept_run import DetachOutcome
+
+    async def run():
+        drain = DrainState()
+        pool, bus = _pool(tmp_path, drain)
+        busy = _handle(tmp_path, 'busy-run')
+        failed = _handle(tmp_path, 'failed-run')
+        live = _handle(tmp_path, 'live-run')
+        busy.detach = AsyncMock(return_value=DetachOutcome(DetachKind.BUSY))
+        failed.detach = AsyncMock(side_effect=RuntimeError('boom'))
+        live._process.stdout.idle.set()
+        live._process.stdout.delivered = 3
+        tasks = []
+        for handle in (busy, failed, live):
+            process = _track(pool, handle, keepable=True)
+            pool._recorders[process.worker_id] = Mock()
+            held = asyncio.Event()
+            task = asyncio.create_task(held.wait())
+            pool._tasks[process.worker_id] = task
+            tasks.append((held, task))
+        try:
+            async with asyncio.timeout(5):
+                assert drain.begin(DrainScope.TURNS)['phase'] == 'drained'
+                grouped = await pool.detach_kept(epoch=1, timeout=1)
+                assert grouped == {DetachKind.DETACHED: ['live-run'], DetachKind.BUSY: ['busy-run']}
+                census = json.loads((tmp_path / '.local' / 'kept-handover.json').read_text())
+                unresolved = {item['worker_id']: item['outcome'] for item in census['unresolved']}
+                assert unresolved == {'busy-run': 'busy', 'failed-run': 'detach_failed'}
+                assert census['detached'] == ['live-run'] and census['finished'] == []
+                names = set(census['detached']) | {item['worker_id'] for item in census['finished']} | set(unresolved)
+                assert names == {'busy-run', 'failed-run', 'live-run'}
+        finally:
+            for held, task in tasks:
+                held.set()
+                task.cancel()
+            await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_a_pinned_run_that_ends_without_a_result_is_no_result(tmp_path):
+    async def run():
+        drain = DrainState()
+        pool, bus = _pool(tmp_path, drain)
+        handle = _handle(tmp_path, 'empty-run')
+        process = _track(pool, handle, keepable=True)
+        started = asyncio.Event()
+
+        async def execute():
+            started.set()
+            await asyncio.Event().wait()
+            return {'status': 'completed', 'summary': 'should not be stored'}
+
+        reply = RunReply(planner_address('task-1'), 'empty', {})
+        task = asyncio.create_task(pool._finish_run(process, None, reply, execute))
+        pool._tasks[process.worker_id] = task
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+                assert drain.begin(DrainScope.TURNS)['phase'] == 'drained'
+                task.cancel()
+                await pool._handover_parked.wait()
+                assert pool._unresolved_during_handover['empty-run'].value == 'no_result'
+                assert 'empty-run' not in pool._finished_during_handover
+                assert await pool.detach_kept(epoch=1, timeout=1) == {}
+                census = json.loads((tmp_path / '.local' / 'kept-handover.json').read_text())
+                assert census['unresolved'] == [{'worker_id': 'empty-run', 'outcome': 'no_result'}]
+                assert census['detached'] == [] and census['finished'] == []
+        finally:
+            pool._snapshot_done.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_finishing_cleanup_that_exceeds_the_budget_is_unresolved(tmp_path, monkeypatch):
+    from looper.agents.tiers import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod, 'KEPT_DETACH_BUDGET_SEC', 0.05)
+
+    async def run():
+        drain = DrainState()
+        pool, bus = _pool(tmp_path, drain)
+        handle = _handle(tmp_path, 'finishing-run')
+        process = _track(pool, handle, keepable=True)
+        held = asyncio.Event()
+        task = asyncio.create_task(held.wait())
+        pool._tasks[process.worker_id] = task
+        try:
+            async with asyncio.timeout(5):
+                assert drain.begin(DrainScope.TURNS)['phase'] == 'drained'
+                grouped = await pool.detach_kept(epoch=1, timeout=1)
+                assert grouped.get(DetachKind.FINISHING) == ['finishing-run']
+                census = json.loads((tmp_path / '.local' / 'kept-handover.json').read_text())
+                assert census['unresolved'] == [{'worker_id': 'finishing-run', 'outcome': 'finishing'}]
+                assert census['detached'] == [] and census['finished'] == []
+        finally:
+            held.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_ended_and_lost_handles_are_not_keepable_or_pinned(tmp_path):
+    async def run():
+        drain = DrainState()
+        pool, bus = _pool(tmp_path, drain)
+        ended = _handle(tmp_path, 'ended-handle')
+        ended.state = KeptRunState.ENDED
+        lost = _handle(tmp_path, 'lost-handle')
+        lost.state = KeptRunState.LOST
+        attached = _handle(tmp_path, 'attached-handle')
+        for handle in (ended, lost, attached):
+            _track(pool, handle, keepable=True)
+        held = asyncio.Event()
+        task = asyncio.create_task(held.wait())
+        pool._tasks['attached-handle'] = task
+        try:
+            async with asyncio.timeout(5):
+                status = drain.begin(DrainScope.TURNS)
+                waiting = {row['worker_id']: row['keepable'] for row in pool.drain_waiting()['runs']}
+                assert waiting == {'ended-handle': False, 'lost-handle': False, 'attached-handle': True}
+                assert status['phase'] == 'draining'
+                assert pool._handover_pins == set()
+                assert drain.poll(pin_keepable=True)['phase'] == 'draining'
+                assert pool._handover_pins == {'attached-handle'}
+        finally:
+            held.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_cancelling_the_snapshot_wait_still_releases_the_directory(tmp_path):
+    async def run():
+        drain = DrainState()
+        pool, bus = _pool(tmp_path, drain)
+        handle = _handle(tmp_path, 'cancel-run')
+        released = asyncio.Event()
+        real_release = type(handle).release
+
+        def release():
+            released.set()
+            real_release(handle)
+
+        handle.release = release
+        process = _track(pool, handle, keepable=True)
+        finish = asyncio.Event()
+
+        async def execute():
+            await finish.wait()
+            return {'status': 'completed', 'summary': 'done'}
+
+        reply = RunReply(planner_address('task-1'), 'cancel', {})
+        task = asyncio.create_task(pool._finish_run(process, None, reply, execute))
+        pool._tasks[process.worker_id] = task
+        try:
+            async with asyncio.timeout(5):
+                assert drain.begin(DrainScope.TURNS)['phase'] == 'drained'
+                finish.set()
+                await pool._handover_parked.wait()
+                assert not released.is_set()
+                assert (handle.run_dir / 'marker').is_file()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                assert released.is_set()
+                assert not (handle.run_dir / 'marker').exists()
+        finally:
+            finish.set()
+            pool._snapshot_done.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_detach_waits_for_a_parked_release(tmp_path):
+    async def run():
+        drain = DrainState()
+        pool, bus = _pool(tmp_path, drain)
+        handle = _handle(tmp_path, 'parked-run')
+        started = asyncio.Event()
+        gate = threading.Event()
+        loop = asyncio.get_running_loop()
+        real_release = type(handle).release
+
+        def release():
+            loop.call_soon_threadsafe(started.set)
+            assert gate.wait(5)
+            real_release(handle)
+
+        handle.release = release
+        process = _track(pool, handle, keepable=True)
+        finish = asyncio.Event()
+
+        async def execute():
+            await finish.wait()
+            return {'status': 'completed', 'summary': 'done'}
+
+        reply = RunReply(planner_address('task-1'), 'parked', {})
+        task = asyncio.create_task(pool._finish_run(process, None, reply, execute))
+        pool._tasks[process.worker_id] = task
+        detach_task = None
+        try:
+            async with asyncio.timeout(5):
+                assert drain.begin(DrainScope.TURNS)['phase'] == 'drained'
+                finish.set()
+                await pool._handover_parked.wait()
+                detach_task = asyncio.create_task(pool.detach_kept(epoch=1, timeout=1))
+                await started.wait()
+                assert not detach_task.done()
+                gate.set()
+                await detach_task
+                assert not (handle.run_dir / 'marker').exists()
+        finally:
+            gate.set()
+            finish.set()
+            pool._snapshot_done.set()
+            task.cancel()
+            if detach_task is not None:
+                detach_task.cancel()
+            await asyncio.gather(task, *( [detach_task] if detach_task is not None else []), return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_a_parked_release_that_exceeds_the_budget_is_logged(tmp_path, monkeypatch, caplog):
+    from looper.agents.tiers import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod, 'KEPT_DETACH_BUDGET_SEC', 0.05)
+    caplog.set_level(logging.WARNING, logger='looper.agents.tiers.worker')
+
+    async def run():
+        drain = DrainState()
+        pool, bus = _pool(tmp_path, drain)
+        handle = _handle(tmp_path, 'slow-release')
+        gate = threading.Event()
+        real_release = type(handle).release
+
+        def release():
+            gate.wait(5)
+            real_release(handle)
+
+        handle.release = release
+        process = _track(pool, handle, keepable=True)
+        finish = asyncio.Event()
+
+        async def execute():
+            await finish.wait()
+            return {'status': 'completed', 'summary': 'done'}
+
+        reply = RunReply(planner_address('task-1'), 'slow', {})
+        task = asyncio.create_task(pool._finish_run(process, None, reply, execute))
+        pool._tasks[process.worker_id] = task
+        try:
+            async with asyncio.timeout(5):
+                assert drain.begin(DrainScope.TURNS)['phase'] == 'drained'
+                finish.set()
+                await pool._handover_parked.wait()
+                await pool.detach_kept(epoch=1, timeout=1)
+        finally:
+            gate.set()
+            finish.set()
+            pool._snapshot_done.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+    assert any('exceeded the' in record.message and 'no_detach' in record.message for record in caplog.records)
+
+
+def test_finished_handover_is_removed_only_after_delivery(tmp_path):
+    from looper.agents.tiers.worker import acknowledge_kept_result, kept_handover_path, write_kept_handover
+
+    finished = _handover_record('ended-in-window')
+    write_kept_handover(tmp_path, 7, ['live-run'], [finished], [])
+    pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+    pool.load_kept_handover()
+    path = kept_handover_path(tmp_path)
+    assert path.is_file()
+    assert pool.peek_finished('ended-in-window')['result']['summary'] == 'done'
+    acknowledge_kept_result(tmp_path, 'ended-in-window')
+    assert not path.exists()
+
+
+def test_adopt_finished_checks_the_step_hold(tmp_path):
+    from looper.agents.kept_run import AdoptFailure, AdoptOutcome, RunHold
+    from looper.agents.tiers.worker import adopt_finished
+
+    pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+    pool._handover_results['ended-in-window'] = _handover_record('ended-in-window')
+    mismatch = adopt_finished(pool, 'ended-in-window', RunHold('other-task', 'step-1', AgentType.WORKER))
+    assert mismatch is not None
+    assert mismatch.outcome is AdoptOutcome.FAILED
+    assert mismatch.failure is AdoptFailure.HOLD_MISMATCH
+    assert pool.peek_finished('ended-in-window') is not None
+    matched = adopt_finished(pool, 'ended-in-window', RunHold('task-1', 'step-1', AgentType.WORKER))
+    assert matched is not None and matched.outcome is AdoptOutcome.FINISHED
+    assert pool.peek_finished('ended-in-window') is None

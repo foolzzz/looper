@@ -251,7 +251,7 @@ from .planner_protocol import (
     reply_contract,
 )
 
-from .worker import WORKER_INPUT_DELIVERY_TIMEOUT
+from .worker import WORKER_INPUT_DELIVERY_TIMEOUT, acknowledge_kept_result
 from ..runtimes.channel import DeliveryResult
 
 logger = logging.getLogger(__name__)
@@ -4440,6 +4440,7 @@ class PlannerAgent:
                            step.reviewer_id if status == "completed" else None) == ended_run_id]
         repeat = []
         adopted = 0
+        finished_handovers = []
         for step, status in cut_off:
             if step.status != status:
                 continue
@@ -4466,8 +4467,18 @@ class PlannerAgent:
                     await self._activity("phase", f"{role.value.title()} {run_id} could not carry on across the "
                                          f"restart ({result.failure}); running the step again", worker=run_id, category=db_activity.ActivityCategory.PROGRESS)
                 if result.outcome is AdoptOutcome.FINISHED and isinstance(result.handover, Mapping):
-                    if await self._deliver_finished_handover(run_id, result.handover):
-                        continue
+                    # Deliver only after every cut-off adoption, so a live sibling is adopted
+                    # before a finished result checks the task cap.
+                    finished_handovers.append((step, status, run_id, result.handover))
+                    continue
+                if result.outcome is AdoptOutcome.FINISHED:
+                    logger.info("planner %s run %s finished before detach without a handover; running the step again",
+                                self._task_id, run_id)
+            repeat.append((step, status))
+        for step, status, run_id, record in finished_handovers:
+            if await self._deliver_finished_handover(run_id, record):
+                acknowledge_kept_result(self._runtime_root, run_id)
+                continue
             repeat.append((step, status))
         redispatched = decisions = 0
         try:

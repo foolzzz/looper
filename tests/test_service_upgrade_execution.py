@@ -2263,3 +2263,77 @@ def test_online_backup_waits_for_preflight_admission(deployment, monkeypatch, bl
     assert observed == ([] if blocked else [["preflight"]])
     if blocked:
         assert set(deployment.events) == {"preflight"} and deployment.state.running
+
+
+def test_unresolved_pinned_runs_count_in_kept_before_and_name_the_outcome(deployment):
+    path = deployment.root / ".local" / "kept-handover.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "format": 1, "pid": 123456789, "detached": ["still-running"],
+        "finished": [_handover("ended-in-window")],
+        "unresolved": [{"worker_id": "busy-run", "outcome": "busy"}]}))
+    deployment.responses.status["keepers"] = {"mode": "on", "pending": 0, "adopted_at_start": 1}
+    deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
+        {"worker_id": "still-running", "role": "worker", "keepable": True},
+        {"worker_id": "ended-in-window", "role": "worker", "keepable": True},
+        {"worker_id": "busy-run", "role": "worker", "keepable": True}]}}]
+    assert cli.main(["service", "upgrade"]) == 0
+    data = report(deployment)
+    assert data["kept_before"] == 2
+    assert data["finished_before_detach"] == [{"worker_id": "ended-in-window", "outcome": "finished"}]
+    assert data["unresolved_before_detach"] == [{"worker_id": "busy-run", "outcome": "busy"}]
+    assert data["adopted"] == 1
+    assert data["alerts"] == [{"level": "P1", "message":
+                               "adopted 1 of 2 kept runs; no delivered result: busy-run (busy)"}]
+
+
+@pytest.mark.parametrize("turns_timeout,drain_timeout", [(2, 8), (30, 2)])
+def test_stop_path_pins_keepable_runs_before_the_server_deadline(deployment, turns_timeout, drain_timeout):
+    deployment.responses.status["keepers"] = {"mode": "on", "pending": 0, "adopted_at_start": 1}
+    calls = []
+    operation = deployment.host.system_operation
+
+    def wrapped(port, token, name, args, **kwargs):
+        calls.append((name, dict(args) if isinstance(args, dict) else args, list(deployment.events)))
+        return operation(port, token, name, args, **kwargs)
+
+    deployment.host.system_operation = wrapped
+    deployment.statuses[:] = [{"phase": "draining", "deadline_passed": False, "waiting": {
+        "runs": [{"worker_id": "kept-worker", "role": "worker", "keepable": True}],
+        "manager_turns": ["manager"]}}]
+    mgr = service.manager(deployment.host, "test")
+    plan = UpgradePlan(UpgradeKind.CONTROL_PLANE, (), ("control_plane",))
+    service._execute_plan(deployment.host, mgr, port=18841, root=deployment.root,
+        log_path=deployment.root / "logs/serve.log", plan=plan, running=manifest(), target=None,
+        installer=None, timeout=120, drain_timeout=drain_timeout, turns_timeout=turns_timeout, no_force=False)
+    pins = [events for name, args, events in calls
+            if name == "drain_status" and isinstance(args, dict) and args.get("pin_keepable") is True]
+    assert pins and all("stop" not in events for events in pins)
+    assert len(pins) == 1
+    assert "stop" in deployment.events
+
+
+def test_no_force_cancel_does_not_alert_that_adoption_was_not_observed(deployment):
+    calls = []
+    operation = deployment.host.system_operation
+
+    def wrapped(port, token, name, args, **kwargs):
+        calls.append((name, dict(args) if isinstance(args, dict) else args))
+        return operation(port, token, name, args, **kwargs)
+
+    deployment.host.system_operation = wrapped
+    deployment.statuses[:] = [{"phase": "draining", "deadline_passed": False, "waiting": {
+        "runs": [{"worker_id": "kept-worker", "role": "worker", "keepable": True}],
+        "manager_turns": ["manager"]}}]
+    mgr = service.manager(deployment.host, "test")
+    plan = UpgradePlan(UpgradeKind.CONTROL_PLANE, (), ("control_plane",))
+    with pytest.raises(service.ServiceError, match="--no-force"):
+        service._execute_plan(deployment.host, mgr, port=18841, root=deployment.root,
+            log_path=deployment.root / "logs/serve.log", plan=plan, running=manifest(), target=None,
+            installer=None, timeout=120, drain_timeout=8, turns_timeout=2, no_force=True)
+    data = report(deployment)
+    assert data["adopted"] is None and data["kept_before"] == 1
+    assert "stop" not in deployment.events
+    assert not any("adoption was not observed" in item.get("message", "") for item in data.get("alerts") or [])
+    assert not any(name == "drain_status" and isinstance(args, dict) and args.get("pin_keepable") is True
+                   for name, args in calls)

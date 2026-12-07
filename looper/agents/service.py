@@ -1924,6 +1924,17 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                             for role in ("manager", "planner")
                             for agent_id in status.get("waiting", {}).get(f"{role}_turns", [])]
                 if phase == "drained" or passed:
+                    # The server pins when the turns drain is drained or its own deadline has passed.
+                    # turns_timeout and the CLI clock can stop first, while phase is still draining:
+                    # pin on that stop path only. --no-force already raised above, so this is a real stop.
+                    if control_plane and phase != "drained" and not status.get("deadline_passed"):
+                        status = host.system_operation(
+                            port, token, "drain_status", {"pin_keepable": True}, address=address,
+                            timeout=_UPGRADE_READ_TIMEOUT_SECONDS)
+                        if status.get("phase") not in ("draining", "drained"):
+                            raise ServiceError("drain was cancelled; deployment stopped")
+                        runs = status.get("waiting", {}).get("runs", [])
+                        report["kept_before"] = sum(row.get("keepable") is True for row in runs)
                     break
                 host.sleep(_POLL_SECONDS)
                 status = _upgrade_drain_status(host, port, token, address)
@@ -1934,12 +1945,17 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             if control_plane:
                 handover = _kept_handover_for(root, before)
                 if handover is not None:
-                    # Count runs that were detached. Runs that finished inside the window are a separate outcome.
-                    report["kept_before"] = len(handover["detached"])
+                    # Detached and unresolved runs were pinned. A finished result is a separate outcome.
+                    unresolved = [
+                        {"worker_id": item["worker_id"], "outcome": item["outcome"]}
+                        for item in handover.get("unresolved") or []]
+                    report["kept_before"] = len(handover["detached"]) + len(unresolved)
                     finished = [{"worker_id": item["worker_id"], "outcome": "finished"}
                                 for item in handover["finished"]]
                     if finished:
                         report["finished_before_detach"] = finished
+                    if unresolved:
+                        report["unresolved_before_detach"] = unresolved
             if installer:
                 expected = installer()
                 report["installed_package_version"] = target.version
@@ -1959,10 +1975,14 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                 report["adopted"] = keepers.get("adopted_at_start", 0)
                 report["failed_after_start"] = keepers.get("failed_after_start", {})
                 report["ended_at_start"] = keepers.get("ended_at_start", {})
+                unresolved = report.get("unresolved_before_detach") or []
                 if (report["adopted"] < report["kept_before"] or any(report["failed_after_start"].values())
-                        or any(report["ended_at_start"].values())):
-                    report["alerts"] = [{"level": "P1", "message":
-                        f"adopted {report['adopted']} of {report['kept_before']} kept runs"}]
+                        or any(report["ended_at_start"].values()) or unresolved):
+                    message = f"adopted {report['adopted']} of {report['kept_before']} kept runs"
+                    if unresolved:
+                        message += "; no delivered result: " + ", ".join(
+                            f"{item['worker_id']} ({item['outcome']})" for item in unresolved)
+                    report["alerts"] = [{"level": "P1", "message": message}]
         elif installer:
             expected = installer()
             report["installed_package_version"] = target.version
@@ -2074,7 +2094,8 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             report["running_code_fingerprint_error"] = "the service is not serving"
             if not isinstance(exc, _InstallFailed):
                 report["restart_hint"] = "looper service restart"
-        if control_plane and report.get("adopted") is None and report.get("kept_before"):
+        if (control_plane and stop_attempted and report.get("adopted") is None
+                and report.get("kept_before")):
             report.setdefault("alerts", []).append(
                 {"level": "P1", "message": "adoption was not observed"})
         line = _deploy_report(report, log_path)
