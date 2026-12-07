@@ -173,8 +173,10 @@ def test_batched_completion_reply_for_failed_run_opens_the_24_hour_window(
         await env.ok("POST", "/api/v1/schedule_admin/update",
                      {"schedule_id": sid, "fields": {"notify_target": TARGET}})
         event_id = await env.pool.fetchval(
-            "INSERT INTO manager_events (manager_id, kind, state, payload) "
-            "VALUES ('default', 'schedule_run', 'sending', '{}'::jsonb) RETURNING id")
+            "INSERT INTO manager_events (manager_id, kind, origin, target_kind, channel_id, chat, dedupe_key, "
+            "payload, fallback, state) VALUES ('default', 'schedule_run', 'schedule', 'dm', 'channel-telegram', "
+            "$1, $2, '{}'::jsonb, '[]'::jsonb, 'sending') RETURNING id",
+            TELEGRAM_CHAT, f"run:{run_id}")
         outcome, error = await env.scheduler._notifier.post_run_message(
             run_id, "channel-telegram", TELEGRAM_CHAT, "failed run text", event_id, send=False)
         assert (outcome, error) == (PostOutcome.SENT, None)
