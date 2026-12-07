@@ -1,5 +1,5 @@
 """The memory path on an obs-srv knowledge vault, end to end around the writer: the closeout routes to proposals, a
-confirmation made on the dashboard is written, and the commit-attention notice does not run git for obs-srv."""
+confirmation made on the dashboard is written, and the commit-attention notice stays without running git."""
 
 from __future__ import annotations
 
@@ -114,6 +114,8 @@ def test_the_commit_attention_does_not_run_git_for_an_obs_srv_vault(monkeypatch,
             raise AssertionError("git ran for an obs-srv vault")
 
         monkeypatch.setattr(vault, "_git", no_git)
-        assert await vault_commit_attention.pending(db=pool) == []
+        [row] = await vault_commit_attention.pending(db=pool)
+        assert row["state"] == "no_local_repository"
+        assert row["reason"].startswith("hook_rejected")
 
     run_db(check, monkeypatch, timeout=40)

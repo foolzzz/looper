@@ -69,11 +69,7 @@ def _pending(value: dict[str, Any], *, local: bool = True) -> bool | None:
 
 
 async def pending(*, db: Any = None) -> list[dict[str, Any]]:
-    """Unmerged, preserved branches, oldest first; an unreadable source raises. With an obs-srv vault there is no
-    local repository to ask: an older notice of a files vault is not looked at (that directory is no longer read)."""
-    config, _ = await vault.load_any()
-    if config is not None and config.backend == vault.OBS_SRV:
-        return []
+    """Unmerged, preserved branches, oldest first; an unreadable source raises."""
     rows = await (db or connection.get_pool()).fetch(
         "SELECT key, value, updated_at FROM system_settings WHERE key LIKE $1 ORDER BY updated_at, key",
         _PREFIX + "%")
