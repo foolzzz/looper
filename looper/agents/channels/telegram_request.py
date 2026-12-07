@@ -65,6 +65,35 @@ def failed_before_send(exc: Exception) -> bool:
     return isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
 
 
+def _http_write_error(code: int, payload: bytes) -> TelegramWriteError | None:
+    """The one status classification for a Telegram write. ``None`` means the call succeeded.
+
+    HTTP 408 is unknown even when the body carries ``retry_after``. Callers raise that error
+    before python-telegram-bot parses the body, because the library raises ``RetryAfter`` for
+    any ``retry_after`` field before it reads the status.
+    """
+    if code < 400:
+        return None
+    try:
+        response = json.loads(payload)
+    except (ValueError, TypeError):
+        response = {}
+    if not isinstance(response, dict):
+        response = {}
+    parameters = response.get('parameters')
+    retry_after = parameters.get('retry_after') if isinstance(parameters, dict) else None
+    if code == 429:
+        classification = ErrorClass.RATE_LIMITED
+    elif code == 408:
+        classification = ErrorClass.UNKNOWN
+    elif code < 500:
+        classification = ErrorClass.REJECTED
+    else:
+        classification = ErrorClass.UNKNOWN
+    return TelegramWriteError(response.get('description') or f'Telegram HTTP {code}',
+                              classification, retry_after)
+
+
 class GatedRequest(HTTPXRequest):
     def __init__(self, gateway, *, enabled, inner=None, startup_gate=None, **kwargs):
         super().__init__(**kwargs)
@@ -80,8 +109,14 @@ class GatedRequest(HTTPXRequest):
             await self.startup_gate.wait(f"{self.gateway.channel_id}.{method}")
         if method not in WRITE_METHODS or not (self.enabled() or outbox_attempt.get()):
             code, payload = await raw(url=url, **kwargs)
-            if method in WRITE_METHODS and code < 400:
-                note_transport_accepted()
+            if method in WRITE_METHODS:
+                # Unknown statuses stay unknown before the library parses them. A 408 body
+                # that carries retry_after would otherwise become RetryAfter and look rejected.
+                error = _http_write_error(code, payload)
+                if error is not None and error.error_class is ErrorClass.UNKNOWN:
+                    raise error
+                if code < 400:
+                    note_transport_accepted()
             return code, payload
 
         async def call():
@@ -90,20 +125,9 @@ class GatedRequest(HTTPXRequest):
             except Exception as exc:
                 safe = failed_before_send(exc)
                 raise TelegramWriteError(str(exc), ErrorClass.TRANSIENT if safe else ErrorClass.UNKNOWN) from exc
-            if code >= 400:
-                try:
-                    response = json.loads(payload)
-                except (ValueError, TypeError):
-                    response = {}
-                if not isinstance(response, dict):
-                    response = {}
-                parameters = response.get('parameters')
-                retry_after = parameters.get('retry_after') if isinstance(parameters, dict) else None
-                classification = (ErrorClass.RATE_LIMITED if code == 429 else
-                                  ErrorClass.UNKNOWN if code == 408 else
-                                  ErrorClass.REJECTED if code < 500 else ErrorClass.UNKNOWN)
-                raise TelegramWriteError(response.get('description') or f'Telegram HTTP {code}',
-                                         classification, retry_after)
+            error = _http_write_error(code, payload)
+            if error is not None:
+                raise error
             note_transport_accepted()
             return code, payload
 

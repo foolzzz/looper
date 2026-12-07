@@ -12465,7 +12465,11 @@ implementation supplies it and is retested.
   so a path split across chunks cannot escape redaction. With `channels.outbound.enabled` off (the default),
   Lark and Telegram send answers directly. A definite pre-send failure or rate limit retries within the outbox
   limits. An exhausted retryable answer stays unsettled with a terminal checkpoint. The journal records
-  completed Telegram chunks so replay resumes from the next chunk. An unkeyed send whose outcome is unknown
+  completed Telegram chunks so replay resumes from the next chunk. A direct or group notice that failed before
+  the platform could accept a part stays in that journal, including chunks already accepted, and a later send
+  continues at the unsent part. A definite platform rejection still settles the notice. An HTTP 408 on a direct
+  send, including a body that carries `retry_after`, is an unknown outcome and does not fall back to plain text;
+  the outbox uses the same classification. An unkeyed send whose outcome is unknown
   is surfaced as uncertain. Failed answers close any open status line with a send failure and record a
   terminal row for Needs you. Successful direct sends create no outbox rows. Settings → Chat reads and updates
   `outbound_enabled` through the separate operator-only `outbound_gateway.get/update` operations; the existing
@@ -12513,7 +12517,7 @@ implementation supplies it and is retested.
   | --- | --- |
   | Non-polling `GatedRequest(HTTPXRequest)` | `sendMessage`, `editMessageText`, `setMessageReaction`, `sendDocument`, `sendPhoto`, `sendChatAction`, `setMyCommands` and `answerCallbackQuery` use the gateway, with limits shared by bot identity. Edits use `chat_id:message_id`. Reads and durable `PollingRequest` bypass it. |
   | Answers, notices, progress, command replies, posts, cards and notifications | Each chunk enters the outbox. Envelope ids derive stable per-chunk keys; caller keys win for posts and notifications. A rejected formatted chunk or card can replace only its own row's body with plain text. Earlier chunks are retained. The existing MarkdownV2 format stays in use; the same outbox rule covers HTML bodies. |
-  | Lost responses and restart | Telegram has no platform idempotency key. An unknown attempt, and a `sending` row that already has an attempt timestamp, becomes `uncertain` and is not resent. A `sending` row with no attempt timestamp has not reached the platform: recovery returns it to pending and the next start sends it once. A graceful stop or a cancellation after the timestamp but before the platform call also sends once. A delivery task cancelled before it starts is released by the scanner that is still running, and that row is sent once; a cancel after the platform has accepted the call is not released. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; HTTP 408 stays unknown, and all remaining 4xx responses are rejected. |
+  | Lost responses and restart | Telegram has no platform idempotency key. An unknown attempt, and a `sending` row that already has an attempt timestamp, becomes `uncertain` and is not resent. A `sending` row with no attempt timestamp has not reached the platform: recovery returns it to pending and the next start sends it once. A graceful stop or a cancellation after the timestamp but before the platform call also sends once. A delivery task cancelled before it starts is released by the scanner that is still running, and that row is sent once; a cancel after the platform has accepted the call is not released. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; HTTP 408 stays unknown even when its body carries `retry_after`, because that status is classified before the Bot API library parses the response; all remaining 4xx responses are rejected. |
 
   Telegram uses the same configurable per-bot limits; there are no hardcoded per-chat caps.
   The [official FAQ](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)

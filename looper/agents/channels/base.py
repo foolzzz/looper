@@ -208,6 +208,9 @@ class DeliveryReceipt:
     failure: DeliveryFailure | None = None  # when not ``success``: why, if not SEND_FAILED
     outcome: PostOutcome | None = None
     pending: bool = False
+    # A part failed before the platform could accept it, so the journal keeps the envelope and a later
+    # send resumes it. A platform rejection leaves this false and stays terminal.
+    provably_unsent: bool = False
 
     @classmethod
     def uncertain(cls, channel: str) -> DeliveryReceipt:

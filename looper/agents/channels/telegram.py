@@ -759,7 +759,9 @@ class TelegramChannelAdapter(ChannelAdapter):
                             self._app.bot.send_message(chat_id=chat_id, text=chunk, **kwargs),
                             lambda key=key: progress.sent(key))
                 except Exception as exc:
-                    outcome = PostOutcome.REJECTED if failed_before_send(exc) else _post_outcome(exc)
+                    before_send = failed_before_send(exc)
+                    unsent = before_send and not progress.accepted(key)
+                    outcome = PostOutcome.REJECTED if before_send else _post_outcome(exc)
                     if not progress.accepted(key):
                         progress.finish_part(key, outcome)
                     if formatted and not progress.accepted(key) and _can_fallback_plain_text(exc):
@@ -767,7 +769,7 @@ class TelegramChannelAdapter(ChannelAdapter):
                     logger.warning("telegram delivery failed: %s", exc)
                     receipt_outcome = PostOutcome.UNKNOWN if (index > 0 or outcome is PostOutcome.UNKNOWN) else outcome
                     return DeliveryReceipt(channel="telegram", success=False, error=redact(str(exc)),
-                                           outcome=receipt_outcome)
+                                           outcome=receipt_outcome, provably_unsent=unsent)
                 progress.sent(key)
                 external_id = str(message.message_id)
             return DeliveryReceipt(channel="telegram", success=True, external_id=external_id)
@@ -1148,7 +1150,10 @@ class TelegramChannelAdapter(ChannelAdapter):
                 self.record_envelope_delivery(envelope, receipt)
                 # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
                 # landing in them must not leave the sent message undelivered, or a restart would send it again.
-                if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
+                # A notice the platform rejected, or whose outcome is unknown, is terminal. A part that failed
+                # before the platform could accept it stays in the journal, with chunks already accepted.
+                if not receipt.pending and (receipt.success or (
+                        envelope.message_type == MessageType.CHAT_NOTICE and not receipt.provably_unsent)):
                     settle_sent(self._bus, envelope)
                 if envelope.metadata.get("proactive"):
                     route = envelope.metadata.get("reply_route")

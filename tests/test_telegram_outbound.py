@@ -73,6 +73,18 @@ def answer(text):
                            metadata={'reply_route': {'chat_id': '7'}})
 
 
+def notice(group=False, text=None):
+    from looper.agents.task_notice import Notice, NotifyChannel
+
+    body = 'a' * 4000 + 'b' if text is None else text
+    return MessageEnvelope(
+        'unsent-notice', 'corr', '2026-12-06T00:00:00Z', MANAGER_ADDRESS, channel_address('telegram'),
+        MessageType.CHAT_NOTICE, Notice(
+            NotifyChannel.TELEGRAM, NotifyTarget(TargetKind.CHAT, '7', group=group),
+            body, channel_id='channel-telegram').payload(),
+    )
+
+
 def test_request_retries_telegram_429_before_ptb_parsing():
     from telegram.request import RequestData
     from looper.agents.channels.telegram_request import GatedRequest
@@ -777,4 +789,226 @@ def test_request_classifies_http_408_as_unknown():
             assert classify(caught.value)[0] == ErrorClass.UNKNOWN
         finally:
             await request.shutdown()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('group', [False, True], ids=['direct_notice', 'group_notice'])
+def test_provably_unsent_notice_remains_replayable_after_bus_consumption(tmp_path, monkeypatch, telegram_http, group):
+    from telegram.error import TimedOut
+    from looper.agents.channels.base import ReplyPartStage
+
+    monkeypatch.setattr(chat_settings, '_outbound_enabled', False)
+
+    async def run():
+        observed = asyncio.Event()
+        bus, bot = MessageBus(tmp_path), adapter()
+        original = telegram_http.request
+        record = bot.record_envelope_delivery
+        stages = []
+        message = notice(group)
+
+        def record_result(envelope, receipt):
+            record(envelope, receipt)
+            stages.extend(bus._reply_part_stages.get(envelope.message_id, {}).values())
+            observed.set()
+
+        async def pre_send_timeout(**kwargs):
+            if kwargs['url'].endswith('/sendMessage'):
+                raise TimedOut('synthetic pool timeout') from httpx.PoolTimeout('pool')
+            return await original(**kwargs)
+
+        bot.record_envelope_delivery = record_result
+        telegram_http.request = pre_send_timeout
+        await bus.start()
+        await bot.start(bus)
+        try:
+            await bus.publish(message)
+            async with asyncio.timeout(5):
+                await observed.wait()
+            assert ReplyPartStage.REJECTED in stages
+            assert not [data for method, data in telegram_http.calls if method == 'sendMessage']
+        finally:
+            bus.mark_send_returned()
+            await bot.stop()
+            await bus.shutdown()
+
+        pending = MessageBus(tmp_path).journal.undelivered()
+        assert [item.message_id for item in pending] == [message.message_id], 'unsent notice was settled'
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('tracked', [True, False], ids=['tracked', 'untracked'])
+@pytest.mark.parametrize('failure', ['reset', 'http408', 'http408_with_retry_after'])
+def test_direct_send_write_failures_stay_unknown(tmp_path, monkeypatch, telegram_http, tracked, failure):
+    from telegram.error import NetworkError
+    from looper.agents.channels.base import PostOutcome, ReplyPartStage
+
+    monkeypatch.setattr(chat_settings, '_outbound_enabled', False)
+
+    async def run():
+        bus, bot = MessageBus(tmp_path), adapter()
+        original = telegram_http.request
+        message = notice()
+
+        async def timeout(**kwargs):
+            if kwargs['url'].endswith('/sendMessage'):
+                telegram_http.calls.append(('sendMessage', kwargs['request_data'].parameters))
+                if failure == 'reset':
+                    raise NetworkError('synthetic read error after write') from httpx.ReadError('reset')
+                if failure == 'http408_with_retry_after':
+                    return 408, b'{"ok":false,"description":"Request Timeout","parameters":{"retry_after":1}}'
+                return 408, b'{"ok":false,"description":"Request Timeout"}'
+            return await original(**kwargs)
+
+        telegram_http.request = timeout
+        await bus.start()
+        await bot.start(bus)
+        try:
+            if tracked:
+                bus.journal.append(message)
+            receipt = await bot.deliver(message) if tracked else await bot._send_answer(7, message.payload['text'])
+            assert not receipt.success
+            sends = [data for method, data in telegram_http.calls if method == 'sendMessage']
+            assert len(sends) == 1 and sends[0]['parse_mode']
+        finally:
+            bus.mark_send_returned()
+            await bot.stop()
+            await bus.shutdown()
+
+        if tracked:
+            replay, receiver = MessageBus(tmp_path), adapter()
+            pending, = replay.journal.undelivered()
+            telegram_http.request = original
+            await receiver.start(replay)
+            try:
+                replayed = await receiver.deliver(pending)
+                actual = [data['text'][0] for method, data in telegram_http.calls if method == 'sendMessage']
+                assert actual == ['a'], (receipt.result, pending.metadata, replayed.result, actual)
+                assert replayed.result is PostOutcome.UNKNOWN
+                assert pending.metadata['reply_part_stages']['notice:0'] == ReplyPartStage.UNCERTAIN
+            finally:
+                await receiver.stop()
+                await replay.shutdown()
+        assert receipt.result is PostOutcome.UNKNOWN
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('status', [400, 429], ids=['platform_rejection', 'rate_limit'])
+def test_terminal_notice_outcomes_stay_settled(tmp_path, monkeypatch, telegram_http, status):
+    """A platform rejection still settles and falls back to plain text; a 429 does neither extra."""
+    from looper.agents.channels.base import PostOutcome
+
+    monkeypatch.setattr(chat_settings, '_outbound_enabled', False)
+
+    async def run():
+        observed = asyncio.Event()
+        bus, bot = MessageBus(tmp_path), adapter()
+        original = telegram_http.request
+        record = bot.record_envelope_delivery
+        seen = []
+        message = notice(text='formatted notice')
+
+        def record_result(envelope, receipt):
+            record(envelope, receipt)
+            seen.append(receipt)
+            observed.set()
+
+        async def answer_http(**kwargs):
+            if kwargs['url'].endswith('/sendMessage'):
+                data = kwargs['request_data'].parameters
+                telegram_http.calls.append(('sendMessage', data))
+                if status == 400:
+                    return 400, b'{"ok":false,"description":"Bad Request: invalid formatting"}'
+                return 429, b'{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":1}}'
+            return await original(**kwargs)
+
+        bot.record_envelope_delivery = record_result
+        telegram_http.request = answer_http
+        await bus.start()
+        await bot.start(bus)
+        try:
+            await bus.publish(message)
+            async with asyncio.timeout(5):
+                await observed.wait()
+            sends = [data for method, data in telegram_http.calls if method == 'sendMessage']
+            if status == 400:
+                assert [(bool(data.get('parse_mode')), data['text']) for data in sends] == [
+                    (True, 'formatted notice'), (False, 'formatted notice')]
+                assert seen[0].result is PostOutcome.REJECTED
+            else:
+                assert [(bool(data.get('parse_mode')), data['text']) for data in sends] == [
+                    (True, 'formatted notice')]
+                assert seen[0].result is PostOutcome.REJECTED
+        finally:
+            bus.mark_send_returned()
+            await bot.stop()
+            await bus.shutdown()
+
+        assert MessageBus(tmp_path).journal.undelivered() == []
+
+    asyncio.run(run())
+
+
+def test_presend_failure_keeps_accepted_notice_chunks(tmp_path, monkeypatch, telegram_http):
+    from telegram.error import TimedOut
+    from looper.agents.channels.base import ReplyPartStage
+
+    monkeypatch.setattr(chat_settings, '_outbound_enabled', False)
+
+    async def run():
+        observed = asyncio.Event()
+        bus, bot = MessageBus(tmp_path), adapter()
+        original = telegram_http.request
+        record = bot.record_envelope_delivery
+        message = notice()
+        stages = {}
+
+        def record_result(envelope, receipt):
+            record(envelope, receipt)
+            stages.update(bus._reply_part_stages.get(envelope.message_id, {}))
+            observed.set()
+
+        async def fail_second_chunk(**kwargs):
+            if kwargs['url'].endswith('/sendMessage'):
+                data = kwargs['request_data'].parameters
+                if data['text'] == 'b':
+                    raise TimedOut('synthetic pool timeout') from httpx.PoolTimeout('pool')
+            return await original(**kwargs)
+
+        bot.record_envelope_delivery = record_result
+        telegram_http.request = fail_second_chunk
+        await bus.start()
+        await bot.start(bus)
+        try:
+            await bus.publish(message)
+            async with asyncio.timeout(5):
+                await observed.wait()
+            sends = [data['text'][0] for method, data in telegram_http.calls if method == 'sendMessage']
+            assert sends == ['a']
+            assert stages.get('notice:1') is ReplyPartStage.REJECTED
+        finally:
+            bus.mark_send_returned()
+            await bot.stop()
+            await bus.shutdown()
+
+        replay = MessageBus(tmp_path)
+        pending, = replay.journal.undelivered()
+        assert pending.metadata['delivered_reply_parts'] == ['notice:0']
+        assert pending.metadata['reply_part_stages']['notice:1'] == ReplyPartStage.REJECTED
+        telegram_http.request = original
+        telegram_http.calls.clear()
+        receiver = adapter()
+        await receiver.start(replay)
+        try:
+            again = await receiver.deliver(pending)
+            assert again.success
+            resent = [(data['text'], bool(data.get('parse_mode')))
+                      for method, data in telegram_http.calls if method == 'sendMessage']
+            assert resent == [('b', True)]
+        finally:
+            await receiver.stop()
+            await replay.shutdown()
+
     asyncio.run(run())
