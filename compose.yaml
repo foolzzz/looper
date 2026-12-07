@@ -31,6 +31,8 @@ services:
     environment:
       LOOPER_CONTAINER: "1"
       TZ: ${TZ:-UTC}
+      LOOPER_INSTALL_CLAUDE_CODE: ${LOOPER_INSTALL_CLAUDE_CODE:-1}
+      LOOPER_INSTALL_AGY: ${LOOPER_INSTALL_AGY:-1}
     entrypoint: ["python", "/opt/looper-compose/start.py"]
     command: []
     secrets:
@@ -39,6 +41,7 @@ services:
       - "127.0.0.1:${LOOPER_PORT:-8767}:8767"
     volumes:
       - runtime:/var/lib/looper
+      - agent-clis:/var/lib/looper-agent-clis
       - ./docker/compose:/opt/looper-compose:ro
     depends_on:
       postgres:
@@ -48,12 +51,13 @@ services:
       test: ["CMD", "python", "/opt/looper-compose/health.py"]
       interval: 10s
       timeout: 5s
-      start_period: 90s
+      start_period: 300s
       retries: 3
 
 volumes:
   database:
   runtime:
+  agent-clis:
 
 secrets:
   postgres_admin_password:

@@ -1350,6 +1350,12 @@ async def registry_view(*, server_claude: str = "claude", manager_id: str | None
             # Failed package detection leaves no registered runtime; keep its diagnosis visible to the operator.
             probe = await _probe(view["type"], "", server_claude)
             view["probe_error"] = probe["probe_error"]
+        elif view["type"] in {"claude-code", "agy"}:
+            from .container_agent_clis import unavailable_text
+
+            problem = unavailable_text(view["type"])
+            if problem:
+                view["probe_error"] = problem
     profiles = []
     for row in await db.list_profiles():
         profile = profile_view(row, uses.get(row["id"], NOT_USED), models)
@@ -1516,7 +1522,10 @@ async def probe_runtime(runtime_id: str, *, server_claude: str = "claude") -> di
                 if probe["probe_error"]:
                     raise RegistryNotFound(probe["probe_error"])
             elif shutil.which(executable) is None:
+                from .container_agent_clis import annotate_missing
+
                 missing = "is not installed" if adapter.type == "agy" else "is not on the server's PATH"
+                missing = annotate_missing(adapter.type, missing)
                 raise RegistryNotFound(f"{adapter.label} ({executable}) {missing}")
             raise RegistryConflict(f"a runtime named {name!r} exists already, so the built-in "
                                    f"{adapter.label} runtime cannot be added")

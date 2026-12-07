@@ -241,7 +241,9 @@ class ClaudeCodeRuntime(RuntimeAdapter):
             done = subprocess.run([executable, "--version"], capture_output=True, text=True,
                                   timeout=_PROBE_TIMEOUT_SEC, check=False, env=child_env.inherited())
         except FileNotFoundError:
-            return Probe(None, self.capabilities, f"{executable!r} was not found")
+            from ..container_agent_clis import annotate_missing
+
+            return Probe(None, self.capabilities, annotate_missing(self.type, f"{executable!r} was not found"))
         except (OSError, subprocess.TimeoutExpired) as exc:
             return Probe(None, self.capabilities, f"{executable} --version did not run: {type(exc).__name__}: {exc}")
         first = next((line.strip() for line in (done.stdout or done.stderr).splitlines() if line.strip()), "")
