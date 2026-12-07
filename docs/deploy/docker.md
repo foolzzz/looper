@@ -117,7 +117,9 @@ Keep both named volumes. Check migration and backup logs, then retry the same ve
 
 The service settles unfinished run records as interrupted and may redispatch a saved step with a new run ID and an existing workspace. Check outbox receipts, remote Git refs and commits, and existing PR comments before manual retries. A sent outbox receipt with the same channel and business key can be reused. A new key, a direct send or an operation outside the outbox may repeat an external write.
 
-During graceful shutdown, the Telegram outbox stops claiming rows and waits for sends already in the transport to record a successful response. Telegram outboxes share up to five seconds within the service's 15-second shutdown budget. A committed `sent` receipt retains its message ID. A row still in `sending` becomes `uncertain` on restart. The message may already be in the chat, and the outbox never resends it. Lark can retry with the original key while both the one-hour deduplication window and the 15-minute delivery deadline remain open.
+During graceful shutdown, the Telegram outbox stops claiming rows and waits for sends already in the transport to record a successful response. Telegram outboxes share up to five seconds within the service's 15-second shutdown budget. A committed `sent` receipt retains its message ID. A row still in `sending` with an attempt timestamp becomes `uncertain` on restart. The message may already be in the chat, and the outbox never resends it. A claim without an attempt timestamp is released during shutdown or returned to `pending` on restart, and the next start sends it once.
+
+Lark retries an interrupted send with the original idempotency key only while both limits are still open. The 15-minute delivery deadline starts at `created_at` (`DELIVERY_DEADLINE`, 900 seconds), and the one-hour deduplication window starts at `first_possible_at` (`KEYED_DEDUPE_WINDOW`, 3600 seconds). A limit closes when its age reaches that number. For an interrupted send, the delivery deadline closes first.
 
 ## Not supported yet
 
