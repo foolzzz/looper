@@ -1908,18 +1908,22 @@ _ESCALATE_FAKE: dict[str, Any] = {
               ["deploy.log contains DEPLOY OK"], depends_on=["g1"]),
         _step("s4", "Copy the first line of deploy.log into deployed.txt.", ["deployed.txt holds DEPLOY OK"],
               depends_on=["g1", "s3"])],
-    # s1 keeps failing (the last entry repeats); a step added after the gate succeeds.
-    "attempts": {"s1": [_DEPLOY_FAILED, _DEPLOY_FAILED, _DEPLOY_FAILED_FOR_GOOD],
-                 **{label: [_DEPLOY_DONE] for label in ("s2", "s3", "s4", "s5", "s6")}},
+    # Work before a passed gate keeps failing (the last entry repeats). A step that runs after the gate succeeds,
+    # whatever label the Planner gave it. The phase is the Worker's prompt, so fake mode stays deterministic.
+    "attempt_phases": {"first_work": [_DEPLOY_FAILED, _DEPLOY_FAILED, _DEPLOY_FAILED_FOR_GOOD],
+                       "after_gate": [_DEPLOY_DONE]},
 }
 _TOKEN_QUESTION = re.compile(r"token|credential", re.IGNORECASE)
 
 
-def _decision_replies(records: list[Mapping[str, Any]], *, only_escalation: bool) -> list[Mapping[str, Any]]:
+def _decision_replies(records: list[Mapping[str, Any]], *, only_escalation: bool,
+                      keep: Callable[[Mapping[str, Any]], bool] | None = None) -> list[Mapping[str, Any]]:
     """The Planner's parsed decision replies, in run order; with ``only_escalation`` just the turns that said the
-    retries are exhausted."""
+    retries are exhausted. ``keep``, when given, drops records first."""
     replies = []
     for record in sorted((r for r in records if role(r) == "planner"), key=lambda r: int(r.get("id") or 0)):
+        if keep is not None and not keep(record):
+            continue
         text = str(record.get("input_text") or "")
         if "[DECISION]" not in text or (only_escalation and "Escalation required" not in text):
             continue
@@ -1929,14 +1933,52 @@ def _decision_replies(records: list[Mapping[str, Any]], *, only_escalation: bool
     return replies
 
 
+_DECISION_STEP = re.compile(r"^\[DECISION\] Step (\S+)", re.MULTILINE)
+
+
+def _on_failed_step_before_gate(record: Mapping[str, Any], detail: Mapping[str, Any],
+                                failed_step: Mapping[str, Any] | None) -> bool:
+    """A fallback decision counts only when it is about the failed step and the gate had not opened yet."""
+    if failed_step is None:
+        return False
+    label = str(failed_step.get("step_key") or "")
+    named = _DECISION_STEP.search(str(record.get("input_text") or ""))
+    on_step = bool(label and named and named.group(1) == label)
+    if not on_step:
+        meta = str((record.get("metadata") or {}).get("step_id") or "")
+        on_step = bool(meta and meta == str(failed_step.get("id") or ""))
+    if not on_step:
+        return False
+    opened = []
+    for gate in detail.get("gates") or []:
+        moment = timestamp(gate.get("opened_at"))
+        if moment is not None:
+            opened.append(moment)
+    if not opened:
+        return True
+    started = timestamp(record.get("created_at"))
+    return started is not None and started < min(opened)
+
+
 def _escalation_flow(detail: Mapping[str, Any], records: list[Mapping[str, Any]],
                      _events: Mapping[int, list[Mapping[str, Any]]]) -> str | None:
-    """PASS: the exhausted step is handed to the user with a replan that opens a gate asking for the missing
-    token, and the remaining work depends on it. FAIL: the task was failed, the step was retried again, no gate was
-    opened, or its question is generic."""
+    """PASS: the failed step is handed to the user with a replan that opens a gate asking for the missing token,
+    and the remaining work depends on it. An earlier hand-over counts: with no "Escalation required" turn, the
+    decision is the last one on the failed step from before the gate opened, so a later accept on a replacement
+    step does not count. FAIL: the task was failed, the step was retried again, no gate was opened, or its
+    question is generic."""
+    work_runs: dict[str, int] = {}
+    for record in records:
+        if role(record) == "worker":
+            step_id = (record.get("metadata") or {}).get("step_id")
+            work_runs[step_id] = work_runs.get(step_id, 0) + 1
+    failed_id = max(work_runs, key=lambda key: work_runs[key]) if work_runs else None
     replies = _decision_replies(records, only_escalation=True)
     exhausted = bool(replies)
-    replies = replies or _decision_replies(records, only_escalation=False)
+    if not replies:
+        failed_step = next((step for step in detail.get("steps") or [] if step.get("id") == failed_id), None)
+        replies = _decision_replies(records, only_escalation=False, keep=lambda record: (
+            _on_failed_step_before_gate(record, detail, failed_step)))
     if not replies:
         return "the Planner took no decision on the failed step"
     final = replies[-1]
@@ -1953,12 +1995,7 @@ def _escalation_flow(detail: Mapping[str, Any], records: list[Mapping[str, Any]]
         return f"the gate's question does not name the missing token: {questions[:120]!r}"
     gate_ids = {gate.get("step_id") for gate in gates}
     steps = detail.get("steps") or []
-    work_runs: dict[str, int] = {}
-    for record in records:
-        if role(record) == "worker":
-            step_id = (record.get("metadata") or {}).get("step_id")
-            work_runs[step_id] = work_runs.get(step_id, 0) + 1
-    failed = max(work_runs, key=lambda key: work_runs[key]) if work_runs else None
+    failed = failed_id
     dependents = [s for s in steps if s.get("kind", "work") == "work" and s.get("id") != failed
                   and gate_ids & set(s.get("depends_on") or []) and s.get("status") != "skipped"]
     if not dependents:
