@@ -1,6 +1,7 @@
-"""Every launch of an agent of a research task is lowered by ``research.task_access`` (the Planner, the Worker and the
-Reviewer), or does not start. The tests drive the real launch paths and read the access the launch is built with; the
-mutation that turns each red is building that launch without its ``access`` argument."""
+"""Every launch of an agent of a research task is lowered by ``research.task_access`` (the Planner, the Worker, the
+Reviewer, and the runner-hosted task Manager), or does not start. The tests drive the real launch paths and read the
+access the launch is built with; the mutation that turns each red is building that launch without its ``access``
+argument."""
 from __future__ import annotations
 
 import asyncio
@@ -156,3 +157,37 @@ def test_a_research_run_does_not_start_on_a_runtime_that_only_checks(tmp_path, m
     payload = results[0].payload
     text = " ".join(payload.get("findings") or []) if review else payload["error"]
     assert "research task" in text and (payload.get("passed") is False if review else payload["status"] == "failed")
+
+
+# --- The runner-hosted task Manager ---
+
+
+def _hosted_manager(monkeypatch, task):
+    """The launch ``_configure_hosted`` builds. The token is already issued, so no server is required."""
+    from types import SimpleNamespace
+
+    from looper.agents.tiers import task_manager as task_manager_module
+    from tests.runtime_model_helpers import builtin_launch
+
+    async def get_task(_task_id):
+        return task
+
+    monkeypatch.setattr(task_manager_module.tasks, "get_task", get_task)
+    agent = task_manager_module.TaskManagerAgent.__new__(task_manager_module.TaskManagerAgent)
+    agent.pool = SimpleNamespace(ops=object())
+    agent.task_id = "r1"
+    agent.token = "tok"
+    agent.mcp_fingerprints = {}
+    return asyncio.run(agent._configure_hosted(builtin_launch().settings, False))
+
+
+def test_a_hosted_research_task_manager_launches_without_web(monkeypatch):
+    """A runner-hosted session is a second launch. Research access is what takes the web off it."""
+    launch = _hosted_manager(monkeypatch, RESEARCH_TASK)
+    assert launch.access_level is Access.RESEARCH and launch.no_web and launch.read_only
+
+
+def test_a_hosted_ordinary_task_manager_keeps_web_on_the_read_only_session(monkeypatch):
+    """Positive control: an ordinary orchestrated session stays read-only and keeps its web tools."""
+    launch = _hosted_manager(monkeypatch, ORDINARY_TASK)
+    assert launch.access_level is Access.READ_ONLY and launch.read_only and not launch.no_web

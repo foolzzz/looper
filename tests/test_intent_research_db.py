@@ -466,7 +466,7 @@ def test_a_research_task_cannot_be_turned_into_an_ordinary_one(monkeypatch, tmp_
         task_id = (await e.research(lead_id=await lead(e)))["research_task_id"]
         for statement in ("UPDATE tasks SET research=NULL WHERE id=$1",
                           "UPDATE tasks SET research=jsonb_set(research,'{budget_usd}','19') WHERE id=$1"):
-            with pytest.raises(Exception):
+            with pytest.raises(Exception, match="tasks.research cannot change"):
                 await pool.execute(statement, task_id)
         assert await pool.fetchval("SELECT research IS NOT NULL FROM tasks WHERE id=$1", task_id)
     run_db(check, monkeypatch, timeout=60)

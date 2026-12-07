@@ -62,6 +62,7 @@ def test_a_research_planner_cannot_change_configuration_or_post(monkeypatch):
         for name, arguments in (
                 ("looper_task_profile_set", {"role": "worker", "profile_id": "p"}),
                 ("looper_task_concurrency", {"limits": {"worker": 1}}),
+                ("looper_task_role_set", {"id": "worker"}),
                 ("looper_room_post", {"kind": "info", "body": "hello"})):
             answer = await ops.call(header, name, arguments)
             assert answer["status"] == "error", answer
