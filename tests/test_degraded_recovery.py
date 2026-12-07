@@ -62,6 +62,25 @@ def test_wait_for_database_returns_false_without_connecting_when_stopped(monkeyp
     asyncio.run(run())
 
 
+def test_wait_for_database_returns_false_when_stopped_during_succeeding_attempt(monkeypatch):
+    async def run():
+        monkeypatch.setattr(serve, "backoff_delay", lambda attempt: 0.01)
+        stop = asyncio.Event()
+
+        async def connection_error(dsn):
+            stop.set()
+            return None
+
+        monkeypatch.setattr(serve.self_check, "database_connection_error", connection_error)
+        state = DatabaseDegraded(since=SINCE)
+
+        answered = await serve._wait_for_database("postgresql://unused", state, stop)
+
+        assert answered is False and state.attempts == 0
+
+    asyncio.run(run())
+
+
 def test_shutdown_handlers_are_installed_before_the_degraded_listener_accepts(monkeypatch, tmp_path):
     """A signal that lands the moment the degraded port accepts must start a graceful shutdown. The handlers
     therefore register before the listener starts; otherwise the signal keeps its default disposition and
@@ -268,3 +287,225 @@ def test_stop_signal_during_startup_database_probes_exits_gracefully(tmp_path: P
     assert "agent system stopped" in output, output
     if probe == "recovery":
         assert events_file.read_text(encoding="utf-8").splitlines() == ["started", "stopped"]
+
+
+def _handover_gap_child(sig_name: str, root: Path) -> int:
+    import logging
+    from looper.agents.log_redaction import log_to_stderr
+    from looper.ops_config import KeeperMode, OpsConfig
+
+    log_to_stderr(logging.INFO, "%(levelname)s %(name)s %(message)s")
+    target_sig = getattr(signal, sig_name)
+    events_file = root / "listener.events"
+    fail = serve.self_check.Check(
+        "database", "PostgreSQL", serve.self_check.FAIL, "unavailable", "fix",
+        error=ConnectionRefusedError("synthetic outage"))
+    calls = 0
+    in_handover = False
+    signalled = False
+
+    async def run() -> None:
+        nonlocal calls, in_handover, signalled
+        loop = asyncio.get_running_loop()
+        original_remove = loop.remove_signal_handler
+
+        def spy_remove(sig):
+            nonlocal signalled
+            result = original_remove(sig)
+            if in_handover and sig == target_sig and not signalled:
+                signalled = True
+                os.kill(os.getpid(), target_sig)
+            return result
+
+        loop.remove_signal_handler = spy_remove  # type: ignore[method-assign]
+
+        async def check_database(dsn: str):
+            nonlocal calls, in_handover, signalled
+            calls += 1
+            if calls == 2:
+                in_handover = False
+                if not signalled:
+                    signalled = True
+                    os.kill(os.getpid(), target_sig)
+                await asyncio.Event().wait()
+            return fail
+
+        class FakeServer:
+            listening = True
+
+            async def stop(self) -> None:
+                with events_file.open("a", encoding="utf-8") as handle:
+                    handle.write("stopped\n")
+
+        async def start_listener(**kwargs):
+            with events_file.open("a", encoding="utf-8") as handle:
+                handle.write("started\n")
+            return FakeServer()
+
+        async def wait_for_database(dsn, state, stop_event):
+            nonlocal in_handover
+            in_handover = True
+            return True
+
+        serve.self_check.check_database = check_database
+        serve._start_degraded_listener = start_listener
+        serve._wait_for_database = wait_for_database
+        ops = OpsConfig(runtime_root=root, path=root / "ops.toml", keeper_mode=KeeperMode.OFF)
+        await serve._run_agent_system_owned(ops=ops, runtime_root=root, work_dir=root)
+
+    asyncio.run(run())
+    return 0
+
+
+@pytest.mark.parametrize("sig_name", ["SIGTERM", "SIGINT"])
+def test_degraded_recovery_handover_keeps_stop_handlers_without_a_gap(tmp_path: Path, sig_name: str) -> None:
+    """Leaving degraded mode must not restore default signal disposition before the post-recovery probe."""
+    events_file = tmp_path / "listener.events"
+    serve_log = tmp_path / "serve.log"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(ROOT),
+        "PYTHONUNBUFFERED": "1",
+    }
+    with serve_log.open("w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c",
+             "from pathlib import Path; import sys; "
+             "from tests.test_degraded_recovery import _handover_gap_child; "
+             "raise SystemExit(_handover_gap_child(sys.argv[1], Path(sys.argv[2])))",
+             sig_name, str(tmp_path)],
+            cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        )
+    try:
+        code = proc.wait(timeout=10.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+    output = serve_log.read_text(encoding="utf-8")
+    assert code == 0, f"expected graceful exit 0 for {sig_name} during degraded handover, got {code}\n{output}"
+    assert "agent system stopped" in output, output
+    assert events_file.read_text(encoding="utf-8").splitlines() == ["started", "stopped"]
+
+
+def _retry_stop_child(phase: str, root: Path) -> int:
+    import logging
+    from looper.agents.log_redaction import log_to_stderr
+    from looper.ops_config import KeeperMode, OpsConfig
+
+    log_to_stderr(logging.INFO, "%(levelname)s %(name)s %(message)s")
+    ready = root / "retry.ready"
+    events_file = root / "listener.events"
+    probes_file = root / "probes.log"
+    fail = serve.self_check.Check(
+        "database", "PostgreSQL", serve.self_check.FAIL, "unavailable", "fix",
+        error=ConnectionRefusedError("synthetic outage"))
+    calls = 0
+
+    async def run() -> None:
+        nonlocal calls
+        signal_seen = asyncio.Event()
+        original_stop_handler = serve.stop_signal_handler
+
+        def spy_stop_handler(*args, **kwargs):
+            handler = original_stop_handler(*args, **kwargs)
+
+            def wrapped() -> None:
+                signal_seen.set()
+                handler()
+
+            return wrapped
+
+        async def check_database(dsn: str):
+            nonlocal calls
+            calls += 1
+            with probes_file.open("a", encoding="utf-8") as handle:
+                handle.write(f"probe:{calls}\n")
+            if calls == 2:
+                raise AssertionError("second database probe started after SIGTERM")
+            return fail
+
+        class FakeServer:
+            listening = True
+
+            async def stop(self) -> None:
+                with events_file.open("a", encoding="utf-8") as handle:
+                    handle.write("stopped\n")
+
+        async def start_listener(**kwargs):
+            with events_file.open("a", encoding="utf-8") as handle:
+                handle.write("started\n")
+            return FakeServer()
+
+        async def connection_error(dsn: str):
+            ready.write_text("connecting\n", encoding="utf-8")
+            try:
+                await signal_seen.wait()
+            except asyncio.CancelledError:
+                pass
+            return None
+
+        async def wait_for_database_at_handover(dsn, state, stop_event):
+            ready.write_text("handover\n", encoding="utf-8")
+            try:
+                await signal_seen.wait()
+            except asyncio.CancelledError:
+                pass
+            return True
+
+        serve.stop_signal_handler = spy_stop_handler
+        serve.self_check.check_database = check_database
+        serve._start_degraded_listener = start_listener
+        if phase == "during_connect":
+            serve.backoff_delay = lambda _attempt: 0.01
+            serve.self_check.database_connection_error = connection_error
+        else:
+            serve._wait_for_database = wait_for_database_at_handover
+        ops = OpsConfig(runtime_root=root, path=root / "ops.toml", keeper_mode=KeeperMode.OFF)
+        await serve._run_agent_system_owned(ops=ops, runtime_root=root, work_dir=root)
+
+    asyncio.run(run())
+    return 0
+
+
+@pytest.mark.parametrize("phase", ["during_connect", "at_handover"])
+def test_stop_signal_during_succeeding_degraded_retry_does_not_start_second_probe(tmp_path: Path, phase: str) -> None:
+    """A SIGTERM recorded while a degraded retry connection succeeds must win instead of entering a second probe."""
+    ready = tmp_path / "retry.ready"
+    events_file = tmp_path / "listener.events"
+    probes_file = tmp_path / "probes.log"
+    serve_log = tmp_path / "serve.log"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(ROOT),
+        "PYTHONUNBUFFERED": "1",
+    }
+    with serve_log.open("w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c",
+             "from pathlib import Path; import sys; "
+             "from tests.test_degraded_recovery import _retry_stop_child; "
+             "raise SystemExit(_retry_stop_child(sys.argv[1], Path(sys.argv[2])))",
+             phase, str(tmp_path)],
+            cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        )
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready.exists():
+            assert proc.poll() is None, serve_log.read_text(encoding="utf-8")
+            time.sleep(0.02)
+        assert ready.exists(), serve_log.read_text(encoding="utf-8")
+        proc.send_signal(signal.SIGTERM)
+        code = proc.wait(timeout=10.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+    output = serve_log.read_text(encoding="utf-8")
+    assert code == 0, f"expected graceful exit 0 for {phase}, got {code}\n{output}"
+    assert "agent system stopped" in output, output
+    assert "recovered after" not in output, output
+    assert probes_file.read_text(encoding="utf-8").splitlines() == ["probe:1"]
+    assert events_file.read_text(encoding="utf-8").splitlines() == ["started", "stopped"]

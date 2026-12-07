@@ -83,7 +83,7 @@ def wait_ready(process, ready, log):
     pytest.fail(f"startup boundary timed out\n{log.read_text()}")
 
 
-def run_to_boundary(root, dsn, boundary, *, terminate_startup=False):
+def run_to_boundary(root, dsn, boundary):
     ready = root / f"{boundary}.ready"
     log = root / f"{boundary}.log"
     with run_child(root, dsn, boundary, log) as process:
@@ -97,7 +97,7 @@ def run_to_boundary(root, dsn, boundary, *, terminate_startup=False):
             except subprocess.TimeoutExpired:
                 process.kill()
                 pytest.fail(f"SIGTERM did not stop serve\n{log.read_text()}")
-        assert code == (-signal.SIGTERM if terminate_startup else 0), log.read_text()
+        assert code == 0, log.read_text()
     return state
 
 

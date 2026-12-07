@@ -905,6 +905,8 @@ async def _wait_for_database(
     """
     attempt = 0
     while True:
+        if stop_event.is_set():
+            return False
         attempt += 1
         try:
             async with asyncio.timeout(backoff_delay(attempt)):
@@ -914,6 +916,8 @@ async def _wait_for_database(
         else:
             return False
         exc = await self_check.database_connection_error(dsn)
+        if stop_event.is_set():
+            return False
         if exc is None:
             return True
         if not self_check.is_unreachable_database_error(exc):
@@ -1227,13 +1231,9 @@ async def _run_agent_system_watched(
         def receive_stop(signum: int, _frame: Any) -> None:
             loop.call_soon_threadsafe(stop_callback(signum, during_startup=starting))
 
-        def install_startup_signals() -> None:
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                signal.signal(sig, receive_stop)
-
         for sig in (signal.SIGINT, signal.SIGTERM):
             startup_signal_previous.append((sig, signal.getsignal(sig)))
-        install_startup_signals()
+            signal.signal(sig, receive_stop)
 
         with startup.measure("database_check"):
             database_check = await self_check.check_database(dsn)
@@ -1249,34 +1249,23 @@ async def _run_agent_system_watched(
             # starts (no lease, no pool) until the database answers again, then the normal start-up runs unchanged.
             degraded_state = DatabaseDegraded.begin(
                 cause=self_check.redacted_database_cause(database_check.error))
-            degraded_stop = asyncio.Event()
-            # Install the shutdown handlers before the listener accepts: a signal that lands the moment the port
-            # is open must start a graceful shutdown, not hit the default disposition and kill the process.
+            # Install the event-loop shutdown handlers before the listener accepts and keep them in place
+            # through recovery until the running handlers replace them directly: removing them first would
+            # restore SIG_DFL and leave an unguarded window.
             for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.add_signal_handler(sig, stop_signal_handler(degraded_stop))
-            try:
-                # Leave the gate closed. Nothing here sends; a waiter that outlasts the deadline opens it by fallback.
-                outbound_gate = OutboundStartupGate()
-                http_server = await _start_degraded_listener(
-                    ops=ops, host=host, port=port, runtime_root=runtime_root,
-                    operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
-                database_came_back = await _wait_for_database(dsn, degraded_state, degraded_stop)
-                if not database_came_back:
-                    await http_server.stop()
-                    http_server = None
-                    return
-                degraded_state.recovered()
-            except BaseException:
-                if http_server is not None:
-                    await http_server.stop()
-                    http_server = None
-                raise
-            finally:
-                # Remove the degraded handlers (which point at an event nobody awaits once the episode ends) and
-                # restore the start-up stop handlers immediately, since remove_signal_handler resets to defaults.
-                for sig in (signal.SIGINT, signal.SIGTERM):
-                    loop.remove_signal_handler(sig)
-                install_startup_signals()
+                loop.add_signal_handler(sig, stop_callback(sig, during_startup=True))
+                running_signals.add(sig)
+            # Leave the gate closed. Nothing here sends; a waiter that outlasts the deadline opens it by fallback.
+            outbound_gate = OutboundStartupGate()
+            http_server = await _start_degraded_listener(
+                ops=ops, host=host, port=port, runtime_root=runtime_root,
+                operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
+            check_starting()
+            database_came_back = await _wait_for_database(dsn, degraded_state, stop_event)
+            if not database_came_back:
+                return
+            check_starting()
+            degraded_state.recovered()
             # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
             with startup.measure("database_check"):
                 database_check = await self_check.check_database(dsn)
