@@ -34,12 +34,12 @@ export function EngineSettingsSection() {
   };
   const dirty = saved && value !== (saved.failure_typing.source === "built-in" ? "default" : saved.failure_typing.value);
   return <Card><CardHeader><CardTitle>引擎失败处理</CardTitle></CardHeader><CardContent className="space-y-4">
-    <p className="text-sm text-muted-foreground">默认关闭。record 仅记录失败类型；act 会有界重试额度或瞬时故障，并将环境问题和连续失败交给你处理。</p>
+    <p className="text-sm text-muted-foreground">默认 record，只记录失败类型。act 会有界重试额度或瞬时故障，并将环境问题和连续失败交给你处理。</p>
     {saved ? <><div className="flex flex-wrap items-center gap-2"><Badge variant="outline">当前：{saved.failure_typing.value}</Badge><span className="text-xs text-muted-foreground">来源：{saved.failure_typing.source === "built-in" ? "内置默认" : "系统设置"}</span></div>
       <div className="space-y-2"><label htmlFor={id} className="text-sm font-medium">失败处理模式</label>
         <select id={id} value={value} disabled={busy || pending !== null} onChange={event => setValue(event.target.value as FailureMode | "default")}
           className="block w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11 pointer-coarse:text-base">
-          <option value="default">使用内置默认（off）</option><option value="off">off · 关闭</option><option value="record">record · 仅记录</option><option value="act">act · 处理失败</option></select></div>
+          <option value="default">使用内置默认（record）</option><option value="off">off · 关闭</option><option value="record">record · 仅记录</option><option value="act">act · 处理失败</option></select></div>
       <p className="text-xs text-muted-foreground">从 act 切到其他模式会解除已有失败等待，交回原失败路径；历史保留。账号准入和限流信号开关独立。</p>
       <Button ref={saveButton} disabled={busy || pending !== null || !dirty} onClick={() => void save()}>保存模式</Button>
     </> : !error && <p role="status" className="text-sm text-muted-foreground">正在读取设置…</p>}

@@ -474,7 +474,9 @@ def test_browser_settings_are_not_chat_settings(
             "completion_turns": "dm_only",
             "completion_turns_is_default": True,
             "research_order": False,
+            "research_order_is_default": True,
             "ledger_enabled": False,
+            "ledger_enabled_is_default": True,
         }
         for body in ({"enabled": True}, {"browser_enabled": True}, {"retention_days": 7}):
             with pytest.raises(ValueError, match="unknown setting"):

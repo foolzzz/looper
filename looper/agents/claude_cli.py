@@ -2083,6 +2083,7 @@ class ClaudeRunRecorder:
         self._model: str | None = None
         self._model_display: str | None = None
         self._model_reported: str | None = None
+        self._models_reported: list[str] = []
         self._context_tokens: int | None = None  # the prompt of the run's latest main-loop request
         self._compactions: list[dict[str, Any]] = []
         self._request_observed = False
@@ -2260,7 +2261,12 @@ class ClaudeRunRecorder:
         rebuilds the run's usage but is not new: its tokens are not counted in the run's TPM again."""
         self._evidence.observe(event)
         self._request_observed = self._request_observed or self._runtime().is_model_event(event)
-        self._model_reported = self._runtime().reported_model(event) or self._model_reported
+        runtime = self._runtime()
+        reported_model = runtime.reported_model(event)
+        self._model_reported = reported_model or self._model_reported
+        if (reported_model and runtime.type == "claude-code" and event.get("parent_tool_use_id") is None
+                and reported_model not in self._models_reported):
+            self._models_reported.append(reported_model)
         if event.get("type") == "system" and event.get("subtype") == "status":
             if event.get("status") == "compacting":
                 self._compacting = True
@@ -2689,6 +2695,9 @@ class ClaudeRunRecorder:
                     metadata["unknown_price_models"] = sorted(self._spend.unknown_models)
             if self._model_reported:
                 metadata = {"model_reported": self._model_reported, **(metadata or {})}
+            if self._models_reported:
+                # Copy so a later reader cannot append to the recorder's own list.
+                metadata = {**(metadata or {}), "models_reported": list(self._models_reported)}
             if self._model_display:
                 metadata = {"model_display": self._model_display, **(metadata or {})}
             launch_model = self._launch.model if self._launch is not None else None

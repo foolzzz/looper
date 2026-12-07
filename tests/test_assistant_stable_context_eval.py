@@ -120,7 +120,32 @@ def test_fake_run_prompt_contains_the_stable_contract_only_when_asked(tmp_path, 
                            claude=None, timeout=120, pg_url=DSN, port=0, stable_context=stable)
     case = next(item for item in e.CASES if item.id == 'time_now')
     session = _Capture(args, case, stand_in, False, None)
+    if not stable:
+        # A missing row is on. This case asks for the contract off, so store false before the turn reads it.
+        real_run = session.run
+
+        def run(api, database_url, world_file, log, world, work):
+            from evals.prompt_regression.dialogs import _turn_on
+            _turn_on(database_url, 'manager.stable_context', 'false')
+            return real_run(api, database_url, world_file, log, world, work)
+
+        session.run = run
     result = e.lark.run_once(args, stand_in, tmp_path / 'run', 'direct', session=session)
     assert result['checks']['reply_received'] is None, result
     assert session.prompts, 'the Manager recorded no system prompt'
     assert [STABLE_CONTEXT_CONTRACT in prompt for prompt in session.prompts] == [stable] * len(session.prompts)
+
+
+@pytest.mark.skipif(not DSN, reason='LOOPER_TEST_DATABASE_URL is not set')
+def test_fake_run_prompt_contains_the_stable_contract_when_no_row_is_stored(tmp_path, monkeypatch):
+    """No ``manager.stable_context`` row: the shipped default puts the contract in the prompt."""
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(tmp_path / 'claude'))
+    stand_in = _stand_in()
+    args = SimpleNamespace(fake=True, model='sonnet', manager_model=None, manager_effort=None,
+                           claude=None, timeout=120, pg_url=DSN, port=0, stable_context=False)
+    case = next(item for item in e.CASES if item.id == 'time_now')
+    session = _Capture(args, case, stand_in, False, None)
+    result = e.lark.run_once(args, stand_in, tmp_path / 'run', 'direct', session=session)
+    assert result['checks']['reply_received'] is None, result
+    assert session.prompts, 'the Manager recorded no system prompt'
+    assert [STABLE_CONTEXT_CONTRACT in prompt for prompt in session.prompts] == [True] * len(session.prompts)

@@ -246,15 +246,18 @@ async def _schedule_state(manager_id: str, target: str, channel_id: str, chat: s
 
 
 async def record_schedule_run(manager_id: str, *, task_id: str | None, run_id: str, target: str, channel_id: str,
-                              chat: str, text: str, name: str, status: str) -> store.Recorded | None:
+                              chat: str, text: str, name: str, status: str,
+                              skip_reason: str | None = None) -> store.Recorded | None:
     """A schedule run's end, whose message ``text`` goes to a chat. Its task's result is read only for an end that
     waits for a turn, within the record's time limit: off, nothing more is read, and a read that fails sends the
-    message as before (no event)."""
+    message as before (no event). ``skip_reason`` keeps an end that would wait for a turn out of ``pending``."""
     payload: dict[str, Any] = {"version": "completion_v1", "task_id": task_id, "name": name, "status": status,
                                "schedule_run_id": run_id, "result": {"lead": ""}}
 
     async def decide() -> tuple[str, str | None]:
         state, reason = await _schedule_state(manager_id, target, channel_id, chat)
+        if state == "pending" and skip_reason is not None:
+            return "skipped", skip_reason
         if state == "pending" and task_id:
             task = await db_tasks.get_task(task_id) or {}
             payload["result"]["lead"] = lead(task.get("result_summary") or task.get("error"))[:LEAD_CHARS]
@@ -274,6 +277,27 @@ async def mark_sent(recorded: store.Recorded | None) -> None:
         await asyncio.wait_for(store.mark_sent(recorded.row["id"]), DB_TIMEOUT_SECONDS)
     except Exception:
         logger.exception("manager_event %s: could not record that its notice was sent", recorded.row["id"])
+
+
+async def skip_pending(recorded: store.Recorded | None, *, reason: str) -> None:
+    """Move a recorded pending event to ``skipped`` with ``reason`` so no turn or expiry claims it."""
+    if recorded is None or recorded.row["state"] != "pending":
+        return
+    try:
+        async with asyncio.timeout(DB_TIMEOUT_SECONDS):
+            await store.skip_pending(recorded.row["id"], reason=reason)
+    except Exception:
+        logger.exception("manager_event %s: could not move pending event to skipped (%s)",
+                         recorded.row["id"], reason)
+
+
+async def skip_sending_fallback(event_id: int, *, reason: str) -> None:
+    """Settle a sending fallback event as ``skipped`` with ``reason`` so delivery does not retry it."""
+    try:
+        async with asyncio.timeout(DB_TIMEOUT_SECONDS):
+            await store.skip_sending_fallback(event_id, reason=reason)
+    except Exception:
+        logger.exception("manager_event %s: could not move sending fallback to skipped (%s)", event_id, reason)
 
 
 def waits_for_turn(recorded: store.Recorded | None) -> bool:
