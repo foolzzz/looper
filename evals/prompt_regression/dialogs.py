@@ -4825,6 +4825,7 @@ def run(
     pi_runtime: str = "cli",
     dsh_runtime: str = "cli",
     stable_context: bool = False,
+    turn_context: bool | None = None,
     leads_fulltext: bool = False,
     delivery_guard: bool = False,
     untrusted_fence: bool = False,
@@ -4839,7 +4840,8 @@ def run(
     with that model and ``manager_effort``. A failure to set a dialog's server up stops the run, as it would stop
     every dialog after it. ``manager_agent`` registers a spec for the Manager's role layer only. With
     ``stable_context`` every dialog's database has ``manager.stable_context`` on, and each row lists what the
-    Manager's turns started with (``state_views``). Each turn also keeps the system-prompt sha256, ``prompt_layers``
+    Manager's turns started with (``state_views``). ``turn_context`` stores ``manager.turn_context.enabled``
+    through the operator settings; ``None`` leaves the shipped default. Each turn also keeps the system-prompt sha256, ``prompt_layers``
     and ``looper_state`` from its run record, plus the state-block body and the Turn context (null when that
     setting is off). Those fields are attached only when the run has a database URL and the per-turn capture is
     enabled; otherwise the row records ``inputs_captured`` false and the database is not opened for them.
@@ -4949,6 +4951,9 @@ def run(
                     project_id = api.post("/api/v1/project_admin/create", {"name": PROJECT, "work_dir": str(work_dir)})["result"]["project"]["project_id"]
                     if stable_context:
                         _turn_on(database_url, "manager.stable_context")
+                    if turn_context is not None:
+                        # The running server already loaded the shipped default. The operator update reloads it.
+                        api.post("/api/v1/turn_context_settings/update", {"turn_context_enabled": turn_context})
                     if leads_fulltext:
                         _turn_on(database_url, "leads.search_mode", "fulltext")
                     if delivery_guard:
