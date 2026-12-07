@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -151,6 +152,165 @@ def test_release_branch_matches_installed_workflow(branch):
     assert match is not None
     # GitHub Actions evaluates startsWith without regard to case.
     assert gate.is_release_branch(branch) == branch.lower().startswith(match[1].lower())
+
+
+_GATE_NAME = "Require installed runtime tests at the release PR head"
+_GATE_RUN = (
+    'python scripts/release/check_installed_tests.py '
+    '"$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"'
+)
+_STATUS_CALLS = ("always()", "failure()", "cancelled()")
+_SUCCESS_NEED = re.compile(r"^needs\.([A-Za-z0-9_-]+)\.result == 'success'$")
+
+
+def _release_workflow():
+    return yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+
+
+def _job_needs(job):
+    raw = job.get("needs")
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    return list(raw)
+
+
+def _split_top(expr, operator):
+    parts = []
+    depth = 0
+    start = 0
+    index = 0
+    while index < len(expr):
+        char = expr[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif depth == 0 and expr.startswith(operator, index):
+            parts.append(expr[start:index].strip())
+            index += len(operator)
+            start = index
+            continue
+        index += 1
+    parts.append(expr[start:].strip())
+    return [part for part in parts if part]
+
+
+def _strip_parens(expr):
+    text = expr.strip()
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        wraps = True
+        for index, char in enumerate(text):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            if depth == 0 and index != len(text) - 1:
+                wraps = False
+                break
+        if not wraps or depth != 0:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def _has_gate(job):
+    for step in job.get("steps") or []:
+        if (
+            step.get("name") == _GATE_NAME
+            and step.get("run") == _GATE_RUN
+            and "if" not in step
+            and "continue-on-error" not in step
+        ):
+            return True
+    return False
+
+
+def _publishes_or_pushes(job):
+    rendered = json.dumps(job)
+    publishes = "gh release" in rendered and "--draft=false" in rendered
+    pushes = "push=true" in rendered or "publish-index" in rendered or "imagetools create" in rendered
+    return publishes or pushes
+
+
+def _implies_gate(doc, expr, seen):
+    text = _strip_parens(expr)
+    and_parts = _split_top(text, "&&")
+    if len(and_parts) > 1:
+        return any(_implies_gate(doc, part, seen) for part in and_parts)
+    or_parts = _split_top(text, "||")
+    if len(or_parts) > 1:
+        return all(_implies_gate(doc, part, seen) for part in or_parts)
+    match = _SUCCESS_NEED.fullmatch(text)
+    if match:
+        return _run_requires_gate(doc, match.group(1), seen)
+    return False
+
+
+def _run_requires_gate(doc, name, seen):
+    if name in seen:
+        return False
+    job = doc["jobs"][name]
+    if _has_gate(job):
+        return True
+    followed = seen | {name}
+    condition = str(job.get("if") or "")
+    if not any(token in condition for token in _STATUS_CALLS):
+        return any(_run_requires_gate(doc, dep, followed) for dep in _job_needs(job))
+    return _implies_gate(doc, condition, followed)
+
+
+def _assert_gate_follows_the_tag_check(job):
+    steps = job["steps"]
+    names = [step.get("name") for step in steps]
+    tag_at = names.index("Check the tag")
+    gate = steps[tag_at + 1]
+    assert gate["name"] == _GATE_NAME
+    assert gate["run"] == _GATE_RUN
+    assert "if" not in gate and "continue-on-error" not in gate
+    body_at = names.index("Check the release body")
+    assert tag_at + 1 < body_at
+    for step in steps[: tag_at + 1]:
+        rendered = json.dumps(step)
+        assert "push=true" not in rendered
+        assert "publish-index" not in rendered
+        assert "imagetools create" not in rendered
+        assert "uv build" not in rendered
+        assert "gh release" not in rendered
+        assert "build-push-action" not in rendered
+        assert "stage-dashboard" not in rendered
+
+
+def test_every_publishing_job_requires_the_installed_runtime_gate():
+    doc = _release_workflow()
+    publishers = [name for name, job in doc["jobs"].items() if _publishes_or_pushes(job)]
+    assert set(publishers) == {"release", "image", "publish", "promote"}
+    for name in publishers:
+        assert _run_requires_gate(doc, name, frozenset()), name
+    gate_jobs = [name for name, job in doc["jobs"].items() if _has_gate(job)]
+    assert "prepare" in gate_jobs
+    for name in gate_jobs:
+        _assert_gate_follows_the_tag_check(doc["jobs"][name])
+
+
+def test_installed_runtime_gate_jobs_grant_actions_and_pull_request_read():
+    doc = _release_workflow()
+    gate_jobs = [name for name, job in doc["jobs"].items() if _has_gate(job)]
+    assert gate_jobs
+    for name in gate_jobs:
+        permissions = doc["jobs"][name]["permissions"]
+        assert permissions.get("actions") == "read", name
+        assert permissions.get("pull-requests") == "read", name
+
+
+def test_image_release_manual_lists_the_installed_runtime_gate():
+    text = (ROOT / "docs/releases/README.md").read_text(encoding="utf-8")
+    image = text.split("## Image release, from v2.15.65", 1)[1].split("\n## ", 1)[0]
+    assert "Installed runtime tests" in image
+    assert "successful `installed` job" in image
+    assert "before it builds a" in image
 
 
 @pytest.mark.parametrize(
