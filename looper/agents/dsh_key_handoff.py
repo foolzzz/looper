@@ -3,8 +3,10 @@
 The environment carries a random token, never the key. ``spawn`` writes the key
 to a pipe and passes the read end. The child's preload reads that descriptor
 and closes it before the application entry loads. The key is dropped as soon as
-that launch takes it. A launch that never takes its key is dropped by a daemon
-timer 30 seconds after it was armed, even when nothing else arms or takes.
+that launch takes it. A launch that ends without taking its key drops it then.
+One that never ends is dropped by a daemon timer 30 seconds after it was armed,
+even when nothing else arms or takes. Dropping a key the timer later reaches
+does nothing.
 The read end stays non-inheritable until ``Popen`` passes it to that one child.
 """
 from __future__ import annotations
@@ -13,6 +15,7 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Mapping
 
 HANDOFF = "LOOPER_DSH_KEY_HANDOFF"
 FD = "LOOPER_DSH_KEY_FD"
@@ -69,6 +72,22 @@ def arm(env: dict[str, str], key: str) -> dict[str, str]:
         _keys[token] = (raw, time.monotonic())
         _watch(token)
     return {**env, HANDOFF: token}
+
+
+def discard(env: Mapping[str, str] | None) -> None:
+    """Drop the handoff ``env`` names when this launch will not take it.
+
+    A token that was already taken, discarded or expired is unchanged. A timer
+    that fires afterwards finds nothing to drop.
+    """
+    if not env:
+        return
+    token = env.get(HANDOFF)
+    if not token:
+        return
+    with _lock:
+        _keys.pop(token, None)
+        _cancel_timer(token)
 
 
 def take(env: dict[str, str]) -> tuple[dict[str, str], int | None]:
