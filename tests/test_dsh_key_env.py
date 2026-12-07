@@ -777,3 +777,22 @@ def test_abandoned_handoff_is_cleared_without_another_launch():
     elapsed = time.monotonic() - started
     assert token not in dsh_key_handoff._keys
     assert dsh_key_handoff._TTL_SEC - 1 <= elapsed <= dsh_key_handoff._TTL_SEC + 2
+
+
+def test_dsh_key_handoff_left_behind_is_cleared_between_tests(tmp_path):
+    """A test that inspects a tool-less DSH environment or arms a handoff without spawning never leaks it to the next test."""
+    from tests.conftest import clear_dsh_key_handoff
+
+    launch_env = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR).environment()
+    direct_env = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-leftover")
+    tokens = (launch_env[dsh_key_handoff.HANDOFF], direct_env[dsh_key_handoff.HANDOFF])
+    timers = [dsh_key_handoff._timers[token] for token in tokens]
+    assert all(token in dsh_key_handoff._keys for token in tokens)
+    assert all(not timer.finished.is_set() for timer in timers)
+    clear_dsh_key_handoff()
+    assert dsh_key_handoff._keys == {}
+    assert dsh_key_handoff._timers == {}
+    assert all(timer.finished.is_set() for timer in timers)
+    for env in (launch_env, direct_env):
+        with pytest.raises(RuntimeError, match="not registered"):
+            dsh_key_handoff.take(env)

@@ -1148,6 +1148,28 @@ def _own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     own_task_manager_pool(monkeypatch)
 
 
+def clear_dsh_key_handoff() -> None:
+    """Drop armed DSH key handoffs and cancel their expiry timers (the autouse fixture below, and the test that
+    checks it)."""
+    handoff = sys.modules.get("looper.agents.dsh_key_handoff")
+    if handoff is None:
+        return
+    with handoff._lock:
+        handoff._keys.clear()
+        for token in list(handoff._timers):
+            handoff._cancel_timer(token)
+
+
+@pytest.fixture(autouse=True)
+def _clean_dsh_key_handoff() -> Iterator[None]:
+    """Tool-less DSH ``Launch.environment()`` arms a process-wide handoff token and a 30-second expiry timer. A test
+    that inspects the environment without spawning leaves both behind for later tests in the same worker; clear the
+    registry and cancel any leftover timers around each test."""
+    clear_dsh_key_handoff()
+    yield
+    clear_dsh_key_handoff()
+
+
 @pytest.fixture(autouse=True)
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test starts with the chat's settings at their defaults (``chat_settings``: stopping a reply, completion
