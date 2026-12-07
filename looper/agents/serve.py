@@ -27,6 +27,7 @@ import logging
 import os
 import signal
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
@@ -845,6 +846,87 @@ def stop_signal_handler(stop: asyncio.Event, *, exit_now: Callable[[int], Any] =
     return handler
 
 
+_STOP_SIGNALS: tuple[signal.Signals, ...] = (signal.SIGINT, signal.SIGTERM)
+
+
+class _StopSignals:
+    """Single stop-signal receiver across start-up, degraded retry, and steady-state handover.
+
+    During start-up (from the first database probe through degraded retry and recovery), a Python-level
+    ``signal.signal`` handler records each delivered signal synchronously and wakes the event loop with
+    ``call_soon_threadsafe``. Startup commit points call ``consume_pending`` synchronously before
+    committing recovery or starting the next stage, so an already-delivered signal always wins without
+    event-loop turn counting, and the scheduled wakeup callback skips deliveries already consumed.
+
+    At steady state, ``hand_over_to_loop`` installs ``loop.add_signal_handler`` while blocking SIGINT
+    and SIGTERM in the thread signal mask so one OS signal cannot reach both the Python handler and
+    the loop's wakeup pipe.
+    """
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        callback_for: Callable[[int], Callable[[], None]],
+    ) -> None:
+        self._loop = loop
+        self._callback_for = callback_for
+        self._pending: deque[int] = deque()
+        self._previous: list[tuple[signal.Signals, Any]] = []
+        self._loop_signals: set[signal.Signals] = set()
+
+    def install_startup(self) -> None:
+        for sig in _STOP_SIGNALS:
+            self._previous.append((sig, signal.getsignal(sig)))
+            signal.signal(sig, self._receive)
+
+    def _receive(self, signum: int, _frame: Any) -> None:
+        self._pending.append(signum)
+        try:
+            self._loop.call_soon_threadsafe(self.consume_pending)
+        except RuntimeError:
+            pass
+
+    def consume_pending(self) -> None:
+        while self._pending:
+            signum = self._pending.popleft()
+            self._callback_for(signum)()
+
+    def hand_over_to_loop(
+        self,
+        callback_for: Callable[[signal.Signals], Callable[[], None]],
+        *,
+        before_switch: Callable[[], None] | None = None,
+    ) -> None:
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        try:
+            self.consume_pending()
+            if before_switch is not None:
+                before_switch()
+            for sig in _STOP_SIGNALS:
+                self._loop.add_signal_handler(sig, callback_for(sig))
+                self._loop_signals.add(sig)
+        finally:
+            to_unblock = set(_STOP_SIGNALS) - previous_mask
+            if to_unblock:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, to_unblock)
+
+    def restore(self) -> None:
+        if not self._previous:
+            return
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        try:
+            for sig, previous in self._previous:
+                if sig in self._loop_signals:
+                    self._loop.remove_signal_handler(sig)
+                signal.signal(sig, previous)
+            self._loop_signals.clear()
+            self._previous.clear()
+        finally:
+            to_unblock = set(_STOP_SIGNALS) - previous_mask
+            if to_unblock:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, to_unblock)
+
+
 async def shut_down_within(shutdown: Awaitable[None], *, deadline: float = SHUTDOWN_DEADLINE_SEC,
                            exit_now: Callable[[int], Any] = os._exit) -> None:
     """Run ``shutdown``; once it has taken ``deadline`` seconds, exit at once."""
@@ -898,20 +980,6 @@ async def _start_degraded_listener(
     return server
 
 
-async def _yield_to_signal_handlers() -> None:
-    """Let CPython's Unix selector loop deliver any signal already written to its wakeup pipe.
-
-    ``loop.add_signal_handler`` writes the signal byte in the C signal handler, then delivers the
-    registered callback across three loop turns: ``select(0)`` queues ``_read_from_self`` behind
-    already-ready tasks; ``_read_from_self`` drains the pipe and queues the signal callback behind
-    ready tasks; and the callback then runs to set ``stop_event`` and cancel the startup task.
-    Three zero-delay yields are bounded (no timer wait) and make any already-arrived signal
-    observable before recovery is committed.
-    """
-    for _ in range(3):
-        await asyncio.sleep(0)
-
-
 async def _wait_for_database(
     dsn: str, state: DatabaseDegraded, stop_event: asyncio.Event,
 ) -> bool:
@@ -935,7 +1003,6 @@ async def _wait_for_database(
         else:
             return False
         exc = await self_check.database_connection_error(dsn)
-        await _yield_to_signal_handlers()
         if stop_event.is_set():
             return False
         if exc is None:
@@ -1099,8 +1166,6 @@ async def _run_agent_system_watched(
     memory_retro_service: MemoryRetroService | None = None
     memory_push_service: MemoryPushService | None = None
     mode = ShutdownMode.END_RUNS
-    startup_signal_previous: list[tuple[int, Any]] = []
-    running_signals: set[signal.Signals] = set()
     drain = DrainState()  # Drain is never stored across starts.
     loop = asyncio.get_running_loop()
     startup_task = asyncio.current_task()
@@ -1128,16 +1193,22 @@ async def _run_agent_system_watched(
                 bus.mark_send_returned()
             if registry is not None:
                 registry.cancel_outbound()
-            startup_task.cancel()
-
-    def check_starting() -> None:
-        # Some startup coroutines handle cancellation and return normally.
-        if stop_event.is_set():
-            raise asyncio.CancelledError
+            if asyncio.current_task() is not startup_task:
+                startup_task.cancel()
 
     def stop_callback(sig: int, *, during_startup: bool) -> Callable[[], None]:
         return stop_signal_handler(stop_event, exit_now=fence.exit,
                                    prepare_stop=lambda: prepare_stop(sig, during_startup=during_startup))
+
+    stop_signals = _StopSignals(loop, lambda sig: stop_callback(sig, during_startup=starting))
+
+    def check_starting() -> None:
+        # Consume any stop signal already recorded synchronously by the startup receiver before
+        # committing recovery or advancing to the next stage. Some startup coroutines also handle
+        # cancellation and return normally.
+        stop_signals.consume_pending()
+        if stop_event.is_set():
+            raise asyncio.CancelledError
 
     async def stop_component(component: Any, method: str = "stop", **kwargs: Any) -> None:
         if component is not None:
@@ -1248,12 +1319,7 @@ async def _run_agent_system_watched(
                     await lease.release()
 
     try:
-        def receive_stop(signum: int, _frame: Any) -> None:
-            loop.call_soon_threadsafe(stop_callback(signum, during_startup=starting))
-
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            startup_signal_previous.append((sig, signal.getsignal(sig)))
-            signal.signal(sig, receive_stop)
+        stop_signals.install_startup()
 
         with startup.measure("database_check"):
             database_check = await self_check.check_database(dsn)
@@ -1269,22 +1335,19 @@ async def _run_agent_system_watched(
             # starts (no lease, no pool) until the database answers again, then the normal start-up runs unchanged.
             degraded_state = DatabaseDegraded.begin(
                 cause=self_check.redacted_database_cause(database_check.error))
-            # Install the event-loop shutdown handlers before the listener accepts and keep them in place
-            # through recovery until the running handlers replace them directly: removing them first would
-            # restore SIG_DFL and leave an unguarded window.
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.add_signal_handler(sig, stop_callback(sig, during_startup=True))
-                running_signals.add(sig)
             # Leave the gate closed. Nothing here sends; a waiter that outlasts the deadline opens it by fallback.
             outbound_gate = OutboundStartupGate()
             http_server = await _start_degraded_listener(
                 ops=ops, host=host, port=port, runtime_root=runtime_root,
                 operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
             check_starting()
-            database_came_back = await _wait_for_database(dsn, degraded_state, stop_event)
+            try:
+                database_came_back = await _wait_for_database(dsn, degraded_state, stop_event)
+            except StartupCheckFailed:
+                check_starting()
+                raise
             if not database_came_back:
                 return
-            await _yield_to_signal_handlers()
             check_starting()
             degraded_state.recovered()
             # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
@@ -1924,11 +1987,17 @@ async def _run_agent_system_watched(
         proxy_checks = asyncio.create_task(check_recording_proxy(), name="llmrec-health")
         from .channels.down_alerts import Monitor
         channel_checks = asyncio.create_task(Monitor(registry).run(), name="channel-health")
-        starting = False
-        # Replace the startup handler directly, without restoring the process disposition between handlers.
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop_callback(sig, during_startup=False))
-            running_signals.add(sig)
+        def begin_steady_state() -> None:
+            nonlocal starting
+            check_starting()
+            starting = False
+
+        # Hand SIGINT and SIGTERM from the startup receiver to the event loop without a default-disposition
+        # gap or double delivery of a signal arriving across the switch.
+        stop_signals.hand_over_to_loop(
+            lambda sig: stop_callback(sig, during_startup=False),
+            before_switch=begin_steady_state,
+        )
         await stop_event.wait()
 
     except asyncio.CancelledError:
@@ -1951,10 +2020,7 @@ async def _run_agent_system_watched(
         finally:
             if shutdown_timer is not None:
                 shutdown_timer.cancel()
-            for sig, previous in startup_signal_previous:
-                if sig in running_signals:
-                    loop.remove_signal_handler(sig)
-                signal.signal(sig, previous)
+            stop_signals.restore()
 
 
 # The start-up exposure verdict's self-check; None when the sign-in needs no word (nothing else changes).
