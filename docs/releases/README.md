@@ -32,6 +32,9 @@ so every release carries one, built from its tag. Users upgrade by running
      text is `none`) is deleted without appearing in the section. With no
      fragments and an empty `[Unreleased]` it changes nothing, so it is safe
      to run again.
+     Before pushing the release commit, use the deleted fragment paths and
+     filenames to find references in tests and scripts. Run the matching
+     tests against the assembled changelog with the fragments deleted.
      The release pull request carries the `skip-changelog` label: it bumps
      the version under `looper/` and deletes the consumed fragments, which the
      pull-request fragment check would otherwise reject. Add the label before
