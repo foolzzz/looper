@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 import threading
 import urllib.error
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -693,3 +695,109 @@ def test_upgrade_rejects_malformed_adoption_data(upgrade_host, monkeypatch, fiel
     monkeypatch.setattr(components, "manifest_from_git", lambda *args: _manifest())
     with pytest.raises(service.ServiceError, match="adoption"):
         service.upgrade(host, dry_run=True)
+
+
+# Captured from the dry-run text before ended-run lines existed. A FULL plan with nothing in
+# progress, and every CONTROL_PLANE plan, must stay byte-identical to these strings.
+_FULL_ZERO_RUNS = (
+    "plan       FULL\n"
+    "target     1.0.0\n"
+    "running    1.0.0 (loaded 2026-10-30T00:00:00+00:00)\n"
+    "changed    control_plane\n"
+    "reason     Keeper mode is off; control-plane changes require a full drain.\n"
+)
+_CONTROL_PLANE = (
+    "plan       CONTROL_PLANE\n"
+    "target     1.0.0\n"
+    "running    1.0.0 (loaded 2026-10-30T00:00:00+00:00)\n"
+    "changed    control_plane\n"
+    "keepers    on (0 live)\n"
+    "reason     Adoption contracts and live keeper protocols are compatible.\n"
+)
+_ENDED_RUN_SENTENCE = (
+    "Runs still active at the deadline are ended and dispatched again as the same attempt after the restart."
+)
+
+
+def _dry_run(monkeypatch, capsys):
+    monkeypatch.setattr(components, "manifest_from_git", lambda *args: _manifest("control_plane"))
+    assert cli.main(["service", "upgrade", "--dry-run", "--to", "candidate"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    return captured.out
+
+
+def test_full_and_control_plane_dry_run_stay_byte_identical_without_runs_to_end(
+        upgrade_host, monkeypatch, capsys):
+    host, _ = upgrade_host
+    host.get_status = lambda *args, **kwargs: {
+        "keepers": {"mode": "off"},
+        "drain": {"phase": "serving", "waiting": {"runs": []}},
+    }
+    assert _dry_run(monkeypatch, capsys) == _FULL_ZERO_RUNS
+
+    host.get_status = lambda *args, **kwargs: {"keepers": {"mode": "on"}}
+    assert _dry_run(monkeypatch, capsys) == _CONTROL_PLANE
+
+
+def test_control_plane_dry_run_does_not_list_in_progress_runs(upgrade_host, monkeypatch, capsys):
+    host, _ = upgrade_host
+    now = datetime.now(timezone.utc)
+    host.get_status = lambda *args, **kwargs: {"keepers": {"mode": "on"}, "drain": {"waiting": {"runs": [
+        {"worker_id": "w-keep", "task_id": "task-keep", "step": "build", "role": "worker",
+         "since": (now - timedelta(seconds=125)).isoformat(), "keepable": True},
+        {"worker_id": "w-plain", "task_id": "task-plain", "step": "check", "role": "reviewer",
+         "since": (now - timedelta(seconds=40)).isoformat(), "keepable": False},
+    ]}}}
+    output = _dry_run(monkeypatch, capsys)
+    assert output == _CONTROL_PLANE
+    assert "task-keep" not in output and "task-plain" not in output
+
+
+def test_full_dry_run_lists_keepable_and_non_keepable_runs(upgrade_host, monkeypatch, capsys):
+    host, _ = upgrade_host
+    started = datetime.now(timezone.utc)
+    earlier = started - timedelta(seconds=125)
+    later = started - timedelta(seconds=40)
+    # The later run is listed first in the payload. The dry run sorts by start time.
+    host.get_status = lambda *args, **kwargs: {
+        "keepers": {"mode": "off"},
+        "drain": {"phase": "serving", "waiting": {"runs": [
+            {"worker_id": "w-plain", "task_id": "task-plain", "step": "check", "role": "reviewer",
+             "since": later.isoformat(), "keepable": False},
+            {"worker_id": "w-keep", "task_id": "task-keep", "step": "build", "role": "worker",
+             "since": earlier.isoformat(), "keepable": True},
+        ]}},
+    }
+    output = _dry_run(monkeypatch, capsys)
+    assert output.startswith(_FULL_ZERO_RUNS)
+    lines = output[len(_FULL_ZERO_RUNS):].splitlines()
+    assert lines[2:] == ["total      2", _ENDED_RUN_SENTENCE]
+    assert [line.split(" running=", 1)[0] for line in lines[:2]] == [
+        'run        task="task-keep" step="build" role="worker"',
+        'run        task="task-plain" step="check" role="reviewer"',
+    ]
+    durations = [int(line.rsplit("=", 1)[1]) for line in lines[:2]]
+    elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+    assert abs(durations[0] - (125 + elapsed)) <= 2
+    assert abs(durations[1] - (40 + elapsed)) <= 2
+    assert re.fullmatch(r"run        task=\".*\" step=\".*\" role=\".*\" running=\d+", lines[0])
+
+
+def test_drain_waiting_includes_the_step_a_full_dry_run_prints(tmp_path):
+    from looper.agents.agent_settings import AgentType
+    from looper.agents.tiers.worker import WorkerConfig, WorkerPool, WorkerProcess
+
+    pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+    started = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    kept = WorkerProcess("w-keep", "step-keep", "plan", parent_task_id="task-keep", step="build",
+                         since=started, keepable=True)
+    plain = WorkerProcess("w-plain", "step-plain", "plan", role=AgentType.REVIEWER,
+                          parent_task_id="task-plain", step="check", since=started, keepable=False)
+    for worker in (kept, plain):
+        pool._active[worker.worker_id] = worker
+        pool._slots[worker.worker_id] = (worker.role, worker.parent_task_id)
+    rows = {row["worker_id"]: row for row in pool.drain_waiting()["runs"]}
+    assert rows["w-keep"]["task_id"] == "task-keep" and rows["w-keep"]["step"] == "build"
+    assert rows["w-keep"]["keepable"] is True
+    assert rows["w-plain"]["step"] == "check" and rows["w-plain"]["keepable"] is False
