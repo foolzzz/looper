@@ -1984,7 +1984,22 @@ def test_dependabot_docker_limit_is_the_only_change() -> None:
 
 
 def test_release_fragment_records_the_image_and_the_dependabot_limit() -> None:
-    text = (ROOT / "changes" / "docker-release.md").read_text(encoding="utf-8")
+    fragment = ROOT / "changes" / "docker-release.md"
+    if fragment.exists():
+        text = fragment.read_text(encoding="utf-8")
+    else:
+        from looper import __version__
+
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        section_match = re.search(
+            rf"^## \[{re.escape(__version__)}\].*?\n(?P<body>.*?)(?=^## \[|\Z)",
+            changelog,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert section_match is not None, __version__
+        added = section_match.group("body").find("### Added\n")
+        assert added >= 0, __version__
+        text = section_match.group("body")[added:]
     assert text.startswith("### Added\n")
     assert "\n### Changed\n" in text
     assert "anonymous-pull gate" in text
