@@ -12,6 +12,7 @@ from looper.agents.profile_registry import (
 from looper.agents.runtimes import ApiProtocol, AuthKind, VendorType
 from looper.agents.runtimes.codex import CodexStream
 from looper.agents.runtimes.grok import GrokStream
+from looper.agents.runtimes.pricing import usage_event
 from looper.agents.run_usage import Usage
 from looper.db import llm_records, projects, tasks
 from tests.db_support import run_db
@@ -107,6 +108,54 @@ def test_settlement_without_model_call_rebuilds_as_known_zero(
         guard = Guard(Config(mode=Mode.OBSERVE), pool=pool)
         await guard.rebuild()
         counter = next(c for c in guard.snapshot()["counters"] if c["scope"] == "global_day")
+        assert (row["model"], row["cost_usd"], counter["currency"], counter["spent_usd"],
+                counter["cost_status"], counter["costless_runs"], counter["unpriced_models"],
+                counter["subscription_unpriced_runs"]) == (None, None, currency, 0, "known", 1, {}, 0)
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize(("auth", "vendor", "currency"), [
+    (AuthKind.API_KEY, VendorType.CUSTOM, "provider_priced_usd"),
+    (AuthKind.OAUTH, VendorType.CODEX_LOGIN, "equivalent_usd"),
+], ids=["api-key", "subscription"])
+@pytest.mark.parametrize("close", ["finish", "end_left_open"])
+def test_settlement_zero_tokens_without_model_call_rebuilds_as_known_zero(
+    auth, vendor, currency, close, monkeypatch, tmp_path,
+):
+    launch = _launch("codex", vendor, auth, "launch-model")
+    zero_usage = Usage(input_tokens=0, output_tokens=0, cache_read_tokens=0,
+                       cache_creation_tokens=0, cache_creation_1h_tokens=0)
+
+    async def test(pool):
+        recorder = ClaudeRunRecorder(agent_id="manager", task_id=None, command=[], cwd=str(tmp_path),
+                                     input_text="test", launch=launch, whole_process=True)
+        await recorder.start()
+        error = OSError("synthetic runtime failure")
+        stream = CodexStream(model=launch.model)
+        init, = stream.translate({"type": "thread.started", "thread_id": "thread-test"})
+        await recorder.record(init)
+        await recorder.record(usage_event(None, zero_usage, usage_complete=False))
+        result, = stream.translate({"type": "turn.failed", "error": {"message": str(error)}})
+        result["usage"] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_creation": {"ephemeral_1h_input_tokens": 0},
+        }
+        await recorder.record(result)
+        if close == "finish":
+            await recorder.finish(output_text=None, result_event=result, error=str(error))
+        else:
+            await recorder.end_left_open(error)
+
+        row = await llm_records.get_record(recorder.record_id, pool=pool)
+        guard = Guard(Config(mode=Mode.OBSERVE), pool=pool)
+        await guard.rebuild()
+        counter = next(c for c in guard.snapshot()["counters"] if c["scope"] == "global_day")
+        assert (row["input_tokens"], row["output_tokens"], row["cache_read_tokens"],
+                row["cache_creation_tokens"]) == (0, 0, 0, 0)
         assert (row["model"], row["cost_usd"], counter["currency"], counter["spent_usd"],
                 counter["cost_status"], counter["costless_runs"], counter["unpriced_models"],
                 counter["subscription_unpriced_runs"]) == (None, None, currency, 0, "known", 1, {}, 0)
