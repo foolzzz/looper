@@ -18,6 +18,47 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.66] - 2026-12-07
+
+### Fixed
+
+- When enforcement is on, Cost Guard retries failed terminal run writes after database recovery so finished runs release their budget reservations without a service restart.
+
+- When enforcement is on, Cost Guard caps its failed terminal write queue. A database outage pauses retries briefly. Any other failure that is not a permanent data error waits behind the other queued writes and uses that same pause, so one stuck write cannot block the queue or be retried on every admission. A new failure is logged again after a write is reconciled or the queue drains; repeats during the same incident stay on the hourly warning, with a debug line in between. Scheduler ticks refresh history after reconciliation or a day rollover. The operator API reports the number of queued writes.
+
+- **Image publication provenance**: a recorded image is accepted only for one full git ref, so a branch and a tag that share a short name are different sources. The publication record stores the run's full execution ref, event, workflow and commit, and a later move of the default branch does not drop that record. A dispatch from the default branch may reuse a tag only while that tag still points at the recorded commit. An existing record is refused when the target ref does not exist. The first move-or-keep plan comes from a packages-read job. The mutable tag is left in place when the candidate is already the newest image it names, and the job that can move it logs in only after a fresh read still says to move.
+- **Installed runtime gate on image releases**: an image release requires the same successful Installed runtime tests run as a wheel release, after the tag checks and before the release body, the image build, and publication.
+
+- **Stop gracefully during start-up** ([#2190](https://github.com/foolzzz/looper/pull/2190)). `looper serve` handles SIGINT and SIGTERM before it starts channels or opens the normal HTTP listener, and the outbound startup gate opens at that same installation, before the bus, channel adapters, the HTTP listener, and cost-confirmation notices. Nothing in a healthy start waits on a closed gate, so that start does not use the gate's fallback. A degraded start does not wait on the gate either: the healthy continuation opens it, and the fallback stays for a waiter that outlasts its deadline. Unanswered cost questions are recovered in the scheduler's first background round, after the listener is up. A signal interrupts start-up and runs the regular bounded shutdown, including keeper handover in turns-drain mode. After a graceful stop during startup or normal operation, Lark and Telegram keep the transport receipts for interrupted replies and task notices. On restart they skip accepted parts and resume unsent parts. An in-flight text fallback interrupted before its receipt is treated as uncertain. An uninterrupted start retains its existing service and replay order.
+
+- **Suppress false model-mismatch INFO log for Claude Code aliases**: closing a run record now checks the account's alias map before logging a difference between the requested launch model and the runtime's reported init model, so aliases such as `opus` resolving to `claude-opus-5-5` are not logged as mismatches.
+
+- **Outbox claim release**: Lark and Telegram retry releasing a claim after a send is cancelled before calling the platform if the database is temporarily unavailable. If the release is saved before shutdown, the next start can deliver the queued message. Otherwise, the existing restart recovery rules apply.
+
+- Settlement records and by-model cost views use a model reported later in the run when the init event omits it. If the runtime reports no model, runs with evidence of a model call or spend use the launch model. Runs that fail before calling a model, including those that emit an error result without usage, rebuild in the cost guard ledger as known zero spend.
+
+- A Stop sent immediately after Start follows it through the task queue, even while the task still shows as Ready. Repeated requests stop that run only once.
+
+### Added
+
+- **GHCR release image**: release jobs publish a multi-arch Docker image to GHCR after an anonymous-pull gate, starting with v2.15.66. v2.15.64 stayed wheel-only; v2.15.66 is the first image release. A one-time bootstrap workflow publishes only `ghcr.io/foolzzz/looper:bootstrap-<run id>`.
+
+### Changed
+
+- **Docker base image updates**: Dependabot opens at most one weekly pull request for the Docker base image.
+
+- **Prompt eval default real-mode model**: pinned the default `--model` of `evals.prompt_regression` (`run` and `dialogs`) from the moving `haiku` alias to `claude-haiku-4-5-20251001` (#2232), renamed the matching committed baselines to `real-claude-haiku-4-5-20251001.json` and `dialogs-real-claude-haiku-4-5-20251001.json`, and flagged per-case resolved-model differences on the comparison table's first line while suppressing regression markers for differing cases and suite-level regression markers when any shared case differs.
+
+- Document how to interpret an `uncertain` Telegram outbox receipt after graceful shutdown, including when the message may already be in the chat, and clarify that Lark retries with the original key only while both the delivery deadline and deduplication window are open.
+
+- Default behaviour change: Graceful shutdown waits up to five seconds for in-flight Telegram outbox sends to be recorded as sent with their message IDs. The shutdown wait never resends a message.
+
+- The graceful stop now logs when it waits for Telegram sends in flight, how long, and whether they settled. Default behaviour is unchanged apart from the two log lines.
+
+- **`looper service upgrade --dry-run` lists the runs a FULL upgrade would end** ([#2242](https://github.com/foolzzz/looper/pull/2242)). When the plan is FULL and runs are in progress, the dry run prints one line per run that would be ended if it is still active at the drain deadline, keepable and non-keepable, with its task, step, role and how long it has been running, then the total. It also says that runs still active at the deadline are ended and dispatched again as the same attempt after the restart. A FULL dry run with nothing in progress, and every other plan, prints the same text as before.
+
+- **obs-srv knowledge vault settings view and read-only connection check** ([#2009](https://github.com/foolzzz/looper/pull/2009)): the Manager's compact settings view now reports `backend`, `obs_srv_url`, `obs_srv_scope` and `obs_srv_root` for an obs-srv vault instead of `path: null` while excluding tokens, token file paths, admin URLs and probe data; Settings → Knowledge vault displays the saved obs-srv backend address and runs a read-only Test connection probe (`knowledge_vault.get` with `probe: true`) without saving edits or sending credentials, with server-side token redaction on probe errors.
+
 ## [2.15.64] - 2026-12-06
 
 ### Added
