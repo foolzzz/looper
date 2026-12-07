@@ -232,7 +232,7 @@ async def _lock_recovery_marker(conn):
 
 async def _sync_recovery_marker(conn):
     pending = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM step_failure_releases WHERE delivered_at IS NULL) "
-        "OR (COALESCE((SELECT value FROM system_settings WHERE key='engine.failure_typing'),'off') <> 'act' "
+        "OR (COALESCE((SELECT value FROM system_settings WHERE key='engine.failure_typing'),'record') <> 'act' "
         "AND EXISTS(SELECT 1 FROM step_holds))")
     if not pending:
         await conn.execute("DELETE FROM system_settings WHERE key='engine.failure_pending_recovery'")
