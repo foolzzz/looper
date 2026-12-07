@@ -223,3 +223,296 @@ def test_batched_completion_reply_for_failed_run_opens_the_24_hour_window(
             "dashboard", "a run message of this schedule reached the chat within 24 hours")
 
     run_scheduled(test, monkeypatch, tmp_path)
+
+
+async def _setup_completion_schedule(env: ScheduleEnv) -> tuple[str, Channel, list[tuple[str, str, str]]]:
+    """Configure a task-backed schedule on an operator Telegram DM with a stand-in poster and completion scheduler."""
+    import json
+
+    from looper.agents import completion_events
+    from looper.agents.channels.base import PostReceipt
+    from looper.agents.scheduler import Scheduler
+    from looper.agents.serve import seed_channel_configs
+
+    channel = Channel("sent")
+    posted: list[tuple[str, str, str]] = []
+
+    async def poster(channel_id: str, chat: str, text: str, *, idempotency_key: str | None = None) -> PostReceipt:
+        posted.append((channel_id, chat, text))
+        return PostReceipt(success=True, external_ids=(f"msg-{len(posted)}",))
+
+    env.scheduler = Scheduler(bus=env.bus, clock=env.clock, sender=channel, poster=poster,
+                              day_zone="America/Los_Angeles", runtime_root=env.runtime_root)
+    env.scheduler._commands.prepare()
+    completion_events.set_scheduler(env.scheduler)
+    await seed_channel_configs(env.pool)
+    await env.pool.execute(
+        "UPDATE channel_configs SET config = config || $1::jsonb WHERE channel_id = 'channel-telegram'",
+        json.dumps({"allowed_user_ids": [TELEGRAM_CHAT], "operator_sender_id": TELEGRAM_CHAT}))
+    schedule = await env.enabled(gate_command=None, notify="failures", notify_target=TARGET, alert_failures_after=10,
+                                 alert_stale_after_seconds=2_592_000)
+    return schedule["schedule_id"], channel, posted
+
+
+async def _fail_task_run(env: ScheduleEnv, sid: str, summary: str = "task failed") -> str:
+    from looper.db import schedules as db_schedules
+
+    run_id = await env.scheduler.run_now(sid)
+    run = await db_schedules.get_run(run_id)
+    assert run is not None and run["task_id"] is not None
+    await env.end_task(run["task_id"], "failed", summary=summary)
+    await env.scheduler.idle()
+    return run_id
+
+
+def _completion_service(env: ScheduleEnv) -> Any:
+    from looper.agents.completion_service import CompletionService
+
+    return CompletionService(bus=env.bus, manager_running=lambda manager_id: True,
+                             running_managers=lambda: ["manager"])
+
+
+def _later_utc(seconds: float) -> Any:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc) + timedelta(seconds=seconds)
+
+
+def _restore_completion_turns(monkeypatch: pytest.MonkeyPatch, explicit: bool) -> None:
+    from looper.agents import chat_settings
+
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.DEFAULT_COMPLETION_TURNS)
+    monkeypatch.setattr(chat_settings, "_completion_turns_explicit", False)
+    chat_settings.set_completion_turns(chat_settings.CompletionTurns.DM_ONLY, explicit=explicit)
+
+
+def test_explicit_dm_only_second_failed_run_inside_window_sends_no_chat_via_manager_turn(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from uuid import uuid4
+
+    from looper.agents import completion_events
+    from looper.agents.channels.base import PostOutcome
+    from looper.db import manager_events as db_events, managers as db_managers
+
+    _restore_completion_turns(monkeypatch, explicit=True)
+
+    async def test(env: ScheduleEnv) -> None:
+        try:
+            sid, channel, posted = await _setup_completion_schedule(env)
+            run1 = await _fail_task_run(env, sid, "first failure")
+            assert posted == [] and channel.attempts == []
+            assert await _completion_service(env).run_once(now=_later_utc(db_events.WINDOW_SECONDS + 1)) == 1
+            rows = await db_events.claim(db_managers.DEFAULT_MANAGER_ID, "channel-telegram", TELEGRAM_CHAT, uuid4(),
+                                         pool=env.pool)
+            assert [row["schedule_run_id"] for row in rows] == [run1]
+            outcome, error = await completion_events.send_reply(None, None, rows, "第一次失败")
+            assert (outcome, error) == (PostOutcome.SENT, None)
+            await completion_events.record_reply(rows, outcome, error, record_id=None)
+            assert len(posted) == 1
+
+            # Second failed run inside 24 hours: leaves pending and triggers no Manager-turn send.
+            env.clock.now += timedelta(minutes=10)
+            run2 = await _fail_task_run(env, sid, "second failure")
+            row2 = await env.pool.fetchrow(
+                "SELECT state, reason, due_at FROM manager_events WHERE dedupe_key = $1", f"schedule_run:{run2}")
+            assert row2 is not None
+            moved = await _completion_service(env).run_once(now=_later_utc(db_events.WINDOW_SECONDS + 1))
+            claimed = await db_events.claim(db_managers.DEFAULT_MANAGER_ID, "channel-telegram", TELEGRAM_CHAT, uuid4(),
+                                            pool=env.pool)
+            if claimed:
+                await completion_events.send_reply(None, None, claimed, "第二次失败")
+            assert len(posted) == 1 and channel.attempts == []
+            assert moved == 0 and claimed == []
+            assert (row2["state"], row2["reason"], row2["due_at"]) == ("skipped", "daily_cap", None)
+            [latest] = await env.pool.fetch(
+                "SELECT status, error FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'run' "
+                "ORDER BY created_at DESC, id DESC LIMIT 1", sid)
+            assert (latest["status"], latest["error"]) == (
+                "dashboard", "a run message of this schedule reached the chat within 24 hours")
+        finally:
+            completion_events.set_scheduler(None)
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_explicit_dm_only_second_failed_run_inside_window_sends_no_chat_via_expire_fallback(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from looper.agents import completion_events
+    from looper.db import manager_events as db_events
+
+    _restore_completion_turns(monkeypatch, explicit=True)
+
+    async def test(env: ScheduleEnv) -> None:
+        try:
+            sid, channel, posted = await _setup_completion_schedule(env)
+            await _fail_task_run(env, sid, "first failure")
+            # No Manager takes the turn: expire falls back and sends the first failure notice.
+            await _completion_service(env).run_once(now=_later_utc(db_events.QUEUE_SECONDS + 1))
+            assert len(posted) == 1 and channel.attempts == []
+
+            env.clock.now += timedelta(minutes=10)
+            run2 = await _fail_task_run(env, sid, "second failure")
+            await _completion_service(env).run_once(now=_later_utc(db_events.QUEUE_SECONDS + 1))
+            assert len(posted) == 1 and channel.attempts == []
+            row2 = await env.pool.fetchrow(
+                "SELECT state, reason, delivery FROM manager_events WHERE dedupe_key = $1", f"schedule_run:{run2}")
+            assert row2 is not None and (row2["state"], row2["reason"], row2["delivery"]) == (
+                "skipped", "daily_cap", None)
+            [latest] = await env.pool.fetch(
+                "SELECT status, error FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'run' "
+                "ORDER BY created_at DESC, id DESC LIMIT 1", sid)
+            assert (latest["status"], latest["error"]) == (
+                "dashboard", "a run message of this schedule reached the chat within 24 hours")
+        finally:
+            completion_events.set_scheduler(None)
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_builtin_default_completion_turns_keeps_existing_failed_run_repeat_behavior(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from looper.agents import chat_settings, completion_events
+    from looper.db import manager_events as db_events
+
+    _restore_completion_turns(monkeypatch, explicit=False)
+    assert not chat_settings.completion_turns_for_schedules()
+
+    async def test(env: ScheduleEnv) -> None:
+        try:
+            sid, channel, posted = await _setup_completion_schedule(env)
+            run1 = await _fail_task_run(env, sid, "first failure")
+            assert len(channel.attempts) == 1 and posted == []
+
+            env.clock.now += timedelta(minutes=10)
+            run2 = await _fail_task_run(env, sid, "second failure")
+            assert len(channel.attempts) == 1 and posted == []
+            await _completion_service(env).run_once(now=_later_utc(db_events.QUEUE_SECONDS + 1))
+            assert len(channel.attempts) == 1 and posted == []
+            rows = await env.pool.fetch(
+                "SELECT dedupe_key, state, reason FROM manager_events ORDER BY id")
+            assert [(r["dedupe_key"], r["state"], r["reason"]) for r in rows] == [
+                (f"schedule_run:{run1}", "skipped", "off"),
+                (f"schedule_run:{run2}", "skipped", "off"),
+            ]
+            notes = await env.pool.fetch(
+                "SELECT status, error FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'run' "
+                "ORDER BY created_at, id", sid)
+            assert [(r["status"], r["error"]) for r in notes] == [
+                ("sent", None), ("dashboard", "a run message of this schedule reached the chat within 24 hours")]
+        finally:
+            completion_events.set_scheduler(None)
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_explicit_dm_only_second_failed_run_outside_window_still_sends(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from uuid import uuid4
+
+    from looper.agents import completion_events
+    from looper.agents.channels.base import PostOutcome
+    from looper.db import manager_events as db_events, managers as db_managers
+
+    _restore_completion_turns(monkeypatch, explicit=True)
+
+    async def test(env: ScheduleEnv) -> None:
+        try:
+            sid, channel, posted = await _setup_completion_schedule(env)
+            run1 = await _fail_task_run(env, sid, "first failure")
+            rows1 = await db_events.claim(db_managers.DEFAULT_MANAGER_ID, "channel-telegram", TELEGRAM_CHAT, uuid4(),
+                                          pool=env.pool)
+            assert [row["schedule_run_id"] for row in rows1] == [run1]
+            outcome, error = await completion_events.send_reply(None, None, rows1, "第一次失败")
+            assert (outcome, error) == (PostOutcome.SENT, None)
+            await completion_events.record_reply(rows1, outcome, error, record_id=None)
+            assert len(posted) == 1
+
+            # Outside the 24-hour window: the next failure waits for a turn and sends to the chat.
+            env.clock.now += timedelta(hours=25)
+            run2 = await _fail_task_run(env, sid, "later failure")
+            assert await _completion_service(env).run_once(now=_later_utc(db_events.WINDOW_SECONDS + 1)) == 1
+            rows2 = await db_events.claim(db_managers.DEFAULT_MANAGER_ID, "channel-telegram", TELEGRAM_CHAT, uuid4(),
+                                          pool=env.pool)
+            assert [row["schedule_run_id"] for row in rows2] == [run2]
+            outcome2, error2 = await completion_events.send_reply(None, None, rows2, "25 小时后再次失败")
+            assert (outcome2, error2) == (PostOutcome.SENT, None)
+            await completion_events.record_reply(rows2, outcome2, error2, record_id=None)
+            assert len(posted) == 2 and channel.attempts == []
+        finally:
+            completion_events.set_scheduler(None)
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_post_run_message_rechecks_window_for_already_pending_failed_run(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from looper.agents import completion_events
+    from looper.db import manager_events as db_events
+
+    _restore_completion_turns(monkeypatch, explicit=True)
+
+    async def test(env: ScheduleEnv) -> None:
+        try:
+            sid, channel, posted = await _setup_completion_schedule(env)
+            # Both runs fail before the first send opens the 24-hour window, so both start pending.
+            run1 = await _fail_task_run(env, sid, "first failure")
+            run2 = await _fail_task_run(env, sid, "second failure")
+            states = await env.pool.fetch("SELECT schedule_run_id, state FROM manager_events ORDER BY id")
+            assert [(r["schedule_run_id"], r["state"]) for r in states] == [(run1, "pending"), (run2, "pending")]
+
+            # Expire delivers run1 (opening the window), then post_run_message keeps run2 on the dashboard.
+            await _completion_service(env).run_once(now=_later_utc(db_events.QUEUE_SECONDS + 1))
+            assert len(posted) == 1 and channel.attempts == []
+            row2 = await env.pool.fetchrow(
+                "SELECT state, reason, delivery FROM manager_events WHERE dedupe_key = $1", f"schedule_run:{run2}")
+            assert row2 is not None and (row2["state"], row2["reason"], row2["delivery"]) == (
+                "skipped", "daily_cap", None)
+            # Later passes (even past 24 hours) never retry or send the suppressed run.
+            env.clock.now += timedelta(hours=25)
+            await _completion_service(env).run_once(now=_later_utc(db_events.QUEUE_SECONDS + 3600))
+            assert len(posted) == 1
+            notes = await env.pool.fetch(
+                "SELECT status, error FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'run' "
+                "ORDER BY created_at, id", sid)
+            assert [(r["status"], r["error"]) for r in notes] == [
+                ("sent", None), ("dashboard", "a run message of this schedule reached the chat within 24 hours")]
+        finally:
+            completion_events.set_scheduler(None)
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_post_run_message_fails_closed_when_repeat_window_check_raises(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from looper.agents import completion_events
+    from looper.agents.channels.base import PostOutcome
+    from looper.db import manager_events as db_events
+
+    _restore_completion_turns(monkeypatch, explicit=True)
+
+    async def test(env: ScheduleEnv) -> None:
+        try:
+            sid, channel, posted = await _setup_completion_schedule(env)
+            run1 = await _fail_task_run(env, sid, "first failure")
+            row1 = await env.pool.fetchrow(
+                "SELECT id FROM manager_events WHERE dedupe_key = $1", f"schedule_run:{run1}")
+            assert row1 is not None
+
+            async def broken(*args: Any, **kwargs: Any) -> bool:
+                raise RuntimeError("pacing table unavailable")
+
+            monkeypatch.setattr(env.scheduler._notifier, "_run_repeat_within_window", broken)
+            outcome, error = await env.scheduler._notifier.post_run_message(
+                run1, "channel-telegram", TELEGRAM_CHAT, "failed run text", row1["id"], send=True)
+            assert outcome is PostOutcome.REJECTED
+            assert error is not None and "RuntimeError" in error
+            assert posted == [] and channel.attempts == []
+            assert await env.pool.fetchrow(
+                "SELECT * FROM schedule_notice_pacing WHERE schedule_id = $1 AND kind = 'run'", sid) is None
+            [note] = await env.pool.fetch(
+                "SELECT status, error FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'run'", sid)
+            assert note["status"] == "dashboard" and "RuntimeError" in (note["error"] or "")
+        finally:
+            completion_events.set_scheduler(None)
+
+    run_scheduled(test, monkeypatch, tmp_path)

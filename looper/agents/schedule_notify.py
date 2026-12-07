@@ -41,9 +41,9 @@ from typing import Any
 
 import asyncpg
 
-from ..db import (connection as db_connection, managers as db_managers, projects as db_projects,
-                  schedule_notice_pacing as db_pacing, schedule_notice_retries as db_notice,
-                  schedules as db_schedules, tasks as db_tasks)
+from ..db import (connection as db_connection, manager_events as db_manager_events, managers as db_managers,
+                  projects as db_projects, schedule_notice_pacing as db_pacing,
+                  schedule_notice_retries as db_notice, schedules as db_schedules, tasks as db_tasks)
 from . import turn_metrics
 from . import attention_acks, completion_events, cron, scheduler_settings
 from .links import run_link, schedule_link, task_link
@@ -473,10 +473,16 @@ class Notifier:
                 await self._record_outbox(schedule, Kind.RUN.value, text, run_id, schedule.get("notify_channel"),
                                           schedule.get("notify_chat"), "dashboard", "the schedule is acknowledged")
             else:
-                recorded = await self._record_end(schedule, run, text)
-                if status in db_schedules.FAILURES and await self._run_repeat_within_window(schedule):
+                repeat_suppressed = status in db_schedules.FAILURES and await self._run_repeat_within_window(schedule)
+                recorded = await self._record_end(
+                    schedule, run, text,
+                    skip_reason=db_manager_events.Reason.DAILY_CAP.value if repeat_suppressed else None)
+                if repeat_suppressed:
                     # The 24-hour repeat limit: this failed run's message stays on the dashboard only. The completion
-                    # event, if one was recorded, is marked so the Manager's turn does not post it either.
+                    # event is recorded as skipped (daily_cap) — or moved out of pending if an earlier call wrote it —
+                    # so neither a Manager completion turn nor expire() can claim it; mark_sent only sets sent_at so a
+                    # replay does not fall back to a direct send.
+                    await completion_events.skip_pending(recorded, reason=db_manager_events.Reason.DAILY_CAP.value)
                     await self._record_outbox(schedule, Kind.RUN.value, text, run_id, schedule.get("notify_channel"),
                                               schedule.get("notify_chat"), "dashboard", RUN_REPEAT_REASON)
                     await completion_events.mark_sent(recorded)
@@ -564,7 +570,8 @@ class Notifier:
                                 episode=episode)
 
     @staticmethod
-    async def _record_end(schedule: Mapping[str, Any], run: Mapping[str, Any], text: str):
+    async def _record_end(schedule: Mapping[str, Any], run: Mapping[str, Any], text: str, *,
+                          skip_reason: str | None = None):
         """The completion event of a run that ended its task and whose message goes to a chat; None for any other
         run (its message is sent as before)."""
         from .schedules import notify_target_kind
@@ -581,7 +588,8 @@ class Notifier:
             return None
         return await completion_events.record_schedule_run(
             db_managers.DEFAULT_MANAGER_ID, task_id=run["task_id"], run_id=run["id"], target=target,
-            channel_id=builtin_channel_id(channel), chat=chat, text=text, name=schedule["name"], status=run["status"])
+            channel_id=builtin_channel_id(channel), chat=chat, text=text, name=schedule["name"], status=run["status"],
+            skip_reason=skip_reason)
 
     async def post_run_message(self, run_id: str, channel_id: str, chat: str, text: str, manager_event_id: int, *,
                                send: bool = True, reply: bool = False) -> tuple[PostOutcome, str | None]:
@@ -622,6 +630,26 @@ class Notifier:
         elif self._poster is None:
             outcome, error = PostOutcome.REJECTED, "this server cannot send messages"
         else:
+            if run["status"] in db_schedules.FAILURES:
+                try:
+                    within_window = await self._run_repeat_within_window(schedule, has_target=True)
+                except Exception as exc:
+                    # Fail closed: if the 24-hour window cannot be checked, keep the run on the dashboard instead of
+                    # risking a duplicate chat send.
+                    error = f"the 24-hour repeat window could not be checked ({type(exc).__name__})"
+                    logger.warning("schedule %s: run %s's message stays on the dashboard (%s)",
+                                   schedule["id"], run_id, error)
+                    await self._record_once(schedule, run_id, channel, chat, text, "dashboard", error,
+                                            manager_event_id)
+                    return PostOutcome.REJECTED, error
+                if within_window:
+                    logger.info("schedule %s: run %s's message stays on the dashboard (%s)",
+                                schedule["id"], run_id, RUN_REPEAT_REASON)
+                    await self._record_once(schedule, run_id, channel, chat, text, "dashboard", RUN_REPEAT_REASON,
+                                            manager_event_id)
+                    await completion_events.skip_sending_fallback(manager_event_id,
+                                                                  reason=db_manager_events.Reason.DAILY_CAP.value)
+                    return PostOutcome.REJECTED, RUN_REPEAT_REASON
             try:
                 with turn_metrics.proactive_send(
                         turn_metrics.ProactiveSource.SCHEDULE, run_id, schedule.get("manager_id")):
@@ -996,11 +1024,12 @@ class Notifier:
         await self._record_outbox(schedule, kind.value, text, run_id, channel, chat, "dashboard", error)
         return "dashboard"
 
-    async def _run_repeat_within_window(self, schedule: Mapping[str, Any]) -> bool:
+    async def _run_repeat_within_window(self, schedule: Mapping[str, Any], *, has_target: bool = False) -> bool:
         """Whether a failed run's completion notice stays on the dashboard: this schedule's run messages already
         reached its chat within the last 24 hours. A schedule that cannot reach a chat (no target, or ``never``)
-        keeps the old behavior and is not throttled."""
-        if not (schedule.get("notify_channel") and schedule.get("notify_chat") and schedule["notify"] != "never"):
+        keeps the old behavior and is not throttled unless ``has_target`` (an explicit recorded chat send)."""
+        if not has_target and not (
+                schedule.get("notify_channel") and schedule.get("notify_chat") and schedule["notify"] != "never"):
             return False
         pacing = await db_pacing.get(db_connection.get_pool(), schedule["id"], "run")
         return db_pacing.within_window(pacing, self._clock())
