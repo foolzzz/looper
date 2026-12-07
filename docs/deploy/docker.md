@@ -50,6 +50,24 @@ docker compose build looper
 docker/acceptance/upgrade.sh --previous-image looper:local --candidate-image looper:local
 ```
 
+## Agent CLIs in the image
+
+The image preinstalls `codex`, `dsh`, and `grok`. Exact versions for both preinstalled and first-start CLIs are pinned in `docker/agent-clis.json`.
+
+Claude Code and agy are not included in this image. On first start, the container downloads them from their official sources into a persistent volume; each tool is subject to its own license terms, which the operator running the container accepts. Set LOOPER_INSTALL_CLAUDE_CODE=0 or LOOPER_INSTALL_AGY=0 to skip either download.
+
+First-start downloads are stored in a named persistent volume so later container starts reuse them without downloading again. `LOOPER_INSTALL_CLAUDE_CODE` and `LOOPER_INSTALL_AGY` default to `1`; set either variable to `0` to skip that download.
+
+If the container starts offline, a download fails, or a download is skipped, Looper still starts normally. The affected runtime is shown as unavailable with the reason and a manual install command.
+
+The image contains no login state or credentials. Log in inside the running container as UID 10001 and keep each CLI's login state on the persistent volume or a dedicated mounted path so sign-ins survive container replacement. Never mount the host `HOME`, a host credential directory, or the host keychain.
+
+- **`codex`.** Run `docker compose exec looper codex login --device-auth` and finish the browser sign-in with the printed one-time code (enable device code login in your ChatGPT security or workspace settings if needed). Check status with `docker compose exec looper codex login status` and sign out with `docker compose exec looper codex logout`. Login state is kept in `$CODEX_HOME/auth.json` (defaults to `~/.codex/auth.json`) on the persistent volume or a mounted path. You can also configure an API key in **Settings → LLM Providers**.
+- **`dsh`.** No interactive CLI login is needed for Looper runs. Configure the API key in **Settings → LLM Providers**; Looper starts `dsh` with a private `DSH_HOME` under `/var/lib/looper` and passes the configured key at launch. Outside Looper, standalone `dsh` reads `$DSH_HOME/.credentials.yaml` (defaults to `~/.dsh/.credentials.yaml`) or `DEEPSEEK_API_KEY`.
+- **`grok`.** Run `docker compose exec looper grok login --device-auth` and follow the printed URL and code in a browser. Sign out with `docker compose exec looper grok logout`. Login state is kept in `$GROK_HOME/auth.json` (defaults to `~/.grok/auth.json`) on the persistent volume or a mounted path. You can also configure an API key in **Settings → LLM Providers**.
+- **`claude` (Claude Code).** For subscription OAuth, run `docker compose exec looper claude auth login` and follow the printed browser instructions; check status with `docker compose exec looper claude auth status` and sign out with `docker compose exec looper claude auth logout`. On Linux, login state is kept in `$CLAUDE_CONFIG_DIR/.credentials.json` (defaults to `~/.claude/.credentials.json`, along with `~/.claude/` and `~/.claude.json`) on the persistent volume or a mounted path. You can also configure an API key in **Settings → LLM Providers**, or pass a token generated with `claude setup-token` in `CLAUDE_CODE_OAUTH_TOKEN`.
+- **`agy` (Antigravity CLI).** Run `docker compose exec looper agy` and open the printed Google Sign-In authorization URL in a browser; run `/logout` inside `agy` to sign out. `agy` uses the system keyring when available and falls back to file-based OAuth token storage alongside `~/.gemini/` in the container user's home; keep that state on the persistent volume or a mounted path so it survives container replacement.
+
 ## Derived image: Claude Code
 
 From the repository root, build the base and then the example. Use the same Compose project and database secrets as in [Install](#install).
@@ -124,6 +142,5 @@ Lark retries an interrupted send with the original idempotency key only while bo
 ## Not supported yet
 
 - Published Looper registry images.
-- Agent CLIs in the base image.
 - Task containers. Disable an imported task-container guard and reconcile previously paused containers before switching.
 - Bubblewrap confinement.

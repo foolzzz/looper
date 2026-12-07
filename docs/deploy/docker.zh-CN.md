@@ -50,6 +50,24 @@ docker compose build looper
 docker/acceptance/upgrade.sh --previous-image looper:local --candidate-image looper:local
 ```
 
+## 镜像里的 Agent CLI
+
+镜像预装了 `codex`、`dsh` 和 `grok`。预装与首次启动下载的各 CLI 版本均固定记录在 `docker/agent-clis.json` 中。
+
+本镜像不包含 Claude Code 和 agy。容器首次启动时从各自的官方渠道下载到持久卷；这两个工具受各自许可条款约束，由运行容器的操作者接受。设置 LOOPER_INSTALL_CLAUDE_CODE=0 或 LOOPER_INSTALL_AGY=0 可分别跳过下载。
+
+首次启动下载的 CLI 会保存在一个命名持久卷中，后续启动容器时直接复用，不再重复下载。`LOOPER_INSTALL_CLAUDE_CODE` 和 `LOOPER_INSTALL_AGY` 默认均为 `1`，设为 `0` 可跳过对应下载。
+
+如果容器离线启动、下载失败或已跳过下载，Looper 仍会正常启动；对应的运行时会显示为不可用，并给出原因和手动安装命令。
+
+镜像本身不包含任何登录态或凭据。请在运行中的容器内以 UID 10001 登录各 CLI，并将登录态保存在持久卷或独立的挂载路径中，以便重建容器后保留登录。切勿挂载宿主机 `HOME`、宿主凭证目录或宿主钥匙串。
+
+- **`codex`。** 执行 `docker compose exec looper codex login --device-auth`，按输出的一次性验证码和链接在浏览器完成登录（如账号或工作区未开启设备码登录，需先在 ChatGPT 安全或工作区设置中开启）。可用 `docker compose exec looper codex login status` 查看状态，用 `docker compose exec looper codex logout` 退出登录。登录态保存在持久卷或挂载路径上的 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）。也可以在**设置 → LLM Providers** 中配置 API key。
+- **`dsh`。** Looper 运行 `dsh` 不需要交互式 CLI 登录。在**设置 → LLM Providers** 中配置 API key 即可；Looper 会在 `/var/lib/looper` 下使用私有 `DSH_HOME` 并在启动时传入已配置的密钥。在 Looper 之外单独运行 `dsh` 时，凭据读取自 `$DSH_HOME/.credentials.yaml`（默认 `~/.dsh/.credentials.yaml`）或环境变量 `DEEPSEEK_API_KEY`。
+- **`grok`。** 执行 `docker compose exec looper grok login --device-auth`，按终端输出的链接和验证码在浏览器完成登录；用 `docker compose exec looper grok logout` 退出登录。登录态保存在持久卷或挂载路径上的 `$GROK_HOME/auth.json`（默认 `~/.grok/auth.json`）。也可以在**设置 → LLM Providers** 中配置 API key。
+- **`claude`（Claude Code）。** 使用订阅 OAuth 时，执行 `docker compose exec looper claude auth login` 并按浏览器提示完成登录；用 `docker compose exec looper claude auth status` 查看状态，用 `docker compose exec looper claude auth logout` 退出登录。在 Linux 上，登录态保存在持久卷或挂载路径上的 `$CLAUDE_CONFIG_DIR/.credentials.json`（默认 `~/.claude/.credentials.json`，同目录及 `~/.claude.json` 一并存放配置）。也可以在**设置 → LLM Providers** 中配置 API key，或通过 `CLAUDE_CODE_OAUTH_TOKEN` 传入由 `claude setup-token` 生成的令牌。
+- **`agy`（Antigravity CLI）。** 执行 `docker compose exec looper agy`，在浏览器中打开终端输出的 Google 登录授权链接；在 `agy` 中运行 `/logout` 退出登录。`agy` 优先使用系统钥匙串，在无系统钥匙串的环境中回退为基于文件的 OAuth 令牌存储，并与 `~/.gemini/` 一并位于容器用户家目录下；请将对应目录保存在持久卷或挂载路径中，避免重建容器后丢失登录态。
+
 ## 派生镜像：Claude Code
 
 从仓库根目录先构建基础镜像，再构建示例。继续使用[安装](#安装)时的 Compose 项目和数据库密码文件。
@@ -120,6 +138,5 @@ docker compose run --rm --no-deps -T --entrypoint tar looper -C /var/lib/looper 
 ## 暂未支持
 
 - 公开发布的 Looper 镜像。
-- 基础镜像内置 Agent CLI。
 - 任务容器。若导入的数据库启用了任务容器守卫，请在切换前关闭，并检查此前被暂停的容器。
 - Bubblewrap 进程约束。
