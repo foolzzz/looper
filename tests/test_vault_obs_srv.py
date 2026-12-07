@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from dataclasses import replace
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -266,6 +267,8 @@ def test_tools_run_through_the_same_dispatch_and_skip_local_git(config: vault.Va
     fake.respond = lambda route, body: (200, {"commit": "abcdef0123456789", "results": [{"op": "write", "path": "x",
                                                                                             "sha256": "5" * 64}]})
     usage = vault_ops.VaultUsage()
+    # A role write on obs-srv is unattended, so it has to name a registered folder. The dispatch itself is unchanged.
+    config = replace(config, generated=("codex-mem",))
     call = {"path": "codex-mem/n.md", "content": "text", "reason": "why"}
     result = asyncio.run(vault_ops.run_tool(config, vault_ops.WRITE, call, task_id="t", who="planner", worker="w",
                                             usage=usage))

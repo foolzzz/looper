@@ -97,7 +97,8 @@ async def run_tool(config: VaultConfig, name: str, arguments: Mapping[str, Any],
             raise OpError(ErrorCode.RATE_LIMITED, f"this run has written {usage.written_bytes // 1024} KiB to the vault; "
                                                 "at most 256 KiB per run")
         result = await vault.write(config, arguments["path"], content, arguments.get("expected_sha256"),
-                                   arguments["reason"], task_id=task_id, who=who)
+                                   arguments["reason"], task_id=task_id, who=who,
+                                   attended=config.backend != vault.OBS_SRV)
         if result.get("state") == "blocked":
             await _activity(task_id, worker, f"Vault: {who}'s commit of {result['path']} blocked: {result['reason']}")
         elif not result.get("unchanged"):

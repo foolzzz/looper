@@ -73,9 +73,43 @@ class VaultConfig:
     # obs-srv only: the explicit choice to read the whole vault (no root). A setting with neither a root nor this is
     # "scope not configured" and is refused for use, never read as the whole vault.
     whole_vault: bool = False
+    # Folders an unattended obs-srv write may land in. Each lies inside a writable folder. Empty by default, so an
+    # unattended write is refused until the operator registers one. An attended write keeps the writable-folder rule.
+    generated: tuple[str, ...] = ()
 
     def folders(self) -> str:
         return ", ".join(f"{w}/" for w in self.writable)
+
+    def generated_text(self) -> str:
+        """The registered folders, as a refusal names them."""
+        return ", ".join(f"{w}/" for w in self.generated)
+
+
+def _within(rel: str, folder: str) -> bool:
+    parts, base = PurePosixPath(rel).parts, PurePosixPath(folder).parts
+    return parts[:len(base)] == base
+
+
+def _check_generated(raw: Mapping, writable: Sequence[str], root: str | None = None) -> tuple[str, ...]:
+    """``generated_folders``: relative folders, each equal to or inside a writable folder. Under an obs-srv root
+    they are root-relative, so a name that could climb or fold out of it is refused here."""
+    value = raw.get("generated_folders")
+    if value is None:
+        return ()
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError("generated_folders must be a list of strings")
+    folders: list[str] = []
+    for item in value:
+        name = item.strip().rstrip("/")
+        if problem := _path_problem(name) or (vault_obs_srv.unsafe_problem(name) if root else None):
+            raise ValueError(f"generated folder {item!r} {problem}")
+        name = PurePosixPath(name).as_posix()
+        if name in folders:
+            raise ValueError(f"duplicate generated folder {name}")
+        if not any(_within(name, folder) for folder in writable):
+            raise ValueError(f"generated folder {name} must be inside a writable folder")
+        folders.append(name)
+    return tuple(folders)
 
 
 def _path_problem(raw: Any) -> str | None:
@@ -145,7 +179,7 @@ def check_config(raw: Mapping, *, validate_profile: bool = True) -> VaultConfig:
     keys = ("path", "worktree_root") if backend == FILES else ("obs_srv_url", "obs_srv_token_file", "obs_srv_token", "obs_srv_vault",
                                                     "obs_srv_root", "obs_srv_scope", "obs_srv_admin_url")
     for key in raw:
-        if key not in ("backend", "writable", "rules_file", "manager_read", "profile_source", *keys):
+        if key not in ("backend", "writable", "generated_folders", "rules_file", "manager_read", "profile_source", *keys):
             raise ValueError(f"unknown knowledge vault key {key!r}")
     manager_read = raw.get("manager_read", False)
     if not isinstance(manager_read, bool):
@@ -224,7 +258,8 @@ def check_config(raw: Mapping, *, validate_profile: bool = True) -> VaultConfig:
             raise ValueError("worktree_root must be an absolute path")
         from . import vault_commit
         worktree_root = vault_commit.check_worktree_root(Path(worktree_root), root)
-    return VaultConfig(root, tuple(folders), rules, manager_read, source, worktree_root)
+    return VaultConfig(root, tuple(folders), rules, manager_read, source, worktree_root,
+                       generated=_check_generated(raw, folders))
 
 
 def _check_obs_srv(raw: Mapping, manager_read: bool) -> VaultConfig:
@@ -281,7 +316,7 @@ def _check_obs_srv(raw: Mapping, manager_read: bool) -> VaultConfig:
     if not isinstance(source, str):
         raise ValueError("profile_source must be a path relative to the knowledge vault")
     return VaultConfig(None, tuple(folders), rules, manager_read, source, None, OBS_SRV, url, token_file, token,
-                       vault_name, admin_url, root, root is None)
+                       vault_name, admin_url, root, root is None, generated=_check_generated(raw, folders, root))
 
 
 def _scope_word(root: str | None, whole_vault: bool) -> str | None:
@@ -339,6 +374,20 @@ async def with_stored_token(body: Mapping) -> Mapping:
     if keep_admin and stored.get("obs_srv_admin_url"):
         kept["obs_srv_admin_url"] = stored["obs_srv_admin_url"]
     return {**body, **kept}
+
+
+async def with_stored_generated(body: Mapping) -> Mapping:
+    """An update that omits ``generated_folders`` keeps the stored ones that still lie inside a writable folder.
+    The settings page does not send the registry, and saving it must not wipe a registry the operator registered."""
+    if "generated_folders" in body:
+        return body
+    stored = await _stored_raw()
+    kept = stored.get("generated_folders")
+    if not isinstance(kept, list) or stored.get("backend", FILES) != body.get("backend", FILES):
+        return body
+    writable = [item.strip().rstrip("/") for item in body.get("writable") or [] if isinstance(item, str)]
+    return {**body, "generated_folders": [item for item in kept if isinstance(item, str)
+                                          and any(_within(item.strip().rstrip("/"), folder) for folder in writable)]}
 
 
 async def read_text(config: VaultConfig, path: str) -> str:
@@ -475,10 +524,12 @@ async def settings_view(*, probe: bool = False) -> dict:
                 "obs_srv_root": config.root, "obs_srv_scope": _scope_word(config.root, config.whole_vault),
                 "path": None, "writable": list(config.writable), "rules_file": config.rules_file,
                 "manager_read": config.manager_read, "profile_source": config.profile_source, "git": False,
+                **({"generated_folders": list(config.generated)} if config.generated else {}),
                 "problem": None}
     if config:
         raw = {"path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
                "manager_read": config.manager_read, "profile_source": config.profile_source,
+               **({"generated_folders": list(config.generated)} if config.generated else {}),
                **({"worktree_root": str(config.worktree_root)} if config.worktree_root else {})}
     elif problem:
         stored = await system_settings.get_settings([SETTING_KEY])
@@ -499,13 +550,18 @@ async def settings_view(*, probe: bool = False) -> dict:
                 "writable": raw.get("writable") or [], "rules_file": raw.get("rules_file"),
                 "manager_read": raw.get("manager_read") is True,
                 "profile_source": raw.get("profile_source", DEFAULT_PROFILE_SOURCE), "git": False,
-                "problem": problem}
+                **_generated_view(raw), "problem": problem}
     path = raw.get("path")
     is_git = await _git_root(Path(path)) is not None if isinstance(path, str) and os.path.isabs(path) else False
     return {"configured": config is not None, "path": path, "writable": raw.get("writable") or [],
             "rules_file": raw.get("rules_file"), "manager_read": raw.get("manager_read") is True,
             "profile_source": raw.get("profile_source", DEFAULT_PROFILE_SOURCE), "git": is_git,
-            "problem": problem, **({"worktree_root": raw["worktree_root"]} if raw.get("worktree_root") else {})}
+            "problem": problem, **({"worktree_root": raw["worktree_root"]} if raw.get("worktree_root") else {}),
+            **_generated_view(raw)}
+
+
+def _generated_view(raw: Mapping) -> dict:
+    return {"generated_folders": raw["generated_folders"]} if raw.get("generated_folders") else {}
 
 
 async def _refuse_recorded(config: VaultConfig) -> None:
@@ -529,7 +585,10 @@ async def update_settings(body: Mapping) -> dict:
                 and not body.get("manager_read") and body.get("worktree_root") is None):
             await system_settings.put_settings({SETTING_KEY: None})
         else:
-            config = check_config(await with_stored_token(body))
+            body = await with_stored_token(body)
+            config = check_config(body)  # an invalid body is refused before the stored registry is read
+            if "generated_folders" not in body:
+                config = check_config(await with_stored_generated(body))
             if config.backend == OBS_SRV:
                 try:
                     await vault_obs_srv.probe(config)  # once, here: a setting that cannot work is not saved
@@ -543,6 +602,7 @@ async def update_settings(body: Mapping) -> dict:
                     **({"obs_srv_admin_url": config.admin_url} if config.admin_url else {}),
                     **({"obs_srv_root": config.root} if config.root else {"obs_srv_scope": WHOLE_VAULT}),
                     "writable": list(config.writable), "rules_file": config.rules_file,
+                    **({"generated_folders": list(config.generated)} if config.generated else {}),
                     **({"profile_source": config.profile_source}
                        if config.profile_source != DEFAULT_PROFILE_SOURCE else {}),
                     **({"manager_read": True} if config.manager_read else {})})})
@@ -550,6 +610,7 @@ async def update_settings(body: Mapping) -> dict:
             await _refuse_recorded(config)
             await system_settings.put_settings({SETTING_KEY: json.dumps({
                 "path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
+                **({"generated_folders": list(config.generated)} if config.generated else {}),
                 **({"profile_source": config.profile_source} if config.profile_source != DEFAULT_PROFILE_SOURCE else {}),
                 **({"manager_read": True} if config.manager_read else {}),
                 **({"worktree_root": str(config.worktree_root)} if config.worktree_root else {})})})
@@ -794,8 +855,13 @@ async def _git_root(root: Path) -> Path | None:
 
 
 async def write(config: VaultConfig, path: str, content: str, expected_sha256: str | None, reason: str, *,
-                task_id: str, who: str) -> dict:
-    """Replace one note after a sha256 check, then commit that path only, keeping other staged changes."""
+                task_id: str, who: str, attended: bool = True) -> dict:
+    """Replace one note after a sha256 check, then commit that path only, keeping other staged changes.
+
+    ``attended`` defaults to True, so a caller that does not pass it keeps the writable-folder rule. An unattended
+    obs-srv write (a role tool call, with no operator in the turn) may land only inside ``generated``; anything
+    else is refused and nothing is sent.
+    """
     rel = _relative(config, path, what="path", resolve=False)
     if rel.suffix != ".md":
         raise OpError(ErrorCode.INVALID, "only Markdown notes (.md) can be written")
@@ -805,6 +871,12 @@ async def write(config: VaultConfig, path: str, content: str, expected_sha256: s
         raise OpError(ErrorCode.FORBIDDEN,
                       f"{path} is not in a writable folder of the vault; the writable folders are {config.folders()}"
                       if config.writable else "the vault is read only: no folder is writable")
+    if (config.backend == OBS_SRV and not attended
+            and not any(_within(rel.as_posix(), item) for item in config.generated)):
+        raise OpError(ErrorCode.FORBIDDEN,
+                      f"{path} is outside the folders a run may write without the operator "
+                      f"({config.generated_text() or 'none are registered'}); nothing was written. Put what should be "
+                      "kept in your report for the operator instead")
     if not isinstance(content, str) or "\0" in content:
         raise OpError(ErrorCode.INVALID, "content must be a string with no NUL characters")
     try:
