@@ -14,6 +14,7 @@ import pytest
 from looper.agents import proc_tree
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.skipif(sys.platform != "darwin", reason="libproc is macOS-only")
 def test_native_start_times_match_persisted_ps_identities(monkeypatch):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)

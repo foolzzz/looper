@@ -1,4 +1,4 @@
-"""The Agy runtime skeleton: adapter declarations, launch isolation and the ACP channel, with a stand-in ``agy acp``
+"""The Agy runtime: adapter declarations, launch isolation and the ACP channel, with a stand-in ``agy acp``
 (``tests/fake_agy_acp.py``) and no real ``agy`` binary or model."""
 
 from __future__ import annotations
@@ -9,13 +9,16 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from looper import child_env
-from looper.agents import proc_tree
+from looper.agents import proc_tree, worker_confinement
 from looper.agents.agent_settings import Access, AgentSettings, AgentType, Launch
 from looper.agents.knowledge import AgentKnowledge
 from looper.agents.library import AgentLibrary
@@ -24,15 +27,15 @@ from looper.agents.profile_registry import (
     Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel, RuntimeSpec,
 )
 from looper.agents.run_usage import reported_totals
-from looper.agents import runtimes
 from looper.agents.runtimes import (
     ADAPTERS, ROLE_CAPABILITIES, ApiProtocol, AuthKind, Capability, CostSource, ReadOnly, RuntimeUnsupported,
     VendorType, _adapters,
 )
-from looper.agents.runtimes.agy import ARGV_TAIL, CREDENTIAL_VARS, ENABLE_VAR, AgyRuntime, enabled, write_gemini_dir
-from looper.agents.runtimes import agy_channel
+from looper.agents.runtimes.agy import ARGV_TAIL, CREDENTIAL_VARS, AgyRuntime, write_gemini_dir
+from looper.agents.runtimes import agy_channel, agy_login
 from looper.agents.runtimes.agy_channel import FULL_KINDS, READ_ONLY_KINDS, AgyChannel
 from looper.agents.chat_scopes import LaunchMode
+from tests.launch_test_support import launch_use_id
 
 FAKE = Path(__file__).with_name("fake_agy_acp.py")
 AGY = AgyRuntime()
@@ -41,9 +44,7 @@ MODEL = "gemini-4-neon-low"
 USER_CONFIG = {"mcpServers": {"obs": {"serverUrl": "https://vault.invalid/mcp", "headers": {"Authorization": "Bearer synthetic"}}}}
 
 
-# The login vendor and its schema entry arrive with the login change. Until then a provider whose runtime type is
-# agy needs a vendor to stand for it: ACP_COMMAND is re-pointed at agy for these tests (``registered``).
-_VENDORS = {"agy": VendorType.ACP_COMMAND, "grok": VendorType.GROK_LOGIN, "codex": VendorType.CODEX_LOGIN,
+_VENDORS = {"agy": VendorType.AGY_LOGIN, "grok": VendorType.GROK_LOGIN, "codex": VendorType.CODEX_LOGIN,
             "cursor-agent": VendorType.CURSOR_LOGIN}
 
 
@@ -54,20 +55,20 @@ def _provider(runtime_type: str = "agy") -> ProviderSpec:
 
 def _launch(*, library: AgentLibrary | None = None, knowledge: AgentKnowledge | None = None, role: AgentType | None = None,
             access: Access | None = None, env: tuple[tuple[str, str], ...] = (),
-            read_dirs: tuple[str, ...] = ()) -> Launch:
+            read_dirs: tuple[str, ...] = (), version: str | None = None) -> Launch:
     provider = _provider()
     model = ModelSpec("model-agy", provider.id, MODEL, ApiProtocol.OPENAI_RESPONSES)
     resolved = ResolvedModel(model, provider, Endpoint(provider.id, model.protocol, ""))
-    profile = ResolvedAgentProfile("agent-agy", "agy/model", RuntimeSpec("rt-agy", "agy", "agy", "", AGY.capabilities),
+    profile = ResolvedAgentProfile("agent-agy", "agy/model", RuntimeSpec("rt-agy", "agy", "agy", "", AGY.capabilities, version=version),
                                    model.id, None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), knowledge or AgentKnowledge(),
-                  role=role, access=access, read_dirs=read_dirs)
+                  role=role, access=access, read_dirs=read_dirs, use_id=launch_use_id(role))
 
 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
     monkeypatch.setitem(ADAPTERS, "agy", AGY)
-    monkeypatch.setitem(runtimes._LOGIN_VENDORS, VendorType.ACP_COMMAND, ("agy", ApiProtocol.OPENAI_RESPONSES))
+    monkeypatch.setattr(agy_login, "_status", None)
 
 
 @pytest.fixture
@@ -76,6 +77,12 @@ def user_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".gemini" / "config").mkdir(parents=True)
     (home / ".gemini" / "config" / "mcp_config.json").write_text(json.dumps(USER_CONFIG))
+    rules = home / ".gemini" / "rules"
+    rules.mkdir()
+    (rules / "operator.md").write_text("operator rule")
+    skill = home / ".gemini" / "skills" / "operator"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("operator skill")
     monkeypatch.setenv("HOME", str(home))
     return home
 
@@ -122,29 +129,24 @@ def run(tmp_path, scenario="success", **kwargs):
     return asyncio.run(_run(tmp_path, scenario, **kwargs))
 
 
-# --- Default off ---
+# --- Registration ---
 
 
-def test_the_runtime_is_absent_unless_the_operator_switches_it_on(monkeypatch):
-    monkeypatch.delenv(ENABLE_VAR, raising=False)
-    baseline = {"claude-code", "coco", "codex", "omp", "grok", "cursor-agent", "dsh", "pi", "api", "acp"}
-    assert set(_adapters()) == baseline
-    for value in ("", "0", "false", "off", "no", " "):
-        monkeypatch.setenv(ENABLE_VAR, value)
-        assert not enabled() and set(_adapters()) == baseline
-    for value in ("1", "true", "YES", " on "):
-        monkeypatch.setenv(ENABLE_VAR, value)
-        assert enabled() and set(_adapters()) == baseline | {"agy"}
+@pytest.mark.parametrize("old_switch", [None, "0", "1"])
+def test_the_runtime_is_registered_without_a_switch(monkeypatch, old_switch):
+    monkeypatch.delenv("LOOPER_AGY_RUNTIME", raising=False)
+    if old_switch is not None:
+        monkeypatch.setenv("LOOPER_AGY_RUNTIME", old_switch)
+    assert isinstance(_adapters()["agy"], AgyRuntime)
 
 
-def test_the_switch_leaves_every_other_adapter_as_it_was(monkeypatch):
-    monkeypatch.delenv(ENABLE_VAR, raising=False)
-    off = _adapters()
-    monkeypatch.setenv(ENABLE_VAR, "1")
-    on = _adapters()
-    assert [name for name in on if name != "agy"] == list(off)
-    assert {name: type(adapter) for name, adapter in off.items()} == {
-        name: type(adapter) for name, adapter in on.items() if name != "agy"}
+def test_missing_binary_is_not_detected_or_probed(tmp_path, monkeypatch):
+    from looper.agents import profile_registry
+
+    monkeypatch.setattr(AGY, "default_executable", str(tmp_path / "agy"))
+    monkeypatch.setattr(AGY, "probe", lambda *_: pytest.fail("unexpected probe"))
+    assert asyncio.run(profile_registry._detected_runtime(AGY)) is None
+    assert profile_registry.runtime_path("agy", AGY.default_executable, "claude") is None
 
 
 # --- Declarations ---
@@ -202,7 +204,7 @@ def test_the_command_is_pinned_and_never_carries_the_remote_or_skip_permission_f
     prompt.write_text("p")
     command = AGY.run_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=_launch())
     home = Path(command[3])
-    assert command == ["/bin/agy", "acp", "--gemini-dir", str(home), *ARGV_TAIL] and ARGV_TAIL == ("--disable-telemetry",)
+    assert command == ["/bin/agy", "acp", "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), *ARGV_TAIL] and ARGV_TAIL == ("--disable-telemetry",)
     assert home.parent == tmp_path / ".local" / "agy" / "runs"
     banned = ("--remote-agent", "--remote-control", "--dangerously-skip-permissions", "--ide-mcp-port", "-p", "--print",
               "--sandbox", "--effort", "--mode", "--settings")
@@ -243,21 +245,25 @@ def test_environment_has_no_vault_no_key_variables_and_keeps_the_operators_home(
 
 
 def test_a_providers_own_variables_cannot_set_the_credential_variables():
-    assert set(CREDENTIAL_VARS) <= AGY.provider_env_owned
+    assert set(CREDENTIAL_VARS) <= set(AGY.bind_provider(_launch().profile.provider, MODEL, "").unset)
 
 
 # --- Isolation from the operator's user-level configuration ---
 
 
-def test_the_operators_mcp_servers_are_absent_under_loopers_gemini_dir_and_present_in_the_control(tmp_path, user_home):
+def test_operator_mcp_servers_rules_and_skills_are_absent_from_the_private_home(tmp_path, user_home):
     _, _, trace = run(tmp_path)
-    assert _traced(trace)[0]["user_mcp_servers"] == []
+    private = _traced(trace)[0]
+    assert private["user_mcp_servers"] == private["user_rules"] == private["user_skills"] == []
     # The control: the same stand-in started without --gemini-dir reads the operator's config.
     control = tmp_path / "control"
     control.mkdir()
     executable, bare = _executable(control, "early_exit")
     subprocess.run([executable, "acp"], env={**os.environ, "HOME": str(user_home)}, check=True, timeout=10)
-    assert _traced(bare)[0]["user_mcp_servers"] == ["obs"]
+    operator = _traced(bare)[0]
+    assert operator["user_mcp_servers"] == ["obs"]
+    assert operator["user_rules"] == ["operator.md"]
+    assert operator["user_skills"] == ["operator"]
 
 
 def test_no_vault_variable_reaches_the_process(tmp_path, user_home, monkeypatch):
@@ -286,7 +292,9 @@ def test_one_session_one_prompt_with_the_contract_first_and_the_model_selected(t
                                                {"type": "text", "text": "do the task"}]
     argv = _traced(trace)[0]["argv"]
     tail = argv[argv.index("acp"):]
-    assert tail[:2] == ["acp", "--gemini-dir"] and tail[3:] == ["--disable-telemetry"] and Path(tail[2]) == Path(command[3])
+    home = Path(tail[2])
+    assert tail == ["acp", "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), "--disable-telemetry"]
+    assert home.parent == tmp_path / ".local" / "agy" / "runs" and str(home) == command[3]
     assert not {"--remote-agent", "--remote-control", "--dangerously-skip-permissions"} & set(argv)
 
 
@@ -485,11 +493,93 @@ def test_extra_directories_go_to_session_new_without_duplicates(tmp_path):
 # --- Probe and project files ---
 
 
-def test_probe_reads_the_version_without_a_model_call(tmp_path):
+def test_probe_reads_the_version_inside_the_service_runtime_root(tmp_path, monkeypatch):
+    from looper.agents.runtimes import instructions
+
+    root = tmp_path / "runtime"
+    monkeypatch.setattr(instructions, "_runtime_root", root)
     executable, trace = _executable(tmp_path)
     probe = AGY.probe(executable)
     assert probe.error is None and probe.version == "agy 1.5.22" and probe.capabilities == AGY.capabilities
-    assert AGY.probe(str(tmp_path / "missing")).error and not trace.exists()
+    args = _traced(trace)[0]["argv"]
+    assert args[0:2] == ["--version", "--gemini-dir"]
+    home = Path(args[2]).parent
+    assert home.parent == root / ".local" / "agy" / "probes"
+    assert args[2:] == [str(home / "gemini"), "--log-file", str(home / "cli.log")]
+    assert not home.exists()
+    assert AGY.probe(str(tmp_path / "missing")).error
+
+
+@pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER], ids=["worker", "reviewer"])
+def test_agy_process_run_spawns_with_confinement_and_private_stderr(monkeypatch, tmp_path, user_home, role):
+    from looper.agents.tiers.worker import ProcessRun
+
+    prompt = tmp_path / ".local" / "prompts" / "contract.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("contract")
+    launch = _launch(role=role)
+    command = AGY.run_command("synthetic-agy", cwd=tmp_path, prompt_file=prompt, launch=launch)
+    stderr_path = Path(command[command.index("--gemini-dir") + 1]) / "stderr.log"
+    raw_environment = {"PATH": os.defpath, "LD_PRELOAD": "synthetic.so"}
+    plan = worker_confinement.LaunchPlan(
+        ["synthetic-confinement", *command], {"PATH": os.defpath}, {"mode": "enforced"})
+    prepare = AsyncMock(return_value=plan)
+    monkeypatch.setattr(Launch, "environment", lambda self: raw_environment)
+    monkeypatch.setattr(worker_confinement, "prepare", prepare)
+
+    async def record_spawn(*argv, stderr, **kwargs):
+        assert getattr(stderr, "name", None) == str(stderr_path)
+        stderr.write(b"startup diagnostic\n")
+        return SimpleNamespace()
+
+    spawn = AsyncMock(side_effect=record_spawn)
+    monkeypatch.setattr(proc_tree, "spawn", spawn)
+    handle = ProcessRun(AGY, command, launch=launch, cwd=tmp_path, session_dir=None,
+                        prompt_file=prompt, label="confined Agy")
+    asyncio.run(handle.launch())
+
+    spawn.assert_awaited_once()
+    assert spawn.await_args.args == tuple(plan.argv)
+    assert spawn.await_args.kwargs["env"] == plan.environment
+    prepare.assert_awaited_once()
+    assert prepare.await_args.args == (command,)
+    assert prepare.await_args.kwargs["launch"].role is role
+    assert prepare.await_args.kwargs["env"] == raw_environment
+    assert stderr_path.read_bytes() == b"startup diagnostic\n"
+
+
+def test_failed_process_run_keeps_acp_output_and_stderr_until_run_cleanup(tmp_path):
+    from looper.agents.runtimes.agy import RUN_HOME_IDLE_SEC, _remove_idle_homes
+    from looper.agents.tiers.worker import ProcessRun
+
+    async def check():
+        executable, _ = _executable(tmp_path, "invalid_json")
+        prompt = tmp_path / ".local" / "prompts" / "abc.md"
+        prompt.parent.mkdir(parents=True)
+        prompt.write_text("contract")
+        launch = _launch()
+        command = AGY.run_command(executable, cwd=tmp_path, prompt_file=prompt, launch=launch)
+        home = Path(command[command.index("--gemini-dir") + 1])
+        handle = ProcessRun(AGY, command, launch=launch, cwd=tmp_path, session_dir=None,
+                            prompt_file=prompt, label="failed Agy")
+        try:
+            await handle.launch()
+            await handle.channel.start("task")
+            async with asyncio.timeout(10):
+                events = [event async for event in handle.channel.events()]
+            assert events[-1]["is_error"]
+        finally:
+            await handle.end()
+        assert "ACP diagnostic" in await handle.error_output()
+        assert (home / "stderr.log").read_text() == "ACP diagnostic\n"
+        assert (home / "acp.stdout.log").read_text() == "invalid ACP JSON\n"
+        assert json.loads((home / "acp.requests.jsonl").read_text()) == {"id": 1, "method": "initialize"}
+        _remove_idle_homes(home.parent, time.time())
+        assert home.exists()
+        _remove_idle_homes(home.parent, time.time() + RUN_HOME_IDLE_SEC + 1)
+        assert not home.exists()
+
+    asyncio.run(check())
 
 
 def test_instruction_file_is_the_work_directorys_agents_md(tmp_path):

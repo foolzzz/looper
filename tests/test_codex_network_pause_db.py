@@ -31,7 +31,7 @@ def _codex_launch() -> Launch:
     profile = ResolvedAgentProfile("profile-codex", "Example Codex", RuntimeSpec(
         "rt-codex", "Codex", "codex", "codex", CodexRuntime.capabilities), model.id, "low",
         resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 @pytest.mark.parametrize("message", TRANSPORT_MESSAGES)

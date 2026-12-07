@@ -171,7 +171,12 @@ def test_finished_record_replaces_reservation_only_after_its_cost_is_saved(monke
     recorder._record_id = 42
     asyncio.run(recorder._write_end({"status": "completed", "cost_usd": 0.25, "cost_source": "runtime"}))
     assert [event[0] for event in events] == ["record", "settle"]
-    assert events[-1][1:] == ((42,), {"cost_usd": 0.25, "cost_source": "runtime", "model": None, "unknown_models": ()})
+    from looper.agents.run_usage import Usage
+    assert events[-1][1:] == ((42,), {"cost_usd": 0.25, "cost_source": "runtime", "model": None,
+                                      "unknown_models": (),
+                                      "usage": Usage(input_tokens=None, output_tokens=None,
+                                                     cache_read_tokens=None, cache_creation_tokens=None),
+                                      "price": None, "subscription": True})
 
 
 @pytest.mark.parametrize('failure', ['guard', 'reservation', 'audit', 'guard_audit', None])
@@ -268,7 +273,7 @@ def test_runtime_bill_survives_an_unknown_subagent_estimate(
     # Admission observations are INFO; only pricing/guard warnings indicate an unverifiable cap.
     cost_loggers = {pricing.__name__, cost_guard.__name__}
     launch = Launch(AgentSettings(profile=with_model_name(builtin_resolved_profile(), main_model)),
-                    role=AgentType.MANAGER)
+                    role=AgentType.MANAGER, use_id="manager")
     config = Config(mode=Mode.ENFORCE if cap_owner == 'guard' else Mode.OBSERVE,
                     daily_equivalent_usd=4)
     guard = cost_guard.Guard(config, clock=lambda: datetime(2026, 11, 23, tzinfo=timezone.utc))
@@ -305,7 +310,9 @@ def test_runtime_bill_survives_an_unknown_subagent_estimate(
     assert not [r for r in caplog.records if r.name in cost_loggers and r.levelno >= logging.WARNING]
 
 
-def test_unknown_event_model_reaches_guard_settlement(monkeypatch):
+def test_unpriced_subscription_event_settles_outside_dollars(monkeypatch):
+    # A recorder without a launch uses the built-in Claude Code OAuth login: an unpriced auxiliary model on a
+    # subscription run is typed subscription_unpriced, never a dollar gap that hides the scope's headroom.
     guard = cost_guard.Guard(cost_guard.settings.Config(mode=cost_guard.settings.Mode.OBSERVE))
     guard.day = guard.day_start(guard.clock())
     monkeypatch.setattr(cost_guard, '_guard', guard)
@@ -321,5 +328,31 @@ def test_unknown_event_model_reaches_guard_settlement(monkeypatch):
                                      'model': 'sonnet', 'metadata': {
                                          'unknown_price_models': ['claude-haiku-5-5']}}))
     counter = guard.snapshot()['counters'][0]
-    assert counter['cost_status'] == 'unknown'
-    assert counter['unknown_models'] == ['claude-haiku-5-5']
+    assert counter['cost_status'] == 'subscription_unpriced'
+    assert counter['spent_usd'] == 0 and counter['subscription_unpriced_runs'] == 1
+    assert counter['unpriced_models'] == {}
+
+
+@pytest.mark.parametrize('mode', ['off', 'observe'])
+def test_disabled_enforcement_keeps_terminal_write_retries_unchanged(monkeypatch, mode):
+    guard = cost_guard.Guard(cost_guard.settings.Config(mode=cost_guard.settings.Mode(mode)))
+    monkeypatch.setattr(cost_guard, '_guard', guard)
+    monkeypatch.setattr(cost_guard.store, 'history', AsyncMock(return_value=[]))
+    monkeypatch.setattr(cost_guard.store, 'limits', AsyncMock(return_value={}))
+    from looper.agents import claude_cli
+
+    monkeypatch.setattr(claude_cli, '_CLOSE_RETRY_SEC', 0)
+    write = AsyncMock(side_effect=OSError('terminal write failed'))
+    monkeypatch.setattr(llm_records, 'finish_record', write)
+    recorder = ClaudeRunRecorder(agent_id='processor-test', task_id=None, command=['claude'],
+                                 cwd='/synthetic', input_text='test')
+    recorder._record_id = 42
+
+    async def run():
+        await recorder.end_left_open()
+        assert write.await_count == 2
+        write.side_effect = None
+        await guard.rebuild()
+        assert write.await_count == 2
+
+    asyncio.run(run())

@@ -19,7 +19,7 @@ def test_private_role_has_no_tools_harness_or_retained_text(tmp_path):
         profile.provider, profile.model), profile_source=Layer.ROLE)
     assert settings.system_prompt_mode is SystemPromptMode.REPLACE
     assert "PRIVATE" not in memory_retro_role.system_prompt(settings).text
-    launch = Launch(settings, role=AgentType.MEMORY_RETRO, access=Access.ADVISOR)
+    launch = Launch(settings, role=AgentType.MEMORY_RETRO, access=Access.ADVISOR, use_id="memory_retro")
     command = launch.runtime.run_command("claude", cwd=tmp_path, prompt_file=tmp_path / "prompt", launch=launch)
     assert command[command.index("--tools") + 1] == "" and "--plugin-dir" not in command
     value = memory_retro.RetroInput("task", "project", "synthetic journal", {"J1": 1}, {})

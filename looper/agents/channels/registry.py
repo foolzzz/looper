@@ -28,6 +28,7 @@ from .proactive import store_body
 from .chat_routing import RouteDecision, RoutingSnapshot, load_snapshot
 from .lark_quote import QuoteRead, QuoteReader, QuoteRef, QuoteUnavailable
 from .startup import ChannelStartState, transient
+from .startup_gate import OutboundStartupGate
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ class ChannelRegistry:
 
     def __init__(self, bus: MessageBus) -> None:
         self._bus = bus
+        self.outbound_gate: OutboundStartupGate | None = None
         self._channels: dict[str, ChannelAdapter] = {}
         self._routing: dict[str, RoutingSnapshot] = {}
         self._mutation_locks: dict[str, asyncio.Lock] = {}
@@ -70,12 +72,14 @@ class ChannelRegistry:
                  "detail": f"{state['state']}: {state['last_error'] or ''}; next attempt: {state['next_attempt_at']}",
                  "fix": "Check Settings → Channels and the channel's credentials or transport."}
                 for channel_id, state in self._starts.items() if state["state"] != "running"] + self.down_checks \
-            + self.catchup_checks()
+            + self.catchup_checks() + (self.outbound_gate.checks() if self.outbound_gate else [])
 
     def catchup_checks(self) -> list[dict[str, str]]:
         checks = []
         for channel in self.list_channels():
             for window in channel.get("catchup", {}).get("windows", []):
+                if window.get("record_id"):
+                    continue  # reported through its record below
                 state, chat, start = window["state"], window["chat_id"], window["start"]
                 times = [datetime.fromtimestamp(window[key], timezone.utc).isoformat() for key in ("start", "end")]
                 checks.append({
@@ -89,6 +93,18 @@ class ChannelRegistry:
                            if window["reason"] == "too_large"
                            else "Check the chat and forward any missed messages to Looper." if state == "dropped"
                            else "Looper will retry this window automatically.",
+                })
+            for record in channel.get("catchup", {}).get("unhandled", []):
+                times = [datetime.fromtimestamp(record[key], timezone.utc).isoformat() for key in ("oldest", "newest")]
+                count = record["message_count"]
+                checks.append({
+                    "id": f"lark_catchup:{channel['channel_id']}:record:{record['record_id']}",
+                    "label": "Lark catch-up dropped",
+                    "status": "fail",
+                    "detail": f"{record['chat_name'] or record['chat_id'] or 'Unknown chat'}: "
+                              f"{'an unknown number of' if count is None else count} messages not handled, "
+                              f"{times[0]} – {times[1]}; {record['reason']}",
+                    "fix": "Forward any you still need to Looper, then acknowledge this item in Needs you.",
                 })
         return checks
 
@@ -163,6 +179,7 @@ class ChannelRegistry:
                 adapter._resolve_chat = self.resolve_chat
         self._channels[adapter.channel_id] = adapter
         adapter.delivery_observer = lambda success: self.record_delivery(adapter.channel_id, success)
+        adapter.outbound_gate = self.outbound_gate
         await adapter.start(self._bus)
         logger.info("channel %s (%s) registered", adapter.channel_id, adapter.channel_type)
 
@@ -178,6 +195,13 @@ class ChannelRegistry:
             task.cancel()
         for adapter in self._channels.values():
             adapter.prepare_stop()
+
+    def cancel_outbound(self) -> None:
+        """Cancel in-flight outbound loops. The caller marks sends that have already returned first."""
+        for adapter in self._channels.values():
+            task = getattr(adapter, "_outbound_task", None)
+            if task is not None and not task.done():
+                task.cancel()
 
     async def stop_all(self) -> None:
         self._stopping = True

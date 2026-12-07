@@ -318,6 +318,20 @@ def test_runtime_root_uses_flag_before_environment(tmp_path, dotenv, monkeypatch
     assert ops.config_path("relative.toml", root) == tmp_path / "relative.toml"
 
 
+@pytest.mark.parametrize(("text", "expected"), [("", False), ("[server]\ntrusted_proxy = true", True),
+                                                  ("[server]\ntrusted_proxy = false", False)])
+def test_trusted_proxy_is_a_file_only_switch_that_is_off_by_default(tmp_path, dotenv, text, expected):
+    _file(tmp_path, text)
+    assert _load(tmp_path, dotenv).trusted_proxy is expected
+
+
+@pytest.mark.parametrize("value", ['"yes"', "1", '"true"'])
+def test_trusted_proxy_must_be_a_boolean(tmp_path, dotenv, value):
+    _file(tmp_path, f"[server]\ntrusted_proxy = {value}")
+    with pytest.raises(OpsConfigError, match="server.trusted_proxy"):
+        _load(tmp_path, dotenv)
+
+
 def test_public_url_is_trimmed_and_trailing_slashes_removed(tmp_path, dotenv):
     _file(tmp_path, f'[server]\npublic_url = " https://example.com/{SECRET}/// "')
     assert _load(tmp_path, dotenv).public_url == f"https://example.com/{SECRET}"

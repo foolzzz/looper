@@ -106,6 +106,45 @@ def consume_command(profile: str | None = None) -> list[str]:
     return [*_base(profile), "event", "consume", RECEIVE_EVENT, "--as", "bot"]
 
 
+# The event a card's button press arrives as; lark-cli itself acknowledges the callback (no toast, no card in the answer).
+CARD_EVENT = "card.action.trigger"
+
+
+def card_consume_command(profile: str | None = None) -> list[str]:
+    """The lark-cli argv that streams the presses of the buttons of the bot's cards, one JSON object per line."""
+    return [*_base(profile), "event", "consume", CARD_EVENT, "--as", "bot"]
+
+
+def _card_content(card: Mapping[str, Any]) -> str:
+    return json.dumps(card, ensure_ascii=False, separators=(",", ":"))
+
+
+def send_card_command(card: Mapping[str, Any], *, chat_id: str | None = None, user_id: str | None = None,
+                      profile: str | None = None, idempotency_key: str | None = None) -> list[str]:
+    """The lark-cli argv that sends, as the bot, the interactive ``card`` (card JSON) to a chat or a user."""
+    if (chat_id is None) == (user_id is None):
+        raise ValueError("send to exactly one of a chat and a user")
+    target = ["--chat-id", chat_id] if chat_id is not None else ["--user-id", user_id]
+    return [*_base(profile), "im", "+messages-send", "--as", "bot", *target, "--msg-type", "interactive",
+            "--content", _card_content(card), *_key(idempotency_key)]
+
+
+def reply_card_command(message_id: str, card: Mapping[str, Any], *, profile: str | None = None,
+                       idempotency_key: str | None = None, reply_in_thread: bool = False) -> list[str]:
+    """The lark-cli argv that answers, as the bot, a message with the interactive ``card``."""
+    return [*_base(profile), "im", "+messages-reply", "--as", "bot", "--message-id", message_id,
+            "--msg-type", "interactive", "--content", _card_content(card),
+            *(["--reply-in-thread"] if reply_in_thread else []), *_key(idempotency_key)]
+
+
+def update_card_command(message_id: str, card: Mapping[str, Any], *, profile: str | None = None) -> list[str]:
+    """The lark-cli argv that replaces, as the bot, the card of a message it sent (``im.messages.patch``: the app's
+    own card, sent within the last 14 days, at most 30 KB)."""
+    return [*_base(profile), "im", "messages", "patch", "--as", "bot",
+            "--params", json.dumps({"message_id": message_id}),
+            "--data", json.dumps({"content": _card_content(card)}, ensure_ascii=False)]
+
+
 def history_command(chat_id: str, *, start: float, end: float, page_token: str = "",
                     profile: str | None = None) -> list[str]:
     # Raw history keeps parent/root ids that the formatted shortcut discards.

@@ -125,7 +125,7 @@ def test_restart_delivers_gap_updates_once_and_logs_stale_backlog(
             before = await asyncio.wait_for(queue.get(), 2)
             await first.stop()
             now += gap_seconds
-            bus.settle(before.message_id)
+            await bus.settle(before.message_id)
             api.send(101, "during gap", sent_at=now - max(0, gap_seconds - 10))
             api.send(102, "stale private content", sent_at=now - gap_seconds - backlog_seconds - 1)
             await second.start(bus)

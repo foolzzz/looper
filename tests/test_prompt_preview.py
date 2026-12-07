@@ -150,7 +150,11 @@ def test_manager_preview_matches_live_directory_guidance(monkeypatch, tmp_path, 
     from looper.agents.tiers.manager import DEFAULT_SYSTEM_PROMPT, ManagerAgent, ManagerConfig
 
     module, profile, _ = _dependencies(monkeypatch, role="manager")
+    from looper.agents import message_parts
+
     monkeypatch.setattr(leads_model, "leads_enabled", AsyncMock(return_value=leads))
+    monkeypatch.setattr(message_parts, "leads_state", AsyncMock(return_value=message_parts.PartState(
+        message_parts.Part.LEADS, message_parts.Reason.PRESENT if leads else message_parts.Reason.SWITCH_OFF)))
     monkeypatch.setattr(state_view, "enabled", AsyncMock(return_value=stable))
     monkeypatch.setattr(projects, "projects_root", lambda: root)
     role = "Custom role\n" + DEFAULT_SYSTEM_PROMPT if custom else DEFAULT_SYSTEM_PROMPT
@@ -248,7 +252,7 @@ def test_preview_dsh_uses_bootstrap_builder_and_reports_effective_append(monkeyp
     from looper.agents.system_prompt import WORK_CONTRACT, compose_system_prompt
     looper = compose_system_prompt("Configured role", harness="Project harness", custom_prompt=profile.custom_prompt,
                                    project_name=project["name"], contract=WORK_CONTRACT)
-    launch = Launch(AgentSettings(profile=profile), role=AgentType.WORKER)
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.WORKER, use_id="worker")
     assert text == dsh._prompt_text(looper, launch, cwd=tmp_path)
     assert text.endswith(WORK_CONTRACT)
     # The actual launch materialization calls the same builder, not a preview-only formatter.
@@ -295,7 +299,7 @@ def test_pi_preview_matches_the_final_prompt_file(monkeypatch, tmp_path, mode):
         profile=resolved_profile(profile.id, profile.name, profile.runtime, replace(
             profile.provider, oauth_runtime_type=None, api_key="test-only", base_url="http://localhost.invalid/v1"), profile.model,
             custom_prompt=profile.custom_prompt),
-        system_prompt_mode=SystemPromptMode(mode)), role=AgentType.WORKER)
+        system_prompt_mode=SystemPromptMode(mode)), role=AgentType.WORKER, use_id="worker")
     command = launch.runtime.run_command("pi", cwd=tmp_path, launch=launch,
                                          prompt_file=prompts[0].write_file(tmp_path / "runtime"))
     flag = "--system-prompt" if mode == "replace" else "--append-system-prompt"

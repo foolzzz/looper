@@ -29,7 +29,7 @@ its outcome, sent time and external id.
 row of ``morning_briefs`` per local date and direct chat makes a restart and a second server send it at most
 once; a send that stopped in the middle is ``uncertain`` and is not sent again.
 
-With ``morning_brief.task_sections`` on (separate switch, off by default) the brief gains two code-written
+With ``morning_brief.task_sections`` on (separate switch, off by default) a bot DM brief gains two code-written
 sections after the existing ones: "异常" (tasks that failed in the previous local day, unhealthy message
 sources, completion-turn fallbacks; a sub-read that fails is one anomaly line, never an empty section) and
 "昨天结束的任务" (completed tasks not created by a schedule, each with the first sentence of its summary).
@@ -48,17 +48,20 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..db import connection, manager_events, morning_briefs as store, proactive_deliveries as deliveries, triage_events
+from ..db import chat as db_chat, connection, manager_events, morning_briefs as store, operator_sessions
+from ..db import proactive_deliveries as deliveries, triage_events
 from ..db import reminders as reminder_store
 from ..db.tasks import task_name
 from ..db.triage_events import BriefEvent
 from . import attention, chat_settings, proactive_delivery, triage_settings, turn_metrics
 from .channels.base import PostOutcome
+from .completion_events import WEB_CHANNEL_ID
 from .links import task_link
 from .operator_identity import OPERATOR_KEY, operator_dm_target
 from .proactive_delivery import ChatKind, Delivery, DeliveryKind, DeliveryState, Outcome, Urgency
 from .reminders import target
 from .subscriptions import strip_mentions
+from .task_notice import NotifyTarget, TargetKind
 
 logger = logging.getLogger(__name__)
 
@@ -328,7 +331,7 @@ def _task_link_suffix(dashboard_url: str, task_id: str) -> str:
 async def read_task_sections(*, conn: Any, day: date, tz: ZoneInfo, now: datetime,
                              dashboard_url: str) -> TaskSections:
     """Read the anomalies and ended-tasks sections for the previous local day(s). Called only while
-    ``morning_brief.task_sections`` is on, so an installation with it off performs none of these reads.
+    ``morning_brief.task_sections`` is on and the destination is an operator bot DM.
 
     A sub-read that fails becomes one anomaly line rather than an empty section: a failed read must not read as
     "nothing happened" (completion ledger RFC section 5.2).
@@ -424,6 +427,25 @@ async def operator_targets() -> list[tuple[str, str]]:
     return found
 
 
+async def _brief_targets(conn: Any, day: date) -> list[tuple[str, str]]:
+    configured = await operator_targets()
+    if not await operator_sessions.in_use(pool=conn):
+        return configured
+    # A successful or uncertain send keeps its destination for this date. A failed web attempt also
+    # keeps its thread while there is no bot destination, including retries after the operator chats elsewhere.
+    rows = await conn.fetch(
+        "SELECT channel_id, chat, status FROM morning_briefs WHERE local_date = $1 "
+        "AND (channel_id = $2 OR status IN ('sending', 'sent', 'uncertain'))",
+        day, WEB_CHANNEL_ID)
+    web = next((row for row in rows if row["channel_id"] == WEB_CHANNEL_ID), None)
+    if web is not None and (not configured or web["status"] in ("sending", "sent", "uncertain")):
+        return [(WEB_CHANNEL_ID, web["chat"])]
+    if configured or rows:
+        return configured
+    thread = await db_chat.latest_main_web_thread(conn)
+    return [(WEB_CHANNEL_ID, thread)] if thread is not None else []
+
+
 class MorningBriefService:
     """Sends the morning brief once each workday while ``morning_brief.enabled`` is on (one in-memory read per
     tick while it is off), and not while the server drains."""
@@ -461,13 +483,13 @@ class MorningBriefService:
         return chat_settings.morning_brief_enabled() and not self._stopping.is_set() and (
             self._drain is None or not self._drain.draining)
 
-    async def _accepts(self, channel_id: str, chat: str) -> bool:
-        """The switch is still on, and ``chat`` is still this enabled channel's operator.
+    async def _accepts(self, conn: Any, day: date, channel_id: str, chat: str) -> bool:
+        """The switch is still on, and ``chat`` is still a brief destination.
 
         The switch is read again after the operator query returns: it can be turned off while that query runs."""
         if not self._running():
             return False
-        current = (channel_id, chat) in await operator_targets()
+        current = (channel_id, chat) in await _brief_targets(conn, day)
         return current and self._running()
 
     def _can_send(self, day: date) -> bool:
@@ -511,7 +533,7 @@ class MorningBriefService:
         day = local.date()
         if await store.orphans_uncertain(conn, now):
             logger.warning("a morning brief was being sent when its sender stopped: settled uncertain")
-        targets = await operator_targets()
+        targets = await _brief_targets(conn, day)
         if not targets:
             await store.skip(conn, day, "", "", now, "no operator direct chat")
             return
@@ -534,7 +556,7 @@ class MorningBriefService:
             return
         needs = attention.summary_text(summary)
         start = datetime.combine(day, time.min, tzinfo=policy.timezone)
-        for channel_id, chat in await operator_targets():
+        for channel_id, chat in await _brief_targets(conn, day):
             if not self._running():
                 return
             if not await _pending(conn, day, channel_id, chat):
@@ -584,7 +606,7 @@ class MorningBriefService:
                            summary: Mapping[str, Any], channel_id: str, chat: str, *,
                            protected_intents: set[int] | None = None,
                            protected_discoveries: set[int] | None = None) -> None:
-        if not await self._accepts(channel_id, chat):
+        if not await self._accepts(conn, day, channel_id, chat):
             return
         if not await _pending(conn, day, channel_id, chat):
             return
@@ -618,7 +640,8 @@ class MorningBriefService:
         # Default off: while the switch is off these rows are neither read nor rendered, so the brief is
         # byte-identical to one from an installation without the sections.
         task_sections = None
-        if chat_settings.morning_brief_task_sections():
+        # Dashboard posts enter conversation history that a new Manager session can read.
+        if channel_id != WEB_CHANNEL_ID and chat_settings.morning_brief_task_sections():
             task_sections = await read_task_sections(
                 conn=conn, day=day, tz=policy.timezone, now=now, dashboard_url=self._dashboard_url)
         text = render(day=day, needs=needs, reminders=reminders, digests=deferred, tz=policy.timezone,
@@ -626,7 +649,7 @@ class MorningBriefService:
                       summary=summary, failed_reminders=failures, task_sections=task_sections)
         delivery = Delivery(DeliveryKind.MORNING_BRIEF, Urgency.NORMAL, ChatKind.DIRECT, silent=text is None)
         decision = proactive_delivery.deliver(delivery, policy, DeliveryState(now))
-        if not await self._accepts(channel_id, chat):
+        if not await self._accepts(conn, day, channel_id, chat):
             return
         if not self._can_send(day) or (text is not None and decision.outcome is not Outcome.SEND):
             await store.defer(conn, day, channel_id, chat, now, "outside brief delivery window")
@@ -650,7 +673,7 @@ class MorningBriefService:
                 decided = True
             except Exception:
                 logger.warning("morning brief delivery decision failed; sending anyway", exc_info=True)
-        if not await self._accepts(channel_id, chat):
+        if not await self._accepts(conn, day, channel_id, chat):
             await store.release(conn, day, channel_id, chat, preserve_date=preserve_date)
             return
         if any(row.get('source_ref') for row in deferred):
@@ -684,9 +707,9 @@ class MorningBriefService:
             return
         external: str | None = None
         try:
+            destination = NotifyTarget(TargetKind.WEB_SESSION, chat) if channel_id == WEB_CHANNEL_ID else target(chat)
             with turn_metrics.proactive_send(turn_metrics.ProactiveSource.MORNING_BRIEF, dedupe_key=key):
-                receipt = await self._registry.post(
-                    channel_id, target(chat), text, idempotency_key=key)
+                receipt = await self._registry.post(channel_id, destination, text, idempotency_key=key)
             outcome, error = receipt.result, receipt.error
             external = receipt.external_ids[0] if receipt.external_ids else None
         except Exception as exc:

@@ -115,6 +115,39 @@ async def _rows(pool: Any) -> list[dict[str, Any]]:
         "SELECT local_date, channel_id, chat, status, attempts FROM morning_briefs ORDER BY channel_id, chat")]
 
 
+@pytest.mark.parametrize("bot_first", [False, True])
+def test_an_unaddressed_brief_uses_main_without_duplicating_an_existing_delivery(monkeypatch, bot_first):
+    from looper.db import chat, operator_sessions
+
+    async def test(pool):
+        await _zone(pool)
+        await _operator(pool, enabled=bot_first)
+        await chat.save_message(session_id="session-main", message_id="main", role="user", content="Main")
+        monkeypatch.setattr(attention, "collect", _collect(_summary("error", "Needs a check")))
+        channel = _Channel()
+        service = _service(channel, MONDAY)
+        await service.run_once()
+        assert len(channel.posts) == int(bot_first)
+
+        named = "op-" + "b" * 32
+        await operator_sessions.create("manager", named, "Other work", "other work", None, limit=20)
+        await chat.save_message(session_id=named, message_id="named", role="user", content="Named")
+        await _operator(pool, enabled=False)
+        await service.run_once()
+        (delivery,) = channel.posts
+        assert (delivery["channel_id"], delivery["to"]) == (
+            ("channel-lark", OP) if bot_first else ("channel-web", "session-main"))
+        assert delivery["kind"] == ("user" if bot_first else "web_session")
+
+        await chat.save_message(session_id="session-newer", message_id="newer", role="user", content="Newer")
+        if not bot_first:
+            await _operator(pool)
+        await _service(channel, MONDAY).run_once()
+        assert channel.posts == [delivery]
+
+    run_with_channel_configs(test, monkeypatch)
+
+
 @pytest.mark.parametrize("state", ["uncertain", "failed", "missed"])
 @pytest.mark.parametrize("attention_on", [True, False])
 @pytest.mark.parametrize("schedule_fold", [False, True])
@@ -1617,6 +1650,29 @@ async def _task(pool: Any, task_id: str, *, status: str, ended: datetime, title:
 async def _enable_task_sections(pool: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Synthetic') ON CONFLICT DO NOTHING")
     monkeypatch.setattr(chat_settings, "_morning_brief_task_sections", True)
+
+
+def test_dashboard_fallback_keeps_task_sections_out_of_conversation_history(monkeypatch):
+    from looper.db import chat, operator_sessions
+
+    async def test(pool):
+        await _zone(pool)
+        await _operator(pool, enabled=False)
+        await chat.save_message(session_id="session-main", message_id="main", role="user", content="Main")
+        await operator_sessions.create("manager", "op-" + "b" * 32, "Other work", "other work", None, limit=20)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("error", "Needs a check")))
+        await _enable_task_sections(pool, monkeypatch)
+        await _task(pool, "task-failed", status="failed", ended=_SUNDAY, title="Task title as data")
+        await _task(pool, "task-ended", status="completed", ended=_SUNDAY, summary="Task summary as data.")
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        (post,) = channel.posts
+        assert post["channel_id"] == "channel-web"
+        assert "Needs a check" in post["text"]
+        assert "Task title as data" not in post["text"]
+        assert "Task summary as data" not in post["text"]
+
+    run_with_channel_configs(test, monkeypatch)
 
 
 def test_failed_tasks_are_anomalies_but_stopped_and_cancelled_tasks_are_not(monkeypatch: pytest.MonkeyPatch) -> None:

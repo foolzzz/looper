@@ -19,6 +19,7 @@ from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
 from looper.agents.runtimes import ApiProtocol, AuthKind, adapter
 from tests.prompt_sections import assert_sections
 from tests.runtime_model_helpers import builtin_launch, resolved_profile
+from tests.launch_test_support import launch_use_id
 
 
 BASELINE_SHA = "9e416f798214f86ca22097021ee20aa9bd7951ff"
@@ -28,7 +29,7 @@ BASELINE_SHA = "9e416f798214f86ca22097021ee20aa9bd7951ff"
 def surfaces(kind, role):
     runtime = adapter(kind)
     if kind == 'claude-code':
-        launch = replace(builtin_launch(), role=AgentType(role))
+        launch = replace(builtin_launch(), role=AgentType(role), use_id=launch_use_id(AgentType(role)))
     else:
         login = kind in ('coco', 'grok')
         protocol = ApiProtocol.ANTHROPIC_MESSAGES if kind == 'dsh' else ApiProtocol.OPENAI_RESPONSES
@@ -38,7 +39,7 @@ def surfaces(kind, role):
             base_url='' if login else 'https://endpoint.example.invalid/v1')
         profile = resolved_profile('profile', 'profile', RuntimeSpec('runtime', kind, kind,
             capabilities=runtime.capabilities), provider, 'deepseek-flash' if kind == 'dsh' else 'selected')
-        launch = Launch(AgentSettings(profile=profile), role=AgentType(role))
+        launch = Launch(AgentSettings(profile=profile), role=AgentType(role), use_id=launch_use_id(AgentType(role)))
     args = (runtime.launch_args(launch, cwd='/project') if kind == 'claude-code' else launch.args())
     result = {'argv': args, 'tools': list(runtime.loaded_sources(launch).mcp_servers),
         'prompts': [vars(block) for block in runtime.prompt_blocks(launch, 'Harness\nRole\nContract')]}

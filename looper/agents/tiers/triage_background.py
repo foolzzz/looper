@@ -19,7 +19,7 @@ from ..channels.base import PostOutcome, PostReceipt
 from ..message import MessageEnvelope, MessageType, channel_address, parse_channel_id
 from ..ops import TurnOrigin
 from ..turn_metrics import TurnDelivery
-from . import background_turn, manager_budget
+from . import background_side_run, background_turn, manager_budget
 from .turn_token import TurnStopped
 
 if TYPE_CHECKING:
@@ -146,10 +146,21 @@ async def tell(agent: ManagerAgent, rows: list[dict[str, Any]], batch: uuid.UUID
                 pass  # the tools did not work, whatever the model says
             else:
                 end, delivery = triage_turn.TurnEnd.REPLIED, TurnDelivery.REPLY
+        if end is triage_turn.TurnEnd.REPLIED and state.get("side_run"):
+            if (commit_err := background_side_run.validate_commit(agent, state, mark_committed=True)) is not None:
+                if commit_err in ("turn_stopped", "stale_generation", "session_changed"):
+                    end, delivery, reply = triage_turn.TurnEnd.STOPPED, TurnDelivery.STOPPED, None
+                else:
+                    end, delivery, reply = triage_turn.TurnEnd.FAILED, TurnDelivery.FAILED, None
         if end is not None:
             settled = await triage_turn.finish(rows, end=end, reply=reply, send=send, record_id=_record_id(state))
             if end is triage_turn.TurnEnd.REPLIED and settled.state != "delivered":
                 delivery = TurnDelivery.EMPTY if settled.reason == "empty_reply" else delivery
+            if state.get("side_run") and end is triage_turn.TurnEnd.REPLIED and (
+                    settled.state == "delivered" or (settled.state == "skipped" and settled.reason == "manager_silent")):
+                background_side_run.record_committed_summary(
+                    agent, state, origin=TurnOrigin.TRIAGE, reply=reply or "",
+                    delivered=(settled.state == "delivered"))
             logger.info("triage turn ended batch=%s state=%s reason=%s seconds=%.1f", batch, settled.state,
                         settled.reason, time.monotonic() - started)
     except Exception:

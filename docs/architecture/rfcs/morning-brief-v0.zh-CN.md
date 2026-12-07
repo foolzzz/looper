@@ -50,7 +50,7 @@
 
 ## 6. 可选的「异常」和「昨天结束的任务」两节
 
-这两节由独立开关 `morning_brief.task_sections`（默认 `false`）控制，复用现有的 `morning_brief.get` / `morning_brief.update` 读写，仍然只有操作者能改、要确认，不新增操作、不进 `chat_settings`、不需要迁移。开关关闭时不读这些行也不渲染，晨报和升级前逐字节相同（有测试固定这一点）。两节都是代码写的，不调用模型，也不产生第二份 09:15 晨报：它们追加在同一条晨报既有各节之后。
+这两节由独立开关 `morning_brief.task_sections`（默认 `false`）控制，复用现有的 `morning_brief.get` / `morning_brief.update` 读写，仍然只有操作者能改、要确认，不新增操作、不进 `chat_settings`、不需要迁移。开关关闭时不查询或渲染这两节。打开后，代码将两节追加在同一条 Telegram 或飞书私聊晨报的末尾。仪表盘回退晨报会存入 Manager 的会话历史，因此该路径沿用原正文，任务标题和总结不会经晨报进入新会话的上下文。
 
 - **窗口：** 上一个本地日；周一的晨报同时覆盖周六和周日（和摘要日期同一规则）。窗口边界是当地时区的午夜时刻。
 - **异常：** 三类来源——窗口内 `status = 'failed'` 的任务（只查失败，所以你停止或取消的任务天然不在内）；消息来源里 `source_service.health` 判为 `stale` 或 `degraded` 的（collect 模式先取采集器来源）；`manager_events` 里 `state = 'fallback'` 且原因为收尾回合失败类（`turn_failed`、`turn_timeout`、`empty_reply`）的计数。某一个子查询失败时，这一节写成一条「读取失败」的异常行，绝不能因为读失败而呈现成「什么都没发生」，也不会留下一个空节。

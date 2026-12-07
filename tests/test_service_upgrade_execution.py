@@ -187,7 +187,9 @@ def report(deployment):
 def test_service_deployment_uses_configured_ipv6_host(deployment, monkeypatch, capsys, mode):
     case = deployment
     mgr = service.manager(case.host, "test")
-    mgr.ops = lambda: SimpleNamespace(host="::", path=None)
+    # An exposed server: it has a password, or the service commands would refuse before this.
+    operator_auth.set_password(case.root, "admin", "a long private password")
+    mgr.ops = lambda: SimpleNamespace(host="::", path=None, public_url="", runtime_root=case.root)
     operation = case.host.system_operation
     requests, connections = [], []
 

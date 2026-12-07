@@ -4,6 +4,7 @@ A model starts through a small set of seams, each owned by the model-use registr
 (``looper/agents/model_uses.py``):
 
 - ``agent_settings.load_agent_settings`` resolves the Agent Profile a role launches with;
+- ``agent_settings.fallback_settings`` resolves the profile a launch falls back to, which can be another runtime;
 - ``processor.run`` runs a processor or leads-check batch;
 - ``spawn.spawn`` and ``spawn.run_child`` run a one-shot child (advisor, explorer, memory, outbound);
 - ``model_call.call`` is the typed call those tool-less roles now go through;
@@ -37,11 +38,15 @@ ENTRIES = (
     "run_child",
     "model_call.call",
     "single_run.run_once",
+    "fallback_settings",
 )
 
 # module full name -> (attribute name, entry id)
 _MODULE_ENTRIES: dict[str, tuple[tuple[str, str], ...]] = {
-    "looper.agents.agent_settings": (("load_agent_settings", "load_agent_settings"),),
+    "looper.agents.agent_settings": (
+        ("load_agent_settings", "load_agent_settings"),
+        ("fallback_settings", "fallback_settings"),
+    ),
     "looper.agents.processor": (("run", "processor.run"),),
     "looper.agents.spawn": (
         ("spawn", "spawn"),

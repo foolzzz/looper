@@ -82,7 +82,7 @@ async def begin(session, reader, writer, events):
     request = await p.read_frame(reader)
     params = request.params
     assert params["tools"] == [{"name": "looper_tasks", "description": "Tasks", "inputSchema": {"type": "object"}}]
-    await send(writer, p.Response(request.id, result={**params, "accepted": True}))
+    await send(writer, p.Response(request.id, result={"session_id": params["session_id"], "trace_id": params["trace_id"], "accepted": True}))
     return task, {k: params[k] for k in ("session_id", "trace_id")}
 
 async def update(writer, turn, kind, **values):
@@ -305,6 +305,67 @@ def test_cancel_and_steer_preserve_trace_and_close_admission(tmp_path):
             with pytest.raises(p.ProtocolError) as error:
                 await session.steer("idle", message_id="idle")
             assert error.value.code == p.ErrorCode.NOT_RUNNING
+            await close(session, reader, writer)
+    run(exercise())
+
+EXPECTED_TOOLS = ["read", "bash"]
+
+def _tool_check(calls):
+    def check(admitted):
+        calls.append(admitted)
+        return None if admitted == EXPECTED_TOOLS else f"runner admitted {admitted!r}"
+    return check
+
+async def _prompted(session, reader, writer, events, ack):
+    """Run a turn on the real session with the check set; the stand-in runner answers the prompt with ``ack``."""
+    bind(session)
+    task = asyncio.create_task(session.run_turn("hello", events.append))
+    request = await p.read_frame(reader)
+    turn = {k: request.params[k] for k in ("session_id", "trace_id")}
+    await send(writer, p.Response(request.id, result={**turn, "accepted": True, **ack}))
+    return task, turn
+
+@pytest.mark.parametrize("ack", [{"tools": ["read", "bash", "write"]}, {"tools": []}, {}],
+                         ids=["other_tools", "no_tools", "ack_without_tools"])
+def test_a_turn_whose_ack_names_other_tools_or_none_is_cancelled_before_any_event(tmp_path, ack):
+    async def exercise():
+        async with connection() as (bridge, reader, writer, _):
+            session, _ = await opened(tmp_path, bridge, reader, writer)
+            events, calls = [], []
+            session.set_turn_check(_tool_check(calls))
+            bind(session)
+            task = asyncio.create_task(session.run_turn("hello", events.append))
+            request = await p.read_frame(reader)
+            turn = {k: request.params[k] for k in ("session_id", "trace_id")}
+            await send(writer, p.Response(request.id, result={**turn, "accepted": True, **ack}))
+            # The decision is made at the acceptance: the cancel is on the wire before any update was sent.
+            cancel = await p.read_frame(reader)
+            assert cancel.method == "session/cancel"
+            assert calls == [ack.get("tools")] and session.turn_mismatch == f"runner admitted {ack.get('tools')!r}"
+            # Whatever the runner says after the acceptance never reaches the consumer.
+            await update(writer, turn, "text_delta", text="late text")
+            await send(writer, p.Response(cancel.id, result=turn))
+            await settle(writer, turn, "cancelled", requests=0)
+            result = await task
+            assert result.result_event["runner"]["outcome"] == "cancelled"
+            # (the recorder's own init and the result are the session's; nothing the runner streamed is)
+            assert [e["type"] for e in events] == ["system", "result"], events
+            assert session.turn_mismatch is not None
+            await close(session, reader, writer, kill=True)
+    run(exercise())
+
+def test_a_turn_whose_ack_names_exactly_the_expected_tools_runs(tmp_path):
+    async def exercise():
+        async with connection() as (bridge, reader, writer, _):
+            session, _ = await opened(tmp_path, bridge, reader, writer)
+            events, calls = [], []
+            session.set_turn_check(_tool_check(calls))
+            task, turn = await _prompted(session, reader, writer, events, {"tools": EXPECTED_TOOLS})
+            await update(writer, turn, "text_delta", text="hi")
+            await settle(writer, turn, requests=0)
+            result = await task
+            assert result.stopped is None and session.turn_mismatch is None
+            assert calls == [EXPECTED_TOOLS] and any(e["type"] == "stream_event" for e in events)
             await close(session, reader, writer)
     run(exercise())
 

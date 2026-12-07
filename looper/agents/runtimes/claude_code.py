@@ -178,6 +178,8 @@ class ClaudeCodeRuntime(RuntimeAdapter):
     # A PreToolUse hook in --settings, verified against 2.1.329 (the outbound-review RFC, section 17.1): it runs for
     # the built-in tools, MCP tools and subagents' calls, and a JSON deny stops the call, its reason shown to the model.
     tool_hook = True
+    shell_sandbox = True
+    task_manager_launch = True
     # Verified against Claude Code 2.1.285 (claude_cli), no_tools against 2.1.328 (claude_cli.NO_TOOLS_ARGS); its
     # replies follow Looper's contracts by prompt, so no structured_output. Headless /compact on resume
     # was verified with 2.1.329: a manual compact_boundary and a later turn recalling the summary.
@@ -203,6 +205,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
                                     *BACKGROUND_MODEL_VARS})
     # A read-only run refuses what would change files and reports each refusal (claude_cli.read_only_args).
     read_only = ReadOnly.PERMISSIONS
+    can_fork_consult = True
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         if event.get("type") == "system" and event.get("subtype") == "init":

@@ -110,3 +110,53 @@ def test_a_body_over_the_cap_is_refused_before_it_is_read() -> None:
     assert over.startswith("HTTP/1.1 413")
     assert "at most 8 MiB (8388608 bytes)" in json.loads(refusal)["error"]
     assert at_cap.startswith("HTTP/1.1 404")  # read whole and routed
+
+
+# --- the Host of a server that listens beyond loopback -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", [
+    "10.0.0.5:8767", "192.168.1.20", "[::1]:8767", "[2001:db8::1]:8767", "localhost:8767", "127.0.0.1",
+    "dashboard.example", "Dashboard.Example:443",          # public_url's host, any case
+    "mac.local:8767",                                      # [server] allowed_hosts
+])
+def test_an_exposed_bind_accepts_addresses_localhost_and_the_configured_names(host: str) -> None:
+    assert refusal({"host": host}, bind_host="0.0.0.0", public_host="dashboard.example",
+                   allowed_hosts=("mac.local",)) is None
+
+
+@pytest.mark.parametrize("host", ["evil.example", "evil.example:8767", "dashboard.example.evil.example",
+                                  "mac.local.evil.example", "other.local"])
+def test_an_exposed_bind_refuses_any_other_name_and_says_how_to_allow_it(host: str) -> None:
+    answer = refusal({"host": host}, bind_host="0.0.0.0", public_host="dashboard.example",
+                     allowed_hosts=("mac.local",))
+    assert answer and "allowed_hosts" in answer and host in answer
+
+
+@pytest.mark.parametrize("bind", ["0.0.0.0", "::", "10.0.0.5", "mac.local"])
+def test_every_bind_that_is_not_loopback_is_exposed(bind: str) -> None:
+    assert refusal({"host": "evil.example"}, bind_host=bind)
+
+
+def test_a_bind_name_is_its_own_host() -> None:
+    assert refusal({"host": "mac.local:8767"}, bind_host="mac.local") is None
+
+
+def test_a_loopback_bind_also_accepts_the_public_host_and_allowed_names() -> None:
+    assert refusal({"host": "dashboard.example"}, bind_host="127.0.0.1", public_host="dashboard.example") is None
+    assert refusal({"host": "mac.local"}, bind_host="127.0.0.1", allowed_hosts=("mac.local",)) is None
+    assert refusal({"host": "evil.example"}, bind_host="127.0.0.1", public_host="dashboard.example",
+                   allowed_hosts=("mac.local",))
+    # Without the setting, a proxy that keeps its public Host is still refused (today's behavior).
+    assert refusal({"host": "dashboard.example"}, bind_host="127.0.0.1")
+
+
+def test_the_origin_still_has_to_match_the_host_on_an_exposed_bind() -> None:
+    assert refusal({"host": "dashboard.example", "origin": "http://dashboard.example"}, bind_host="0.0.0.0",
+                   public_host="dashboard.example") is None
+    assert refusal({"host": "dashboard.example", "origin": ATTACKER}, bind_host="0.0.0.0",
+                   public_host="dashboard.example")
+
+
+def test_a_request_without_a_host_is_not_a_browser_and_is_served() -> None:
+    assert refusal({}, bind_host="0.0.0.0") is None

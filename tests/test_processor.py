@@ -23,7 +23,7 @@ def test_a_processor_launch_has_no_tools_and_nothing_installed_or_mounted(tmp_pa
     settings = replace(resolve(AgentType.PROCESSOR, {}), profile=builtin_resolved_profile())
     launch = Launch(settings,
                     library=AgentLibrary(plugin_dirs=("/catalog/plugin",), mcp_config="/catalog/mcp.json"),
-                    knowledge=AgentKnowledge(add_dirs=("/knowledge",)), role=AgentType.PROCESSOR)
+                    knowledge=AgentKnowledge(add_dirs=("/knowledge",)), role=AgentType.PROCESSOR, use_id="processor.subscription")
     command = CLAUDE_CODE.run_command("claude", cwd=tmp_path / "run", prompt_file=tmp_path / "p.md", launch=launch)
 
     at = command.index("--tools")
@@ -61,7 +61,7 @@ def test_the_processor_always_replaces_the_runtimes_prompt() -> None:
     # A role layer that says append (saved before this rule) does not change its launch.
     stored = {(Layer.ROLE, AgentType.PROCESSOR): LayerValues(system_prompt_mode=SystemPromptMode.APPEND)}
     launch = Launch(replace(resolve(AgentType.PROCESSOR, stored), profile=builtin_resolved_profile()),
-                    role=AgentType.PROCESSOR)
+                    role=AgentType.PROCESSOR, use_id="processor.subscription")
     assert launch.system_prompt_mode is SystemPromptMode.REPLACE
 
 

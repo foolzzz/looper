@@ -47,7 +47,7 @@ def test_creation_persists_content_and_full_project_install_schemas(tmp_path, mo
         project = await projects.create_project(name="Example")
         skill = {**SKILL, **({"enabled": enabled} if enabled is not None else {})}
         async with _api(tmp_path, pool) as call:
-            status, added = await call("add", {"project_id": project["id"], "skill": skill}, client=True)
+            status, added = await call("add", {"project_id": project["id"], "skill": skill})
             assert status == 200, added
             result = added["result"]
             _validate(PROJECT_INSTALLS, result)
@@ -135,7 +135,7 @@ def test_skill_identifiers_cannot_cross_project_boundaries(tmp_path, monkeypatch
         before = await project_skills.get_skill(owner["id"], skill_id)
         async with _api(tmp_path, pool) as call:
             status, answer = await call(action, {"project_id": other["id"], "skill_id": skill_id,
-                **({"fields": {"content": "Changed."}} if action == "update" else {})}, client=True)
+                **({"fields": {"content": "Changed."}} if action == "update" else {})}, client=action == "get")
             assert status == 404 and answer["error"]["code"] == "not_found"
             assert await project_skills.get_skill(owner["id"], skill_id) == before
     run_db(run, monkeypatch, timeout=30)
@@ -149,7 +149,7 @@ def test_partial_update_changes_only_provided_fields_and_refuses_enabled(tmp_pat
         added = await project_skills.add_skill(project["id"], {**SKILL, "enabled": False})
         ids = {"project_id": project["id"], "skill_id": added["skill"]["skill_id"]}
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("update", {**ids, "fields": fields}, client=True)
+            status, answer = await call("update", {**ids, "fields": fields})
             accepted = bool(fields) and "enabled" not in fields
             assert status == (200 if accepted else 400), answer
             _, read = await call("get", ids)
@@ -162,23 +162,20 @@ def test_partial_update_changes_only_provided_fields_and_refuses_enabled(tmp_pat
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_delete_pending_preserves_state_and_confirm_removes_current_cross_project_installs(tmp_path, monkeypatch):
+def test_delete_removes_current_cross_project_installs_for_the_operator_and_is_refused_for_a_client(tmp_path, monkeypatch):
     async def run(pool):
         owner, other, later = [await projects.create_project(name=name) for name in ("Owner", "Other", "Later")]
         added = await project_skills.add_skill(owner["id"], SKILL)
         unrelated = await project_skills.add_skill(other["id"], {**SKILL, "name": "unrelated"})
         skill_id = added["skill"]["skill_id"]
         await catalog.install({"item_id": skill_id, "scope": "project", "project_id": other["id"]})
+        await catalog.install({"item_id": skill_id, "scope": "project", "project_id": later["id"]})
         before = await library.list_installs()
         async with _api(tmp_path, pool) as call:
-            status, asked = await call("delete", {"project_id": owner["id"], "skill_id": skill_id}, client=True)
-            assert status == 202 and asked["status"] == "needs_confirmation"
-            assert all(p["id"] in asked["impact"] or p["name"] in asked["impact"] for p in (owner, other))
+            status, refused = await call("delete", {"project_id": owner["id"], "skill_id": skill_id}, client=True)
+            assert status == 403 and refused["error"]["code"] == "forbidden"
             assert await library.list_installs() == before and await library.get_item(skill_id)
-            await catalog.install({"item_id": skill_id, "scope": "project", "project_id": later["id"]})
-            confirm = {"confirmation_id": asked["confirmation_id"]}
-            assert (await call("confirm", confirm, client=True, session="different"))[0] == 404
-            status, done = await call("confirm", confirm, client=True)
+            status, done = await call("delete", {"project_id": owner["id"], "skill_id": skill_id})
             assert status == 200 and done["result"]["deleted"] == skill_id and done["result"]["owned_count"] == 0
             _validate(api_v1.find("POST", "/api/v1/project_skills/delete").result, done["result"])
             _validate(PROJECT_INSTALLS, done["result"])

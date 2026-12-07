@@ -91,9 +91,10 @@ from ..gate_service import dashboard_target as gate_dashboard_target, gate_chat 
 from ..library import EMPTY_LIBRARY, load_installed
 from ..run_usage import Usage
 from ..reported_files import prompt_name
-from .. import leads_model, manager_persona_context, manager_turn_context, operator_profile, research_order, session_switch, untrusted as untrusted_text
+from .. import leads_model, message_parts, manager_persona_context, manager_turn_context, operator_profile, research_order, session_switch, untrusted as untrusted_text
 from ..turn_context import TURN_CONTEXT_CONTRACT, render as render_turn_context
 from ..research_order import ResearchSources
+from ..turn_request_cap import load_request_cap
 from ..runtimes import CLAUDE_CODE, ImageInput, InProcessTools, ReportsContext, ResidentSession
 from ..runtimes.api.loop import ToolCall, ToolOutcome, ToolSpec
 from ..runtimes.api.tools import ManagerTurnTools
@@ -110,7 +111,7 @@ from . import background_turn, idle_check_turn, manager_budget, triage_backgroun
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
 from .. import manager_shell_sandbox, manager_work_dir
-from .manager_routing import RouteOutcome, SessionRouter
+from .manager_routing import OperatorRegistryUnavailable, RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
 from ..mid_turn_input import MidTurnInputs
@@ -159,6 +160,7 @@ from ...db import manager_events as db_manager_events
 from ...db import chat as db_chat
 from ...db import agent_sessions as db_agent_sessions
 from ...db import manager_sessions as db_manager_sessions
+from ...db import operator_sessions as db_operator_sessions
 from ...db import api_sessions as db_api_sessions
 from ...db import llm_records as db_llm_records
 from ...db.llm_records import RecordStatus
@@ -222,6 +224,16 @@ def scope_contract(definition: ManagerDefinition, *, has_templates: bool = False
         only = TEMPLATES_ONLY_SENTENCE if definition.task_policy is TaskPolicy.TEMPLATES_ONLY else ""
         parts.append(("templates", "\n" + TEMPLATES_CONTRACT.format(only=only)))
     return "\n".join(text for _, text in parts)
+
+
+def client_scope_contract(definition: ManagerDefinition, *, has_templates: bool = False) -> str:
+    """A scenario Manager's task scope (and, with templates, how to use them) in a session with an API client: its
+    tools are the client contract's, so the tool scope is not restated."""
+    parts = [SCOPE_HEADING, SCOPE_TASKS[definition.task_scope]]
+    if has_templates:
+        only = TEMPLATES_ONLY_SENTENCE if definition.task_policy is TaskPolicy.TEMPLATES_ONLY else ""
+        parts.append("\n" + TEMPLATES_CONTRACT.format(only=only))
+    return "\n".join(parts)
 
 
 def default_definition() -> ManagerDefinition:
@@ -815,11 +827,18 @@ def _reply_route(envelope: MessageEnvelope) -> dict[str, Any]:
         return attachments
     if not origin["chat"] or not (origin["channel"] == "telegram" or is_lark(origin["channel"])):
         return attachments
-    route = {"chat_id": origin["chat"]}
+    route: dict[str, Any] = {"chat_id": origin["chat"]}
     if is_lark(origin["channel"]) and origin["group"]:
-        message_id = envelope.payload["channel_context"].get("message_id")
+        context = envelope.payload.get("channel_context")
+        context = context if isinstance(context, dict) else {}
+        message_id = context.get("message_id")
         if isinstance(message_id, str) and message_id:
             route["reply_to"] = message_id
+            origin_route = envelope.metadata.get("reply_route")
+            if isinstance(origin_route, dict) and isinstance(origin_route.get("reply_in_thread"), bool):
+                route["reply_in_thread"] = origin_route["reply_in_thread"]
+            elif isinstance(context.get("thread_id"), str) and context["thread_id"]:
+                route["reply_in_thread"] = True
     return {**attachments, "reply_route": route}
 
 
@@ -1268,11 +1287,11 @@ class ManagerAgent:
                 if isinstance(text, str) and is_stop_command(text):
                     # Finish this stop before registering later messages from the same chat.
                     await self._stop_from_chat(envelope)
-                    bus.settle(envelope.message_id)
+                    await bus.settle(envelope.message_id)
                     continue
                 if isinstance(text, str) and chat_commands.is_status(text) and status_card.enabled():
                     await self._status_from_chat(envelope)
-                    bus.settle(envelope.message_id)
+                    await bus.settle(envelope.message_id)
                     continue
                 self._register_turn(envelope)
             queue.put_nowait(envelope)
@@ -1318,7 +1337,7 @@ class ManagerAgent:
         except Exception:
             logger.debug("could not load manager config from database", exc_info=True)
         try:
-            self._leads_on = await leads_model.leads_enabled()
+            self._leads_on = (await message_parts.leads_state()).present
             self._vault_on = await ops_vault.manager_vault() is not None
         except Exception:
             logger.debug("could not read leads.enabled; keeping the last value", exc_info=True)
@@ -1581,7 +1600,7 @@ class ManagerAgent:
                     await self._drain.wait_serving()
                 session = await self._router.target(envelope)
                 if session is RouteOutcome.ANSWERED:
-                    self._bus.settle_handled(envelope)
+                    await self._bus.settle_handled(envelope)
                     continue
                 if session is RouteOutcome.HELD:
                     continue
@@ -1605,7 +1624,7 @@ class ManagerAgent:
                 if not self._running:
                     break
                 if not self._router.holds_completion(envelope):
-                    self._bus.settle_handled(envelope)
+                    await self._bus.settle_handled(envelope)
         except asyncio.CancelledError:
             pass
 
@@ -2105,7 +2124,12 @@ class ManagerAgent:
                 token.settle(ReplyOutcome.FAILED)
                 return Prepared(turn=turn, tools_problem=problem)
             token.check()  # asked while the turn was prepared: the model is never started
+            session = self._session_now()
+            session.background_generation += 1
             stopped_note, self._stopped_notes = "\n".join(self._stopped_notes), []
+            side_note = ""
+            if not restricted and session.side_run_notes:
+                side_note, session.side_run_notes = "\n\n".join(session.side_run_notes), []
             # Turns run one at a time; a stop while this one waits for its turn ends it.
             await token.step("turn_lock", self._turn_lock.acquire())
             if token.times is not None:
@@ -2116,7 +2140,7 @@ class ManagerAgent:
                 cost_manager.begin_turn(turn)  # the reader began the tools; this task now owns the turn context
             waiting = (self.ops.begin_turn(turn, binding=token.binding, session_key=self._session_now().key)
                        if self.ops is not None and not self._mid_turn.native_started(token) else "")
-            ask = Ask(text, "\n".join(part for part in (waiting, gate.note, stopped_note) if part), turn,
+            ask = Ask(text, "\n".join(part for part in (waiting, gate.note, stopped_note, side_note) if part), turn,
                       quoted=quoted, stop_notice=stopped_note, activity=tuple(activity),
                       activity_cursor=activity_cursor)
         else:
@@ -2139,14 +2163,15 @@ class ManagerAgent:
         if agent_settings.profile_error:  # answered as an error; never another profile
             raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
         scope = self._session_now().scope
-        restricted = (scope.mode is LaunchMode.PLATFORM_TOOLS if scope is not None
-                      else self.agent_id == DEFAULT_MANAGER_ID and not session_routing.full_capability(self._session_now().route))
+        restricted = self._launches_restricted()
         if not restricted:
             await token.step("templates", self._read_templates())
         library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
             self._runtime_root, AgentType.MANAGER.value, manager_id=self.agent_id))
         library = await token.step("library_server", self._library_with_server(library))
+        background = ask.turn is not None and lanes.manager_lane(ask.turn.origin) is lanes.Lane.BACKGROUND
         launch = Launch(agent_settings, library, role=AgentType.MANAGER,
+                        use_id="manager.background" if background else "manager",
                         access=Access.PLATFORM_TOOLS if restricted else None)
         if scope is not None and scope.mode not in launch.runtime.launch_modes:
             from .. import chat_scope_metrics
@@ -2590,15 +2615,16 @@ class ManagerAgent:
             return StopResult.ALREADY_STOPPING
         if not self.can_interrupt and not token.admission_waiting:
             return StopResult.CANNOT_INTERRUPT
-        # Before anything is awaited: the stop is for this turn, never for one that starts meanwhile.
+        # Before anything is awaited: the stop is for this turn, never for one that starts meanwhile. Nothing below
+        # yields until the replies are queued, or the turn would end ahead of the stop's own answer.
         if not token.request_stop(via):
             return StopResult.NOT_RUNNING
-        self._mid_turn.stop(token)
         if token.ops_turn is not None and self.ops is not None:
             # At once, before Claude is stopped: a call it still has under way asks the user nothing and runs nothing.
             self.ops.stop_turn(token.ops_turn)
+        marks = [token.message_id, *self._mid_turn.stop(token)]
         if self._bus is not None:
-            self._bus.settle(token.message_id)  # a restart does not replay a message the user stopped
+            self._bus.settle_soon(marks)  # on the file-IO pool; a restart does not replay a message the user stopped
             if token.envelope is not None:
                 await self._send_status(token.envelope, "Stopping…", phase=True)
         return StopResult.STOPPING
@@ -2831,7 +2857,11 @@ class ManagerAgent:
             await self._bus.publish(completion_events.wake(self.agent_address, target))
             return
         if rows:
-            named = await self._router.operator_completion(rows[0], batch)  # None unless an operator thread's task
+            try:
+                named = await self._router.operator_completion(rows[0], batch)  # None unless an operator thread's task
+            except OperatorRegistryUnavailable as exc:
+                await self._registry_give_up(rows, batch, exc)
+                return
             if named is not None:
                 self._router.dispatch_completion(envelope, rows, batch, operator, key=named.key,
                                                  fallback=named.fallback)
@@ -2839,6 +2869,24 @@ class ManagerAgent:
                 self._router.dispatch_completion(envelope, rows, batch, operator, key=key)
             else:
                 await self._tell_completion(rows, batch)
+
+    async def _registry_give_up(self, rows: list[dict[str, Any]], batch: uuid.UUID, exc: Exception) -> None:
+        """The registry stayed unreadable for claimed completion events: they are not told in main (the thread may be
+        an operator session); their recorded notices go out as for any failed turn, and the log and the task's
+        activity say why."""
+        logger.error("%s: operator_session_registry_unavailable: completion batch %s falls back to its notices: %s",
+                     self._log, batch, exc)
+        try:
+            if rows[0].get("task_id"):
+                await db_activity.insert_activity(
+                    task_id=rows[0]["task_id"], worker=self.agent_id, kind="error",
+                    category=db_activity.ActivityCategory.PROGRESS,
+                    summary="The session registry could not be read, so the completion report was not told "
+                            "in a session; the recorded notice was sent instead.",
+                    metadata={"reason": "operator_session_registry_unavailable"})
+        except Exception:
+            logger.debug("failed to record the registry give-up", exc_info=True)
+        await self._fall_back_completion(batch, "turn_failed", {"rows": rows})
 
     async def scope_config_changed(self, channel_id: str, chat: str, *, stop_now: bool) -> None:
         """Reconcile committed scope changes; failed reads leave current sessions untouched."""
@@ -2913,17 +2961,24 @@ class ManagerAgent:
         elif event == "recovered":
             logger.info("agent %s is stable again after crash-looping", agent_id)
 
-    async def _load_agent_settings(self, *, fallback: bool = True, wait: bool = True) -> AgentSettings:
+    async def _load_agent_settings(self, *, fallback: bool = True, wait: bool = True,
+                                   operator_thread: str | None = None) -> AgentSettings:
         """The Manager's agent settings (system and role layers), read now; the last ones read when they
         cannot be read (the built-in defaults before any). Without ``fallback`` the read error stays, so a turn
         never runs on a profile the user did not choose."""
         # Scenario sessions share their Manager's profile choice; default routed sessions follow Settings.
-        own = ({"manager_session": False} if self.agent_id == DEFAULT_MANAGER_ID
-               and self._session_now().key != MAIN_SESSION else {})
+        session = self._session_now()
+        own = ({"manager_session": False} if self.agent_id == DEFAULT_MANAGER_ID and session.key != MAIN_SESSION else {})
+        own_thread = operator_thread is None
+        if operator_thread is None and session.route.kind is session_routing.SessionKind.OPERATOR:
+            operator_thread = session.route.chat  # an operator session's profile is the one in its registry row
+        if operator_thread is not None and self.agent_id == DEFAULT_MANAGER_ID:
+            own = {"manager_session": False, "operator_thread": operator_thread}
         agent_settings = await load_agent_settings(AgentType.MANAGER, manager_id=self.agent_id, wait=wait, **own)
         if agent_settings.error is not None:
             return (self._agent_settings or agent_settings) if fallback else agent_settings
-        self._agent_settings = agent_settings
+        if own_thread:  # a view of another session must not replace the cache of the session that runs
+            self._agent_settings = agent_settings
         return agent_settings
 
     async def _runner_limits(self) -> TurnLimits:
@@ -2931,6 +2986,17 @@ class ManagerAgent:
         if settings.error or settings.profile_error:
             raise RuntimeError(settings.error or settings.profile_error)
         return {"run_cap": settings.max_budget_usd, "task_cap": None, "task_spent": 0}
+
+    def _launches_restricted(self) -> bool:
+        """Whether the turn's process launches with Looper's platform tools only (no built-in tools, empty library,
+        no catalog servers): a scoped session by its scope's mode; otherwise the default Manager's non-operator
+        sessions, and an API client's session of any Manager (the client allowlist is its policy)."""
+        session = self._session_now()
+        if session.scope is not None:
+            return session.scope.mode is LaunchMode.PLATFORM_TOOLS
+        if session_visibility.for_session(session.route, manager_id=self.agent_id) is session_visibility.CLIENT_ALLOWLIST:
+            return True
+        return self.agent_id == DEFAULT_MANAGER_ID and not session_routing.full_capability(session.route)
 
     def _research_sources(self, tools: list[dict[str, Any]], launch: Launch) -> ResearchSources | None:
         """Where a turn with ``tools`` and ``launch`` may look things up (Settings → Chat, research order): the
@@ -2942,6 +3008,16 @@ class ManagerAgent:
     def _composed_prompt(self, agent_settings: AgentSettings) -> SystemPrompt:
         """The Manager's harness, its role prompt, then how to use Looper's tools (no project, no task)."""
         policy = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)
+        if policy is session_visibility.CLIENT_ALLOWLIST and self.agent_id != DEFAULT_MANAGER_ID:
+            # A scenario Manager's session with an API client: its persona (the definition's system prompt) and its
+            # task scope stay; its tools are those of the client's contract that it has, and no operator layer.
+            contract = session_visibility.CLIENT_CONTRACT + "\n" + client_scope_contract(
+                self._definition, has_templates=self._has_templates)
+            return build_system_prompt(
+                harness=Harness("", Layer.BUILTIN), role_id=self.agent_id, role=self._system_prompt, recommended=False,
+                contract_name="CLIENT_SESSION_CONTRACT+SCOPE_CONTRACT" + (
+                    "+STABLE_CONTEXT_CONTRACT" if self._stable_context else ""),
+                contract=contract + ("\n" + state_view.STABLE_CONTEXT_CONTRACT if self._stable_context else ""))
         if policy is session_visibility.CLIENT_ALLOWLIST:
             # An API client's session: its own contract and nothing of the operator's layers (harness, profile
             # prompt, role prompt) or of the optional contracts (leads, vault, memory, recognition, research order,
@@ -3053,6 +3129,7 @@ class ManagerAgent:
 
     async def _converse(self, token: TurnToken, prepared: Prepared) -> str:
         """Send the prepared message to the started Claude, follow its events and end the turn's record."""
+        from ..runtimes.api.session import ApiSession
         from ..runtimes.runner.session import RunnerSession
 
         session = prepared.session
@@ -3242,9 +3319,12 @@ class ManagerAgent:
                 if isinstance(self._claude, InProcessTools) and self.ops is not None:
                     self._claude.set_turn_tools(ManagerTurnTools(self.ops, token.binding,
                                                                session_key=self._session_now().key))
+                if isinstance(self._claude, ApiSession):
+                    self._claude.set_turn_budget(max_requests=await load_request_cap("manager"))
                 if isinstance(self._claude, RunnerSession):
                     self._claude.set_turn_budget(provider_id=launch.profile.provider.id, model=launch.model,
-                                                 price=launch.price, limits=self._runner_limits)
+                                                 price=launch.price, limits=self._runner_limits,
+                                                 max_requests=await load_request_cap("manager"))
                 turn_text = self._mid_turn.open(token, prepared, turn_text)
                 try:
                     turn = await self._claude.run_turn(turn_text, on_event, tag=context_envelope,
@@ -3446,8 +3526,9 @@ class ManagerAgent:
         first. Tasks and their Planners are not touched."""
         session = self._session_now()
         origin = _message_origin(envelope)
-        main = session.key == MAIN_SESSION
-        chosen = (envelope.payload.get("new_session_profile_id") or None) if main else None
+        chosen = None
+        if session.key == MAIN_SESSION or session.route.kind is session_routing.SessionKind.OPERATOR:
+            chosen = envelope.payload.get("new_session_profile_id") or None
         async with self._turn_lock, self._lifecycle_gate:
             name = None
             if chosen is not None:
@@ -3483,8 +3564,10 @@ class ManagerAgent:
         try:
             async with db_connection.transaction() as conn:
                 await self._write_session_state(conn)
-                if main:  # the profile chosen for the session is main's
+                if main:
                     await db_agent_sessions.select_profile(self.agent_id, chosen, pool=conn)
+                elif chosen is not None:  # only a named operator session can make another choice
+                    await db_operator_sessions.select_profile(self.agent_id, session.route.chat, chosen, conn=conn)
         except Exception as exc:
             # Nothing is dropped: the next message resumes the saved session in a new process.
             session.session_id, self._session_totals, self._clean_start = previous
@@ -3492,6 +3575,8 @@ class ManagerAgent:
             return previous[0], exc
         self._pending_switch = self._pending_handoff = None
         self._stopped_notes = []
+        session.side_run_notes = []
+        session.background_generation += 1
         if main and self.agent_id == DEFAULT_MANAGER_ID:
             try:  # a clean new session holds no profile; a failed write keeps the group turns out of main
                 await operator_profile.clear_main_holds()
@@ -3525,13 +3610,27 @@ class ManagerAgent:
         finally:
             self._current.reset(token)
 
+    async def archive_operator_session(self, key: session_routing.SessionKey) -> None:
+        """Stop the process of an archived operator session once its turn lock is free. The session id and the
+        history are kept. A session that was never loaded has nothing to stop."""
+        session = self._sessions.get(key.text)
+        if session is None:
+            return
+        token = self._current.set(session)
+        try:
+            async with self._turn_lock, self._lifecycle_gate:
+                await self._claude.stop()
+            await self._router.changed()
+        finally:
+            self._current.reset(token)
+
     async def _record_new_session(self, envelope: MessageEnvelope, origin: dict[str, Any],
                                   previous: str | None, chosen: str | None = None) -> None:
         """The reset as one of the Manager's runs, under the session it ended (``metadata.session_reset``: who
         asked, from which channel and chat); a database error is logged, as for any run."""
         try:
             launch = self._process.launch if self._process is not None else Launch(
-                await self._load_agent_settings(), role=AgentType.MANAGER)
+                await self._load_agent_settings(), role=AgentType.MANAGER, use_id="manager")
             record_id = await db_llm_records.start_record(
                 agent_id=self.agent_id, session_id=previous, input_text=str(envelope.payload.get("text", "")),
                 metadata={**(await asyncio.to_thread(launch.record)), "session_reset": {
@@ -3584,13 +3683,24 @@ class ManagerAgent:
             return
         await self._send_reply(envelope, result.text)
 
-    async def session_view(self) -> dict[str, Any]:
-        """The Manager's session and its Agent Profile for the API; the session id is never in it."""
-        main = self._sessions[MAIN_SESSION]  # main's: the session profile is main's
-        if not main.session_loaded:
-            await self._load_session_state(main)
-        saved = await db_agent_sessions.get_session(self.agent_id) or {}
-        effective = await self._load_agent_settings(wait=False)
+    async def _operator_saved(self, row: dict[str, Any]) -> dict[str, Any]:
+        """What ``agent_sessions`` holds for main, for an operator session: its runtime row (when it has run) and
+        the profile chosen in the registry."""
+        stored = await db_manager_sessions.get(self.agent_id, session_routing.operator_key(row["thread_id"]).text) or {}
+        return {**stored, "selected_profile_id": row["selected_profile_id"]}
+
+    async def session_view(self, operator_row: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The Manager's session and its Agent Profile for the API; the session id is never in it. With
+        ``operator_row`` (a registry row), that operator session's."""
+        if operator_row is None:
+            main = self._sessions[MAIN_SESSION]  # main's: the session profile is main's
+            if not main.session_loaded:
+                await self._load_session_state(main)
+            saved = await db_agent_sessions.get_session(self.agent_id) or {}
+        else:
+            saved = await self._operator_saved(operator_row)
+        effective = await self._load_agent_settings(
+            wait=False, operator_thread=None if operator_row is None else operator_row["thread_id"])
         listed = await profile_choices(saved or None, effective)
         selected_id = saved.get("selected_profile_id")
         selected = None
@@ -3650,6 +3760,31 @@ class ManagerAgent:
                     previous or "settings", profile_id or "settings", change.value, via, origin.get("channel"))
         return SessionProfileResult(change, profile_id, name, previous, text)
 
+    async def select_operator_profile(self, row: dict[str, Any], profile_id: str | None) -> SessionProfileResult:
+        """Choose the Agent Profile of one operator session (None: follow the settings), stored in its registry
+        row. Same checks and effect text as ``select_session_profile``; an archived session is refused by the
+        registry (``WrongState``) before anything is written."""
+
+        saved = await self._operator_saved(row)
+        previous = saved.get("selected_profile_id")
+        if profile_id is None:
+            settings = await load_agent_settings(AgentType.MANAGER, manager_session=False,
+                                                 manager_id=self.agent_id, wait=False)
+            if settings.profile_error or settings.error:
+                raise RegistryError(settings.profile_error or settings.error or "cannot read the settings")
+            candidate = settings.profile
+        else:
+            candidate = await self._selectable_profile(profile_id)
+        name = display_name({"name": candidate.name, "effort": candidate.effort})
+        if profile_id == previous:
+            return SessionProfileResult(Effect.CURRENT, profile_id, name, previous,
+                                        PROFILE_CURRENT_REPLY.format(name=name))
+        await db_operator_sessions.select_profile(self.agent_id, row["thread_id"], profile_id)
+        change = profile_effect(saved or None, "", candidate)
+        text = PROFILE_EFFECT_REPLIES[change].format(name=name)
+        text = (f"已切换到「{name}」。" if profile_id else f"已改为跟随设置，现在是「{name}」。") + text
+        return SessionProfileResult(change, profile_id, name, previous, text)
+
     async def _selectable_profile(self, profile_id: str) -> Any:
         """The profile ``profile_id`` names when it can serve and launch the Manager now; else ``RegistryError``."""
         await check_selection(profile_id, [AgentType.MANAGER.value])
@@ -3671,7 +3806,7 @@ class ManagerAgent:
         main = self._sessions[MAIN_SESSION]  # main's: the session profile is main's
         try:
             launch = main.process.launch if main.process is not None else Launch(
-                await self._load_agent_settings(wait=False), role=AgentType.MANAGER)
+                await self._load_agent_settings(wait=False), role=AgentType.MANAGER, use_id="manager")
             record_id = await db_llm_records.start_record(
                 agent_id=self.agent_id, session_id=main.session_id, input_text=input_text,
                 metadata={**(await asyncio.to_thread(launch.record)), "session_profile": {
@@ -3732,6 +3867,7 @@ class ManagerAgent:
     async def _handoff(self, switch: SessionSwitch, process: _Process, cancel: TurnCancel) -> str | None:
         """The handoff the running session writes before ``switch``; None when it writes none in time. A stop
         ends it with ``TurnStopped``: the old session and its process stay, and the next turn switches again."""
+        from ..runtimes.api.session import ApiSession
         from ..runtimes.runner.session import RunnerSession
 
         session = self._session_now()
@@ -3747,7 +3883,7 @@ class ManagerAgent:
         recorder = ClaudeRunRecorder(
             agent_id=self.agent_id, task_id=None, command=process.command, cwd=str(self._session_work_dir()),
             input_text=text, session_id=session.session_id, system_prompt=process.system_prompt,
-            launch=process.launch, pid_of=lambda: self._claude.pid,
+            launch=replace(process.launch, use_id="manager.handoff"), pid_of=lambda: self._claude.pid,
         )
         async with recorder:
             parts: list[str] = []
@@ -3764,10 +3900,13 @@ class ManagerAgent:
                 if isinstance(self._claude, InProcessTools) and (session.session_runtime == "api"
                                                                or isinstance(self._claude, RunnerSession)):
                     self._claude.set_turn_tools(_HandoffTools())
+                if isinstance(self._claude, ApiSession):
+                    self._claude.set_turn_budget(max_requests=await load_request_cap("manager"))
                 if isinstance(self._claude, RunnerSession):
                     launch = process.launch
                     self._claude.set_turn_budget(provider_id=launch.profile.provider.id, model=launch.model,
-                                                 price=launch.price, limits=self._runner_limits)
+                                                 price=launch.price, limits=self._runner_limits,
+                                                 max_requests=await load_request_cap("manager"))
                 options = {"stop": lambda: recorder.cap_stop} if isinstance(self._claude, RunnerSession) else {}
                 async with asyncio.timeout(HANDOFF_TIMEOUT_SEC):
                     if outbound_hook.known_enabled() and process.launch.tool_hook is None:

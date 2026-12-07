@@ -115,7 +115,7 @@ def test_sandbox_approval_and_endpoint_are_fixed(tmp_path):
 
 def test_looper_plugins_load_from_the_package_by_file_url_and_never_the_user_store(tmp_path):
     inserts = [item for row in _patch(tmp_path) for item in row.get("insert", [])]
-    assert [item["id"] for item in inserts] == ["looper-dsh-guard", "looper-dsh-bash"]
+    assert [item["id"] for item in inserts] == ["looper-dsh-guard", "looper-dsh-bash", "looper-dsh-timeouts"]
     for item in inserts:
         assert item["name"].startswith("file://") and item["name"].endswith("/index.js")
         assert Path(item["name"].removeprefix("file://")).is_relative_to(sdk.PLUGIN_DIR)
@@ -124,11 +124,13 @@ def test_looper_plugins_load_from_the_package_by_file_url_and_never_the_user_sto
     assert set(inserts[0]["config"]) == {"allow", "roots", "cwd"}
 
 
-def test_added_directories_widen_the_roots_of_both_plugins(tmp_path):
+def test_added_directories_widen_the_roots_of_the_path_checking_plugins(tmp_path):
     extra = tmp_path / "extra"
     extra.mkdir()
     inserts = [item for row in _patch(tmp_path, add_dirs=[extra]) for item in row.get("insert", [])]
-    assert all(item["config"]["roots"] == [str(tmp_path / "workspace"), str(extra)] for item in inserts)
+    checking = [item for item in inserts if item["id"] in ("looper-dsh-guard", "looper-dsh-bash")]
+    assert len(checking) == 2 and all(
+        item["config"]["roots"] == [str(tmp_path / "workspace"), str(extra)] for item in checking)
 
 
 def test_shipped_plugins_match_the_pinned_fingerprint_and_the_exact_engine():
@@ -361,14 +363,70 @@ def test_a_missing_looper_plugin_file_refuses_the_launch(tmp_path):
     assert not (tmp_path / "process").exists()
 
 
-def test_read_only_is_refused_for_the_worker_tool_set_and_allowed_off(tmp_path):
-    with pytest.raises(sdk.CompositionRefused, match="read-only"):
-        _compose(tmp_path, read_only=True)
-    assert not (tmp_path / "process").exists()
-    composition = _compose(tmp_path, read_only=False)
+def test_a_read_only_composition_has_the_read_tools_and_no_shell_or_writer(tmp_path):
+    composition = _compose(tmp_path, read_only=True)
+    assert composition.tools == sdk.READ_ONLY_TOOLS == ("glob", "grep", "read")
+    assert not set(composition.tools) & sdk.WRITE_TOOLS
+    ids = [e["id"] for row in composition.patch for e in row.get("insert", [])]
+    assert "looper-dsh-bash" not in ids  # no shell plugin at all, not only a refusal of its calls
+    guard = next(e for row in composition.patch for e in row.get("insert", []) if e["id"] == "looper-dsh-guard")
+    assert guard["config"]["allow"] == ["glob", "grep", "read"] and guard["config"]["readOnly"] is True
+    # The deadline covers exactly the tools the session has.
+    timeouts = next(e for row in composition.patch for e in row.get("insert", []) if e["id"] == "looper-dsh-timeouts")
+    assert timeouts["config"]["tools"] == ["glob", "grep", "read"]
+    (tmp_path / "again").mkdir()
+    composition = _compose(tmp_path / "again", read_only=False)
     assert composition.tools == sdk.WORKER_TOOLS
-    # The composition of a role that cannot write would be a new pinned entry, not this flag.
-    assert sdk.WRITE_TOOLS <= set(sdk.WORKER_TOOLS)
+    guard = next(e for row in composition.patch for e in row.get("insert", []) if e["id"] == "looper-dsh-guard")
+    assert "readOnly" not in guard["config"]
+
+
+def test_a_read_only_composition_takes_no_user_plugin(tmp_path):
+    entry = {"id": "x-plugin", "name": "x", "config": {}}
+    with pytest.raises(sdk.CompositionRefused, match="read-only"):
+        _compose(tmp_path, read_only=True, plugins=[entry], plugin_tools=["x"])
+    assert not (tmp_path / "process").exists()
+
+
+def test_the_deadline_plugin_covers_every_tool_but_the_shell_and_reads_the_one_deadline_file(tmp_path):
+    import json as _json
+
+    from looper.agents.runtimes import dsh_runner
+
+    deadlines = dsh_runner.tool_deadlines()
+    # One source: the constants the composition uses are the file the runner path reads.
+    assert (sdk.DEFAULT_TOOL_TIMEOUT_S, sdk.MAX_TOOL_TIMEOUT_S) == (deadlines["default_s"], deadlines["max_s"])
+    patch = _patch(tmp_path)
+    timeouts = next(e for row in patch for e in row.get("insert", []) if e["id"] == "looper-dsh-timeouts")
+    assert timeouts["config"] == {"timeoutS": deadlines["default_s"], "tools": ["edit", "glob", "grep", "read", "write"]}
+    assert _json.dumps(patch)  # serialisable
+
+
+def test_the_steer_plugin_is_loaded_only_with_an_endpoint_and_only_for_loopback(tmp_path):
+    def ids(patch):
+        return [e["id"] for row in patch for e in row.get("insert", [])]
+
+    assert "looper-dsh-steer" not in ids(_patch(tmp_path))
+    endpoint = {"url": "http://127.0.0.1:8765", "token": "lst_x"}
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    composition = _compose(tmp_path / "a", steer=endpoint)
+    steer = next(e for row in composition.patch for e in row.get("insert", []) if e["id"] == "looper-dsh-steer")
+    assert steer["config"] == endpoint
+    for bad in ({"url": "http://10.0.0.5:8765", "token": "t"}, {"url": "https://127.0.0.1:1", "token": "t"},
+                {"url": "http://127.0.0.1:1/x", "token": "t"}, {"url": "http://u:p@127.0.0.1:1", "token": "t"},
+                {"url": "http://127.0.0.1:1", "token": ""}, {"url": "http://127.0.0.1:1"},
+                {"url": "http://127.0.0.1:1", "token": "t", "extra": "x"}):
+        with pytest.raises(sdk.CompositionRefused, match="steer"):
+            _compose(tmp_path / "b", steer=bad)
+    assert not (tmp_path / "b" / "process").exists()
+
+
+def test_the_looper_plugin_ids_are_reserved_and_the_default_rows_only_gain_the_deadline(tmp_path):
+    assert {"looper-dsh-timeouts", "looper-dsh-steer"} <= sdk.RESERVED_IDS
+    rows = _patch(tmp_path)
+    assert [e["id"] for row in rows for e in row.get("insert", [])] == [
+        "looper-dsh-guard", "looper-dsh-bash", "looper-dsh-timeouts"]
 
 
 @pytest.mark.parametrize("value", [0, -1, 601, 1.5, True, "5", None])
