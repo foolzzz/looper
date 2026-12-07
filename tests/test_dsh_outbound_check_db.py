@@ -152,5 +152,12 @@ def test_a_memory_run_on_dsh_is_private_its_record_keeps_no_text(monkeypatch: py
         record = await llm_records.get_record(done.record_id)
         assert not record["output_text"] and "the vault text" not in json.dumps(record, default=str)
         assert len(_seen(tmp_path)) == 1
+        if role == "memory_retro":
+            from evals.processor.memory_retro import _private_record
+
+            inspected = await _private_record(done.record_id, "the vault text", done.output)
+            assert inspected["record_found"] and inspected["input_digest_ok"] and inspected["output_omitted"]
+            assert inspected["body_kept"] is False and inspected["runtime"] == "dsh"
+            assert [a["model"] for a in inspected["request_audits"]] == ["deepseek-flash"]
 
     run_db(test, monkeypatch, setup=_setup)

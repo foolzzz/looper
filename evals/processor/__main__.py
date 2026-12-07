@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from .memory_draft import CASES as DRAFT_CASES
-from .memory_retro import CASES as RETRO_CASES
+from .memory_retro import CASES as RETRO_CASES, retro_metrics, retro_summary
 
 HERE = Path(__file__).resolve().parents[2]
 SCHEMA = "looper-processor/v1"
@@ -995,6 +995,9 @@ async def evaluate(args: argparse.Namespace, database_url: str, root: Path) -> l
             from looper.agents.agent_settings import AgentType
             print("leads check runs " + json.dumps(await processor.chosen_profile(role=AgentType.LEADS_CHECK),
                                                    ensure_ascii=False), flush=True)
+            if any(key in RETRO_CASES for key in args.cases):
+                print("memory_retro runs " + json.dumps(await processor.chosen_profile(role=AgentType.MEMORY_RETRO),
+                                                        ensure_ascii=False), flush=True)
         runs = []
         file_cases = _file_cases(Path(args.cases_file)) if args.cases_file else []
         intents_file = _intents_file_cases(Path(args.intents_file)) if getattr(args, "intents_file", None) else None
@@ -1027,8 +1030,12 @@ async def evaluate(args: argparse.Namespace, database_url: str, root: Path) -> l
                     if args.budget_usd < case_budget:
                         return runs
                     from .memory_retro import evaluate_case
-                    runs.append(await evaluate_case(key, rep, root / f"{key}-{rep}", mode="real",
-                        cap_usd=args.budget_usd, claude_bin=args.claude or "claude", timeout_s=args.timeout))
+                    run = await evaluate_case(key, rep, root / f"{key}-{rep}", mode="real",
+                        cap_usd=args.budget_usd, claude_bin=args.claude or "claude", timeout_s=args.timeout,
+                        expected_models=getattr(args, "retro_expected_model", None))
+                    runs.append(run)
+                    print(f"rep {rep} {key}: {'pass' if run.get('passed') else 'FAIL'} "
+                          + json.dumps(run.get("checks") or {}), flush=True)
                     continue
                 if key in DRAFT_CASES:
                     from .memory_draft import evaluate_case
@@ -1488,10 +1495,12 @@ def table(run: dict[str, Any], base: dict[str, Any] | None) -> str:
     triaged = triage_summary(run["runs"])
     intents = intents_summary(run["runs"])
     reviewed = mr_review_lines(run["runs"])
+    retro = retro_summary(run["runs"], expected_runs=(run.get("retro_metrics") or {}).get("expected_runs"))
     return "\n".join(lines) + f"\n\nRecorded cost: ${cost:.4f}" + (
         f"; extraction ${per_event:.5f} per window event" if per_event is not None else "") + (
         f"\n{checked}" if checked else "") + (f"\n{triaged}" if triaged else "") + (
-        f"\n{intents}" if intents else "") + (f"\n{reviewed}" if reviewed else "")
+        f"\n{intents}" if intents else "") + (f"\n{reviewed}" if reviewed else "") + (
+        f"\n{retro}" if retro else "")
 
 
 def _quiet_with_intent(row: dict[str, Any]) -> bool:
@@ -1557,6 +1566,12 @@ def main() -> int:
     parser.add_argument("--engine", choices=("runtime", "messages"), default="runtime")
     parser.add_argument("--base-url", help="Messages API base URL, including its version prefix")
     parser.add_argument("--model", help="Messages model wire ID")
+    parser.add_argument("--retro-expected-model", action="append", metavar="MODEL",
+                        help="reported model ID (or DSH wire model ID) accepted by real memory_retro cases "
+                             "(repeatable; default: derived from the selected profile)")
+    parser.add_argument("--runtime-root",
+                        help="explicit throwaway runtime root (must not be ~/.looper or ~/.loopx; "
+                             "default: a new temporary directory)")
     parser.add_argument("--api-key-env", help="environment variable containing the Messages API key")
     parser.add_argument("--prices-file", help="JSON model-to-price table overriding built-in prices")
     parser.add_argument("--max-output-tokens", type=int, default=4096)
@@ -1640,12 +1655,25 @@ def main() -> int:
     sys.path.insert(0, str(HERE))
     from evals.prompt_regression import runner
 
-    with tempfile.TemporaryDirectory(prefix="looper-processor-eval-") as tmp:
+    if args.runtime_root:
+        chosen_root = Path(args.runtime_root).expanduser().resolve()
+        for forbidden in (Path.home() / ".looper", Path.home() / ".loopx"):
+            target = forbidden.resolve()
+            if chosen_root == target or target in chosen_root.parents:
+                parser.error("--runtime-root must be a throwaway directory, never ~/.looper or ~/.loopx")
+        chosen_root.mkdir(parents=True, exist_ok=True)
         if args.mode == "fake":
-            runs = asyncio.run(_drafts(args, Path(tmp)))
+            runs = asyncio.run(_drafts(args, chosen_root))
         else:
             with runner.fresh_database(args.pg_url) as (database_url, _):
-                runs = asyncio.run(evaluate(args, database_url, Path(tmp) / "runtime"))
+                runs = asyncio.run(evaluate(args, database_url, chosen_root))
+    else:
+        with tempfile.TemporaryDirectory(prefix="looper-processor-eval-") as tmp:
+            if args.mode == "fake":
+                runs = asyncio.run(_drafts(args, Path(tmp)))
+            else:
+                with runner.fresh_database(args.pg_url) as (database_url, _):
+                    runs = asyncio.run(evaluate(args, database_url, Path(tmp) / "runtime"))
     commit = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"], capture_output=True,
                             text=True).stdout.strip()
     run = {"schema": SCHEMA, "commit": commit, "mode": args.mode, "profile": args.profile or args.register_agent,
@@ -1656,6 +1684,9 @@ def main() -> int:
                    max_output_tokens=args.max_output_tokens)
     if metrics := triage_metrics(runs):
         run["triage_metrics"] = metrics
+    retro_expected = args.reps * sum(1 for key in args.cases if key in RETRO_CASES)
+    if metrics := retro_metrics(runs, expected_runs=retro_expected or None):
+        run["retro_metrics"] = metrics
     out = Path(args.out) if args.out else HERE / "evals" / "runs" / time.strftime("%Y%m%d-%H%M%S-processor.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
