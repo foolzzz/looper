@@ -6688,7 +6688,7 @@ class PlannerAgent:
         process = await self._process_record(plan)
         if process is not None:
             summary += "\n\n" + workflows.process_record_summary(process)
-        if self._research:
+        if await self._stored_research():
             # The result is the Planner's final, written by Looper (a research task's agents write no file).
             try:
                 await asyncio.to_thread(research.write_result, self._runtime_root, self._task_id, summary)
@@ -6739,6 +6739,18 @@ class PlannerAgent:
             return None
         return cap if spent >= cap else None
 
+    async def _stored_research(self) -> bool:
+        """Whether the stored task is a research task. A row that can be read decides, including after a restart
+        that never ran a turn; otherwise the turn's own flag does."""
+        try:
+            row = await db_tasks.get_task(self._task_id)
+        except Exception:
+            logger.warning("planner %s cannot read whether its task is a research task", self.agent_id, exc_info=True)
+            return self._research
+        if row is None:
+            return self._research
+        return research.is_research(row)
+
     async def _note_research_start(self, plan: TaskPlan) -> None:
         """Remember the work tree a research task starts from, when nothing else may change it meanwhile."""
         try:
@@ -6770,7 +6782,7 @@ class PlannerAgent:
 
         A task restarted later has a new Planner, whose own ending gets its own closeout.
         """
-        if self._vault_closed or self._research:
+        if self._vault_closed or await self._stored_research():
             return  # a research task keeps nothing in the vault or in memory
         if await memory_closeout.applies(self, plan):  # memory-write-path RFC D11: [MEMORY] replaces [VAULT]
             return await memory_closeout.run(self, plan, ended)

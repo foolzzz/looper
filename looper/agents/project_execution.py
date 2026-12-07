@@ -450,13 +450,14 @@ class ProjectExecution:
 
     def researched(self) -> ProjectExecution:
         """The settings of a research task's agents: no agent room, knowledge vault, advisor, explorers, lessons,
-        operator notes, roles, wait commands or acceptance checks (commands), whatever the project says (a
-        research task only reads and reports)."""
+        operator notes, roles, wait commands, acceptance checks or step worktrees, whatever the project says (a
+        research task only reads and reports, in the checkout it was given)."""
         return replace(self, agent_room=AgentRoom.OFF, vault=VaultMode.OFF, advisor=AdvisorMode.OFF,
                        subagents=SubagentsMode.OFF, subagents_on=False, distill_lessons=LessonsMode.OFF,
                        memory_lessons=MemoryLessonsMode.OFF, operator_notes=OperatorNotesMode.OFF,
                        planner_roles=PlannerRoles.OFF, wait_commands=WaitCommands.OFF,
-                       acceptance_checks=AcceptanceChecksMode.OFF)
+                       acceptance_checks=AcceptanceChecksMode.OFF,
+                       step_workspaces=StepWorkspaces.SHARED, workspace_links=())
 
     @classmethod
     def for_task(cls, project: Mapping[str, Any] | None, task: Mapping[str, Any] | None) -> ProjectExecution:

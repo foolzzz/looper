@@ -159,15 +159,17 @@ def test_dsh_research_planner_has_no_web_fetch_or_search(tmp_path):
 
 def test_a_research_task_has_no_room_vault_advisor_explorers_or_commands():
     row = {"agent_room": "on", "vault": "on", "advisor": "on", "subagents": "on", "distill_lessons": "write",
-           "planner_roles": "on", "wait_commands": "on", "acceptance_checks": "local"}
+           "planner_roles": "on", "wait_commands": "on", "acceptance_checks": "local",
+           "step_workspaces": "worktree", "workspace_links": ["vendor"]}
     plain = ProjectExecution.from_row(row)
     assert plain.room_on and plain.vault_on and plain.advisor_on and plain.subagents_on and plain.lessons_on
-    assert plain.roles_on and plain.wait_commands_on
+    assert plain.roles_on and plain.wait_commands_on and plain.isolate_steps and plain.link_paths == ("vendor",)
     for lowered in (ProjectExecution.from_row({**row, "task_research": MARKER}),
                     ProjectExecution.for_task(row, RESEARCH), plain.researched()):
         assert not (lowered.room_on or lowered.vault_on or lowered.advisor_on or lowered.subagents_on
                     or lowered.lessons_on or lowered.roles_on or lowered.wait_commands_on or lowered.notes_on)
         assert lowered.acceptance_checks.value == "off"
+        assert not lowered.isolate_steps and lowered.link_paths == ()
     assert ProjectExecution.for_task(row, ORDINARY) == plain
 
 

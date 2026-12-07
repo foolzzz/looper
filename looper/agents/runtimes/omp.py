@@ -168,6 +168,9 @@ class OmpRuntime(RuntimeAdapter):
     isolation_id = HOME_LAYOUT_ID
     # A read-only run (a Planner's, a consult) has the tools that read and its MCP tools (``launch_args``).
     read_only = ReadOnly.TOOLS
+    # Inside a repository, OMP loads project skills, instruction files and ``.omp`` from the work directory up to
+    # the git root, and nothing in the launch turns that off.
+    research_ignores_project = False
     # Set by the binding and the isolation: a provider's own variables cannot set them.
     provider_env_owned: ClassVar[frozenset[str]] = frozenset({KEY_ENV, SHELL_PREFIX_VAR, *DIRECTORY_VARS})
 

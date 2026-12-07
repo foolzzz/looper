@@ -7,7 +7,9 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from ..db import activity
+from ..db import tasks as db_tasks
 from ..db.connection import get_pool, transaction
+from . import research
 from . import skill_proposals as proposals, skill_secrets
 from .project_skills import ProjectSkillError, skill_name
 
@@ -37,6 +39,15 @@ async def from_planner(task_id: str, project_id: str, items: Sequence[Any], reco
     """Store each optional closing draft independently; a refusal or storage failure never fails the task."""
     if not items or not project_id:
         return
+    # The project's skill-proposal switch stays as the project set it (the Planner's contract still says so).
+    # The stored task marker is what refuses the write.
+    try:
+        task = await db_tasks.get_task(task_id)
+    except Exception:
+        logger.warning("task %s: could not read whether it is a research task", task_id, exc_info=True)
+    else:
+        if research.is_research(task):
+            return
     for draft in items:
         try:
             item = {} if isinstance(draft, proposals.ProposalResult) else (

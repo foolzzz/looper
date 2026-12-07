@@ -4,10 +4,13 @@ A research task carries an immutable marker (``tasks.research``, written with th
 refused any later change by a trigger). Every launch of one of its agents is lowered by ``task_access`` and nothing
 else decides it: the Planner runs with ``Access.RESEARCH`` (read-only, no web tool, Looper's own MCP server only), a
 Worker, a Reviewer or any other role of the task with ``Access.EXPLORE`` (local reading tools, no shell, web, MCP or
-child agents). A runtime that can only check afterwards (``ReadOnly.CHECK``) refuses to start one. The task has no
-agent room, knowledge vault, advisor, explorers or lessons (``ProjectExecution.researched``), runs in its
-directory without a worktree, and its result is the Planner's ``final``, which Looper writes to
-``<runtime_root>/research/<task id>.md``.
+child agents). A runtime that can only check afterwards (``ReadOnly.CHECK``), or that cannot leave the checkout's
+own configuration unread, refuses to start one. Claude Code research launches load no project settings or hooks.
+Grok research launches do not trust the checkout. The task has no agent room, knowledge vault, advisor, explorers,
+lessons or step worktrees (``ProjectExecution.researched``), so parallel steps do not checkpoint the checkout or
+open a branch. It stores no skill proposal. Its end notice and its gate questions are not posted to a group chat.
+It runs in its directory, and its result is the Planner's ``final``, which Looper writes to
+``<runtime_root>/research/<task id>.md`` even when a restarted Planner completes the task before a turn.
 """
 from __future__ import annotations
 
