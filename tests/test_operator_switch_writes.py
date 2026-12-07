@@ -20,11 +20,13 @@ SWITCHES = (
 )
 
 
-def _readback(prefix, field, expected, value):
-    """Attention and reminders name whether ``expected`` came from a stored row. ``value is None`` is the missing row."""
+def _switch_result(prefix, field, expected, *, missing):
+    """Attention and reminders name ``source``; stable context names ``enabled_is_default``."""
     result = {field: expected}
     if prefix in _SOURCE_SWITCHES:
-        result["source"] = "default" if value is None else "stored"
+        result["source"] = "default" if missing else "stored"
+    if prefix == "stable_context_settings":
+        result["enabled_is_default"] = missing
     return result
 
 
@@ -83,13 +85,14 @@ def test_operator_sets_resets_and_changes_capability(switch, tmp_path, monkeypat
             await leads_support.lead(pool, [event], summary="Deployment complete")
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call(f"{prefix}.{read}")
-            assert status == 200 and answer["result"] == _readback(prefix, field, default, None), answer
+            assert status == 200 and answer["result"] == _switch_result(prefix, field, default, missing=True), answer
             await _behavior(prefix, default, call, pool, tmp_path)
             for value, expected in ((on, on), (off, off), (on, on), (None, default)):
                 status, answer = await call(f"{prefix}.{write}", {field: value})
-                assert status == 200 and answer["result"] == _readback(prefix, field, expected, value), answer
+                shown = _switch_result(prefix, field, expected, missing=value is None)
+                assert status == 200 and answer["result"] == shown, answer
                 status, answer = await call(f"{prefix}.{read}")
-                assert status == 200 and answer["result"] == _readback(prefix, field, expected, value), answer
+                assert status == 200 and answer["result"] == shown, answer
                 stored = await pool.fetchval("SELECT value FROM system_settings WHERE key=$1", key)
                 assert stored == (None if value is None else str(value).lower())
                 await _behavior(prefix, expected, call, pool, tmp_path)
@@ -98,7 +101,7 @@ def test_operator_sets_resets_and_changes_capability(switch, tmp_path, monkeypat
             assert len(actions) == 4
             assert all(row["status"] == "ok" for row in actions)
             assert json.loads(actions[-1]["arguments"]) == {field: None}
-            assert json.loads(actions[-1]["result"]) == _readback(prefix, field, default, None)
+            assert json.loads(actions[-1]["result"]) == _switch_result(prefix, field, default, missing=True)
 
     run_db(check, monkeypatch, timeout=35)
 
@@ -120,7 +123,7 @@ def test_non_operator_and_invalid_values_cannot_change_switch(switch, tmp_path, 
                 assert status == 400 and answer["error"]["code"] == "invalid", answer
             assert await pool.fetchval("SELECT value FROM system_settings WHERE key=$1", key) is None
             status, answer = await call(f"{prefix}.{read}")
-            assert status == 200 and answer["result"] == _readback(prefix, field, default, None)
+            assert status == 200 and answer["result"] == _switch_result(prefix, field, default, missing=True)
 
     run_db(check, monkeypatch, timeout=25)
 

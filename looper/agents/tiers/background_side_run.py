@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...db import chat as db_chat
 from ...db.llm_records import RecordStatus
-from .. import lanes, session_visibility, untrusted
+from .. import lanes, session_visibility, turn_admission, untrusted
 from ..llmrec import control as llmrec
 from ..agent_settings import EMPTY_LIBRARY, Access, AgentSettings, AgentType, Launch
 from ..claude_cli import ClaudeRunRecorder, TurnBlocked
@@ -215,7 +215,7 @@ async def run_turn(
     """Execute one background Manager turn on an independent short-lived resident session."""
     from ..runtimes.api.session import ApiSession
     from ..runtimes.runner.session import RunnerSession
-    from .manager import NoReply, _CompletionNotTaken, answer_text
+    from .manager import NoReply, Prepared, RunState, _CompletionNotTaken, answer_text
 
     session = agent._session_now()
     if not scope_allowed(agent, session):
@@ -284,100 +284,124 @@ async def run_turn(
         ))
         side_label = f"{agent._resident_label()}.bg.{uuid.uuid4().hex[:8]}"
         side_session = launch.runtime.resident_session(side_label)
-        recorder = ClaudeRunRecorder(
-            agent_id=agent.agent_id,
-            task_id=None,
-            command=command,
-            cwd=str(agent._session_work_dir()),
-            input_text=side_prompt,
-            session_id=None,
-            system_prompt=system_prompt,
-            launch=launch,
-            pid_of=lambda: side_session.pid,
+        prepared = Prepared(
+            envelope=target, turn=token.ops_turn, launch=launch, session=session, run=RunState(),
         )
-        turn_annotation = {
-            "model_use": "manager.background",
-            "side_run": True,
-            "override_profile_id": launch.profile.id,
-            **metadata,
-            **lanes.completion_metadata(token),
-        }
-        parts: list[str] = []
-        try:
-            async with recorder:
-                state["record_id"] = recorder.record_id
-                await recorder.annotate(turn_annotation)
-                token.advance(TurnPhase.STARTING)
-                async with asyncio.timeout(_START_TIMEOUT_SEC):
-                    await side_session.start(
-                        command,
-                        cwd=str(agent._session_work_dir()),
-                        signature=(tuple(command), system_prompt.sha256, launch.env_sha256, launch.binding_sha256),
-                        env=agent._session_environment(launch),
-                        price=launch.price,
-                    )
-                if isinstance(side_session, InProcessTools):
-                    side_session.set_turn_tools(SideRunNoTools())
-                if isinstance(side_session, ApiSession):
-                    side_session.set_turn_budget(max_requests=await load_request_cap("manager"))
-                if isinstance(side_session, RunnerSession):
-                    side_session.set_turn_budget(
-                        provider_id=launch.profile.provider.id,
-                        model=launch.model,
-                        price=launch.price,
-                        limits=agent._runner_limits,
-                        max_requests=await load_request_cap("manager"),
-                    )
 
-                async def on_event(payload: dict[str, Any]) -> None:
-                    await recorder.record(payload)
-                    msg = payload.get("message")
-                    if (payload.get("type") == "assistant" and payload.get("parent_tool_use_id") is None
-                            and isinstance(msg, dict)):
-                        parts.extend(str(block.get("text") or "") for block in msg.get("content") or []
-                                     if isinstance(block, dict) and block.get("type") == "text")
-
-                token.advance(TurnPhase.RUNNING)
-                options = {"stop": lambda: recorder.cap_stop} if isinstance(side_session, RunnerSession) else {}
-                try:
-                    turn_result = await side_session.run_turn(side_prompt, on_event, cancel=token.cancel, **options)
-                except TurnCancelled:
-                    await recorder.finish(output_text=None, result_event=None, error="stopped by preemption",
-                                          status=RecordStatus.INTERRUPTED, usage=Usage())
-                    raise TurnStopped() from None
-                except TurnBlocked as exc:
-                    await recorder.finish(output_text=None, result_event=None, error=str(exc))
-                    raise
-                if turn_result.stopped is not None or token.cancel.requested:
-                    await recorder.finish(output_text=None, result_event=turn_result.result_event,
-                                          error="stopped by preemption", status=RecordStatus.INTERRUPTED,
-                                          usage=turn_result.usage)
-                    raise TurnStopped()
-                result_event = turn_result.result_event
-                reply = answer_text(result_event, parts).strip()
-                succeeded = result_event is not None and not result_event.get("is_error")
-                await recorder.finish(
-                    output_text=reply or None,
-                    result_event=result_event,
-                    error=None if succeeded else "background side run failed",
-                    usage=turn_result.usage,
-                )
-                if not succeeded:
-                    raise RuntimeError("background side run ended in error")
-                if (err := validate_commit(agent, state, mark_committed=False)) is not None:
-                    if err in ("manager_off", "scope_restricted"):
-                        raise _CompletionNotTaken()
-                    raise TurnStopped()
-                if not reply:
-                    raise NoReply()
-                return reply
-        finally:
+        async def admitted(_agent, _token, _prepared) -> str:
+            # Same admission as the main background turn this replaces. The caller's deadline keeps running
+            # while the slot is waited for; the side session starts only after the slot is held, so the start
+            # timeout does not include that wait. The lease covers stopping the short-lived session.
+            del _agent, _token, _prepared
+            recorder = ClaudeRunRecorder(
+                agent_id=agent.agent_id,
+                task_id=None,
+                command=command,
+                cwd=str(agent._session_work_dir()),
+                input_text=side_prompt,
+                session_id=None,
+                system_prompt=system_prompt,
+                launch=launch,
+                pid_of=lambda: side_session.pid,
+            )
+            turn_annotation = {
+                "model_use": "manager.background",
+                "side_run": True,
+                "override_profile_id": launch.profile.id,
+                **metadata,
+                **lanes.completion_metadata(token),
+            }
+            parts: list[str] = []
             try:
-                async with asyncio.timeout(_STOP_TIMEOUT_SEC):
-                    await side_session.stop(kill=True)
-            except Exception:
-                logger.warning("%s: could not stop background side-run session %s", agent._log, side_label,
-                               exc_info=True)
+                async with recorder:
+                    state["record_id"] = recorder.record_id
+                    await recorder.annotate(turn_annotation)
+                    token.advance(TurnPhase.STARTING)
+                    async with asyncio.timeout(_START_TIMEOUT_SEC):
+                        await side_session.start(
+                            command,
+                            cwd=str(agent._session_work_dir()),
+                            signature=(tuple(command), system_prompt.sha256, launch.env_sha256, launch.binding_sha256),
+                            env=agent._session_environment(launch),
+                            price=launch.price,
+                        )
+                    if isinstance(side_session, InProcessTools):
+                        side_session.set_turn_tools(SideRunNoTools())
+                    if isinstance(side_session, ApiSession):
+                        side_session.set_turn_budget(max_requests=await load_request_cap("manager"))
+                    if isinstance(side_session, RunnerSession):
+                        side_session.set_turn_budget(
+                            provider_id=launch.profile.provider.id,
+                            model=launch.model,
+                            price=launch.price,
+                            limits=agent._runner_limits,
+                            max_requests=await load_request_cap("manager"),
+                        )
+
+                    async def on_event(payload: dict[str, Any]) -> None:
+                        await recorder.record(payload)
+                        msg = payload.get("message")
+                        if (payload.get("type") == "assistant" and payload.get("parent_tool_use_id") is None
+                                and isinstance(msg, dict)):
+                            parts.extend(str(block.get("text") or "") for block in msg.get("content") or []
+                                         if isinstance(block, dict) and block.get("type") == "text")
+
+                    token.advance(TurnPhase.RUNNING)
+                    options = {"stop": lambda: recorder.cap_stop} if isinstance(side_session, RunnerSession) else {}
+                    try:
+                        turn_result = await side_session.run_turn(
+                            side_prompt, on_event, cancel=token.cancel, **options)
+                    except TurnCancelled:
+                        await recorder.finish(output_text=None, result_event=None, error="stopped by preemption",
+                                              status=RecordStatus.INTERRUPTED, usage=Usage())
+                        raise TurnStopped() from None
+                    except TurnBlocked as exc:
+                        await recorder.finish(output_text=None, result_event=None, error=str(exc))
+                        raise
+                    if turn_result.stopped is not None or token.cancel.requested:
+                        await recorder.finish(output_text=None, result_event=turn_result.result_event,
+                                              error="stopped by preemption", status=RecordStatus.INTERRUPTED,
+                                              usage=turn_result.usage)
+                        raise TurnStopped()
+                    result_event = turn_result.result_event
+                    reply = answer_text(result_event, parts).strip()
+                    succeeded = result_event is not None and not result_event.get("is_error")
+                    await recorder.finish(
+                        output_text=reply or None,
+                        result_event=result_event,
+                        error=None if succeeded else "background side run failed",
+                        usage=turn_result.usage,
+                    )
+                    if not succeeded:
+                        raise RuntimeError("background side run ended in error")
+                    if (err := validate_commit(agent, state, mark_committed=False)) is not None:
+                        if err in ("manager_off", "scope_restricted"):
+                            raise _CompletionNotTaken()
+                        raise TurnStopped()
+                    if not reply:
+                        raise NoReply()
+                    return reply
+            finally:
+                try:
+                    async with asyncio.timeout(_STOP_TIMEOUT_SEC):
+                        await side_session.stop(kill=True)
+                except Exception:
+                    logger.warning("%s: could not stop background side-run session %s", agent._log, side_label,
+                                   exc_info=True)
+
+        # A main turn takes ``turn_lock`` and only then its account slot.
+        # This side run takes neither lock, so it cannot invert that order.
+        # ``drain_waiting`` already treats ``lock_owner.admission_waiting`` as
+        # not busy. Publish the token the same way, and never release the lock.
+        published = False
+        if turn_admission.admission.enabled() and session.lock_owner is None:
+            session.lock_owner = token
+            published = True
+        try:
+            return await turn_admission.admitted_manager_turn(admitted)(agent, token, prepared)
+        finally:
+            if published and session.lock_owner is token:
+                session.lock_owner = None
     finally:
         if agent._running_token is token:
             agent._running_token = None

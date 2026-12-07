@@ -504,10 +504,26 @@ class Outbox:
                     if task not in settling:
                         task.cancel()
                 budget = outbox_shutdown_budget.get() or OutboxShutdownBudget()
-                grace = budget.remaining_grace(asyncio.get_running_loop().time())
-                with contextlib.suppress(TimeoutError):
+                loop = asyncio.get_running_loop()
+                grace = budget.remaining_grace(loop.time())
+                logger.info(
+                    'telegram stop: waiting up to %.1f s for %d in-flight send(s) to settle',
+                    grace, len(settling))
+                started = loop.time()
+                timed_out = False
+                try:
                     async with asyncio.timeout(grace):
                         await asyncio.wait(settling)
+                except TimeoutError:
+                    timed_out = True
+                elapsed = loop.time() - started
+                settled_count = sum(task.done() for task in settling)
+                still_in_flight = len(settling) - settled_count
+                template = (
+                    'telegram stop wait timed out after %.2f s: %d settled, %d still in flight'
+                    if timed_out else
+                    'telegram stop wait ended after %.2f s: %d settled, %d still in flight')
+                logger.info(template, elapsed, settled_count, still_in_flight)
         finally:
             await cancel_tasks(tasks)
         # Workers can start releases during cancellation. Drain them before a restart can reclaim rows.

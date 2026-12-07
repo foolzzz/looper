@@ -1632,3 +1632,343 @@ def test_the_brief_in_rules_mode_lists_the_intents_still_pending_after_the_newes
         assert "没有需要你处理的事" not in post["text"]
 
     run_with_channel_configs(test, monkeypatch)
+
+
+# Monday 2026-11-23 covers Friday 2026-11-20 00:00 through Monday 00:00 in America/Los_Angeles.
+# Thursday belongs to Friday's brief only.
+_SUNDAY = datetime(2026, 11, 22, 10, 0, tzinfo=ZONE)
+_THURSDAY = datetime(2026, 11, 19, 15, 0, tzinfo=ZONE)
+_FRIDAY_AFTERNOON = datetime(2026, 11, 20, 15, 0, tzinfo=ZONE)
+
+
+async def _task(pool: Any, task_id: str, *, status: str, ended: datetime, title: str | None = None,
+                summary: str | None = None, schedule_id: str | None = None, error: str | None = None,
+                completed_at: datetime | None = None) -> None:
+    await pool.execute(
+        "INSERT INTO tasks (id, project_id, requirement, status, title, result_summary, error, schedule_id, "
+        "attempt_ended_at, completed_at) VALUES ($1, 'p', $2, $3, $4, $5, $6, $7, $8, $9)",
+        task_id, f"Synthetic requirement {task_id}", status, title, summary, error, schedule_id, ended,
+        ended if completed_at is None else completed_at)
+
+
+async def _enable_task_sections(pool: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Synthetic') ON CONFLICT DO NOTHING")
+    monkeypatch.setattr(chat_settings, "_morning_brief_task_sections", True)
+
+
+def test_dashboard_fallback_keeps_task_sections_out_of_conversation_history(monkeypatch):
+    from looper.db import chat, operator_sessions
+
+    async def test(pool):
+        await _zone(pool)
+        await _operator(pool, enabled=False)
+        await chat.save_message(session_id="session-main", message_id="main", role="user", content="Main")
+        await operator_sessions.create("manager", "op-" + "b" * 32, "Other work", "other work", None, limit=20)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("error", "Needs a check")))
+        await _enable_task_sections(pool, monkeypatch)
+        await _task(pool, "task-failed", status="failed", ended=_SUNDAY, title="Task title as data")
+        await _task(pool, "task-ended", status="completed", ended=_SUNDAY, summary="Task summary as data.")
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        (post,) = channel.posts
+        assert post["channel_id"] == "channel-web"
+        assert "Needs a check" in post["text"]
+        assert "Task title as data" not in post["text"]
+        assert "Task summary as data" not in post["text"]
+
+    run_with_channel_configs(test, monkeypatch)
+
+
+def test_failed_tasks_are_anomalies_but_stopped_and_cancelled_tasks_are_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("ok")))
+        await _enable_task_sections(pool, monkeypatch)
+        await _task(pool, "task-failed", status="failed", ended=_SUNDAY, title="失败任务", error="synthetic boom")
+        await _task(pool, "task-stopped", status="stopped", ended=_SUNDAY, title="停止的任务")
+        await _task(pool, "task-cancelled", status="cancelled", ended=_SUNDAY, title="取消的任务")
+        await _task(pool, "task-old-failed", status="failed", ended=_THURSDAY, title="窗口外的失败任务")
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        (post,) = channel.posts
+        text = post["text"]
+        assert "异常\n- 任务失败：失败任务（task-failed）：synthetic boom" in text
+        for absent in ("task-stopped", "task-cancelled", "task-old-failed", "昨天结束的任务"):
+            assert absent not in text
+
+    run_with_channel_configs(test, monkeypatch)
+
+
+def test_ended_tasks_exclude_schedule_created_and_use_the_first_sentence(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("ok")))
+        await _enable_task_sections(pool, monkeypatch)
+        await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement) "
+                           "VALUES ('sched-1', 'p', 'Synthetic schedule', '0 9 * * *', 'UTC', 'r')")
+        await _task(pool, "task-manual", status="completed", ended=_SUNDAY, title="手工任务",
+                    summary="首句结论。第二句不该出现。")
+        await _task(pool, "task-scheduled", status="completed", ended=_SUNDAY, title="定时任务",
+                    summary="排程跑完了。", schedule_id="sched-1")
+        await _task(pool, "task-old-completed", status="completed", ended=_THURSDAY, title="窗口外的完成任务",
+                    summary="太早了。")
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        (post,) = channel.posts
+        text = post["text"]
+        assert "昨天结束的任务\n- 手工任务：首句结论。（task-manual）" in text
+        assert "第二句" not in text
+        for absent in ("task-scheduled", "task-old-completed", "异常\n"):
+            assert absent not in text
+
+    run_with_channel_configs(test, monkeypatch)
+
+
+def test_a_failed_task_section_read_is_one_anomaly_line_not_an_empty_section(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.db import message_stream
+
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("ok")))
+        await _enable_task_sections(pool, monkeypatch)
+
+        async def broken_list_sources(*, db: Any = None) -> list[dict[str, Any]]:
+            raise RuntimeError("synthetic source outage")
+
+        monkeypatch.setattr(message_stream, "list_sources", broken_list_sources)
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        (post,) = channel.posts
+        text = post["text"]
+        assert "异常\n- 晨报的「异常」一节读取失败" in text
+        assert "昨天结束的任务" not in text
+
+    run_with_channel_configs(test, monkeypatch)
+
+
+def test_task_sections_off_neither_reads_nor_renders_and_stays_byte_identical(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("ok")))
+        await _digest(pool, "held", MONDAY.date(), hour=7)
+        channel = _Channel()
+
+        async def must_not_run(**kwargs: Any) -> morning_brief.TaskSections:
+            raise AssertionError("read_task_sections must not run while the switch is off")
+
+        monkeypatch.setattr(morning_brief, "read_task_sections", must_not_run)
+        await _service(channel, MONDAY).run_once()
+        (first,) = channel.posts
+        assert "异常" not in first["text"] and "昨天结束的任务" not in first["text"]
+
+        # With the switch on but every section empty, the rendered brief is the same bytes.
+        await pool.execute("DELETE FROM morning_brief_consumed")
+        await pool.execute("DELETE FROM morning_briefs")
+        calls: list[dict[str, Any]] = []
+
+        async def empty_sections(**kwargs: Any) -> morning_brief.TaskSections:
+            calls.append(kwargs)
+            return morning_brief.TaskSections()
+
+        monkeypatch.setattr(chat_settings, "_morning_brief_task_sections", True)
+        monkeypatch.setattr(morning_brief, "read_task_sections", empty_sections)
+        await _service(channel, MONDAY).run_once()
+        assert len(calls) == 1
+        (second,) = channel.posts[1:]
+        assert second["text"] == first["text"]
+
+    run_with_channel_configs(test, monkeypatch)
+
+
+def test_friday_afternoon_failure_is_in_mondays_brief_and_thursday_is_not(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Friday 15:00 local is in Monday's brief. Thursday 15:00 is in Friday's brief and not Monday's.
+
+    The edges are local midnights, including across the spring-forward Sunday (2026-03-08) and the fall-back
+    Sunday (2026-11-01): a fixed 72-hour subtraction would pull Thursday 23:30 into the spring Monday or drop
+    Friday 00:30 from the fall Monday.
+    """
+
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("ok")))
+        await _enable_task_sections(pool, monkeypatch)
+        await _task(pool, "task-thu", status="failed", ended=_THURSDAY, title="周四下午失败", error="thursday")
+        await _task(pool, "task-fri", status="failed", ended=_FRIDAY_AFTERNOON, title="周五下午失败", error="friday")
+        await _task(pool, "task-fri-midnight", status="failed",
+                    ended=datetime(2026, 11, 20, 0, 0, tzinfo=ZONE), title="周五零点失败")
+        await _task(pool, "task-mon-midnight", status="failed",
+                    ended=datetime(2026, 11, 23, 0, 0, tzinfo=ZONE), title="周一零点失败")
+        await _task(pool, "task-spring-thu", status="failed",
+                    ended=datetime(2026, 3, 5, 23, 30, tzinfo=ZONE), title="春令周四夜失败")
+        await _task(pool, "task-spring-fri", status="failed",
+                    ended=datetime(2026, 3, 6, 0, 30, tzinfo=ZONE), title="春令周五凌晨失败")
+        await _task(pool, "task-fall-thu", status="failed",
+                    ended=datetime(2026, 10, 29, 23, 30, tzinfo=ZONE), title="秋令周四夜失败")
+        await _task(pool, "task-fall-fri", status="failed",
+                    ended=datetime(2026, 10, 30, 0, 30, tzinfo=ZONE), title="秋令周五凌晨失败")
+
+        async def brief(when: datetime) -> str:
+            channel = _Channel()
+            await _service(channel, when).run_once()
+            assert len(channel.posts) == 1, when.isoformat()
+            return channel.posts[0]["text"]
+
+        friday = await brief(FRIDAY)
+        assert "周四下午失败" in friday
+        assert "周五下午失败" not in friday
+        assert "周五零点失败" not in friday
+        monday = await brief(MONDAY)
+        assert "周五下午失败" in monday
+        assert "周五零点失败" in monday
+        assert "周四下午失败" not in monday
+        assert "周一零点失败" not in monday
+
+        spring_friday = await brief(datetime(2026, 3, 6, 9, 15, tzinfo=ZONE))
+        assert "春令周四夜失败" in spring_friday and "春令周五凌晨失败" not in spring_friday
+        spring_monday = await brief(datetime(2026, 3, 9, 9, 15, tzinfo=ZONE))
+        assert "春令周五凌晨失败" in spring_monday and "春令周四夜失败" not in spring_monday
+
+        fall_friday = await brief(datetime(2026, 10, 30, 9, 15, tzinfo=ZONE))
+        assert "秋令周四夜失败" in fall_friday and "秋令周五凌晨失败" not in fall_friday
+        fall_monday = await brief(datetime(2026, 11, 2, 9, 15, tzinfo=ZONE))
+        assert "秋令周五凌晨失败" in fall_monday and "秋令周四夜失败" not in fall_monday
+
+    run_with_channel_configs(test, monkeypatch)
+
+
+def test_unhealthy_sources_are_anomalies_and_healthy_or_off_sources_are_not(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("ok")))
+        await _enable_task_sections(pool, monkeypatch)
+        stale_at = MONDAY - timedelta(hours=2)
+        fresh_at = MONDAY - timedelta(minutes=20)
+        await pool.execute(
+            "INSERT INTO event_sources (id, kind, name, ingest_mode, bridge_dir, last_ok_at) "
+            "VALUES ('src-stale', 'lark_user', '停滞来源', 'bridge', 'bridge-dir', $1)", stale_at)
+        await pool.execute(
+            "INSERT INTO source_runs (source_id, mode, trigger, status, finished_at) "
+            "VALUES ('src-stale', 'bridge', 'manual', 'ok', $1)", stale_at)
+        await pool.execute(
+            "INSERT INTO event_sources (id, kind, name, ingest_mode) "
+            "VALUES ('src-degraded', 'lark_user', '降级来源', 'collect')")
+        await pool.execute(
+            "INSERT INTO source_runs (source_id, mode, trigger, status, finished_at) "
+            "VALUES ('src-degraded', 'collect', 'manual', 'partial', $1)", fresh_at)
+        await pool.execute(
+            "INSERT INTO event_sources (id, kind, name, ingest_mode, bridge_dir, last_ok_at) "
+            "VALUES ('src-healthy', 'lark_user', '健康来源', 'bridge', 'bridge-dir', $1)", fresh_at)
+        await pool.execute(
+            "INSERT INTO source_runs (source_id, mode, trigger, status, finished_at) "
+            "VALUES ('src-healthy', 'bridge', 'manual', 'ok', $1)", fresh_at)
+        await pool.execute(
+            "INSERT INTO event_sources (id, kind, name, ingest_mode) VALUES ('src-off', 'lark_user', '关闭来源', 'off')")
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        text = channel.posts[0]["text"]
+        assert "- 消息来源 停滞来源：停滞" in text
+        assert "- 消息来源 降级来源：降级" in text
+        assert "健康来源" not in text
+        assert "关闭来源" not in text
+
+    run_with_channel_configs(test, monkeypatch)
+
+
+def test_completion_fallback_count_includes_only_failing_reasons_inside_the_window(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("ok")))
+        await _enable_task_sections(pool, monkeypatch)
+        await _task(pool, "task-anchor", status="stopped", ended=_SUNDAY, title="锚点任务")
+
+        async def event(key: str, reason: str, when: datetime, *, state: str = "fallback") -> None:
+            await pool.execute(
+                "INSERT INTO manager_events (manager_id, kind, task_id, origin, target_kind, channel_id, chat, "
+                "dedupe_key, payload, fallback, state, reason, created_at) VALUES ("
+                "'manager', 'task_end', 'task-anchor', 'chat', 'dm', 'channel-lark', $1, $2, '{}', '[]', $3, $4, $5)",
+                OP, key, state, reason, when)
+
+        await event("fb-failed", "turn_failed", _SUNDAY)
+        await event("fb-empty", "empty_reply", _SUNDAY + timedelta(hours=1))
+        await event("fb-old", "turn_timeout", _THURSDAY)
+        await event("fb-stopped", "turn_stopped", _SUNDAY)
+        await event("fb-skipped", "turn_failed", _SUNDAY, state="skipped")
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        text = channel.posts[0]["text"]
+        assert "- 收尾回合连续兜底 2 次" in text
+        assert "收尾回合连续兜底 3" not in text
+        assert "收尾回合连续兜底 4" not in text
+        assert "收尾回合连续兜底 5" not in text
+
+    run_with_channel_configs(test, monkeypatch)
+
+
+def test_task_title_and_failure_reason_longer_than_120_characters_are_truncated(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("ok")))
+        await _enable_task_sections(pool, monkeypatch)
+        await _task(pool, "task-long", status="failed", ended=_SUNDAY, title="标" * 130, error="错" * 130)
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        text = channel.posts[0]["text"]
+        assert ("标" * 119 + "…") in text
+        assert ("标" * 120) not in text
+        assert ("错" * 119 + "…") in text
+        assert ("错" * 120) not in text
+
+    run_with_channel_configs(test, monkeypatch)
+
+
+def test_a_collect_source_removed_between_list_and_detail_is_skipped(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """collector_source returns None when the source is deleted after list_sources. Skip it and keep reading."""
+    from looper.db import message_stream
+
+    async def test(pool: Any) -> None:
+        await _zone(pool)
+        await _operator(pool)
+        monkeypatch.setattr(attention, "collect", _collect(_summary("ok")))
+        await _enable_task_sections(pool, monkeypatch)
+        await _task(pool, "task-failed", status="failed", ended=_SUNDAY, title="仍要报告的失败", error="boom")
+        await pool.execute(
+            "INSERT INTO event_sources (id, kind, name, ingest_mode, created_at) "
+            "VALUES ('src-gone', 'lark_user', '已删除来源', 'collect', $1)",
+            datetime(2026, 11, 1, tzinfo=timezone.utc))
+        await pool.execute(
+            "INSERT INTO event_sources (id, kind, name, ingest_mode, bridge_dir, last_ok_at, created_at) "
+            "VALUES ('src-stale', 'lark_user', '仍在的停滞来源', 'bridge', 'bridge-dir', $1, $2)",
+            MONDAY - timedelta(hours=5), datetime(2026, 11, 2, tzinfo=timezone.utc))
+        original = message_stream.list_sources
+
+        async def list_and_drop(*, db: Any = None) -> list[dict[str, Any]]:
+            rows = await original(db=db)
+            await db.execute("DELETE FROM event_sources WHERE id = 'src-gone'")
+            return rows
+
+        monkeypatch.setattr(message_stream, "list_sources", list_and_drop)
+        channel = _Channel()
+        await _service(channel, MONDAY).run_once()
+        text = channel.posts[0]["text"]
+        assert "仍要报告的失败" in text
+        assert "仍在的停滞来源：停滞" in text
+        assert "已删除来源" not in text
+        assert "读取失败" not in text
+
+    run_with_channel_configs(test, monkeypatch)

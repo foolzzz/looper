@@ -48,40 +48,42 @@ def test_the_switch_is_on_at_09_15_by_default_stored_loaded_and_reset(settings):
 
     async def check():
         await chat_settings.load()
-        assert chat_settings.morning_brief_view() == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "default"}
-        assert await chat_settings.update_morning_brief({"enabled": False}) == {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "stored"}
+        assert chat_settings.morning_brief_view() == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "default"}
+        assert await chat_settings.update_morning_brief({"enabled": False}) == {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "stored"}
         assert stored["morning_brief.enabled"] == "false"
         # An explicit off is the old default-off path, byte for byte, and survives a restart.
         await chat_settings.load()
         assert chat_settings.morning_brief_enabled() is False
-        assert await chat_settings.update_morning_brief({"enabled": True}) == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "stored"}
+        assert await chat_settings.update_morning_brief({"enabled": True}) == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "stored"}
+        assert stored["morning_brief.enabled"] == "true"
         chat_settings.set_morning_brief_enabled(False)  # a restart
         chat_settings.set_morning_brief_time("09:15")
         await chat_settings.load()
         assert chat_settings.morning_brief_enabled() is True
-        assert await chat_settings.update_morning_brief({"time": "15:00", "cutoff": "16:00"}) == {"enabled": True, "time": "15:00", "cutoff": "16:00", "cutoff_source": "stored", "source": "stored"}
+        assert await chat_settings.update_morning_brief({"time": "15:00", "cutoff": "16:00"}) == {"enabled": True, "time": "15:00", "cutoff": "16:00", "cutoff_source": "stored", "task_sections": False, "source": "stored"}
         assert stored["morning_brief.time"] == "15:00"
         await chat_settings.update_morning_brief({"enabled": None, "time": None, "cutoff": None})
         assert "morning_brief.enabled" not in stored and "morning_brief.time" not in stored
-        assert chat_settings.morning_brief_view() == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "default"}
+        assert chat_settings.morning_brief_view() == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "default"}
         stored["morning_brief.enabled"] = "garbage"
         stored["morning_brief.time"] = "noon"
         stored["morning_brief.cutoff"] = "noon"
         await chat_settings.load()
-        assert chat_settings.morning_brief_view() == {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "stored"}
+        assert chat_settings.morning_brief_view() == {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "stored"}
         assert len(writes) == 4
 
     asyncio.run(check())
 
 
 @pytest.mark.parametrize("body", [{"enabled": "true"}, {"enabled": 1}, {"time": "9:15"}, {"time": "24:00"},
-                                  {"time": 915}, {"time": "09:60"}, {}])
+                                  {"time": 915}, {"time": "09:60"}, {"task_sections": "true"},
+                                  {"task_sections": 1}, {}])
 def test_a_bad_value_writes_nothing(settings, body):
     async def check():
         with pytest.raises(ValueError):
             await chat_settings.update_morning_brief(body)
         assert settings == ({}, [])
-        assert chat_settings.morning_brief_view() == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "default"}
+        assert chat_settings.morning_brief_view() == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "default"}
     asyncio.run(check())
 
 
@@ -89,7 +91,7 @@ def test_the_chat_settings_clients_see_are_unchanged(settings):
     async def check():
         await chat_settings.load()
         assert await chat_settings.settings_view() == {
-            "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
+            "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
         with pytest.raises(ValueError, match="unknown setting"):
             chat_settings.checked({"morning_brief": True})
         with pytest.raises(ValueError, match="unknown setting"):
@@ -129,21 +131,25 @@ def test_the_operator_reads_and_changes_it_through_v1(tmp_path, monkeypatch, set
         await chat_settings.load()
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            steps = (("get", {}, {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "default"}),
-                     ("update", {"enabled": False}, {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "stored"}),
-                     ("update", {"enabled": True}, {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "stored"}),
-                     ("update", {"time": "15:00", "cutoff": "16:00"}, {"enabled": True, "time": "15:00", "cutoff": "16:00", "cutoff_source": "stored", "source": "stored"}),
-                     ("update", {"cutoff": None}, {"enabled": True, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived", "source": "stored"}),
-                     ("get", {}, {"enabled": True, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived", "source": "stored"}),
-                     ("update", {"time": "23:59"}, {"enabled": True, "time": "23:59", "cutoff": {"kind": "end_of_day"}, "cutoff_source": "derived", "source": "stored"}),
-                     ("get", {}, {"enabled": True, "time": "23:59", "cutoff": {"kind": "end_of_day"}, "cutoff_source": "derived", "source": "stored"}),
-                     ("update", {"enabled": None, "time": None, "cutoff": None}, {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "source": "default"}))
+            steps = (("get", {}, {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "default"}),
+                     ("update", {"enabled": False}, {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "stored"}),
+                     ("update", {"enabled": True}, {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "stored"}),
+                     ("update", {"time": "15:00", "cutoff": "16:00"}, {"enabled": True, "time": "15:00", "cutoff": "16:00", "cutoff_source": "stored", "task_sections": False, "source": "stored"}),
+                     ("update", {"cutoff": None}, {"enabled": True, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived", "task_sections": False, "source": "stored"}),
+                     ("get", {}, {"enabled": True, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived", "task_sections": False, "source": "stored"}),
+                     ("update", {"time": "23:59"}, {"enabled": True, "time": "23:59", "cutoff": {"kind": "end_of_day"}, "cutoff_source": "derived", "task_sections": False, "source": "stored"}),
+                     ("get", {}, {"enabled": True, "time": "23:59", "cutoff": {"kind": "end_of_day"}, "cutoff_source": "derived", "task_sections": False, "source": "stored"}),
+                     ("update", {"task_sections": True}, {"enabled": True, "time": "23:59", "cutoff": {"kind": "end_of_day"}, "cutoff_source": "derived", "task_sections": True, "source": "stored"}),
+                     ("get", {}, {"enabled": True, "time": "23:59", "cutoff": {"kind": "end_of_day"}, "cutoff_source": "derived", "task_sections": True, "source": "stored"}),
+                     ("update", {"task_sections": None}, {"enabled": True, "time": "23:59", "cutoff": {"kind": "end_of_day"}, "cutoff_source": "derived", "task_sections": False, "source": "stored"}),
+                     ("update", {"enabled": None, "time": None, "cutoff": None}, {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived", "task_sections": False, "source": "default"}))
             for action, body, expected in steps:
                 status, _, answer = await _send(server, f"POST /api/v1/morning_brief/{action}",
                                                 _bearer(TOKEN), json.dumps(body))
                 assert status == 200 and answer["result"] == expected, answer
                 api_v1.validate_arguments(api_v1.find("POST", f"/api/v1/morning_brief/{action}").result, answer["result"])
-            for body in ({}, {"time": "9:15"}, {"enabled": "yes"}, {"cutoff": "09:15"}, {"cutoff": "24:00"}):
+            for body in ({}, {"time": "9:15"}, {"enabled": "yes"}, {"cutoff": "09:15"}, {"cutoff": "24:00"},
+                         {"task_sections": "yes"}):
                 status, _, answer = await _send(server, "POST /api/v1/morning_brief/update", _bearer(TOKEN),
                                                 json.dumps(body))
                 assert status == 400, answer
@@ -208,7 +214,7 @@ def test_missing_cutoff_is_derived_on_load_and_update(settings, when, cutoff):
         settings[0]["morning_brief.time"] = when
         await chat_settings.load()
         assert chat_settings.morning_brief_view() == {
-            "enabled": True, "time": when, "cutoff": cutoff, "cutoff_source": "derived", "source": "default"}
+            "enabled": True, "time": when, "cutoff": cutoff, "cutoff_source": "derived", "task_sections": False, "source": "default"}
         assert "morning_brief.cutoff" not in settings[0]
         await chat_settings.update_morning_brief({"time": "09:15"})
         assert chat_settings.morning_brief_view()["cutoff"] == "12:00"
@@ -224,7 +230,7 @@ def test_legacy_cutoff_not_later_than_send_is_ignored_with_one_warning(settings,
         await chat_settings.load()
         for _ in range(7):
             assert chat_settings.morning_brief_view() == {
-                "enabled": True, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived", "source": "default"}
+                "enabled": True, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived", "task_sections": False, "source": "default"}
         warnings = [record for record in caplog.records if record.name == "looper.agents.chat_settings"]
         assert len(warnings) == 1 and "cutoff" in warnings[0].message
         assert settings[1] == []
@@ -243,4 +249,29 @@ def test_invalid_cutoff_is_refused_before_confirmation(settings):
                 None, operation, {"time": "15:00", "cutoff": "14:00"}, api_v1.OPERATOR, {})
         assert error.value.code == ErrorCode.INVALID
         assert settings == ({}, [])
+    asyncio.run(check())
+
+
+def test_task_sections_is_off_by_default_stored_loaded_and_reset(settings):
+    stored, writes = settings
+
+    async def check():
+        await chat_settings.load()
+        assert chat_settings.morning_brief_task_sections() is False
+        assert (await chat_settings.update_morning_brief({"task_sections": True}))["task_sections"] is True
+        assert chat_settings.morning_brief_task_sections() is True
+        assert stored["morning_brief.task_sections"] == "true"
+        chat_settings.set_morning_brief_task_sections(False)  # a restart
+        await chat_settings.load()
+        assert chat_settings.morning_brief_task_sections() is True
+        # The other fields keep their values when only task_sections is written.
+        await chat_settings.update_morning_brief({"enabled": True, "time": "10:00"})
+        await chat_settings.update_morning_brief({"task_sections": False})
+        view = await chat_settings.update_morning_brief({"task_sections": None})
+        assert view["task_sections"] is False and view["enabled"] is True and view["time"] == "10:00"
+        assert "morning_brief.task_sections" not in stored
+        stored["morning_brief.task_sections"] = "garbage"
+        await chat_settings.load()
+        assert chat_settings.morning_brief_task_sections() is False
+        assert len(writes) >= 1
     asyncio.run(check())

@@ -91,10 +91,18 @@ def capture(monkeypatch, agent_db, root, *, mode="off"):
     legacy = turn_capture(monkeypatch)
     legacy_starts = copy.deepcopy(llm_records.start_record.await_args_list)
     legacy_finishes = copy.deepcopy(llm_records.finish_record.await_args_list)
-    stored = {"reminders.enabled": "false"}
-    if mode == "record":
-        stored[failures.SETTING_KEY] = "record"
-    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value=stored))
+    # "off" is an explicit row. "default" is no row, which is the built-in record.
+    # reminders.enabled stays explicitly off so the frozen pre-proactive Manager tool list stays byte-identical.
+    # Other keys stay absent, matching a database that stores only these settings.
+    async def get_settings(keys, *, pool=None):
+        stored = {}
+        if "reminders.enabled" in keys:
+            stored["reminders.enabled"] = "false"
+        if mode != "default" and failures.SETTING_KEY in keys:
+            stored[failures.SETTING_KEY] = mode
+        return stored
+
+    monkeypatch.setattr(system_settings, "get_settings", get_settings)
 
     async def run():
         agent = planner.PlannerAgent(task_id="synthetic-task", runtime_root=root / "runtime")
@@ -301,7 +309,7 @@ def capture(monkeypatch, agent_db, root, *, mode="off"):
     return _normalize(output, root)
 
 
-def test_off_matches_each_frozen_item(monkeypatch, agent_db, tmp_path):
+def test_explicit_off_matches_each_frozen_item(monkeypatch, agent_db, tmp_path):
     from looper.agents import failure_handling
     from looper.db import step_failures
 
@@ -350,6 +358,14 @@ def test_record_keeps_existing_control_flow(monkeypatch, agent_db, tmp_path):
         for field in item:
             assert json.loads(json.dumps(item[field], default=str)) == json.loads(json.dumps(off[name][field], default=str)), (name, field)
     assert set(classes) == {"transient", "quota"}
+
+
+def test_unset_matches_explicit_record(monkeypatch, agent_db, tmp_path):
+    with monkeypatch.context() as patch:
+        recorded = capture(patch, agent_db, tmp_path, mode="record")
+    with monkeypatch.context() as patch:
+        unset = capture(patch, agent_db, tmp_path, mode="default")
+    assert unset == recorded
 
 
 @pytest.mark.provenance

@@ -323,7 +323,7 @@ def test_main_passes_the_reconnect_window_to_the_client(monkeypatch, value, expe
 def test_only_kept_grants_list_retry_safety(tmp_path, kept, room) -> None:
     ops = room_ops.RoomOps(Mock(), url="http://localhost:1234")
     token = ops.issue("task-1", Seat("worker@s1", "worker", MemberKind.WORK, run="worker-1"),
-                      room=room, vault=VaultConfig(tmp_path, ("notes",), None), kept=kept is True)
+                      room=room, vault=VaultConfig(tmp_path, ("notes",), None, generated=("notes",)), kept=kept is True)
     if kept == "imported":
         record = ops.export_run("worker-1")
         ops = room_ops.RoomOps(Mock(), url="http://localhost:1234")
