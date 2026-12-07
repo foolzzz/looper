@@ -308,6 +308,9 @@ export interface Project extends ProjectExecution {
   skill_proposals?: "on";
   /** Omitted while off. Ended tasks propose memories instead of writing vault notes. */
   memory_closeout?: "on";
+  /** Present only while the project is exempt from process confinement. */
+  sandbox_exemption?: "exempt";
+  sandbox_exemption_reason?: string;
 }
 
 export interface ChatSendResponse {
@@ -663,8 +666,10 @@ export interface MissingOperatorBot {
 export interface ChatSettings {
   /** Whether a reply can be stopped (Esc, the Stop button, /stop). Experimental; off by default. */
   stop_enabled: boolean;
-  /** Whether the Manager tells direct chats and the dashboard chat of a task's end (off by default). */
+  /** Whether the Manager tells direct chats and the dashboard chat of a task's end (the effective value). */
   completion_turns: CompletionTurns;
+  /** True when no value is stored: the built-in default applies (``dm_only``, scheduled runs excluded). */
+  completion_turns_is_default: boolean;
   /** Whether the ledger records what waits, what was decided and who does what. Off by default. */
   ledger_enabled: boolean;
   /** Present when an update turns the ledger on: bots with no operator id. */
@@ -895,21 +900,35 @@ export interface ManagerSessionView {
   choices: ManagerProfileChoice[];
 }
 
-export async function fetchManagerSession(managerId = "manager", signal?: AbortSignal): Promise<ManagerSessionView> {
-  const result = await callV1<ManagerSessionView>("/api/v1/manager_session/get",
-    managerId === "manager" ? {} : { manager: managerId }, { signal });
+export async function fetchManagerSession(
+  managerId = "manager",
+  signal?: AbortSignal,
+  /** An operator session's thread id; absent reads the main session, as before. */
+  sessionId?: string,
+): Promise<ManagerSessionView> {
+  const body: Record<string, unknown> = {
+    ...(managerId === "manager" ? {} : { manager: managerId }),
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
+  const result = await callV1<ManagerSessionView>("/api/v1/manager_session/get", body, { signal });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
 
-/** Choose the Manager session's Agent Profile; null follows Settings. */
+/** Choose the Manager session's Agent Profile; null follows Settings. With `sessionId`, the choice is stored on that
+ * operator session instead of the main session. */
 export async function setManagerSessionProfile(
   profileId: string | null,
   managerId = "manager",
+  sessionId?: string,
 ): Promise<ManagerSessionView & { effect: ManagerSessionEffect; text: string }> {
+  const body: Record<string, unknown> = {
+    profile_id: profileId,
+    ...(managerId === "manager" ? {} : { manager: managerId }),
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
   const result = await callV1<ManagerSessionView & { effect: ManagerSessionEffect; text: string }>(
-    "/api/v1/manager_session/select_profile",
-    managerId === "manager" ? { profile_id: profileId } : { profile_id: profileId, manager: managerId });
+    "/api/v1/manager_session/select_profile", body);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
@@ -1359,6 +1378,23 @@ export async function updateAcceptanceChecks(projectId: string, mode: Acceptance
     { project_id: projectId, acceptance_checks: mode });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   notifyProjectsChanged();
+  return result;
+}
+
+export type SandboxExemptionValue = "exempt" | null;
+export interface SandboxExemptionSettings {
+  project_id: string;
+  exemption: SandboxExemptionValue;
+  reason: string | null;
+}
+
+/** Operator-only. A 202 is returned for the caller to confirm; a completed save refreshes project badges. */
+export async function updateSandboxExemption(
+  projectId: string, exemption: SandboxExemptionValue, reason: string | null,
+): Promise<SandboxExemptionSettings | V1PendingConfirmation> {
+  const result = await callV1<SandboxExemptionSettings>("/api/v1/project_sandbox/update",
+    { project_id: projectId, exemption, reason });
+  if (!("status" in result)) notifyProjectsChanged();
   return result;
 }
 
@@ -2688,7 +2724,7 @@ export interface TaskDetail extends TaskInfo {
   } | null;
   error: string | null;
   /** "task_budget": the task failed at its project's task spend cap and can continue with a higher one. */
-  fail_kind: "task_budget" | "quota_exhausted" | "environment" | null;
+  fail_kind: "task_budget" | "quota_exhausted" | "environment" | "planner_request_cap" | null;
   /** Present only with active failure handling or retained failure history. */
   holds?: import("./api-task-failures").FailureHold[];
   /** Present while a model API connection failure pauses this task or waits for an operator. */
@@ -4236,7 +4272,7 @@ export interface ApiFormat {
 
 export type ApiProtocol = "anthropic-messages" | "openai-chat" | "openai-responses";
 export type VendorKind = "glm-bigmodel" | "glm-zai" | "deepseek" | "kimi-moonshot-cn" | "kimi-moonshot"
-  | "cpa" | "opencode" | "sub2api" | "claude-subscription" | "codex-login" | "coco-login" | "grok-login" | "cursor-login" | "custom";
+  | "cpa" | "opencode" | "sub2api" | "claude-subscription" | "codex-login" | "coco-login" | "grok-login" | "cursor-login" | "agy-login" | "custom";
 
 export interface ProviderEndpoint {
   provider_id?: string;
@@ -4574,8 +4610,8 @@ export async function createAgentProfile(fields: ProfileFields): Promise<{ profi
 export async function updateAgentProfile(
   profileId: string,
   fields: ProfileFields,
-): Promise<{ profile: AgentProfile; warnings: string[] }> {
-  const result = await callV1<{ profile: AgentProfile; warnings: string[] }>("/api/v1/profiles/update",
+): Promise<{ profile: AgentProfile; warnings: string[]; task_manager_warnings?: SettingWarning[] }> {
+  const result = await callV1<{ profile: AgentProfile; warnings: string[]; task_manager_warnings?: SettingWarning[] }>("/api/v1/profiles/update",
     { profile_id: profileId, fields });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   window.dispatchEvent(new Event(REGISTRY_CHANGED_EVENT));

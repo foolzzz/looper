@@ -1,6 +1,7 @@
 """Task Manager profiles belong to the task, independently of Manager sessions."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from dataclasses import replace
 from unittest.mock import AsyncMock
@@ -219,6 +220,12 @@ def test_profile_switch_refuses_non_claude_runtime(monkeypatch):
 
     monkeypatch.setattr(task_manager, "current_pool", lambda: None)
     monkeypatch.setattr(settings, "_save_event", AsyncMock())
+    # No database here: the registry lock the choice is decided under is pinned by the selection race tests.
+    @asynccontextmanager
+    async def no_lock():
+        yield
+
+    monkeypatch.setattr(settings, "selection_lock", no_lock)
     monkeypatch.setattr(settings, "check_selection", AsyncMock(return_value=SimpleNamespace(
         name="Other profile", runtime=SimpleNamespace(type="codex"))))
     write = AsyncMock()

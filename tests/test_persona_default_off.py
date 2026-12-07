@@ -20,7 +20,7 @@ from looper.agents.ops.settings import TOOLS
 from tests.db_support import DSN, run_db
 
 # looper_settings Tool.listing() on main before this change, sort_keys, ensure_ascii=False, separators=(",", ":").
-SETTINGS_LISTING_SHA256 = "f32c5f0a9c71560b91bf0fe897fe05b1fd96769b06d8a03d5f5f3055f7c1439b"
+SETTINGS_LISTING_SHA256 = "499518640a26c469f1d1c14506199611eb49c842115493bdc83666ab8c442c9c"
 
 
 def _listing_blob() -> str:

@@ -47,7 +47,7 @@ def _box(tmp_path: Path, **changes) -> sandbox.ShellSandbox:
 
 
 def _launch(**fields) -> Launch:
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.MANAGER, **fields)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.MANAGER, **fields, use_id="manager")
 
 
 # --- default off ---
@@ -848,10 +848,11 @@ EXPECTED_AUTO_LOAD = {
     "dsh": (("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".dsh",)),
     "coco": (("AGENTS.md", "CLAUDE.md"), (".coco", ".trae")),
     "acp": (("AGENTS.md", "CLAUDE.md"), ()),
+    "agy": (("AGENTS.md",), (".agents",)),
 }
 
 
-def test_the_table_has_one_row_per_runtime_that_can_run_a_manager():
+def test_the_table_has_one_row_per_runtime_that_loads_workspace_configuration():
     from looper.agents.runtimes import ADAPTERS
 
     # ``api`` calls a model API and has no project directory to load from.

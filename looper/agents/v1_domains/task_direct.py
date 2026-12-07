@@ -4,17 +4,22 @@ from .. import projects, task_conversations_settings, task_manager_settings
 from ..action_levels import ActionLevel
 from ..api_v1 import STATUS, Operation, _BOOL, _NULL_STR, _STR, _array, _object
 from ..ops import ErrorCode, OpError
+from ..task_manager_runtime import NO_SANDBOX_NOTICE_REASON
 from ...db import tasks
 
 _SUMMARY = "Complete a task that is in direct mode (not running in the background)."
 _PROFILE_SUMMARY = "Select or clear this task Manager's Claude Code profile."
+# The typed notice for a task Manager profile whose runtime has no shell sandbox (``task_manager_runtime.notice``).
+SETTING_WARNING = _object({"reason": {"const": NO_SANDBOX_NOTICE_REASON}, "message": _STR, "fixes": _array(_STR)},
+                          closed=True)
 PROFILE_VIEW = _object({
     "task_id": _STR, "override_profile_id": _NULL_STR,
     "effective": _object({"profile_id": _STR, "model": _STR, "runtime": _STR,
                           "provider": _STR, "effort": _NULL_STR}, closed=True),
     "source": {"type": "string", "enum": ["task", "role", "default"]},
-    "choices": _array(_object({"profile_id": _STR, "label": _STR, "model": _STR, "runtime": _STR}, closed=True))},
-    closed=True)
+    "choices": _array(_object({"profile_id": _STR, "label": _STR, "model": _STR, "runtime": _STR}, closed=True)),
+    "warnings": _array(SETTING_WARNING)},
+    ["task_id", "override_profile_id", "effective", "source", "choices"], closed=True)
 RESULTS = {}
 OPERATIONS = (
     Operation(

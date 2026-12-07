@@ -68,8 +68,10 @@ def test_each_kind_has_its_capability(name: str) -> None:
     ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1")
     ops.bind_route(key)
     assert ops.route_of(key.text) == key
-    # A scenario Manager's boundary is unchanged: its own sessions are never narrowed by the default Manager's rule.
-    assert session_visibility.for_session(key, manager_id="scenario") is None
+    # A scenario Manager's boundary is unchanged: its own sessions are never narrowed by the default Manager's rule,
+    # except an API client's session, which has the client allowlist with every Manager.
+    scenario = session_visibility.for_session(key, manager_id="scenario")
+    assert scenario is (session_visibility.CLIENT_ALLOWLIST if key.kind is SessionKind.CLIENT else None)
 
 
 @pytest.mark.parametrize("name", ROWS)
@@ -161,24 +163,25 @@ def test_a_new_thread_id_makes_a_valid_operator_key() -> None:
     assert operator_key(thread).text == f"operator:web:{thread}"
 
 
-def test_an_operator_key_is_never_a_client_or_routed_session() -> None:
-    assert not session_routing.always_routed(OPERATOR_KEY)
+def test_an_operator_key_runs_apart_from_main_but_is_never_made_from_a_message() -> None:
+    assert session_routing.always_routed(OPERATOR_KEY)
     assert CLIENT_CHANNEL != OPERATOR_CHANNEL
-    # Nothing in the routing of a message produces one yet.
+    # ``session_key_for`` never produces one: the router reads the registry for it.
     origin = {"channel": "web", "channel_id": None, "chat": THREAD}
     assert session_routing.session_key_for(origin, client_id=None, operator_id=None) == MAIN_KEY
 
 
 def _before_the_typed_key(key: str, manager_id: str) -> object:
     """The decision of ``session_visibility.for_session`` / ``denied_tools`` before the typed key, rebuilt from the
-    text rules it used then (main by text, operator group by regex, client by prefix)."""
+    text rules it used then (main by text, operator group by regex, client by prefix); since, an API client's session
+    has the client allowlist with a scenario Manager too."""
     import re
 
     group = key.startswith("group:") and re.search(r"~[0-9a-f]{16}$", key) is not None
-    if manager_id != DEFAULT_MANAGER_ID or key == "main" or group:
-        policy = None
-    elif key.startswith("client:"):
+    if key.startswith("client:"):
         policy = session_visibility.CLIENT_ALLOWLIST
+    elif manager_id != DEFAULT_MANAGER_ID or key == "main" or group:
+        policy = None
     else:
         policy = session_visibility.NON_MAIN_ALLOWLIST
     denied = session_visibility.OPERATOR_GROUP_DENIED_TOOLS if manager_id == DEFAULT_MANAGER_ID and group else frozenset()

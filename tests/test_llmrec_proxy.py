@@ -292,7 +292,7 @@ def test_recording_preserves_launch_tls_trust(tmp_path, monkeypatch, private_ca,
                 profile = builtin_resolved_profile()
                 target = upstream.base_url if network == 'direct' else upstream.base_url.replace(
                     '127.0.0.1', 'model.example.invalid')
-                monkeypatch.setattr(type(Launch().runtime), 'llmrec_upstream', lambda self, launch: target)
+                monkeypatch.setattr(type(Launch(use_id="task_manager").runtime), 'llmrec_upstream', lambda self, launch: target)
                 network_env = {} if network == 'direct' else {
                     'HTTPS_PROXY': f'{network.split("-")[0]}://127.0.0.1:{server.sockets[0].getsockname()[1]}'}
                 launch_env = tuple({**network_env, variable: str(directory if variable == 'SSL_CERT_DIR' else cert)}.items())
@@ -301,9 +301,9 @@ def test_recording_preserves_launch_tls_trust(tmp_path, monkeypatch, private_ca,
                     resolved = profile.resolved_model
                     trusted_profile = replace(profile, resolved_model=replace(
                         resolved, provider=replace(resolved.provider, env=launch_env)))
-                launch = Launch(AgentSettings(profile=trusted_profile, env=launch_env if source == 'role' else ()))
+                launch = Launch(AgentSettings(profile=trusted_profile, env=launch_env if source == 'role' else ()), use_id="task_manager")
                 trusted = await control.attach(launch, agent_id='worker-test', task_id=None)
-                untrusted = await control.attach(Launch(AgentSettings(profile=profile, env=tuple(network_env.items()))),
+                untrusted = await control.attach(Launch(AgentSettings(profile=profile, env=tuple(network_env.items())), use_id="task_manager"),
                                                  agent_id='reviewer-test', task_id=None)
                 # The independent proxy's environment must not override either route's trust.
                 monkeypatch.setenv('NODE_EXTRA_CA_CERTS', str(cert))
@@ -368,7 +368,7 @@ def test_recording_uses_launch_proxy_not_server_proxy(tmp_path, monkeypatch, sou
             if source == 'provider':
                 resolved = profile.resolved_model
                 profile = replace(profile, resolved_model=replace(resolved, provider=replace(resolved.provider, env=proxy_env)))
-            launch = Launch(AgentSettings(profile=profile, env=proxy_env if source == 'role' else ()))
+            launch = Launch(AgentSettings(profile=profile, env=proxy_env if source == 'role' else ()), use_id="task_manager")
             monkeypatch.setattr(type(launch.runtime), 'llmrec_upstream', lambda self, launch: f'{scheme}://model.example.invalid:1')
             control = ProxyControl(tmp_path, '', enabled=True, include_oauth=True)
             async def healthy(**kwargs):
@@ -661,4 +661,42 @@ def test_unknown_response_encoding_is_marked(tmp_path):
                 assert (await captured(sink)).record_gap == 'body_encoding_unparsed'
             finally:
                 await proxy.close(grace_s=0)
+    asyncio.run(check())
+
+
+def test_tool_call_without_arguments_is_recorded_and_forwarded_unchanged(tmp_path):
+    async def check():
+        sink = Sink()
+        stream = [{'type': 'message_start', 'message': {'id': 'msg', 'content': [], 'usage': {'input_tokens': 7}}},
+                  {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 't', 'name': 'read', 'input': {}}},
+                  {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': ''}},
+                  {'type': 'content_block_stop', 'index': 0},
+                  *events()[1:]]
+        compressed = gzip.compress(b''.join(('data: ' + json.dumps(e) + '\n\n').encode() for e in stream))
+        async def upstream(reader, writer):
+            try:
+                head = await reader.readuntil(b'\r\n\r\n')
+                headers = dict(line.split(b':', 1) for line in head.split(b'\r\n')[1:] if b':' in line)
+                await reader.readexactly(int(headers[b'Content-Length']))
+                writer.write(f'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: {len(compressed)}\r\n\r\n'.encode() + compressed)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        server = await asyncio.start_server(upstream, '127.0.0.1', 0)
+        value = route(tmp_path, f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}')
+        proxy = Proxy(tmp_path, sink=sink)
+        await proxy.start()
+        try:
+            async with httpx.AsyncClient() as client:
+                async with client.stream('POST', f'http://127.0.0.1:{proxy.port}/r/{value.id}/v1/messages',
+                                         headers={'accept-encoding': 'gzip'}, json={'model': 'haiku'}) as response:
+                    assert b''.join([chunk async for chunk in response.aiter_raw()]) == compressed
+            capture = await captured(sink)
+            assert capture.record_gap is None
+            assert capture.response_body['content'] == [{'type': 'tool_use', 'id': 't', 'name': 'read', 'input': {}}]
+            assert proxy.stats['recorded'] == 1 and proxy.stats['gaps'] == 0
+        finally:
+            await proxy.close(grace_s=0)
+            server.close()
     asyncio.run(check())

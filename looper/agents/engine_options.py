@@ -43,6 +43,7 @@ STRIPPED_ROLES = frozenset({"explorer"})
 RESERVED_IDS = frozenset({
     "agent-default-model", "llm-deepseek", "sandbox-policy", "approval", "compaction-basic",
     "system-prompt", "looper-dsh-guard", "looper-dsh-bash", "looper-dsh-gateway", "looper-dsh-platform",
+    "looper-dsh-timeouts", "looper-dsh-steer",
     "looper-registered-plugin",
 })
 MASK = "***"

@@ -1,6 +1,9 @@
 // Looper-shipped guard: the model-visible tool set is an allowlist, never a denylist chasing the installed
 // composition (the runner does the same with tools.restrict in runners/dsh/src/session.ts). Config:
-// { allow: string[], roots: string[], cwd: string, maxRequests?: number }.
+// { allow: string[], roots: string[], cwd: string, maxRequests?: number, readOnly?: boolean }.
+// readOnly: the session may only read. The allowlist must then be a subset of READ_TOOLS: a list that names the
+// shell, a file writer or any other tool is a config the guard will not use (deny-all, as for any unusable config),
+// and a call outside the list is refused with the read-only denial the runner path uses.
 // maxRequests: model requests are counted here, in the process, before a request leaves it: request number
 // maxRequests + 1 is refused (and says so on stderr), so the endpoint never receives it. Every model call counts,
 // the conversation's and the session's own helper calls alike, so the limit can only be tighter than the host's count.
@@ -13,14 +16,18 @@ import { canonicalRoots, pathGuard } from '../common/paths.js'
 export const name = 'looper-dsh-guard'
 export const inject = ['tools', 'agents']
 
+const READ_TOOLS = new Set(['read', 'glob', 'grep'])
+const READ_ONLY_DENIAL = 'LOOPER_READ_ONLY: tool is not allowed in a read-only run'
+
 export function apply(ctx, config) {
   let allowed = new Set()
   let session
+  let readOnly = false
   // restrict() needs an agent-scoped context; a throw here fails the agent's creation, so a session never
   // starts with a wider tool set than the role's.
   ctx.on('agent/created', ({ agent }) => { agent.ctx.tools.restrict({ allow: [...allowed] }) })
   ctx.tools.guard(execution => allowed.has(execution.name) ? pathGuard(session, execution)
-    : 'LOOPER_TOOL: ' + execution.name + ' is not enabled for this session')
+    : readOnly ? READ_ONLY_DENIAL : 'LOOPER_TOOL: ' + execution.name + ' is not enabled for this session')
   let requests = 0
   let limit = 0
   ctx.on('llm/stream', (options, next) => {
@@ -34,6 +41,11 @@ export function apply(ctx, config) {
     const allow = config?.allow
     if (!Array.isArray(allow) || !allow.every(item => typeof item === 'string')) {
       throw new Error('allow must be a list of tool names')
+    }
+    if (config.readOnly !== undefined && typeof config.readOnly !== 'boolean') throw new Error('readOnly must be a boolean')
+    if (config.readOnly === true) {
+      readOnly = true  // set first: even a refused config must answer with the read-only denial
+      if (!allow.every(item => READ_TOOLS.has(item))) throw new Error('a read-only session may allow only read, glob and grep')
     }
     session = { cwd: config.cwd, roots: canonicalRoots(config.roots ?? [config.cwd]) }
     const max = config.maxRequests

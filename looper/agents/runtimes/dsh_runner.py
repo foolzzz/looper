@@ -14,10 +14,12 @@ from typing import TYPE_CHECKING, Any
 
 from ... import child_env
 from ..agent_settings import AgentType
+from ..turn_request_cap import DEFAULT_REQUEST_CAP, MAX_TURNS_LIMIT
 from ..chat_scopes import LaunchMode
 from ..library import ItemKind
 from ..profile_registry import RegistryError
-from . import ADAPTERS, ApiProtocol, PromptBlock, RoomPush, RuntimeUnsupported, instructions, runtime_prompt_text
+from . import (ADAPTERS, ApiProtocol, PromptBlock, ResultShape, RoomPush, RuntimeUnsupported, instructions,
+               runtime_prompt_text)
 from . import dsh
 from .api.adapter import KEY_ENV
 from .channel import Fork
@@ -33,11 +35,11 @@ if TYPE_CHECKING:
     from .runner.turn import TurnLimits
 
 logger = logging.getLogger(__name__)
-_RESIDENT_ROLES = (AgentType.MANAGER, AgentType.PLANNER)
+_RESIDENT_ROLES = (AgentType.MANAGER, AgentType.PLANNER, AgentType.TASK_MANAGER)
 _ROLES = (*_RESIDENT_ROLES, AgentType.WORKER, AgentType.REVIEWER)
 READ_ONLY_TOOLS = ("read", "glob", "grep")
 RUN_TOOLS = (*READ_ONLY_TOOLS, "write", "edit", "bash")
-RUN_MAX_REQUESTS = 1000
+RUN_MAX_REQUESTS = DEFAULT_REQUEST_CAP
 
 
 @functools.cache
@@ -57,9 +59,12 @@ _DSH_VERSION = "0.2.2-rc.5"
 
 
 def _prompt_text(looper_prompt: str, launch: Launch, *, cwd: str | Path | None = None) -> str:
-    # A routed session reads no file of the machine: no project instruction file reaches its prompt.
+    # A routed session reads no file of the machine: no project instruction file reaches its prompt. The task Manager's
+    # own brief carries the work directory's instruction files fenced as untrusted content, so the unfenced copy that
+    # would sit beside it is left out (its role is the flag).
     project = (instructions.injected_section(launch.runtime.instruction_files(cwd), launch.runtime.label, cwd)
-               if cwd is not None and not launch.platform_tools_only else "")
+               if cwd is not None and not launch.platform_tools_only and launch.role is not AgentType.TASK_MANAGER
+               else "")
     notes = dsh.runtime_notes()
     if not launch.consult:
         notes += "\n- Looper's platform tools are named looper_* (for example looper_tasks)."
@@ -69,16 +74,23 @@ def _prompt_text(looper_prompt: str, launch: Launch, *, cwd: str | Path | None =
 class DshRunnerRuntime(DshRuntime):
     room_push = RoomPush.RUNNER
     hosts_runs = platform_tools_in_process = can_interrupt = True
+    tool_run_command = False
     isolation_id = "dsh-runner/v1"
+    caps_turn_requests = True
     # A routed Manager session (``Access.PLATFORM_TOOLS``) runs with no built-in tool: see ``_descriptor``.
     launch_modes = frozenset({LaunchMode.PLATFORM_TOOLS, LaunchMode.FULL})
+    # Only the runner path serves a task's own Manager session (resident, in-process task tools, roots checked at
+    # startup); the CLI path (``DshRuntime``) neither declares the result shape nor the launch.
+    result_shapes = DshRuntime.result_shapes | {ResultShape.TASK_MANAGER_TURNS}
+    task_manager_launch = True
+    can_side_run = True
 
     def __init__(self, supervisor: RunnerSupervisor | None, *, dsh: Path | None,
                  unavailable: str | None = None):
         self.supervisor, self.dsh, self.unavailable = supervisor, dsh, unavailable
 
     def environment(self, launch: Launch) -> dict[str, str]:
-        # A tool-less launch is the CLI path's, whichever role it is for: the runner pool hosts tool-bearing runs.
+        # A tool-less launch keeps the CLI command. The key omission lives in that command's environment.
         if launch.no_tools or launch.role not in _ROLES:
             return super().environment(launch)
         try:
@@ -125,6 +137,11 @@ class DshRunnerRuntime(DshRuntime):
             if launch.role is not AgentType.MANAGER:
                 raise RuntimeUnsupported("DSH restricts only a Manager session to platform tools")
             builtin, add_dirs = (), ()
+        elif launch.role is AgentType.TASK_MANAGER:
+            # The task Manager's file tools reach its task directory (the session's working directory) and nothing
+            # else: no knowledge, read or link directory is added, whatever the launch carries.
+            builtin = READ_ONLY_TOOLS if launch.read_only else RUN_TOOLS
+            add_dirs = ()
         else:
             builtin = READ_ONLY_TOOLS if launch.read_only else RUN_TOOLS
             add_dirs = (*launch.knowledge.add_dirs, *launch.read_dirs)
@@ -141,15 +158,16 @@ class DshRunnerRuntime(DshRuntime):
         if self.unavailable:
             raise RuntimeUnsupported(self.unavailable)
         if launch.no_tools or launch.role not in _RESIDENT_ROLES:
-            raise RuntimeUnsupported("the DSH runner supports Manager and Planner resident sessions only")
+            raise RuntimeUnsupported("the DSH runner supports Manager, Planner and task Manager resident sessions only")
         self._check_executable(executable)
         self.environment(launch)
-        return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd)).to_argv()
+        return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd),
+                                max_requests=MAX_TURNS_LIMIT).to_argv()
 
     def run_command(self, executable: str, **kwargs) -> list[str]:
         launch = kwargs.get("launch")
         if launch is not None and launch.no_tools:
-            return super().run_command(executable, **kwargs)  # never hosted: the CLI path's tool-less launch
+            return super().run_command(executable, **kwargs)
         raise RuntimeUnsupported(_NO_CLI)
 
     def steer_command(self, executable: str, **kwargs) -> list[str]:
@@ -195,9 +213,11 @@ class DshRunnerRuntime(DshRuntime):
         return ["--session", session_id]
 
     def given_instructions(self, cwd: str | Path, command: Sequence[str]) -> list[dict[str, Any]]:
-        # A session with no built-in tool is given no project instruction file (``_prompt_text``).
+        # A session with no built-in tool is given no project instruction file (``_prompt_text``), nor is a task
+        # Manager's, whose brief carries them fenced.
         try:
-            if Descriptor.parse(list(command)).builtin == ():
+            parsed = Descriptor.parse(list(command))
+            if parsed.builtin == () or parsed.role == AgentType.TASK_MANAGER.value:
                 return []
         except ValueError:
             pass

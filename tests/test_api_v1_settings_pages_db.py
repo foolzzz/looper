@@ -8,7 +8,7 @@ import pytest
 
 from looper.agents import api_v1, scheduler_settings as scheduler, vault, waits
 from looper.agents.bus import MessageBus
-from looper.agents.ops import OpError
+from looper.agents.ops import OpError, client_policy
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import api_clients, projects, role_configs, system_settings
@@ -17,6 +17,17 @@ from tests.test_api_v1_auth import _bearer, _send, _serving
 from tests.test_operator_auth import TOKEN
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+_MESSAGE = client_policy.MESSAGE
+
+
+def _refused(status, body, family=None):
+    """The typed refusal of an operator setting for a client: the policy's, or (the vault, an operator-only
+    operation) the operator-identity check's. Nothing is staged for confirmation."""
+    message = "operator identity is required" if family == "knowledge_vault" else _MESSAGE
+    assert (status, body["error"]["code"], body["error"]["message"]) == (403, "forbidden", message), body
+    assert "confirmation_id" not in body
+
+
 _STORED_KEYS = {"scheduler_settings": [scheduler.MIN_INTERVAL_KEY, scheduler.RUN_TIMEOUT_KEY, scheduler.RUN_RETENTION_KEY],
                 "wait_settings": [waits.MAX_WAIT_KEY, waits.MIN_CHECK_KEY], "knowledge_vault": [vault.SETTING_KEY]}
 
@@ -150,35 +161,25 @@ def test_numeric_rules_preserve_bounds_types_and_defaults(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("family", ["scheduler_settings", "wait_settings"])
-def test_client_confirmation_is_isolated_and_abandoned_changes_do_not_persist(tmp_path, monkeypatch, family):
+def test_a_clients_settings_update_is_refused_and_stages_nothing_while_the_operator_executes(tmp_path, monkeypatch, family):
     async def run(pool):
         data = {"scheduler_settings": {"min_interval_seconds": 77},
                 "wait_settings": {"min_check_seconds": 77}, "knowledge_vault": _vault(tmp_path)}[family]
-        _, other = await api_clients.create("Other client", pool=pool)
         async with _api(tmp_path, pool) as (_, post, token):
             before = (await post(f"{family}/get"))[1]["result"]
             keys = _STORED_KEYS[family]
             stored_before = await system_settings.get_settings(keys)
-            status, pending = await post(f"{family}/update", data, identity=token)
-            assert status == 202 and pending["status"] == "needs_confirmation" and pending["impact"]
-            assert (await post(f"{family}/get"))[1]["result"] == before
-            assert await system_settings.get_settings(keys) == stored_before
-            confirmation = {"confirmation_id": pending["confirmation_id"]}
-            for options in ({"identity": other}, {"identity": token, "session": "foreign"}, {}):
-                assert (await post("confirm", confirmation, **options))[0] == 404
-                assert (await post(f"{family}/get"))[1]["result"] == before
+            for _ in range(2):  # a repeated request neither stages nor applies anything
+                _refused(*await post(f"{family}/update", data, identity=token))
+                assert (await post(f"{family}/get", identity=token))[1]["result"] == before
                 assert await system_settings.get_settings(keys) == stored_before
-            # A replacement request abandons the previous pending choice without applying it.
-            status, pending = await post(f"{family}/update", data, identity=token)
-            assert status == 202 and (await post("confirm", confirmation, identity=token))[0] == 404
-            assert (await post(f"{family}/get"))[1]["result"] == before
-            status, body = await post("confirm", {"confirmation_id": pending["confirmation_id"]}, identity=token)
+            assert await pool.fetchval("SELECT count(*) FROM manager_actions WHERE status='needs_confirmation'") == 0
+            status, body = await post(f"{family}/update", data)
             assert status == 200 and body["result"] != before
             assert await system_settings.get_settings(keys) != stored_before
             await scheduler.load()
             await waits.load()
             assert body["result"] == (await post(f"{family}/get"))[1]["result"]
-            assert (await post(f"{family}/update", data))[0] == 200
     run_db(run, monkeypatch, timeout=20)
 
 
@@ -193,21 +194,23 @@ def test_invalid_updates_preserve_the_full_snapshot(tmp_path, monkeypatch, famil
     async def run(pool):
         async with _api(tmp_path, pool) as (_, post, token):
             before = (await post(f"{family}/get"))[1]["result"]
-            status, body = await post(f"{family}/update", data, identity=TOKEN if family == "knowledge_vault" else token)
+            status, body = await post(f"{family}/update", data)
             assert status == 400 and body["error"]["code"] == "invalid"
+            assert (await post(f"{family}/get"))[1]["result"] == before
+            # a client is refused by the policy before the request is validated, with the same state afterwards
+            _refused(*await post(f"{family}/update", data, identity=token), family)
             assert (await post(f"{family}/get"))[1]["result"] == before
     run_db(run, monkeypatch, timeout=20)
 
 
-def test_confirmation_revalidates_current_numeric_constraints(tmp_path, monkeypatch):
+def test_an_update_is_checked_against_the_current_numeric_constraints(tmp_path, monkeypatch):
     async def run(pool):
         async with _api(tmp_path, pool) as (_, post, token):
-            status, pending = await post("wait_settings/update", {"max_wait_seconds": 300}, identity=token)
-            assert status == 202
             assert (await post("wait_settings/update", {"min_check_seconds": 400}))[0] == 200
             before = await system_settings.get_settings([scheduler.MIN_INTERVAL_KEY, waits.MAX_WAIT_KEY, waits.MIN_CHECK_KEY])
-            status, body = await post("confirm", {"confirmation_id": pending["confirmation_id"]}, identity=token)
+            status, body = await post("wait_settings/update", {"max_wait_seconds": 300})
             assert status == 400 and body["error"]["code"] == "invalid"
+            _refused(*await post("wait_settings/update", {"max_wait_seconds": 300}, identity=token))
             assert await system_settings.get_settings([scheduler.MIN_INTERVAL_KEY, waits.MAX_WAIT_KEY, waits.MIN_CHECK_KEY]) == before
     run_db(run, monkeypatch, timeout=20)
 

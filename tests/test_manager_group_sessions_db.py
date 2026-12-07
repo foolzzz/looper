@@ -17,7 +17,7 @@ from looper.agents.message import channel_thread_id
 from looper.agents.ops import leads as ops_leads
 from looper.agents.session_routing import SessionKey, SessionKind
 from looper.agents.session_switch import SessionSwitch, SwitchReason
-from tests.db_support import DSN
+from tests.db_support import DSN, stored_lead
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
 from tests.test_manager_session_routing_db import (  # noqa: F401  (routed is a fixture)
     LARK, _lark, _published, _Resident, _run, _Rig, routed,
@@ -168,6 +168,7 @@ def test_a_group_sessions_tools_have_no_leads_search_while_the_operators_direct_
 
     async def test(rig: _Rig, pool: Any) -> None:
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
+        await stored_lead(pool)  # the leads search needs a source and a lead
         routed.setattr(service, "operator_sender_id", operator)
         ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok")
         ops._working_at = ops._clock()  # the MCP entry was probed

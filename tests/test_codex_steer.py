@@ -215,7 +215,7 @@ def _launch(executable: str, *, steer: bool = True) -> Launch:
     capabilities = CODEX.capabilities | {Capability.STEER} if steer else CODEX.capabilities
     profile = resolved_profile("profile", "codex/test", RuntimeSpec("runtime", "codex", "codex", executable,
                                                                 frozenset(capabilities)), provider, "gpt-5.5", "low")
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 @asynccontextmanager

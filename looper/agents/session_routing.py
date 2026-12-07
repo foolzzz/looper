@@ -138,7 +138,7 @@ def parse_key_text(text: str) -> SessionKey:
 
 
 def client_key(client_id: str) -> SessionKey:
-    """The default Manager's session of the API client ``client_id``."""
+    """A Manager's session of the API client ``client_id`` (each Manager keeps its own sessions)."""
     return SessionKey(SessionKind.CLIENT, CLIENT_CHANNEL, client_id)
 
 
@@ -170,8 +170,8 @@ def operator_group(key: SessionKey) -> bool:
 
 
 def always_routed(key: SessionKey) -> bool:
-    """Whether ``key``'s session runs apart from main whatever the routing switch says: an API client's does."""
-    return key.kind is SessionKind.CLIENT
+    """Whether ``key``'s session runs apart from main whatever the routing switch says: an API client's and an operator's named session."""
+    return key.kind in (SessionKind.CLIENT, SessionKind.OPERATOR)
 
 
 def session_key_for(origin: Mapping[str, Any], *, client_id: str | None, operator_id: str | None) -> SessionKey:

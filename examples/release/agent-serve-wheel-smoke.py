@@ -101,12 +101,62 @@ def serve_check(venv: Path, work: Path, dsn: str) -> None:
         proc.wait(timeout=30)
 
 
-def main() -> int:
-    if not (ROOT / "looper/web/dashboard/index.html").is_file():
-        print("looper/web/dashboard is not staged; run scripts/stage-dashboard.sh first", file=sys.stderr)
-        return 2
+def install_and_check(wheel: Path, work: Path) -> None:
+    """Install one wheel and run the serve check against it."""
+    names = set(zipfile.ZipFile(wheel).namelist())
+    missing = [n for n in REQUIRED if n not in names]
+    assert not missing, f"wheel lacks {missing}"
+    assert any(n.startswith("looper/web/dashboard/assets/") for n in names), "wheel lacks dashboard assets"
+    print(f"PASS {wheel.name} carries the schema and the dashboard")
+
+    venv = work / "venv"
+    run("uv", "venv", "--python", sys.executable, str(venv), cwd=work)
+    run("uv", "pip", "install", "--python", str(venv / "bin" / "python"), str(wheel), cwd=work)
+    located = run(
+        str(venv / "bin" / "python"), "-c",
+        "from looper.agents.http_server import default_static_dir;"
+        "from looper.db.connection import SCHEMA_PATH;"
+        "print(default_static_dir()); print(SCHEMA_PATH)",
+        cwd=work,
+    ).split()
+    static_dir, schema = Path(located[0]), Path(located[1])
+    assert str(work) in str(static_dir) and (static_dir / "index.html").is_file(), static_dir
+    assert str(work) in str(schema) and schema.is_file(), schema
+    print("PASS the installed package resolves its own schema and dashboard")
+    version = run(str(venv / "bin" / "looper"), "--version", cwd=work).split()
+    assert version[0] == "looper", version
+    assert not (venv / "bin" / "loopx").exists(), "the retired loopx alias is installed"
+    print(f"PASS the wheel installs the looper command ({' '.join(version)}) and not the retired loopx alias")
+
+    dsn = os.environ.get("LOOPER_TEST_DATABASE_URL")
+    if dsn:
+        serve_check(venv, work, dsn)
+    else:
+        print("SKIP serve check: LOOPER_TEST_DATABASE_URL is not set")
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--wheel",
+        type=Path,
+        help="install this already-built wheel instead of building one from the checkout",
+    )
+    args = parser.parse_args(argv)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        if args.wheel is not None:
+            wheel = args.wheel.resolve()
+            if not wheel.is_file():
+                print(f"wheel not found: {wheel}", file=sys.stderr)
+                return 2
+            install_and_check(wheel, work)
+            return 0
+        if not (ROOT / "looper/web/dashboard/index.html").is_file():
+            print("looper/web/dashboard is not staged; run scripts/stage-dashboard.sh first", file=sys.stderr)
+            return 2
         # Build from a clean copy: a checkout's build/ directory can carry
         # files from an earlier build into the wheel and hide a regression.
         src = work / "src"
@@ -121,36 +171,7 @@ def main() -> int:
         shutil.copytree(ROOT / "looper/web/dashboard", src / "looper/web/dashboard")
         run("uv", "build", "--wheel", "--out-dir", str(work / "dist"), cwd=src)
         (wheel,) = (work / "dist").glob("looper-*.whl")
-        names = set(zipfile.ZipFile(wheel).namelist())
-        missing = [n for n in REQUIRED if n not in names]
-        assert not missing, f"wheel lacks {missing}"
-        assert any(n.startswith("looper/web/dashboard/assets/") for n in names), "wheel lacks dashboard assets"
-        print(f"PASS {wheel.name} carries the schema and the dashboard")
-
-        venv = work / "venv"
-        run("uv", "venv", "--python", sys.executable, str(venv), cwd=work)
-        run("uv", "pip", "install", "--python", str(venv / "bin" / "python"), str(wheel), cwd=work)
-        located = run(
-            str(venv / "bin" / "python"), "-c",
-            "from looper.agents.http_server import default_static_dir;"
-            "from looper.db.connection import SCHEMA_PATH;"
-            "print(default_static_dir()); print(SCHEMA_PATH)",
-            cwd=work,
-        ).split()
-        static_dir, schema = Path(located[0]), Path(located[1])
-        assert str(work) in str(static_dir) and (static_dir / "index.html").is_file(), static_dir
-        assert str(work) in str(schema) and schema.is_file(), schema
-        print("PASS the installed package resolves its own schema and dashboard")
-        version = run(str(venv / "bin" / "looper"), "--version", cwd=work).split()
-        assert version[0] == "looper", version
-        assert not (venv / "bin" / "loopx").exists(), "the retired loopx alias is installed"
-        print(f"PASS the wheel installs the looper command ({' '.join(version)}) and not the retired loopx alias")
-
-        dsn = os.environ.get("LOOPER_TEST_DATABASE_URL")
-        if dsn:
-            serve_check(venv, work, dsn)
-        else:
-            print("SKIP serve check: LOOPER_TEST_DATABASE_URL is not set")
+        install_and_check(wheel, work)
     return 0
 
 

@@ -66,11 +66,13 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .. import child_env, ops_config
 from ..ops_config import OpsConfig
-from . import operator_auth
+from . import degraded, operator_auth
 from .self_check import OK, SKIP, WARN, Check
 
 DEFAULT_LABEL = "com.looper.serve"
@@ -110,6 +112,10 @@ _DRAIN_SUMMARY_SECONDS = 60.0
 _BOOTSTRAP_ATTEMPTS = 10
 _COMMAND_TIMEOUT_SECONDS = 30.0
 _UPGRADE_READ_TIMEOUT_SECONDS = 15
+_DOCKER_INFO_TIMEOUT_SECONDS = 3.0  # `docker info` against a stopped Docker Desktop fails fast; never wait longer.
+_DOCKER_PS_TIMEOUT_SECONDS = 3.0  # `docker ps` is read-only and local; a hung daemon must not stall status for 30 s per call.
+_LOCAL_DATABASE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_DOCKER_START_AT_LOGIN = "Start Docker Desktop when you sign in"
 _KILL_MODE_WARNING = ("the unit predates KillMode=process: restarting it ends running command schedules; "
                       "run `looper service install` again")
 
@@ -145,6 +151,26 @@ def _get_status(port: int, token: str | None, address: str = "127.0.0.1", *, tim
         return None
     return (payload["result"] if isinstance(payload, dict) and payload.get("status") == "ok"
             and isinstance(payload.get("result"), dict) else None)
+
+
+def _get_degraded_health(port: int, *, address: str = "127.0.0.1", timeout: float = 3) -> dict | None:
+    """The unauthenticated liveness body when serve is degraded, or None for any other answer.
+
+    The degraded liveness route needs no credential (its body carries no private data), so this works even
+    when the operator token file is unavailable; a healthy server's 401 or full projection is not a degraded body.
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(f"{_base_url(address, port)}{degraded.HEALTH_PATH}",
+                                     data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            payload = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    return payload if degraded.is_degraded_health(payload) else None
 
 
 def _get_components(port: int, token: str | None, *, address: str = "127.0.0.1", timeout: float = 3) -> dict | None:
@@ -240,6 +266,7 @@ class Host:
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     get_status: Callable[..., dict | None] = _get_status
+    get_degraded_health: Callable[..., dict | None] = _get_degraded_health
     port_in_use: Callable[[int, str], bool] = _port_in_use
     get_components: Callable[..., dict | None] = _get_components
     system_operation: Callable[..., dict] = _system_operation
@@ -905,6 +932,139 @@ def _describe(state: State) -> str:
     return f"{text}, last exit {state.last_exit}" if state.last_exit and state.last_exit != "(never exited)" else text
 
 
+def _refuse_exposed(ops: OpsConfig | None) -> None:
+    """Refuse, before anything stops, a start that ``looper serve`` would refuse for its bind address and password."""
+    from . import exposure
+
+    if ops is not None and (verdict := exposure.preflight(ops)).kind is exposure.Kind.REFUSE:
+        raise ServiceError(f"{verdict.message} The installed service was not stopped or changed.")
+
+
+# --- A database that runs in Docker ------------------------------------------------------
+#
+# A Mac whose PostgreSQL runs in a Docker container loses the database when Docker Desktop does
+# not start after a reboot. The service then fails without saying why. These helpers detect that
+# case with read-only Docker CLI calls; they never start Docker or a container.
+
+
+class DockerState(StrEnum):
+    """What a side-effect-free probe found about the Docker that hosts the local database."""
+
+    NOT_APPLICABLE = "not_applicable"  # the database is remote, or nothing says it runs in Docker
+    DOCKER_NOT_RUNNING = "docker_not_running"  # a Docker-hosted database, but `docker info` cannot reach a daemon
+    CONTAINER_NOT_RUNNING = "container_not_running"  # Docker is up, but the database container is not
+    RUNNING = "running"  # the database container shows up in `docker ps`
+
+
+def _docker_container_name(backup_command: Sequence[str]) -> str | None:
+    """The container named by ``docker exec [flags] <container> ...`` in the backup command, else None."""
+    if not backup_command or Path(backup_command[0]).name != "docker":
+        return None
+    words = list(backup_command[1:])
+    if not words or words[0] != "exec":
+        return None
+    return next((word for word in words[1:] if not word.startswith("-")), None)
+
+
+def _docker_database(ops: OpsConfig, path: str) -> tuple[str | None, int | None] | None:
+    """The ``(container name, published port)`` of a Docker-hosted local database, read from config only.
+
+    None when the database is not on a loopback host, or neither the backup command nor a Docker CLI on
+    PATH says it runs in Docker. Never runs Docker.
+    """
+    if not ops.database_url:
+        return None
+    try:
+        parts = urlsplit(ops.database_url)
+    except ValueError:
+        return None
+    if parts.hostname not in _LOCAL_DATABASE_HOSTS:
+        return None
+    name = _docker_container_name(ops.backup_command)
+    if name is None and shutil.which("docker", path=path) is None:
+        return None
+    return name, parts.port
+
+
+def _docker_env(host: Host) -> dict[str, str]:
+    """Only what locating and talking to the daemon needs: PATH, HOME and Docker's own settings; no service secrets."""
+    env = {"PATH": host.environ.get("PATH", "")}
+    for name in ("HOME", *child_env.BACKUP_NAMES):
+        if host.environ.get(name):
+            env[name] = host.environ[name]
+    return env
+
+
+def _docker(host: Host, argv: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str] | None:
+    """Run a read-only Docker CLI call. None when there is no ``docker`` on PATH or it cannot complete in time;
+    a non-zero exit is returned, so the caller can tell a stopped daemon from a missing CLI."""
+    if shutil.which("docker", path=host.environ.get("PATH", "")) is None:
+        return None
+    try:
+        return subprocess.run(["docker", *argv], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              timeout=timeout, env=_docker_env(host))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _docker_ps_names(host: Host, *filters: str) -> list[str]:
+    """The names of the running containers ``docker ps`` lists for the given filters; [] on any failure."""
+    result = _docker(host, ["ps", "--format", "{{.Names}}", *filters], timeout=_DOCKER_PS_TIMEOUT_SECONDS)
+    if result is None or result.returncode != 0:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def _docker_container_running(host: Host, name: str | None, port: int | None) -> bool:
+    # `name=` matches as a substring, so require the exact name; the published-port filter is non-empty on a match.
+    if name is not None and name in _docker_ps_names(host, "--filter", f"name={name}"):
+        return True
+    return port is not None and bool(_docker_ps_names(host, "--filter", f"publish={port}"))
+
+
+def docker_state(host: Host, ops: OpsConfig) -> DockerState:
+    """The state of the Docker that hosts the local database, without starting anything.
+
+    Not applicable for a remote database or one that is not Docker-hosted, so the common case makes no
+    Docker call at all. Otherwise ``docker info`` decides whether the daemon is up (a 3 s timeout at most),
+    and ``docker ps`` whether the named container or the one publishing the database port is running.
+    """
+    target = _docker_database(ops, host.environ.get("PATH", ""))
+    if target is None:
+        return DockerState.NOT_APPLICABLE
+    name, port = target
+    info = _docker(host, ["info"], timeout=_DOCKER_INFO_TIMEOUT_SECONDS)
+    if info is None or info.returncode != 0:
+        return DockerState.DOCKER_NOT_RUNNING
+    if _docker_container_running(host, name, port):
+        return DockerState.RUNNING
+    return DockerState.CONTAINER_NOT_RUNNING
+
+
+def docker_status_line(host: Host, ops: OpsConfig) -> str | None:
+    """The one-line hint ``service status`` adds when the database's Docker is down while the service is down or
+    degraded, else None (including a healthy answer whose database container is running)."""
+    state = docker_state(host, ops)
+    if state is DockerState.NOT_APPLICABLE or state is DockerState.RUNNING:
+        return None
+    if state is DockerState.DOCKER_NOT_RUNNING:
+        return ("the database runs in Docker and Docker is not running — start Docker Desktop "
+                f"(and enable '{_DOCKER_START_AT_LOGIN}')")
+    if (name := _docker_container_name(ops.backup_command)):
+        return (f"the database runs in Docker container {name!r} and it is not running — start it in Docker Desktop "
+                f"(and enable '{_DOCKER_START_AT_LOGIN}')")
+    return ("the database's Docker container is not running — start it in Docker Desktop "
+            f"(and enable '{_DOCKER_START_AT_LOGIN}')")
+
+
+def docker_install_note(host: Host, ops: OpsConfig) -> str | None:
+    """The one-time macOS install recommendation for a Docker-hosted database; None otherwise. Changes no setting."""
+    if host.system != "Darwin" or _docker_database(ops, host.environ.get("PATH", "")) is None:
+        return None
+    return (f"the database runs in Docker: enable Docker Desktop's '{_DOCKER_START_AT_LOGIN}' "
+            "so it is running again after a restart")
+
+
 def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int | None = None,
             extra_env: Sequence[str] = (), timeout: float = DEFAULT_TIMEOUT_SECONDS) -> str:
     """Write the unit for ``ops``, reload it and wait until it serves. Keep an installed unit's explicit port
@@ -918,12 +1078,14 @@ def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int
                      if source.origin is ops_config.Origin.ENVIRONMENT]:
         raise ServiceError(f"{', '.join(transient)} still comes from the environment, which the unit does not carry; "
                            f"set these settings in {ops.path} before installing (the existing service is unchanged)")
+    _refuse_exposed(ops)
     if port is None:
         port, _, _ = mgr.unit_settings(explicit_port=True)
     runtime_root = _absolute_root(host, ops.runtime_root)
     spec = build_spec(host, label=label, port=port, runtime_root=runtime_root, config=ops.path, extra_env=extra_env)
     runtime_root.mkdir(mode=0o700, parents=True, exist_ok=True)  # private before logs/ under it (operator_auth)
     spec.log_path.parent.mkdir(parents=True, exist_ok=True)
+    first_start = not os.path.lexists(operator_auth.token_path(runtime_root))
     write_private(mgr.unit_path, mgr.render(spec))
     mgr.stop()
     serving_port = port if port is not None else ops.port
@@ -947,12 +1109,42 @@ def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int
         f"  serving    {_base_url(address, serving_port)} (pid {serving.pid or 'unknown'})",
         f"  {probe_report}",
     ]
+    lines += _sign_in_lines(host, runtime_root, first_start)
     lines += [f"  not copied {', '.join(dropped)}: install no longer copies every LOOPER_*, ANTHROPIC_* and LARK_* "
               "variable; add --env NAME for one the service needs"] if dropped else []
     lines += [f"  warning    {warning}" for warning in ops.warnings]
     if host.system == "Linux":
         lines.append("  note       to run it without a login session too: loginctl enable-linger $USER")
+    if (docker_note := docker_install_note(host, ops)) is not None:
+        lines.append(f"  note       {docker_note}")
     return "\n".join(lines)
+
+
+def _sign_in_lines(host: Host, runtime_root: Path, first_start: bool) -> list[str]:
+    """What a new installation shows once: the dashboard sign-in that its first start generated (on a terminal only;
+    anywhere else just the command that shows it), and a client file for ``loopercli`` made from the same root."""
+    from .. import loopercli
+
+    lines: list[str] = []
+    if first_start:
+        try:
+            credentials = operator_auth.read_credentials(runtime_root)
+        except (operator_auth.OperatorTokenError, OSError):
+            credentials = None
+        if credentials is not None and sys.stdout.isatty():
+            lines += ["  sign-in    shown once; the dashboard password is kept in "
+                      f"{runtime_root / operator_auth.CREDENTIALS_FILE} (mode 0600) until you change it with "
+                      "looper auth set-password, which deletes it; looper auth show-password shows it again",
+                      f"             user      {credentials.user}", f"             password  {credentials.password}"]
+        elif credentials is not None:
+            lines.append("  sign-in    a dashboard user name and password were generated; run looper auth "
+                         "show-password in a terminal to read them")
+    client_path = loopercli.client_file(None, host.environ)
+    try:
+        lines.append(f"  loopercli  {loopercli.login_local(runtime_root, client_path)}")
+    except (loopercli.CliError, OSError) as exc:
+        lines.append(f"  loopercli  not set up ({exc}); run loopercli login --local when the service is up")
+    return lines
 
 
 def restart(host: Host, *, label: str = DEFAULT_LABEL, timeout: float = DEFAULT_TIMEOUT_SECONDS,
@@ -967,6 +1159,7 @@ def restart(host: Host, *, label: str = DEFAULT_LABEL, timeout: float = DEFAULT_
     if port is None:
         raise ServiceError(f"{mgr.unit_path} names no --port; run `looper service install` again")
     ops = mgr.ops()
+    _refuse_exposed(ops)
     address = _connect_address(ops.host if ops else "127.0.0.1")
     before = mgr.state().pid
     mgr.stop()
@@ -1022,8 +1215,19 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
     address = _connect_address(ops.host if ops else "127.0.0.1")
     token = operator_auth.read_token(state.runtime_root) if state.runtime_root is not None else None
     answer = host.get_status(state.port, token, address) if state.port else None
+    # The database-backed status API answers 503 (no JSON status) while serve is degraded; the unauthenticated
+    # liveness route then carries the typed degraded body instead.
+    degraded_body = host.get_degraded_health(state.port, address=address) if state.port and answer is None else None
+    # A serving process whose checks fail or warn is degraded: the API still answers (exit 0), but a Docker-hosted
+    # database may be why, so the Docker hint applies to this state too, not only when nothing answers. Named
+    # checks_degraded, not degraded, because ``degraded`` is the imported module that renders the liveness body.
+    checks_degraded = False
     if state.port is None:
         lines.append("api        unknown port")
+    elif degraded_body is not None:
+        degraded_lines = degraded.describe_degraded_health(degraded_body)
+        lines.append(f"api        {_base_url(address, state.port)}{degraded.HEALTH_PATH}: {degraded_lines[0]}")
+        lines.extend(f"           {line}" for line in degraded_lines[1:])
     elif answer is None:
         lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: no answer")
     elif answer.get("status") == "unauthorized":
@@ -1034,11 +1238,16 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
         tasks = answer.get("tasks") or {}
         failing = [check.get("label", "?") for check in answer.get("checks") or []
                    if isinstance(check, dict) and check.get("status") in ("fail", "warn")]
+        checks_degraded = bool(failing)
         lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: {answer.get('status', '?')}, "
                      f"{tasks.get('total', '?')} task(s), {tasks.get('running', '?')} running"
                      + (f"; check problems: {', '.join(failing)}" if failing else ""))
     lines.extend(_probe_status(host, label, state.runtime_root))
-    return (0 if state.running and answer is not None else 1), "\n".join(lines)
+    # Degraded is the process answering, not a healthy service: keep the non-zero exit so monitors notice.
+    code = 0 if state.running and answer is not None and degraded_body is None else 1
+    if ops is not None and (code == 1 or checks_degraded) and (docker_line := docker_status_line(host, ops)) is not None:
+        lines.append(f"docker     {docker_line}")
+    return code, "\n".join(lines)
 
 
 def doctor_check(host: Host | None = None, label: str = DEFAULT_LABEL) -> Check:
@@ -1202,9 +1411,9 @@ class TargetOpsFileError(ServiceError):
 # Runs in a child interpreter started with -I against a private copy of the target's looper sources:
 # the target's own ``ops_config.read_file`` decides whether the target can start on this ops file.
 _TARGET_OPS_CHECK = r"""
-import importlib, json, sys
+import importlib, json, sys, types
 from pathlib import Path
-sources, ops_file = sys.argv[1], sys.argv[2]
+sources, ops_file, runtime_root = sys.argv[1], sys.argv[2], sys.argv[3]
 def done(**answer):
     print(json.dumps(answer))
     raise SystemExit(0)
@@ -1219,17 +1428,36 @@ read_file = getattr(module, "read_file", None)
 if not callable(read_file):
     done(status="no-read-file", message="ops_config has no read_file")
 try:
-    read_file(Path(ops_file))
+    values = read_file(Path(ops_file))
 except BaseException as exc:
     if type(exc).__name__ == "OpsConfigError":
         done(status="refused", message=str(exc))
     done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+# A target that checks who may reach it before it starts says so here, before anything is stopped.
+if not runtime_root:
+    done(status="ok", message="")
+try:
+    exposure = importlib.import_module("looper.agents.exposure")
+except ModuleNotFoundError as exc:
+    if exc.name != "looper.agents.exposure":
+        done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+    done(status="ok", message="")
+except BaseException as exc:
+    done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+try:
+    verdict = exposure.preflight(types.SimpleNamespace(host=values.get("host", "127.0.0.1"),
+                                                        public_url=values.get("public_url", ""),
+                                                        runtime_root=Path(runtime_root)))
+except BaseException as exc:
+    done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+if verdict.kind.value == "refuse":
+    done(status="exposure-refused", message=verdict.message)
 done(status="ok", message="")
 """
 
 
 def _check_target_ops_file(host: Host, source: str, *, wheel: bool, ops_path: Path | None, version: str,
-                           skip: bool = False) -> None:
+                           runtime_root: Path | None = None, skip: bool = False) -> None:
     """Refuse, before anything stops, a target whose own ops-file reader rejects the service's ops file.
 
     A rollback to a version older than the ops file (a newer section or key) would otherwise install,
@@ -1268,7 +1496,8 @@ def _check_target_ops_file(host: Host, source: str, *, wheel: bool, ops_path: Pa
             raise TargetOpsFileError(f"{cannot}: {exc}") from None
         if not (sources / "looper/ops_config.py").is_file():
             raise TargetOpsFileError(f"{cannot}: it has no looper/ops_config.py")
-        result = host.run([host.executable, "-I", "-c", _TARGET_OPS_CHECK, str(sources), str(ops_path)])
+        result = host.run([host.executable, "-I", "-c", _TARGET_OPS_CHECK, str(sources), str(ops_path),
+                           str(runtime_root or "")])
         try:
             answer = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else {}
         except (ValueError, IndexError):
@@ -1276,6 +1505,9 @@ def _check_target_ops_file(host: Host, source: str, *, wheel: bool, ops_path: Pa
         status, message = answer.get("status"), str(answer.get("message", ""))
         if status == "ok":
             return
+        if status == "exposure-refused":
+            raise TargetOpsFileError(f"the target {version} would refuse to start this server. {message} "
+                                     "The installed service was not stopped or changed.")
         if status == "refused":
             hint = ""
             found = re.search(r"unknown section \[([^\]]+)\]", message)
@@ -1748,6 +1980,39 @@ def _drain_summary(blockers: dict) -> str:
     return "; ".join(f"{key}={json.dumps(value, sort_keys=True)}" for key, value in blockers.items())
 
 
+def _run_started(row: dict) -> datetime | None:
+    raw = row.get("since")
+    if not isinstance(raw, str):
+        return None
+    try:
+        started = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return started if started.tzinfo is not None else started.replace(tzinfo=timezone.utc)
+
+
+def _full_dry_run_ended_run_lines(status: dict) -> list[str]:
+    # A FULL upgrade ends every run still active at the deadline, keepable or not.
+    runs = ((status.get("drain") or {}).get("waiting") or {}).get("runs") or []
+    if not runs:
+        return []
+    now = datetime.now(timezone.utc)
+    distant = datetime.max.replace(tzinfo=timezone.utc)
+    lines = []
+    for row in sorted(runs, key=lambda row: (_run_started(row) is None, _run_started(row) or distant,
+                                              str(row.get("worker_id") or ""))):
+        started = _run_started(row)
+        running = "?" if started is None else str(int(max(0, (now - started).total_seconds())))
+        lines.append("run        task={task} step={step} role={role} running={running}".format(
+            task=json.dumps(str(row.get("task_id") or ""), ensure_ascii=False),
+            step=json.dumps(str(row.get("step") or ""), ensure_ascii=False),
+            role=json.dumps(str(row.get("role") or ""), ensure_ascii=False),
+            running=running))
+    lines.append(f"total      {len(lines)}")
+    lines.append("Runs still active at the deadline are ended and dispatched again as the same attempt after the restart.")
+    return lines
+
+
 def _stop_with_renewal(mgr: _Manager, renew: Callable[[], None] | None) -> None:
     # Both systemctl stop and launchd's unload wait can outlast the drain lease.
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -2154,6 +2419,7 @@ def _planned_restart(host: Host, *, label: str, timeout: float, drain_timeout: f
     if port is None or root is None or not mgr.state().running:
         raise ServiceError("cannot locate a running installed service to drain")
     ops = mgr.ops()
+    _refuse_exposed(ops)
     address = _connect_address(ops.host if ops else "127.0.0.1")
     token = operator_auth.read_token(root)
     try:
@@ -2226,6 +2492,7 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
         if port is None or root is None:
             raise ServiceError("cannot locate the service port and runtime root; install the service first")
         ops = mgr.ops()
+        _refuse_exposed(ops)
         address = _connect_address(ops.host if ops else "127.0.0.1")
         expected = looper_command(host.executable)
         try:
@@ -2263,7 +2530,7 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
                   else components.manifest_from_git(host.cwd, source))
         # Before anything is drained, stopped or installed (and in --dry-run too).
         _check_target_ops_file(host, source, wheel=wheel, ops_path=ops.path if ops else None,
-                               version=target.version, skip=skip_ops_check)
+                               version=target.version, runtime_root=root, skip=skip_ops_check)
         token = operator_auth.read_token(root)
         if not token:
             raise ServiceError("the service operator token is missing")
@@ -2290,11 +2557,14 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
                 raise ServiceError(f"{destination} is not the service's dashboard in {package_root}")
         wheel_environment = _wheel_install_environment(host, package_root) if wheel else None
         if dry_run:
-            return "\n".join((f"plan       {plan.kind.value}", f"target     {target.version}",
+            lines = [f"plan       {plan.kind.value}", f"target     {target.version}",
                 f"running    {running.version} (loaded {running.loaded_at})",
                 "changed    " + (", ".join(plan.changed_components) or "none"),
                 *((f"keepers    on ({len(keepers)} live)",) if keeper_on else ()),
-                *("reason     " + reason for reason in plan.reasons)))
+                *("reason     " + reason for reason in plan.reasons)]
+            if plan.kind == UpgradeKind.FULL:
+                lines.extend(_full_dry_run_ended_run_lines(status))
+            return "\n".join(lines)
         with ExitStack() as preparation:
             prepared_web, prepared_dependencies = None, None
             deferred = _DeferredInstall({})

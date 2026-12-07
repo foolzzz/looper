@@ -67,11 +67,11 @@ def test_registry_and_bus_notice_record_their_typed_sources(monkeypatch, tmp_pat
                                          metadata={"proactive": {"source": "task_notice", "source_ref": "task-a",
                                                                  "manager_id": "manager"}})
 
-        async def subscribe(channel):
+        async def subscribe(channel, settle=True):
             yield envelope
             yield envelope  # Durable bus replay keeps the same envelope id.
 
-        adapter._bus = SimpleNamespace(subscribe=subscribe)
+        adapter._bus = SimpleNamespace(subscribe=subscribe, settle_soon=lambda ids: None)
         adapter._running = True
         await adapter._outbound_loop()
         await asyncio.gather(*turn_metrics._pending)

@@ -43,7 +43,7 @@ describe("Chat settings", () => {
 
   beforeEach(() => {
     stored = {
-      stop_enabled: false, completion_turns: "off", ledger_enabled: false,
+      stop_enabled: false, completion_turns: "dm_only", completion_turns_is_default: true, ledger_enabled: false,
     };
     routing = { session_routing_enabled: false, max_resident: 2 };
     routingPuts = [];
@@ -133,6 +133,10 @@ describe("Chat settings", () => {
         expect(Object.keys(body!).every((key) => ["stop_enabled", "completion_turns", "research_order", "ledger_enabled"].includes(key))).toBe(true);
         puts.push(body);
         stored = { ...stored, ...body };
+        if ("completion_turns" in body) {  // the server: null clears the stored value and restores the default
+          const cleared = body.completion_turns === null;
+          stored = { ...stored, completion_turns: cleared ? "dm_only" : body.completion_turns, completion_turns_is_default: cleared };
+        }
       }
       const lists = body.ledger_enabled === true;
       const result = { ...stored, ...(lists ? { missing_operator_ids: missing } : {}) };
@@ -250,7 +254,7 @@ describe("Chat settings", () => {
     expect(puts).toEqual([{ turn_context_enabled: true },
       { operation: "outbound_gateway.update", outbound_enabled: true },
       { reply_language: "en" }, { stop_enabled: true }]);
-    expect(stored).toEqual({ stop_enabled: true, completion_turns: "off", ledger_enabled: false });
+    expect(stored).toEqual({ stop_enabled: true, completion_turns: "dm_only", completion_turns_is_default: true, ledger_enabled: false });
     expect(context).not.toHaveProperty("outbound_enabled");
     expect(context).not.toHaveProperty("enabled");
   });
@@ -280,21 +284,32 @@ describe("Chat settings", () => {
     expect((container.querySelector("input[id$=-outbound]") as HTMLInputElement).checked).toBe(false);
   });
 
-  it("switches the Manager's completion turns on alone, and shows the day's counts", async () => {
+  it("shows the completion setting as default, explicit dm_only or off, and saves each as its own payload", async () => {
     await act(async () => root.render(<ChatSettingsSection />));
-    const select = container.querySelector("select") as HTMLSelectElement;
-    expect(select.value).toBe("off");
+    const select = () => container.querySelector("select") as HTMLSelectElement;
+    const choose = async (value: string) => act(async () => {
+      select().value = value;
+      select().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(select().value).toBe("default");  // unset: the default, not an explicit dm_only
+    expect(select().textContent).toContain("Default (direct chats and the console; scheduled runs excluded)");
+    expect(select().textContent).toContain("Direct chats, the console and scheduled runs");
+    expect(container.textContent).not.toContain("Off by default");
     expect(container.textContent).toContain("3 told by the Manager");
     expect(container.textContent).toContain("2 sent as the notice after a turn (it took over 2 minutes 1, waited 15 minutes 1)");
     expect(container.textContent).toContain("1 notice without a turn");
     expect(container.textContent).toContain("$0.04 on turns");
     expect(container.textContent).not.toContain("fell back");
-    await act(async () => {
-      select.value = "dm_only";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await choose("dm_only");  // an explicit dm_only can be stored from the default
     expect(puts).toEqual([{ completion_turns: "dm_only" }]);
-    expect((container.querySelector("select") as HTMLSelectElement).value).toBe("dm_only");
+    expect(select().value).toBe("dm_only");
+    await choose("off");
+    expect(puts.at(-1)).toEqual({ completion_turns: "off" });
+    expect(select().value).toBe("off");
+    await choose("default");  // choosing the default clears the stored value
+    expect(puts.at(-1)).toEqual({ completion_turns: null });
+    expect(select().value).toBe("default");
+    expect(puts).toHaveLength(3);
   });
 
   it("enables turn context alone and lists bots that cannot identify the operator", async () => {
@@ -351,7 +366,7 @@ describe("Chat settings", () => {
     root = createRoot(container);
     await act(async () => root.render(<ChatSettingsSection />));
     expect(container.textContent).toContain("Task-end counts are unavailable");
-    expect((container.querySelector("select") as HTMLSelectElement).value).toBe("off");
+    expect((container.querySelector("select") as HTMLSelectElement).value).toBe("default");
   });
 
   it("turns the ledger on and names the bots that have no operator id", async () => {

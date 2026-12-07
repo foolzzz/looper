@@ -19,7 +19,7 @@ import pytest
 
 from agent_fixtures import profile_json
 from fake_claude import fake_claude
-from looper.agents import profile_registry
+from looper.agents import profile_registry, proc_tree
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageEnvelope, MessageType
 from looper.agents.tiers import manager as manager_module
@@ -233,13 +233,13 @@ def _new_chat(monkeypatch: pytest.MonkeyPatch, agent_db: Any, tmp_path: Path, me
     spawned: list[list[str]] = []
     stopped: list[bool] = []
     stopped_by_first: list[bool] = []
-    real_exec = asyncio.create_subprocess_exec
+    real_exec = proc_tree._start_process
 
     async def _exec(*args: Any, **kwargs: Any) -> Any:
         spawned.append([str(a) for a in args])
         return await real_exec(*args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec)
+    monkeypatch.setattr(proc_tree, "_start_process", _exec)
     log = tmp_path / "claude.log"
 
     async def _run() -> list[str]:
@@ -329,7 +329,10 @@ class TestNewSessionWithProfile:
 
 def test_a_stop_during_the_handoff_keeps_the_old_session_and_the_next_message_hands_off_again(
         agent_db: Any, tmp_path: Path) -> None:
+    from looper.agents.agent_settings import AgentType
+    from looper.agents.system_prompt import SystemPrompt
     from looper.agents.tiers.manager import StopResult, _Process
+    from tests.runtime_model_helpers import builtin_launch
     from tests.test_manager_stop import _manager, _replies, _Session
 
     async def run() -> None:
@@ -338,7 +341,8 @@ def test_a_stop_during_the_handoff_keeps_the_old_session_and_the_next_message_ha
         manager._session_loaded = True
         manager._sessions["main"].session_id, manager._sessions["main"].session_runtime = "old-session", "omp"
         session.started = True
-        manager._process = _Process(["claude"], None, None, None)  # type: ignore[arg-type]
+        launch = builtin_launch(role=AgentType.MANAGER)
+        manager._process = _Process(["claude"], None, SystemPrompt("Manager"), launch)
         stops: list[str] = []
         session.stop = AsyncMock(side_effect=lambda **kw: stops.append("stop"))  # type: ignore[method-assign]
         first = _web("你好", 0)

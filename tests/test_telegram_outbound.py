@@ -3,6 +3,7 @@ import asyncio
 import json
 import time
 
+import httpx
 import pytest
 
 from looper.agents import chat_settings
@@ -102,10 +103,19 @@ def test_request_retries_telegram_429_before_ptb_parsing():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('failure,expected', [('connect', 'transient'), ('timeout', 'unknown'),
-                                             ('rejected', 'rejected')])
+# Only failures that cannot reach Telegram are transient. A possibly written request stays unknown to avoid sending twice.
+@pytest.mark.parametrize('failure,expected', [
+    pytest.param(httpx.ConnectError, 'transient', id='connect-error-transient'),
+    pytest.param(httpx.ConnectTimeout, 'transient', id='connect-timeout-transient'),
+    pytest.param(httpx.PoolTimeout, 'transient', id='pool-timeout-transient'),
+    pytest.param(httpx.ReadTimeout, 'unknown', id='read-timeout-unknown'),
+    pytest.param(httpx.WriteError, 'unknown', id='write-error-unknown'),
+    pytest.param(httpx.WriteTimeout, 'unknown', id='write-timeout-unknown'),
+    pytest.param(httpx.ReadError, 'unknown', id='read-error-unknown'),
+    pytest.param(httpx.RemoteProtocolError, 'unknown', id='remote-protocol-error-unknown'),
+    pytest.param('rejected', 'rejected', id='http-400-rejected'),
+])
 def test_request_classifies_delivery_certainty(failure, expected):
-    import httpx
     from telegram.error import NetworkError
     from looper.agents.channels.outbound import classify
     from looper.agents.channels.telegram_request import GatedRequest, TelegramWriteError
@@ -114,7 +124,7 @@ def test_request_classifies_delivery_certainty(failure, expected):
         async def http(**kwargs):
             if failure == 'rejected':
                 return 400, b'{"ok":false,"description":"Bad Request"}'
-            cause = httpx.ConnectError('connect failed') if failure == 'connect' else httpx.ReadTimeout('lost')
+            cause = failure('synthetic')
             raise NetworkError('synthetic network error') from cause
 
         class Once:

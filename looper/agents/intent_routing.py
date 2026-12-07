@@ -111,11 +111,19 @@ async def _execute(envelope: MessageEnvelope, *, platform: Any, number: int, lab
                    argument: str | None, channel: str, context: dict, sender: Any, group: bool,
                    card_press: card_actions.Press | None = None) -> str:
     via = "dashboard" if channel == "web" else "lark" if is_lark(channel) else "telegram"
+    origin_route = envelope.metadata.get("reply_route")
+    reply_in_thread = (
+        origin_route["reply_in_thread"]
+        if isinstance(origin_route, dict) and isinstance(origin_route.get("reply_in_thread"), bool)
+        else (True if is_lark(channel) and group and isinstance(context.get("thread_id"), str) and context["thread_id"]
+              else None)
+    )
     origin = None if channel == "web" else {
         "channel": channel, "channel_id": envelope.source.agent_id,
         "chat": str(context.get("chat_id") or ""), "sender": str(sender) if sender else None,
         "group": group, "manager_id": envelope.target.agent_id, "correlation_id": envelope.correlation_id,
-        "message_id": context.get("message_id")}
+        "message_id": context.get("message_id"),
+        **({"reply_in_thread": reply_in_thread} if reply_in_thread is not None else {})}
     try:
         row = await get_pool().fetchrow("SELECT * FROM intents WHERE id=$1", number)
         if row is None:

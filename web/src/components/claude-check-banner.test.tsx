@@ -32,3 +32,21 @@ it.each(cases)("renders the server's safe detail and fix for $name", async ({ ex
     act(() => root.unmount());
   }
 });
+
+it("shows a process confinement failure without asking for a restart", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: { checks: [
+    { id: "process_confinement", label: "Process confinement", status: "fail",
+      detail: "the host cannot enforce process confinement", fix: "run looper doctor" },
+  ] } })));
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<ClaudeCheckBanner />));
+    const text = host.querySelector('[role="alert"]')?.textContent ?? "";
+    expect(text).toContain("Process confinement: the host cannot enforce process confinement.");
+    expect(text).toContain("looper doctor");
+    expect(text).not.toContain("looper serve");
+  } finally {
+    act(() => root.unmount());
+  }
+});

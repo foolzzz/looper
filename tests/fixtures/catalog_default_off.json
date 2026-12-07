@@ -80,10 +80,10 @@
         "looper_agent_profiles": "5ecd662ae047d06a5e08906b3c481d30f568b6bd9f7927fbca75be82da1448e3",
         "looper_providers": "e41cb05182735e9fff7ea8bfaa38ef3fafa89a3eab1756eee53c06e10e04c3e4",
         "looper_models": "1d57e1713f8498fab540139c53521e0b21475108b64e7400278a3d78580b99b6",
-        "looper_catalog": "fe98c0b9f1601ab75ad9f0a1098fb2ac9ad3919e4c1133d01645b193ae78239a",
+        "looper_catalog": "a29829d52282642f1df1a48b12e1422c7d76c372fbd8d6275c8dfc6bc597faab",
         "looper_config_export": "6eda87d8131ee2b8b89ad338e24d9723f0ee2687b30a360f618fc86ad28ddf5d",
         "looper_costs": "dffe80c6f8504b28d98d9a686e58c4e12d0428e79fa641a6e96d0932c853de31",
-        "looper_settings": "33c5dc1d7804e71134793236675ac20a90b590f2f502ff44463d7704974b9eb6",
+        "looper_settings": "9f36f42a67f30c55b24b2f030f5c5da841eb1b95d75f03ae61ed7811109d294c",
         "looper_schedules": "4cc4d43a3fe8b5915bb1ce684a95f4e6bee6963d1179311e762946600511e0da",
         "looper_confirm": "e55b2721cbc528bbce0b6b2d4d5a66981e70496fdce49d4318da01a05f2960ed"
       }
@@ -121,10 +121,10 @@
         "looper_agent_profiles": "5ecd662ae047d06a5e08906b3c481d30f568b6bd9f7927fbca75be82da1448e3",
         "looper_providers": "e41cb05182735e9fff7ea8bfaa38ef3fafa89a3eab1756eee53c06e10e04c3e4",
         "looper_models": "1d57e1713f8498fab540139c53521e0b21475108b64e7400278a3d78580b99b6",
-        "looper_catalog": "fe98c0b9f1601ab75ad9f0a1098fb2ac9ad3919e4c1133d01645b193ae78239a",
+        "looper_catalog": "a29829d52282642f1df1a48b12e1422c7d76c372fbd8d6275c8dfc6bc597faab",
         "looper_config_export": "6eda87d8131ee2b8b89ad338e24d9723f0ee2687b30a360f618fc86ad28ddf5d",
         "looper_costs": "dffe80c6f8504b28d98d9a686e58c4e12d0428e79fa641a6e96d0932c853de31",
-        "looper_settings": "33c5dc1d7804e71134793236675ac20a90b590f2f502ff44463d7704974b9eb6",
+        "looper_settings": "9f36f42a67f30c55b24b2f030f5c5da841eb1b95d75f03ae61ed7811109d294c",
         "looper_schedules": "4cc4d43a3fe8b5915bb1ce684a95f4e6bee6963d1179311e762946600511e0da",
         "looper_task_pipeline": "6d0c74ca22e8a4bea418c1a1880787df89d863c666ef04c5da2399f539654b03",
         "looper_gates": "d5e2e0bd95fb90ebbfea3a981e8feddaacefd0e06b7b2ac64a589b59fd43d683"
@@ -162,7 +162,7 @@
       ],
       "each": {
         "looper_room_roster": "e90d16a84b634e09f0a48a3ef9848807d7f2b4eb1a8c4e693d82aa70c9586b06",
-        "looper_room_post": "1cb010b12264926cea5dd8e6d3ad84f34675418629e5e6757903a44251731e10",
+        "looper_room_post": "76025cc22a266c2143bea6f2c23f5417c3c9d4892a8e834b6fc3cdc8485a6fa2",
         "looper_room_inbox": "68d404f55577fb9299c636a87183d2e407b3fe3d57d320853f2916dcc58d3584",
         "looper_room_read": "faf745d04ab72dd09aa48dd99576aafd0c850db9c3a35556d5de43b8e4ab47f5",
         "looper_room_watch": "9eb62dc1c62dd979d6bbce8df1f7e6ed6be8e07cbeffabc8df40376b2738f629"

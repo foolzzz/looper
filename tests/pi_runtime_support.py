@@ -17,5 +17,5 @@ def provider(**fields: Any) -> ProviderSpec:
 
 def launch(provider: ProviderSpec, model: str = "selected", effort: str = "high") -> Launch:
     profile = resolved_profile("agent-pi", "pi/test", RuntimeSpec("rt-pi", "pi", "pi"), provider, model, effort)
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 

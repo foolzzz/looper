@@ -240,9 +240,13 @@ class Turn:
         await self.gate.wait()
         return {"text": "written", "is_error": False, "ran": True}
 
-    async def drain_tools(self):
+    async def drain_tools(self, timeout=None):
+        from looper.agents.runtimes.runner import turn as turn_module
         if self.gate:
-            await self.gate.wait()
+            try:
+                await asyncio.wait_for(self.gate.wait(), turn_module.join_seconds() if timeout is None else timeout)
+            except TimeoutError:
+                pass
 
     async def finish(self, params):
         from types import SimpleNamespace
@@ -1418,6 +1422,25 @@ def test_busy_runner_answering_health_is_not_reaped(runners, monkeypatch):
             finally:
                 gate.set()
     run(exercise())
+
+
+def test_stopping_with_a_never_returning_tool_ends_within_the_shutdown_bound(runners, monkeypatch):
+    from looper.agents.runtimes.runner import turn as turn_module
+    monkeypatch.setattr(turn_module, "SHUTDOWN_TOOL_JOIN_SECONDS", 0.3)
+
+    async def exercise():
+        started = asyncio.get_running_loop().time()
+        turn = CountingTurn(asyncio.Event())  # the gate is never set: the tool call never returns
+        async with runners(tool=True, settle_file=True) as (owner, processes):
+            lease = await owner.acquire("fake")
+            sid = await lease.open_session(NEW)
+            await lease.bridge.begin_turn(sid, "trace", [].append, turn, text="write")
+            await turn.entered.wait()
+            started = asyncio.get_running_loop().time()
+        assert asyncio.get_running_loop().time() - started < 4
+        assert all(process.returncode is not None for process in processes)
+    from test_runner_tool_join_deadline import hard
+    hard(exercise, 20)
 
 
 def test_health_timeout_loses_only_the_hung_member_and_replaces_on_demand(runners, monkeypatch, caplog):
