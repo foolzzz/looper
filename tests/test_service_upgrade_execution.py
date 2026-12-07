@@ -2276,8 +2276,9 @@ def skip_sync(dependency_upgrade, tmp_path):
         running_tree=dict(_TREE), target_tree={**_TREE, "looper/agents/service.py": "target service",
                                                 "looper/agents/upgrade_helpers.py": "new module", "docs/guide.md": "new"},
         head=_RUNNING_HEAD, origin={"url": tmp_path.as_uri(), "dir_info": {"editable": True}},
-        looper_record=True, syncs=[], check_exit=None, refresh_fails=False, refresh_interrupts=False,
-        install_at_merge=False, during_drain=None, before_refresh=None, fail_first_start=False, git=[],
+        looper_record=True, syncs=[], check_exit=None, check_raises=None, refresh_fails=False,
+        refresh_interrupts=False, install_at_merge=False, during_drain=None, before_refresh=None,
+        fail_first_start=False, git=[],
         commands=dependency_upgrade.commands)
     base = deployment.host.run
 
@@ -2300,6 +2301,8 @@ def skip_sync(dependency_upgrade, tmp_path):
     def execute(argv, **kwargs):
         if argv[:2] == ["git", "-C"]:
             case.git.append(list(argv[3:]))
+            if "reset" in argv:
+                deployment.scenario.current = manifest()  # the checkout is back on the old version
         if argv[:2] == ["uv", "sync"]:
             env, project = kwargs["env"], Path(argv[argv.index("--project") + 1])
             stage = ("check" if "--check" in argv else "prepare" if project != deployment.host.cwd else
@@ -2309,6 +2312,8 @@ def skip_sync(dependency_upgrade, tmp_path):
             if stage == "prepare":
                 (project / "uv.lock").write_text(case.target_lock)  # the target's resolution
             if stage == "check":
+                if case.check_raises is not None:
+                    raise case.check_raises
                 if case.check_exit is not None:
                     return subprocess.CompletedProcess(argv, case.check_exit, "", "error: unexpected argument")
                 lacking = _locked_packages((project / "uv.lock").read_text()) - _installed(env["UV_PROJECT_ENVIRONMENT"])
@@ -2320,6 +2325,10 @@ def skip_sync(dependency_upgrade, tmp_path):
                 return subprocess.CompletedProcess(argv, 1, "", "refresh failed")
             if stage == "after_start" and case.refresh_interrupts:
                 raise SystemExit(128 + signal.SIGTERM)  # what the deployment's signal handler raises
+            if any(command[:1] == ["reset"] for command in case.git):
+                # The base stand-in treats the second offline sync as the target install. This one
+                # re-synced the previous environment after the checkout was reset.
+                return subprocess.CompletedProcess(argv, 0, "", "")
         if "merge" in argv:
             deployment.scenario.current = deployment.scenario.target  # the checkout now holds the target's code
             if case.install_at_merge:
@@ -2356,7 +2365,7 @@ def skip_sync(dependency_upgrade, tmp_path):
     deployment.host.system_operation, deployment.host.get_components = system_operation, get_components
     deployment.host.get_status = get_status
 
-    def upgrade():
+    def upgrade(*extra):
         lock = deployment.host.cwd / "uv.lock"
         if case.running_lock is None:
             lock.unlink(missing_ok=True)
@@ -2367,7 +2376,7 @@ def skip_sync(dependency_upgrade, tmp_path):
             record.mkdir(parents=True, exist_ok=True)
             if case.origin is not None:
                 (record / "direct_url.json").write_text(json.dumps(case.origin))
-        return cli.main(["service", "upgrade"])
+        return cli.main(["service", "upgrade", *extra])
 
     deployment.host.run = execute
     _populate(live, dict(_LOCKED, pytest="9.0.0"))
@@ -2407,7 +2416,7 @@ def test_identical_dependencies_skip_the_sync_inside_the_outage(skip_sync, capsy
     "pyproject_scripts", "new_directory", "pyproject_unparsable", "unreadable_live", "installed_after_check",
     "lock_rewritten_during_drain", "lock_removed_during_drain", "head_moved_during_drain", "installed_during_drain",
     "setup_py", "setup_cfg_added", "new_top_level_package", "new_top_level_directory",
-    "new_directory_in_another_package", "no_discovery_config"])
+    "new_directory_in_another_package", "no_discovery_config", "comparison_raises"])
 def test_any_difference_keeps_the_full_sync_after_the_stop(skip_sync, tmp_path, capsys, change):
     site = _site(skip_sync.live)
     lock = skip_sync.deployment.host.cwd / "uv.lock"
@@ -2433,6 +2442,8 @@ def test_any_difference_keeps_the_full_sync_after_the_stop(skip_sync, tmp_path, 
         _populate(skip_sync.live, {"httpx": "0.27.0"})
     elif change == "check_cannot_run":
         skip_sync.check_exit = 2
+    elif change == "comparison_raises":  # the verdict itself raises; any error keeps the full sync
+        skip_sync.check_raises = OSError("unreadable snapshot")
     elif change == "looper_not_editable":
         skip_sync.origin = {"url": tmp_path.as_uri(), "dir_info": {}}
     elif change == "looper_other_checkout":
@@ -2513,19 +2524,68 @@ def test_a_refresh_that_breaks_the_import_is_synced_again_and_alerts(skip_sync, 
     assert ("UV_PROJECT_ENVIRONMENT=" in captured.out) is not repaired  # the P1 alert names the repair command
 
 
-def test_a_target_that_fails_to_start_after_the_skip_is_synced_before_the_retry(skip_sync):
+def test_a_target_that_fails_to_start_after_the_skip_rolls_back_to_the_old_version(skip_sync, capsys):
+    """A wrong skip that leaves the new version unable to start restores the old checkout and restarts it."""
     deployment = skip_sync.deployment
     skip_sync.fail_first_start = True
     assert skip_sync.upgrade() == 1
-    # The outage left the sync out; the recovery runs it on the stopped unit, then starts once more.
+    resets = [argv for argv in skip_sync.git if argv[:2] == ["reset", "--hard"]]
+    assert resets and resets[-1][-1] == _RUNNING_HEAD
+    # The outage left the sync out. Recovery re-syncs the previous environment, then starts the old version.
     assert _stages(skip_sync) == ["prepare", "check", "after_start"]
-    retry = skip_sync.syncs[-1]
-    assert retry.events.count("start") == 1 and retry.events.count("stop") == 2  # between the second stop and start
-    assert retry.env["UV_OFFLINE"] == "1" and retry.project == deployment.host.cwd
+    repair = skip_sync.syncs[-1]
+    assert repair.events.count("start") == 1 and repair.events.count("stop") == 2
+    assert repair.env["UV_OFFLINE"] == "1" and repair.project == deployment.host.cwd
+    assert (deployment.host.cwd / "uv.lock").read_text() == skip_sync.running_lock
     assert deployment.events.count("start") == 2 and deployment.state.running
+    assert deployment.scenario.current.version == "1.0.0"
     data = report(deployment)
     assert data["status"] == "failed" and data["dependency_sync"].startswith("skipped")
-    assert data["dependency_sync_before_retry"] == "ok" and "editable_refresh" not in data
+    assert data["rollback"] == "old version restored" and data["rolled_back_to"] == _RUNNING_HEAD
+    assert data["running_code_fingerprint"] == "a" * 64
+    assert "editable_refresh" not in data and "dependency_sync_before_retry" not in data
+    assert "--full-sync" in capsys.readouterr().err
+
+
+def test_dry_run_says_whether_the_outage_will_skip_the_sync(skip_sync, capsys):
+    assert skip_sync.upgrade("--dry-run") == 0
+    assert "dependency sync would skip:" in capsys.readouterr().out
+    assert "drain" not in skip_sync.deployment.events and "stop" not in skip_sync.deployment.events
+    assert _stages(skip_sync) == ["prepare", "check"]
+
+
+def test_dry_run_says_the_outage_will_sync_when_the_lock_changed(skip_sync, capsys):
+    skip_sync.target_lock = _lock("1.0.1", versions={"anyio": "4.10.0"})
+    assert skip_sync.upgrade("--dry-run") == 0
+    output = capsys.readouterr().out
+    assert "dependency sync would run:" in output and "differently" in output
+    assert "stop" not in skip_sync.deployment.events
+
+
+def test_dry_run_says_the_outage_will_sync_when_the_check_raises(skip_sync, capsys):
+    skip_sync.check_raises = OSError("unreadable snapshot")
+    assert skip_sync.upgrade("--dry-run") == 0
+    output = capsys.readouterr().out
+    assert "dependency sync would run:" in output and "unreadable snapshot" in output
+    assert "stop" not in skip_sync.deployment.events
+
+
+def test_full_sync_forces_the_sync_inside_the_outage(skip_sync, capsys):
+    assert skip_sync.upgrade("--full-sync") == 0
+    assert _stages(skip_sync) == ["prepare", "check", "after_stop"]
+    data = report(skip_sync.deployment)
+    assert data["dependency_sync"].startswith("full:") and "--full-sync" in data["dependency_sync"]
+    assert "editable_refresh" not in data
+    captured = capsys.readouterr()
+    assert "dependency sync running" in captured.err
+    assert "dependency sync full:" in captured.out
+
+
+def test_dry_run_with_full_sync_says_the_outage_will_run_without_resolving(skip_sync, capsys):
+    assert skip_sync.upgrade("--dry-run", "--full-sync") == 0
+    assert "dependency sync would run: --full-sync forces the sync inside the outage" in capsys.readouterr().out
+    assert skip_sync.syncs == []
+    assert "stop" not in skip_sync.deployment.events
 
 
 @pytest.mark.parametrize("changed", ["lock", "packages"])

@@ -1777,11 +1777,15 @@ def _sync_skip_reason(prepared: _PreparedDependencies | None, environment: Path,
 @dataclass
 class _DeferredInstall:
     """Facts the installer reports to the plan, and the work it moved out of the outage. ``recheck`` names what
-    changed since the pre-drain verdict (None: nothing), right before the refresh."""
+    changed since the pre-drain verdict (None: nothing), right before the refresh. ``rollback`` restores the
+    checkout the outage merged, and is set only when the sync was left out."""
     report: dict
     refresh: Callable[[], None] | None = None
     recheck: Callable[[], str | None] | None = None
     repair_hint: str = ""
+    force_full: bool = False
+    previous: str | None = None
+    rollback: Callable[[ServiceError], ServiceError] | None = None
 
 
 def _read_lock(path: Path) -> bytes | None:
@@ -1824,8 +1828,12 @@ def _prepare_checkout_dashboard(host: Host, source: str):
 
 
 def _restore_checkout(host: Host, previous: str, saved_lock: bytes | None, command: list[str],
-                      environment: Mapping[str, str], failure: ServiceError) -> ServiceError:
+                      environment: Mapping[str, str], failure: ServiceError, *,
+                      cause: str | None = None) -> ServiceError:
     """Put the checkout back on the commit it had before the merge so the old version can restart."""
+    why = cause or f"installing the target's dependencies failed after the stop ({failure})"
+    closing = ("run `looper service upgrade --full-sync`" if cause
+               else "fix the cause and run looper service upgrade again")
     try:
         _checked(host, ["git", "-C", str(host.cwd), "reset", "--hard", previous], installing=True)
         lock = host.cwd / "uv.lock"
@@ -1835,7 +1843,7 @@ def _restore_checkout(host: Host, previous: str, saved_lock: bytes | None, comma
             lock.unlink()
     except (ServiceError, OSError) as exc:
         stuck = _InstallFailed(
-            f"installing the target's dependencies failed after the stop ({failure}) and the checkout could not be "
+            f"{why} and the checkout could not be "
             f"reset to {previous} ({exc}); the service is stopped and was NOT restarted, because the checkout is on "
             f"the target commit with the old environment. Next step: run `git -C {host.cwd} reset --hard {previous}`, "
             "then `looper service restart`")
@@ -1847,9 +1855,9 @@ def _restore_checkout(host: Host, previous: str, saved_lock: bytes | None, comma
         environment_state = "the previous environment was re-synced"
     except ServiceError as exc:
         environment_state = f"re-syncing the previous environment failed too ({exc}); its packages are unverified"
-    return _InstallFailed(f"installing the target's dependencies failed after the stop ({failure}); the target was "
+    return _InstallFailed(f"{why}; the target was "
                           f"not installed, the checkout was reset to {previous} and {environment_state}; the previous "
-                          "version is being restarted; fix the cause and run looper service upgrade again")
+                          f"version is being restarted; {closing}")
 
 
 def _install_target(host: Host, source: str, *, wheel: bool, build_web: bool,
@@ -1909,9 +1917,14 @@ def _install_target(host: Host, source: str, *, wheel: bool, build_web: bool,
         command = _sync_command(host, host.cwd)
         # The lock the real sync would start from (after the merge, in case the repository tracks it) and the HEAD
         # the target was merged onto must be the ones the verdict was taken on.
-        skip, reason = (_sync_skip_reason(prepared_dependencies, sync_environment, _read_lock(lock), previous)
-                        if deferred is not None else (False, "no verdict was passed to the installer"))
+        if deferred is not None and deferred.force_full:
+            skip, reason = False, "--full-sync forces the sync inside the outage"
+        elif deferred is not None:
+            skip, reason = _sync_skip_reason(prepared_dependencies, sync_environment, _read_lock(lock), previous)
+        else:
+            skip, reason = False, "no verdict was passed to the installer"
         if deferred is not None:
+            deferred.previous = previous
             deferred.report["dependency_sync"] = ("skipped: " if skip else "full: ") + reason
         print(f"dependency sync {'skipped' if skip else 'running'} after the stop: {reason}", file=sys.stderr, flush=True)
         if skip:
@@ -1922,6 +1935,10 @@ def _install_target(host: Host, source: str, *, wheel: bool, build_web: bool,
             deferred.refresh = lambda: _checked(host, command, installing=True, env={**environment, "UV_OFFLINE": "1"})
             deferred.recheck = lambda: prepared_dependencies.changed(sync_environment, _read_lock(lock))
             deferred.repair_hint = f"UV_PROJECT_ENVIRONMENT={shlex.quote(str(sync_environment))} {shlex.join(command)}"
+            deferred.rollback = lambda failure: _restore_checkout(
+                host, previous, saved_lock, command, environment, failure,
+                cause="the target failed to start after the dependency sync was left out of the outage "
+                      f"({failure})")
         else:
             try:
                 _checked(host, command, installing=True, env={**environment, "UV_OFFLINE": "1"})
@@ -1931,6 +1948,26 @@ def _install_target(host: Host, source: str, *, wheel: bool, build_web: bool,
         return None
     _swap_directory(prepared_web.directory, host.cwd / "web/dist")
     return prepared_web.expected
+
+
+def _dependency_sync_line(report: dict) -> str:
+    """The deploy readback line. The same text is ``dependency_sync`` in the JSON log line."""
+    if "dependency_sync" not in report:
+        return ""
+    return f"dependency sync {report['dependency_sync']}\n"
+
+
+def _sync_preview_line(host: Host, source: str, environment: Path, *, full_sync: bool) -> str:
+    """What the outage will do with the dependency sync, computed without stopping the service."""
+    if full_sync:
+        return "dependency sync would run: --full-sync forces the sync inside the outage"
+    try:
+        prepared = _prepare_checkout_dependencies(host, source, environment)
+        head = _checked(host, ["git", "-C", str(host.cwd), "rev-parse", "--verify", "HEAD"])
+        skip, reason = _sync_skip_reason(prepared, environment, _read_lock(host.cwd / "uv.lock"), head)
+    except (ServiceError, OSError) as exc:
+        skip, reason = False, f"the dependency check failed ({exc})"
+    return f"dependency sync would {'skip' if skip else 'run'}: {reason}"
 
 
 def _deploy_report(report: dict, log_path: Path | None) -> str:
@@ -2345,15 +2382,18 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                         _stop_with_renewal(mgr, renew)
                     if host.port_in_use(port, address):
                         raise port_conflict()
-                    if deferred is not None and deferred.refresh is not None:
-                        # The outage left the sync out and the target did not come up: bring the environment in
-                        # line with the checkout before starting again.
-                        refresh, deferred.refresh = deferred.refresh, None
-                        try:
-                            refresh()
-                            report["dependency_sync_before_retry"] = "ok"
-                        except (ServiceError, OSError) as sync_error:
-                            report["dependency_sync_before_retry"] = f"failed: {sync_error}"
+                    if deferred is not None and deferred.rollback is not None and deferred.refresh is not None:
+                        # The outage left the sync out and the target did not come up. Do not sync the new lock
+                        # under a version that has not served: put the old checkout back and start that.
+                        deferred.refresh = None
+                        failure = exc if isinstance(exc, ServiceError) else ServiceError(str(exc))
+                        restored = deferred.rollback(failure)
+                        report["rollback"] = "failed" if restored.keep_stopped else "old version restored"
+                        report["rollback_detail"] = str(restored)
+                        if not restored.keep_stopped:
+                            report["rolled_back_to"] = deferred.previous
+                        if restored.keep_stopped:
+                            raise restored
                     _start_and_wait(mgr, port, log_path, timeout, root, address)
             except Exception as cancel_error:
                 report["recovery_error"] = str(cancel_error)
@@ -2402,12 +2442,13 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
         readiness = "starting: yes; still starting; do not restart it" if report.get("starting") else f"serving: {serving}"
         hint = f"; run `{report['restart_hint']}`" if "restart_hint" in report else ""
         error, separator, detail = str(exc).partition("\n")
-        raise ServiceError(f"{error}; {readiness}{hint}{separator}{detail}\n{line}") from exc
+        raise ServiceError(f"{error}; {readiness}{hint}{separator}{detail}\n{_dependency_sync_line(report)}{line}") from exc
     return (f"plan       {plan.kind.value}\n"
             + "\n".join("reason     " + reason for reason in plan.reasons)
             + f"\nrunning code fingerprint {report['running_code_fingerprint']}, "
               f"installed package version {report['installed_package_version']}\n"
             + "".join(f"warning    {alert['level']}: {alert['message']}\n" for alert in report.get("alerts", []))
+            + _dependency_sync_line(report)
             + _deploy_report(report, log_path))
 
 
@@ -2472,7 +2513,7 @@ def _checkout_sync_environment(host: Host) -> Path:
 def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dry_run: bool = False,
             timeout: float = DEFAULT_START_TIMEOUT_SECONDS, drain_timeout: float = 1200, turns_timeout: float = 180,
             no_force: bool = False, preflight_wait: float = 0, backup_before_stop: bool = False,
-            skip_ops_check: bool = False) -> str:
+            skip_ops_check: bool = False, full_sync: bool = False) -> str:
     """Compute a plan before mutating files; stop the old interpreter before a full install."""
     from .. import components
     from ..upgrade import UpgradeKind, UpgradePlan, decide, scan_keepers
@@ -2562,12 +2603,14 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
                 "changed    " + (", ".join(plan.changed_components) or "none"),
                 *((f"keepers    on ({len(keepers)} live)",) if keeper_on else ()),
                 *("reason     " + reason for reason in plan.reasons)]
+            if not wheel and dependencies and sync_environment is not None:
+                lines.append(_sync_preview_line(host, source, sync_environment, full_sync=full_sync))
             if plan.kind == UpgradeKind.FULL:
                 lines.extend(_full_dry_run_ended_run_lines(status))
             return "\n".join(lines)
         with ExitStack() as preparation:
             prepared_web, prepared_dependencies = None, None
-            deferred = _DeferredInstall({})
+            deferred = _DeferredInstall({}, force_full=full_sync)
 
             def prepare() -> None:
                 nonlocal prepared_web, prepared_dependencies
