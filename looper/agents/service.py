@@ -1713,6 +1713,39 @@ def _drain_summary(blockers: dict) -> str:
     return "; ".join(f"{key}={json.dumps(value, sort_keys=True)}" for key, value in blockers.items())
 
 
+def _run_started(row: dict) -> datetime | None:
+    raw = row.get("since")
+    if not isinstance(raw, str):
+        return None
+    try:
+        started = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return started if started.tzinfo is not None else started.replace(tzinfo=timezone.utc)
+
+
+def _full_dry_run_ended_run_lines(status: dict) -> list[str]:
+    # A FULL upgrade ends every run still active at the deadline, keepable or not.
+    runs = ((status.get("drain") or {}).get("waiting") or {}).get("runs") or []
+    if not runs:
+        return []
+    now = datetime.now(timezone.utc)
+    distant = datetime.max.replace(tzinfo=timezone.utc)
+    lines = []
+    for row in sorted(runs, key=lambda row: (_run_started(row) is None, _run_started(row) or distant,
+                                              str(row.get("worker_id") or ""))):
+        started = _run_started(row)
+        running = "?" if started is None else str(int(max(0, (now - started).total_seconds())))
+        lines.append("run        task={task} step={step} role={role} running={running}".format(
+            task=json.dumps(str(row.get("task_id") or ""), ensure_ascii=False),
+            step=json.dumps(str(row.get("step") or ""), ensure_ascii=False),
+            role=json.dumps(str(row.get("role") or ""), ensure_ascii=False),
+            running=running))
+    lines.append(f"total      {len(lines)}")
+    lines.append("Runs still active at the deadline are ended and dispatched again as the same attempt after the restart.")
+    return lines
+
+
 def _stop_with_renewal(mgr: _Manager, renew: Callable[[], None] | None) -> None:
     # Both systemctl stop and launchd's unload wait can outlast the drain lease.
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -2180,11 +2213,14 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
                 raise ServiceError(f"{destination} is not the service's dashboard in {package_root}")
         wheel_environment = _wheel_install_environment(host, package_root) if wheel else None
         if dry_run:
-            return "\n".join((f"plan       {plan.kind.value}", f"target     {target.version}",
+            lines = [f"plan       {plan.kind.value}", f"target     {target.version}",
                 f"running    {running.version} (loaded {running.loaded_at})",
                 "changed    " + (", ".join(plan.changed_components) or "none"),
                 *((f"keepers    on ({len(keepers)} live)",) if keeper_on else ()),
-                *("reason     " + reason for reason in plan.reasons)))
+                *("reason     " + reason for reason in plan.reasons)]
+            if plan.kind == UpgradeKind.FULL:
+                lines.extend(_full_dry_run_ended_run_lines(status))
+            return "\n".join(lines)
         with ExitStack() as preparation:
             prepared_web = None
 

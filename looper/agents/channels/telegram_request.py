@@ -11,6 +11,7 @@ import httpx
 from telegram.error import TelegramError
 from telegram.request import HTTPXRequest
 
+from .base import note_transport_accepted
 from .outbound import ErrorClass, WriteKind
 
 
@@ -71,7 +72,10 @@ class GatedRequest(HTTPXRequest):
         if method in WRITE_METHODS and self.startup_gate is not None:
             await self.startup_gate.wait(f"{self.gateway.channel_id}.{method}")
         if method not in WRITE_METHODS or not (self.enabled() or outbox_attempt.get()):
-            return await raw(url=url, **kwargs)
+            code, payload = await raw(url=url, **kwargs)
+            if method in WRITE_METHODS and code < 400:
+                note_transport_accepted()
+            return code, payload
 
         async def call():
             try:
@@ -93,6 +97,7 @@ class GatedRequest(HTTPXRequest):
                                   ErrorClass.REJECTED if code < 500 else ErrorClass.UNKNOWN)
                 raise TelegramWriteError(response.get('description') or f'Telegram HTTP {code}',
                                          classification, retry_after)
+            note_transport_accepted()
             return code, payload
 
         if outbox_attempt.get():
