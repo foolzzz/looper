@@ -11371,6 +11371,8 @@ the running service has keeper mode on, the service manager preserves keepers
 one protocol the target supports, and the adoption contract is unchanged.
 Otherwise it plans `FULL`; a systemd unit whose effective `KillMode` is not
 `process` gets only the reinstall reason before it can keep runs across restarts.
+Any change to a Worker or Reviewer tool declaration (name, description or input
+schema) requires a full restart, and the dry run lists the affected runs.
 If keeper liveness cannot be checked, the
 upgrade refuses. With keeper mode off, previews and full-drain reports retain
 their existing behavior. The upgrade refuses unless it runs with the service's
