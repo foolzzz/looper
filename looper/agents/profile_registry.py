@@ -496,7 +496,8 @@ class ResolvedAgentProfile(AgentProfile):
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> ResolvedAgentProfile:
         profile = AgentProfile.from_row(row)
-        model = ModelSpec.from_entry({name: row["model"][name] for name in ModelSpec.__dataclass_fields__})
+        model = ModelSpec.from_entry({name: row["model"][name] for name in ModelSpec.__dataclass_fields__
+                                      if name in row["model"]})
         resolved = ResolvedModel(model, provider_spec(row["provider"]), Endpoint.from_entry(row["endpoint"]))
         return cls(profile.id, profile.name, profile.runtime, profile.model_id, profile.effort,
                    profile.agent_teams, profile.custom_prompt, profile.fallback_profile_id,
@@ -1129,7 +1130,7 @@ def model_view(row: Mapping[str, Any]) -> dict[str, Any]:
                                    default_dialect(VendorType(account["vendor_type"]))).value
         if row["protocol"] == ApiProtocol.OPENAI_CHAT.value else None,
         "catalog_order": row["catalog_order"], "builtin": row["builtin"],
-        "declared_free": row["declared_free"],
+        "declared_free": declared_free,
         "profile_count": row["profile_count"], "endpoint": dict(row["endpoint"]),
         "prices": prices, "warnings": warnings,
         "created_at": row["created_at"], "updated_at": row["updated_at"],
@@ -1645,7 +1646,8 @@ async def _check_provider_profiles(conn: Any, provider: Mapping[str, Any]) -> No
     for row in await db.list_profiles(pool=conn, provider_id=provider["id"]):
         profile = AgentProfile.from_row(row)
         try:
-            model = ModelSpec.from_entry({k: row["model"][k] for k in ModelSpec.__dataclass_fields__})
+            model = ModelSpec.from_entry({k: row["model"][k] for k in ModelSpec.__dataclass_fields__
+                                          if k in row["model"]})
             await ResolvedModel(model, spec, Endpoint.from_entry(row["endpoint"])).check_available_runtime(
                 profile.runtime, profile.effort)
             check_agent_teams(profile.runtime, profile.agent_teams)
@@ -1826,7 +1828,7 @@ _MODEL_FIELDS = ("provider_id", "name", "protocol", *_MODEL_SETTINGS)
 
 
 def _resolved_model(row: Mapping[str, Any]) -> ResolvedModel:
-    model = ModelSpec.from_entry({name: row[name] for name in ModelSpec.__dataclass_fields__})
+    model = ModelSpec.from_entry({name: row[name] for name in ModelSpec.__dataclass_fields__ if name in row})
     return ResolvedModel(model, provider_spec(row["provider"]), Endpoint.from_entry(row["endpoint"]))
 
 

@@ -947,7 +947,7 @@ async def _check_profile_settings(settings: AgentSettings, role: AgentType, *, w
         selected = settings.resolved_model.model
         try:
             models = await profile_registry.list_models(provider_id=selected.provider_id)
-            catalog = tuple(ModelSpec.from_entry({name: row[name] for name in ModelSpec.__dataclass_fields__})
+            catalog = tuple(ModelSpec.from_entry({name: row[name] for name in ModelSpec.__dataclass_fields__ if name in row})
                             for row in models if row["provider_id"] == selected.provider_id
                             and row["protocol"] == selected.protocol.value)
             settings = replace(settings, pricing_catalog=catalog)

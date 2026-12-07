@@ -1280,7 +1280,7 @@ class _Importer:
                                   builtin.resolved_model.endpoint)
         self.models = {}
         for key, row in target.models.items():
-            model = ModelSpec.from_entry({k: row[k] for k in ModelSpec.__dataclass_fields__})
+            model = ModelSpec.from_entry({k: row[k] for k in ModelSpec.__dataclass_fields__ if k in row})
             self.models[key] = ResolvedModel(model, self.providers[key[0]][1], self.endpoints[(key[0], key[2])])
         self.models.setdefault((builtin.provider.name, builtin.model, builtin.resolved_model.model.protocol.value),
                                builtin.resolved_model)
