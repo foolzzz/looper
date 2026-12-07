@@ -256,24 +256,21 @@ def test_non_200_dispatch_removes_receipt_and_retries(invoke, tmp_path):
     ]
 
 
-def test_dispatch_without_run_id_removes_receipt_and_retries(invoke, tmp_path):
+@pytest.mark.parametrize("payload", [None, {}, {"workflow_run_id": 0}])
+def test_unusable_dispatch_response_keeps_receipt_and_blocks_retry(invoke, tmp_path, payload):
     entry, _, _ = invoke
     receipt = tmp_path / f"looper-release-dispatch-{TAG}"
-    dispatched = run(2, event="workflow_dispatch")
-    transport = script(
-        listed(), listed(), (200, {}),
-        listed(), listed(), (200, {"workflow_run_id": 2}),
-        listed(dispatched), listed(dispatched),
+    transport = ScriptedTransport(
+        [listed()] * 4 + [(200, payload)] + [listed()] * 4,
     )
     code, output = entry(transport)
-    assert code != 0 and TAG in output and "workflow_run_id" in output
-    assert not receipt.exists()
-    code, output = entry(transport)
-    assert code == 0 and "/runs/2" in output and "dispatched" in output
     assert receipt.is_file()
-    assert transport.calls == [
-        *POLL, *POLL, DISPATCH, *POLL, *POLL, DISPATCH, *POLL, *POLL,
-    ]
+    assert code != 0 and TAG in output and "dispatch may already have been accepted" in output
+    assert str(receipt) in output and "Check Actions before removing" in output
+    code, output = entry(transport)
+    assert code != 0 and "already attempted" in output and str(receipt) in output
+    assert receipt.is_file()
+    assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL]
 
 
 def test_request_error_keeps_receipt_and_names_it(invoke, tmp_path):

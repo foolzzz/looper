@@ -156,15 +156,18 @@ def ensure_run(
     receipt = claim_dispatch(tag)
     # A request that raises may have reached GitHub, so the receipt stays.
     result = transport.send("POST", f"{WORKFLOW}/dispatches", headers, body)
+    if result.status != 200:
+        receipt.unlink(missing_ok=True)
+        raise ValueError(f"dispatch failed (HTTP {result.status}). Check the Actions tab and token permissions")
     try:
-        if result.status != 200:
-            raise ValueError(f"dispatch failed (HTTP {result.status}). Check the Actions tab and token permissions")
         dispatch_id = json.loads(result.body)["workflow_run_id"]
         if type(dispatch_id) is not int or dispatch_id <= 0:
-            raise ValueError("dispatch returned no valid run ID. Inspect the Actions tab")
-    except (KeyError, TypeError, ValueError):
-        receipt.unlink(missing_ok=True)
-        raise
+            raise ValueError("invalid workflow_run_id")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            "dispatch returned no valid run ID and the dispatch may already have been accepted. "
+            f"Check Actions before removing the receipt at {receipt}"
+        ) from exc
 
     # Prefer the native push run and cancel only the ID returned by our POST.
     # Keep watching after the dispatch becomes visible so a late push can win.
