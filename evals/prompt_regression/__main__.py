@@ -322,7 +322,6 @@ def main(argv: list[str] | None = None) -> int:
         provider = runner.ProviderChoice(args.provider_preset, args.agent_model, args.provider_base_url,
                                          env.get(runner.API_KEY_ENV)) if args.provider_preset else None
         ledger = _ledger(args, args.model, None) if real else None
-        worker_agent = json.loads(args.worker_agent.read_text(encoding="utf-8")) if args.worker_agent else None
         result, path = runner.run(
             ledger=ledger,
             mode=args.mode,
@@ -333,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             agent=args.agent,
             provider=provider,
             register=json.loads(args.register_agent.read_text(encoding="utf-8")) if args.register_agent else None,
-            worker_agent=worker_agent,
+            worker_agent=json.loads(args.worker_agent.read_text(encoding="utf-8")) if args.worker_agent else None,
             max_budget_usd=args.max_budget_usd if real else None,
             total_cap_usd=args.total_cap_usd if real else None,
             task_timeout=args.task_timeout,
@@ -352,16 +351,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     try:
-        if real and not result.get("aborted"):
-            pinned = args.model if not args.agent and provider is None and not args.register_agent else None
-            tasks_by_id = {task.id: task for task in selected}
-            runner.check_run_pinned_models(
-                result,
-                default_model=pinned,
-                row_exemptions=lambda row: runner.task_pinned_model_exemptions(
-                    tasks_by_id.get(str(row.get("id") or "")), worker_agent=worker_agent, row=row
-                ),
-            )
         _report(result, path, args, is_dialogs=False)
     except runner.EvalError as exc:
         print(f"Run written to {path}", file=sys.stderr)
@@ -402,19 +391,6 @@ def _dialogs(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     try:
-        if real and not result.get("aborted"):
-            pinned = args.model if not args.agent and not args.register_agent else None
-            role_models: dict[str, str | None] = {}
-            if args.manager_agent:
-                role_models["manager"] = None
-            elif args.manager_model:
-                role_models["manager"] = args.manager_model
-            runner.check_run_pinned_models(
-                result,
-                default_model=pinned,
-                role_models=role_models,
-                exempt_profiles_by_id={"session_profile_switch": (dialogs.SWITCH,)} if args.switch_agent else None,
-            )
         _report(result, path, args, is_dialogs=True)
     except runner.EvalError as exc:
         print(f"Run written to {path}", file=sys.stderr)

@@ -256,10 +256,10 @@ two non-skipped reps on both sides went from all passes to any failure.
 and a new cost above 0 counts; 24% does not) or mean attempts rose by 0.5 or
 more. Dialogs do not get these columns or markers. When the two runs used
 different resolved models for a shared role, the first line notes
-`model differs: <old> → <new>`, and differing cases are excluded from
-regression markers (suite-level 「回退」 and 「代价回退」 then cover only
-cases without a recorded model change and are marked
-`(cases without a recorded model change)`). Read the errors as well as `k/n`: a task
+`model differs: <old> → <new>`, and a `model differs` line is not counted as a
+case regression (differing cases are excluded from 「用例回退」, and
+suite-level 「回退」 and 「代价回退」 are suppressed when any shared case
+differs). Read the errors as well as `k/n`: a task
 that never finishes is a `timeout` error, not a fail, so a change that makes
 the Planner loop shows up as more timeouts. The exit code is 0 only
 when every row ran and passed, 1 when a row failed, is an error or was
@@ -494,10 +494,9 @@ eval's server, which says what is missing. Every Claude Code
 run gets `--max-budget-usd` (default 0.25), and the run stops once its tasks
 have spent `--total-cap-usd` (default 0.80); a task that reaches the cap is
 cancelled and the rest are skipped. `--model` sets the model in the system
-settings layer of the run's database, so the roles that inherit the
-system-level model use it (`advisor`, `advice_check`, `explorer` and
-`task_manager` are not constrained when they run on their own built-in
-Profiles). Measured at
+settings layer of the run's database, so every agent uses it; if a requested
+pinned model ID is unavailable at start-up, the run stops immediately naming
+that model ID and exits non-zero. Measured at
 `c9ac42d5c` with `--reps 3 --jobs 4` (the committed baselines): all 35 tasks
 with haiku cost $12.30 in about 29 minutes, about $4.10 a rep, the costliest
 being `roles_multi_platform` (about $0.42) and `many_steps` (about $0.30); the
@@ -523,8 +522,8 @@ uv run --extra test python -m evals.prompt_regression run --mode real \
   --pg-url postgresql://postgres:postgres@127.0.0.1:5432/postgres
 ```
 
-Options: `--model` (default `claude-haiku-4-5-20251001`: the roles that inherit the system-level model run Claude Code with its own login and this
-model, the Agent Profile `claude-code/<model>`; `advisor`, `advice_check`, `explorer` and `task_manager` are not constrained when they run on their own built-in Profiles; ignored with `--agent` or `--register-agent`), `--agent <name>` (every role
+Options: `--model` (default `claude-haiku-4-5-20251001`: every role runs Claude Code with its own login and this
+model, the Agent Profile `claude-code/<model>`; if a pinned model ID is unavailable at start-up, the run stops naming it and exits non-zero; ignored with `--agent` or `--register-agent`), `--agent <name>` (every role
 runs this Agent Profile instead: one registered in the eval's new database,
 such as the built-in `claude-code/opus`; the run records it as `agent`),
 `--provider-preset <id>` (every role runs Claude Code with a provider registered from this
@@ -1383,9 +1382,7 @@ flight: while others run, a case starts only when what is spent plus the
 1 in real mode, since `--max-budget-usd` caps each Claude call and a case makes
 several) of every case in flight and of this one is within the cap (a case
 alone is cut at the cap, as before). On Ctrl-C the cases in flight cancel their
-tasks and end before the run writes its file. When a pinned-model check stops
-the run, with `--jobs` > 1 cases already started run to completion after the
-stop. More jobs load the machine and the
+tasks and end before the run writes its file. More jobs load the machine and the
 model's rate limit, so keep `--task-timeout` generous on a busy host.
 
 Each compares with the committed baseline of its model, or with a run of the

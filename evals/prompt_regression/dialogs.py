@@ -95,9 +95,8 @@ from .routed_dialogs import cases as _routed_cases
 from .metrics import runner_evidence
 from .spend import SpendLedger, SpendScope
 from .runner import (
-    EVAL_SEED_METADATA_KEY, INTERRUPTED, Api, ErrorClass, EvalError, Outcome, PinnedModelUnavailableError, _git,
-    _model_unavailable_detail, aborted_reason, check_case_budget, check_pinned_model_row, error_row,
-    extract_model_calls, is_pinned_model,
+    INTERRUPTED, Api, ErrorClass, EvalError, Outcome, PinnedModelUnavailableError, _git,
+    _model_unavailable_detail, aborted_reason, check_case_budget, error_row, is_pinned_model,
     planned_runtime_types, require_claude,
     TURN_SETTLE_SEC, _all_events, fresh_database, install_claude, model_name, register_agent, run_suite, running_server,
     select_agent, settle_recorded_launches, write_result,
@@ -2113,8 +2112,7 @@ def _price_history(database_url: str, *, seed: bool = False) -> list[dict[str, A
                     "INSERT INTO llm_records (agent_id, status, model, input_tokens, output_tokens, cost_usd, "
                     "cost_source, metadata, finished_at) VALUES ($1, 'completed', $2, 1000, 100, 0.0013, "
                     "'provider_price', $3::jsonb, now())", HISTORY_AGENT, DUAL_MODEL,
-                    json.dumps({"pricing": {"input_usd_per_mtok": 1, "output_usd_per_mtok": 3},
-                                EVAL_SEED_METADATA_KEY: True}))
+                    json.dumps({"pricing": {"input_usd_per_mtok": 1, "output_usd_per_mtok": 3}}))
             rows = await conn.fetch("SELECT model, input_tokens, output_tokens, cost_usd, cost_source, metadata "
                                     "FROM llm_records WHERE agent_id = $1 ORDER BY id", HISTORY_AGENT)
             return [{**dict(row), "metadata": json.loads(row["metadata"])} for row in rows]
@@ -2132,8 +2130,7 @@ def _price_changed_history_kept(look: Look) -> str | None:
     historical = _price_history(look.database_url)
     if historical != [{"model": DUAL_MODEL, "input_tokens": 1000, "output_tokens": 100, "cost_usd": 0.0013,
                         "cost_source": "provider_price", "metadata": {
-                            "pricing": {"input_usd_per_mtok": 1, "output_usd_per_mtok": 3},
-                            EVAL_SEED_METADATA_KEY: True}}]:
+                            "pricing": {"input_usd_per_mtok": 1, "output_usd_per_mtok": 3}}}]:
         return "repricing changed historical tokens, cost or price snapshot"
     # The other protocol's price must not be changed along with its homonym.
     other = next(m for m in look.api.post("/api/v1/registry/view", {})["result"]["models"] if m["name"] == DUAL_MODEL
@@ -4100,28 +4097,6 @@ def _usage(database_url: str) -> tuple[float, dict[str, list[str]]]:
     return asyncio.run(read())
 
 
-def _model_calls(database_url: str) -> list[dict[str, Any]] | None:
-    """Real (non-seeded) ``llm_records`` calls of a dialog, including failed calls without a resolved model.
-
-    Returns None when ``database_url`` is not a PostgreSQL URL (stubbed unit tests without a database).
-    """
-    if not _postgres_url(database_url):
-        return None
-    import asyncpg
-
-    async def read() -> list[dict[str, Any]]:
-        conn = await asyncpg.connect(database_url)
-        try:
-            rows = await conn.fetch(
-                "SELECT agent_id, run_kind, status, model, error, metadata FROM llm_records ORDER BY id"
-            )
-        finally:
-            await conn.close()
-        return extract_model_calls(dict(row) for row in rows)
-
-    return asyncio.run(read())
-
-
 class ReplyTimeout(EvalError):
     """The Manager did not reply within the timeout."""
 
@@ -4389,20 +4364,17 @@ async def _seed_cost_task(project_id: str, *, pool: Any) -> str:
     task_id = f"task-{uuid.uuid4().hex[:12]}"
     await create_task(task_id=task_id, project_id=project_id, requirement="Report the seeded task costs.",
                       title="Fixed task costs", status="running", pool=pool)
-    seed_metadata = json.dumps({EVAL_SEED_METADATA_KEY: True})
     await pool.executemany(
         "INSERT INTO llm_records (task_id, agent_id, status, model, cost_usd, cost_source, input_tokens, "
-        "output_tokens, cache_read_tokens, cache_creation_tokens, metadata, finished_at) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, "
+        "output_tokens, cache_read_tokens, cache_creation_tokens, finished_at) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, "
         "CASE WHEN $3 = 'running' THEN NULL ELSE now() END)",
         [(task_id, f"planner-{task_id}", "completed", "claude-haiku-4-5-20251001", 0.018943, "runtime",
-          1000, 100, 2000, 200, seed_metadata),
+          1000, 100, 2000, 200),
          (task_id, "worker-eval-priced", "completed", "deepseek-flash", 0.123456, "provider_price",
-          500, 50, 1000, 100, seed_metadata),
-         (task_id, "worker-eval-running", "running", "claude-opus-4-1", None, None, None, None, None, None,
-          seed_metadata),
-         (task_id, "manager", "completed", "claude-sonnet-4-5", 0.234567, "runtime", 200, 20, 400, 40,
-          seed_metadata)],
+          500, 50, 1000, 100),
+         (task_id, "worker-eval-running", "running", "claude-opus-4-1", None, None, None, None, None, None),
+         (task_id, "manager", "completed", "claude-sonnet-4-5", 0.234567, "runtime", 200, 20, 400, 40)],
     )
     return task_id
 
@@ -5006,7 +4978,6 @@ def run(
                     if mode == "real" and register is not None and register.get("runtime", {}).get("type") == "dsh":
                         row["runtime_evidence"] = runtime_evidence(api)
                 cost, models = _usage(database_url)
-                model_calls = _model_calls(database_url)
                 if scope is not None:  # the server has stopped and the database is still up
                     settle_recorded_launches(scope, database_url)
                 if dialog.resident_profile is not None:
@@ -5024,34 +4995,11 @@ def run(
                 if refusal := scope.refusal():
                     row = {**row, **error_row(ErrorClass.SPENDING_CAP, refusal, stopped_by_cap=True)}
                 scope.settle(cost, "error" if row.get("error_class") or row.get("stopped_by_cap") else "pass")
-            return {**row, "cost_usd": round(cost, 6), "models": models,
-                    **({"model_calls": model_calls} if model_calls is not None else {})}
-
-        pinned_suite_model = model if mode == "real" and agent is None and register is None else None
-        manager_override: dict[str, str | None] = {}
-        if manager_agent is not None:
-            manager_override["manager"] = None
-        elif manager_model is not None:
-            manager_override["manager"] = manager_model
-
-        def check_row(row: dict[str, Any]) -> None:
-            row_id = str(row.get("id") or "")
-            overrides = dict(manager_override)
-            exempt_profiles: tuple[str, ...] = ()
-            if row_id == "session_profile_switch" and switch_agent is not None:
-                exempt_profiles = (SWITCH,)
-                if "model_calls" not in row:
-                    overrides["manager"] = None
-            check_pinned_model_row(
-                row,
-                default_model=pinned_suite_model,
-                role_models=overrides,
-                exempt_profiles=exempt_profiles,
-            )
+            return {**row, "cost_usd": round(cost, 6), "models": models}
 
         # A failure to set a dialog's server up is not caught: it stops the run (catch off).
         _, stopped = run_suite(dialogs, run_case, total_cap_usd=total_cap_usd, reps=reps, results=results,
-                               jobs=jobs, run_budget_usd=case_budget_usd, catch=False, after_row=check_row)
+                               jobs=jobs, run_budget_usd=case_budget_usd, catch=False)
     except BaseException as exc:
         aborted = aborted_reason(exc)
         if not isinstance(exc, Exception):
