@@ -52,13 +52,14 @@ A runtime whose CLI runs one turn per process keeps the Manager's and a
 Planner's session by resuming it on every turn (``per_turn.PerTurnSession``);
 Grok keeps one process for it over ACP (``grok_acp``), per turn when it cannot.
 
-The types: ``claude-code`` (``claude_code``), ``codex`` (``codex``), ``omp``
-(``omp``), ``grok`` (``grok``), ``dsh`` (``dsh``), ``pi`` (``pi``) and ``api`` (``api``).
+The runtime types are declared by ``ADAPTERS``. Agy runs a single Worker or
+Reviewer prompt through its ACP channel.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -68,6 +69,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
+from ... import child_env
 from ..chat_scopes import LaunchMode
 from ..system_prompt_mode import SystemPromptMode as SystemPromptMode
 from .channel import RunChannel as RunChannel, StreamChannel as StreamChannel
@@ -173,6 +175,7 @@ class VendorType(str, Enum):
     GROK_LOGIN = "grok-login"
     CURSOR_LOGIN = "cursor-login"
     COCO_LOGIN = "coco-login"
+    AGY_LOGIN = "agy-login"
     ACP_COMMAND = "acp-command"
     CUSTOM = "custom"
 
@@ -198,6 +201,7 @@ _LOGIN_VENDORS = {
     # This protocol is used only for pairing, not for requests.
     VendorType.COCO_LOGIN: ("coco", ApiProtocol.OPENAI_RESPONSES),
     # This protocol is used only for pairing, not for requests.
+    VendorType.AGY_LOGIN: ("agy", ApiProtocol.OPENAI_RESPONSES),
     VendorType.ACP_COMMAND: ("acp", ApiProtocol.OPENAI_RESPONSES),
 }
 
@@ -290,6 +294,55 @@ ROLE_CAPABILITIES: Mapping[str, frozenset[Capability]] = {
     "memory_draft": frozenset({Capability.RUN, Capability.NO_TOOLS}),
     "memory_retro": frozenset({Capability.RUN, Capability.NO_TOOLS}),
 }
+
+
+class ResultShape(str, Enum):
+    """What a role hands back, which a runtime must have been verified to deliver (``result_shapes``).
+
+    A capability says what a runtime can do; a shape says which of the ways Looper reads a run's result it has
+    been checked against. A role needs one shape (``ROLE_RESULT_SHAPES``).
+    """
+
+    MANAGER_TURNS = "manager_turns"  # the Manager's resident session
+    TASK_MANAGER_TURNS = "task_manager_turns"  # a task's own Manager session
+    PLANNER_TURNS = "planner_turns"  # a Planner's resident session
+    WORK_RUN = "work_run"  # one run that works with tools and ends with its report (a Worker, an Explorer)
+    REVIEW_RUN = "review_run"  # one run that ends with a review verdict (a Reviewer)
+    REPLY_TEXT = "reply_text"  # a spawned run's one final text reply, which the role's own parser reads
+    EXTRACTION = "extraction"  # the processor's run over a batch of messages, read as extracted items
+
+
+ROLE_RESULT_SHAPES: Mapping[str, ResultShape] = {
+    "manager": ResultShape.MANAGER_TURNS,
+    "task_manager": ResultShape.TASK_MANAGER_TURNS,
+    "planner": ResultShape.PLANNER_TURNS,
+    "worker": ResultShape.WORK_RUN,
+    "explorer": ResultShape.WORK_RUN,
+    "reviewer": ResultShape.REVIEW_RUN,
+    "processor": ResultShape.EXTRACTION,
+    "leads_check": ResultShape.EXTRACTION,
+    "advisor": ResultShape.REPLY_TEXT,
+    "advice_check": ResultShape.REPLY_TEXT,
+    "outbound_check": ResultShape.REPLY_TEXT,
+    "memory_draft": ResultShape.REPLY_TEXT,
+    "memory_retro": ResultShape.REPLY_TEXT,
+}
+
+
+def serves_role(adapter: "RuntimeAdapter", role: str) -> bool:
+    """False when ``adapter`` declares the shapes it was verified for and ``role``'s shape is not among them.
+
+    Capabilities (``ROLE_CAPABILITIES``) are checked separately, against the stored runtime."""
+    return adapter.result_shapes is None or ROLE_RESULT_SHAPES[role] in adapter.result_shapes
+
+
+def served_roles(adapter: "RuntimeAdapter") -> tuple[str, ...] | None:
+    """The roles ``adapter``'s shapes allow, in role order; None when it declares no limit."""
+    if adapter.result_shapes is None:
+        return None
+    return tuple(role for role in ROLE_RESULT_SHAPES if serves_role(adapter, role))
+
+
 # The roles whose runs have tools: every role but the processor. A profile chosen for all of them at once (the
 # shared defaults) or as another profile's fallback is checked against these; a profile is checked for the processor
 # where it is chosen for it (its role, in a project, by a schedule) and again when the processor launches.
@@ -431,6 +484,12 @@ class RuntimeUnsupported(ValueError):
         self.field = field
 
 
+class ReadOnlyNotEnforced(RuntimeUnsupported):
+    """The runtime cannot enforce the read-only boundary."""
+
+    reason = "read_only_not_enforced"
+
+
 @dataclass(frozen=True)
 class PromptBlock:
     """One ordered prompt input: Looper's full text, or a runtime-owned part's explanation."""
@@ -489,16 +548,26 @@ class RuntimeAdapter(ABC):
     default_executable: ClassVar[str]
     capabilities: ClassVar[frozenset[Capability]]
     image_input: ClassVar[ImageInput] = ImageInput.NONE
-    # The only roles allowed; None leaves ROLE_CAPABILITIES to decide.
-    roles: ClassVar[frozenset[str] | None] = None
+    # The result shapes it was verified for (a role needs one, ``ROLE_RESULT_SHAPES``); None leaves
+    # ROLE_CAPABILITIES to decide.
+    result_shapes: ClassVar[frozenset[ResultShape] | None] = None
     # Runs and calls tools inside looper serve, with no executable to find or probe.
     in_process: ClassVar[bool] = False
+    # A resident session whose model requests per turn are limited by the role's max_turns (``turn_request_cap``):
+    # the runner runtimes and the API runtime. The others pass max_turns on as a CLI flag, or ignore it.
+    caps_turn_requests: ClassVar[bool] = False
     platform_tools_in_process: ClassVar[bool] = False
     # Verified launch modes; narrower modes must be declared explicitly by each runtime.
     launch_modes: ClassVar[frozenset[LaunchMode]] = frozenset({LaunchMode.FULL})
     # Worker, Reviewer and consult runs use hosted_run instead of their own process. Their platform tools
     # are passed in process by the caller, without an MCP entry.
     hosts_runs: ClassVar[bool] = False
+    can_fork_consult: ClassVar[bool] = False
+    # Whether this adapter can build a bridge-free, read-only resident side-run launch (EMPTY_LIBRARY,
+    # Access.READ_ONLY) for independent manager.background and gate overrides.
+    can_side_run: ClassVar[bool] = True
+    # Whether a standalone, tool-bearing child can start through run_command.
+    tool_run_command: ClassVar[bool] = True
     # Its usage events come while a run goes on (each model request, message or step), so the dashboard shows the
     # run's tokens per minute; False: they come only when a turn ends (Codex, Coco, Cursor), or it is not known.
     streams_usage: ClassVar[bool] = False
@@ -513,6 +582,12 @@ class RuntimeAdapter(ABC):
     # It runs a hook Looper gives it before each tool call and does not run a call the hook denies
     # (``Launch.tool_hook``, the outbound review). Not a ``Capability``, like the flag above.
     tool_hook: ClassVar[bool] = False
+    # Its shell can run inside an OS-level sandbox that Looper configures and reads back (the task Manager's direct
+    # session). Not a ``Capability``, like the flag above.
+    shell_sandbox: ClassVar[bool] = False
+    # Looper can start a task's own Manager session on it (the launch path, as opposed to a profile that merely
+    # passes the role's capability check). Only Claude Code has that path today.
+    task_manager_launch: ClassVar[bool] = False
     protocols: ClassVar[frozenset[ApiProtocol]]
     # Reachable only through Looper's local translating gateway.
     translated_protocols: ClassVar[frozenset[ApiProtocol]] = frozenset()
@@ -562,6 +637,22 @@ class RuntimeAdapter(ABC):
     # the user can stop the Manager's reply. A session run per turn has no such channel: a stop is refused, never
     # turned into a kill (``ResidentSession.can_interrupt`` says it of a running session).
     can_interrupt: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Every adapter's ``environment`` comes out without the knowledge vault's variables (``OBS_*``), whichever
+        layer set them (Agent settings, a provider's variables). Wrapped here once, so a runtime added later has it
+        too; an adapter that extends another one (Coco, the DSH and pi runners) is wrapped again, which is harmless."""
+        super().__init_subclass__(**kwargs)
+        own = cls.__dict__.get("environment")
+        if own is None or getattr(own, "vault_free", False):
+            return
+
+        @functools.wraps(own)
+        def environment(self: RuntimeAdapter, launch: Launch) -> dict[str, str]:
+            return child_env.without_vault(own(self, launch))
+
+        environment.vault_free = True  # type: ignore[attr-defined]
+        cls.environment = environment  # type: ignore[method-assign]
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         """A response or nonzero token usage; launcher initialization alone is not evidence."""
@@ -870,6 +961,7 @@ def replace_refusal(adapter: RuntimeAdapter) -> str | None:
 
 def _adapters() -> dict[str, RuntimeAdapter]:
     from .acp import AcpRuntime
+    from .agy import AgyRuntime
     from .api import ApiRuntime
     from .claude_code import ClaudeCodeRuntime
     from .coco import CocoRuntime
@@ -880,8 +972,9 @@ def _adapters() -> dict[str, RuntimeAdapter]:
     from .omp import OmpRuntime
     from .pi import PiRuntime
 
-    return {adapter.type: adapter for adapter in (
-        ClaudeCodeRuntime(), CocoRuntime(), CodexRuntime(), OmpRuntime(), GrokRuntime(), CursorAgentRuntime(), DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime())}
+    found = (ClaudeCodeRuntime(), CocoRuntime(), CodexRuntime(), OmpRuntime(), GrokRuntime(), CursorAgentRuntime(),
+             DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime(), AgyRuntime())
+    return {adapter.type: adapter for adapter in found}
 
 
 # The runtime types, by type id. Code owns this set: a registered runtime of a type missing here cannot run.

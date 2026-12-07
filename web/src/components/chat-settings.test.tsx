@@ -14,6 +14,12 @@ const SUMMARY = {
 
 const ROUTING_NOTICE = "这些机器人的私聊暂时留在主会话里，直到你在 Settings → Channels 填上『我的 ID』";
 const LEDGER_NOTICE = "这些机器人的私聊里，你做的决定会记成转述，直到你在 Settings → Channels 填上『我的 ID』";
+const RESTRICTED_WARNING = {
+  reason: "restricted_sessions_unsupported",
+  message: "Restricted sessions can occur now, but this runtime does not declare the platform-tools launch mode.",
+  fixes: ["Set the bot's operator id in Settings → Channels (My ID).",
+          "Choose an Agent Profile whose runtime declares the platform-tools launch mode."],
+};
 
 describe("Chat settings", () => {
   let container: HTMLDivElement;
@@ -24,6 +30,7 @@ describe("Chat settings", () => {
   let stored: Record<string, unknown>;
   let routing: Record<string, unknown>;
   let routingPuts: unknown[];
+  let routingWarning: Record<string, unknown> | null;
   let context: Record<string, unknown>;
   let missing: { channel_id: string; channel_type: string; name: string }[];
   let summary: Record<string, unknown> | null;
@@ -36,10 +43,11 @@ describe("Chat settings", () => {
 
   beforeEach(() => {
     stored = {
-      stop_enabled: false, completion_turns: "off", ledger_enabled: false,
+      stop_enabled: false, completion_turns: "dm_only", completion_turns_is_default: true, ledger_enabled: false,
     };
     routing = { session_routing_enabled: false, max_resident: 2 };
     routingPuts = [];
+    routingWarning = null;
     context = { turn_context_enabled: false, timezone: null, server_timezone: "America/Los_Angeles",
       reply_language: "zh-CN", missing_operator_ids: [] };
     missing = [];
@@ -112,7 +120,8 @@ describe("Chat settings", () => {
             max_resident: body.max_resident === undefined ? routing.max_resident : body.max_resident ?? 2 };
         }
         return Response.json({ status: "ok", result: { ...routing,
-          ...(body.session_routing_enabled === true ? { missing_operator_ids: missing } : {}) } });
+          ...(body.session_routing_enabled === true ? { missing_operator_ids: missing } : {}),
+          ...(body.session_routing_enabled === true && routingWarning ? { warnings: [routingWarning] } : {}) } });
       }
       if (!["/api/v1/chat_settings/get", "/api/v1/chat_settings/update"].includes(path)) {
         throw new Error(`Unexpected request: ${input}`);
@@ -124,6 +133,10 @@ describe("Chat settings", () => {
         expect(Object.keys(body!).every((key) => ["stop_enabled", "completion_turns", "research_order", "ledger_enabled"].includes(key))).toBe(true);
         puts.push(body);
         stored = { ...stored, ...body };
+        if ("completion_turns" in body) {  // the server: null clears the stored value and restores the default
+          const cleared = body.completion_turns === null;
+          stored = { ...stored, completion_turns: cleared ? "dm_only" : body.completion_turns, completion_turns_is_default: cleared };
+        }
       }
       const lists = body.ledger_enabled === true;
       const result = { ...stored, ...(lists ? { missing_operator_ids: missing } : {}) };
@@ -241,7 +254,7 @@ describe("Chat settings", () => {
     expect(puts).toEqual([{ turn_context_enabled: true },
       { operation: "outbound_gateway.update", outbound_enabled: true },
       { reply_language: "en" }, { stop_enabled: true }]);
-    expect(stored).toEqual({ stop_enabled: true, completion_turns: "off", ledger_enabled: false });
+    expect(stored).toEqual({ stop_enabled: true, completion_turns: "dm_only", completion_turns_is_default: true, ledger_enabled: false });
     expect(context).not.toHaveProperty("outbound_enabled");
     expect(context).not.toHaveProperty("enabled");
   });
@@ -271,21 +284,32 @@ describe("Chat settings", () => {
     expect((container.querySelector("input[id$=-outbound]") as HTMLInputElement).checked).toBe(false);
   });
 
-  it("switches the Manager's completion turns on alone, and shows the day's counts", async () => {
+  it("shows the completion setting as default, explicit dm_only or off, and saves each as its own payload", async () => {
     await act(async () => root.render(<ChatSettingsSection />));
-    const select = container.querySelector("select") as HTMLSelectElement;
-    expect(select.value).toBe("off");
+    const select = () => container.querySelector("select") as HTMLSelectElement;
+    const choose = async (value: string) => act(async () => {
+      select().value = value;
+      select().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(select().value).toBe("default");  // unset: the default, not an explicit dm_only
+    expect(select().textContent).toContain("Default (direct chats and the console; scheduled runs excluded)");
+    expect(select().textContent).toContain("Direct chats, the console and scheduled runs");
+    expect(container.textContent).not.toContain("Off by default");
     expect(container.textContent).toContain("3 told by the Manager");
     expect(container.textContent).toContain("2 sent as the notice after a turn (it took over 2 minutes 1, waited 15 minutes 1)");
     expect(container.textContent).toContain("1 notice without a turn");
     expect(container.textContent).toContain("$0.04 on turns");
     expect(container.textContent).not.toContain("fell back");
-    await act(async () => {
-      select.value = "dm_only";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await choose("dm_only");  // an explicit dm_only can be stored from the default
     expect(puts).toEqual([{ completion_turns: "dm_only" }]);
-    expect((container.querySelector("select") as HTMLSelectElement).value).toBe("dm_only");
+    expect(select().value).toBe("dm_only");
+    await choose("off");
+    expect(puts.at(-1)).toEqual({ completion_turns: "off" });
+    expect(select().value).toBe("off");
+    await choose("default");  // choosing the default clears the stored value
+    expect(puts.at(-1)).toEqual({ completion_turns: null });
+    expect(select().value).toBe("default");
+    expect(puts).toHaveLength(3);
   });
 
   it("enables turn context alone and lists bots that cannot identify the operator", async () => {
@@ -342,7 +366,7 @@ describe("Chat settings", () => {
     root = createRoot(container);
     await act(async () => root.render(<ChatSettingsSection />));
     expect(container.textContent).toContain("Task-end counts are unavailable");
-    expect((container.querySelector("select") as HTMLSelectElement).value).toBe("off");
+    expect((container.querySelector("select") as HTMLSelectElement).value).toBe("default");
   });
 
   it("turns the ledger on and names the bots that have no operator id", async () => {
@@ -426,6 +450,25 @@ describe("Chat settings", () => {
     expect(notice.querySelector("a")?.getAttribute("href")).toBe("#settings/channels");
     expect(notice.querySelector("li")?.textContent).toBe("Example Lark");
     expect(container.querySelector("input[type=number]")).not.toBeNull();
+  });
+
+  it("shows the restricted-session warning when routing turns on, and clears it when routing turns off", async () => {
+    routingWarning = RESTRICTED_WARNING;
+    await act(async () => root.render(<ChatSettingsSection />));
+    const routingBox = container.querySelectorAll("input[type=checkbox]")[2] as HTMLInputElement;
+    expect(routingBox.checked).toBe(false);
+    expect(container.querySelector("[data-setting-warnings]")).toBeNull();
+    await act(async () => routingBox.click());
+    expect(routingPuts).toEqual([{ session_routing_enabled: true }]);
+    const warning = container.querySelector("[data-setting-warnings]") as HTMLElement;
+    expect(warning).not.toBeNull();
+    expect(warning.textContent).toContain("运行时不支持受限会话（仅平台工具）");
+    expect(warning.textContent).toContain(RESTRICTED_WARNING.message);
+    expect(warning.querySelectorAll("li")).toHaveLength(2);
+    // Turning routing off clears the client-side warning even though the switch value was stored.
+    await act(async () => routingBox.click());
+    expect(routingPuts.at(-1)).toEqual({ session_routing_enabled: false });
+    expect(container.querySelector("[data-setting-warnings]")).toBeNull();
   });
 
   it("sends max_resident as an integer, rejects out-of-range values and restores the default with null", async () => {

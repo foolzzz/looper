@@ -23,7 +23,7 @@ from looper.db import connection, message_leads
 from looper.db.migrations import leads_trigram
 from tests import leads_support as sup
 from tests import subscription_support as stream
-from tests.db_support import DSN, run_db, run_with_channel_configs
+from tests.db_support import DSN, run_db, run_with_channel_configs, stored_lead
 from tests.test_leads_cli_db import add, database, enable, run_cli  # noqa: F401 (database is a fixture)
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -122,6 +122,7 @@ def test_on_the_labelled_set_fulltext_finds_more_and_never_less_than_words(monke
 def test_the_manager_tool_is_described_as_the_mode_searches(monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(pool: Any) -> None:
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
+        await stored_lead(pool)  # the leads search needs a source and a lead
         ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok")
         turn = Turn(channel="web", chat="chat-1", message_id="m-1")
 

@@ -51,8 +51,19 @@ if step:
     log("end",step=label)
     if variant.startswith("quota"):
         reset=datetime.now(timezone.utc).timestamp()+2
-        print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejected",
-            rateLimitType="seven_day",resetsAt=reset,utilization=1))),flush=True)
+        if variant=="quota_event":
+            # The older sample: a rejected rate_limit_event before the failed result.
+            print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejected",
+                rateLimitType="seven_day",resetsAt=reset,utilization=1))),flush=True)
+        else:
+            # Claude Code's real refusal on stream-json: a synthetic assistant message, no rate_limit_event.
+            line="You've hit your weekly limit"
+            print(json.dumps(dict(type="assistant",error="rate_limit",api_error="usage_limit_reached",
+                api_error_status=429,api_error_type="rate_limit_error",is_api_error_message=True,
+                api_error_params=dict(rate_limit_info=dict(status="rejected",resetsAt=reset,rateLimitType="seven_day",
+                    overageStatus="rejected",isUsingOverage=False),plan_limit_line=line),
+                message=dict(model="<synthetic>",role="assistant",type="message",stop_reason="stop_sequence",
+                    content=[dict(type="text",text=line)],usage=dict(input_tokens=0,output_tokens=0)))),flush=True)
         print(json.dumps(dict(type="result",subtype="error_during_execution",is_error=True,
             api_error="usage_limit_reached",api_error_status=429,api_error_type="rate_limit_error",
             num_turns=1,result="synthetic quota exhausted")),flush=True)
@@ -235,6 +246,13 @@ def test_serve_serializes_freezes_probes_then_operator_clear(tmp_path, monkeypat
             assert not _events(state, "serial")
             assert not _query(url, "SELECT id FROM llm_records WHERE task_id=$1", serial)
             assert len((state / "alerts.jsonl").read_text().splitlines()) == 1
+            # The refusal alone recorded the refused window with its reset, and the alert names both.
+            [window] = _query(url, "SELECT status,resets_at,record_id FROM provider_limit_windows "
+                                   "WHERE provider_id=$1 AND window_name='seven_day'", PROVIDER)
+            assert window["status"] == "rejected" and window["resets_at"] is not None
+            assert window["record_id"] is not None
+            alert = json.loads((state / "alerts.jsonl").read_text().splitlines()[0])["text"]
+            assert "seven_day" in alert and "重置时间未知" not in alert
             # The server reads concurrently; never expose a truncated clock value.
             offset = state / "offset-next"
             offset.write_text("65")
@@ -262,9 +280,9 @@ def test_serve_serializes_freezes_probes_then_operator_clear(tmp_path, monkeypat
             third = _events(state, "serial")[2]["step"]
             (state / ("release-serial-" + third)).touch()
             _until(lambda: _limits(api)["running"] == 0, "account releases all slots")
-            task("quota_again")
-            _until(lambda: _events(state, "quota_again"), "second quota fixture")
-            (state / "release-quota_again-a").touch()
+            task("quota_event")
+            _until(lambda: _events(state, "quota_event"), "second quota fixture")
+            (state / "release-quota_event-a").touch()
             _until(lambda: _limits(api)["state"] == "frozen", "second freeze")
             cleared = api.post(
                 "/api/v1/providers/limits_clear", {"provider_id": PROVIDER}

@@ -28,7 +28,8 @@ from ..message import (
     MessageType,
     channel_address,
 )
-from .base import ChannelAdapter, DeliveryReceipt
+from ..task_notice import NotifyTarget, TargetKind
+from .base import ChannelAdapter, DeliveryReceipt, PostReceipt, settle_sent
 from .proactive import record_delivery, store_envelope_body
 
 logger = logging.getLogger(__name__)
@@ -90,11 +91,25 @@ class WebChannelAdapter(ChannelAdapter):
             await cancel_tasks([self._outbound_task], raise_errors=True)
         logger.info("web channel adapter stopped")
 
+    async def post(self, target: NotifyTarget, text: str, *, reply_to: str | None = None,
+                   idempotency_key: str | None = None) -> PostReceipt:
+        if target.kind is not TargetKind.WEB_SESSION:
+            return await super().post(target, text, reply_to=reply_to, idempotency_key=idempotency_key)
+        message_id = idempotency_key or uuid.uuid4().hex
+        envelope = MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=self._address, message_type=MessageType.AGENT_REPLY,
+            payload={"text": text, "chat_session_id": target.id})
+        receipt = await self.deliver(replace(envelope, message_id=message_id))
+        return PostReceipt(receipt.success, (message_id,) if receipt.success else (),
+                           error=receipt.error, outcome=receipt.outcome)
+
     async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         paths = envelope.metadata.get("attachment_paths", self._attachment_paths.get(envelope.correlation_id, []))
         if paths and envelope.message_type is MessageType.STATUS_UPDATE and envelope.payload.get("delta"):
             # A path split across deltas cannot be safely matched; send only the complete answer for these turns.
             return DeliveryReceipt(channel="web", success=True)
+        if self.outbound_gate is not None:
+            await self.outbound_gate.wait("channel-web.deliver")
         if self._bus:
             envelope = replace(envelope, payload={
                 key: chat_attachments.redact(value, self._bus.runtime_root, paths=paths)
@@ -186,6 +201,8 @@ class WebChannelAdapter(ChannelAdapter):
         """Fan out an already-persisted task conversation event to open thread subscribers."""
         from ...db.chat import task_thread
 
+        if self.outbound_gate is not None:
+            await self.outbound_gate.wait("channel-web.publish_task_event")
         self._chats.publish(task_thread(task_id), {"kind": "task.event", "payload": dict(payload)})
 
     def iter_chat_events(self, session_id: str, *, heartbeat: float = 15.0) -> AsyncGenerator[dict[str, Any], None]:
@@ -323,10 +340,14 @@ class WebChannelAdapter(ChannelAdapter):
     async def _outbound_loop(self) -> None:
         assert self._bus is not None
         try:
-            async for envelope in self._bus.subscribe(self.channel_id):
+            # settle=False: a message is marked delivered only after it was handed to the SSE stream, not when
+            # the loop is cancelled mid-body, so a stop never replays an answer after a restart.
+            async for envelope in self._bus.subscribe(self.channel_id, settle=False):
                 if not self._running:
                     break
                 await self.deliver(envelope)
+                # Settled with no await since the hand-off returned: a stop cannot land before the mark.
+                settle_sent(self._bus, envelope)
         except asyncio.CancelledError:
             pass
 

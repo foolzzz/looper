@@ -23,6 +23,7 @@ from looper.agents.profile_registry import (
 from tests.runtime_model_helpers import resolved_profile
 from looper.agents.runtimes import ApiProtocol, AuthKind, Launcher, RuntimeUnsupported
 from tests.test_dsh_installed import installation as installed_dsh
+from tests.launch_test_support import launch_use_id
 
 
 MODELS = ("deepseek-flash", "deepseek-flash[1m]", "deepseek-v4-pro", "deepseek-v4-pro[1m]")
@@ -108,7 +109,7 @@ def _prompt_launch(monkeypatch, custom=""):
     runtime = _register_prompt_runtime(monkeypatch)
     profile = resolved_profile("dsh-prompt", "DSH prompt", RuntimeSpec("dsh", "DSH", runtime.type),
                                PROVIDER, "deepseek-flash", custom_prompt=custom)
-    return Launch(AgentSettings(profile=profile), role=AgentType.WORKER)
+    return Launch(AgentSettings(profile=profile), role=AgentType.WORKER, use_id="worker")
 
 
 def _node(tmp_path, script, *args):
@@ -489,7 +490,7 @@ def test_dsh_mcp_translation_keeps_stdio_and_secrets_in_child_environment(tmp_pa
                     "headers": {"Authorization": "Bearer catalog-secret"}},
     }}))
     library = AgentLibrary(mcp_config=str(source), role=role)
-    launch = replace(_prompt_launch(monkeypatch), library=library, role=AgentType(role))
+    launch = replace(_prompt_launch(monkeypatch), library=library, role=AgentType(role), use_id=launch_use_id(AgentType(role)))
     translated = dsh.mcp_config(library)
     own, catalog = translated.servers
     assert own["serverName"] == "looper" and own["transport"] == "stdio"
@@ -946,7 +947,7 @@ def _run_launch(tmp_path, *, budget=None, role="worker", model="deepseek-flash")
     profile = resolved_profile("dsh-test", "DSH test", RuntimeSpec("dsh-test", "DSH", "dsh", "", runtime.capabilities),
                            PROVIDER, model, "high")
     return Launch(AgentSettings(profile=profile, max_budget_usd=budget),
-                  AgentLibrary(mcp_config=str(source), role=role), role=AgentType(role))
+                  AgentLibrary(mcp_config=str(source), role=role), role=AgentType(role), use_id=launch_use_id(AgentType(role)))
 
 
 @pytest.mark.parametrize("window", [200_000, 100_000, None])
@@ -973,7 +974,7 @@ def test_dsh_roleless_launch_has_no_platform_tools(tmp_path, platform_bridge):
     from looper.agents.runtimes import dsh
 
     launch = _run_launch(tmp_path)
-    launch = replace(launch, role=None, library=replace(
+    launch = replace(launch, role=None, use_id="task_manager", library=replace(
         launch.library, role=None, mcp_config=launch.library.mcp_config if platform_bridge else None))
     executable = _headless_stand_in(tmp_path)
     prompt = tmp_path / ".local" / "prompts" / "system.md"
@@ -2271,7 +2272,7 @@ def test_dsh_consult_resumes_without_the_original_runs_mcp_library(tmp_path):
     assert _tree_bytes(directory) == source
     with pytest.raises(RuntimeUnsupported, match="Looper stdio bridge"):
         runtime.run_command(executable, cwd=tmp_path, prompt_file=prompt,
-                            launch=replace(consult, access=None, role=AgentType.PLANNER))
+                            launch=replace(consult, access=None, role=AgentType.PLANNER, use_id="planner"))
 
 
 @pytest.mark.parametrize("consult,missing,with_mcp", [

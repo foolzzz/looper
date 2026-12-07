@@ -26,6 +26,7 @@ from looper.agents.runtimes import ApiProtocol, AuthKind, dsh_sdk_composition as
 from tests.runtime_model_helpers import resolved_profile
 from tests.test_dsh_plugins import FIXTURES, FakeEngine, Recorder, fresh_baseline, pnpm_on_path  # noqa: F401
 from tests.test_dsh_plugins import _unseal
+from tests.launch_test_support import launch_use_id
 
 PROVIDER = ProviderSpec("gateway", "Messages gateway", AuthKind.API_KEY, frozenset({ApiProtocol.ANTHROPIC_MESSAGES}),
                         base_url="https://gateway.example/anthropic/v1/", api_key="test-dsh-key")
@@ -92,7 +93,7 @@ class TestThePlan:
         result = plan(tmp_path, runtime_root, profile_with(ref(version)))
         composition = result.composition
         # the patch: Looper's own entries first, then the plugin's {id, name, config}
-        assert [item["id"] for item in inserts(composition.patch)] == ["looper-dsh-guard", "looper-dsh-bash", "ro"]
+        assert [item["id"] for item in inserts(composition.patch)] == ["looper-dsh-guard", "looper-dsh-bash", "looper-dsh-timeouts", "ro"]
         assert inserts(composition.patch)[-1] == {"id": "ro", "name": "@synthetic/ro", "config": {"limit": 3}}
         # the guard allows the role's tools plus exactly the plugin's recorded tool
         guard = inserts(composition.patch)[0]["config"]
@@ -159,7 +160,7 @@ class TestThePlan:
     def test_without_plugins_the_composition_is_unchanged(self, tmp_path):
         base = dict(role="worker", route="r", model="m", base_url="http://127.0.0.1:9", workspace=tmp_path)
         assert sdk.sdk_patch(**base) == sdk.sdk_patch(**base, plugins=(), plugin_tools=())
-        assert [item["id"] for item in inserts(sdk.sdk_patch(**base))] == ["looper-dsh-guard", "looper-dsh-bash"]
+        assert [item["id"] for item in inserts(sdk.sdk_patch(**base))] == ["looper-dsh-guard", "looper-dsh-bash", "looper-dsh-timeouts"]
         assert inserts(sdk.sdk_patch(**base))[0]["config"]["allow"] == list(sdk.WORKER_TOOLS)
 
     # --- verification: any failure refuses the launch, and nothing is created ----------------------------------------
@@ -345,7 +346,7 @@ ENTRY = {"id": "ro", "name": "@synthetic/ro", "version": "0.0.1", "fingerprint":
 def test_an_explorer_and_a_consult_get_the_profile_without_plugins_and_an_audit_line(kwargs, caplog):
     settings = _settings(ENTRY)
     with caplog.at_level("INFO"):
-        started = Launch(settings, **kwargs)
+        started = Launch(settings, **kwargs, use_id=launch_use_id(kwargs.get("role")))
     assert not started.settings.profile.engine_options.dsh_plugins
     assert started.plugins_dropped and "plugin-profile" in started.plugins_dropped
     assert "@synthetic/ro@0.0.1" in started.plugins_dropped
@@ -356,20 +357,20 @@ def test_an_explorer_and_a_consult_get_the_profile_without_plugins_and_an_audit_
 def test_the_dropped_plugins_audit_line_is_in_the_run_record_not_only_the_log():
     """The record is what the run recorder stores durably; a launch that dropped nothing adds no key.
     Mutation: leave ``plugins_dropped`` out of ``Launch.record`` and this turns red."""
-    dropped = Launch(_settings(ENTRY), role=AgentType.EXPLORER, access=Access.EXPLORE).record()
+    dropped = Launch(_settings(ENTRY), role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer").record()
     assert "@synthetic/ro@0.0.1" in dropped["plugins_dropped"] and "plugin-profile" in dropped["plugins_dropped"]
-    assert "plugins_dropped" not in Launch(_settings(ENTRY), role=AgentType.WORKER).record()
-    assert "plugins_dropped" not in Launch(_settings(), role=AgentType.EXPLORER, access=Access.EXPLORE).record()
+    assert "plugins_dropped" not in Launch(_settings(ENTRY), role=AgentType.WORKER, use_id="worker").record()
+    assert "plugins_dropped" not in Launch(_settings(), role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer").record()
 
 
 @pytest.mark.parametrize("kwargs", [dict(role=AgentType.WORKER), dict(role=AgentType.REVIEWER), dict()])
 def test_any_other_launch_keeps_the_profile_as_it_is(kwargs):
     settings = _settings(ENTRY)
-    started = Launch(settings, **kwargs)
+    started = Launch(settings, **kwargs, use_id=launch_use_id(kwargs.get("role")))
     assert started.settings is settings and started.plugins_dropped is None
 
 
 def test_a_profile_without_plugins_is_launched_untouched():
     settings = _settings()
-    started = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
+    started = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
     assert started.plugins_dropped is None

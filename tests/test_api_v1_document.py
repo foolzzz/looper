@@ -11,7 +11,9 @@ from looper.agents import api_v1
 from looper.agents.ops import ErrorCode, OpError, check_arguments
 from looper.agents.ops.clients import CLIENT_TOOLS
 
-HAND = {"chat.send", "chat.messages", "chat.conversations", "confirm", "openapi", "llm_requests.export"}
+# system.health is hand-written: the degraded start's liveness body must be readable without a credential.
+HAND = {"chat.send", "chat.messages", "chat.conversations", "confirm", "openapi", "llm_requests.export",
+        "system.health"}
 
 
 def test_operator_history_paging_is_closed_and_has_no_model_tool():
@@ -242,7 +244,9 @@ def test_error_details_are_optional_and_typed():
     assert details["properties"] == {"manager_id": {"type": "string"}, "state": {"type": "string"},
         "phase": {"type": ["string", "null"]}, "method": {"type": ["string", "null"]},
         "current_version": {"type": "integer"},
-        "requested_runtime": {"type": "string"}, "supported": {"type": "string"}}
+        "requested_runtime": {"type": "string"}, "supported": {"type": "string"},
+        "reason": {"type": "string"}, "reasons": {"type": "array", "items": {"type": "string"}},
+        "affected_uses": {"type": "array", "items": {"type": "string"}}}
 
 
 def test_requirement_expected_version_is_optional_and_not_a_tool():

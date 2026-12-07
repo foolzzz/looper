@@ -31,7 +31,10 @@ VAULT_SETTINGS = _object({
     "configured": _BOOL, "path": _NULL_STR, "writable": _array(_STR), "rules_file": _NULL_STR,
     "manager_read": _BOOL, "profile_source": _STR, "worktree_root": _NULL_STR, "git": _BOOL, "problem": _NULL_STR,
     "backend": {"type": "string", "enum": ["obs-srv"]}, "obs_srv_url": _NULL_STR, "token_configured": _BOOL,
-    "obs_srv_token_file": _NULL_STR, "obs_srv_vault": _NULL_STR,
+    "obs_srv_token_file": _NULL_STR, "obs_srv_vault": _NULL_STR, "obs_srv_root": _NULL_STR,
+    "obs_srv_scope": {"anyOf": [{"type": "string", "enum": ["root", "whole_vault"]}, {"type": "null"}]},
+    "obs_srv_admin_url": _NULL_STR,
+    "probe": _object({"ok": _BOOL, "problem": _NULL_STR}, ["ok", "problem"], closed=True),
 }, ["configured", "path", "writable", "rules_file", "manager_read", "profile_source", "git", "problem"], closed=True)
 SCHEMAS = {"SchedulerSetting": SCHEDULER_SETTING, "SchedulerSettings": SCHEDULER_SETTINGS,
            "WaitSetting": WAIT_SETTING, "WaitSettings": WAIT_SETTINGS, "VaultSettings": VAULT_SETTINGS}
@@ -44,7 +47,8 @@ LLMREC_LIMITS = _object({name: LLMREC_LIMIT for name in ("retention_days", "max_
 _COMPACT_VAULT = _object({name: schema for name, schema in VAULT_SETTINGS["properties"].items()
                           if name not in ("git", "manager_read", "profile_source", "worktree_root", "backend",
                                       "obs_srv_url", "token_configured", "obs_srv_token_file",
-                                      "obs_srv_vault")}, closed=True)
+                                      "obs_srv_vault", "obs_srv_root", "obs_srv_scope", "obs_srv_admin_url",
+                                      "probe")}, closed=True)
 _COMPACT_GATEWAY = _object({name: GATEWAY_SETTINGS["properties"][name] for name in
                            ("enabled", "port", "aliases")}, closed=True)
 RESULTS = {
@@ -88,7 +92,8 @@ _VAULT_UPDATE = _object({"path": _NULL_STR, "writable": _array(_STR), "rules_fil
                          "manager_read": _BOOL, "profile_source": _STR, "worktree_root": _NULL_STR,
                          "backend": {"type": "string", "enum": ["files", "obs-srv"]}, "obs_srv_url": _STR,
                          "obs_srv_token_file": _NULL_STR, "obs_srv_token": _NULL_STR,
-                         "obs_srv_vault": _NULL_STR}, [], closed=True) | {"minProperties": 1}
+                         "obs_srv_vault": _NULL_STR, "obs_srv_root": _NULL_STR, "obs_srv_admin_url": _NULL_STR,
+                         "obs_srv_scope": {"type": "string", "enum": ["root", "whole_vault"]}}, [], closed=True) | {"minProperties": 1}
 
 OPERATIONS = (
     _operation("scheduler_settings.get", "Read scheduler settings and their effective sources.",
@@ -100,7 +105,7 @@ OPERATIONS = (
     _operation("wait_settings.update", "Update wait limits; null restores the built-in default.",
                _WAIT_UPDATE, WAIT_SETTINGS, "high", True),
     replace(_operation("knowledge_vault.get", "Read knowledge vault configuration and any problem.",
-                       _object({}, closed=True), VAULT_SETTINGS), operator_only=True),
+                       _object({"probe": _BOOL}, [], closed=True), VAULT_SETTINGS), operator_only=True),
     replace(_operation("knowledge_vault.update", "Replace knowledge vault configuration; a null path clears it.",
                        _VAULT_UPDATE, VAULT_SETTINGS, "high", True), operator_only=True),
 )
@@ -132,7 +137,7 @@ async def run(server, operation, arguments, principal, headers):
     family, action = operation.operation_id.split(".")
     _, view, update = _services(family)
     if action == "get":
-        return await view()
+        return await view(probe=True) if family == "knowledge_vault" and arguments.get("probe") is True else await view()
     # Recheck filesystem and current limits at execution, including after client confirmation.
     await impact(server, operation, arguments, principal, headers)
     return await answered(update(arguments))

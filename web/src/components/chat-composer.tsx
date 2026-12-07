@@ -1,12 +1,17 @@
 import { Send, Square, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent } from "react";
 import { Button } from "@/components/ui/button";
-import { composerKeyAction, joinStaged, pullBack, STAGED_MAX, type ComposerState } from "@/lib/composer";
+import { composerKeyAction, joinStaged, pullBack, STAGED_MAX, steerShortcutLabel, type ComposerState } from "@/lib/composer";
+import type { SteerRollback } from "@/lib/steer";
 
 export interface ComposerCopy {
   idle: string; replying: string; stoppable: string; full: string;
   queued: string; edit: string; remove: string; message: string;
   stop: string; stopReason: string; queue: string; queueButton: string; send: string;
+  replyingSteer?: (shortcut: string) => string;
+  stoppableSteer?: (shortcut: string) => string;
+  steer?: (shortcut: string) => string;
+  steerButton?: string;
 }
 
 export interface ChatComposerProps {
@@ -19,6 +24,12 @@ export interface ChatComposerProps {
   canStop: boolean;
   /** Why a reply cannot be stopped though stopping is on (its runtime has no interrupt): Stop shows disabled with it. */
   stopRefusal?: string;
+  /** Whether the running turn accepts mid-turn steer (`delivery: "steer"`). Only meaningful when `onSteer` is supplied. */
+  canSteer?: boolean;
+  /** Supplied only on Manager composers; omitted on Planner/task/draft composers so Ctrl/Cmd+Enter stays untouched. */
+  onSteer?: (text: string, rollback: SteerRollback) => void;
+  /** Called when the user triggers Ctrl/Cmd+Enter while replying and `canSteer` is false. */
+  onSteerUnavailable?: () => void;
   onSend: (text: string) => void;
   onStop: () => void;
   notice?: string;
@@ -36,11 +47,17 @@ const DEFAULT_COPY: ComposerCopy = {
   idle: IDLE_PLACEHOLDER, replying: REPLYING_PLACEHOLDER, stoppable: REPLYING_STOPPABLE_PLACEHOLDER,
   full: FULL_NOTICE, queued: "Queued · sent when the reply ends", edit: "Edit", remove: "Remove queued message",
   message: "Message", stop: "Stop the reply (Esc)", stopReason: "Stop the reply", queue: "Queue message", queueButton: "Queue", send: "Send",
+  replyingSteer: (shortcut) => `Replying… Enter queues · ${shortcut} merges now`,
+  stoppableSteer: (shortcut) => `Replying… Enter queues · ${shortcut} merges now, Esc stops`,
+  steer: (shortcut) => `Merge now (${shortcut})`,
+  steerButton: "Merge now",
 };
 
 export function ChatComposer(props: ChatComposerProps) {
-  const { draft, onDraft, staged, onStaged, history, replying, canStop, stopRefusal, onSend, onStop, notice, disabled, controls } =
-    props;
+  const {
+    draft, onDraft, staged, onStaged, history, replying, canStop, stopRefusal,
+    canSteer, onSteer, onSteerUnavailable, onSend, onStop, notice, disabled, controls,
+  } = props;
   const copy = props.copy ?? DEFAULT_COPY;
   const submitVariant = controls === "neutral" ? "outline" as const : undefined;
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -79,6 +96,18 @@ export function ChatComposer(props: ChatComposerProps) {
     caretAtEnd.current = true;
   };
 
+  const hasSteer = !!onSteer;
+  const steerReady = replying && hasSteer && !!canSteer;
+  const shortcut = steerShortcutLabel();
+  const steerNow = (text: string) => {
+    if (!onSteer || !text) return;
+    const rollback: SteerRollback = { staged: [...staged], draft };
+    onStaged([]);
+    onDraft("");
+    browsingRef.current = null;
+    onSteer(text, rollback);
+  };
+
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget;
     const state: ComposerState = {
@@ -90,6 +119,8 @@ export function ChatComposer(props: ChatComposerProps) {
       browsing: browsingRef.current,
       replying,
       canStop,
+      hasSteer,
+      canSteer: !!canSteer,
     };
     const action = composerKeyAction(state, {
       key: e.key,
@@ -99,6 +130,7 @@ export function ChatComposer(props: ChatComposerProps) {
       metaKey: e.metaKey,
       isComposing: e.nativeEvent.isComposing,
       keyCode: e.keyCode,
+      repeat: e.repeat,
     });
     if (action.type === "none") return;
     e.preventDefault();
@@ -107,6 +139,12 @@ export function ChatComposer(props: ChatComposerProps) {
         onStaged([]);
         browsingRef.current = null;
         onSend(action.text);
+        break;
+      case "steer":
+        steerNow(action.text);
+        break;
+      case "steer_unavailable":
+        onSteerUnavailable?.();
         break;
       case "stage":
         stage(action.text);
@@ -136,8 +174,16 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const hasDraft = draft.trim() !== "";
+  const steerText = joinStaged([...staged, draft]);
   const full = replying && hasDraft && staged.length >= STAGED_MAX;
   const shownNotice = notice ?? (full ? copy.full : undefined);
+  const placeholder = !replying
+    ? copy.idle
+    : steerReady
+      ? (canStop
+          ? (copy.stoppableSteer ?? DEFAULT_COPY.stoppableSteer!)(shortcut)
+          : (copy.replyingSteer ?? DEFAULT_COPY.replyingSteer!)(shortcut))
+      : (canStop ? copy.stoppable : copy.replying);
 
   const submit = () => {
     if (!hasDraft) return;
@@ -184,7 +230,7 @@ export function ChatComposer(props: ChatComposerProps) {
           e.preventDefault();
           submit();
         }}
-        className="flex items-end gap-2"
+        className="flex flex-wrap items-end gap-2"
       >
         <textarea
           ref={inputRef}
@@ -196,11 +242,12 @@ export function ChatComposer(props: ChatComposerProps) {
             onDraft(e.target.value);
           }}
           onKeyDown={onKeyDown}
-          placeholder={replying ? (canStop ? copy.stoppable : copy.replying) : copy.idle}
+          placeholder={placeholder}
           aria-label={copy.message}
-          className="max-h-40 min-h-11 flex-1 resize-none overflow-y-auto rounded-lg border border-input bg-background px-4 py-2.5 text-sm leading-5 text-foreground placeholder:text-muted-foreground outline-none focus:ring-2 focus:ring-ring"
+          className="max-h-40 min-h-11 min-w-[12rem] flex-1 resize-none overflow-y-auto rounded-lg border border-input bg-background px-4 py-2.5 text-sm leading-5 text-foreground placeholder:text-muted-foreground outline-none focus:ring-2 focus:ring-ring"
           autoFocus
         />
+        <div className="ml-auto flex shrink-0 items-center gap-2">
         {replying ? (
           <>
             {canStop ? (
@@ -220,12 +267,25 @@ export function ChatComposer(props: ChatComposerProps) {
             <Button type="submit" variant={submitVariant} className="h-11 min-w-11 shrink-0" aria-label={copy.queue} disabled={disabled || !hasDraft || full}>
               {copy.queueButton}
             </Button>
+            {steerReady && (
+              <Button
+                type="button"
+                variant="outline"
+                className="h-11 min-w-11 shrink-0"
+                aria-label={(copy.steer ?? DEFAULT_COPY.steer!)(shortcut)}
+                disabled={disabled || steerText === ""}
+                onClick={() => steerNow(steerText)}
+              >
+                {copy.steerButton ?? DEFAULT_COPY.steerButton}
+              </Button>
+            )}
           </>
         ) : (
           <Button type="submit" variant={submitVariant} className="h-11 w-11 p-0" aria-label={copy.send} disabled={disabled || !hasDraft}>
             <Send className="h-4 w-4" aria-hidden="true" />
           </Button>
         )}
+        </div>
       </form>
       {shownNotice && (
         <p role="status" className="text-xs text-muted-foreground">

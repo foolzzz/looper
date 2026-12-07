@@ -21,6 +21,7 @@ export const RUNTIME_TYPES: Record<string, RuntimeTypeInfo> = {
   omp: { kind: "CLI", title: "OMP CLI" },
   grok: { kind: "CLI", title: "Grok CLI" },
   dsh: { kind: "CLI", title: "DSH CLI", install: "npm install -g @deepseek-ai/dsh@0.2.2-rc.5" },
+  agy: { kind: "CLI", title: "Agy CLI" },
   pi: { kind: "CLI", title: "Pi CLI", install: "npm install -g --ignore-scripts @earendil-works/pi-coding-agent" },
 };
 
@@ -35,6 +36,7 @@ export interface RuntimeLoginHelp {
 export const LOGIN_HELP: Record<string, RuntimeLoginHelp> = {
   codex: { check: "codex login status", signIn: "codex login", how: "with ChatGPT" },
   coco: { check: "coco login status", signIn: "coco login" },
+  agy: { signIn: "agy" },
   grok: { signIn: "grok login" },
   "cursor-agent": { check: "cursor-agent status", signIn: "cursor-agent login" },
 };
@@ -61,7 +63,13 @@ const ROLE_LABELS: Record<string, string> = {
   leads_check: "Leads check",
   memory_retro: "Memory retro",
   outbound_check: "对外动作审查",
+  task_manager: "Task Manager",
 };
+
+/** Whether a registered profile cannot run ``role``. The task Manager is not a capability role: only Claude Code can. */
+export function profileCannotRun(profile: { roles: readonly string[]; runtime_type: string }, role: string): boolean {
+  return role === "task_manager" ? profile.runtime_type !== "claude-code" : !profile.roles.includes(role);
+}
 
 export function roleLabel(role: string): string {
   return ROLE_LABELS[role] ?? role;

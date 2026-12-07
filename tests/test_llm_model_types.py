@@ -17,6 +17,7 @@ LOGIN_VENDORS = {
     VendorType.GROK_LOGIN: ("grok", ApiProtocol.OPENAI_RESPONSES),
     VendorType.CURSOR_LOGIN: ("cursor-agent", ApiProtocol.OPENAI_RESPONSES),
     VendorType.COCO_LOGIN: ("coco", ApiProtocol.OPENAI_RESPONSES),
+    VendorType.AGY_LOGIN: ("agy", ApiProtocol.OPENAI_RESPONSES),
     VendorType.ACP_COMMAND: ("acp", ApiProtocol.OPENAI_RESPONSES),
 }
 
@@ -383,7 +384,7 @@ def test_vendor_default_dialect_change_restarts_resident_binding():
                                                        "https://example.invalid"))
     profile = ResolvedAgentProfile("agent-test", "test", RuntimeSpec("rt-test", "test", "claude-code"),
                                    resolved.model.id, resolved_model=resolved)
-    first = Launch(AgentSettings(profile=profile))
+    first = Launch(AgentSettings(profile=profile), use_id="task_manager")
     changed = replace(resolved, provider=replace(account, vendor_type=VendorType.DEEPSEEK))
-    second = Launch(AgentSettings(profile=replace(profile, resolved_model=changed)))
+    second = Launch(AgentSettings(profile=replace(profile, resolved_model=changed)), use_id="task_manager")
     assert first.binding_sha256 != second.binding_sha256

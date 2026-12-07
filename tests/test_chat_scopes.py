@@ -250,7 +250,7 @@ def test_runtime_launch_modes(runtime):
     if PLATFORM not in runtime.launch_modes:
         profile = builtin_resolved_profile()
         profile = replace(profile, runtime=replace(profile.runtime, type=runtime.type), agent_teams=False)
-        launch = Launch(settings=AgentSettings(profile=profile), access=Access.PLATFORM_TOOLS)
+        launch = Launch(settings=AgentSettings(profile=profile), access=Access.PLATFORM_TOOLS, use_id="task_manager")
         with pytest.raises(runtimes.RuntimeUnsupported, match="cannot restrict a routed Manager session"):
             launch.args()
 

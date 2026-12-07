@@ -45,7 +45,7 @@ from ..db import (connection as db_connection, managers as db_managers, projects
                   schedule_notice_pacing as db_pacing, schedule_notice_retries as db_notice,
                   schedules as db_schedules, tasks as db_tasks)
 from . import turn_metrics
-from . import completion_events, cron, scheduler_settings
+from . import attention_acks, completion_events, cron, scheduler_settings
 from .links import run_link, schedule_link, task_link
 from .channels.base import NotifyAnswer, PostOutcome
 from .message import builtin_channel_id, parse_channel_id
@@ -467,20 +467,26 @@ class Notifier:
         if wants_run_message(schedule["notify"], status) and not (
                 schedule["kind"] == "subscription" and status in db_schedules.SUCCESS):
             text = run_text(schedule, project_name, run, base=self._base)
-            recorded = await self._record_end(schedule, run, text)
-            if status in db_schedules.FAILURES and await self._run_repeat_within_window(schedule):
-                # The 24-hour repeat limit: this failed run's message stays on the dashboard only. The completion
-                # event, if one was recorded, is marked so the Manager's turn does not post it either.
+            if status in db_schedules.FAILURES and await attention_acks.schedule_covers(
+                    schedule["id"], Kind.RUN.value, self._clock(), attention_acks.current_alerts(schedule)):
+                # The operator acknowledged this schedule: its failure message stays on the dashboard.
                 await self._record_outbox(schedule, Kind.RUN.value, text, run_id, schedule.get("notify_channel"),
-                                          schedule.get("notify_chat"), "dashboard", RUN_REPEAT_REASON)
-                await completion_events.mark_sent(recorded)
-            elif completion_events.waits_for_turn(recorded):
-                completion_events.poke()  # the default Manager's completion turn tells it, or its fallback does
-            elif recorded is None or recorded.send_fallback:
-                if await self._deliver(schedule, Kind.RUN, text, run_id=run_id) != "failed":
+                                          schedule.get("notify_chat"), "dashboard", "the schedule is acknowledged")
+            else:
+                recorded = await self._record_end(schedule, run, text)
+                if status in db_schedules.FAILURES and await self._run_repeat_within_window(schedule):
+                    # The 24-hour repeat limit: this failed run's message stays on the dashboard only. The completion
+                    # event, if one was recorded, is marked so the Manager's turn does not post it either.
+                    await self._record_outbox(schedule, Kind.RUN.value, text, run_id, schedule.get("notify_channel"),
+                                              schedule.get("notify_chat"), "dashboard", RUN_REPEAT_REASON)
                     await completion_events.mark_sent(recorded)
-                    if status in db_schedules.FAILURES:
-                        await db_pacing.record_push(db_connection.get_pool(), schedule["id"], "run", self._clock())
+                elif completion_events.waits_for_turn(recorded):
+                    completion_events.poke()  # the default Manager's completion turn tells it, or its fallback does
+                elif recorded is None or recorded.send_fallback:
+                    if await self._deliver(schedule, Kind.RUN, text, run_id=run_id) != "failed":
+                        await completion_events.mark_sent(recorded)
+                        if status in db_schedules.FAILURES:
+                            await db_pacing.record_push(db_connection.get_pool(), schedule["id"], "run", self._clock())
         now = self._clock()
         if status in db_schedules.FAILURES and schedule["consecutive_failures"] >= alert_policy(schedule).failures_after:
             if episode := await self._switch(schedule["id"], "failures_alert_at", now):
@@ -940,7 +946,8 @@ class Notifier:
         channel, chat = schedule.get("notify_channel"), schedule.get("notify_chat")
         to_chat, error = False, None
         dashboard_alert = schedule.get("notify_format") == "deliverable"
-        unconfirmed = await _held_back(schedule, run_id)
+        unconfirmed = await _held_back(schedule, run_id) or await attention_acks.schedule_covers(
+            schedule["id"], kind.value, self._clock(), attention_acks.current_alerts(schedule))
         if channel and chat and schedule["notify"] != "never" and not dashboard_alert and not unconfirmed:
             if not any((t["channel"], t["chat"]) == (channel, chat) for t in await notify_targets()):
                 error = ("the notification target is unavailable: "

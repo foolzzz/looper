@@ -132,11 +132,11 @@ bootstrap 替换 **required 的 `headless-runner` entry**，保留原 runner 的
 - **反向请求**：进程发给宿主的请求一律回 `-32601` 并记日志；格式不合法的请求（method 不是文本、id 类型不对、帧不是对象）回 `-32600` 并记日志；通知和响应不应答；宿主不注册任何处理器。
 - 一次性的无工具启动（advisor、judge）不使用这份组合，补丁字节不变。
 
-- **已知限制**：shell 的环境里没有模型 key，但 shell 仍可通过进程表（`ps -E`）读到 dsh 进程的环境，包括 key；把 key 移出进程环境属于后续的准入网关切片（P2a）。shell 不是沙箱，命令以操作者身份运行。
+- **已知限制**：shell 的环境里没有模型 key，但 sdk 路径上 key 也不在 dsh 进程的环境里（进程表读不到）：模型请求走 Looper 的回环准入网关，凭会话令牌逐请求准入（见 agent-system.md）；runner 路径仍把 key 放在进程环境，shell 可通过进程表（`ps -E`）读到。shell 不是沙箱，命令以操作者身份运行。
 
-目前只有 Worker 有组合，其他角色请求时拒绝。传输层默认关闭（`[runtimes] dsh = "sdk"`）。实验开关 `[runtimes] dsh_sdk_worker = "on"`（仅文件、默认 `off`，只在 `dsh = "sdk"` 时有意义）把这份组合接到传输上：Worker 的有工具运行（不含 consult、explorer、无工具运行）每步一个 `dsh --profile sdk` 进程，进程的 patch、环境全部来自组合，Looper 的指令作为系统提示的末尾追加，任务正文是第一条提示；其他角色仍在 runner 池上，参数与原来逐字节相同。`composition_ready` 只为 Worker 组合打开（`real_role_allowed(role)` 还要求该角色有组合）。
+目前只有 Worker 有组合，其他角色请求时拒绝。传输层默认关闭（`[runtimes] dsh = "sdk"`）。实验开关 `[runtimes] dsh_sdk_worker = "on"`（仅文件、默认 `off`，只在 `dsh = "sdk"` 时有意义）把这份组合接到传输上：Worker 的有工具运行（不含 consult、explorer、无工具运行）每步一个 `dsh --profile sdk` 进程，进程的 patch、环境全部来自组合，Looper 的指令作为系统提示的末尾追加，任务正文是第一条提示；其他角色仍在 runner 池上，参数与原来逐字节相同。`composition_ready` 只为 Worker 组合打开（`real_role_allowed(role)` 还要求该角色有组合）。只读 Worker 的组合只有 `read`/`glob`/`grep`（不装 shell 插件、不含写入工具，守卫以 `readOnly` 拒绝其余调用，名单里出现写入工具或 shell 则整体拒绝启动）；除 shell 外的工具共用 `tool-deadlines.json` 的超时；运行中的追加消息经每会话邮箱和随 Looper 发版的 steer 插件投递（令牌只能拉取本会话消息、不能入队，只在回合进行中调用 steer，空闲时退回，Looper 在 session 事件里看到带 `looper-steer` 来源的 `user/message` 才算送达）。令牌存放在会话目录下权限 0600 的 patch 文件里，模型的 shell 以操作者身份运行、读得到它；拿到令牌最多能拉取并退回本会话自己的 steer 消息（可能让这些消息延迟或被吞掉），不能入队，也碰不到其他会话。API 服务不是只绑 loopback（如绑 0.0.0.0）时不开 steer，令牌端点不暴露给其他机器；每条消息只产生一次 `steer_dropped`。
 
-接线后的行为：`initialize` 之后、第一条提示之前，宿主用完整 stderr 调用 `require_active`；出现未激活条目、guard 的全部拒绝告警、出错或进程退出，就结束整个进程组、不发提示，步骤以带类型的原因（`sdk_worker_refused: plugin_inactive`）失败并写入步骤记录。第一个请求的工具名集合不等于角色白名单时同样停掉进程（事后兜底）。控制面租约丢失或不确定时拒绝新的 sdk 会话；租约丢失后的围栏结束已有进程，仅不确定时已在跑的会话继续。会话事件被投影成 headless 流同一组事件，交给与 runner 路径相同的解析器，所以步骤输出、用量、费用和会话 id 的记录方式与 runner 路径一致，Planner 照常读取。尚未支持：平台工具、逐请求准入、回合内插话、agent room、只读运行和 Agent Profile 插件；需要它们的启动在任何进程启动前以带类型的原因拒绝。
+接线后的行为：`initialize` 之后、第一条提示之前，宿主用完整 stderr 调用 `require_active`；出现未激活条目、guard 的全部拒绝告警、出错或进程退出，就结束整个进程组、不发提示，步骤以带类型的原因（`sdk_worker_refused: plugin_inactive`）失败并写入步骤记录。第一个请求的工具名集合不等于角色白名单时同样停掉进程（事后兜底）。控制面租约丢失或不确定时拒绝新的 sdk 会话；租约丢失后的围栏结束已有进程，仅不确定时已在跑的会话继续。会话事件被投影成 headless 流同一组事件，交给与 runner 路径相同的解析器，所以步骤输出、用量、费用和会话 id 的记录方式与 runner 路径一致，Planner 照常读取。提供方 key 不在进程里：模型适配器指向 serve 进程内的回环准入网关，key 是每个会话一枚令牌，由 Looper 写进继承的管道，Looper 自带插件读一次进内存后关闭（不是环境变量也不是文件）。网关只在「令牌属于该会话、该会话有 Looper 开着且仍在进行的回合、请求数未超限、路径/模型/工具名单是该会话的」时带真 key 转发，否则回 401/402/403/404 的类型化拒绝（DSH 不重试这些状态）；会话结束时先吊销再结束进程；用量按响应逐会话计量。网关只约束模型请求，约束不了插件代码。尚未支持：平台工具在 Worker 适配器上的接线、agent room 和 Agent Profile 插件之外的启动；需要它们的启动在任何进程启动前以带类型的原因拒绝。
 
 ## 6. 平台 MCP：保留现有桥
 
@@ -249,4 +249,5 @@ DSH 插件是引擎属性，不进能力目录。本节只描述登记：把操�
 - **Reviewer**：以 `Access.FULL` 启动（`Launch.access_level` 只对 Planner 返回只读），因此不给 Reviewer 绑定带插件的 Profile。
 - **启动计划**（纯函数 `dsh_sdk_launch.plan_launch`）：对每个插件 `verify_registered`；patch 的 insert 条目与 #1990 的组合合并；插件树从存储只读引用到每次新建的 home；守卫白名单只多出记录在案的插件工具；清单含每个插件的名称、版本、指纹、config 哈希和 patch 哈希。已固定的旧指纹仍可启动，只有「没有选中版本」算未选。
 - **开关**：操作者专用的 `dsh_plugins.switch_get` 与 `switch_update`，说明里写明「在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。」
-- **未包含**：sdk 入口本身（#1989）；在它合入前 `sdk_entry_enabled` 恒为假，带插件的 Profile 启动即拒绝。
+- **接入 sdk Worker 路径**：`[runtimes] dsh = "sdk"` 且 `dsh_sdk_worker = "on"` 时，装上 Worker 适配器才会把 `sdk_entry_enabled` 置真，管理器关闭时还原；没装适配器的进程里带插件的 Profile 仍启动即拒绝。Worker 的 `hosted_run` 发现 Profile 带插件，就把启动计划推迟到 `SdkRun.launch()`：此刻才读操作者开关（不沿用准备阶段的读数）、才启动引擎一次，再调用 `plan_launch`；任何拒绝（校验失败、开关已关、版本未选）都是带 `plugin_launch_refused` 的类型化步骤失败，发生在模型进程启动之前，并清掉计划已写的目录。进程用计划的新 profile 启动（`--profile` 不再是固定的 `sdk`）；启动后的 `require_active` 与不带插件时是同一套检查，首个请求的工具集必须等于角色工具加上记录在案的插件工具，否则停进程。启动清单写进该步骤的运行记录（`dsh_plugin_launch`），内容只有名称、版本、指纹、config 哈希、patch 哈希和工具名，不含 config 本身。agent room 的运行在计划之前就被拒。
+- **验收脚本**（保留为回归测试）：`tests/test_dsh_sdk_worker_plugins.py`（假进程，默认运行）和 `tests/test_dsh_sdk_worker_installed.py`（真实 dsh，`LOOPER_TEST_INSTALLED_DSH=1`，模型端点是回环桩，脚本化一次插件工具调用）：插件工具出现在首个请求的工具列表里并只被调用一次；步骤输出按 Planner 读取的方式记录；清单记录插件名与指纹；负例：改动已登记插件的一个字节，启动被拒、零请求。

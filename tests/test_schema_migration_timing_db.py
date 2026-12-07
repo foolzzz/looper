@@ -166,6 +166,8 @@ _APPLY_RESULT_MIGRATIONS = (
     "network_pauses",
     "chat_message_entry_kind",
     "manager_session_client_kind",
+    "manager_session_operator_kind",
+    "planner_request_cap",
 )
 
 
@@ -274,6 +276,7 @@ _CONVERTED_MIGRATIONS = (
     "manager_session_bounds",
     "manager_session_client_kind",
     "manager_session_context_policy",
+    "manager_session_operator_kind",
     "manager_sessions",
     "mcp_tool_levels",
     "memory_candidates",
@@ -297,6 +300,7 @@ _CONVERTED_MIGRATIONS = (
     "morning_briefs",
     "network_pauses",
     "outbound_reviews",
+    "planner_request_cap",
     "platform_subagents",
     "proactive_bodies",
     "proactive_deliveries",

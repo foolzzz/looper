@@ -38,6 +38,7 @@ from looper.agents.runtimes import ApiProtocol, AuthKind, Capability, RuntimeUns
 from looper.agents.runtimes.pi import PROBE_HELP_TOKENS, PiRuntime
 from looper.agents.vault import VaultConfig
 from tests.role_support import ROLES_WITH_TOOLS
+from tests.launch_test_support import launch_use_id
 
 PI = PiRuntime()
 ROLES = ["manager", "planner", "worker", "reviewer"]
@@ -54,7 +55,7 @@ def _launch(role: str, library: AgentLibrary = AgentLibrary(), *, endpoint: str 
                             base_url=endpoint, api_key="sk-disposable-provider")
     profile = resolved_profile("agent-pi-test", "test", RuntimeSpec("rt-pi", "pi", "pi", capabilities=CAPABILITIES),
                            provider, "selected", "")
-    return Launch(AgentSettings(profile=profile), library=library, role=AgentType(role), access=Access.CONSULT if consult else None)
+    return Launch(AgentSettings(profile=profile), library=library, role=AgentType(role), access=Access.CONSULT if consult else None, use_id=launch_use_id(AgentType(role)))
 
 
 def test_pi_advertises_only_the_rfc_capabilities_and_supported_roles() -> None:

@@ -47,7 +47,8 @@ from .supervisor import cancel_tasks
 from ..db import user_gates as db_user_gates
 from . import card_actions, chat_settings, proactive_delivery as delivery, turn_metrics
 from .channels.base import PostReceipt
-from .gate_service import GateChat, _offered, dashboard_target, gate_chat
+from .gate_service import GateChat, _offered, dashboard_target, gate_chat, task_dashboard_chat
+from .links import task_link
 from .task_notice import NAME_CHARS, task_link_line
 from .user_gates import RETRY_WAIT_SEC, GateState, MessageKind
 
@@ -125,13 +126,18 @@ def message_text(row: Mapping[str, Any], chat: GateChat, *, dashboard_url: str =
         return None
     waiting = GateState(row["state"]).waiting
     group = [GROUP_LINE] if chat.lark_group and waiting else []
-    link = task_link_line(dashboard_url, row["task_id"], chat.channel, group=chat.in_group) or ""
+    if chat.channel == "web":
+        link = task_link(dashboard_url, row["task_id"])
+        answer = [f"[在任务页面作答]({link})"]
+    else:
+        link = task_link_line(dashboard_url, row["task_id"], chat.channel, group=chat.in_group) or ""
+        answer = [ANSWER_LINE, *group, link, COMMANDS_LINE]
     agenda = row.get("agenda") or []
     findings = [f"目前的发现：{_clip(row['findings'], FINDINGS_CHARS)}"] if row.get("findings") else []
     match kind:
         case MessageKind.OPENED:
             lines = [f"⏸ 需要你决定 · {_name(row)}", _clip(row["topic"], QUESTION_CHARS), *_questions(agenda),
-                     *findings, ANSWER_LINE, *group, link, COMMANDS_LINE]
+                     *findings, *answer]
         case MessageKind.REPLY:
             lines = [str(row.get("text") or "").strip(), *group]
         case MessageKind.UPDATED:
@@ -139,8 +145,7 @@ def message_text(row: Mapping[str, Any], chat: GateChat, *, dashboard_url: str =
             lines = [f"✏️ 规划者更新了问题{note}", *_questions(agenda), *findings, *group]
         case MessageKind.REMINDER:
             lines = [f"⏰ 还在等你 · 已等 {_hours_since(row.get('opened_at'))} 小时 · {_name(row)}",
-                     _clip(row["topic"], QUESTION_CHARS), *_questions(agenda), ANSWER_LINE, *group, link,
-                     COMMANDS_LINE]
+                     _clip(row["topic"], QUESTION_CHARS), *_questions(agenda), *answer]
         case MessageKind.CANCELLED:
             lines = [f"✅ 不用回答了：{_clip(row.get('resolution') or row.get('text'), QUESTION_CHARS)}"]
         case MessageKind.CLOSED:
@@ -218,8 +223,10 @@ class GateCourier:
 
     async def _handle(self, row: Mapping[str, Any], dashboard: GateChat | None) -> bool:
         """Post one message and note what that did; False when it waits for its next try."""
-        chat = gate_chat(_task_columns(row), dashboard)
-        if row.get("schedule_id") and chat is not None:
+        dashboard_thread = (await task_dashboard_chat(row["task_id"])
+                            if row.get("origin_channel_id") == "channel-web" else None)
+        chat = dashboard_thread or gate_chat(_task_columns(row), dashboard)
+        if dashboard_thread is None and row.get("schedule_id") and chat is not None:
             from .schedules import notify_targets
 
             if not _offered(chat, await notify_targets()):
@@ -255,8 +262,10 @@ class GateCourier:
             return False
         await db_user_gates.record_post(row["id"], row["task_id"], "sent" if receipt.success else "failed",
                                         error=None if receipt.success else receipt.error or "not sent",
-                                        channel=chat.channel.value, channel_id=chat.channel_id, chat=chat.target.id,
-                                        external_ids=receipt.external_ids)
+                                        channel=chat.channel_type, channel_id=chat.channel_id, chat=chat.target.id,
+                                        # Dashboard replies use the task page or /gate, so only native
+                                        # channel replies need a persisted external message binding.
+                                        external_ids=receipt.external_ids if dashboard_thread is None else ())
         if decided is not None:
             await db_deliveries.record_receipt(key, "sent" if receipt.success else "rejected",
                                                receipt.external_ids[0] if receipt.external_ids else None)

@@ -13,7 +13,8 @@ from .errors import NotSupportedYet
 
 
 class PlatformToolsHook:
-    """Later: Looper tools arrive through the MCP client the launch patch inserts."""
+    """Not used: the platform tools are a Looper-shipped plugin (``dsh_sdk_composition.PlatformTools``) that forwards
+    to the serve's agent API; the composition adds it to the launch patch, not this hook."""
 
     def apply(self, patch: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return patch

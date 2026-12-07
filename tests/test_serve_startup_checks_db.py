@@ -54,7 +54,8 @@ def test_http_answers_before_slow_advisory_check_finishes(monkeypatch, tmp_path,
             result = response.json()["result"]
             assert {c["id"] for c in result["checks"] if c["status"] == "pending"} == {
                 "claude_cli", "claude_login", "codex_login", "grok_login", "cursor_login", "ttadk",
-                "llmrec", "gateway", "lark_cli", "git", "projects_root", "provider_limits",
+                "llmrec", "gateway", "lark_cli", "git", "projects_root", "process_confinement",
+                "provider_limits", "agy_login",
             }
             api_v1.validate_arguments(api_v1.find("POST", "/api/v1/system/status").result, result)
 
@@ -77,6 +78,7 @@ def test_http_answers_before_slow_advisory_check_finishes(monkeypatch, tmp_path,
             assert response.status_code == 200  # A failed check never stops the listener.
             checks = response.json()["result"]["checks"]
             assert not any(c["status"] == "pending" for c in checks)
+            assert next(c for c in checks if c["id"] == "agy_login")["status"] == "skip"
             if not check_fails:
                 assert any(c["id"] == "claude_cli" and c["detail"] == message for c in checks)
             raise Checked
@@ -128,6 +130,8 @@ def test_advisory_checks_overlap_and_log_in_original_order(monkeypatch, caplog):
 
         monkeypatch.setattr(serve.self_check, "check_claude", lambda *_: [sync_check("claude")])
         monkeypatch.setattr(serve.self_check, "provider_limit_checks", AsyncMock(return_value=[]))
+        monkeypatch.setattr(serve.self_check, "agy_login_check", AsyncMock(return_value=
+                            serve.self_check.Check("agy_login", "Agy login", "skip", "not installed")))
         for name in ("codex", "grok", "cursor", "ttadk", "llmrec", "gateway"):
             monkeypatch.setattr(serve.self_check, name + "_check" if name in ("ttadk", "llmrec", "gateway") else name + "_login_check",
                                 lambda name=name: check(name))
@@ -138,7 +142,7 @@ def test_advisory_checks_overlap_and_log_in_original_order(monkeypatch, caplog):
         await serve._advisory_startup_checks(snapshot, serve.self_check.Check("database", "Database", "ok", ""),
                                             claude_bin="unused", lark_enabled=False, projects_root="")
         expected = ["claude", "codex", "grok", "cursor", "ttadk", "llmrec", "gateway", "lark", "git", "projects"]
-        assert [c["id"] for c in snapshot] == ["database", *expected]
+        assert [c["id"] for c in snapshot] == ["database", *expected, "agy_login", "process_confinement"]
         assert [r.message.split(":")[0].split()[-1] for r in caplog.records if "SELF-CHECK" in r.message] == expected
 
     asyncio.run(run())

@@ -156,6 +156,8 @@ def test_real_serve_retro_survives_restart(monkeypatch, tmp_path):
             model = next(m for m in models if m['provider_id'] == 'prov-codex-login')
             profile = api.post('/api/v1/profiles/create', {'name': 'Synthetic protocol profile',
                 'runtime_id': runtime_spec['runtime_id'], 'model_id': model['model_id']})['result']['profile']
+            api.post('/api/v1/agent_settings/update_role', {'role': 'processor',
+                'values': {'profile_id': 'agent-claude-code-sonnet-5-5'}})
             api.post('/api/v1/agent_settings/update_system', {'values': {'profile_id': profile['profile_id']}})
             api.post('/api/v1/agent_settings/update_role', {'role': 'memory_retro',
                 'values': {'profile_id': 'agent-claude-code-sonnet-5-5'}})

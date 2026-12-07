@@ -28,6 +28,7 @@ from .... import child_env
 from ... import proc_tree
 from ..runner.protocol import ErrorCode, ProtocolError
 from .errors import LeaseLost, NodeLaunchRefused, ProcessFailed, SessionExists
+from .gateway import SdkGateway
 from .hooks import SdkHooks
 from .process import (
     ProcessState,
@@ -240,8 +241,10 @@ def patch_for_launch(launch: Any, cwd: str | Path) -> list[dict[str, Any]]:
     return _launch_patch(launch, cwd)
 
 
-def sdk_command(executable: str, patch_file: Path) -> list[str]:
-    """``node --max-old-space-size=256 <dsh entry> --profile sdk --patch <file>``.
+def sdk_command(executable: str, patch_file: Path, profile: str = "sdk") -> list[str]:
+    """``node --max-old-space-size=256 <dsh entry> --profile <profile> --patch <file>``.
+
+    ``profile`` is ``sdk`` except for a launch that loads Agent Profile plugins, which runs in its own fresh profile.
 
     ``node`` is resolved from the service PATH, the only PATH the sdk composition
     allows. The dsh entry is the real path of ``executable``. A dsh executable
@@ -253,7 +256,7 @@ def sdk_command(executable: str, patch_file: Path) -> list[str]:
         node_heap_option(),
         entry,
         "--profile",
-        "sdk",
+        profile,
         "--patch",
         str(patch_file),
     ]
@@ -360,9 +363,29 @@ class SessionManager:
         self._closed = False
         self._previous_adapter: Any = None
         self._previous_capability: Any = None
+        self._previous_entry: Any = None
         self._bound = False
+        self._gateway: SdkGateway | None = None
         self.root = self.runtime_root / "dsh-sdk"
         self.session_dir = self.root / "sessions"
+
+    @property
+    def gateway(self) -> SdkGateway:
+        """The admission gateway of this manager's sessions, listening from its first use."""
+        with self._lock:
+            if self._closed:
+                raise ProcessFailed("the session manager is stopped")
+            if self._gateway is None:
+                self._gateway = SdkGateway()
+            gateway = self._gateway
+        gateway.start()
+        return gateway
+
+    def turn_open(self, session_id: str) -> bool:
+        """Whether Looper has a turn running on the session: the only state in which the gateway admits a request."""
+        with self._lock:
+            process = self._sessions.get(session_id)
+        return isinstance(process, SdkProcess) and process.state is ProcessState.RUNNING
 
     def session_path(self, session_id: str) -> Path:
         """The private directory of one session: the root a composition for it is built under."""
@@ -404,6 +427,7 @@ class SessionManager:
         composition: SdkComposition | None = None,
         executable: str | None = None,
         on_note: Callable[[dict[str, Any]], None] | None = None,
+        secret: bytes | None = None,
     ) -> SdkProcess:
         """Spawn one process, handshake, and leave it ``ready``.
 
@@ -428,6 +452,8 @@ class SessionManager:
                 raise ValueError("a composed launch takes no patch or env of its own")
             if composition.layout.root != (self.session_dir / _check_session_id(session_id)).absolute():
                 raise ProcessFailed("the composition was not built for this session's directory")
+        if (composition is not None and composition.gateway) != (secret is not None):
+            raise ValueError("a gateway launch needs its token channel, and no other launch takes one")
         if not isinstance(resource_class, ResourceClass):
             resource_class = ResourceClass(resource_class)
         session_id = _check_session_id(session_id)
@@ -445,7 +471,9 @@ class SessionManager:
                 # The composition wrote its patch before anything started and fixed its environment.
                 patch_path = composition.patch_file
                 child_env_map = dict(composition.env)
+                profile = composition.profile
             else:
+                profile = "sdk"
                 rows = self.hooks.plugins.apply(list(patch or []))
                 rows = self.hooks.platform_tools.apply(rows)
                 rows = self.hooks.read_only.apply(rows)
@@ -455,7 +483,7 @@ class SessionManager:
             argv = (
                 list(command)
                 if command is not None
-                else sdk_command(executable or self.executable, patch_path)
+                else sdk_command(executable or self.executable, patch_path, profile)
             )
             process = SdkProcess(
                 session_id=session_id,
@@ -465,6 +493,7 @@ class SessionManager:
                 stderr_path=directory / "stderr.log",
                 runtime_root=self.runtime_root,
                 resource_class=resource_class,
+                secret=secret,
             )
         except Exception:
             self._drop(session_id)
@@ -556,7 +585,7 @@ class SessionManager:
             return
         from .worker import install_worker
 
-        self._previous_adapter, self._previous_capability = install_worker(self)
+        self._previous_adapter, self._previous_capability, self._previous_entry = install_worker(self)
         self._bound = True
 
     async def stop(self) -> None:
@@ -576,12 +605,23 @@ class SessionManager:
                 process.close()
             except Exception:
                 logger.info("dsh sdk session %s did not close", process.session_id)
+        if self._gateway is not None:
+            self._gateway.close()
+            self._gateway = None
         if self._bound:
             from .runtime import restore, set_capability
 
             restore(self._previous_adapter)
+            from . import steer
+
+            steer.disable()
             if self._previous_capability is not None:
                 set_capability(self._previous_capability)
+            if self._previous_entry is not None:
+                from ..dsh_sdk_launch import restore_entry
+
+                restore_entry(self._previous_entry)
+                self._previous_entry = None
             self._bound = False
         if _current is self:
             _current = None

@@ -9,6 +9,7 @@ from enum import Enum
 from typing import Any, Literal, Protocol
 
 from ... import log_redaction
+from ...turn_request_cap import DEFAULT_REQUEST_CAP
 from .. import ApiProtocol, RuntimeUnsupported
 from ..cancel import TurnCancel
 
@@ -169,7 +170,7 @@ class AgentLoop(Protocol):
     async def run(self, *, target: ModelTarget, system_prompt: str, user_text: str, session_id: str,
                   transcript: Transcript, tools: TurnTools, cancel: TurnCancel,
                   emit: Callable[[LoopEvent], Awaitable[None]], over_cap: Callable[[], bool],
-                  max_requests: int = 30) -> LoopResult: ...
+                  max_requests: int = DEFAULT_REQUEST_CAP) -> LoopResult: ...
     async def aclose(self) -> None: ...
 
 
@@ -274,7 +275,7 @@ class NormaAgentLoop:
     async def run(self, *, target: ModelTarget, system_prompt: str, user_text: str, session_id: str,
                   transcript: Transcript, tools: TurnTools, cancel: TurnCancel,
                   emit: Callable[[LoopEvent], Awaitable[None]], over_cap: Callable[[], bool],
-                  max_requests: int = 30) -> LoopResult:
+                  max_requests: int = DEFAULT_REQUEST_CAP) -> LoopResult:
         if target.protocol != transcript.protocol or target.protocol != self.codec.protocol:
             raise RuntimeUnsupported('target, transcript and codec protocols must match')
         if max_requests <= 0:

@@ -92,6 +92,9 @@ class ErrorDetails(TypedDict, total=False):
     method: str | None
     requested_runtime: str
     supported: str
+    reason: str  # a model_uses refusal's code (the use or profile cannot take this change)
+    reasons: list[str]  # the profile's typed incompatibilities for the use
+    affected_uses: list[str]  # the use points a refused shared default would break
 
 
 class OpError(Exception):

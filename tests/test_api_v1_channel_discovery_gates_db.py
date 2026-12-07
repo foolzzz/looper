@@ -9,6 +9,7 @@ import pytest
 from looper.agents import api_v1, gate_service
 from looper.agents.bus import MessageBus
 from looper.agents.channels import lark_settings, lark_bot_settings, lark_cli, lark_api
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.agents.serve import seed_channel_configs
@@ -142,7 +143,8 @@ def test_people_query_completeness_and_external_failure(tmp_path, monkeypatch, k
 def test_discovery_rejects_wrong_channel_and_invalid_input(tmp_path, monkeypatch, operation, body, status, code):
     async def run(pool):
         async with _api(tmp_path, pool) as call:
-            actual, answer = await call(operation, body, client=True)
+            # a client's gate settings write is refused before validation; the operator gets the validation error
+            actual, answer = await call(operation, body, client=not operation.startswith("gate_settings"))
             assert actual == status and answer["error"]["code"] == code, answer
     run_db(run, monkeypatch, setup=_seed, timeout=30)
 
@@ -168,21 +170,15 @@ def test_operator_selects_only_enabled_offered_targets_and_can_clear(tmp_path, m
     run_db(run, monkeypatch, setup=_seed, timeout=30)
 
 
-@pytest.mark.parametrize("removed", [False, True])
-def test_client_target_update_waits_for_same_session_and_rechecks_current_allowlist(tmp_path, monkeypatch, removed):
+def test_client_target_update_is_refused_and_changes_nothing(tmp_path, monkeypatch):
     async def run(pool):
         async with _api(tmp_path, pool) as call:
-            status, pending = await call("gate_settings.update", {"dashboard_target": TARGET}, client=True)
-            assert status == 202 and pending["status"] == "needs_confirmation"
-            assert TARGET["channel"] in pending["impact"] and TARGET["chat"] in pending["impact"]
+            status, answer = await call("gate_settings.update", {"dashboard_target": TARGET}, client=True)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+            assert "confirmation_id" not in answer
             assert (await call("gate_settings.get"))[1]["result"]["dashboard_target"] is None
-            confirm = {"confirmation_id": pending["confirmation_id"]}
-            assert (await call("confirm", confirm, client=True, session="other"))[0] == 404
-            if removed:
-                await channel_configs.set_config("channel-lark", {"config": {"allowed_open_ids": []}})
-            status, answer = await call("confirm", confirm, client=True)
-            assert status == (400 if removed else 200), answer
-            assert (await call("gate_settings.get"))[1]["result"]["dashboard_target"] == (None if removed else TARGET)
+            stored = await system_settings.get_settings([gate_service.DASHBOARD_TARGET_KEY])
+            assert not stored.get(gate_service.DASHBOARD_TARGET_KEY)
     run_db(run, monkeypatch, setup=_seed, timeout=30)
 
 

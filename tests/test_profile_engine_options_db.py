@@ -11,6 +11,7 @@ import pytest
 
 from looper.agents import agent_settings, config_transfer as transfer, dsh_plugin_switch, projects, profile_registry
 from looper.agents.engine_options import EngineOptions
+from looper.agents.ops import client_policy
 from looper.agents.profile_registry import RegistryError
 from looper.agents.v1_domains import dsh_plugins as plugin_domain
 from looper.db import agent_setting_layers, connection, migrations, profile_registry as db
@@ -268,6 +269,10 @@ def test_adding_plugins_to_a_profile_already_bound_to_such_a_role_is_refused(mon
         await dsh_plugin_switch.update(True)
         await pool.execute("INSERT INTO projects (id, name) VALUES ('project-one', 'One')")
         pid = (await _profile("Bound"))["profile_id"]
+        if path == "system":
+            # A shared default has to run the processor too unless the processor has a profile of its own.
+            await agent_setting_layers.put_layer(
+                "role", "processor", None, {"profile_id": "agent-claude-code-sonnet-5-5"})
         await _bind(path, role, pid, "project-one")
         error = await _refused(profile_registry.update_profile(pid, {"engine_options": {"dsh_plugins": [entry()]}}),
                                "role")
@@ -346,10 +351,13 @@ def test_an_api_client_cannot_write_engine_options_but_the_operator_can(tmp_path
             assert status == 403, answer
             assert await pool.fetchval("SELECT engine_options FROM agent_profiles WHERE id = $1", pid) == before
             assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE name = 'Client made'") == 0
-            # a read-modify-write body that sends the stored value back unchanged is accepted, and writes nothing
+            # a read-modify-write body that sends the stored value back unchanged is refused too: a profile change
+            # waits for the operator, whatever it carries
             status, answer = await call("profiles.update", {"profile_id": pid, "fields": {
-                "engine_options": json.loads(before), "custom_prompt": "client edit"}}, client=True)
-            assert status != 403, answer
+                "engine_options": json.loads(before), "web_search": False}}, client=True)
+            assert (status, answer["error"]["code"], answer["error"]["message"]) == (
+                403, "forbidden", client_policy.MESSAGE), answer
+            assert await pool.fetchval("SELECT engine_options FROM agent_profiles WHERE id = $1", pid) == before
             # the operator writes as today
             status, answer = await call("profiles.update", {"profile_id": pid, "fields": {
                 "engine_options": {"dsh_plugins": [entry(id="two", name="@synthetic/two")]}}})

@@ -32,7 +32,7 @@ def test_runner_room_receipts_control_the_read_cursor(tmp_path, monkeypatch, age
     monkeypatch.setattr(worker, "ADDRESSED_INTERVAL_SEC", 0)
     runtime = PiRunnerRuntime(None, pi=None) if kind == "pi" else DshRunnerRuntime(None, dsh=None)
     monkeypatch.setitem(ADAPTERS, kind, runtime)
-    launch = Launch()
+    launch = Launch(use_id="task_manager")
     profile = replace(launch.profile, runtime=replace(launch.profile.runtime, type=kind,
                                                      capabilities=runtime.capabilities))
     launch = replace(launch, settings=replace(launch.settings, profile=profile))

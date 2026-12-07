@@ -20,6 +20,7 @@ from ...log_redaction import add_secret, redact
 from ..per_turn import session_dir_name
 from .bridge import CloseState, ConnectionLost, HostLag, RpcFailure, RunnerBridge
 from .protocol import ErrorCode, MAX_FRAME_BYTES, ProtocolError
+from . import turn as turn_module
 
 logger = logging.getLogger(__name__)
 BACKOFF_BASE = 1.0
@@ -705,6 +706,9 @@ class RunnerSupervisor:
     async def stop(self) -> None:
         self._stopped = True
         self._shutdown.set()
+        # Every wait on in-flight tool calls from here on adds to the downtime of this stop (serve sets this
+        # earlier, before agents close their own turns).
+        turn_module.begin_service_shutdown()
         if self._stop_task is None:
             self._stop_task = asyncio.create_task(self._stop())
         await _joined(self._stop_task)

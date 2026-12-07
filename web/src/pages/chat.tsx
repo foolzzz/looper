@@ -15,6 +15,8 @@ import {
 import { ChatComposer } from "@/components/chat-composer";
 import { NewSessionPanel } from "@/components/new-session-panel";
 import { ManagerSessionProfile } from "@/components/manager-session-profile";
+import { OperatorSessionSwitcher } from "@/components/operator-session-switcher";
+import { isOperatorRow, isOperatorThread, listManagerSessions } from "@/lib/operator-sessions";
 import { Markdown } from "@/components/markdown";
 import { ChannelBadge, ConversationList } from "@/components/chat-conversations";
 import { channelLabel, undeliveredText } from "@/lib/chat-channels";
@@ -46,7 +48,8 @@ import {
   sessionProfileLabel,
 } from "@/lib/api";
 import { useReplyStream } from "@/lib/use-reply-stream";
-import { historyFrom, joinStaged, pullBack, turnAnswers } from "@/lib/composer";
+import { historyFrom, joinStaged, pullBack, turnAnswers, type SteerState } from "@/lib/composer";
+import { isMidTurnInputOff, restoreSteerInput, startSteer, type SteerRollback } from "@/lib/steer";
 import { isGateWaiting } from "@/lib/gates";
 import { randomId } from "@/lib/ids";
 import { RunCard, activityBelongsTo, historyHref, runRoleLabel } from "@/pages/agent-history";
@@ -60,9 +63,12 @@ interface ChatMessage {
   streaming?: boolean;
   /** How the turn ended when it was not an ordinary answer ("stopped" shows a label). */
   outcome?: string;
+  steerState?: SteerState;
 }
 
 const STORAGE_SESSION_KEY = "looper-chat-session-id";
+// The named dashboard session open in the Manager chat; its thread id (`op-…`) is the chat's session selector.
+const OPERATOR_SESSION_KEY = "looper-chat-operator-session";
 const messagesKey = (sessionId: string) => `looper-chat-messages-${sessionId}`;
 const stagedKey = (sessionId: string) => `looper-chat-staged-${sessionId}`;
 const draftKey = (managerId: string, sessionId: string) => `looper-chat-draft:${managerId}:${sessionId}`;
@@ -71,6 +77,15 @@ const TURN_POLL_MS = 3000;
 const STOP_DISABLED_NOTICE = "Stopping a reply is off (Settings → Chat).";
 const OTHER_MESSAGE_NOTICE = "The Manager is answering another message first; this one has not started.";
 const CANNOT_INTERRUPT_NOTICE = "This runtime cannot interrupt a reply.";
+const STEER_OFF_NOTICE = "Mid-turn merge is off.";
+const STEER_NON_DEFAULT_NOTICE = "Mid-turn merge is only available for the default Manager.";
+const STEER_UNSUPPORTED_NOTICE = "This runtime does not support mid-turn merge.";
+const CHAT_STEER_LABELS: Record<SteerState, string> = {
+  merging: "Merging…",
+  merged: "Merged into this turn",
+  queued: "Queued",
+  disconnected: "Connection lost; reply unconfirmed. Resend if no answer appears.",
+};
 
 function readStaged(sessionId: string): string[] {
   try {
@@ -296,7 +311,7 @@ function loadMessages(sessionId: string): ChatMessage[] {
 }
 
 function saveMessages(sessionId: string, messages: ChatMessage[]) {
-  const toSave = messages.map(({ streaming, ...rest }) => rest);
+  const toSave = messages.map(({ streaming: _streaming, steerState: _steerState, ...rest }) => rest);
   localStorage.setItem(messagesKey(sessionId), JSON.stringify(toSave));
 }
 
@@ -318,10 +333,18 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const wantTarget = urlParams.get("target") || MANAGER_TARGET.id;
   const wantConversation = urlParams.get("conversation") || "";
   const [sessionId, setSessionId] = useState(getOrCreateSessionId);
+  // The open operator session's thread id, or null for the main session. Restored across reloads; an archived row is
+  // never selectable in the switcher, and registry rows are never deleted, so a stored id still names a row.
+  const [operatorThreadId, setOperatorThreadId] = useState<string | null>(() => {
+    const stored = localStorage.getItem(OPERATOR_SESSION_KEY);
+    return stored && isOperatorThread(stored) ? stored : null;
+  });
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInputState] = useState(() => readDraft(MANAGER_TARGET.id, sessionId));
   const inputRef = useRef(input);
   const [notice, setNotice] = useState("");
+  // Shown after an archived session fell back to main; the next switch or send clears it.
+  const [fallbackNotice, setFallbackNotice] = useState("");
   const [staged, setStagedState] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   // The id of the message this page's own reply stream answers.
@@ -358,14 +381,20 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       alive = false;
     };
   }, []);
-  // Whether the Manager's runtime can interrupt the reply to a message (its turn's `can_interrupt`, last read), by the
-  // ids the turn answers; a runtime run per turn cannot. Another message's answer says nothing of this one: its turn
-  // may switch the runtime first.
-  const [interrupt, setInterrupt] = useState<{ ids: string[]; can: boolean } | null>(null);
-  const readInterrupt = (turn: ChatTurn) => {
+  // Whether the Manager's running turn can be interrupted (`can_interrupt`) or steered (`can_steer`), by the ids the
+  // turn answers. Another message's answer says nothing of this one: its turn may switch the runtime first.
+  const [turnCap, setTurnCap] = useState<{ ids: string[]; canInterrupt: boolean; canSteer: boolean } | null>(null);
+  const readTurnCap = (turn: ChatTurn) => {
     const ids = [turn.message_id, turn.client_message_id].filter((id): id is string => !!id);
-    setInterrupt({ ids, can: turn.can_interrupt });
+    setTurnCap({ ids, canInterrupt: turn.can_interrupt, canSteer: turn.can_steer === true });
   };
+  const steerCleanupsRef = useRef(new Set<() => void>());
+  const savedRepliesRef = useRef(new Set<string>());
+  const cancelSteers = useCallback(() => {
+    for (const cancel of [...steerCleanupsRef.current]) cancel();
+    steerCleanupsRef.current.clear();
+  }, []);
+  useEffect(() => cancelSteers, [cancelSteers]);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const sessionIdRef = useRef(sessionId);
@@ -374,6 +403,8 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const stagedRef = useRef<string[]>([]);
   const sendingRef = useRef(false);
   sendingRef.current = sending;
+  const serverTurnRef = useRef<{ sid: string; ids: string[] } | null>(null);
+  serverTurnRef.current = serverTurn;
   const sendRef = useRef<(text: string, newSessionProfileId?: string) => Promise<void>>(async () => {});
   const canSendRef = useRef(true);
   const pollRef = useRef<{ sid: string; ids: string[]; stopped: boolean; timer?: ReturnType<typeof setTimeout> } | null>(null);
@@ -627,9 +658,24 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   }, [viewingId]);
 
   // The web thread to continue; the address names it too, so it is kept by a link, a refresh, Back and Forward.
+  // The conversation in the address that is already applied (or chosen here), so the address is applied once.
+  const appliedConversation = useRef("");
   const switchWebSession = (id: string, managerId: string = currentRef.current.managerId) => {
     reply.cancel();
-    localStorage.setItem(sessionKey(managerId), id);
+    cancelSteers();
+    savedRepliesRef.current.clear();
+    setTurnCap(null);
+    setNewPanelOpen(false);
+    setNewPanel(null);
+    // A named session's thread has its own pointer (OPERATOR_SESSION_KEY); it must not replace the main
+    // session's resumable thread, otherwise a reload would lose the thread "Main session" returns to.
+    if (managerId === MANAGER_TARGET.id) {
+      const named = isOperatorThread(id);
+      setOperatorThreadId(named ? id : null);
+      if (named) localStorage.setItem(OPERATOR_SESSION_KEY, id);
+      else localStorage.removeItem(OPERATOR_SESSION_KEY);
+    }
+    if (!isOperatorThread(id)) localStorage.setItem(sessionKey(managerId), id);
     currentRef.current = { managerId, sessionId: id };
     setSessionId(id);
     setInput(readDraft(managerId, id));
@@ -637,8 +683,32 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     setSending(false);
     setPhase("");
   };
-  // The conversation in the address that is already applied (or chosen here), so the address is applied once.
-  const appliedConversation = useRef("");
+  const selectOperatorSession = (id: string | null) => {
+    setFallbackNotice("");
+    const thread = id ?? getOrCreateSessionId();
+    if (thread === currentRef.current.sessionId) return;
+    appliedConversation.current = thread;
+    onQuery?.(chatQuery(MANAGER_TARGET.id, thread));
+    switchWebSession(thread, MANAGER_TARGET.id);
+  };
+  // A reload restores the named session: its thread is the chat's session selector, so history and send follow it.
+  const restoredOperatorRef = useRef(operatorThreadId);
+  useEffect(() => {
+    const id = restoredOperatorRef.current;
+    restoredOperatorRef.current = null;
+    if (!id || wantTarget !== MANAGER_TARGET.id || (wantConversation && wantConversation !== id)) return;
+    if (id !== sessionId) switchWebSession(id);
+    // The stored session may have been archived since (here or elsewhere): an archived thread refuses new messages,
+    // so go back to the main session and say so. A failed lookup leaves the restored session open.
+    listManagerSessions().then((list) => {
+      const row = list.sessions.filter(isOperatorRow).find((r) => r.session_id === id);
+      if (row?.state !== "archived" || currentRef.current.managerId !== MANAGER_TARGET.id ||
+          currentRef.current.sessionId !== id) return;
+      selectOperatorSession(null);
+      setFallbackNotice(`"${row.name}" was archived, so the main session is open. Restore it from the session switcher to continue there.`);
+    }).catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // Pin the shown thread to this history entry before New conversation pushes the next one.
   useEffect(() => {
     if (query === undefined || target.kind !== "manager" || !targetSettled || wantConversation || !threadOwned) return;
@@ -672,8 +742,11 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const applyTarget = (next: ChatTargetInfo) => {
     if (next.id === target.id) return;
     reply.cancel();
+    cancelSteers();
+    savedRepliesRef.current.clear();
     stopPoll();
     setServerTurn(null);
+    setTurnCap(null);
     setSending(false);
     setPhase("");
     setMessages([]);
@@ -687,7 +760,11 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       setNewPanelOpen(false);
       setNewPanel(null);
     }
-    const nextSession = sessionFor(next);
+    // Returning to the default Manager resumes the open named session; every other Manager keeps its own thread.
+    const nextSession =
+      next.kind === "manager" && next.id === MANAGER_TARGET.id && operatorThreadId
+        ? operatorThreadId
+        : sessionFor(next);
     currentRef.current = { managerId: next.id, sessionId: nextSession };
     setInput(readDraft(next.id, nextSession));
     setTarget(next);
@@ -774,6 +851,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     return watchChat(sessionId, (m) => {
       // An event that arrives after a switch is another Manager's or another thread's.
       if (managerId !== currentRef.current.managerId || sessionId !== currentRef.current.sessionId) return;
+      savedRepliesRef.current.add(m.message_id);
       setMessages((prev) =>
         prev.some((p) => p.id === m.message_id)
           ? prev.map((p) =>
@@ -848,7 +926,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
         turn = undefined;
       }
       if (poll.stopped) return;
-      if (turn && turnAnswers(turn, ids)) readInterrupt(turn);
+      if (turn && turnAnswers(turn, ids)) readTurnCap(turn);
       if (turn === undefined || turnAnswers(turn, ids)) {
         poll.timer = setTimeout(tick, TURN_POLL_MS);
         return;
@@ -858,7 +936,18 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       if (poll.stopped || sid !== sessionIdRef.current || managerId !== currentRef.current.managerId) return;
       pollRef.current = null;
       setServerTurn(null);
-      if (rows.length > 0) setMessages(fromDb(rows));
+      if (rows.length > 0) {
+        setMessages((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          const db = fromDb(rows).map((m) => {
+            const old = byId.get(m.id);
+            return old ? { ...m, outcome: old.outcome, steerState: old.steerState } : m;
+          });
+          const dbIds = new Set(db.map((m) => m.id));
+          const live = prev.filter((m) => !dbIds.has(m.id) && (m.steerState !== undefined || m.streaming));
+          return [...db, ...live];
+        });
+      }
       pullStagedToDraft();
     };
     poll.timer = setTimeout(tick, TURN_POLL_MS);
@@ -880,7 +969,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     }
     if (!isCurrent() || sid !== sessionIdRef.current || managerId !== currentRef.current.managerId || sendingRef.current) return;
     if (turn) {
-      readInterrupt(turn);
+      readTurnCap(turn);
       followTurn(sid, turn.client_message_id ? [turn.message_id, turn.client_message_id] : [turn.message_id]);
     } else {
       stopPoll();
@@ -917,20 +1006,23 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const serverTurnHere = serverTurn && serverTurn.sid === sessionId ? serverTurn : null;
   const replying = sending || serverTurnHere !== null;
   const runningId = sending ? ownId : (serverTurnHere ? serverTurnHere.ids[serverTurnHere.ids.length - 1] : null);
+  const isDefaultManager = target.kind === "manager" && target.id === MANAGER_TARGET.id;
   const stoppable = stopEnabled && target.kind === "manager" && runningId !== null;
   // Not read yet for the running message: the server decides (it refuses a stop its runtime cannot make).
-  const interruptible = !runningId || !interrupt?.ids.includes(runningId) || interrupt.can;
+  const interruptible = !runningId || !turnCap?.ids.includes(runningId) || turnCap.canInterrupt;
   const canStop = stoppable && interruptible;
-  // The page's own reply: read whether its runtime can interrupt it, again until it ends, since the turn may switch
-  // the runtime after its first read (the server's turns are read as they are followed).
+  const canSteer = replying && isDefaultManager && runningId !== null && !!turnCap?.ids.includes(runningId) && turnCap.canSteer;
+  // The page's own reply: read whether its runtime can interrupt or steer it, again until it ends, since the turn may
+  // switch the runtime after its first read (the server's turns are read as they are followed).
   useEffect(() => {
-    if (!sending || !ownId || !stopEnabled || target.kind !== "manager") return;
+    if (!sending || !ownId || target.kind !== "manager") return;
+    if (!stopEnabled && target.id !== MANAGER_TARGET.id) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const read = async () => {
       const turn = await fetchChatTurn(sessionId).catch(() => null);
       if (!alive) return;
-      if (turn && turnAnswers(turn, [ownId])) readInterrupt(turn);
+      if (turn && turnAnswers(turn, [ownId])) readTurnCap(turn);
       timer = setTimeout(read, TURN_POLL_MS);
     };
     void read();
@@ -938,7 +1030,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       alive = false;
       clearTimeout(timer);
     };
-  }, [sending, ownId, stopEnabled, target.kind, sessionId]);
+  }, [sending, ownId, stopEnabled, target.kind, target.id, sessionId]);
 
   const handleStop = async () => {
     if (!runningId) return;
@@ -949,12 +1041,108 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       if (state === "disabled") setNotice(STOP_DISABLED_NOTICE);
       else if (state === "other_message") setNotice(OTHER_MESSAGE_NOTICE);
       else if (state === "cannot_interrupt") {
-        setInterrupt({ ids: [runningId], can: false });
+        setTurnCap((prev) => ({ ids: [runningId], canInterrupt: false, canSteer: prev?.canSteer ?? false }));
         setNotice(CANNOT_INTERRUPT_NOTICE);
       }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleSteerUnavailable = () => {
+    if (!isDefaultManager) {
+      setNotice(STEER_NON_DEFAULT_NOTICE);
+      return;
+    }
+    const unsupported = !!runningId && !!turnCap?.ids.includes(runningId) && !turnCap.canInterrupt;
+    setNotice(unsupported ? STEER_UNSUPPORTED_NOTICE : STEER_OFF_NOTICE);
+  };
+
+  const handleSteer = (text: string, rollback: SteerRollback) => {
+    if (!text.trim() || !canSend || !isDefaultManager) return;
+    const sid = sessionId;
+    const managerId = target.id;
+    const steerId = randomId();
+    const replyId = `${steerId}:reply`;
+    setNotice("");
+    setFallbackNotice("");
+    setMessages((prev) => [
+      ...prev,
+      { id: steerId, role: "user", content: text, timestamp: Date.now(), steerState: "merging" },
+    ]);
+    const isCurrent = () => currentRef.current.managerId === managerId && currentRef.current.sessionId === sid;
+    let cancel!: () => void;
+    cancel = startSteer({
+      target: sendTargetOf(target),
+      threadId: sid,
+      messageId: steerId,
+      text,
+      isCurrent,
+      onAccepted: () => {
+        localThreads.current.get(managerId)?.delete(sid);
+      },
+      onState: (state) => {
+        setMessages((prev) => prev.map((m) => (m.id === steerId ? { ...m, steerState: state } : m)));
+      },
+      onDelta: (chunk) => {
+        setMessages((prev) => {
+          const next = prev.map((m) => (m.id === steerId && (m.steerState === "queued" || m.steerState === "merging") ? { ...m, steerState: undefined } : m));
+          if (savedRepliesRef.current.has(replyId)) return next;
+          if (next.some((m) => m.id === replyId)) {
+            return next.map((m) => (m.id === replyId ? { ...m, content: m.content + chunk, streaming: true } : m));
+          }
+          return [...next, { id: replyId, role: "assistant", content: chunk, timestamp: Date.now(), streaming: true }];
+        });
+      },
+      onFinal: (finalText, outcome, state) => {
+        setMessages((prev) => {
+          const next = state !== "merged"
+            ? prev.map((m) => (m.id === steerId ? { ...m, steerState: undefined } : m))
+            : prev;
+          if (savedRepliesRef.current.has(replyId)) return next;
+          const finished: ChatMessage = {
+            id: replyId,
+            role: "assistant",
+            content: finalText || next.find((m) => m.id === replyId)?.content || (outcome === "stopped" ? "" : "Done."),
+            timestamp: Date.now(),
+            streaming: false,
+            outcome: outcome === "stopped" ? "stopped" : undefined,
+          };
+          return next.some((m) => m.id === replyId)
+            ? next.map((m) => (m.id === replyId ? finished : m))
+            : [...next, finished];
+        });
+      },
+      onStreamEnd: (finalSeen) => {
+        steerCleanupsRef.current.delete(cancel);
+        setMessages((prev) => prev.map((m) => {
+          if (m.id === replyId && m.streaming) return { ...m, streaming: false };
+          if (m.id === steerId && !finalSeen && !savedRepliesRef.current.has(replyId)) {
+            return { ...m, steerState: "disconnected" };
+          }
+          return m;
+        }));
+      },
+      onError: (err) => {
+        steerCleanupsRef.current.delete(cancel);
+        setMessages((prev) => prev.filter((m) => m.id !== steerId && m.id !== replyId));
+        const stillReplying = sendingRef.current || (serverTurnRef.current?.sid === sid);
+        const restored = restoreSteerInput(rollback, stagedRef.current, inputRef.current, stillReplying);
+        setStaged(restored.staged);
+        setInput(restored.draft);
+        if (isMidTurnInputOff(err)) {
+          setNotice(STEER_OFF_NOTICE);
+          setTurnCap((prev) => (prev ? { ...prev, canSteer: false } : prev));
+        } else {
+          setNotice(
+            err instanceof TypeError || !(err instanceof Error)
+              ? "Failed to connect. Is the server running?"
+              : err.message,
+          );
+        }
+      },
+    });
+    steerCleanupsRef.current.add(cancel);
   };
 
   const handleNewChat = () => {
@@ -985,7 +1173,9 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       !controller.signal.aborted &&
       requested.managerId === currentRef.current.managerId &&
       requested.sessionId === currentRef.current.sessionId;
-    fetchManagerSession(target.id, controller.signal).then((view) => fresh() && setNewPanel(view)).catch((err) => {
+    fetchManagerSession(
+      target.id, controller.signal, target.id === MANAGER_TARGET.id ? operatorThreadId ?? undefined : undefined,
+    ).then((view) => fresh() && setNewPanel(view)).catch((err) => {
       if (!fresh() || (err instanceof Error && err.name === "AbortError")) return;
       setNewPanel({
       session: { active: false, runtime: null, profile_id: null }, selected: null,
@@ -1004,6 +1194,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     stopPoll();
     setServerTurn(null);
     setNotice("");
+    setFallbackNotice("");
     setSending(true);
     const changesProfile = text.toLowerCase() === NEW_SESSION_COMMAND || /^\/profile(\s|$)/i.test(text);
     setPhase("");
@@ -1149,7 +1340,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     <div className="flex h-full">
       {managerView && <aside className="hidden w-72 shrink-0 border-r border-border lg:block">{conversationList}</aside>}
       <div className="flex h-full min-w-0 flex-1 flex-col">
-      <div className="border-b border-border px-5 py-2 lg:py-3">
+      <div className="relative border-b border-border px-5 py-2 lg:py-3">
         {/* Wraps on a narrow screen, so the session controls move to a second line instead of off the edge. */}
         <div className="flex flex-wrap items-center gap-2">
           {managerView && (
@@ -1262,11 +1453,22 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
                 Read-only
               </span>
             )}
-            {!viewing && sessionId && (
+            {target.kind === "manager" && target.id === MANAGER_TARGET.id && !viewing && (
+              <OperatorSessionSwitcher operatorThreadId={operatorThreadId} onSelect={selectOperatorSession} disabled={sending} />
+            )}
+            {!viewing && sessionId && (target.id !== MANAGER_TARGET.id || !operatorThreadId) && (
               // Below lg the raw id would push the session controls to a second line, over the messages.
               <span className="hidden font-mono text-[11px] text-muted-foreground lg:inline">{sessionId}</span>
             )}
-            {target.kind === "manager" && !viewing && <ManagerSessionProfile active={active} refreshKey={profileRefresh} managerId={target.id} />}
+            {target.kind === "manager" && !viewing && (
+              <ManagerSessionProfile
+                key={operatorThreadId ?? "main"}
+                active={active}
+                refreshKey={profileRefresh}
+                managerId={target.id}
+                sessionId={target.id === MANAGER_TARGET.id ? operatorThreadId ?? undefined : undefined}
+              />
+            )}
             {target.kind === "manager" && !viewing && (
               <button
                 type="button"
@@ -1274,13 +1476,14 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
                 onClick={toggleNewPanel}
                 disabled={sending}
                 className="flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-border px-2 text-xs text-muted-foreground hover:text-foreground hover:bg-accent transition-colors disabled:opacity-50"
-                title="Start a new Manager session, optionally on another Agent Profile"
+                title="Reset this Manager session and start clean, optionally on another Agent Profile"
+                aria-label="Reset session"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                New session
+                Reset session
               </button>
             )}
-            {target.kind === "manager" && !viewing && (
+            {target.kind === "manager" && !viewing && (target.id !== MANAGER_TARGET.id || !operatorThreadId) && (
               <button
                 type="button"
                 onClick={handleNewChat}
@@ -1465,6 +1668,8 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
         {!viewing && !conversationUnread && messages.map((msg) => (
           <div
             key={msg.id}
+            data-message-id={msg.id}
+            data-steer-state={msg.steerState}
             className={cn("flex gap-3", msg.role === "user" ? "justify-end" : "justify-start")}
           >
             {msg.role === "assistant" && (
@@ -1472,27 +1677,40 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
                 <Bot className="h-4 w-4 text-primary" />
               </div>
             )}
-            <div
-              className={cn(
-                // A long line (a JSON reply, a path, a URL) wraps inside the bubble instead of widening the page.
-                "min-w-0 max-w-[85%] rounded-lg px-4 py-2.5 text-sm [overflow-wrap:anywhere] sm:max-w-[70%]",
-                msg.role === "user"
-                  ? "bg-primary text-primary-foreground"
-                  : "bg-muted text-foreground"
-              )}
-            >
-              {msg.role === "assistant" ? (
-                <Markdown>{msg.content || (msg.streaming ? "..." : "")}</Markdown>
-              ) : (
-                <p className="whitespace-pre-wrap">{msg.content}</p>
-              )}
-              {msg.streaming && (
-                <Loader2 className="mt-1.5 h-3 w-3 animate-spin text-muted-foreground" />
-              )}
-              {msg.outcome === "stopped" && (
-                <p className="mt-1.5 flex items-center gap-1 text-xs text-muted-foreground">
-                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-                  Stopped
+            <div className={cn("flex min-w-0 max-w-[85%] flex-col sm:max-w-[70%]", msg.role === "user" ? "items-end" : "items-start")}>
+              <div
+                className={cn(
+                  // A long line (a JSON reply, a path, a URL) wraps inside the bubble instead of widening the page.
+                  "min-w-0 max-w-full rounded-lg px-4 py-2.5 text-sm [overflow-wrap:anywhere]",
+                  msg.role === "user"
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-muted text-foreground"
+                )}
+              >
+                {msg.role === "assistant" ? (
+                  <Markdown>{msg.content || (msg.streaming ? "..." : "")}</Markdown>
+                ) : (
+                  <p className="whitespace-pre-wrap">{msg.content}</p>
+                )}
+                {msg.streaming && (
+                  <Loader2 className="mt-1.5 h-3 w-3 animate-spin text-muted-foreground" />
+                )}
+                {msg.outcome === "stopped" && (
+                  <p className="mt-1.5 flex items-center gap-1 text-xs text-muted-foreground">
+                    <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                    Stopped
+                  </p>
+                )}
+              </div>
+              {msg.steerState && (
+                <p
+                  role="status"
+                  className={cn(
+                    "mt-1 text-xs",
+                    msg.steerState === "disconnected" ? "text-destructive" : "text-muted-foreground",
+                  )}
+                >
+                  {CHAT_STEER_LABELS[msg.steerState]}
                 </p>
               )}
             </div>
@@ -1540,12 +1758,17 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
           replying={replying}
           canStop={canStop}
           stopRefusal={stoppable && !interruptible ? CANNOT_INTERRUPT_NOTICE : undefined}
+          {...(target.kind === "manager" ? {
+            canSteer,
+            onSteer: handleSteer,
+            onSteerUnavailable: handleSteerUnavailable,
+          } : {})}
           onSend={(text) => {
             setInput("");
             void handleSend(text);
           }}
           onStop={() => void handleStop()}
-          notice={notice || undefined}
+          notice={notice || fallbackNotice || undefined}
         />
         )}
       </div>

@@ -17,6 +17,26 @@ it.each([{ kind: "manager" }, { kind: "planner", task_id: "task-example" }, { ki
   },
 );
 
+it.each(["steer", "queue"] as const)("sends delivery=%s only when explicitly requested", async (delivery) => {
+  const fetcher = vi.fn(async () => Response.json({ status: "ok", result: { correlation_id: "reply-steer" } }));
+  vi.stubGlobal("fetch", fetcher);
+  expect(await sendChat("Add this", "thread-example", "msg-steer", { kind: "manager" }, { delivery })).toEqual({ correlation_id: "reply-steer" });
+  expect(fetcher).toHaveBeenCalledExactlyOnceWith("/api/v1/operator_chat/send", expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify({
+      text: "Add this", session_id: "thread-example", message_id: "msg-steer", target: { kind: "manager" }, delivery,
+    }),
+  }));
+});
+
+it("preserves the mid_turn_input_off error code on a 409 steer refusal", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "error", error: {
+    code: "mid_turn_input_off", message: "Mid-turn input is off.",
+  } }, { status: 409 })));
+  await expect(sendChat("Add this", "thread-example", "msg-steer", { kind: "manager" }, { delivery: "steer" }))
+    .rejects.toMatchObject({ status: 409, code: "mid_turn_input_off" });
+});
+
 it("preserves the Manager owner from a structured send conflict", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "error", error: {
     code: "conflict", message: "Another Manager owns this thread.", details: { manager_id: "manager-example" },
