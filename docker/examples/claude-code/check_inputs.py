@@ -12,6 +12,10 @@ def main():
     if override != {
         "services": {"looper": {
             "image": "looper:claude-code",
+            "environment": {
+                "LOOPER_INSTALL_CLAUDE_CODE": "0",
+                "LOOPER_INSTALL_AGY": "0",
+            },
             "volumes": ["claude_config:/var/lib/looper-cli/claude"],
         }},
         "volumes": {"claude_config": None},

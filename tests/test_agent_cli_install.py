@@ -395,6 +395,7 @@ def test_bundled_installs_file_tar_and_npm_and_skips_unbundled(tmp_path: Path, m
         "  prev=$arg\n"
         "  tarball=$arg\n"
         "done\n"
+        "case \"$tarball\" in *.tgz) ;; *) echo \"npm expected a .tgz archive\" >&2; exit 1 ;; esac\n"
         "mkdir -p \"$prefix/lib/node_modules/@deepseek-ai/dsh/lib\" \"$prefix/bin\"\n"
         "printf '%s\\n' '#!/usr/bin/env node' > \"$prefix/lib/node_modules/@deepseek-ai/dsh/lib/bin.js\"\n"
         "printf '%s\\n' 'MIT' > \"$prefix/lib/node_modules/@deepseek-ai/dsh/LICENSE\"\n"

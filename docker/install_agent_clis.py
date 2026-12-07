@@ -254,6 +254,9 @@ def _symlink(path: Path, target: str) -> None:
 
 
 def _run_npm(tarball: Path, prefix: Path) -> None:
+    # npm treats a path with no archive suffix as a directory and looks for package.json inside it.
+    package = tarball.with_suffix(".tgz")
+    tarball.replace(package)
     cache = prefix.parent / ".npm-cache-looper"
     if cache.exists():
         shutil.rmtree(cache)
@@ -264,14 +267,14 @@ def _run_npm(tarball: Path, prefix: Path) -> None:
         subprocess.run(
             [
                 "npm", "install", "-g", "--prefix", str(prefix),
-                "--no-audit", "--no-fund", "--omit=dev", str(tarball),
+                "--no-audit", "--no-fund", "--omit=dev", str(package),
             ],
             check=True,
             env=env,
         )
     finally:
         shutil.rmtree(cache, ignore_errors=True)
-        tarball.unlink(missing_ok=True)
+        package.unlink(missing_ok=True)
 
 
 def _copy_dsh_license(prefix: Path, image_root: Path) -> None:
