@@ -103,7 +103,7 @@ def test_request_retries_telegram_429_before_ptb_parsing():
 
 
 @pytest.mark.parametrize('failure,expected', [('connect', 'transient'), ('timeout', 'unknown'),
-                                             ('rejected', 'rejected')])
+                                             ('http_408', 'unknown'), ('rejected', 'rejected')])
 def test_request_classifies_delivery_certainty(failure, expected):
     import httpx
     from telegram.error import NetworkError
@@ -114,6 +114,8 @@ def test_request_classifies_delivery_certainty(failure, expected):
         async def http(**kwargs):
             if failure == 'rejected':
                 return 400, b'{"ok":false,"description":"Bad Request"}'
+            if failure == 'http_408':
+                return 408, b'{"ok":false,"description":"Request Timeout"}'
             cause = httpx.ConnectError('connect failed') if failure == 'connect' else httpx.ReadTimeout('lost')
             raise NetworkError('synthetic network error') from cause
 
@@ -558,3 +560,115 @@ def test_direct_chunks_write_timeout_does_not_fallback_or_resend(tmp_path, monke
             await bot.stop()
             await bus.shutdown()
     asyncio.run(run())
+
+
+@pytest.mark.skipif(not DSN, reason='disposable PostgreSQL required')
+@pytest.mark.parametrize('use_outbox', [True, False], ids=['outbox', 'direct_journal'])
+def test_http_408_does_not_fallback_to_plain_text(tmp_path, monkeypatch, telegram_http, use_outbox):
+    from looper.agents.channels.answer_delivery import journal_answer
+    from looper.agents.channels.base import PostOutcome
+
+    async def check(pool):
+        monkeypatch.setattr(chat_settings, '_outbound_enabled', use_outbox)
+        bot, bus = adapter(), MessageBus(tmp_path)
+        text = 'a' * 4000 + 'b' * 4000 + 'c' * 10
+        original = telegram_http.request
+
+        async def http_408_on_chunk2(**kwargs):
+            data = kwargs['request_data'].parameters if kwargs.get('request_data') else {}
+            if kwargs['url'].endswith('/sendMessage') and data['text'].startswith('b') and data.get('parse_mode'):
+                telegram_http.calls.append(('sendMessage', data))
+                return 408, b'{"ok":false,"description":"Request Timeout"}'
+            return await original(**kwargs)
+
+        telegram_http.request = http_408_on_chunk2
+        try:
+            await bus.start()
+            await bot.start(bus)
+            telegram_http.calls.clear()
+            message = MessageEnvelope(
+                f'http408-{use_outbox}', 'corr', '2026-12-06T00:00:00Z', MANAGER_ADDRESS,
+                channel_address('telegram'), MessageType.AGENT_REPLY, {'text': text},
+                metadata={'reply_route': {'chat_id': '7'}},
+            )
+            bus.journal.append(message)
+            if use_outbox:
+                receipt = await bot.deliver(message)
+            else:
+                with journal_answer(bus):
+                    receipt = await bot.deliver(message)
+            assert not receipt.success
+            assert receipt.result is PostOutcome.UNKNOWN
+            sends = [data for method, data in telegram_http.calls if method == 'sendMessage']
+            assert [(d['text'][0], bool(d.get('parse_mode'))) for d in sends] == [('a', True), ('b', True)]
+        finally:
+            await bot.stop()
+            await bus.shutdown()
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.skipif(not DSN, reason='disposable PostgreSQL required')
+@pytest.mark.parametrize('entry', ['answer', 'notice', 'group_notice'])
+def test_replay_with_outbox_enabled_keeps_uncertain_direct_part(tmp_path, monkeypatch, telegram_http, entry):
+    from telegram.error import TimedOut
+    from looper.agents.channels.base import PostOutcome
+    from looper.agents.task_notice import Notice, NotifyChannel
+
+    async def check(pool):
+        monkeypatch.setattr(chat_settings, '_outbound_enabled', False)
+        text = 'a' * 4000 + 'b' * 10
+        original = telegram_http.request
+
+        async def timeout_chunk1(**kwargs):
+            data = kwargs['request_data'].parameters if kwargs.get('request_data') else {}
+            if kwargs['url'].endswith('/sendMessage') and data['text'].startswith('a'):
+                telegram_http.calls.append(('sendMessage', data))
+                raise TimedOut('synthetic write timeout after send')
+            return await original(**kwargs)
+
+        if entry == 'answer':
+            message = MessageEnvelope(
+                f'outbox-replay-{entry}', 'corr', '2026-12-06T00:00:00Z', MANAGER_ADDRESS,
+                channel_address('telegram'), MessageType.AGENT_REPLY, {'text': text},
+                metadata={'reply_route': {'chat_id': '7'}},
+            )
+        else:
+            notice = Notice(
+                NotifyChannel.TELEGRAM, NotifyTarget(TargetKind.CHAT, '7', group=entry == 'group_notice'),
+                text, channel_id='channel-telegram',
+            )
+            message = MessageEnvelope(
+                f'outbox-replay-{entry}', 'corr', '2026-12-06T00:00:00Z', MANAGER_ADDRESS,
+                channel_address('telegram'), MessageType.CHAT_NOTICE, notice.payload(),
+            )
+
+        telegram_http.request = timeout_chunk1
+        bus1, bot1 = MessageBus(tmp_path), adapter()
+        await bus1.start()
+        await bot1.start(bus1)
+        telegram_http.calls.clear()
+        bus1.journal.append(message)
+        try:
+            first = await bot1.deliver(message)
+            assert not first.success and first.result is PostOutcome.UNKNOWN
+        finally:
+            bus1.mark_send_returned()
+            await bot1.stop()
+            await bus1.shutdown()
+
+        monkeypatch.setattr(chat_settings, '_outbound_enabled', True)
+        telegram_http.request = original
+        bus2, bot2 = MessageBus(tmp_path), adapter()
+        try:
+            pending, = bus2.journal.undelivered()
+            await bot2.start(bus2)
+            second = await bot2.deliver(pending)
+            assert not second.success
+            assert second.result is PostOutcome.UNKNOWN
+            sends = [data for method, data in telegram_http.calls if method == 'sendMessage']
+            assert [(d['text'][0], bool(d.get('parse_mode'))) for d in sends] == [('a', True)]
+            assert await pool.fetchval('SELECT count(*) FROM channel_outbox') == 0
+        finally:
+            await bot2.stop()
+            await bus2.shutdown()
+    run_db(check, monkeypatch)

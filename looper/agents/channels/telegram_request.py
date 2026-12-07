@@ -94,6 +94,7 @@ class GatedRequest(HTTPXRequest):
                 parameters = response.get('parameters')
                 retry_after = parameters.get('retry_after') if isinstance(parameters, dict) else None
                 classification = (ErrorClass.RATE_LIMITED if code == 429 else
+                                  ErrorClass.UNKNOWN if code == 408 else
                                   ErrorClass.REJECTED if code < 500 else ErrorClass.UNKNOWN)
                 raise TelegramWriteError(response.get('description') or f'Telegram HTTP {code}',
                                          classification, retry_after)

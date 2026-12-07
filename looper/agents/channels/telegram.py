@@ -797,7 +797,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             use_outbox = await answer_uses_outbox(journal, envelope, use_outbox)
         if reply_progress is not None and journal is None:
             if (not use_outbox or reply_progress.stage(reply_name) is ReplyPartStage.FALLBACK
-                    or reply_progress.resumed(f"{reply_name}:0")):
+                    or reply_progress.resumed(f"{reply_name}:0")
+                    or reply_progress.stage(f"{reply_name}:0") is ReplyPartStage.UNCERTAIN):
                 return await self._send_tracked(chat_id, text, reply_progress, reply_name)
         if use_outbox:
             async def send():
