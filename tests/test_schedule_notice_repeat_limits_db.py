@@ -163,27 +163,58 @@ def test_a_dashboard_only_failed_run_does_not_open_the_24_hour_window(
 def test_batched_completion_reply_for_failed_run_opens_the_24_hour_window(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     async def test(env: ScheduleEnv) -> None:
-        from looper.agents.channels.base import PostOutcome
+        from uuid import uuid4
 
-        sid, channel = await _setup(env, notify="failures", alert_failures_after=10)
+        from looper.agents.channels.base import PostOutcome
+        from looper.db import manager_events as db_events, managers as db_managers, schedules as db_schedules
+
+        sid, channel = await _setup(env, gate_command=None, notify="failures", alert_failures_after=10)
         await env.ok("POST", "/api/v1/schedule_admin/update",
                      {"schedule_id": sid, "fields": {"notify_target": None}})
-        await _fire(env, sid)
-        run_id = await env.pool.fetchval("SELECT id FROM schedule_runs WHERE schedule_id = $1", sid)
+        run_id = await env.scheduler.run_now(sid)
+        run = await db_schedules.get_run(run_id)
+        assert run is not None and run["task_id"] is not None
+        await env.end_task(run["task_id"], "failed", summary="task failed")
+        await env.scheduler.idle()
+        assert await env.pool.fetchrow(
+            "SELECT * FROM schedule_notice_pacing WHERE schedule_id = $1 AND kind = 'run'", sid) is None
+
         await env.ok("POST", "/api/v1/schedule_admin/update",
                      {"schedule_id": sid, "fields": {"notify_target": TARGET}})
-        event_id = await env.pool.fetchval(
-            "INSERT INTO manager_events (manager_id, kind, origin, target_kind, channel_id, chat, dedupe_key, "
-            "payload, fallback, state) VALUES ('default', 'schedule_run', 'schedule', 'dm', 'channel-telegram', "
-            "$1, $2, '{}'::jsonb, '[]'::jsonb, 'sending') RETURNING id",
-            TELEGRAM_CHAT, f"run:{run_id}")
+        recorded = await db_events.record(
+            manager_id=db_managers.DEFAULT_MANAGER_ID,
+            task_id=run["task_id"],
+            origin="schedule",
+            schedule_run_id=run_id,
+            target_kind="dm",
+            channel_id="channel-telegram",
+            chat=TELEGRAM_CHAT,
+            dedupe_key=f"schedule_run:{run_id}",
+            payload={"version": "completion_v1", "task_id": run["task_id"], "name": "s", "status": "failed",
+                     "schedule_run_id": run_id, "result": {"lead": "task failed"}},
+            fallback=[{"via": "schedule", "run_id": run_id, "kind": "run", "text": "failed run text"}],
+            state="pending",
+            reason=None,
+            pool=env.pool,
+        )
+        batch = uuid4()
+        claimed = await db_events.claim(db_managers.DEFAULT_MANAGER_ID, "channel-telegram", TELEGRAM_CHAT, batch,
+                                        pool=env.pool)
+        assert [row["id"] for row in claimed] == [recorded.row["id"]]
+        assert await db_events.claim_reply(batch, pool=env.pool) == 1
+        event_id = recorded.row["id"]
+
         outcome, error = await env.scheduler._notifier.post_run_message(
             run_id, "channel-telegram", TELEGRAM_CHAT, "failed run text", event_id, send=False)
         assert (outcome, error) == (PostOutcome.SENT, None)
         assert await env.pool.fetchrow(
             "SELECT * FROM schedule_notice_pacing WHERE schedule_id = $1 AND kind = 'run'", sid) is not None
         # A subsequent failed run within 24 hours now stays on the dashboard.
-        await _fire(env, sid)
+        next_run_id = await env.scheduler.run_now(sid)
+        next_run = await db_schedules.get_run(next_run_id)
+        assert next_run is not None and next_run["task_id"] is not None
+        await env.end_task(next_run["task_id"], "failed", summary="task failed again")
+        await env.scheduler.idle()
         assert channel.attempts == []
         [latest] = await env.pool.fetch(
             "SELECT status, error FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'run' "
