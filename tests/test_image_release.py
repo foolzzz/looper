@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import io
@@ -587,6 +588,7 @@ def test_a_platform_digest_that_differs_from_the_accepted_one_blocks_the_version
             tag="v2.15.66",
             accepted=accepted,
             transport=transport,
+            github_username="release-actor",
             github_token="token",
         )
     assert [call[0] for call in transport.calls] == []
@@ -1225,11 +1227,208 @@ def test_a_tag_pointing_at_other_content_is_refused_before_a_rebuild() -> None:
     assert "another digest" in str(caught.value)
 
 
-def test_push_failure_names_the_package_settings_path() -> None:
-    text = image_release.push_failure_text()
+@pytest.fixture
+def publish_index_command(tmp_path, monkeypatch):
+    platform_digest = _manifest()[1]
+    accepted = dict.fromkeys(image_release.REQUIRED_PLATFORMS, platform_digest)
+    manifest = json.dumps(_accepted_index(platform_digest, platform_digest)).encode()
+    index_path = tmp_path / "index.json"
+    accepted_path = tmp_path / "accepted.json"
+    index_path.write_bytes(manifest)
+    accepted_path.write_text(json.dumps(accepted))
+    monkeypatch.setenv("GITHUB_ACTOR", "release-actor")
+    monkeypatch.setenv("GH_TOKEN", "workflow-token")
+    return [
+        "publish-index", "--manifest", str(index_path), "--tag", "v2.15.66",
+        "--accepted", str(accepted_path),
+    ], _digest(manifest)
+
+
+def test_publish_index_exchanges_basic_credentials(publish_index_command, monkeypatch, capsys) -> None:
+    command, digest = publish_index_command
+
+    def respond(method, url, headers):
+        if method == "GET":
+            assert url == "https://ghcr.io/token?service=ghcr.io&scope=repository:foolzzz/looper:pull,push"
+            scheme, encoded = headers["authorization"].split(" ", 1)
+            assert scheme == "Basic"
+            assert base64.b64decode(encoded, validate=True) == b"release-actor:workflow-token"
+            return _http(200, {"token": "registry-token"})
+        assert method == "PUT"
+        assert url == "https://ghcr.io/v2/foolzzz/looper/manifests/v2.15.66"
+        assert headers == {"authorization": "Bearer registry-token", "content-type": INDEX_MEDIA}
+        return _http(201, b"", {"docker-content-digest": digest})
+
+    transport = ScriptedTransport(respond)
+    monkeypatch.setattr(image_release, "UrllibTransport", lambda: transport)
+    assert image_release.main(command) == 0
+    assert capsys.readouterr().out.strip() == digest
+    assert [call[0] for call in transport.calls] == ["GET", "PUT"]
+
+
+@pytest.mark.parametrize("name", ["GITHUB_ACTOR", "GH_TOKEN"])
+def test_publish_index_refuses_empty_credentials(name, publish_index_command, monkeypatch, capsys) -> None:
+    command, _ = publish_index_command
+    transport = ScriptedTransport(lambda *_: pytest.fail("unexpected registry request"))
+    monkeypatch.setattr(image_release, "UrllibTransport", lambda: transport)
+    monkeypatch.setenv(name, "")
+    assert image_release.main(command) == 1
+    assert f"auth: {name} is empty" in capsys.readouterr().err
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize("refused", ["GET", "PUT"])
+def test_publish_index_explains_registry_refusal(refused, publish_index_command, monkeypatch, capsys) -> None:
+    command, _ = publish_index_command
+
+    def respond(method, _url, _headers):
+        if method == refused:
+            return _http(403, {})
+        assert method == "GET"
+        return _http(200, {"token": "registry-token"})
+
+    transport = ScriptedTransport(respond)
+    monkeypatch.setattr(image_release, "UrllibTransport", lambda: transport)
+    assert image_release.main(command) == 1
+    error = capsys.readouterr().err
+    assert image_release.main(["push-failure"]) == 0
+    text = error + capsys.readouterr().out
+    if refused == "GET":
+        assert "auth:" in text
+        assert "refused the token request for the push scope" in text
+        assert "authentication-style" in text
+        assert image_release.PACKAGE_SETTINGS_PATH not in text
+        assert image_release.REPOSITORY_LINK_CHECK not in text
+        assert [call[0] for call in transport.calls] == ["GET"]
+    else:
+        assert "permission:" in text
+        assert image_release.PACKAGE_SETTINGS_PATH in text
+        assert image_release.REPOSITORY_LINK_CHECK in text
+        assert [call[0] for call in transport.calls] == ["GET", "PUT"]
+
+
+def test_permission_guidance_names_the_package_settings_path() -> None:
+    text = image_release.push_failure_text("permission")
     assert image_release.PACKAGE_SETTINGS_PATH in text
     assert image_release.REPOSITORY_LINK_CHECK in text
     assert "Actions access" in text
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind"),
+    [
+        (None, None),
+        ("classify", "query"),
+        ("assign", "permission"),
+        ("visibility-state", "auth"),
+        ("visibility", "private"),
+        ("anonymous-readback", "digest"),
+        ("promotion-state", "permission"),
+        ("plan", "query"),
+        ("publish-validation", "guard"),
+    ],
+)
+def test_release_script_chain_stops_on_typed_failure(
+    failure, kind, publish_index_command, monkeypatch, tmp_path, capsys
+) -> None:
+    assign, digest = publish_index_command
+    tag = "v2.15.66"
+    manifest = Path(assign[2]).read_bytes()
+    platform, platform_digest = _manifest()
+    state = str(tmp_path / "state.json")
+    notes = tmp_path / "notes.md"
+    notes.write_text(
+        "incomplete" if failure == "publish-validation" else "\n".join([
+            f"docker pull ghcr.io/foolzzz/looper:{tag}",
+            image_release.MOVABLE_LATEST_SENTENCE,
+            image_release.PERMANENTLY_PUBLIC_SENTENCE,
+        ])
+    )
+    steps = [
+        ("classify", ["classify-version", "--tag", "invalid" if failure == "classify" else tag]),
+        ("assign", assign),
+        ("visibility-state", ["fetch-state", "--output", state]),
+        ("visibility", ["decide-visibility", "--state", state, "--phase", "after"]),
+        ("anonymous-readback", ["anonymous-pull", "--reference", tag, "--expected-digest", digest]),
+        ("promotion-state", ["fetch-state", "--output", state]),
+        ("plan", ["decide-latest", "--state", state, "--candidate", tag]),
+        ("publish-validation", ["check-release-notes", "--notes", str(notes), "--version", tag]),
+    ]
+    events = []
+    push_token = "https://ghcr.io/token?service=ghcr.io&scope=repository:foolzzz/looper:pull,push"
+    pull_token = push_token.removesuffix(",push")
+    manifests = "https://ghcr.io/v2/foolzzz/looper/manifests/"
+    package = "https://api.github.com/users/foolzzz/packages/container/looper"
+    releases = "https://api.github.com/repos/foolzzz/looper/releases?per_page=100"
+
+    def respond(method, url, headers):
+        step = events[-1]
+        if url == push_token:
+            assert (step, method) == ("assign", "GET")
+            return _http(200, {"token": "write-token"})
+        if method == "PUT":
+            assert (step, url) == ("assign", manifests + tag)
+            return _http(403 if failure == step else 201, b"", {"docker-content-digest": digest})
+        if url == pull_token:
+            assert step == "anonymous-readback"
+            assert "authorization" not in headers
+            return _http(200, {"token": "read-token"})
+        if url.startswith(manifests):
+            assert step == "anonymous-readback"
+            assert headers["authorization"] == "Bearer read-token"
+            bodies = {
+                manifests + tag: b"wrong index" if failure == step else manifest,
+                manifests + platform_digest: platform,
+            }
+            return _http(200, bodies[url])
+        assert step in {"visibility-state", "promotion-state"}
+        if url == package:
+            if failure == step:
+                return _http(401 if step == "visibility-state" else 403, {})
+            return _http(200, {
+                "visibility": "private" if failure == "visibility" else "public",
+                "repository": {"full_name": "foolzzz/looper"},
+            })
+        if url == package + "/versions?per_page=100":
+            names = [(digest, [tag])]
+            if failure == "plan":
+                names.extend([(DIGEST_A, ["latest"]), (DIGEST_C, ["latest"])])
+            return _http(200, [
+                {"name": value, "metadata": {"container": {"tags": tags}}}
+                for value, tags in names
+            ])
+        assert url == releases
+        return _http(200, [])
+
+    transport = ScriptedTransport(respond)
+    monkeypatch.setattr(image_release, "UrllibTransport", lambda: transport)
+    for step, command in steps:
+        events.append(step)
+        status = image_release.main(command)
+        captured = capsys.readouterr()
+        if status:
+            assert step == failure
+            assert kind is not None and f"\n{kind}:" in captured.err
+            break
+        if step == "anonymous-readback":
+            assert captured.out.splitlines() == [
+                f"anonymous index {digest}",
+                f"anonymous linux/amd64 {platform_digest}",
+                f"anonymous linux/arm64 {platform_digest}",
+            ]
+    expected = [name for name, _ in steps]
+    assert events == (expected if failure is None else expected[:expected.index(failure) + 1])
+    assert status == (0 if failure is None else 1)
+    if failure is None:
+        assert [url for method, url, _ in transport.calls if method == "GET" and url.startswith(manifests)] == [
+            manifests + tag,
+            manifests + platform_digest,
+            manifests + platform_digest,
+        ]
+        jobs = _workflow(WORKFLOWS / "release.yml")["jobs"]
+        assert {"classify", "image", "image-reuse"} <= set(jobs["image-plan"]["needs"])
+        assert "image-plan" in jobs["publish"]["needs"]
+        assert "publish" in jobs["promote"]["needs"]
 
 
 def test_visibility_gate_blocks_a_missing_or_private_package_without_waiting() -> None:
