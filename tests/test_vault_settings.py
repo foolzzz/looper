@@ -69,7 +69,8 @@ def test_vault_settings_are_saved_read_back_and_cleared_without_a_database(
                                             "rules_file": "rules.md"})
         expected = {"path": str(tmp_path.resolve()), "writable": ["codex-mem"], "rules_file": "rules.md"}
         assert json.loads(stored_vault[vault.SETTING_KEY]) == expected
-        assert view == {"configured": True, **expected, "manager_read": False, "profile_source": "关于我.md", "git": False, "problem": None}
+        assert view == {"configured": True, **expected, "manager_read": False, "profile_source": "关于我.md", "git": False,
+                        "problem": None, "unattended_writes": {"enabled": False, "reason": "no_generated_folders"}}
         assert await vault.settings_view() == view
         config, problem = await vault.load()
         assert config == vault.VaultConfig(tmp_path.resolve(), ("codex-mem",), "rules.md") and problem is None
@@ -91,7 +92,8 @@ def test_invalid_saved_json_disables_the_vault_with_a_problem(
         config, problem = await vault.load()
         assert config is None and problem and problem.startswith("the knowledge vault setting no longer holds: ")
         view = await vault.settings_view()
-        assert view == {**_view(), "problem": problem}
+        assert view == {**_view(), "problem": problem,
+                        "unattended_writes": {"enabled": False, "reason": "setting_invalid"}}
         assert await vault.active() is None
         assert stored_vault[vault.SETTING_KEY] == raw
 
@@ -117,8 +119,9 @@ def test_a_removed_vault_is_inactive_but_its_saved_values_stay_visible(
         root.rmdir()
         config, problem = await vault.load()
         assert config is None and problem and "does not exist" in problem
-        assert await vault.settings_view() == {"configured": False, **saved, "manager_read": False, "profile_source": "关于我.md", "git": False,
-                                               "problem": problem}
+        assert await vault.settings_view() == {"configured": False, **saved, "manager_read": False,
+                                               "profile_source": "关于我.md", "git": False, "problem": problem,
+                                               "unattended_writes": {"enabled": False, "reason": "setting_invalid"}}
         assert await vault.active() is None
         assert stored_vault[vault.SETTING_KEY] == raw
 
@@ -166,7 +169,9 @@ def _setting_call(values: Any = None, *, include: bool = True) -> Call:
 
 def _view(path: str | None = None) -> dict[str, Any]:
     return {"configured": path is not None, "path": path, "writable": [], "rules_file": None,
-            "manager_read": False, "profile_source": "关于我.md", "git": False, "problem": None}
+            "manager_read": False, "profile_source": "关于我.md", "git": False, "problem": None,
+            "unattended_writes": {"enabled": False,
+                                  "reason": "not_configured" if path is None else "no_writable_folder"}}
 
 
 def test_the_settings_schema_accepts_the_vault_action() -> None:
@@ -294,7 +299,8 @@ def test_the_global_settings_view_includes_the_vault_without_git(monkeypatch: py
     monkeypatch.setattr(vault, "settings_view", AsyncMock(return_value=view))
     call = Call({"action": "view"}, Turn("web", "A"), SimpleNamespace(runtime_root=None))
     result = asyncio.run(settings._settings(call))
-    assert result["knowledge_vault"] == {key: value for key, value in view.items() if key not in ("git", "manager_read", "profile_source")}
+    assert result["knowledge_vault"] == {key: value for key, value in view.items()
+                                        if key not in ("git", "manager_read", "profile_source", "unattended_writes")}
 
 
 def test_the_vault_http_routes_use_the_settings_functions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -85,7 +85,8 @@ def _vault(tmp_path):
     ("scheduler_settings", {"min_interval_seconds", "run_timeout_seconds", "run_retention_days",
                             "session_context_max_tokens"}),
     ("wait_settings", {"max_wait_seconds", "min_check_seconds"}),
-    ("knowledge_vault", {"configured", "path", "writable", "rules_file", "manager_read", "profile_source", "git", "problem"}),
+    ("knowledge_vault", {"configured", "path", "writable", "rules_file", "manager_read", "profile_source", "git",
+                         "problem", "unattended_writes"}),
 ])
 @pytest.mark.parametrize("client", [False, True])
 def test_full_get_views_are_nonempty_and_typed(tmp_path, monkeypatch, family, fields, client):
@@ -99,6 +100,7 @@ def test_full_get_views_are_nonempty_and_typed(tmp_path, monkeypatch, family, fi
             assert status == 200 and set(body["result"]) == fields
             if family == "knowledge_vault":
                 assert body["result"]["configured"] is True
+                assert body["result"]["unattended_writes"] == {"enabled": False, "reason": "no_generated_folders"}
             else:
                 assert all(entry["value"] is not None for name, entry in body["result"].items()
                            if name != "run_timeout_seconds")
@@ -267,7 +269,8 @@ def test_vault_git_problem_clear_and_execution_revalidation_leave_notes_untouche
             status, body = await post("knowledge_vault/update", clear)
             assert status == 200 and body["result"] == {"configured": False, "path": None, "writable": [],
                                                        "rules_file": None, "manager_read": False, "profile_source": "关于我.md", "git": False,
-                                                       "problem": None}
+                                                       "problem": None,
+                                                       "unattended_writes": {"enabled": False, "reason": "not_configured"}}
             assert (root / "rules.md").read_text() == "Example rules\n"
             assert subprocess.run(["git", "-C", data["path"], "log", "--oneline"], capture_output=True,
                                   timeout=10).returncode != 0

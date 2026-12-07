@@ -4703,7 +4703,12 @@ The tools are Looper's MCP tools, the same on every runtime.
   nothing is written; the same rule holds on the files and obs-srv backends.
   On obs-srv the commit reason is `looper: <task> <role>: <reason>`. A save
   that does not name `generated_folders` keeps the stored ones that still lie
-  inside the writable folders. The shared `vault_commit` transaction holds
+  inside the writable folders. `knowledge_vault.get` reports `unattended_writes`
+  (`enabled` and a typed `reason`): `registered` when a generated folder is named,
+  `no_generated_folders` when the vault holds with a writable folder and no generated
+  folder (unattended writes are stopped), `no_writable_folder` when nothing is writable,
+  `not_configured` when no vault is stored, and `setting_invalid` when the stored setting
+  no longer holds. `looper claude-code status` prints that state on one line. The shared `vault_commit` transaction holds
   the vault's thread lock and a repository file lock, validates the exact paths,
   writes in an owned git worktree, stages only those paths and verifies the
   committed bytes, modes and message before an ff-only merge into the checked-out
@@ -4742,7 +4747,7 @@ The tools are Looper's MCP tools, the same on every runtime.
   existing knowledge reads. Running `--execute` or setting `knowledge_dir` on
   real projects requires the maintainer's approval.
 - **The closeout.** When a task completes (after its lessons) or fails, and
-  its project has the vault on with a writable folder, its Planner gets one
+  its project has the vault on and the setting names a generated folder, its Planner gets one
   `[VAULT]` turn before the task's final status: the vault's rules file (at
   most 16,000 characters) and the task's journal (as the lessons turn has
   it), asked to keep what later work should know through `looper_vault_write`,

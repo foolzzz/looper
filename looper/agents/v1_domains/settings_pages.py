@@ -36,7 +36,13 @@ VAULT_SETTINGS = _object({
     "generated_folders": _array(_STR),
     "obs_srv_admin_url": _NULL_STR,
     "probe": _object({"ok": _BOOL, "problem": _NULL_STR}, ["ok", "problem"], closed=True),
-}, ["configured", "path", "writable", "rules_file", "manager_read", "profile_source", "git", "problem"], closed=True)
+    "unattended_writes": _object({
+        "enabled": _BOOL,
+        "reason": {"type": "string", "enum": ["registered", "no_generated_folders", "no_writable_folder",
+                                               "not_configured", "setting_invalid"]},
+    }, ["enabled", "reason"], closed=True),
+}, ["configured", "path", "writable", "rules_file", "manager_read", "profile_source", "git", "problem",
+    "unattended_writes"], closed=True)
 SCHEMAS = {"SchedulerSetting": SCHEDULER_SETTING, "SchedulerSettings": SCHEDULER_SETTINGS,
            "WaitSetting": WAIT_SETTING, "WaitSettings": WAIT_SETTINGS, "VaultSettings": VAULT_SETTINGS}
 
@@ -49,7 +55,7 @@ _COMPACT_VAULT = _object({name: schema for name, schema in VAULT_SETTINGS["prope
                           if name not in ("git", "manager_read", "profile_source", "worktree_root", "backend",
                                       "obs_srv_url", "token_configured", "obs_srv_token_file",
                                       "obs_srv_vault", "obs_srv_root", "obs_srv_scope", "generated_folders",
-                                      "obs_srv_admin_url", "probe")}, closed=True)
+                                      "obs_srv_admin_url", "probe", "unattended_writes")}, closed=True)
 _COMPACT_GATEWAY = _object({name: GATEWAY_SETTINGS["properties"][name] for name in
                            ("enabled", "port", "aliases")}, closed=True)
 RESULTS = {
@@ -106,7 +112,7 @@ OPERATIONS = (
                _object({}, closed=True), WAIT_SETTINGS),
     _operation("wait_settings.update", "Update wait limits; null restores the built-in default.",
                _WAIT_UPDATE, WAIT_SETTINGS, "high", True),
-    replace(_operation("knowledge_vault.get", "Read knowledge vault configuration and any problem.",
+    replace(_operation("knowledge_vault.get", "Read knowledge vault configuration, any problem, and unattended-write state.",
                        _object({"probe": _BOOL}, [], closed=True), VAULT_SETTINGS), operator_only=True),
     replace(_operation("knowledge_vault.update", "Replace knowledge vault configuration; a null path clears it.",
                        _VAULT_UPDATE, VAULT_SETTINGS, "high", True), operator_only=True),

@@ -504,6 +504,23 @@ async def for_task(task_id: str) -> tuple[VaultConfig | None, str]:
     return config, "" if config else problem or "the knowledge vault is not configured"
 
 
+def unattended_state(config: VaultConfig | None, problem: str | None) -> dict[str, Any]:
+    """Whether a run may write the vault with no operator in the turn, and the typed reason.
+
+    Enabled only while the setting holds and names a generated folder. A holding setting that names a
+    writable folder and no generated folder is ``no_generated_folders``: that is when unattended writes stop.
+    ``not_configured`` is no stored setting; ``setting_invalid`` is a stored setting that no longer holds;
+    ``no_writable_folder`` is a holding vault with nothing writable. ``knowledge_vault.get`` returns this.
+    """
+    if config is None:
+        return {"enabled": False, "reason": "setting_invalid" if problem else "not_configured"}
+    if config.generated:
+        return {"enabled": True, "reason": "registered"}
+    if config.writable:
+        return {"enabled": False, "reason": "no_generated_folders"}
+    return {"enabled": False, "reason": "no_writable_folder"}
+
+
 async def _probe(config: VaultConfig) -> dict:
     """One small search through the obs-srv backend: does its URL answer and does the token (and vault name) work."""
     try:
@@ -515,7 +532,8 @@ async def _probe(config: VaultConfig) -> dict:
 
 async def settings_view(*, probe: bool = False) -> dict:
     """The setting for the operator. ``probe`` also asks an obs-srv backend one question (``probe: {ok, problem}``);
-    the files backend has nothing to ask, and its directory problems are already in ``problem``."""
+    the files backend has nothing to ask, and its directory problems are already in ``problem``.
+    ``unattended_writes`` is always present: enabled only when a generated folder is registered."""
     config, problem = await load_any()
     raw: Mapping = {}
     if config and config.backend == OBS_SRV:
@@ -526,7 +544,8 @@ async def settings_view(*, probe: bool = False) -> dict:
                 "obs_srv_root": config.root, "obs_srv_scope": _scope_word(config.root, config.whole_vault),
                 "path": None, "writable": list(config.writable), "rules_file": config.rules_file,
                 "manager_read": config.manager_read, "profile_source": config.profile_source, "git": False,
-                **({"generated_folders": list(config.generated)} if config.generated else {}), "problem": None}
+                **({"generated_folders": list(config.generated)} if config.generated else {}),
+                "unattended_writes": unattended_state(config, problem), "problem": None}
     if config:
         raw = {"path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
                "manager_read": config.manager_read, "profile_source": config.profile_source,
@@ -551,13 +570,14 @@ async def settings_view(*, probe: bool = False) -> dict:
                 "writable": raw.get("writable") or [], "rules_file": raw.get("rules_file"),
                 "manager_read": raw.get("manager_read") is True,
                 "profile_source": raw.get("profile_source", DEFAULT_PROFILE_SOURCE), "git": False,
-                **_generated_view(raw), "problem": problem}
+                **_generated_view(raw), "unattended_writes": unattended_state(config, problem), "problem": problem}
     path = raw.get("path")
     is_git = await _git_root(Path(path)) is not None if isinstance(path, str) and os.path.isabs(path) else False
     return {"configured": config is not None, "path": path, "writable": raw.get("writable") or [],
             "rules_file": raw.get("rules_file"), "manager_read": raw.get("manager_read") is True,
             "profile_source": raw.get("profile_source", DEFAULT_PROFILE_SOURCE), "git": is_git,
-            "problem": problem, **({"worktree_root": raw["worktree_root"]} if raw.get("worktree_root") else {}),
+            "problem": problem, "unattended_writes": unattended_state(config, problem),
+            **({"worktree_root": raw["worktree_root"]} if raw.get("worktree_root") else {}),
             **_generated_view(raw)}
 
 

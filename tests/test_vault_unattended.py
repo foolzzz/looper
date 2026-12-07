@@ -169,6 +169,53 @@ def test_a_save_that_omits_the_registry_keeps_it_inside_the_new_writable_folders
     assert "generated_folders" not in view and "generated_folders" not in json.loads(stored[vault.SETTING_KEY])
 
 
+def test_a_writable_vault_without_a_registry_reports_unattended_writes_stopped(tmp_path: Path) -> None:
+    """knowledge_vault.get's state: enabled only with a registered generated folder; a writable vault with none is stopped."""
+    stopped = _files(tmp_path, None)
+    assert vault.unattended_state(stopped, None) == {"enabled": False, "reason": "no_generated_folders"}
+    assert vault.unattended_state(_files(tmp_path, ["notes/looper"]), None) == {"enabled": True, "reason": "registered"}
+    assert vault.unattended_state(_obs(tmp_path, None), None) == {"enabled": False, "reason": "no_generated_folders"}
+    assert vault.unattended_state(_obs(tmp_path, ["notes"]), None) == {"enabled": True, "reason": "registered"}
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert vault.unattended_state(vault.check_config({"path": str(bare), "writable": []}), None) == {
+        "enabled": False, "reason": "no_writable_folder"}
+    assert vault.unattended_state(None, None) == {"enabled": False, "reason": "not_configured"}
+    assert vault.unattended_state(None, "the knowledge vault setting no longer holds") == {
+        "enabled": False, "reason": "setting_invalid"}
+
+
+def test_the_operator_read_reports_the_unattended_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """knowledge_vault.get is settings_view: a writable vault with no registry reads back as stopped, then as registered."""
+    rows: dict[str, str] = {}
+
+    async def get_settings(keys):
+        return {key: rows[key] for key in keys if key in rows}
+
+    async def put_settings(values):
+        for key, value in values.items():
+            rows.pop(key, None) if value is None else rows.__setitem__(key, value)
+
+    monkeypatch.setattr(vault.system_settings, "get_settings", get_settings)
+    monkeypatch.setattr(vault.system_settings, "put_settings", put_settings)
+    monkeypatch.setattr(vault, "_git_root", AsyncMock(return_value=None))
+    monkeypatch.setattr(vault_obs_srv, "probe", AsyncMock(return_value=None))
+    assert asyncio.run(vault.settings_view())["unattended_writes"] == {"enabled": False, "reason": "not_configured"}
+    root = tmp_path / "vault"
+    (root / "notes").mkdir(parents=True)
+    view = asyncio.run(vault.update_settings({"path": str(root), "writable": ["notes"]}))
+    assert view["unattended_writes"] == {"enabled": False, "reason": "no_generated_folders"}
+    assert "generated_folders" not in view
+    view = asyncio.run(vault.update_settings({"path": str(root), "writable": ["notes"], "generated_folders": ["notes"]}))
+    assert view["unattended_writes"] == {"enabled": True, "reason": "registered"}
+    assert view["generated_folders"] == ["notes"]
+    view = asyncio.run(vault.update_settings({
+        "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_token": "tok-value-1",
+        "obs_srv_scope": "whole_vault", "writable": ["notes"]}))
+    assert view["unattended_writes"] == {"enabled": False, "reason": "no_generated_folders"}
+    assert view["backend"] == "obs-srv"
+
+
 def test_under_a_root_the_registry_is_root_relative_and_cannot_fold_out_of_it(tmp_path: Path,
                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
     base = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_token": "tok-value-1",
