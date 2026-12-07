@@ -1421,6 +1421,68 @@ def test_fetch_state_refuses_a_pagination_link_outside_the_api() -> None:
     assert "pagination" in state.error_message
 
 
+def test_fetch_state_follows_numeric_repository_release_pagination() -> None:
+    first = [{"tag_name": "v2.15.65", "draft": False, "prerelease": False}]
+    second = [{"tag_name": "v2.15.64", "draft": False, "prerelease": False}]
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith("/packages/container/looper"):
+            return _http(404, {"message": "not found"})
+        if "/repositories/123456/releases?" in url:
+            return _http(200, second)
+        return _http(
+            200,
+            first,
+            {"link": '<https://api.github.com/repositories/123456/releases?per_page=100&page=2>; rel="next"'},
+        )
+
+    state = image_release.fetch_state(ScriptedTransport(respond), "token")
+    assert state.package_missing is True
+    assert state.error_kind is None
+    assert [release.version for release in state.releases] == [(2, 15, 65), (2, 15, 64)]
+
+
+def test_artifact_pages_follows_numeric_repository_pagination() -> None:
+    first = [{"id": 1}]
+    second = [{"id": 2}]
+    collection = f"{image_release.API}/repos/{image_release.REPOSITORY}/actions/artifacts?per_page=100"
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if "/repositories/123456/actions/artifacts?" in url:
+            return _http(200, {"artifacts": second})
+        return _http(
+            200,
+            {"artifacts": first},
+            {
+                "link": '<https://api.github.com/repositories/123456/actions/artifacts?per_page=100&page=2>; rel="next"'
+            },
+        )
+
+    assert image_release._artifact_pages(ScriptedTransport(respond), collection, {}) == first + second
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://evil.example/repos/foolzzz/looper/releases?page=2",
+        "https://api.github.com/repos/foolzzz/looper/issues?page=2",
+        "https://api.github.com/repositories/123456/issues?page=2",
+        "http://api.github.com/repos/foolzzz/looper/releases?page=2",
+        "https://notapi.github.com.evil/repos/foolzzz/looper/releases?page=2",
+        "https://api.github.com.evil/repos/foolzzz/looper/releases?page=2",
+    ],
+)
+def test_fetch_state_refuses_pagination_links_outside_the_same_collection(link: str) -> None:
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith("/packages/container/looper"):
+            return _http(404, {"message": "not found"})
+        return _http(200, [], {"link": f'<{link}>; rel="next"'})
+
+    state = image_release.fetch_state(ScriptedTransport(respond), "token")
+    assert state.error_kind == "query"
+    assert "pagination" in state.error_message
+
+
 def test_release_notes_require_a_bounded_pull_command_or_image_reference() -> None:
     """A longer tag that only prefixes v2.15.66 does not satisfy the v2.15.66 check."""
     sentences = (

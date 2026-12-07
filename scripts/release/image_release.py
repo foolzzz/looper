@@ -343,12 +343,35 @@ def _error_kind_for_status(status: int, body: bytes) -> tuple[str, str]:
     return "query", f"GitHub API query failed (HTTP {status})"
 
 
-def _next_link(headers: Mapping[str, str], allowed_prefix: str) -> str | None:
+_NAMED_REPOSITORY_PATH = re.compile(r"^/repos/[^/]+/[^/]+/(.+)$")
+_NUMERIC_REPOSITORY_PATH = re.compile(r"^/repositories/[0-9]+/(.+)$")
+
+
+def _github_collection_tail(path: str) -> str | None:
+    for pattern in (_NAMED_REPOSITORY_PATH, _NUMERIC_REPOSITORY_PATH):
+        match = pattern.fullmatch(path)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _same_github_collection(url: str, collection_url: str) -> bool:
+    parsed = urlsplit(url)
+    collection = urlsplit(collection_url)
+    if parsed.scheme != "https" or parsed.netloc != urlsplit(API).netloc:
+        return False
+    if collection.scheme != "https" or collection.netloc != urlsplit(API).netloc:
+        return False
+    tail = _github_collection_tail(parsed.path)
+    return tail is not None and tail == _github_collection_tail(collection.path)
+
+
+def _next_link(headers: Mapping[str, str], collection_url: str) -> str | None:
     for part in _header(headers, "link").split(","):
         if 'rel="next"' not in part:
             continue
         url = part.split(";", 1)[0].strip().strip("<>")
-        if url.startswith(allowed_prefix):
+        if _same_github_collection(url, collection_url):
             return url
         raise ReleaseFailure("query", "refusing a pagination link outside the GitHub API")
     return None
@@ -367,9 +390,7 @@ def _get_json(transport: Transport, url: str, headers: Mapping[str, str]) -> tup
 
 def _collect_pages(transport: Transport, url: str, headers: Mapping[str, str], *, what: str) -> list:
     pages: list = []
-    allowed = url.split("?", 1)[0]
-    # Pagination stays on the same collection URL, which may grow a query string.
-    allowed_prefix = allowed.rsplit("/", 1)[0] + "/"
+    collection_url = url
     for _ in range(30):
         status, response_headers, payload = _get_json(transport, url, headers)
         if status != 200:
@@ -378,7 +399,7 @@ def _collect_pages(transport: Transport, url: str, headers: Mapping[str, str], *
         if not isinstance(payload, list):
             raise ReleaseFailure("query", f"{what}: expected a JSON list")
         pages.extend(payload)
-        url = _next_link(response_headers, allowed_prefix) or ""
+        url = _next_link(response_headers, collection_url) or ""
         if not url:
             return pages
     raise ReleaseFailure("query", f"{what}: pagination did not finish")
@@ -1181,7 +1202,7 @@ def _download_artifact_zip(
 
 def _artifact_pages(transport: Transport, url: str, headers: Mapping[str, str]) -> list:
     found: list = []
-    allowed_prefix = f"{API}/repos/{REPOSITORY}/actions/artifacts"
+    collection_url = url
     for _ in range(30):
         status, response_headers, payload = _get_json(transport, url, headers)
         if status != 200:
@@ -1191,7 +1212,7 @@ def _artifact_pages(transport: Transport, url: str, headers: Mapping[str, str]) 
         if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
             raise ReleaseFailure("query", "artifact list is not an object")
         found.extend(payload["artifacts"])
-        url = _next_link(response_headers, allowed_prefix) or ""
+        url = _next_link(response_headers, collection_url) or ""
         if not url:
             return found
     raise ReleaseFailure("query", "artifact list pagination did not finish")
