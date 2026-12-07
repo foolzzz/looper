@@ -238,15 +238,15 @@ def test_ubuntu_latest_is_not_the_mutable_tag() -> None:
 def test_locked_wheel_baseline_matches_the_published_asset() -> None:
     baseline = _baseline()
     assert baseline.first_image_version == (2, 15, 65)
-    assert baseline.wheel_version == (2, 15, 63)
-    assert baseline.sha256 == "298f05eb4557ace19ead5b8eb3a9e45986d24e185356548149e419ecea0e7be1"
-    assert baseline.url.endswith("/v2.15.63/looper-2.15.63-py3-none-any.whl")
+    assert baseline.wheel_version == (2, 15, 64)
+    assert baseline.sha256 == "772368367ac0cafeb183b41931cafe6dc9705ad8cf1a0cf328195e60f0170412"
+    assert baseline.url.endswith("/v2.15.64/looper-2.15.64-py3-none-any.whl")
     chosen = _select(
         "2.15.65",
-        _state(releases=[((2, 15, 62), False, False), ((2, 15, 63), False, False)]),
+        _state(releases=[((2, 15, 63), False, False), ((2, 15, 64), False, False)]),
     )
     assert chosen.source == "wheel"
-    assert chosen.wheel_version == "2.15.63"
+    assert chosen.wheel_version == "2.15.64"
     assert chosen.wheel_sha256 == baseline.sha256
 
 
@@ -366,14 +366,14 @@ def test_counterexample_bootstrap_tag_is_not_the_first_image_predecessor() -> No
         ],
         releases=[
             ((2, 15, 62), False, False),
-            ((2, 15, 63), True, False),
-            ((2, 15, 63), False, True),
-            ((2, 15, 63), False, False),
+            ((2, 15, 64), True, False),
+            ((2, 15, 64), False, True),
+            ((2, 15, 64), False, False),
         ],
     )
     chosen = _select("2.15.65", state)
     assert chosen.source == "wheel"
-    assert chosen.wheel_version == "2.15.63"
+    assert chosen.wheel_version == "2.15.64"
     assert chosen.wheel_sha256 == _baseline().sha256
 
 
@@ -405,8 +405,16 @@ def test_public_v2_15_64_rejects_the_locked_v2_15_63_baseline() -> None:
             ((2, 15, 64), False, False),
         ]
     )
+    stale = image_release.Baseline(
+        (2, 15, 65),
+        (2, 15, 63),
+        "https://github.com/foolzzz/looper/releases/download/v2.15.63/looper-2.15.63-py3-none-any.whl",
+        "298f05eb4557ace19ead5b8eb3a9e45986d24e185356548149e419ecea0e7be1",
+    )
     with pytest.raises(image_release.ReleaseFailure) as caught:
-        _select("2.15.65", state, "wheel")
+        image_release.select_predecessor(
+            candidate="2.15.65", state=state, baseline_source="wheel", baseline=stale,
+        )
     message = str(caught.value)
     assert caught.value.kind == "predecessor"
     assert "2.15.63" in message

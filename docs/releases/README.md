@@ -144,21 +144,14 @@ the compose setup.
 
 The first image release does not pull a previous GHCR image. Its upgrade
 acceptance installs the locked previous public wheel through the image's
-runtime target. `scripts/release/first_image_baseline.json` is still locked
-to the public
-[v2.15.63](https://github.com/foolzzz/looper/releases/tag/v2.15.63) wheel.
+runtime target. `scripts/release/first_image_baseline.json` is locked to the
+public [v2.15.64](https://github.com/foolzzz/looper/releases/tag/v2.15.64) wheel.
 v2.15.65 is the first image release. If a newer public release exists below
 v2.15.65, the job fails until that file is re-locked to that wheel's URL
 and SHA-256.
 
-After v2.15.64 is published and before the v2.15.65 tag, re-lock the
-baseline from the public v2.15.64 wheel asset. Set `first_image_version`
-to `2.15.65`, `wheel_version` to `2.15.64`, and `url` to
-`https://github.com/foolzzz/looper/releases/download/v2.15.64/looper-2.15.64-py3-none-any.whl`.
-Obtain `sha256` from that public asset: download the file and hash its
-bytes. `sha256sum` (or `shasum -a 256`) prints 64 hexadecimal characters
-and the file name; those 64 characters are the `sha256` value. Do not
-invent the digest and do not copy it from an unpublished build.
+To verify the lock, download the public wheel at the recorded `url` and
+compare its digest from `sha256sum` (or `shasum -a 256`) with `sha256`.
 
 From v2.15.66 on, the job pulls the previous formal image by digest. A
 bootstrap tag, `latest`, the candidate tag, and a release that only has a
