@@ -193,10 +193,12 @@ def _fold_same_source(needs: str | None, digests: list[Mapping[str, Any]], summa
 
 def render(*, day: date, needs: str | None, reminders: list[Mapping[str, Any]], digests: list[Mapping[str, Any]],
            tz: ZoneInfo, triage: list[BriefEvent] = (), triage_more: int = 0, dashboard_url: str = "",
-           summary: Mapping[str, Any] | None = None, failed_reminders: Sequence[Mapping[str, Any]] = ()) -> str | None:
+           summary: Mapping[str, Any] | None = None, failed_reminders: Sequence[Mapping[str, Any]] = (),
+           triage_has_other: bool | None = None) -> str | None:
     """The brief, or None when every section is empty. ``needs`` is the needs-you summary; the empty summary is
     not a section. Fold reminder digests into their needs/fallback lines, then schedule digests into their
-    schedule lines, without changing the consumed ids."""
+    schedule lines, without changing the consumed ids. Operator-own triage digest notes do not trigger a brief on
+    their own; when another section or non-operator triage event is present they are included normally."""
     listed = {item["key"] for section in (summary or {}).get("sections", ())
               if section["kind"] == "reminders" and section["state"] == "ok" for item in section["items"]
               } if needs and needs != attention.NOTHING else set()
@@ -217,7 +219,8 @@ def render(*, day: date, needs: str | None, reminders: list[Mapping[str, Any]], 
             + f"；回复「取消提醒 {item['ref']}」处理" for item in failures))
     if digests:
         sections.append("推迟到这份晨报的消息\n" + "\n".join(_digest_line(row, tz, dashboard_url=dashboard_url) for row in digests))
-    if triage:
+    has_other_triage = any(not event.operator_own for event in triage) if triage_has_other is None else triage_has_other
+    if triage and (sections or has_other_triage):
         lines = [_triage_line(event, tz) for event in triage]
         if triage_more > 0:
             lines.append(f"另有 {triage_more} 条，见消息流页")
@@ -489,14 +492,17 @@ class MorningBriefService:
                 and row['rule_notice']['discovery_id'] not in (protected_discoveries or set()))]
         triage: list[BriefEvent] = []
         triage_more = 0
+        triage_has_other = False
         if await triage_settings.enabled(db=conn):
             dm = await operator_dm_target()
             if dm is not None and (channel_id, chat) == (dm.channel_id, dm.chat):
                 dates_start = datetime.combine(min(dates), time.min, tzinfo=policy.timezone)
                 triage, triage_more = await triage_events.for_brief(conn, dates_start=dates_start)
+                triage_has_other = any(not event.operator_own for event in triage) or (
+                    triage_more > 0 and await triage_events.has_non_operator_for_brief(conn, dates_start=dates_start))
         text = render(day=day, needs=needs, reminders=reminders, digests=deferred, tz=policy.timezone,
                       triage=triage, triage_more=triage_more, dashboard_url=self._dashboard_url,
-                      summary=summary, failed_reminders=failures)
+                      summary=summary, failed_reminders=failures, triage_has_other=triage_has_other)
         delivery = Delivery(DeliveryKind.MORNING_BRIEF, Urgency.NORMAL, ChatKind.DIRECT, silent=text is None)
         decision = proactive_delivery.deliver(delivery, policy, DeliveryState(now))
         if not await self._accepts(conn, day, channel_id, chat):
@@ -530,7 +536,7 @@ class MorningBriefService:
             deferred = await store.filter_rule_digests(conn, deferred, channel_id=channel_id, chat=chat)
             text = render(day=day, needs=needs, reminders=reminders, digests=deferred, tz=policy.timezone,
                           triage=triage, triage_more=triage_more, dashboard_url=self._dashboard_url,
-                          summary=summary, failed_reminders=failures)
+                          summary=summary, failed_reminders=failures, triage_has_other=triage_has_other)
             read_ids = [row['id'] for row in deferred]
             if text is None:
                 await store.release(conn, day, channel_id, chat, preserve_date=preserve_date)

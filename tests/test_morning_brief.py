@@ -38,6 +38,32 @@ def test_triage_is_plain_text_with_local_time_and_flags_after_the_digest() -> No
                   triage=[], triage_more=2) == before
 
 
+def test_operator_own_triage_alone_renders_nothing_but_joins_other_content() -> None:
+    from looper.agents.triage_model import Category
+    from looper.db.triage_events import BriefEvent
+
+    own = BriefEvent(id=7, category=Category.DIGEST, title="Own progress", summary="Finished script",
+                     flagged=False, last_sent_at=datetime(2026, 11, 23, 16, 5, tzinfo=timezone.utc),
+                     chat_name="Ops room", operator_own=True)
+    other = BriefEvent(id=8, category=Category.DIGEST, title="Peer note", summary="Review next week",
+                       flagged=False, last_sent_at=datetime(2026, 11, 23, 16, 6, tzinfo=timezone.utc),
+                       chat_name="Ops room", operator_own=False)
+    # Only operator-own notes (with no other sections or non-own overflow) produce no brief.
+    assert render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE, triage=[own]) is None
+    assert render(day=MONDAY, needs=attention.NOTHING, reminders=[], digests=[], tz=ZONE, triage=[own]) is None
+    assert render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE,
+                  triage=[own], triage_more=2, triage_has_other=False) is None
+    # Non-own overflow, another non-own triage event, or any other brief section includes the operator-own note.
+    with_overflow = render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE,
+                           triage=[own], triage_more=1, triage_has_other=True)
+    assert with_overflow is not None and "E-7" in with_overflow and "另有 1 条" in with_overflow
+    with_peer = render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE, triage=[own, other])
+    assert with_peer is not None and "E-7" in with_peer and "E-8" in with_peer
+    with_reminder = render(day=MONDAY, needs=None, reminders=[_reminder(15, "Check PR")], digests=[],
+                           tz=ZONE, triage=[own])
+    assert with_reminder is not None and "E-7" in with_reminder and "Check PR" in with_reminder
+
+
 @pytest.mark.parametrize("field", ["title", "chat_name", "summary"])
 def test_triage_fields_neutralize_lark_mentions_and_markdown_links(field) -> None:
     from looper.agents.triage_model import Category
