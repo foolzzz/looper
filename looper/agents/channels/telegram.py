@@ -1115,11 +1115,14 @@ class TelegramChannelAdapter(ChannelAdapter):
                 with journal_answer(self._bus):
                     receipt = await self.deliver(envelope)
                 # Register without yielding so a stop cannot drop the mark, then wait for delivered.txt to flush
-                # before post-processing or taking the next envelope.
-                if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
-                    if (settlement := settle_sent(self._bus, envelope)) is not None:
-                        await settlement
-                self.record_envelope_delivery(envelope, receipt)
+                # before post-processing or taking the next envelope. A cancellation during that wait still records
+                # the accepted delivery with the observer.
+                try:
+                    if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
+                        if (settlement := settle_sent(self._bus, envelope)) is not None:
+                            await settlement
+                finally:
+                    self.record_envelope_delivery(envelope, receipt)
                 if envelope.metadata.get("proactive"):
                     route = envelope.metadata.get("reply_route")
                     route = route if isinstance(route, dict) else {}
