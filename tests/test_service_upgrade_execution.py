@@ -1918,6 +1918,58 @@ def test_control_plane_reports_kept_runs_and_adoption_outcome(deployment, adopte
         assert deployment.elapsed[0] == 330
 
 
+def _handover(worker_id, *, result=None):
+    return {"worker_id": worker_id, "outcome": "finished", "role": "worker", "task_id": "step-1",
+            "plan_id": "plan-1", "parent_task_id": "task-1", "message_type": "work_result",
+            "result": result or {"status": "completed", "summary": "done"}}
+
+
+def test_control_plane_counts_detached_runs_and_names_finished_ones(deployment):
+    path = deployment.root / ".local" / "kept-handover.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "format": 1, "pid": 123456789, "detached": ["still-running"],
+        "finished": [_handover("ended-in-window")]}))
+    deployment.responses.status["keepers"] = {"mode": "on", "pending": 0, "adopted_at_start": 1}
+    deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
+        {"worker_id": "still-running", "role": "worker", "keepable": True},
+        {"worker_id": "ended-in-window", "role": "worker", "keepable": True}]}}]
+    assert cli.main(["service", "upgrade"]) == 0
+    data = report(deployment)
+    assert data["kept_before"] == 1
+    assert data["finished_before_detach"] == [{"worker_id": "ended-in-window", "outcome": "finished"}]
+    assert data["adopted"] == 1
+    assert "alerts" not in data
+    assert "summary" not in json.dumps(data["finished_before_detach"])
+
+
+def test_control_plane_ignores_a_handover_from_another_process(deployment):
+    path = deployment.root / ".local" / "kept-handover.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"format": 1, "pid": 1, "detached": [], "finished": [_handover("other")]}))
+    deployment.responses.status["keepers"] = {"mode": "on", "pending": 0, "adopted_at_start": 2}
+    deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
+        {"worker_id": "kept-a", "role": "worker", "keepable": True},
+        {"worker_id": "kept-b", "role": "worker", "keepable": True}]}}]
+    assert cli.main(["service", "upgrade"]) == 0
+    data = report(deployment)
+    assert data["kept_before"] == 2 and data["adopted"] == 2
+    assert "finished_before_detach" not in data
+
+
+def test_control_plane_start_timeout_marks_adoption_unknown(deployment):
+    deployment.responses.status["keepers"] = {"mode": "on", "pending": 0}
+    deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
+        {"worker_id": "kept-worker", "role": "worker", "keepable": True}]}}]
+    deployment.host.get_status = lambda *args, **kwargs: (
+        deployment.responses.status if "start" not in deployment.events else None)
+    assert cli.main(["service", "upgrade", "--start-timeout", "0.5"]) == 1
+    data = report(deployment)
+    assert data["adopted"] is None and data["kept_before"] == 1
+    assert data["status"] == "starting"
+    assert data["alerts"] == [{"level": "P1", "message": "adoption was not observed"}]
+
+
 def test_control_plane_waits_until_adoption_finishes(deployment):
     deployment.responses.status["keepers"] = {"mode": "on", "pending": 1, "adopted_at_start": 0}
     read = deployment.host.get_status

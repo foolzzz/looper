@@ -14,6 +14,43 @@ from looper.agents.message import MessageEnvelope, MessageType, planner_address,
 from looper.agents.tiers.planner import PlanStep, PlannerAgent, ReviewStage, StepReviewRole, TaskPlan
 
 
+def test_a_run_that_finished_before_detach_delivers_its_result(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger='looper.agents.tiers.planner')
+
+    async def run():
+        handover = {'worker_id': 'worker-original', 'outcome': 'finished', 'role': 'worker',
+                    'task_id': 'step-resume', 'plan_id': 'plan-1', 'parent_task_id': 'task-resume',
+                    'message_type': 'work_result', 'result': {'status': 'completed', 'summary': 'done'}}
+        adopter = AsyncMock(return_value=AdoptResult(AdoptOutcome.FINISHED, handover=handover))
+        planner = PlannerAgent(task_id='task-resume', runtime_root=tmp_path, adopter=adopter)
+        planner._bus = SimpleNamespace()
+        planner._activity = AsyncMock()
+        planner._handle_work_result = AsyncMock()
+        planner._dispatch_step = AsyncMock()
+        planner._dispatch_ready = AsyncMock()
+        planner._report_progress = AsyncMock()
+        step = PlanStep(step_id='step-resume', index=0, instruction='finish the held work', status='dispatched',
+                        worker_id='worker-original')
+        planner._plan = SimpleNamespace(status='executing', steps=[step], has_failed=False, is_complete=False,
+                                        progress_summary=lambda: 'running')
+        await planner._resume(MessageEnvelope.create(
+            source=planner_address('old'), target=planner.agent_address,
+            message_type=MessageType.TASK_RESUME, payload={}))
+        planner._dispatch_step.assert_not_awaited()
+        delivered = planner._handle_work_result.await_args.args[0]
+        assert delivered.message_type is MessageType.WORK_RESULT
+        assert delivered.source.agent_id == 'worker-original'
+        assert delivered.payload['task_id'] == 'step-resume'
+        assert delivered.payload['summary'] == 'done'
+        planner._activity.assert_any_await(
+            'phase', 'Worker worker-original finished before detach; delivering its result',
+            worker='worker-original', category=ActivityCategory.PROGRESS)
+
+    asyncio.run(run())
+    assert any('run worker-original finished before detach; delivering its result' in record.message
+               for record in caplog.records)
+
+
 def test_resume_logs_the_actions_taken_from_the_saved_plan(tmp_path, agent_db, caplog):
     from looper.agents.tiers.planner_protocol import Decision, DecisionReply
 

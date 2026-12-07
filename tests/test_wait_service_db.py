@@ -733,6 +733,7 @@ def test_serve_loads_wait_settings_and_owns_wait_service_lifecycle(
             if name == "WorkerPool":
                 value.set_candidates = MagicMock()
                 value._ended_at_start = {}
+                value.load_kept_handover = MagicMock()
             monkeypatch.setattr(serve, name, constructor)
 
         class WaitService:
