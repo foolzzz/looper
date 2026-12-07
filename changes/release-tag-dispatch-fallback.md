@@ -1,3 +1,3 @@
 ### Changed
 
-- **Release tag with no Release run.** After the tag is pushed, the release procedure waits up to 90 seconds for a Release run whose ref is that tag. If none appears, it dispatches `release.yml` once for that tag and records that the run was dispatched rather than triggered. If the dispatched run also does not appear, it stops and reports the tag: no second dispatch, and the tag is not deleted, recreated or moved. Installing and upgrading are unchanged.
+- The maintainer command `scripts/release/release_tag_dispatch.py` verifies the tagged commit and looks for a Release run. If the push starts no run within 90 seconds, the command dispatches once and waits for it to appear. It asks GitHub to cancel that dispatch if a push-triggered run appears during the second wait, and exits with an actionable error if neither run appears.
