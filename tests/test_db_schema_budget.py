@@ -98,6 +98,7 @@ def _run(monkeypatch: pytest.MonkeyPatch, *, setup_seconds: float, body_seconds:
 def test_schema_phases_keep_their_own_budget(monkeypatch, setup_seconds, body_seconds, teardown_seconds,
                                              expected) -> None:
     """6s of schema work finishes under the 30s schema budget; a body over 5s still fails as the test."""
+    monkeypatch.delenv("LOOPER_TEST_TIME_SCALE", raising=False)
     events: list[str] = []
     if expected is None:
         _run(monkeypatch, setup_seconds=setup_seconds, body_seconds=body_seconds,
@@ -135,3 +136,173 @@ def test_a_timeout_from_the_body_keeps_its_own_message(monkeypatch) -> None:
     monkeypatch.setattr(connection, "ensure_schema", ensure)
     with pytest.raises(TimeoutError, match="^outbound delivery is still pending$"):
         run_db(body, timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("env_scale", "factor"),
+    [
+        pytest.param(None, 1.0, id="default-unset"),
+        pytest.param("2", 2.0, id="scale-2"),
+    ],
+)
+def test_schema_phase_bounds_scale_with_time_scale(monkeypatch, env_scale, factor) -> None:
+    """Schema setup, test body and schema teardown budgets all scale with LOOPER_TEST_TIME_SCALE."""
+    if env_scale is None:
+        monkeypatch.delenv("LOOPER_TEST_TIME_SCALE", raising=False)
+    else:
+        monkeypatch.setenv("LOOPER_TEST_TIME_SCALE", env_scale)
+    monkeypatch.setattr(db_support, "DSN", "postgresql://postgres@example.invalid/budget")
+    seen: list[tuple[str, float | None]] = []
+    real_bounded = db_support._bounded
+
+    async def capture_bounded(awaitable, timeout, *, phase):
+        seen.append((phase, timeout))
+        return await real_bounded(awaitable, timeout, phase=phase)
+
+    @asynccontextmanager
+    async def schema(*, max_size: int = 3):
+        yield object()
+
+    async def ensure(_pool) -> None:
+        return None
+
+    async def body(_pool) -> None:
+        return None
+
+    monkeypatch.setattr(db_support, "_bounded", capture_bounded)
+    monkeypatch.setattr(db_support, "fresh_schema", schema)
+    monkeypatch.setattr(connection, "ensure_schema", ensure)
+    run_db(body, timeout=5)
+    assert seen == [
+        ("schema setup", db_support.SCHEMA_PHASE_TIMEOUT * factor),
+        ("test body", 5 * factor),
+        ("schema teardown", db_support.SCHEMA_PHASE_TIMEOUT * factor),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("env_scale", "factor"),
+    [
+        pytest.param(None, 1.0, id="default-unset"),
+        pytest.param("2", 2.0, id="scale-2"),
+    ],
+)
+def test_db_support_helper_bounds_scale_with_time_scale(monkeypatch, tmp_path, env_scale, factor) -> None:
+    """Machine-speed connection, wait and HTTP helper bounds scale with LOOPER_TEST_TIME_SCALE."""
+    from contextlib import contextmanager
+
+    import asyncpg
+    import httpx
+
+    from evals.prompt_regression import runner
+    from looper.agents.http_server import AgentHTTPServer
+    from looper.db import api_clients
+
+    if env_scale is None:
+        monkeypatch.delenv("LOOPER_TEST_TIME_SCALE", raising=False)
+    else:
+        monkeypatch.setenv("LOOPER_TEST_TIME_SCALE", env_scale)
+    monkeypatch.setattr(db_support, "DSN", "postgresql://postgres@example.invalid/budget")
+
+    connect_kwargs: list[dict[str, object]] = []
+
+    class _FakeConn:
+        async def execute(self, *_args, **_kwargs) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_connect(_dsn: str, **kwargs: object) -> _FakeConn:
+        connect_kwargs.append(kwargs)
+        return _FakeConn()
+
+    @contextmanager
+    def fake_fresh_database(_admin_url: str):
+        yield ("postgresql://postgres@example.invalid/fresh", 0.0)
+
+    async def noop(*_args, **_kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(asyncpg, "connect", fake_connect)
+    monkeypatch.setattr(runner, "fresh_database", fake_fresh_database)
+    monkeypatch.setattr(connection, "ensure_schema", noop)
+
+    with db_support.fresh_database_without_recording("postgresql://postgres@example.invalid/admin"):
+        pass
+    assert connect_kwargs == [{"timeout": 10 * factor, "command_timeout": 30 * factor}]
+
+    connect_kwargs.clear()
+
+    async def check_fresh_connection() -> None:
+        async with db_support.fresh_connection():
+            pass
+        async with db_support.fresh_connection(command_timeout=60):
+            pass
+
+    asyncio.run(check_fresh_connection())
+    assert connect_kwargs == [
+        {"command_timeout": 15 * factor},
+        {"command_timeout": 60 * factor},
+    ]
+
+    async def check_until() -> None:
+        loop = asyncio.get_running_loop()
+        now = [100.0]
+        monkeypatch.setattr(loop, "time", lambda: now[0])
+        monkeypatch.setattr(db_support.asyncio, "sleep", noop)
+
+        checks = 0
+
+        def ready_just_before_deadline() -> bool:
+            nonlocal checks
+            checks += 1
+            if checks == 1:
+                now[0] = 100.0 + 15.0 * factor - 0.1
+                return False
+            return True
+
+        await db_support.until(ready_just_before_deadline, "before deadline")
+        assert checks == 2
+
+        now[0] = 100.0
+        at_deadline = 0
+
+        def never_ready() -> bool:
+            nonlocal at_deadline
+            at_deadline += 1
+            if at_deadline == 1:
+                now[0] = 100.0 + 15.0 * factor
+            return False
+
+        with pytest.raises(AssertionError, match="timed out waiting for past deadline"):
+            await db_support.until(never_ready, "past deadline")
+
+    asyncio.run(check_until())
+
+    http_timeouts: list[object] = []
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs: object) -> None:
+            http_timeouts.append(kwargs.get("timeout"))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc) -> None:
+            return None
+
+    async def fake_create_client(*_args, **_kwargs):
+        return ("id", "token")
+
+    monkeypatch.setattr(api_clients, "create", fake_create_client)
+    monkeypatch.setattr(AgentHTTPServer, "start", noop)
+    monkeypatch.setattr(AgentHTTPServer, "stop", noop)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    async def check_v1_api() -> None:
+        async with db_support.v1_api(tmp_path, object()):
+            pass
+
+    asyncio.run(check_v1_api())
+    assert http_timeouts == [10 * factor]

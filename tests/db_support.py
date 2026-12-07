@@ -85,7 +85,7 @@ def fresh_database_without_recording(admin_url: str) -> Iterator[tuple[str, floa
     from looper.db.connection import ensure_schema
 
     async def configure(url: str) -> None:
-        conn = await asyncpg.connect(url, timeout=10, command_timeout=30)
+        conn = await asyncpg.connect(url, timeout=10 * time_scale(), command_timeout=30 * time_scale())
         try:
             await ensure_schema(conn)
             await conn.execute("INSERT INTO system_settings (key, value) VALUES ('llmrec.enabled', 'false')")
@@ -131,7 +131,7 @@ async def fresh_connection(*, command_timeout: float = 15) -> AsyncIterator[Any]
     """A direct connection in a fresh schema, for migration and constraint tests."""
     import asyncpg
 
-    conn = await asyncpg.connect(DSN, command_timeout=command_timeout)
+    conn = await asyncpg.connect(DSN, command_timeout=command_timeout * time_scale())
     schema = f"looper_test_{uuid.uuid4().hex}"
     await conn.execute(f'CREATE SCHEMA "{schema}"')
     await conn.execute(f'SET search_path TO "{schema}"')
@@ -261,7 +261,7 @@ def run_db(
             return pool
 
         try:
-            pool = await _bounded(open_schema(), SCHEMA_PHASE_TIMEOUT, phase="schema setup")
+            pool = await _bounded(open_schema(), SCHEMA_PHASE_TIMEOUT * time_scale(), phase="schema setup")
 
             async def exercise() -> None:
                 if monkeypatch is not None:
@@ -273,7 +273,8 @@ def run_db(
             await _bounded(exercise(), None if timeout is None else timeout * time_scale(), phase="test body")
         finally:
             if entered:
-                await _bounded(schema.__aexit__(None, None, None), SCHEMA_PHASE_TIMEOUT, phase="schema teardown")
+                await _bounded(schema.__aexit__(None, None, None), SCHEMA_PHASE_TIMEOUT * time_scale(),
+                               phase="schema teardown")
 
     asyncio.run(_main())
 
@@ -347,7 +348,7 @@ async def dropped_tables(conn: Any, *tables: str) -> AsyncIterator[None]:
 async def until(check: Callable[[], Any], what: str = "the condition", timeout: float = 15.0) -> None:
     """Wait until ``check()`` holds, looking every 10 ms; fail after ``timeout`` seconds."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    deadline = loop.time() + timeout * time_scale()
     while not check():
         assert loop.time() < deadline, f"timed out waiting for {what}"
         await asyncio.sleep(0.01)
@@ -394,7 +395,7 @@ async def v1_api(tmp_path, pool):
     server._client_ops = ClientOps(Platform(bus=bus, task_router=router, runtime_root=tmp_path))
     await server.start()
     try:
-        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server._port}", timeout=10,
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server._port}", timeout=10 * time_scale(),
                                      limits=httpx.Limits(max_keepalive_connections=0)) as transport:
             async def call(action, body=None, *, client=False):
                 path = action if action.startswith("/") else "/api/v1/" + action.replace(".", "/")
