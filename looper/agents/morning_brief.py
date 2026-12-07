@@ -123,6 +123,14 @@ class TaskSections:
     ended_more: int = 0
 
 
+@dataclass(frozen=True)
+class _RenderedBrief:
+    """Rendered brief text paired with the exact triage event ids included in that text."""
+
+    text: str | None
+    triage_ids: tuple[int, ...] = ()
+
+
 def cap_task_sections(anomalies: Sequence[str], ended_tasks: Sequence[str]
                       ) -> tuple[tuple[str, ...], int, tuple[str, ...], int]:
     """Anomalies fill first, then ended tasks, up to ``TASK_SECTION_CAP`` lines across both sections."""
@@ -263,15 +271,10 @@ def _fold_same_source(needs: str | None, digests: list[Mapping[str, Any]], summa
     return text, [row for row in digests if row.get("schedule_id") not in folded]
 
 
-def render(*, day: date, needs: str | None, reminders: list[Mapping[str, Any]], digests: list[Mapping[str, Any]],
-           tz: ZoneInfo, triage: list[BriefEvent] = (), triage_more: int = 0, dashboard_url: str = "",
-           summary: Mapping[str, Any] | None = None, failed_reminders: Sequence[Mapping[str, Any]] = (),
-           task_sections: TaskSections | None = None, triage_has_other: bool | None = None) -> str | None:
-    """The brief, or None when every section is empty. ``needs`` is the needs-you summary; the empty summary is
-    not a section. Fold reminder digests into their needs/fallback lines, then schedule digests into their
-    schedule lines, without changing the consumed ids. ``task_sections`` None keeps the brief byte-identical to
-    a brief without the optional anomalies and ended-tasks sections. Operator-own triage digest notes do not trigger
-    a brief on their own; when another section or non-operator triage event is present they are included normally."""
+def _render_brief(*, day: date, needs: str | None, reminders: list[Mapping[str, Any]], digests: list[Mapping[str, Any]],
+                  tz: ZoneInfo, triage: Sequence[BriefEvent] = (), triage_more: int = 0, dashboard_url: str = "",
+                  summary: Mapping[str, Any] | None = None, failed_reminders: Sequence[Mapping[str, Any]] = (),
+                  task_sections: TaskSections | None = None, triage_has_other: bool | None = None) -> _RenderedBrief:
     listed = {item["key"] for section in (summary or {}).get("sections", ())
               if section["kind"] == "reminders" and section["state"] == "ok" for item in section["items"]
               } if needs and needs != attention.NOTHING else set()
@@ -292,27 +295,47 @@ def render(*, day: date, needs: str | None, reminders: list[Mapping[str, Any]], 
             + f"；回复「取消提醒 {item['ref']}」处理" for item in failures))
     if digests:
         sections.append("推迟到这份晨报的消息\n" + "\n".join(_digest_line(row, tz, dashboard_url=dashboard_url) for row in digests))
-    has_other_triage = any(not event.operator_own for event in triage) if triage_has_other is None else triage_has_other
-    if triage and (sections or has_other_triage):
-        lines = [_triage_line(event, tz) for event in triage]
-        if triage_more > 0:
-            lines.append(f"另有 {triage_more} 条，见消息流页")
-        sections.append("进摘要的事件\n" + "\n".join(lines))
+    task_blocks: list[str] = []
     if task_sections is not None:
         if task_sections.anomalies or task_sections.anomalies_more:
             lines = [*task_sections.anomalies]
             if task_sections.anomalies_more:
                 lines.append(f"另有 {task_sections.anomalies_more} 项")
-            sections.append("异常\n" + "\n".join(lines))
+            task_blocks.append("异常\n" + "\n".join(lines))
         if task_sections.ended_tasks or task_sections.ended_more:
             lines = [*task_sections.ended_tasks]
             if task_sections.ended_more:
                 lines.append(f"另有 {task_sections.ended_more} 项")
-            sections.append("昨天结束的任务\n" + "\n".join(lines))
+            task_blocks.append("昨天结束的任务\n" + "\n".join(lines))
+    has_other_triage = any(not event.operator_own for event in triage) if triage_has_other is None else triage_has_other
+    rendered_triage_ids: tuple[int, ...] = ()
+    if triage and (sections or task_blocks or has_other_triage):
+        lines = [_triage_line(event, tz) for event in triage]
+        if triage_more > 0:
+            lines.append(f"另有 {triage_more} 条，见消息流页")
+        sections.append("进摘要的事件\n" + "\n".join(lines))
+        rendered_triage_ids = tuple(event.id for event in triage)
+    sections.extend(task_blocks)
     if not sections:
-        return None
+        return _RenderedBrief(None)
     title = f"晨报 · {day:%m-%d}（周{_WEEKDAYS[day.weekday()]}）"
-    return "\n\n".join([title, *sections])
+    return _RenderedBrief("\n\n".join([title, *sections]), rendered_triage_ids)
+
+
+def render(*, day: date, needs: str | None, reminders: list[Mapping[str, Any]], digests: list[Mapping[str, Any]],
+           tz: ZoneInfo, triage: Sequence[BriefEvent] = (), triage_more: int = 0, dashboard_url: str = "",
+           summary: Mapping[str, Any] | None = None, failed_reminders: Sequence[Mapping[str, Any]] = (),
+           task_sections: TaskSections | None = None, triage_has_other: bool | None = None) -> str | None:
+    """The brief, or None when every section is empty. ``needs`` is the needs-you summary; the empty summary is
+    not a section. Fold reminder digests into their needs/fallback lines, then schedule digests into their
+    schedule lines, without changing the consumed ids. ``task_sections`` None keeps the brief byte-identical to
+    a brief without the optional anomalies and ended-tasks sections. Operator-own triage digest notes do not trigger
+    a brief on their own; when another section (including non-empty task sections) or non-operator triage event is
+    present they are included normally."""
+    return _render_brief(
+        day=day, needs=needs, reminders=reminders, digests=digests, tz=tz, triage=triage, triage_more=triage_more,
+        dashboard_url=dashboard_url, summary=summary, failed_reminders=failed_reminders, task_sections=task_sections,
+        triage_has_other=triage_has_other).text
 
 
 async def _brief_summary(summary: dict[str, Any]) -> dict[str, Any]:
@@ -675,10 +698,11 @@ class MorningBriefService:
         if channel_id != WEB_CHANNEL_ID and chat_settings.morning_brief_task_sections():
             task_sections = await read_task_sections(
                 conn=conn, day=day, tz=policy.timezone, now=now, dashboard_url=self._dashboard_url)
-        text = render(day=day, needs=needs, reminders=reminders, digests=deferred, tz=policy.timezone,
-                      triage=triage, triage_more=triage_more, dashboard_url=self._dashboard_url,
-                      summary=summary, failed_reminders=failures, task_sections=task_sections,
-                      triage_has_other=triage_has_other)
+        rendered = _render_brief(day=day, needs=needs, reminders=reminders, digests=deferred, tz=policy.timezone,
+                                 triage=triage, triage_more=triage_more, dashboard_url=self._dashboard_url,
+                                 summary=summary, failed_reminders=failures, task_sections=task_sections,
+                                 triage_has_other=triage_has_other)
+        text = rendered.text
         delivery = Delivery(DeliveryKind.MORNING_BRIEF, Urgency.NORMAL, ChatKind.DIRECT, silent=text is None)
         decision = proactive_delivery.deliver(delivery, policy, DeliveryState(now))
         if not await self._accepts(conn, day, channel_id, chat):
@@ -692,7 +716,7 @@ class MorningBriefService:
         # Folding a row into its schedule's needs line drops it from the digest section only. The id is still
         # one this read returned, so a sent or uncertain brief consumes it and it does not come back.
         read_ids = [row["id"] for row in deferred]
-        triage_ids = [event.id for event in triage]
+        triage_ids = list(rendered.triage_ids)
         if not await store.claim(conn, day, channel_id, chat, now, attempts_limit=ATTEMPTS, read_ids=read_ids,
                                  triage_ids=triage_ids):
             return
@@ -710,17 +734,20 @@ class MorningBriefService:
             return
         if any(row.get('source_ref') for row in deferred):
             deferred = await store.filter_rule_digests(conn, deferred, channel_id=channel_id, chat=chat)
-            text = render(day=day, needs=needs, reminders=reminders, digests=deferred, tz=policy.timezone,
-                          triage=triage, triage_more=triage_more, dashboard_url=self._dashboard_url,
-                          summary=summary, failed_reminders=failures, task_sections=task_sections,
-                          triage_has_other=triage_has_other)
+            rendered = _render_brief(day=day, needs=needs, reminders=reminders, digests=deferred, tz=policy.timezone,
+                                     triage=triage, triage_more=triage_more, dashboard_url=self._dashboard_url,
+                                     summary=summary, failed_reminders=failures, task_sections=task_sections,
+                                     triage_has_other=triage_has_other)
+            text = rendered.text
             read_ids = [row['id'] for row in deferred]
+            triage_ids = list(rendered.triage_ids)
             if text is None:
                 await store.release(conn, day, channel_id, chat, preserve_date=preserve_date)
                 return
             # Recovery consumes exactly what is still present in this final rendering.
-            await conn.execute('UPDATE morning_briefs SET read_ids=$4::bigint[] WHERE local_date=$1 '
-                               "AND channel_id=$2 AND chat=$3 AND status='sending'", day, channel_id, chat, read_ids)
+            await conn.execute('UPDATE morning_briefs SET read_ids=$4::bigint[], triage_ids=$5::bigint[] '
+                               "WHERE local_date=$1 AND channel_id=$2 AND chat=$3 AND status='sending'",
+                               day, channel_id, chat, read_ids, triage_ids)
         # Collection, identity checks and persistence may cross the cutoff or quiet-hours boundary.
         if not self._can_send(day):
             await store.release(conn, day, channel_id, chat, preserve_date=preserve_date)

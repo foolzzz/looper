@@ -525,3 +525,159 @@ def test_carry_window_exact_midnight_boundary_in_operator_timezone(monkeypatch):
         assert consumed == {at_bound_id}
 
     run_with_channel_configs(check, monkeypatch)
+
+
+@pytest.mark.parametrize(("task_variant", "heading"), [
+    ("anomalies", "异常"),
+    ("ended_tasks", "昨天结束的任务"),
+    ("anomalies_overflow", "异常"),
+    ("ended_overflow", "昨天结束的任务"),
+])
+@pytest.mark.parametrize("render_path", ["first_render", "pre_delivery_rerender"])
+@pytest.mark.parametrize("outcome", [PostOutcome.SENT, PostOutcome.UNKNOWN])
+def test_task_section_only_brief_includes_own_triage_and_never_settles_unshown_ids(
+        monkeypatch, task_variant, heading, render_path, outcome):
+    """When a task section (including an overflow-only section) is the only other content — on the first render or
+    after pre-delivery rule-digest filtering — operator-own triage notes render before it and only shown ids settle."""
+    async def check(pool):
+        [own_id] = await events(pool, 1, sender=DM, run_id="task-only-own", now=NOW, title_prefix="Own progress")
+        await configure(pool, monkeypatch, enabled=True)
+        monkeypatch.setattr(chat_settings, "_morning_brief_task_sections", True)
+        yesterday = NOW - timedelta(days=1)
+        if task_variant == "anomalies":
+            await pool.execute(
+                "INSERT INTO tasks (id, project_id, requirement, status, title, error, attempt_ended_at) "
+                "VALUES ('task-bad', 'p', 'r', 'failed', 'Failed task', 'boom', $1)", yesterday)
+        elif task_variant == "ended_tasks":
+            await pool.execute(
+                "INSERT INTO tasks (id, project_id, requirement, status, title, result_summary, "
+                "attempt_ended_at, completed_at) "
+                "VALUES ('task-good', 'p', 'r', 'completed', 'Done task', 'All done.', $1, $1)", yesterday)
+        else:
+            overflow = (morning_brief.TaskSections(anomalies_more=2) if task_variant == "anomalies_overflow"
+                        else morning_brief.TaskSections(ended_more=2))
+
+            async def read_overflow(**kwargs):
+                return overflow
+
+            monkeypatch.setattr(morning_brief, "read_task_sections", read_overflow)
+
+        if render_path == "pre_delivery_rerender":
+            await pool.execute(
+                "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+                "decision, reason, counted, local_date, digest_date, decided_at, source_ref) VALUES "
+                "(9250, 'rule-ref', 'intent', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+                "false, $3, $3, $4, '99999')", CHANNEL, DM, DAY, NOW)
+
+            async def drop_all(conn, rows, *, channel_id, chat):
+                return []
+
+            monkeypatch.setattr(store, "filter_rule_digests", drop_all)
+
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(outcome is PostOutcome.SENT, outcome=outcome)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert len(posts) == 1
+        sent = posts[0]
+        settled = {row["event_id"] for row in await pool.fetch("SELECT event_id FROM morning_brief_triage")}
+        shown = {eid for eid in (own_id,) if f"E-{eid} " in sent}
+        assert settled <= shown, f"settled unshown triage ids {settled - shown} not in brief:\n{sent}"
+        assert f"E-{own_id} Own progress 0" in sent
+        assert sent.index("进摘要的事件") < sent.index(f"{heading}\n")
+        assert settled == {own_id}
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+@pytest.mark.parametrize("render_path", ["first_render", "pre_delivery_rerender"])
+def test_empty_task_sections_still_suppress_own_only_brief_and_consume_nothing(monkeypatch, render_path):
+    """With task sections enabled but empty, operator-own triage still sends nothing and settles nothing."""
+    async def check(pool):
+        [own_id] = await events(pool, 1, sender=DM, run_id="empty-task-own", now=NOW, title_prefix="Own progress")
+        await configure(pool, monkeypatch, enabled=True)
+        monkeypatch.setattr(chat_settings, "_morning_brief_task_sections", True)
+        if render_path == "pre_delivery_rerender":
+            await pool.execute(
+                "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+                "decision, reason, counted, local_date, digest_date, decided_at, source_ref) VALUES "
+                "(9251, 'rule-ref', 'intent', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+                "false, $3, $3, $4, '99999')", CHANNEL, DM, DAY, NOW)
+
+            async def drop_all(conn, rows, *, channel_id, chat):
+                return []
+
+            monkeypatch.setattr(store, "filter_rule_digests", drop_all)
+
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert posts == []
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage WHERE event_id = $1", own_id) == 0
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+@pytest.mark.parametrize("render_path", ["first_render", "pre_delivery_rerender"])
+@pytest.mark.parametrize("settlement", ["sent", "uncertain", "recovery"])
+def test_unrendered_triage_ids_are_never_claimed_or_settled(monkeypatch, render_path, settlement):
+    """Even when a brief renders non-empty text without triage, claim, re-render update, settlement (sent and
+    uncertain), and crash recovery must never consume triage ids that were absent from the rendered brief."""
+    async def check(pool):
+        [own_id] = await events(pool, 1, sender=DM, run_id="unrendered-own", now=NOW, title_prefix="Own progress")
+        await configure(pool, monkeypatch, enabled=True)
+        if render_path == "pre_delivery_rerender":
+            await pool.execute(
+                "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+                "decision, reason, counted, local_date, digest_date, decided_at, source_ref) VALUES "
+                "(9252, 'rule-ref', 'intent', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+                "false, $3, $3, $4, '99999')", CHANNEL, DM, DAY, NOW)
+
+            async def drop_all(conn, rows, *, channel_id, chat):
+                return []
+
+            monkeypatch.setattr(store, "filter_rule_digests", drop_all)
+
+        orig_render = morning_brief._render_brief
+        calls = 0
+
+        def render_without_triage(**kwargs):
+            nonlocal calls
+            calls += 1
+            if render_path == "pre_delivery_rerender" and calls == 1:
+                return orig_render(**kwargs)
+            return morning_brief._RenderedBrief("晨报 · 11-23（周一）\n\n异常\n- synthetic", ())
+
+        monkeypatch.setattr(morning_brief, "_render_brief", render_without_triage)
+
+        class _CrashAfterStart(BaseException):
+            pass
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                if settlement == "recovery":
+                    raise _CrashAfterStart()
+                outcome = PostOutcome.SENT if settlement == "sent" else PostOutcome.UNKNOWN
+                return PostReceipt(outcome is PostOutcome.SENT, outcome=outcome)
+
+        if settlement == "recovery":
+            with pytest.raises(_CrashAfterStart):
+                await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+            async with pool.acquire() as conn:
+                assert await store.orphans_uncertain(conn, NOW) == 1
+        else:
+            await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+
+        assert await pool.fetchval("SELECT triage_ids FROM morning_briefs WHERE local_date = $1", DAY) == []
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage WHERE event_id = $1", own_id) == 0
+
+    run_with_channel_configs(check, monkeypatch)

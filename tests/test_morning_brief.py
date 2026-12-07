@@ -64,6 +64,28 @@ def test_operator_own_triage_alone_renders_nothing_but_joins_other_content() -> 
     assert with_reminder is not None and "E-7" in with_reminder and "Check PR" in with_reminder
 
 
+@pytest.mark.parametrize(("sections", "heading"), [
+    (morning_brief.TaskSections(anomalies=("- 任务失败：坏任务（task-bad）",)), "异常"),
+    (morning_brief.TaskSections(ended_tasks=("- 好任务：做完了。（task-good）",)), "昨天结束的任务"),
+    (morning_brief.TaskSections(anomalies_more=2), "异常"),
+    (morning_brief.TaskSections(ended_more=3), "昨天结束的任务"),
+])
+def test_operator_own_triage_joins_nonempty_task_section_in_fixed_order(sections, heading) -> None:
+    from looper.agents.triage_model import Category
+    from looper.db.triage_events import BriefEvent
+
+    own = BriefEvent(id=7, category=Category.DIGEST, title="Own progress", summary="Finished script",
+                     flagged=False, last_sent_at=datetime(2026, 11, 23, 16, 5, tzinfo=timezone.utc),
+                     chat_name="Ops room", operator_own=True)
+    text = render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE,
+                  triage=[own], task_sections=sections)
+    assert text is not None
+    assert "进摘要的事件" in text and "E-7 Own progress" in text
+    assert text.index("进摘要的事件") < text.index(f"{heading}\n")
+    assert render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE,
+                  triage=[own], task_sections=morning_brief.TaskSections()) is None
+
+
 @pytest.mark.parametrize("field", ["title", "chat_name", "summary"])
 def test_triage_fields_neutralize_lark_mentions_and_markdown_links(field) -> None:
     from looper.agents.triage_model import Category
