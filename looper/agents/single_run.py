@@ -99,8 +99,11 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
     ``label`` in the log; ``quiet`` keeps what the process wrote out of the record (the module's notes). Raises
     ``StartFailed`` when the process does not start."""
     runtime = launch.runtime
-    env = launch.environment()
+    # Preparation raises the same OSError as a process that does not start, so it stays
+    # inside this handler. A handoff already returned is still discarded below.
+    env: dict[str, str] | None = None
     try:
+        env = launch.environment()
         process = await proc_tree.spawn(*command, cwd=cwd, env=env,
                                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                                         stderr=asyncio.subprocess.PIPE)

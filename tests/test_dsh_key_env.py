@@ -954,3 +954,68 @@ def test_exception_after_registration_drops_the_provider_key(tmp_path, monkeypat
     _fail(token not in dsh_key_handoff._keys, "the failed advisor run left its handoff armed")
     dsh_key_handoff._expire(token)
     _fail(not dsh_key_handoff._keys, "a later timer callback restored the handoff")
+
+
+def test_timer_start_failure_drops_the_provider_key(monkeypatch):
+    """A timer that does not start leaves neither the key nor the timer, and the error propagates."""
+    import threading
+
+    other = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-other")
+
+    def fail_start(self):
+        raise RuntimeError("timer did not start")
+
+    monkeypatch.setattr(threading.Timer, "start", fail_start)
+    with pytest.raises(RuntimeError, match="timer did not start"):
+        dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-timer")
+    other_token = other[dsh_key_handoff.HANDOFF]
+    _fail(set(dsh_key_handoff._keys) == {other_token}, "a timer that did not start left its key registered")
+    _fail(set(dsh_key_handoff._timers) == {other_token}, "a timer that did not start left its timer registered")
+    _drop_taken(other)
+
+
+def test_oserror_while_preparing_the_environment_is_a_recorded_start_failure(tmp_path, monkeypatch):
+    """An OSError while preparing the launch environment is a recorded StartFailed and leaves no key."""
+    import threading
+
+    from looper.agents.claude_cli import ClaudeRunRecorder
+    from looper.agents.single_run import StartFailed, run_once
+
+    other = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-other")
+    launch = _advisor(tmp_path)
+
+    def fail_start(self):
+        raise OSError("environment preparation failed")
+
+    monkeypatch.setattr(threading.Timer, "start", fail_start)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    command = [sys.executable, "-c", "pass"]
+    recorder = ClaudeRunRecorder(
+        agent_id="advisor", task_id=None, command=command, cwd=str(cwd),
+        input_text="probe", launch=launch,
+    )
+
+    async def prepare():
+        await run_once(recorder, command, cwd=str(cwd), prompt="probe", launch=launch,
+                       timeout=5, what="the advisor", label="advisor")
+
+    raised: BaseException | None = None
+    try:
+        asyncio.run(prepare())
+    except BaseException as exc:
+        raised = exc
+    problems: list[str] = []
+    if not isinstance(raised, StartFailed):
+        problems.append("an OSError while preparing the environment was not a StartFailed")
+    elif "environment preparation failed" not in str(raised):
+        problems.append("StartFailed lost the environment preparation error")
+    if recorder._finished_status != "failed":
+        problems.append("the start failure was not recorded")
+    other_token = other[dsh_key_handoff.HANDOFF]
+    if set(dsh_key_handoff._keys) != {other_token}:
+        problems.append("environment preparation left a key registered")
+    if set(dsh_key_handoff._timers) != {other_token}:
+        problems.append("environment preparation left a timer registered")
+    _fail(not problems, "; ".join(problems))
+    _drop_taken(other)

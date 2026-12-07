@@ -5,8 +5,8 @@ to a pipe and passes the read end. The child's preload reads that descriptor
 and closes it before the application entry loads. The key is dropped as soon as
 that launch takes it. A launch that ends without taking its key drops it then.
 One that never ends is dropped by a daemon timer 30 seconds after it was armed,
-even when nothing else arms or takes. Dropping a key the timer later reaches
-does nothing.
+even when nothing else arms or takes. If that timer does not start, the key is
+not registered. Dropping a key the timer later reaches does nothing.
 The read end stays non-inheritable until ``Popen`` passes it to that one child.
 """
 from __future__ import annotations
@@ -56,7 +56,11 @@ def _sweep(now: float | None = None) -> None:
 
 
 def arm(env: dict[str, str], key: str) -> dict[str, str]:
-    """Return ``env`` plus a token that ``take`` can turn into an inherited descriptor."""
+    """Return ``env`` plus a token that ``take`` can turn into an inherited descriptor.
+
+    The expiry timer starts before this returns. If it does not start, the key and
+    the timer are both removed and the error propagates.
+    """
     if not isinstance(key, str) or not key:
         raise ValueError("a tool-less DSH run needs a provider API key")
     raw = key.encode("utf-8")
@@ -70,7 +74,12 @@ def arm(env: dict[str, str], key: str) -> dict[str, str]:
             _cancel_timer(previous)
         token = secrets.token_hex(16)
         _keys[token] = (raw, time.monotonic())
-        _watch(token)
+        try:
+            _watch(token)
+        except BaseException:
+            _keys.pop(token, None)
+            _cancel_timer(token)
+            raise
     return {**env, HANDOFF: token}
 
 
