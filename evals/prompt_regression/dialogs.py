@@ -95,8 +95,7 @@ from .routed_dialogs import cases as _routed_cases
 from .metrics import runner_evidence
 from .spend import SpendLedger, SpendScope
 from .runner import (
-    INTERRUPTED, Api, ErrorClass, EvalError, Outcome, PinnedModelUnavailableError, _git,
-    _model_unavailable_detail, aborted_reason, check_case_budget, error_row, is_pinned_model,
+    INTERRUPTED, Api, ErrorClass, EvalError, Outcome, _git, aborted_reason, check_case_budget, error_row,
     planned_runtime_types, require_claude,
     TURN_SETTLE_SEC, _all_events, fresh_database, install_claude, model_name, register_agent, run_suite, running_server,
     select_agent, settle_recorded_launches, write_result,
@@ -4926,15 +4925,7 @@ def run(
                                     env=server_env,
                                     **({"turn_wait": TURN_SETTLE_SEC} if scope is not None else {})) as api:
                     named = register_agent(api, register)["name"] if register is not None else agent
-                    pinned_default = model if mode == "real" and named is None else None
-                    try:
-                        picked = select_agent(api, agent=named, model=model)
-                    except EvalError as exc:
-                        if is_pinned_model(pinned_default) and _model_unavailable_detail([str(exc)]) is not None:
-                            raise PinnedModelUnavailableError(
-                                f"pinned model {pinned_default} is unavailable: {exc}"
-                            ) from None
-                        raise
+                    picked = select_agent(api, agent=named, model=model)
                     require_claude(mode, real_claude, [picked.get("runtime_type")])
                     if register is not None:
                         api.post("/api/v1/agent_settings/update_system", {"values": {
@@ -4947,15 +4938,8 @@ def run(
                                                            "run_budget_usd": max_budget_usd}})["result"]
                         configs[dialog.id, rep] = (picked, registered)
                     else:
-                        try:
-                            mgr = _manager_profile(api, manager_model, manager_effort) if manager_model else picked
-                        except EvalError as exc:
-                            if is_pinned_model(manager_model) and _model_unavailable_detail([str(exc)]) is not None:
-                                raise PinnedModelUnavailableError(
-                                    f"pinned model {manager_model} is unavailable: {exc}"
-                                ) from None
-                            raise
-                        configs[dialog.id, rep] = (picked, mgr)
+                        configs[dialog.id, rep] = (picked, _manager_profile(api, manager_model, manager_effort)
+                                                   if manager_model else picked)
                     project_id = api.post("/api/v1/project_admin/create", {"name": PROJECT, "work_dir": str(work_dir)})["result"]["project"]["project_id"]
                     if stable_context:
                         _turn_on(database_url, "manager.stable_context")

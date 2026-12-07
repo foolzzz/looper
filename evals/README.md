@@ -494,9 +494,7 @@ eval's server, which says what is missing. Every Claude Code
 run gets `--max-budget-usd` (default 0.25), and the run stops once its tasks
 have spent `--total-cap-usd` (default 0.80); a task that reaches the cap is
 cancelled and the rest are skipped. `--model` sets the model in the system
-settings layer of the run's database, so every agent uses it; if a requested
-pinned model ID is unavailable at start-up, the run stops immediately naming
-that model ID and exits non-zero. Measured at
+settings layer of the run's database, so every agent uses it. Measured at
 `c9ac42d5c` with `--reps 3 --jobs 4` (the committed baselines): all 35 tasks
 with haiku cost $12.30 in about 29 minutes, about $4.10 a rep, the costliest
 being `roles_multi_platform` (about $0.42) and `many_steps` (about $0.30); the
@@ -523,7 +521,7 @@ uv run --extra test python -m evals.prompt_regression run --mode real \
 ```
 
 Options: `--model` (default `claude-haiku-4-5-20251001`: every role runs Claude Code with its own login and this
-model, the Agent Profile `claude-code/<model>`; if a pinned model ID is unavailable at start-up, the run stops naming it and exits non-zero; ignored with `--agent` or `--register-agent`), `--agent <name>` (every role
+model, the Agent Profile `claude-code/<model>`; ignored with `--agent` or `--register-agent`), `--agent <name>` (every role
 runs this Agent Profile instead: one registered in the eval's new database,
 such as the built-in `claude-code/opus`; the run records it as `agent`),
 `--provider-preset <id>` (every role runs Claude Code with a provider registered from this

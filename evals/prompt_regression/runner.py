@@ -25,7 +25,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import shlex
 import shutil
 import signal
@@ -53,7 +52,6 @@ from looper import ops_config
 from looper.agents import operator_auth
 from looper.agents.project_execution import ProjectExecution
 from looper.agents.provider_presets import api_models
-from looper.agents.runtimes.pricing import CLAUDE_CODE_ALIASES, parse_model_name
 
 from . import metrics
 from . import spend as spending
@@ -108,39 +106,6 @@ class TaskError(EvalError):
     def __init__(self, message: str, *, cost_usd: float) -> None:
         super().__init__(message)
         self.cost_usd = cost_usd
-
-
-class PinnedModelUnavailableError(EvalError):
-    """The requested pinned model could not be selected because it is unavailable."""
-
-
-# Runtime error patterns indicating the requested model ID is unknown, retired, or unavailable.
-_MODEL_UNAVAILABLE_RE = re.compile(
-    r"(?:"
-    r"\b(?:unknown|invalid|unsupported|retired|deprecated|unavailable|missing)\s+model\b"
-    r"|\bmodel\b[^\n]{0,80}\b(?:not\s+found|not_found_error|does\s+not\s+exist|may\s+not\s+exist"
-    r"|unknown|invalid|unsupported|retired|deprecated|unavailable|not\s+available|no\s+longer\s+available)\b"
-    r"|\bno\s+such\s+model\b"
-    r"|\bnot_found_error\b[^\n]{0,80}\bmodel\b"
-    r"|\bissue\s+with\s+the\s+selected\s+model\b"
-    r")",
-    re.IGNORECASE,
-)
-
-
-def is_pinned_model(model: str | None) -> bool:
-    """Whether ``model`` is a pinned model ID rather than a moving Claude Code alias."""
-    if not model:
-        return False
-    return parse_model_name(model).base.lower() not in CLAUDE_CODE_ALIASES
-
-
-def _model_unavailable_detail(texts: Iterable[str]) -> str | None:
-    for raw in texts:
-        text = " ".join(str(raw).split())
-        if text and _MODEL_UNAVAILABLE_RE.search(text):
-            return text
-    return None
 
 
 class Outcome(StrEnum):
@@ -1568,13 +1533,7 @@ def run(
                 _set_json(database_url, SETTING_KEY, json.dumps(MEMORY_WRITE, ensure_ascii=False))
             if register is not None:
                 agent = register_agent(api, register)["name"]
-            pinned_default = model if mode == "real" and agent is None and provider is None and register is None else None
-            try:
-                chosen = select_agent(api, agent=agent, model=model, provider=provider, run_budget_usd=max_budget_usd)
-            except EvalError as exc:
-                if is_pinned_model(pinned_default) and _model_unavailable_detail([str(exc)]) is not None:
-                    raise PinnedModelUnavailableError(f"pinned model {pinned_default} is unavailable: {exc}") from None
-                raise
+            chosen = select_agent(api, agent=agent, model=model, provider=provider, run_budget_usd=max_budget_usd)
             require_claude(mode, real_claude, [chosen.get("runtime_type")])
             if register is not None:
                 api.post("/api/v1/agent_settings/update_system", {"values": {
