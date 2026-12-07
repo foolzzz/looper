@@ -50,6 +50,7 @@ from .channels.startup import ChannelStartError
 from .channels.base import ChannelAdapter
 from .channels.bots import BOT_TYPES, builtin_env_token, clashes, lark_app_id
 from .channels.lark import LarkChannelAdapter
+from .channels.outbound import OutboxShutdownBudget, outbox_shutdown_budget
 from .channels.registry import ChannelRegistry
 from .channels.startup_gate import OutboundStartupGate
 from .channels.chat_routing import ChatResolver, ChatStop
@@ -847,7 +848,11 @@ def stop_signal_handler(stop: asyncio.Event, *, exit_now: Callable[[int], Any] =
 async def shut_down_within(shutdown: Awaitable[None], *, deadline: float = SHUTDOWN_DEADLINE_SEC,
                            exit_now: Callable[[int], Any] = os._exit) -> None:
     """Run ``shutdown``; once it has taken ``deadline`` seconds, exit at once."""
-    stopping = asyncio.ensure_future(shutdown)
+    token = outbox_shutdown_budget.set(OutboxShutdownBudget(asyncio.get_running_loop().time() + deadline))
+    try:
+        stopping = asyncio.ensure_future(shutdown)
+    finally:
+        outbox_shutdown_budget.reset(token)
     if not (await asyncio.wait({stopping}, timeout=deadline))[0]:
         logger.error("the shutdown did not finish within %.0f s; exiting now (the next start ends what is left)",
                      deadline)
@@ -1924,7 +1929,8 @@ async def _run_agent_system_watched(
                         await clean_up_failed_start()
                         raise
 
-                await shut_down_within(stop_owned_components(), exit_now=fence.exit)
+                remaining = SHUTDOWN_DEADLINE_SEC if shutdown_timer is None else shutdown_timer.when() - loop.time()
+                await shut_down_within(stop_owned_components(), deadline=remaining, exit_now=fence.exit)
             else:
                 await clean_up_failed_start()
         finally:

@@ -2757,13 +2757,19 @@ class ClaudeRunRecorder:
                 # Claude Code synthesizes zero cache counts even when upstream omitted them.
                 fields.update(cache_read_tokens=None, cache_creation_tokens=None)
 
-        try:
-            await llm_records.finish_record(self._record_id, **fields)
-        except Exception:
-            logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
-            await asyncio.sleep(_CLOSE_RETRY_SEC)
-            await llm_records.finish_record(self._record_id, **fields)
         from . import cost_guard
+
+        try:
+            try:
+                await llm_records.finish_record(self._record_id, **fields)
+            except Exception:
+                logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
+                await asyncio.sleep(_CLOSE_RETRY_SEC)
+                await llm_records.finish_record(self._record_id, **fields)
+        except (Exception, asyncio.CancelledError):
+            cost_guard.defer_finish(self._record_id, fields)
+            raise
+
         from .runtimes import AuthKind
         from .run_usage import Usage
 
