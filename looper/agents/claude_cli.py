@@ -2658,8 +2658,8 @@ class ClaudeRunRecorder:
 
         # A run that failed, or whose own report says its step failed, gets a failure class; one Looper stopped
         # does not.
-        basis = (self._failure_basis or (self._result, outcome, None)) \
-            if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
+        settlement = self._failure_basis or (self._result, outcome, None)
+        basis = settlement if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
         if not self._keep_output:
             output_text = None
         from .llmrec.control import release
@@ -2673,6 +2673,8 @@ class ClaudeRunRecorder:
 
                 cost = replace(cost, source=CostSource.PROVIDER_PRICE)
             usage = cost.usage
+            has_call_evidence = (self._request_observed or usage.cost_usd is not None
+                                 or any(usage.to_dict().values()))
             if self._spend is not None and self._spend.unknown_models:
                 from .runtimes import CostSource
 
@@ -2689,6 +2691,14 @@ class ClaudeRunRecorder:
                 metadata = {"model_reported": self._model_reported, **(metadata or {})}
             if self._model_display:
                 metadata = {"model_display": self._model_display, **(metadata or {})}
+            launch_model = self._launch.model if self._launch is not None else None
+            if self._model and launch_model and self._model != launch_model:
+                from .runtimes.pricing import account_aliases, base_model
+
+                resolved = account_aliases(self._provider()).get(base_model(launch_model))
+                if resolved is None or base_model(self._model) != base_model(resolved):
+                    logger.info("%s: runtime init model %r differs from launch model %r for record %s",
+                                self._agent_id, self._model, launch_model, self._record_id)
             fields = {
                 "status": status.value,
                 "output_text": output_text,
@@ -2702,7 +2712,7 @@ class ClaudeRunRecorder:
                 "context_tokens": self._context_tokens,
                 "compactions": self._compactions,
                 "duration_ms": int((_clock() - self._started) * 1000),
-                "model": self._model,
+                "model": self._model or self._model_reported or (launch_model if has_call_evidence else None),
                 "error": error,
                 "outcome": outcome,
                 **({"metadata": metadata} if metadata else {}),
@@ -2743,13 +2753,19 @@ class ClaudeRunRecorder:
                 # Claude Code synthesizes zero cache counts even when upstream omitted them.
                 fields.update(cache_read_tokens=None, cache_creation_tokens=None)
 
-        try:
-            await llm_records.finish_record(self._record_id, **fields)
-        except Exception:
-            logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
-            await asyncio.sleep(_CLOSE_RETRY_SEC)
-            await llm_records.finish_record(self._record_id, **fields)
         from . import cost_guard
+
+        try:
+            try:
+                await llm_records.finish_record(self._record_id, **fields)
+            except Exception:
+                logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
+                await asyncio.sleep(_CLOSE_RETRY_SEC)
+                await llm_records.finish_record(self._record_id, **fields)
+        except (Exception, asyncio.CancelledError):
+            cost_guard.defer_finish(self._record_id, fields)
+            raise
+
         from .runtimes import AuthKind
         from .run_usage import Usage
 

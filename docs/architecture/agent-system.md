@@ -136,9 +136,10 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   to its conversation (the resident runtime and its lifecycle lock, the saved
   session, the turn lock and the turn holding it, the turn's research sources,
   what the next turn is told) is one `ManagerSession`
-  (`looper/agents/tiers/manager_session.py`). Every Manager has `main`; by
-  default it is the only one, and a group chat's turns run in the operator's
-  session. [Session routing](#manager-session-routing) gives the default
+  (`looper/agents/tiers/manager_session.py`). Every Manager has `main`, where
+  group chat turns run by default. The dashboard operator can open named
+  conversations alongside the default Manager's existing main conversation.
+  [Session routing](#manager-session-routing) gives the default
   Manager more, and each API client has [a session of its own](#manager-client-sessions) whatever the switch
   says; a scenario Manager can independently opt into one session per group.
   `session_routing.group_isolation` tells a feature that must
@@ -148,6 +149,28 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   [task templates](#task-templates), and can have its own Telegram or Lark bots
   ([Channels](#channels)). What follows holds for each Manager unless it says
   otherwise
+- **Named operator sessions** are available in the default Manager's chat.
+  The switcher opens a session with its own history, runtime context, Agent
+  Profile choice and session budget. The daily budget still applies across
+  sessions. Rename and archive are available in the switcher. Archiving
+  preserves history, and restoring makes the session available to open again.
+  `/new` resets the open session. The existing main conversation remains
+  available, and named sessions work with source routing off. Named sessions
+  share the Manager's resident cap with its other sessions.
+  Once the operator has created a named session, new dashboard chat tasks
+  send their completion, gate notices and task budget question to the
+  conversation that started them. The delivery uses the recorded task
+  origin, independent of which conversation the operator has open.
+  Scheduled briefs and global budget questions keep their configured
+  destinations. After the operator opens a named session, a brief or global
+  budget question without a configured destination goes to the most recent
+  dashboard thread of main, when available. A brief already sent that day
+  keeps its delivery when the dashboard thread or configured bot changes.
+  The main session's recent-conversation brief skips named histories.
+  With operator credentials, the generated CLI provides `manager-sessions`
+  for creation and management and `operator-chat send` and
+  `operator-chat messages` with `--session-id` for the named thread.
+  Lark and Telegram still use their existing chat bindings.
 - <a id="manager-client-sessions"></a>**API client sessions** (always on; no setting): the default Manager runs
   every turn of an API client (a `chat/send` message from a client's token) in a session of that client's own,
   `client:api:<client id>` (`session_routing.client_key`), with session routing on or off. Another client's, and
@@ -379,7 +402,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     process. Starts reserve capacity atomically, including saved-session
     restores; successful, failed and cancelled starts release their reservation.
     The shared setting applies independently to each routed Manager: count
-    its main process, its group/DM processes and starts with a reservation,
+    its main process, its named operator, client and group/DM processes and starts with a reservation,
     never another Manager's residents.
     A session other than main that would start one at the cap stops
     the least recently active idle one other than main; its session id stays
@@ -3411,16 +3434,21 @@ Manager tools.
   `userInfo` contents are never retained or shown. The suggested models
   are `auto`, `gpt-5.3-codex`, `gpt-5.6-sol-high`, `composer-2.5` and
   `gemini-3.7-flash-high`, without built-in prices.
-- **Agy (skeleton)** (`looper/agents/runtimes/agy.py` and `agy_channel.py`,
-  the `agy` CLI, verified against 1.5.22) is off unless the server's
-  environment sets `LOOPER_AGY_RUNTIME`: without it the type is not in
-  `ADAPTERS`, so no runtime row is registered, probed or listed. It serves
-  Worker and Reviewer runs only (`run`, `mcp`, `add_dirs`); read-only and
-  explore launches are refused with a typed reason (`read_only` is `check`:
-  the web tools cannot be turned off and workspace hooks run commands without
-  a permission request). No steering, resident session, resume, mid-turn input, no-tool launch, plugin
-  or cost report. A run is one `agy acp --gemini-dir <private>
-  --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
+- **Agy** (`looper/agents/runtimes/agy.py` and `agy_channel.py`) serves
+  Worker and Reviewer runs. Looper lists the runtime by default and probes
+  the executable when installed. A missing executable appears as **Not installed**
+  in Settings → Agent Runtimes. The built-in **agy-login** OAuth provider uses
+  Agy's own login and starts with an empty model catalog. In LLM Providers,
+  add the exact model ID you use with Agy to the provider's Models list.
+  Create an Agent Profile with this runtime and that model, then select it
+  under Worker or Reviewer in **Model uses**. The registry and save API report
+  typed reasons for the other uses: resident-session and resume support for
+  Manager, Planner and their following uses; enforced read-only access for Explorer and
+  Consult; a no-tool launch for processor and other tool-less uses; and Claude
+  Code support for the task Manager. Explorer admission reports the same
+  `read_only_not_enforced` reason. Agy has no steering, resume, mid-turn input,
+  or plugin support and reports token usage. A run is one `agy acp --gemini-dir <private>
+  --log-file <private>/cli.log --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
   Looper's prompt file and the task as two text parts, the model by
   `session/set_model`, the run's MCP servers and extra directories in
   `session/new` (never in a file). A refusal of the model or of a directory
@@ -3438,48 +3466,34 @@ Manager tools.
   off (`--sandbox` and `--disable-slash-commands` leave them running), so a
   repository that carries them can run arbitrary commands with the operator's
   rights. Looper therefore refuses to start a run when the work directory,
-  an added directory or any parent of them up to the repository root holds
-  `.agents/hooks.json` or `.agents/agents` (symlinks resolved, a dangling
-  link counts); the refusal names the file and the run fails as a refused
+  an added directory, a subdirectory of either, or a parent up to the
+  repository root holds `.agents/hooks.json` or `.agents/agents`. Looper
+  resolves supplied roots, skips Git metadata and directory symlinks during
+  descent, and counts dangling config links. The refusal names the path and
+  the run fails as a refused
   launch, so the Agent Profile has to use another runtime for that
   repository or the file has to go. Without a repository the check stops
   below the operator's `HOME`. `AGENTS.md` and `.agents/skills` still load.
-  **Login:** agy keeps its login in the macOS login keychain, found through
-  `HOME`, so a run keeps the operator's real `HOME`; Looper never reads,
-  copies or passes the token, and never opens a login page. **Login check:**
-  `agy models` (no model call), run with the Profile's absolute executable
-  and never through `PATH`, 10 s timeout, answer cached for 30 s, is the
-  runtime's `login_problem`. Exit 1 with "Please sign in" is signed out: the
-  launch is refused and the `agy_login` check fails, which Needs-you shows
-  under `logins` as "agy 登录失效，请在终端运行 agy 重新登录". A timeout or any
-  other answer is a separate, unknown state (a warning, never reported as
-  signed out). An authentication error during a run (recognised by the CLI's
-  sign-in wording in the error text; no typed code for it is known) makes
-  the login suspect, not refused: the run's error starts with the notice,
-  the failure is typed `login`, the notice shows at once, and the probe cache
-  is dropped, so the next launch asks `agy models` again and the answer
-  decides (signed in: it starts; signed out: the notice). A successful run
-  ends the suspicion. The probe and the usage poll run in a neutral working
-  directory, and the probe subprocess never runs under a lock the server's
-  event loop takes; callers share one probe in flight. The Agent Profile's
-  executable must be an absolute path (a command name is refused when the
-  Profile is checked). The hooks check runs once, when the launch command is
-  built: a hooks file created during a run is seen at the next launch.
-  The check runs only when
-  the runtime is switched on and an Agent Profile uses agy (the provider type
-  for it comes with the Profile form change). **Limits:** after a run,
-  `agy usage --json` is read at most once a minute per server process
-  (`agy_usage`), only while `engine.limit_signals.enabled` is on, and stores
-  the used share, reset time and window length of each quota group's
-  five-hour and weekly windows as `agy_<group>_5h` and `agy_<group>_weekly`.
-  The JSON shape is an assumption until it is confirmed against real output;
-  a different shape, a missing or out-of-range field stores nothing for that
-  window (and logs a debug line), never a made-up value. A 429 JSON-RPC
-  error (code or status) or an error message with rate-limit or quota words
-  fails the run as `rate_limit` (typed for the status, text for the words).
+  Agy's ACP log is directed to `cli.log` with `--log-file`. The private run
+  directory also keeps `stderr.log`, the ACP stdout stream, and outgoing
+  request envelopes without parameters. As with Codex run homes, creation
+  of a new run sweeps homes idle for over a day, removing their logs together.
+  Version detection uses an isolated HOME, Gemini directory and log path
+  under the server runtime root and removes the probe directory on completion.
+  **Login:** Agy runs keep the operator's HOME for the macOS login keychain.
+  Looper learns the login status from ACP successes and authentication errors,
+  which surface in Needs you and the provider view. An operator can retry a
+  run after signing back in. Agy 1.5.25's `models` help does not list an
+  isolated Gemini directory or log option, so Looper skips that login probe.
+  **Limits:** no Agy version currently has a verified model-free quota
+  collector. The Agent Runtimes page shows that quota is unavailable and
+  Looper writes no quota windows for Agy. A 429 JSON-RPC error (code or
+  status) or a rate-limit error message still fails the run as `rate_limit`
+  (typed for the status, text for the words).
   **Sandbox:** a task Manager's shell cannot read `~/.gemini` (sessions,
   MCP configuration with its keys, hooks), `~/Library/Application
-  Support/antigravity` or `~/Library/Keychains` (the login item).
+  Support/antigravity` or `~/Library/Keychains` (the login item). The task
+  Manager sandbox also protects the workspace's auto-loaded `.agents` directory.
   **Permissions:** every permission request is answered by the
   run's access (a read-only gate of `read` and `search` stays in the channel as
   a second line, though no read-only launch reaches it): a full
@@ -6408,6 +6422,12 @@ through one JSON file. Every export is `format: looper-config/v4`. The registry 
 `models` (settings keyed by provider name, exact model name and protocol), and
 `profiles` (runtime name and a composite `model` reference). Built-ins exist
 everywhere and are not exported. Registry database ids are never portable references.
+When `consult`, `manager.background`, or `gate` has a pinned Agent Profile, the optional top-level
+`model_use_overrides` maps each pinned use id to the Profile's portable name.
+Operator imports resolve the name in the destination and validate the candidate.
+The destination can fill in omitted credentials before the first launch.
+An omitted field preserves the destination's current pins. Older readers reject
+the unknown top-level field.
 `settings` carries the system/role layers, role prompts, timeouts and enabled
 flags; `channels`, global `installs` and `catalog` carry their existing content.
 In v4, `managers` carries immutable full ids, definitions, idle timeout,
@@ -10142,10 +10162,14 @@ before.
   outside it (another path or the home directory) is neither prevented nor
   detected. The checkout and fork are removed even when preparing or running
   the consult fails. Claude Code ignores `fork_dir`: it keeps the fork in its
-  own session store, like every Claude Code session, and Looper leaves it
-  there, since Looper never changes anything in Claude Code's own directory.
-  Its answers
-  are posted as the seat (`via` `consult`, `cc_planner`); its final state,
+  own session store, like every Claude Code session.
+  An operator can pin a Profile for Consult through `model_uses.set`.
+  The runtime and provider must match the finished source session. Each launch
+  validates the actual Worker or Reviewer, the fork and read-only support, and
+  the selected binding's pricing. An invalid selection routes the questions to
+  the Planner. Clearing the pin restores the seat's current Profile.
+  Consult answers are posted as the seat (`via` `consult`, `cc_planner`).
+  Its final state,
   answers and unanswered questions' escalations and notices are stored in
   one transaction, with notifications after commit. A refused state change
   stores nothing, so finishing again cannot post the answers twice. If the
@@ -11374,6 +11398,8 @@ the running service has keeper mode on, the service manager preserves keepers
 one protocol the target supports, and the adoption contract is unchanged.
 Otherwise it plans `FULL`; a systemd unit whose effective `KillMode` is not
 `process` gets only the reinstall reason before it can keep runs across restarts.
+Any change to a Worker or Reviewer tool declaration (name, description or input
+schema) requires a full restart, and the dry run lists the affected runs.
 If keeper liveness cannot be checked, the
 upgrade refuses. With keeper mode off, previews and full-drain reports retain
 their existing behavior. The upgrade refuses unless it runs with the service's
@@ -11696,8 +11722,8 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
 | `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. `update_role` for `task_manager` refuses a profile that is not Claude Code at save time with `details.reason` `not_claude_code` and writes nothing. |
 | `/api/v1/model_uses/list` | POST | `model_uses.list`. The result also carries `operator`, true only when the caller holds the operator identity; the `uses` payload is identical for every caller, so a non-operator dashboard can lock its write controls on load instead of waiting for a 403, and an API client still reads the full list. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. While routing or the operator profile makes a platform-tools-only session possible, the Manager row also lists a conditional `PLATFORM_TOOLS` requirement and, for a runtime whose adapter lacks that launch mode, the typed `restricted_sessions_unsupported` problem; the row is unchanged when no restricted session can occur. |
-| `/api/v1/model_uses/set` | POST | `model_uses.set`. Sets the global (role-layer) Agent Profile of one use through `agent_settings.update_role`, the same write Settings → Roles makes. Refusals are typed in `details.reason`: `unknown_use`, `follows_other_use` (manager.background, manager.handoff, consult and gate have no setting of their own), `unknown_profile`, `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer, so a profile has to run all four. `outbound_check` needs the operator. A change that would make confirmed subscriptions stale (processor, and the leads check for extractions that check items) answers `needs_acknowledgement` with `affected_subscriptions` and writes nothing until `acknowledge_invalidation` is true. `task_manager` takes Claude Code profiles only. Runs already started keep the profile they started with. The restricted-session check is advisory, never a refusal: while such sessions are possible and the chosen runtime lacks the platform-tools mode, the response carries a typed `warnings` entry (`reason` `restricted_sessions_unsupported`, with a message and fixes). |
-| `/api/v1/model_uses/clear` | POST | `model_uses.clear`. Removes the use's role-layer choice, with the same refusals, operator requirement and acknowledgement as `model_uses.set`. A use with no built-in profile (`memory_retro`) then shows its `problem` and does not run. |
+| `/api/v1/model_uses/set` | POST | `model_uses.set` pins a per-use Profile (`consult`, `manager.background`, `gate`) or updates the use's role layer through `agent_settings.update_role`. `consult`, `manager.background`, `gate` and `outbound_check` require operator identity; `manager.background` and `gate` require enforced read-only (`READ_ONLY_ENFORCED`). Typed refusal reasons include `unknown_use`, `follows_other_use`, `requires_previous_session_author`, `unknown_profile` and `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer. A change that would invalidate confirmed subscriptions answers `needs_acknowledgement` with `affected_subscriptions` and writes only after `acknowledge_invalidation` is true. Runs already started keep their Profile. Manager selections can carry the advisory `restricted_sessions_unsupported` warning with a message and fixes. |
+| `/api/v1/model_uses/clear` | POST | `model_uses.clear` removes a per-use pin (`consult`, `manager.background`, `gate`) or the use's role-layer choice. The operator requirements, refusal reasons and acknowledgement match `model_uses.set`. A cleared pin follows its default target again. `memory_retro` requires an explicit Profile. |
 | `/api/v1/models/{get,add_many}` | POST | `models.{get,add_many}` |
 | `/api/v1/profiles/{create,update,delete,prompt_preview}` | POST | `profiles.{create,update,delete,prompt_preview}` |
 | `/api/v1/project_knowledge/{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` | POST | `project_knowledge.{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` |
@@ -12464,7 +12490,11 @@ implementation supplies it and is retested.
   attachment paths, including filenames with spaces and Unicode. Dashboard
   turns with attachments show the final answer without streaming text deltas,
   so a path split across chunks cannot escape redaction. With `channels.outbound.enabled` off (the default),
-  Lark and Telegram retain their original calls and write no new outbox rows. Settings → Chat reads and updates
+  Lark and Telegram send answers directly. A definite pre-send failure or rate limit retries within the outbox
+  limits. An exhausted retryable answer stays unsettled with a terminal checkpoint. The journal records
+  completed Telegram chunks so replay resumes from the next chunk. An unkeyed send whose outcome is unknown
+  is surfaced as uncertain. Failed answers close any open status line with a send failure and record a
+  terminal row for Needs you. Successful direct sends create no outbox rows. Settings → Chat reads and updates
   `outbound_enabled` through the separate operator-only `outbound_gateway.get/update` operations; the existing
   `chat_settings` response fields, accepted writes and Manager tools remain unchanged. Gateway updates are
   high-risk operations with confirmation for callers that require it; null restores each field's default.
@@ -12490,13 +12520,18 @@ implementation supplies it and is retested.
   retries; a database failure releases the app's shared slot and defers the unsent row without spending a retry
   or tripping the platform breaker. A successful send retries its state write independently without another
   platform call; claim tokens make a lost claim acknowledgement safe to retry. Restart recovery reuses the same
-  key within the window. Callers wait at most 30 seconds for a receipt,
-  while queued work continues, including after the switch is turned off. Startup also recovers unfinished
+  key within the window. Journaled answer bodies, including text sent after a rejected card, wait for a final receipt before closing
+  the status line. Only success settles the answer. A terminal failure checkpoint keeps replay from sending again. Other callers wait at most 30 seconds for a receipt. Queued work continues after the switch is
+  turned off. Failed and uncertain answer rows appear in Needs you, where the operator can acknowledge them.
+  Startup also recovers unfinished
   rows with the switch off in a background task with a 30-second probe/recovery deadline; unavailability adds no warning
   and cannot block legacy startup, receiving or catch-up. An empty disabled outbox performs no recovery writes. Waiters share in-process
   completion futures; the scanner sleeps until the earliest unblocked retry or new work. Notifications can
-  carry a caller-supplied event key to deduplicate retries. An insert failure logs a warning and falls back to the gateway. Status
-  edits and reactions use the gateway alone; Telegram's first status message uses the outbox.
+  carry a caller-supplied event key to deduplicate retries. A failed insert leaves a journaled answer
+  unsettled for replay. Other calls fall back to the gateway. Status edits and reactions use the gateway
+  alone; Telegram's first status message uses the outbox.
+  During graceful shutdown, Telegram outboxes share up to five seconds within the service's shutdown
+  budget to record successful responses for sends already in the transport, without resending them.
   Housekeeping retains sent rows for seven days and other rows
   for thirty. The CLI mapping for real HTTP 429 remains unverified on the real platform. Dashboard metrics
   follow separately; the standalone probe remains independent.
@@ -12505,7 +12540,7 @@ implementation supplies it and is retested.
   | --- | --- |
   | Non-polling `GatedRequest(HTTPXRequest)` | `sendMessage`, `editMessageText`, `setMessageReaction`, `sendDocument`, `sendPhoto`, `sendChatAction`, `setMyCommands` and `answerCallbackQuery` use the gateway, with limits shared by bot identity. Edits use `chat_id:message_id`. Reads and durable `PollingRequest` bypass it. |
   | Answers, notices, progress, command replies, posts, cards and notifications | Each chunk enters the outbox. Envelope ids derive stable per-chunk keys; caller keys win for posts and notifications. A rejected formatted chunk or card can replace only its own row's body with plain text. Earlier chunks are retained. The existing MarkdownV2 format stays in use; the same outbox rule covers HTML bodies. |
-  | Lost responses and restart | Telegram has no platform idempotency key: unknown attempts become `uncertain`, and every row left `sending` after a crash becomes `uncertain`, without resending. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; other 4xx responses are rejected. |
+  | Lost responses and restart | Telegram has no platform idempotency key. An unknown attempt, and a `sending` row that already has an attempt timestamp, becomes `uncertain` and is not resent. A `sending` row with no attempt timestamp has not reached the platform: recovery returns it to pending and the next start sends it once. A graceful stop or a cancellation after the timestamp but before the platform call also sends once. A delivery task cancelled before it starts is released by the scanner that is still running, and that row is sent once; a cancel after the platform has accepted the call is not released. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; other 4xx responses are rejected. |
 
   Telegram uses the same configurable per-bot limits; there are no hardcoded per-chat caps.
   The [official FAQ](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)

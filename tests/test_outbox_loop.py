@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -52,6 +53,7 @@ class Database:
 
     async def mark_sending(self, id, *, claim_token=None):
         self.rows[id]['state'] = 'sending'
+        self.rows[id]['claim_token'] = claim_token
         self.rows[id]['attempts'] += 1
         return True
 
@@ -68,6 +70,15 @@ class Database:
         row = self.rows[id]
         row.update(state='pending', next_attempt_at=at,
                    attempts=row['attempts'] - (row['state'] == 'sending'))
+
+    async def release_before_transport(self, id, at, *, claim_token, clear_timestamp=False):
+        row = self.rows[id]
+        if row.get('state') != 'sending' or row.get('claim_token') != claim_token:
+            return
+        if clear_timestamp:
+            row['first_possible_at'] = None
+        row.update(state='pending', next_attempt_at=at, claim_token=None,
+                   attempts=max(0, row['attempts'] - 1))
 
     async def retry_later(self, id, at, error_class, error):
         self.rows[id].update(state='pending', next_attempt_at=at, error_class=error_class, error=error)
@@ -273,6 +284,41 @@ def test_switch_off_does_not_pause_persisted_work():
     asyncio.run(run())
 
 
+def test_cancel_before_transport_releases_the_claim(monkeypatch):
+    async def run():
+        db = Database()
+        transport = AsyncMock()
+        attempted = asyncio.Event()
+
+        async def pause_attempt(id, now):
+            attempted.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(db, 'mark_attempted', pause_attempt)
+        row = await db.insert_or_get(dict(channel_id='test', chat='chat', kind='send', body={'text': 'queued'},
+                                          reply_to=None, idempotency_key='key', source='answer'))
+        row['claim_token'] = uuid4()
+        await db.mark_sending(row['id'], claim_token=row['claim_token'])
+        row['attempts'] = 1
+        box = outbound.Outbox('test', transport, outbound.Gateway('test'), db)
+        async with asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(box._deliver(row))
+            try:
+                async with asyncio.timeout(1):
+                    await attempted.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            finally:
+                await box.stop()
+
+        transport.send.assert_not_awaited()
+        stored = await db.get(row['id'])
+        assert (stored['state'], stored['claim_token'], stored['attempts']) == ('pending', None, 0)
+
+    asyncio.run(run())
+
+
 def test_running_breaker_returns_unattempted_claims_without_spending_retries():
     async def run():
         db = Database()
@@ -288,7 +334,8 @@ def test_running_breaker_returns_unattempted_claims_without_spending_retries():
                 return 'om_sent'
         row = await db.insert_or_get(dict(channel_id='test', chat='other', kind='send', body={'text': 'queued'},
                                           reply_to=None, idempotency_key='key', source='answer'))
-        await db.mark_sending(row['id'])
+        row['claim_token'] = uuid4()
+        await db.mark_sending(row['id'], claim_token=row['claim_token'])
         row['attempts'] = 1
         box = outbound.Outbox('test', Transport(), gateway, db)
         task = asyncio.create_task(box._deliver(row))

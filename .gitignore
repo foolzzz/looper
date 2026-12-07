@@ -39,6 +39,7 @@ logs/
 # Environment files with secrets
 .env
 .env.local
+/docker/secrets/
 
 # Frontend delivery artifacts are built and qualified from source.
 /looper/web/dashboard/

@@ -130,6 +130,7 @@ from ..supervisor import cancel_and_wait
 from ..kept_run import AdoptOutcome, AdoptResult, RunHold
 from .. import fallback_policy
 from ..agent_settings import AgentSettings, AgentType, Harness, Launch, fallback_settings, load_agent_settings
+from ..model_use_override import OverrideUnavailable, load_override_settings
 from ..claude_cli import (
     AUTONOMOUS_INPUT,
     AutonomousHandler,
@@ -1045,6 +1046,7 @@ class PlannerAgent:
         self._plan_shown: PlanShown | None = None
         self._plan_staged: PlanShown | None = None
         self._plan_compacted = False
+        self._gate_side_run_notes: list[str] = []
         # What the task's template said when the task was created (None for a task from none); it never changes.
         self._template: Mapping[str, Any] | None = None
         self._workflow: Mapping[str, Any] | None = None
@@ -1469,16 +1471,29 @@ class PlannerAgent:
 
             async def _finalize_advisor(conn: Any) -> None:
                 nonlocal finalized
+                finalized = None
                 finalized = await advisor_profile.finalize_unset_advisor_profile(
                     self._task_id, last_rejected=last_rejected, pool=conn,
                 )
 
             after_write = _finalize_advisor
         steps = self._add_steps(plan, reply.steps)
+        executing = replace(plan, status="executing")
+        # Retry briefly for a transient write failure, using the same step IDs on every attempt.
+        for delay in (0, 0.1, 0.2):
+            if delay:
+                await asyncio.sleep(delay)
+            if await self._save(executing, *steps, plan_row=True, after_write=after_write):
+                break
+        else:
+            plan.steps.clear()
+            if self._execution.advisor_on:
+                await self._refresh_advisor_state()
+            await self._planning_failed(plan, PlannerTurnError("could not save the plan"))
+            return
         plan.status = "executing"
-        saved = await self._save(plan, *steps, plan_row=True, after_write=after_write)
         if self._execution.advisor_on:
-            if saved and finalized is not None:
+            if finalized is not None:
                 await self._activity(
                     "phase",
                     f"Advisor profile not initialized by Planner: state={finalized['state']} "
@@ -2308,25 +2323,72 @@ class PlannerAgent:
         context = GateContext(step.label, gate.agenda, forced=forced, last_open=not others)
         view = self._checked(plan.view())
         newest = max(int(m["id"]) for m in messages)
+        side_run_profile: str | None = None
+        side_run_record_id: int | None = None
         try:
-            reply = await self._ask(TurnKind.GATE, self._gate_message(plan, step, messages, context,
-                                                                      fence=await untrusted.enabled()),
-                                    lambda text: parse_gate(text, context, view))
+            try:
+                override = await load_override_settings(
+                    "gate", AgentType.PLANNER, project_id=plan.project_id or None, task_id=self._task_id,
+                )
+                if override is not None:
+                    from . import gate_side_run
+
+                    snapshot = gate_side_run.capture_snapshot(self, plan, step, newest)
+                    reply, _raw_reply, side_run_profile, side_run_record_id = await gate_side_run.ask_gate(
+                        self, plan, step, messages, context, view, override_settings=override,
+                    )
+                    stale = await gate_side_run.verify_snapshot(self, plan, step, snapshot)
+                    if stale is not None:
+                        raise PlannerTurnError(f"stale gate side-run result ({stale})")
+                else:
+                    reply = await self._ask(TurnKind.GATE, self._gate_message(plan, step, messages, context,
+                                                                              fence=await untrusted.enabled()),
+                                            lambda text: parse_gate(text, context, view))
+            except OverrideUnavailable as exc:
+                raise PlannerTurnError(
+                    f"gate override unavailable ({exc.reason}): {exc}",
+                    failure=failures.Failure(failures.FailureCause.PROFILE),
+                ) from None
         except PlannerTurnError as exc:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
-            # The same messages again (an automatic retry) count on; a newer one starts the count again.
-            gate.failures = gate.failures + 1 if newest <= gate.failed_through else 1
-            gate.failed_through, gate.failed_at = newest, datetime.now(timezone.utc)
-            if gate.failures <= len(GATE_RETRY_WAIT_SEC):
-                again = (f"it tries again in {max(1, round(GATE_RETRY_WAIT_SEC[gate.failures - 1] / 60))} min, "
-                         "and your next message sends it again too.")
-            else:
-                again = "your message is kept, and your next message sends it again."
+            # Atomically compute the failure count and monotonic cursors/timestamps against the persisted
+            # gate row without overwriting agenda, delivery cursor, round count or step row, and build the
+            # error notice from the state the update actually committed. A gate already closed gets neither
+            # an update nor a thread notice.
+            failed_at = datetime.now(timezone.utc)
+
+            def build_error_message(updated_row: Mapping[str, Any]) -> dict[str, Any]:
+                count = int(updated_row.get("failures") or 1)
+                if count <= len(GATE_RETRY_WAIT_SEC):
+                    again = (f"it tries again in {max(1, round(GATE_RETRY_WAIT_SEC[count - 1] / 60))} min, "
+                             "and your next message sends it again too.")
+                else:
+                    again = "your message is kept, and your next message sends it again."
+                return self._looper_message(step, MessageKind.ERROR, f"The Planner could not take this ({exc}); {again}")
+
+            try:
+                updated = await db_user_gates.record_failure(
+                    step.step_id, self._task_id,
+                    failed_through=newest, failed_at=failed_at,
+                    build_message=build_error_message,
+                )
+            except Exception:
+                logger.exception("failed to record gate failure for task %s gate %s", self._task_id, step.label)
+                return
+            if updated is None:
+                try:
+                    rows = await db_user_gates.list_for_task(self._task_id)
+                except Exception:
+                    return
+                persisted = next((row for row in rows if row.get("step_id") == step.step_id), None)
+                if persisted is not None:
+                    step.gate = Gate.from_row(persisted)
+                return
+            step.gate = Gate.from_row(updated)
             await self._activity("error", f"Planner could not take the messages in gate {step.label} "
-                                          f"(failure {gate.failures}): {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
-            await self._save(plan, step, gate_messages=[self._looper_message(
-                step, MessageKind.ERROR, f"The Planner could not take this ({exc}); {again}")])
+                                          f"(failure {step.gate.failures}): {exc}"[:500],
+                                 category=db_activity.ActivityCategory.PROGRESS)
             return
         gate.agenda = reply.agenda
         gate.turns += 1
@@ -2340,9 +2402,21 @@ class PlannerAgent:
                                           f"{reply.chat.reply}"[:300], category=db_activity.ActivityCategory.MESSAGE)
             if reply.chat.action is not ChatAction.NONE:
                 await self._apply_chat(plan, reply.chat, None, at=f"gate {step.label}")
+            if side_run_profile is not None:
+                from . import gate_side_run
+
+                gate_side_run.record_gate_summary(
+                    self, step, reply, profile_name=side_run_profile, record_id=side_run_record_id,
+                )
             await self._report_progress(plan)
             return
         await self._close_gate(plan, step, reply, forced=forced, answer=answer)
+        if side_run_profile is not None:
+            from . import gate_side_run
+
+            gate_side_run.record_gate_summary(
+                self, step, reply, profile_name=side_run_profile, record_id=side_run_record_id,
+            )
 
     async def _close_gate(self, plan: TaskPlan, step: PlanStep, reply: GateReply, *, forced: bool,
                           answer: dict[str, Any]) -> None:
@@ -5619,6 +5693,7 @@ class PlannerAgent:
             self._vault = None
             logger.warning("planner %s cannot read the knowledge vault setting", self.agent_id, exc_info=True)
         launch = Launch(agent_settings, library, knowledge, role=AgentType.PLANNER,
+                        use_id="gate" if kind is TurnKind.GATE else "planner",
                         read_dirs=tuple(step.workspace.path for step in plan.steps
                                         if step.isolated and step.workspace is not None))  # never with agent teams
         launch = await llmrec.attach(launch, agent_id=self.agent_id, task_id=self._task_id,
@@ -5780,12 +5855,18 @@ class PlannerAgent:
                        Capability.COMPACTION_EVENTS not in process.launch.runtime.capabilities else None)
         self._fence = await untrusted.enabled()
         text, annotation = self._render_plan_message(plan, message, full_reason=full_reason)
+        gate_notes: list[str] = []
+        if self._gate_side_run_notes:
+            gate_notes, self._gate_side_run_notes = list(self._gate_side_run_notes), []
+            text = "\n\n".join([*gate_notes, text])
         try:
             self._turn_kind = kind
             return await self._exchange(f"{brief}\n\n{text}" if brief else text, process,
                                         settings.timeout_seconds, resuming=None if retried else resuming,
                                         fallbacks=changes, annotation=annotation)
         except _SessionNotResumed as exc:
+            if gate_notes:
+                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
             # Claude never started the saved session: it no longer exists, and resuming it again would fail
             # every turn. The Planner continues in a new session, which the resume brief starts.
             detail = str(exc).replace(f"session {resuming}", "the stored session") if self._scheduled else str(exc)
@@ -5801,6 +5882,10 @@ class PlannerAgent:
                 f"its saved session {resuming} could not be resumed", runtime=launch.runtime.type,
                 profile=launch.profile.id))
             return await self._run_turn(message, retried=True)
+        except BaseException:
+            if gate_notes:
+                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
+            raise
 
     def _render_plan_message(self, plan: TaskPlan, message: str, *,
                              full_reason: str | None) -> tuple[str, dict[str, str] | None]:
@@ -6328,6 +6413,7 @@ class PlannerAgent:
         """Forget the saved session, so the next process starts a new one, and journal why (with the handoff
         before it, in one transaction); the new session's first turn gets the resume brief."""
         self._plan_shown = None
+        self._gate_side_run_notes = []
         entries = [JournalEntry("", "", handoff, kind=JournalKind.HANDOFF)] if handoff else []
         entries.append(JournalEntry("", "", journal.clip(switch.describe(), journal.SUMMARY_MAX_CHARS),
                                     kind=JournalKind.SESSION_SWITCH))
@@ -7481,8 +7567,8 @@ class PlannerAgent:
         gets, in one transaction.
 
         ``expect``, when given, maps a wait's step id to the states its saved row may still be in. It applies
-        only to this write and does not change the loop's check columns. A failed write is logged and the task
-        goes on from memory; only a restart would miss it.
+        only to this write and does not change the loop's check columns. A failed write is logged and returns
+        false. Only the initial save of executable steps requires success.
         """
         if entries and await self._project_lessons_enabled():
             marked = []
@@ -7518,8 +7604,8 @@ class PlannerAgent:
                                 **({"waits": wait_rows} if wait_rows else {}),
                                 **({"after_write": after_write} if after_write is not None else {}))
         except Exception:
-            saved = False
             logger.exception("failed to save the plan of task %s", self._task_id)
+            saved = False
         skipped = [step.label for step in unique if step.status == "skipped" and step.kind == "work"]
         if skipped:
             await attempts.close_attempts(self._task_id, decision=attempts.Decision.SKIP, step_keys=skipped)

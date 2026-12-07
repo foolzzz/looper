@@ -1,0 +1,8 @@
+services:
+  looper:
+    image: looper:claude-code
+    volumes:
+      - claude_config:/var/lib/looper-cli/claude
+
+volumes:
+  claude_config:

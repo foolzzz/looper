@@ -759,6 +759,25 @@ describe("Settings → 模型使用", () => {
     expect(good.disabled).toBe(false);
   });
 
+  it("shows why a DSH runner profile cannot be selected for Explorer", async () => {
+    const explorer = writeableUse({
+      id: "explorer",
+      role: "explorer",
+      group: "task_execution",
+      compatible_profiles: [
+        { profile_id: "cli", name: "CLI profile", compatible: true, reasons: [] },
+        { profile_id: "runner", name: "DSH runner profile", compatible: false,
+          reasons: ["runtime_lacks_cli_command"] },
+      ],
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([explorer]));
+    const container = await renderComponent(<ModelUsesSection />);
+    const select = container.querySelector<HTMLSelectElement>('[data-profile-select="explorer"]')!;
+    const runner = [...select.options].find((option) => option.value === "runner")!;
+    expect(runner.disabled).toBe(true);
+    expect(runner.textContent).toContain("CLI 启动命令");
+  });
+
   it("shows the acknowledgement step for an invalidating write and re-sends with the flag", async () => {
     const processor = writeableUse({
       id: "processor.subscription",

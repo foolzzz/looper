@@ -303,6 +303,7 @@ class Guard:
         self._scopes: dict[tuple, Scope] = {}
         self._pending: dict[str, Reservation] = {}
         self._records: dict[int, Reservation] = {}
+        self._unfinished_writes: dict[int, dict] = {}
         self._queued: dict[tuple, deque] = defaultdict(deque)
         self._samples = defaultdict(list)
         self._limits: dict = {}
@@ -318,6 +319,7 @@ class Guard:
             await self._rebuild()
 
     async def _rebuild(self):
+        await self._retry_finishes()
         now = self.clock()
         rows = await store.history(now, pool=self.pool)
         limits = await store.limits(pool=self.pool)
@@ -399,6 +401,19 @@ class Guard:
             days = [day-timedelta(days=i) for i in range(1, 31)]
             self._recommendations = {c: percentile([daily[c].get(d, 0.) for d in days])*1.5 for c in Currency}
         self.problem = None
+
+    async def _retry_finishes(self):
+        from ..db import llm_records
+
+        # Only this controller's failed terminal writes enter the queue. Use the same
+        # fenced pool and running-only update as the original close.
+        for record_id, fields in tuple(self._unfinished_writes.items()):
+            try:
+                await llm_records.finish_record(record_id, **fields)
+            except Exception:
+                logger.debug('could not reconcile terminal record %s', record_id, exc_info=True)
+            else:
+                del self._unfinished_writes[record_id]
 
     def _warn_unknown(self, scopes, currency):
         for scope in scopes:
@@ -790,6 +805,12 @@ async def abandon(reservation):
             guard.abandon(reservation)
 
 
+def defer_finish(record_id, fields):
+    guard = current()
+    if guard.config.mode is settings.Mode.ENFORCE:
+        guard._unfinished_writes[record_id] = fields
+
+
 async def finish(record_id, *, cost_usd=None, cost_source=None, model=None, unknown_models=(),
                  usage=None, price=None, subscription=False):
     guard = current()
@@ -805,7 +826,8 @@ async def _schedule_launch(schedule):
 
     role = AgentType.PROCESSOR if schedule['kind'] == 'subscription' else AgentType.PLANNER
     settings = await load_agent_settings(role, schedule.get('project_id'), schedule_id=schedule['id'], wait=False)
-    return Launch(settings, role=role), role
+    use_id = "processor.subscription" if role is AgentType.PROCESSOR else "planner"
+    return Launch(settings, role=role, use_id=use_id), role
 
 
 # Schedules whose account could not be resolved, and when that was last logged with its traceback.
@@ -898,7 +920,7 @@ async def refresh_day():
         if guard.config.mode is settings.Mode.OFF:
             return
         async with guard._lock:
-            if guard.day != guard.day_start(guard.clock()):
+            if guard._unfinished_writes or guard.day != guard.day_start(guard.clock()):
                 await guard._rebuild()
         if guard.config.mode is settings.Mode.ENFORCE:
             await cost_alerts.rollover(guard.day)

@@ -34,3 +34,12 @@ updates:
         applies-to: security-updates
         patterns:
           - "*"
+
+  # Dockerfiles only. The docker ecosystem does not read Compose files;
+  # Compose images need the separate docker-compose ecosystem, which is
+  # not enabled here. Version updates stay on this one entry.
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1

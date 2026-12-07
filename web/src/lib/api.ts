@@ -308,6 +308,9 @@ export interface Project extends ProjectExecution {
   skill_proposals?: "on";
   /** Omitted while off. Ended tasks propose memories instead of writing vault notes. */
   memory_closeout?: "on";
+  /** Present only while the project is exempt from process confinement. */
+  sandbox_exemption?: "exempt";
+  sandbox_exemption_reason?: string;
 }
 
 export interface ChatSendResponse {
@@ -897,21 +900,35 @@ export interface ManagerSessionView {
   choices: ManagerProfileChoice[];
 }
 
-export async function fetchManagerSession(managerId = "manager", signal?: AbortSignal): Promise<ManagerSessionView> {
-  const result = await callV1<ManagerSessionView>("/api/v1/manager_session/get",
-    managerId === "manager" ? {} : { manager: managerId }, { signal });
+export async function fetchManagerSession(
+  managerId = "manager",
+  signal?: AbortSignal,
+  /** An operator session's thread id; absent reads the main session, as before. */
+  sessionId?: string,
+): Promise<ManagerSessionView> {
+  const body: Record<string, unknown> = {
+    ...(managerId === "manager" ? {} : { manager: managerId }),
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
+  const result = await callV1<ManagerSessionView>("/api/v1/manager_session/get", body, { signal });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
 
-/** Choose the Manager session's Agent Profile; null follows Settings. */
+/** Choose the Manager session's Agent Profile; null follows Settings. With `sessionId`, the choice is stored on that
+ * operator session instead of the main session. */
 export async function setManagerSessionProfile(
   profileId: string | null,
   managerId = "manager",
+  sessionId?: string,
 ): Promise<ManagerSessionView & { effect: ManagerSessionEffect; text: string }> {
+  const body: Record<string, unknown> = {
+    profile_id: profileId,
+    ...(managerId === "manager" ? {} : { manager: managerId }),
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
   const result = await callV1<ManagerSessionView & { effect: ManagerSessionEffect; text: string }>(
-    "/api/v1/manager_session/select_profile",
-    managerId === "manager" ? { profile_id: profileId } : { profile_id: profileId, manager: managerId });
+    "/api/v1/manager_session/select_profile", body);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
@@ -1363,6 +1380,23 @@ export async function updateAcceptanceChecks(projectId: string, mode: Acceptance
     { project_id: projectId, acceptance_checks: mode });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   notifyProjectsChanged();
+  return result;
+}
+
+export type SandboxExemptionValue = "exempt" | null;
+export interface SandboxExemptionSettings {
+  project_id: string;
+  exemption: SandboxExemptionValue;
+  reason: string | null;
+}
+
+/** Operator-only. A 202 is returned for the caller to confirm; a completed save refreshes project badges. */
+export async function updateSandboxExemption(
+  projectId: string, exemption: SandboxExemptionValue, reason: string | null,
+): Promise<SandboxExemptionSettings | V1PendingConfirmation> {
+  const result = await callV1<SandboxExemptionSettings>("/api/v1/project_sandbox/update",
+    { project_id: projectId, exemption, reason });
+  if (!("status" in result)) notifyProjectsChanged();
   return result;
 }
 
@@ -4287,7 +4321,7 @@ export interface ApiFormat {
 
 export type ApiProtocol = "anthropic-messages" | "openai-chat" | "openai-responses";
 export type VendorKind = "glm-bigmodel" | "glm-zai" | "deepseek" | "kimi-moonshot-cn" | "kimi-moonshot"
-  | "cpa" | "opencode" | "sub2api" | "claude-subscription" | "codex-login" | "coco-login" | "grok-login" | "cursor-login" | "custom";
+  | "cpa" | "opencode" | "sub2api" | "claude-subscription" | "codex-login" | "coco-login" | "grok-login" | "cursor-login" | "agy-login" | "custom";
 
 export interface ProviderEndpoint {
   provider_id?: string;

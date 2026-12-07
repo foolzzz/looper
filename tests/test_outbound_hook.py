@@ -192,7 +192,7 @@ def _manager_launch(**kwargs: Any) -> Launch:
 
     profile = resolved_profile("agent-claude-code-opus", "claude-code/opus", BUILTIN_RUNTIME, BUILTIN_PROVIDER,
                                "opus")
-    return Launch(AgentSettings(profile=profile), role=AgentType.MANAGER, **kwargs)
+    return Launch(AgentSettings(profile=profile), role=AgentType.MANAGER, **kwargs, use_id="manager")
 
 
 def test_without_the_hook_the_managers_command_is_what_it_was(tmp_path: Path) -> None:

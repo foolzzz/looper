@@ -88,7 +88,7 @@ def _launch() -> Launch:
                             protocols=frozenset({ApiProtocol.OPENAI_RESPONSES}),
                             base_url='https://pi.example.invalid/v1', api_key='test-key')
     profile = resolved_profile('test-pi', 'pi/test', RuntimeSpec('rt-pi', 'pi', 'pi'), provider, 'selected', 'high')
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 def _command(root: Path, executable: str, prompt: str = 'prompt A') -> list[str]:
