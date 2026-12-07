@@ -522,17 +522,19 @@ def test_old_envelope_without_thread_flag_falls_back_to_cache(
     assert not [rec for rec in caplog.records if "reply_in_thread from reply_route" in rec.getMessage()]
 
 
+@pytest.mark.parametrize("rejected", [True, False], ids=["rejected", "unknown"])
 def test_card_failure_text_fallback_keeps_route_thread_and_parent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rejected: bool,
 ) -> None:
-    """When sending a card fails after restart, its plain-text fallback still uses the route's parent and thread."""
+    """A refused card's fallback follows the recovered route. An unknown delivery stops there."""
+    from looper.agents.channels.base import PostOutcome
     from looper.agents.channels.lark_cli import LarkCliError
 
     async def main() -> None:
         transport = _RecordingTransport()
 
         async def fail_card(*args: Any, **kwargs: Any) -> tuple[str | None, str | None]:
-            raise LarkCliError("card rejected")
+            raise LarkCliError("card send failed", code=999 if rejected else None)
 
         monkeypatch.setattr(transport, "reply_card", fail_card)
         adapter = _adapter(tmp_path, transport)
@@ -546,13 +548,18 @@ def test_card_failure_text_fallback_keeps_route_thread_and_parent(
                       "cards": _card_meta()},
         )
         try:
-            assert (await adapter.deliver(env)).success
+            receipt = await adapter.deliver(env)
         finally:
             await adapter.stop()
 
-        assert transport.calls == [
-            ("reply", {"message_id": "om_thread_q", "markdown": "Confirm this action?", "reply_in_thread": True}),
-        ]
+        if rejected:
+            assert receipt.success
+            assert transport.calls == [
+                ("reply", {"message_id": "om_thread_q", "markdown": "Confirm this action?", "reply_in_thread": True}),
+            ]
+        else:
+            assert receipt.result is PostOutcome.UNKNOWN
+            assert transport.calls == []
 
     asyncio.run(main())
 

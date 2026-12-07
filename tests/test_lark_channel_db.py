@@ -123,3 +123,85 @@ def test_only_the_newest_refused_senders_are_kept(monkeypatch: pytest.MonkeyPatc
         assert len(kept) == REJECTED_KEPT and kept[0]["sender_id"] == f"ou_sender{REJECTED_KEPT + 4:06d}"
 
     run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["rejected", "accepted"])
+def test_on_demand_outbox_scanner_tracks_only_the_notice_receipt(tmp_path, monkeypatch, accepted):
+    import asyncio
+    from contextlib import suppress
+    from unittest.mock import AsyncMock
+
+    from looper.agents import chat_settings
+    from looper.agents.bus import MessageBus
+    from looper.agents.channels import lark_cli
+    from looper.agents.channels.base import PostOutcome
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
+    from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind
+
+    async def check(pool):
+        enabled = False
+        reject_notice = not accepted
+        attempts = []
+        activity_pending = asyncio.Event()
+
+        async def record_thread(chat, thread):
+            activity_pending.set()
+            await asyncio.Future()
+
+        async def run_json(argv, **kwargs):
+            text = argv[argv.index("--markdown") + 1]
+            attempts.append(text)
+            if text == "notice" and reject_notice:
+                raise lark_cli.LarkCliError("notice refused", code=999)
+            return {"data": {"message_id": "om_sent", "chat_id": "oc_test", "thread_id": "omt_test"}}
+
+        monkeypatch.setattr(chat_settings, "outbound_enabled", lambda: enabled)
+        monkeypatch.setattr(lark_cli, "run_json", run_json)
+        channel_id = "channel-lark"
+        adapter = LarkChannelAdapter(allowlist=SenderAllowlist(channel_id, frozenset()), runtime_root=tmp_path)
+        bus = MessageBus(tmp_path)
+        adapter._bus = bus
+        notice = Notice(NotifyChannel.LARK, NotifyTarget(TargetKind.USER, "ou_test"), "notice", channel_id)
+        envelope = MessageEnvelope.create(source=MANAGER_ADDRESS, target=channel_address("lark", channel_id),
+                                          message_type=MessageType.CHAT_NOTICE, payload=notice.payload())
+        await bus.start()
+        await bus.publish(envelope)
+        outbox = adapter._channel_outbox
+        try:
+            await outbox.start_if_needed()
+            await outbox._recovery_task
+            assert outbox._task is None
+            enabled = True
+            if accepted:
+                adapter._transport.inner.on_thread_activity = record_thread
+                delivery = asyncio.create_task(adapter.deliver(envelope))
+                try:
+                    async with asyncio.timeout(5):
+                        await activity_pending.wait()
+                finally:
+                    delivery.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await delivery
+            else:
+                assert (await adapter.deliver(envelope)).result is PostOutcome.REJECTED
+                assert (await adapter.post(notice.target, "unrelated")).success
+            assert outbox._task is not None
+        finally:
+            await outbox.stop()
+            bus.mark_send_returned()
+            await bus.shutdown()
+        restarted = MessageBus(tmp_path)
+        adapter._bus = restarted
+        enabled = False
+        reject_notice = False
+        adapter._transport.inner.on_thread_activity = AsyncMock()
+        try:
+            pending, = restarted.journal.undelivered()
+            assert (await adapter.deliver(pending)).success
+            assert attempts == (["notice"] if accepted else ["notice", "unrelated", "notice"])
+        finally:
+            await restarted.shutdown()
+
+    run_db(check, monkeypatch, timeout=10)
