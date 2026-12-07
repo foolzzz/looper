@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
+import subprocess
+import sys
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -12,6 +17,7 @@ import pytest
 from looper.agents import serve
 from looper.agents.degraded import DatabaseDegraded
 
+ROOT = Path(__file__).resolve().parents[1]
 SINCE = datetime(2030, 1, 1, tzinfo=timezone.utc)
 
 
@@ -109,8 +115,8 @@ def test_shutdown_handlers_are_installed_before_the_degraded_listener_accepts(mo
 
 
 def test_recovery_reruns_the_database_check_and_then_keeps_the_normal_startup_order(monkeypatch, tmp_path, caplog):
-    """Once the retry loop connects, the same start-up check runs again; a still-failing check is the fatal
-    pre-lease error it always was, and the degraded listener is left for the process-exit cleanup."""
+    """Once the retry loop connects, the same start-up check runs again while keeping the degraded listener;
+    a still-failing check is the fatal pre-lease error it always was and failed-start cleanup stops the listener."""
     from looper import db
     from looper.ops_config import KeeperMode, OpsConfig
 
@@ -118,12 +124,21 @@ def test_recovery_reruns_the_database_check_and_then_keeps_the_normal_startup_or
         fail = serve.self_check.Check(
             "database", "PostgreSQL", serve.self_check.FAIL, "unavailable", "fix",
             error=ConnectionRefusedError("synthetic outage"))
-        checks = AsyncMock(side_effect=[fail, fail])  # the initial check fails, and so does the recovery re-check
-        monkeypatch.setattr(serve.self_check, "check_database", checks)
+        events = []
+        events_at_recheck = []
+        check_calls = 0
+
+        async def check_database(dsn):
+            nonlocal check_calls
+            check_calls += 1
+            if check_calls == 2:
+                events_at_recheck.extend(events)
+            return fail
+
+        monkeypatch.setattr(serve.self_check, "check_database", check_database)
         acquire = AsyncMock()
         monkeypatch.setattr(serve.ControlPlaneLease, "acquire", acquire)
         monkeypatch.setattr(db, "init_pool", AsyncMock())
-        events = []
 
         class FakeServer:
             listening = True
@@ -145,7 +160,7 @@ def test_recovery_reruns_the_database_check_and_then_keeps_the_normal_startup_or
         monkeypatch.setattr(serve, "_start_degraded_listener", start_listener)
         monkeypatch.setattr(serve, "_wait_for_database", wait_for_database)
         # The degraded handlers must be removed when the episode ends, or a later signal is swallowed by an
-        # event nobody awaits any more (the normal shutdown handlers only install once the agents have started).
+        # event nobody awaits any more.
         loop = asyncio.get_running_loop()
         added, removed = [], []
         add_handler, remove_handler = loop.add_signal_handler, loop.remove_signal_handler
@@ -158,9 +173,10 @@ def test_recovery_reruns_the_database_check_and_then_keeps_the_normal_startup_or
         with pytest.raises(serve.StartupCheckFailed, match="unavailable"):
             await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path)
 
-        assert checks.await_count == 2  # the initial check and the post-recovery re-check, in that order
+        assert check_calls == 2  # the initial check and the post-recovery re-check, in that order
         acquire.assert_not_awaited()  # the re-check fails before the lease, exactly like a cold failed start
-        assert events == ["started"]  # recovery keeps the listener; only process exit reclaims it
+        assert events_at_recheck == ["started"]  # recovery keeps the listener across the re-check
+        assert events == ["started", "stopped"]  # failed-start cleanup stops it when the re-check fails
         assert added == [signal.SIGINT, signal.SIGTERM]
         assert removed == [signal.SIGINT, signal.SIGTERM]
         assert "degraded: database unreachable since" in caplog.text
@@ -168,3 +184,87 @@ def test_recovery_reruns_the_database_check_and_then_keeps_the_normal_startup_or
 
     caplog.set_level("WARNING")
     asyncio.run(run())
+
+
+def _probe_signal_child(probe: str, root: Path) -> int:
+    import logging
+    from looper.agents.log_redaction import log_to_stderr
+    from looper.ops_config import KeeperMode, OpsConfig
+
+    log_to_stderr(logging.INFO, "%(levelname)s %(name)s %(message)s")
+    ready = root / "probe.ready"
+    events_file = root / "listener.events"
+    fail = serve.self_check.Check(
+        "database", "PostgreSQL", serve.self_check.FAIL, "unavailable", "fix",
+        error=ConnectionRefusedError("synthetic outage"))
+    calls = 0
+
+    async def check_database(dsn: str):
+        nonlocal calls
+        calls += 1
+        if probe == "first" or (probe == "recovery" and calls == 2):
+            ready.write_text(f"{probe}:{calls}\n", encoding="utf-8")
+            await asyncio.Event().wait()
+        return fail
+
+    class FakeServer:
+        listening = True
+
+        async def stop(self) -> None:
+            with events_file.open("a", encoding="utf-8") as handle:
+                handle.write("stopped\n")
+
+    async def start_listener(**kwargs):
+        with events_file.open("a", encoding="utf-8") as handle:
+            handle.write("started\n")
+        return FakeServer()
+
+    async def wait_for_database(dsn, state, stop_event):
+        return True
+
+    serve.self_check.check_database = check_database
+    serve._start_degraded_listener = start_listener
+    serve._wait_for_database = wait_for_database
+    ops = OpsConfig(runtime_root=root, path=root / "ops.toml", keeper_mode=KeeperMode.OFF)
+    asyncio.run(serve._run_agent_system_owned(ops=ops, runtime_root=root, work_dir=root))
+    return 0
+
+
+@pytest.mark.parametrize("probe", ["first", "recovery"])
+def test_stop_signal_during_startup_database_probes_exits_gracefully(tmp_path: Path, probe: str) -> None:
+    """A SIGTERM during either start-up database probe takes the graceful stop path instead of killing the process."""
+    ready = tmp_path / "probe.ready"
+    events_file = tmp_path / "listener.events"
+    serve_log = tmp_path / "serve.log"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(ROOT),
+        "PYTHONUNBUFFERED": "1",
+    }
+    with serve_log.open("w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c",
+             "from pathlib import Path; import sys; "
+             "from tests.test_degraded_recovery import _probe_signal_child; "
+             "raise SystemExit(_probe_signal_child(sys.argv[1], Path(sys.argv[2])))",
+             probe, str(tmp_path)],
+            cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        )
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready.exists():
+            assert proc.poll() is None, serve_log.read_text(encoding="utf-8")
+            time.sleep(0.02)
+        assert ready.exists(), serve_log.read_text(encoding="utf-8")
+        proc.send_signal(signal.SIGTERM)
+        code = proc.wait(timeout=10.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+    output = serve_log.read_text(encoding="utf-8")
+    assert code == 0, f"expected graceful exit 0 during {probe} probe, got {code}\n{output}"
+    assert "agent system stopped" in output, output
+    if probe == "recovery":
+        assert events_file.read_text(encoding="utf-8").splitlines() == ["started", "stopped"]

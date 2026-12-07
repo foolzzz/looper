@@ -119,7 +119,7 @@ def test_sigterm_before_the_gate_replays_each_message_once(database, tmp_path):
     root = tmp_path / "runtime"
     journal = seed(root)
     seeded_ids = {envelope.message_id for envelope in journal.undelivered()}
-    held = run_to_boundary(root, database, "before_gate", terminate_startup=True)
+    held = run_to_boundary(root, database, "before_gate")
     assert held == {"open": False, "writes": {"lark": [], "telegram": []}}
     assert seeded_ids <= {envelope.message_id for envelope in journal.undelivered()}
     assert sent(root, "lark") == [] and sent(root, "telegram") == []
@@ -296,7 +296,7 @@ def test_telegram_outbox_recovery_does_not_claim_while_gate_is_closed(database, 
             return await channel_outbox.get(row_id, pool=pool)
 
     row_id = asyncio.run(prepare())
-    held = run_to_boundary(root, database, "outbox_stop", terminate_startup=True)
+    held = run_to_boundary(root, database, "outbox_stop")
     assert held == {"open": False, "writes": {"lark": [], "telegram": []}}
     row = asyncio.run(read(row_id))
     assert (row["state"], row["attempts"], row["first_possible_at"]) == ("pending", 0, None)

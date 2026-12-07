@@ -1064,56 +1064,7 @@ async def _run_agent_system_watched(
     # One gate for this start. The degraded path creates it and leaves it closed; the healthy path opens it
     # with the early stop handlers. A later construction would close it again.
     outbound_gate: OutboundStartupGate | None = None
-    with startup.measure("database_check"):
-        database_check = await self_check.check_database(dsn)
-    if database_check.status != self_check.OK:
-        # Only a typed unreachable database may enter the degraded retry state. A configuration error (wrong
-        # credentials, missing database, malformed DSN) cannot recover by retrying, so it keeps the old fatal
-        # exit with the identical redacted message; a FAIL check carrying no exception fails closed the same way.
-        if not self_check.is_unreachable_database_error(database_check.error):
-            raise StartupCheckFailed(self_check.format_checks([database_check]))
-        # The database is not reachable: stay up in a typed degraded state instead of exiting and letting a
-        # service manager restart us into the same failure. The listener answers liveness; nothing database-backed
-        # starts (no lease, no pool) until the database answers again, then the normal start-up runs unchanged.
-        degraded_state = DatabaseDegraded.begin(
-            cause=self_check.redacted_database_cause(database_check.error))
-        degraded_stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        # Install the shutdown handlers before the listener accepts: a signal that lands the moment the port
-        # is open must start a graceful shutdown, not hit the default disposition and kill the process.
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop_signal_handler(degraded_stop))
-        # Leave the gate closed. Nothing here sends; a waiter that outlasts the deadline opens it by fallback.
-        outbound_gate = OutboundStartupGate()
-        http_server = await _start_degraded_listener(
-            ops=ops, host=host, port=port, runtime_root=runtime_root,
-            operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
-        try:
-            database_came_back = await _wait_for_database(dsn, degraded_state, degraded_stop)
-            if not database_came_back:
-                await http_server.stop()
-                return
-            degraded_state.recovered()
-        except BaseException:
-            await http_server.stop()
-            raise
-        finally:
-            # These handlers shadow the process defaults and point at an event nobody awaits once the episode
-            # ends; remove them so a signal during the remaining start-up behaves like a healthy start's (the
-            # default disposition until normal start-up takes ownership of SIGINT and SIGTERM).
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.remove_signal_handler(sig)
-        # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
-        with startup.measure("database_check"):
-            database_check = await self_check.check_database(dsn)
-        if database_check.status != self_check.OK:
-            raise StartupCheckFailed(self_check.format_checks([database_check]))
     fence = Fence(exit_now=exit_now, runtime_root=runtime_root)
-    # Kept until the interrupted tasks are scheduled: a start that fails first leaves it for the next one.
-    overload_exit = overload_recovery.read(runtime_root, consume=False)
-    if overload_exit is not None:
-        logger.warning("the previous server exited after losing its control plane lock (%s; load per CPU %.2f then)",
-                       overload_exit.kind, overload_exit.load_per_cpu)
     lease = None
     advisory_checks: asyncio.Task[None] | None = None
     delayed_carry_on: list[asyncio.Task[None]] = []
@@ -1273,15 +1224,74 @@ async def _run_agent_system_watched(
                     await lease.release()
 
     try:
-        if outbound_gate is None:
-            outbound_gate = OutboundStartupGate()
-
         def receive_stop(signum: int, _frame: Any) -> None:
             loop.call_soon_threadsafe(stop_callback(signum, during_startup=starting))
 
+        def install_startup_signals() -> None:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, receive_stop)
+
         for sig in (signal.SIGINT, signal.SIGTERM):
             startup_signal_previous.append((sig, signal.getsignal(sig)))
-            signal.signal(sig, receive_stop)
+        install_startup_signals()
+
+        with startup.measure("database_check"):
+            database_check = await self_check.check_database(dsn)
+        check_starting()
+        if database_check.status != self_check.OK:
+            # Only a typed unreachable database may enter the degraded retry state. A configuration error (wrong
+            # credentials, missing database, malformed DSN) cannot recover by retrying, so it keeps the old fatal
+            # exit with the identical redacted message; a FAIL check carrying no exception fails closed the same way.
+            if not self_check.is_unreachable_database_error(database_check.error):
+                raise StartupCheckFailed(self_check.format_checks([database_check]))
+            # The database is not reachable: stay up in a typed degraded state instead of exiting and letting a
+            # service manager restart us into the same failure. The listener answers liveness; nothing database-backed
+            # starts (no lease, no pool) until the database answers again, then the normal start-up runs unchanged.
+            degraded_state = DatabaseDegraded.begin(
+                cause=self_check.redacted_database_cause(database_check.error))
+            degraded_stop = asyncio.Event()
+            # Install the shutdown handlers before the listener accepts: a signal that lands the moment the port
+            # is open must start a graceful shutdown, not hit the default disposition and kill the process.
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, stop_signal_handler(degraded_stop))
+            try:
+                # Leave the gate closed. Nothing here sends; a waiter that outlasts the deadline opens it by fallback.
+                outbound_gate = OutboundStartupGate()
+                http_server = await _start_degraded_listener(
+                    ops=ops, host=host, port=port, runtime_root=runtime_root,
+                    operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
+                database_came_back = await _wait_for_database(dsn, degraded_state, degraded_stop)
+                if not database_came_back:
+                    await http_server.stop()
+                    http_server = None
+                    return
+                degraded_state.recovered()
+            except BaseException:
+                if http_server is not None:
+                    await http_server.stop()
+                    http_server = None
+                raise
+            finally:
+                # Remove the degraded handlers (which point at an event nobody awaits once the episode ends) and
+                # restore the start-up stop handlers immediately, since remove_signal_handler resets to defaults.
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    loop.remove_signal_handler(sig)
+                install_startup_signals()
+            # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
+            with startup.measure("database_check"):
+                database_check = await self_check.check_database(dsn)
+            check_starting()
+            if database_check.status != self_check.OK:
+                raise StartupCheckFailed(self_check.format_checks([database_check]))
+
+        # Kept until the interrupted tasks are scheduled: a start that fails first leaves it for the next one.
+        overload_exit = overload_recovery.read(runtime_root, consume=False)
+        if overload_exit is not None:
+            logger.warning("the previous server exited after losing its control plane lock (%s; load per CPU %.2f then)",
+                           overload_exit.kind, overload_exit.load_per_cpu)
+
+        if outbound_gate is None:
+            outbound_gate = OutboundStartupGate()
         # Open in this turn, before any await. Replay, adapters, HTTP, and cost notices all send after this.
         # A fallback that already opened the degraded gate makes this a no-op, so the log keeps that one reason.
         outbound_gate.release()
