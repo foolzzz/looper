@@ -45,8 +45,8 @@ async def initialize(*, pool=None):
     """Note holds that still need a task wakeup.
 
     Unsent questions are not delivered here. ``serve`` calls this before any channel
-    adapter exists. The scheduler resumes unsent questions after the outbound gate opens,
-    and a later unanswered pass retries a send that still failed.
+    adapter exists, then sends those questions after every adapter is registered and the
+    outbound gate is open. A later unanswered pass retries a send that still failed.
     """
     from . import cost_guard
 
