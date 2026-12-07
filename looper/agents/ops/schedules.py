@@ -32,7 +32,7 @@ from typing import Any
 
 from ...db import chat_bindings as db_chat_bindings, connection as db_connection, profile_registry as db_profiles, projects as db_projects, schedules as db_schedules
 from ...db import tasks as db_tasks
-from .. import cron, schedules
+from .. import cron, processor_provider_notice, schedules
 from ..managers_api import ManagerTools
 from ..message import is_lark, parse_channel_id
 from ..project_execution import format_usd
@@ -377,7 +377,8 @@ async def _update(call: Call, row: Mapping[str, Any], expected: Mapping[str, str
     await _check_notify_target(call, data)
     _refuse_other_owner_template(call, row, data)
     before = (await answered(schedules.get_schedule(row["id"])))["schedule"]
-    view = (await answered(schedules.update_schedule(row["id"], data, **expected)))["schedule"]
+    saved = await answered(schedules.update_schedule(row["id"], data, **expected))
+    view, provider_notices = saved["schedule"], processor_provider_notice.carried(saved)
     changed = await _changes(before, view)
     state = f"它现在{'已启用' if view['enabled'] else '是停用的'}。"
     if call.turn.group:  # the values (directories, commands, caps) are the operator's
@@ -391,8 +392,10 @@ async def _update(call: Call, row: Mapping[str, Any], expected: Mapping[str, str
                                            *(["不经过 agent，不花模型额度。"] if view["kind"] == "command" else []),
                                            state]))
         told = "Looper adds what changed, before and after, after your reply; do not repeat it."
+    if provider_notices and not call.turn.group:
+        call.turn.blocks.extend(processor_provider_notice.fact_lines(provider_notices))
     return {"schedule": _listed(await _in_scope(call, view)), "changed": [_ARGUMENT.get(key, key) for key in changed],
-            "shown_to_user": told}
+            "shown_to_user": told, **provider_notices}
 
 
 def _notify_manager_id(call: Call) -> str | None:

@@ -113,7 +113,7 @@ class Probe:
     def command(self, cwd, *, read_only=False, resume=None, user_only=False, extra_args=(),
                 permission_mode=None):
         runtime = ClaudeCodeRuntime()
-        launch = Launch(AgentSettings(profile=builtin_resolved_profile()))
+        launch = Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager")
         prompt = self.root / "prompt.md"
         prompt.write_text("")
         # Reuse resident framing, replacing only its isolation and permissions for these two launch shapes.

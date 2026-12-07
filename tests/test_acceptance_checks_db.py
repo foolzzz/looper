@@ -4,6 +4,7 @@ import json
 import pytest
 
 from looper.agents import config_transfer
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.project_execution import AcceptanceChecksMode as Mode
 from looper.agents.tiers.planner import PlannerAgent, TaskPlan
 from looper.agents.tiers.planner_protocol import parse_plan
@@ -177,7 +178,9 @@ def test_switch_export_import_and_agent_project_patch_boundary(tmp_path, monkeyp
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call("project_admin.update", {
                 "project_id": project["id"], "fields": {"acceptance_checks": "local"}}, client=True)
-            assert status == 400, answer
+            assert status == 403 and answer["error"]["code"] == "forbidden", answer
+            assert answer["error"]["message"] == CLIENT_REFUSAL
+            assert (await projects.get_project(project["id"], pool=pool))["acceptance_checks"] is None
             for mode in (None, "local", "network", None):
                 await projects.set_acceptance_checks(project["id"], mode, pool=pool)
                 async with pool.acquire() as conn:

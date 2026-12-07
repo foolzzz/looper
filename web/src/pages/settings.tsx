@@ -21,6 +21,7 @@ import { SchedulerSection } from "@/components/scheduler-settings";
 import { MemorySettingsSection } from "@/components/memory-settings";
 import { VaultSettingsSection } from "@/components/vault-settings";
 import { SecuritySettingsSection } from "@/components/security-settings";
+import { ProcessConfinementSettings } from "@/components/process-confinement-settings";
 import { OutboundReviewAudit } from "@/components/outbound-review-audit";
 import {
   AGENT_PROFILE,
@@ -39,7 +40,7 @@ const DESCRIPTIONS: Record<Exclude<SettingsPageId, "roles">, React.ReactNode> = 
     "The agent runtimes this version can run, as found on the server's PATH. A runtime's capabilities decide the " +
     "roles it can run. Runtimes are built in; a different binary comes from the server's PATH.",
   [AGENT_PROFILE.slug]: AGENT_PROFILE.help,
-  models: "一处查看系统中每一处调用模型的位置、当前生效的 Agent Profile、来源层、兼容约束与其他层覆盖（只读）。",
+  models: "一处查看系统中每一处调用模型的位置、当前生效的 Agent Profile、来源层、兼容约束与其他层覆盖；非派生使用点可直接切换或重置其全局 Profile。",
   workflows: "Reusable task roles, review conditions and execution settings, snapshotted when a task is created.",
   managers:
     "Managers you talk to, each with its own duty, session and spend. Task templates set what a Manager's tasks run with.",
@@ -91,7 +92,10 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "catalog" && <CatalogCard />}
       {page === "channels" && <ChannelsSection />}
       {page === "chat" && <><ChatSettingsSection /><MorningBriefSettingsSection /></>}
-      {page === "security" && (inner === "audit" ? <OutboundReviewAudit /> : <SecuritySettingsSection />)}
+      {page === "security" && (inner === "audit" ? <OutboundReviewAudit /> : <>
+        <SecuritySettingsSection />
+        <ProcessConfinementSettings />
+      </>)}
       {page === "cost" && <CostGuardSettingsSection />}
       {page === "scheduler" && <SchedulerSection />}
       {page === "vault" && <><VaultSettingsSection /><MemorySettingsSection /></>}

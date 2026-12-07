@@ -37,7 +37,8 @@ def _shown(profile: dict) -> tuple:
 
 def test_with_no_setting_rows_each_use_is_todays_builtin_profile(monkeypatch) -> None:
     async def check(pool) -> None:
-        body = await list_uses()
+        # The domain operation adds the caller's operator flag on top of the read-only list body.
+        body = {**await list_uses(), "operator": True}
         assert validate_arguments(OPERATIONS[0].result, body) == body
         assert [row["id"] for row in body["uses"]] == [use.id for use in REGISTRY]
         by_id = {row["id"]: row for row in body["uses"]}
@@ -206,7 +207,7 @@ def test_a_missing_key_and_an_unpriced_explorer_are_problems_without_reading_the
         settings = await load_agent_settings(AgentType.EXPLORER, manager_session=False, manager_id="manager",
                                              wait=False, static=True)
         assert by_id["explorer"]["problem"] == unrecorded_run_problem(
-            Launch(settings, role=AgentType.EXPLORER), subject="a spawned run",
+            Launch(settings, role=AgentType.EXPLORER, use_id="explorer"), subject="a spawned run",
             cap_clause="no spend cap can hold")
         assert "no full price" in by_id["explorer"]["problem"]
         explorer_row = next(item for item in by_id["explorer"]["compatible_profiles"]

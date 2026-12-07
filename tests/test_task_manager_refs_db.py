@@ -167,7 +167,7 @@ def test_needs_you_lists_an_unresolved_report_and_resolving_removes_it(monkeypat
         summary = await attention.collect()
         section, = [s for s in summary["sections"] if s["kind"] == "task_manager_refs"]
         assert section["state"] == "ok" and section["count"] == 1
-        assert attention.KINDS[-1] == "task_manager_refs"
+        assert "task_manager_refs" in attention.KINDS and attention.KINDS[-1] == "host_holds"
         async with v1_api(tmp_path, db) as call:
             report_id = int(item["key"].split(":")[1])
             status, _ = await call("tasks.task_manager_ref_report_resolve", {"report_id": report_id}, client=True)

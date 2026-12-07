@@ -7,7 +7,7 @@ import time
 import pytest
 
 import dsh_installed_stand_in as peer
-from dsh_runner_support import guard_env, raw_runner, require_dsh
+from dsh_runner_support import bare, guard_env, raw_runner, require_dsh
 from looper.agents.runtimes.runner import dsh_command
 from test_dsh_runner import harness
 from test_dsh_runner_turns import Client, assert_accounted, params_for, run
@@ -245,7 +245,7 @@ def test_cancel_deadline_includes_pending_authorization(tmp_path, control, decis
                 assert not result["usage_complete"]
                 # Load the same durable id before replying to authorization:
                 # removing only the runner registry leaves DSH's writer locked.
-                assert await client.call("session/load", {**params, "session_id": sid}) == {
+                assert bare(await client.call("session/load", {**params, "session_id": sid})) == {
                     "session_id": sid, "resumed": True}
                 health = await client.call("runner/health")
                 assert health["sessions"] == 1

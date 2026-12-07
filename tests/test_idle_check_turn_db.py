@@ -104,9 +104,9 @@ def test_main_user_preempts_the_check_and_gets_one_note_after_its_wake_is_settle
             wake = idle_checks.due_envelope(check_id)
             settled = []
             original = chat.bus.settle_handled
-            def settle(envelope):
+            async def settle(envelope):
                 settled.append(envelope.message_id)
-                original(envelope)
+                await original(envelope)
             monkeypatch.setattr(chat.bus, "settle_handled", settle)
             await chat.bus.start()
             await chat.manager.start(chat.bus)

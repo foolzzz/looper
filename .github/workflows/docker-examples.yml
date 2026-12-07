@@ -1,0 +1,137 @@
+name: Docker examples
+
+on:
+  pull_request:
+    paths:
+      - "docker/examples/**"
+      - ".github/workflows/docker-examples.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  EXAMPLE: docker/examples/claude-code
+  COMPOSE_PROJECT_NAME: claude-example
+  COMPOSE_FILE: compose.yaml:docker/examples/claude-code/compose.override.yaml
+  LOOPER_PORT: "18767"
+
+jobs:
+  # Literal runner labels let the pool checker verify that both jobs are hosted.
+  claude-code-amd64:
+    name: Claude Code (linux/amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PLATFORM: linux/amd64
+    steps: &claude-code-steps
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Validate the Compose override and version pin
+        id: inputs
+        run: |
+          set -euo pipefail
+          version="$(/usr/bin/python3 "$EXAMPLE/check_inputs.py")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build the base and derived images
+        run: |
+          set -euo pipefail
+          docker buildx build --platform "$PLATFORM" --target runtime --provenance=false \
+            --build-arg "DEPS_EXCLUDE_NEWER=$(git log -1 --format=%cI)" \
+            --output "type=oci,dest=$RUNNER_TEMP/base.tar" .
+          mkdir "$RUNNER_TEMP/base"
+          tar -xf "$RUNNER_TEMP/base.tar" -C "$RUNNER_TEMP/base"
+          digest="$(jq -er '.manifests[0].digest' "$RUNNER_TEMP/base/index.json")"
+          docker buildx build --platform "$PLATFORM" --provenance=false \
+            --build-arg LOOPER_BASE=looper-base \
+            --build-context "looper-base=oci-layout://$RUNNER_TEMP/base@$digest" \
+            --tag looper:claude-code --output "type=docker,dest=$RUNNER_TEMP/claude.tar" \
+            - < "$EXAMPLE/Dockerfile"
+          docker load -i "$RUNNER_TEMP/claude.tar"
+
+      - name: Scan image metadata and layers
+        run: |
+          python3 scripts/ci/check_docker_image.py scan-secrets-paths "$RUNNER_TEMP/claude.tar"
+          python3 scripts/ci/check_docker_image.py scan-git-and-creds "$RUNNER_TEMP/claude.tar"
+
+      - name: Check the installed version and Looper adapter probe
+        env:
+          CLAUDE_VERSION: ${{ steps.inputs.outputs.version }}
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect looper:claude-code --format '{{.Os}}/{{.Architecture}}')" = "$PLATFORM"
+          test "$(docker run --rm --network none --entrypoint claude looper:claude-code --version)" = "$CLAUDE_VERSION (Claude Code)"
+          docker run --rm -i --network none --entrypoint python looper:claude-code - "$CLAUDE_VERSION" <<'PY'
+          import sys
+          from looper.agents.runtimes import adapter
+
+          runtime = adapter("claude-code")
+          result = runtime.probe(runtime.default_executable)
+          assert result.version == f"{sys.argv[1]} (Claude Code)", result
+          PY
+
+      - name: Start Compose and check the login volume across replacement
+        run: |
+          set -euo pipefail
+          export LOOPER_SECRETS_DIR="$RUNNER_TEMP/claude-example-db"
+          echo "LOOPER_SECRETS_DIR=$LOOPER_SECRETS_DIR" >> "$GITHUB_ENV"
+          mkdir -m 0700 "$LOOPER_SECRETS_DIR"
+          # Disposable database passwords, generated only for this job.
+          for name in postgres_admin_password looper_db_password; do
+            openssl rand -hex 24 > "$LOOPER_SECRETS_DIR/$name"
+            chmod 0444 "$LOOPER_SECRETS_DIR/$name"
+          done
+          docker compose pull postgres
+          docker compose up -d --no-build --pull never --wait --wait-timeout 150
+          first="$(docker compose ps -q looper)"
+          docker inspect "$first" | jq -e --arg project "$PWD" --arg secrets "$LOOPER_SECRETS_DIR" '
+            .[0].Mounts | length == 4 and
+            any(.[]; .Type == "volume" and .Name == "claude-example_claude_config" and
+              .Destination == "/var/lib/looper-cli/claude" and .RW) and
+            any(.[]; .Type == "volume" and .Name == "claude-example_runtime" and .Destination == "/var/lib/looper") and
+            any(.[]; .Type == "bind" and .Source == ($project + "/docker/compose") and
+              .Destination == "/opt/looper-compose" and (.RW | not)) and
+            any(.[]; .Type == "bind" and .Source == ($secrets + "/looper_db_password") and
+              .Destination == "/run/secrets/looper_db_password" and (.RW | not))'
+          docker compose exec -T looper sh -ec '
+            test "$(id -u):$(id -g)" = 10001:10001
+            test "$CLAUDE_CONFIG_DIR" = /var/lib/looper-cli/claude
+            test "$(stat -c "%a" "$CLAUDE_CONFIG_DIR")" = 700
+            printf "%s\n" synthetic-login-marker > "$CLAUDE_CONFIG_DIR/.persistence-check"
+          '
+          status=0
+          auth="$(docker compose exec -T looper claude auth status)" || status=$?
+          test "$status" = 1
+          jq -e '.loggedIn == false and .configDirectory == "/var/lib/looper-cli/claude"' <<< "$auth"
+          docker compose up -d --no-build --pull never --no-deps --force-recreate --wait --wait-timeout 150 looper
+          test "$(docker compose ps -q looper)" != "$first"
+          docker compose exec -T looper sh -ec '
+            test "$(cat "$CLAUDE_CONFIG_DIR/.persistence-check")" = synthetic-login-marker
+          '
+
+      - name: Route a chat through the synthetic provider
+        run: |
+          set -euo pipefail
+          container="$(docker compose ps -q looper)"
+          docker cp tests/fake_model_api.py "$container:/tmp/fake_model_api.py"
+          docker cp "$EXAMPLE/smoke_routing.py" "$container:/tmp/smoke_routing.py"
+          docker compose exec -T looper python /tmp/smoke_routing.py
+
+      - name: Remove Compose containers and volumes
+        if: always()
+        run: docker compose down --volumes
+
+  claude-code-arm64:
+    name: Claude Code (linux/arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      PLATFORM: linux/arm64
+    steps: *claude-code-steps

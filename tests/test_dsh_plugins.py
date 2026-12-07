@@ -866,6 +866,23 @@ def test_a_plugin_tool_with_a_builtin_name_is_recorded_and_refused_not_dropped(t
     assert not list((runtime_root / "dsh-plugins" / "store").glob("*")) and not staged.directory.exists()
 
 
+class LooperNamespaceEngine(FakeEngine):
+    def smoke(self, dsh_home, profile, package, work):
+        digests = tuple((name, f"base-{name}") for name in BASE_TOOLS)
+        if package is None:
+            return SmokeResult(tools=BASE_TOOLS, tool_digests=digests)
+        return SmokeResult(tools=(*BASE_TOOLS, "looper_room_post", "synthetic_ro"), tool_digests=digests)
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_plugin_tool_in_the_looper_namespace_is_refused_at_registration(tmp_path, runtime_root, source):
+    engine = LooperNamespaceEngine()
+    staged = stage(source, runtime_root, engine=engine)
+    error = refused("tool_name_reserved", plugins.commit, staged, runtime_root=runtime_root, engine=engine)
+    assert error.details == ("looper_room_post",) and "looper_room_post" in str(error)
+    assert not list((runtime_root / "dsh-plugins" / "store").glob("*"))
+
+
 # --- location, symlinks, masking ------------------------------------------------------------------------------------
 
 

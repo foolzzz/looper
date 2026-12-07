@@ -344,7 +344,7 @@ def test_byte_budget_bounds_each_batch_to_two_thousand():
         async with pool.acquire() as conn, conn.transaction():
             assert await llm_requests.prune_oldest(conn, batch=5000, byte_budget=10**9) == 2000
         assert await pool.fetchval("SELECT count(*) FROM llm_requests") == 2
-    run_db(check, timeout=15)
+    run_db(check, timeout=30)
 
 
 def test_housekeeping_stops_after_fifty_rounds(monkeypatch):

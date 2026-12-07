@@ -9,6 +9,12 @@ import type { Project, ScheduleInfo, ScheduleRunInfo } from "@/lib/api";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+// LOOPER_TEST_TIME_SCALE (default 1, never below 1) stretches a timeout that measures the runner's speed, not behavior.
+const timeScale = (): number => {
+  const value = Number((globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.LOOPER_TEST_TIME_SCALE ?? 1);
+  return Number.isFinite(value) ? Math.max(value, 1) : 1;
+};
+
 const emptySession: ScheduleInfo["planner_session"] = {
   active: false, runtime: null, profile: null, last_task_id: null, last_task_title: null, updated_at: null,
 };
@@ -584,7 +590,7 @@ describe("command run history", () => {
     expect(container.querySelector('[aria-label="Run log"]')?.textContent).toBe(`second\nthird${newline ? "\n" : ""}`);
     expect(container.textContent).toContain("Showing the last 2 lines; download the full log for the rest.");
     expect(requests.filter((r) => r.path.endsWith("/run_log"))).toHaveLength(4);
-  });
+  }, 5000 * timeScale());
 
   it("shows exit zero on succeeded command runs", async () => {
     stub(() => respond([run({ status: "succeeded", exit_code: 0 })]));

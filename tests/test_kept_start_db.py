@@ -1,5 +1,8 @@
 """Startup retains exactly the detached runs their persisted steps still hold."""
 
+import hashlib
+import json
+from copy import deepcopy
 from dataclasses import asdict, replace
 from unittest.mock import AsyncMock
 
@@ -9,6 +12,9 @@ from looper import components
 from looper.agents import keeper, kept_dirs
 from looper.agents.agent_settings import AgentType
 from looper.agents.kept_run import RunHold
+from looper.agents.ops.room import POST, tools_for
+from looper.agents.ops.vault import TOOLS as vault_tools
+from looper.agents.room import MemberKind
 from looper.db import llm_records, plans
 from tests.db_support import DSN, run_db
 
@@ -17,7 +23,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 
 @pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER])
 @pytest.mark.parametrize("reason", [None, "no_detach", "epoch_mismatch", "keeper_ended", "contract_changed",
-                                   "not_held", "no_record", "log_short", "bad_files", "keeper_dead",
+                                   "old_seat_tool_schema", "not_held", "no_record", "log_short", "bad_files", "keeper_dead",
                                    "not_resumable", "room_grant_missing", "room_grant_invalid"])
 def test_startup_verdict_preserves_only_adoptable_records(tmp_path, monkeypatch, role, reason):
     async def run(db):
@@ -46,6 +52,16 @@ def test_startup_verdict_preserves_only_adoptable_records(tmp_path, monkeypatch,
             state = replace(state, state=keeper.KeeperState.EXITED, end_reason=keeper.EndReason.ORPHANED)
         elif reason == 'contract_changed':
             manifest['adoption'] = {}
+        elif reason == 'old_seat_tool_schema':
+            member = MemberKind.WORK if role is AgentType.WORKER else MemberKind.REVIEW
+            listing = deepcopy([tool.listing() for tool in (*tools_for(member), *vault_tools)])
+            post = next(tool for tool in listing if tool['name'] == POST)
+            del post['inputSchema']['properties']['files']['items']
+            old_listing = json.dumps(listing, sort_keys=True, separators=(',', ':')).encode()
+            adoption = manifest['adoption']
+            manifest['adoption'] = {
+                **adoption, 'seat_tools': {**adoption['seat_tools'], role.value: hashlib.sha256(old_listing).hexdigest()},
+            }
         elif reason == 'not_held':
             await db.execute("UPDATE task_steps SET status='pending'")
         elif reason == 'no_record':
@@ -74,7 +90,8 @@ def test_startup_verdict_preserves_only_adoptable_records(tmp_path, monkeypatch,
             assert directory.is_dir()
             end.assert_not_awaited()
         else:
-            expected = {'not_resumable': 'not_held', 'room_grant_missing': 'bad_files',
+            expected = {'old_seat_tool_schema': 'contract_changed', 'not_resumable': 'not_held',
+                        'room_grant_missing': 'bad_files',
                         'room_grant_invalid': 'bad_files'}.get(reason, reason)
             assert scan.ended == {kept_dirs.Reason(expected): 1}
             assert not scan.candidates and not directory.exists()

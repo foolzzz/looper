@@ -45,7 +45,7 @@ async def run(draft, config, settings, kind, *, parent: SpawnParent, runtime_roo
     configured_timeout = role_config.get("timeout_seconds") or TIMEOUT_SEC
     timeout = min(TIMEOUT_SEC, float(configured_timeout), timeout_s)
     child = ChildRun(SpawnKind.MEMORY_DRAFT, system_prompt(resolved, role_config), draft.prompt, timeout,
-                     max_turns=1, role=AgentType.MEMORY_DRAFT, private=True)
+                     max_turns=1, role=AgentType.MEMORY_DRAFT, use_id="memory_draft", private=True)
     request = model_call.ChildCall(child, parent, resolved, cap_usd, runtime_root, claude_bin)
     return await model_call.call(request, parse=lambda text: parse_reply(text, draft, config, settings, kind),
                                  backend=backend)

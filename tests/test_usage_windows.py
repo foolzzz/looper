@@ -280,7 +280,7 @@ def test_an_advisor_consult_returns_no_advice_and_does_not_run_again(monkeypatch
 
     async def check():
         monkeypatch.setattr(advisor, "call", boom)
-        child = ChildRun(SpawnKind.ADVISOR, SystemPrompt("prompt"), "ask", 30)
+        child = ChildRun(SpawnKind.ADVISOR, SystemPrompt("prompt"), "ask", 30, use_id="advisor")
         brief = Brief("task-1", "step-1", 1, Source.OPTIONAL)
         done, spent = await advisor._run(child, spawn_id=1, brief=brief, settings=SimpleNamespace(), cap_usd=1,
                                          runtime_root=tmp_path, claude_bin="claude", parse=lambda text: text)
@@ -308,7 +308,7 @@ def test_an_advisor_retry_stops_when_the_usage_window_holds(monkeypatch, tmp_pat
 
     async def check():
         monkeypatch.setattr(advisor, "call", boom)
-        child = ChildRun(SpawnKind.ADVISOR, SystemPrompt("prompt"), "ask", 30)
+        child = ChildRun(SpawnKind.ADVISOR, SystemPrompt("prompt"), "ask", 30, use_id="advisor")
         brief = Brief("task-1", "step-1", 1, Source.OPTIONAL)
         done, spent = await advisor._run(child, spawn_id=1, brief=brief, settings=SimpleNamespace(), cap_usd=1,
                                          runtime_root=tmp_path, claude_bin="claude", parse=lambda text: text)
