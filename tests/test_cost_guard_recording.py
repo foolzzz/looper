@@ -9,9 +9,10 @@ import logging
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 
 from looper.agents import cost_guard
@@ -356,3 +357,198 @@ def test_disabled_enforcement_keeps_terminal_write_retries_unchanged(monkeypatch
         assert write.await_count == 2
 
     asyncio.run(run())
+
+
+@pytest.fixture
+def finish_queue(monkeypatch):
+    from looper.agents import cost_holds
+
+    guard = cost_guard.Guard(cost_guard.settings.Config(mode=cost_guard.settings.Mode.ENFORCE))
+    guard.day = guard.day_start(guard.clock())
+    pool = SimpleNamespace(execute=AsyncMock(return_value='UPDATE 1'))
+    monkeypatch.setattr(llm_records, 'get_pool', lambda: pool)
+    monkeypatch.setattr(cost_guard, '_guard', guard)
+    monkeypatch.setattr(cost_guard.store, 'history', AsyncMock(return_value=[]))
+    monkeypatch.setattr(cost_guard.store, 'limits', AsyncMock(return_value={}))
+    monkeypatch.setattr(cost_guard, '_flush_problem', AsyncMock())
+    monkeypatch.setattr(cost_guard.cost_alerts, 'rollover', AsyncMock())
+    monkeypatch.setattr(cost_holds, 'expire', AsyncMock())
+    return guard, pool
+
+
+@pytest.mark.parametrize('failure', ['connection', 'pool', 'read_only', 'fenced', 'fenced_checkout'])
+@pytest.mark.parametrize('entry', ['scheduler', 'rebuild', 'admit', 'before_run', 'schedule', 'task_gate'])
+def test_terminal_retry_round_stops_on_database_outage(finish_queue, monkeypatch, failure, entry):
+    from looper.db import connection
+
+    guard, pool = finish_queue
+    if failure in ('fenced', 'fenced_checkout'):
+        with monkeypatch.context() as fence:
+            fence.setattr(connection, '_fenced', True)
+            with pytest.raises(RuntimeError) as caught:
+                if failure == 'fenced':
+                    connection.get_pool()
+                else:
+                    asyncio.run(connection._check_connection_fence(None))
+        error = caught.value
+    else:
+        error = {'connection': asyncpg.ConnectionDoesNotExistError,
+                 'pool': asyncpg.InterfaceError,
+                 'read_only': asyncpg.ReadOnlySQLTransactionError}[failure]('synthetic')
+    pool.execute.side_effect = [error, 'UPDATE 1']
+    cost_guard.defer_finish(1, {'status': 'completed'})
+    cost_guard.defer_finish(2, {'status': 'completed'})
+    launch = SimpleNamespace(profile=SimpleNamespace(provider=SimpleNamespace(auth='api_key')),
+                             max_budget_usd=1)
+    monkeypatch.setattr(cost_guard.store, 'context', AsyncMock(return_value={'tasks': {}, 'schedules': {}}))
+    monkeypatch.setattr(cost_guard, '_schedule_launch',
+                        AsyncMock(return_value=(launch, cost_guard.RunKind.PROCESSOR)))
+    entries = {
+        'scheduler': cost_guard.refresh_day,
+        'rebuild': guard.rebuild,
+        'admit': lambda: guard.admit(cost_guard.RunKind.PROCESSOR, (), cost_guard.Currency.PROVIDER, 1),
+        'before_run': lambda: cost_guard.before_run(launch=launch, run_kind='processor'),
+        'schedule': lambda: cost_guard.observe_schedule({'id': 'example', 'kind': 'subscription'}),
+        'task_gate': lambda: cost_guard.task_gate('example', 'worker', launch),
+    }
+    asyncio.run(entries[entry]())
+    assert [call.args[1] for call in pool.execute.await_args_list] == [1]
+
+
+def test_terminal_retry_round_caps_attempts(finish_queue, monkeypatch):
+    _, pool = finish_queue
+    monkeypatch.setattr(cost_guard, '_FINISH_RETRY_BATCH', 2, raising=False)
+    for record_id in range(3):
+        cost_guard.defer_finish(record_id, {'status': 'completed'})
+    asyncio.run(cost_guard.refresh_day())
+    assert [call.args[1] for call in pool.execute.await_args_list] == [0, 1]
+
+
+@pytest.mark.parametrize('roll_day', [False, True])
+def test_scheduler_rebuilds_on_rollover_or_terminal_reconciliation(finish_queue, monkeypatch, roll_day):
+    guard, pool = finish_queue
+    monkeypatch.setattr(cost_guard, '_FINISH_RETRY_DELAY', 0, raising=False)
+    if roll_day:
+        monkeypatch.setattr(guard, 'clock', lambda: datetime.now(timezone.utc) + timedelta(days=1))
+    cost_guard.defer_finish(1, {'status': 'completed'})
+    pool.execute.side_effect = [asyncpg.ReadOnlySQLTransactionError(), 'UPDATE 1']
+
+    async def refresh():
+        await cost_guard.refresh_day()
+        assert cost_guard.store.history.await_count == int(roll_day)
+        await cost_guard.refresh_day()
+        await cost_guard.refresh_day()
+        assert cost_guard.store.history.await_count == int(roll_day) + 1
+
+    asyncio.run(refresh())
+
+
+@pytest.mark.parametrize('error_type', [asyncpg.DataError, asyncpg.CheckViolationError])
+def test_terminal_retry_drops_invalid_writes(finish_queue, caplog, error_type):
+    _, pool = finish_queue
+    pool.execute.side_effect = [error_type(), 'UPDATE 1']
+    cost_guard.defer_finish(101, {'status': 'completed'})
+    cost_guard.defer_finish(102, {'status': 'completed'})
+    asyncio.run(cost_guard.refresh_day())
+    asyncio.run(cost_guard.refresh_day())
+    assert [call.args[1] for call in pool.execute.await_args_list] == [101, 102]
+    assert sum(record.levelno == logging.WARNING and 101 in record.args for record in caplog.records) == 1
+
+
+def test_terminal_retry_queue_evicts_oldest(finish_queue, caplog, monkeypatch):
+    _, pool = finish_queue
+    monkeypatch.setattr(cost_guard, '_FINISH_RETRY_QUEUE_LIMIT', 2, raising=False)
+    for record_id in (101, 102, 102):
+        cost_guard.defer_finish(record_id, {'status': 'completed'})
+    assert cost_guard.current().snapshot()['pending_terminal_writes'] == 2
+    cost_guard.defer_finish(103, {'status': 'completed'})
+    asyncio.run(cost_guard.refresh_day())
+    assert [call.args[1] for call in pool.execute.await_args_list] == [102, 103]
+    assert sum(record.levelno == logging.WARNING and 101 in record.args for record in caplog.records) == 1
+
+
+def test_terminal_retry_logs_warning_at_intervals_and_success_at_info(finish_queue, caplog, monkeypatch):
+    _, pool = finish_queue
+    monkeypatch.setattr(cost_guard, '_UNRESOLVED_LOG_SECONDS', 10, raising=False)
+    pool.execute.side_effect = [RuntimeError(), RuntimeError(), RuntimeError(), 'UPDATE 1']
+    cost_guard.defer_finish(101, {'status': 'completed'})
+
+    async def refresh():
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        monkeypatch.setattr(loop, 'time', lambda: now)
+        await cost_guard.refresh_day()
+        await cost_guard.refresh_day()
+        now += 10
+        await cost_guard.refresh_day()
+        await cost_guard.refresh_day()
+
+    with caplog.at_level(logging.INFO, logger=cost_guard.__name__):
+        asyncio.run(refresh())
+    assert [record.levelno for record in caplog.records if 101 in record.args] == [
+        logging.WARNING, logging.WARNING, logging.INFO]
+
+
+def test_terminal_retry_count_is_in_operator_snapshot(finish_queue):
+    from jsonschema import Draft202012Validator
+
+    from looper.agents.v1_domains.cost_guard import VIEW
+
+    guard, _ = finish_queue
+    cost_guard.defer_finish(101, {'status': 'completed'})
+    assert guard.snapshot()['pending_terminal_writes'] == 1
+    Draft202012Validator(VIEW['properties']['pending_terminal_writes']).validate(1)
+    asyncio.run(cost_guard.refresh_day())
+    assert guard.snapshot()['pending_terminal_writes'] == 0
+
+
+def test_terminal_retry_outage_cools_down_across_entry_points(finish_queue, monkeypatch):
+    guard, pool = finish_queue
+    monkeypatch.setattr(cost_guard, '_FINISH_RETRY_DELAY', 3, raising=False)
+    pool.execute.side_effect = [asyncpg.ReadOnlySQLTransactionError(), 'UPDATE 1']
+    cost_guard.defer_finish(101, {'status': 'completed'})
+
+    async def refresh():
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        monkeypatch.setattr(loop, 'time', lambda: now)
+        await cost_guard.refresh_day()
+        await guard.rebuild()
+        assert pool.execute.await_count == 1
+        now += 3
+        await cost_guard.refresh_day()
+        assert pool.execute.await_count == 2
+
+    asyncio.run(refresh())
+
+
+def test_scheduler_retries_history_read_after_reconciled_write(finish_queue):
+    _, pool = finish_queue
+    cost_guard.defer_finish(101, {'status': 'completed'})
+    cost_guard.store.history.side_effect = [OSError(), []]
+
+    async def refresh():
+        await cost_guard.refresh_day()
+        await cost_guard.refresh_day()
+        assert pool.execute.await_count == 1
+        assert cost_guard.store.history.await_count == 2
+
+    asyncio.run(refresh())
+
+
+def test_terminal_retry_tolerates_eviction_during_write(finish_queue, monkeypatch):
+    _, pool = finish_queue
+    monkeypatch.setattr(cost_guard, '_FINISH_RETRY_QUEUE_LIMIT', 2, raising=False)
+    for record_id in (101, 102):
+        cost_guard.defer_finish(record_id, {'status': 'completed'})
+
+    async def execute(_query, record_id, *_args):
+        if record_id == 101:
+            for new_id in (103, 104):
+                cost_guard.defer_finish(new_id, {'status': 'completed'})
+        return 'UPDATE 1'
+
+    pool.execute.side_effect = execute
+    asyncio.run(cost_guard.refresh_day())
+    assert [call.args[1] for call in pool.execute.await_args_list] == [101]
+    assert cost_guard.store.history.await_count == 1
