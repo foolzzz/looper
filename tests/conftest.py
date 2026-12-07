@@ -1188,6 +1188,8 @@ def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chat_settings, "_morning_brief_enabled", chat_settings.DEFAULT_MORNING_BRIEF_ENABLED)
     monkeypatch.setattr(chat_settings, "_morning_brief_time", chat_settings.DEFAULT_MORNING_BRIEF_TIME)
     monkeypatch.setattr(chat_settings, "_morning_brief_cutoff", None)
+    monkeypatch.setattr(chat_settings, "_morning_brief_task_sections",
+                        chat_settings.DEFAULT_MORNING_BRIEF_TASK_SECTIONS)
     monkeypatch.setattr(persona, "_current", persona.Persona())
     monkeypatch.setattr(persona, "_warned", None)
     monkeypatch.setattr(chat_settings, "_turn_context_enabled", False)

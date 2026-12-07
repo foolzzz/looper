@@ -28,6 +28,16 @@ its outcome, sent time and external id.
 ``morning_brief.enabled`` is off by default. While it is off a tick reads the in-memory switch and stops. One
 row of ``morning_briefs`` per local date and direct chat makes a restart and a second server send it at most
 once; a send that stopped in the middle is ``uncertain`` and is not sent again.
+
+With ``morning_brief.task_sections`` on (separate switch, off by default) a bot DM brief gains two code-written
+sections after the existing ones: "异常" (tasks that failed in the task window, unhealthy message
+sources, completion-turn fallbacks; a sub-read that fails is one anomaly line, never an empty section) and
+"昨天结束的任务" (completed tasks not created by a schedule, each with the first sentence of its summary).
+The two sections share a cap of 15 lines. The window is the previous local day; Monday starts at Friday 00:00
+local and runs through Sunday, because Friday's brief ends at Friday 00:00 and the weekend sends nothing.
+A weekday holiday still sends and does not widen the window. There is no holiday calendar and no extra setting.
+A brief skipped for any other reason does not widen the next day. While the switch is off those rows are neither
+read nor rendered, so the brief stays byte-identical.
 """
 
 from __future__ import annotations
@@ -36,17 +46,20 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..db import chat as db_chat, connection, morning_briefs as store, operator_sessions
+from ..db import chat as db_chat, connection, manager_events, morning_briefs as store, operator_sessions
 from ..db import proactive_deliveries as deliveries, triage_events
 from ..db import reminders as reminder_store
+from ..db.tasks import task_name
 from ..db.triage_events import BriefEvent
 from . import attention, chat_settings, proactive_delivery, triage_settings, turn_metrics
 from .channels.base import PostOutcome
 from .completion_events import WEB_CHANNEL_ID
+from .links import task_link
 from .operator_identity import OPERATOR_KEY, operator_dm_target
 from .proactive_delivery import ChatKind, Delivery, DeliveryKind, DeliveryState, Outcome, Urgency
 from .reminders import target
@@ -68,6 +81,56 @@ _KIND_LABELS = {"gate_reminder": "关卡提醒", "task_notice": "任务通知", 
                 "message_stream_alert": "消息流告警"}
 _REASON_LABELS = {"outside_active_hours": "不在生效时段", "quiet_hours": "免打扰", "daily_cap": "超过当天上限"}
 _DETAIL_MAX = 500
+# The anomalies and ended-tasks sections share this cap (completion ledger RFC section 5.2).
+TASK_SECTION_CAP = 15
+TASK_CONCLUSION_MAX_CHARS = 120
+_HEALTH_LABELS = {"stale": "停滞", "degraded": "降级"}
+
+
+def task_window_dates(day: date) -> tuple[date, ...]:
+    """Local days whose task events belong in this brief.
+
+    A non-Monday brief covers the previous local day, ``[yesterday 00:00, day 00:00)``. Monday covers Friday,
+    Saturday and Sunday, ``[Friday 00:00, Monday 00:00)``. Friday's own brief ends at Friday 00:00, and Saturday
+    and Sunday never send, so a Friday event would otherwise never appear. ``read_task_sections`` takes those
+    edges as the zone's local midnights, not a fixed multiple of 24 hours, so a DST change does not slide them.
+
+    There is no holiday calendar and no extra setting. A weekday holiday still sends (``is_due``) and still
+    covers only the previous local day. A brief that does not send for any other reason (the switch is off,
+    quiet hours, the cutoff, or a refusal) does not widen the next day's window.
+    """
+    if day.weekday() == 0:
+        return (day - timedelta(days=3), day - timedelta(days=2), day - timedelta(days=1))
+    return (day - timedelta(days=1),)
+
+
+def _first_sentence(text: str) -> str:
+    """The first sentence of a task's summary, as one plain line of at most 120 characters."""
+    line = text.strip().split("\n", 1)[0]
+    match = re.search(r"[。！？.!?]", line)
+    if match:
+        line = line[:match.end()]
+    return _plain(line)[:TASK_CONCLUSION_MAX_CHARS]
+
+
+@dataclass(frozen=True)
+class TaskSections:
+    """The rendered lines of the two optional sections, plus how many lines each section had to leave out."""
+
+    anomalies: tuple[str, ...] = ()
+    ended_tasks: tuple[str, ...] = ()
+    anomalies_more: int = 0
+    ended_more: int = 0
+
+
+def cap_task_sections(anomalies: Sequence[str], ended_tasks: Sequence[str]
+                      ) -> tuple[tuple[str, ...], int, tuple[str, ...], int]:
+    """Anomalies fill first, then ended tasks, up to ``TASK_SECTION_CAP`` lines across both sections."""
+    shown_anomalies = tuple(anomalies[:TASK_SECTION_CAP])
+    room = max(0, TASK_SECTION_CAP - len(shown_anomalies))
+    shown_ended = tuple(ended_tasks[:room])
+    return (shown_anomalies, len(anomalies) - len(shown_anomalies),
+            shown_ended, len(ended_tasks) - len(shown_ended))
 
 
 def digest_dates(day: date) -> tuple[date, ...]:
@@ -203,11 +266,12 @@ def _fold_same_source(needs: str | None, digests: list[Mapping[str, Any]], summa
 def render(*, day: date, needs: str | None, reminders: list[Mapping[str, Any]], digests: list[Mapping[str, Any]],
            tz: ZoneInfo, triage: list[BriefEvent] = (), triage_more: int = 0, dashboard_url: str = "",
            summary: Mapping[str, Any] | None = None, failed_reminders: Sequence[Mapping[str, Any]] = (),
-           triage_has_other: bool | None = None) -> str | None:
+           task_sections: TaskSections | None = None, triage_has_other: bool | None = None) -> str | None:
     """The brief, or None when every section is empty. ``needs`` is the needs-you summary; the empty summary is
     not a section. Fold reminder digests into their needs/fallback lines, then schedule digests into their
-    schedule lines, without changing the consumed ids. Operator-own triage digest notes do not trigger a brief on
-    their own; when another section or non-operator triage event is present they are included normally."""
+    schedule lines, without changing the consumed ids. ``task_sections`` None keeps the brief byte-identical to
+    a brief without the optional anomalies and ended-tasks sections. Operator-own triage digest notes do not trigger
+    a brief on their own; when another section or non-operator triage event is present they are included normally."""
     listed = {item["key"] for section in (summary or {}).get("sections", ())
               if section["kind"] == "reminders" and section["state"] == "ok" for item in section["items"]
               } if needs and needs != attention.NOTHING else set()
@@ -234,6 +298,17 @@ def render(*, day: date, needs: str | None, reminders: list[Mapping[str, Any]], 
         if triage_more > 0:
             lines.append(f"另有 {triage_more} 条，见消息流页")
         sections.append("进摘要的事件\n" + "\n".join(lines))
+    if task_sections is not None:
+        if task_sections.anomalies or task_sections.anomalies_more:
+            lines = [*task_sections.anomalies]
+            if task_sections.anomalies_more:
+                lines.append(f"另有 {task_sections.anomalies_more} 项")
+            sections.append("异常\n" + "\n".join(lines))
+        if task_sections.ended_tasks or task_sections.ended_more:
+            lines = [*task_sections.ended_tasks]
+            if task_sections.ended_more:
+                lines.append(f"另有 {task_sections.ended_more} 项")
+            sections.append("昨天结束的任务\n" + "\n".join(lines))
     if not sections:
         return None
     title = f"晨报 · {day:%m-%d}（周{_WEEKDAYS[day.weekday()]}）"
@@ -271,6 +346,90 @@ def _detail(text: str | None) -> str | None:
 def _key(day: date, channel_id: str, chat: str) -> str:
     """The brief's one key: its delivery row, its post's idempotency key and its receipt."""
     return f"morning_brief:{day.isoformat()}:{channel_id}:{chat}"
+
+
+def _task_link_suffix(dashboard_url: str, task_id: str) -> str:
+    return f" {task_link(dashboard_url, task_id)}" if dashboard_url else ""
+
+
+async def read_task_sections(*, conn: Any, day: date, tz: ZoneInfo, now: datetime,
+                             dashboard_url: str) -> TaskSections:
+    """Read the anomalies and ended-tasks sections for the previous local day(s). Called only while
+    ``morning_brief.task_sections`` is on and the destination is an operator bot DM.
+
+    A sub-read that fails becomes one anomaly line rather than an empty section: a failed read must not read as
+    "nothing happened" (completion ledger RFC section 5.2).
+    """
+    from ..db import message_collection, message_stream
+    from . import source_service
+
+    window = task_window_dates(day)
+    # Local midnights, not ``end - timedelta(days=N)``: a DST change keeps each edge at 00:00.
+    start = datetime.combine(min(window), time.min, tzinfo=tz)
+    end = datetime.combine(day, time.min, tzinfo=tz)
+    anomalies: list[str] = []
+
+    try:
+        failed = await conn.fetch(
+            "SELECT id, title, goal_id, requirement, error FROM tasks "
+            "WHERE status = 'failed' AND attempt_ended_at >= $1 AND attempt_ended_at < $2 "
+            "ORDER BY created_at, id", start, end)
+        for row in failed:
+            name = _plain(task_name(title=row["title"], goal_id=row["goal_id"],
+                                    requirement=row["requirement"], task_id=row["id"]))
+            line = f"- 任务失败：{name}（{row['id']}）"
+            reason = _plain(row["error"])
+            if reason:
+                line += f"：{reason}"
+            anomalies.append(line + _task_link_suffix(dashboard_url, row["id"]))
+    except Exception:
+        logger.warning("morning brief: the failed-task anomaly read failed", exc_info=True)
+        anomalies.append("- 晨报的「异常」一节读取失败")
+
+    try:
+        for source in await message_stream.list_sources(db=conn):
+            if source["ingest_mode"] == "collect":
+                source = await message_collection.collector_source(source["id"], db=conn)
+                # Deleted between the list and this read. Skip it; do not fail the whole section.
+                if source is None:
+                    continue
+            runs = await message_stream.list_runs(source["id"], limit=1, db=conn)
+            state = source_service.health(source, runs[0]["status"] if runs else None, now)
+            if state in ("stale", "degraded"):
+                anomalies.append(f"- 消息来源 {_plain(source['name'])}：{_HEALTH_LABELS[state]}")
+    except Exception:
+        logger.warning("morning brief: the source-health anomaly read failed", exc_info=True)
+        anomalies.append("- 晨报的「异常」一节读取失败")
+
+    try:
+        fallback_count = await conn.fetchval(
+            "SELECT count(*) FROM manager_events WHERE state = 'fallback' AND reason = ANY($1::text[]) "
+            "AND created_at >= $2 AND created_at < $3",
+            list(manager_events.FAILING_REASONS), start, end)
+        if fallback_count:
+            anomalies.append(f"- 收尾回合连续兜底 {int(fallback_count)} 次")
+    except Exception:
+        logger.warning("morning brief: the completion-fallback anomaly read failed", exc_info=True)
+        anomalies.append("- 晨报的「异常」一节读取失败")
+
+    ended_tasks: list[str] = []
+    try:
+        completed = await conn.fetch(
+            "SELECT id, title, goal_id, requirement, result_summary FROM tasks "
+            "WHERE status = 'completed' AND schedule_id IS NULL "
+            "AND completed_at >= $1 AND completed_at < $2 ORDER BY completed_at, id", start, end)
+        for row in completed:
+            name = _plain(task_name(title=row["title"], goal_id=row["goal_id"],
+                                    requirement=row["requirement"], task_id=row["id"]))
+            conclusion = _first_sentence(row["result_summary"] or "") or "已完成"
+            ended_tasks.append(
+                f"- {name}：{conclusion}（{row['id']}）" + _task_link_suffix(dashboard_url, row["id"]))
+    except Exception:
+        logger.warning("morning brief: the ended-tasks read failed", exc_info=True)
+        anomalies.append("- 晨报的「昨天结束的任务」一节读取失败")
+
+    shown_anomalies, anomalies_more, shown_ended, ended_more = cap_task_sections(anomalies, ended_tasks)
+    return TaskSections(shown_anomalies, shown_ended, anomalies_more, ended_more)
 
 
 def _send_at() -> time:
@@ -509,9 +668,17 @@ class MorningBriefService:
                 triage, triage_more = await triage_events.for_brief(conn, dates_start=dates_start)
                 triage_has_other = any(not event.operator_own for event in triage) or (
                     triage_more > 0 and await triage_events.has_non_operator_for_brief(conn, dates_start=dates_start))
+        # Default off: while the switch is off these rows are neither read nor rendered, so the brief is
+        # byte-identical to one from an installation without the sections.
+        task_sections = None
+        # Dashboard posts enter conversation history that a new Manager session can read.
+        if channel_id != WEB_CHANNEL_ID and chat_settings.morning_brief_task_sections():
+            task_sections = await read_task_sections(
+                conn=conn, day=day, tz=policy.timezone, now=now, dashboard_url=self._dashboard_url)
         text = render(day=day, needs=needs, reminders=reminders, digests=deferred, tz=policy.timezone,
                       triage=triage, triage_more=triage_more, dashboard_url=self._dashboard_url,
-                      summary=summary, failed_reminders=failures, triage_has_other=triage_has_other)
+                      summary=summary, failed_reminders=failures, task_sections=task_sections,
+                      triage_has_other=triage_has_other)
         delivery = Delivery(DeliveryKind.MORNING_BRIEF, Urgency.NORMAL, ChatKind.DIRECT, silent=text is None)
         decision = proactive_delivery.deliver(delivery, policy, DeliveryState(now))
         if not await self._accepts(conn, day, channel_id, chat):
@@ -545,7 +712,8 @@ class MorningBriefService:
             deferred = await store.filter_rule_digests(conn, deferred, channel_id=channel_id, chat=chat)
             text = render(day=day, needs=needs, reminders=reminders, digests=deferred, tz=policy.timezone,
                           triage=triage, triage_more=triage_more, dashboard_url=self._dashboard_url,
-                          summary=summary, failed_reminders=failures, triage_has_other=triage_has_other)
+                          summary=summary, failed_reminders=failures, task_sections=task_sections,
+                          triage_has_other=triage_has_other)
             read_ids = [row['id'] for row in deferred]
             if text is None:
                 await store.release(conn, day, channel_id, chat, preserve_date=preserve_date)

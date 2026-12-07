@@ -10,15 +10,29 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from itertools import islice
 from typing import Callable
 
+import asyncpg
+
 from ..db import cost_guard as store
+from ..db.connection import PoolFencedError, PoolNotInitializedError
 from . import cost_guard_settings as settings, cost_alerts
 from .run_usage import CostStatus, Usage, cost_status, worst_cost_status
 from .runtimes import AuthKind
 from .runtimes.pricing import BUILTIN_PRICES, CLAUDE_CODE_ALIASES, ModelPrice, PriceSnapshot
 
 logger = logging.getLogger(__name__)
+
+_FINISH_RETRY_QUEUE_LIMIT = 128
+_FINISH_RETRY_BATCH = 8
+_FINISH_RETRY_DELAY = 3.0
+_FINISH_RETRY_OUTAGES = (
+    PoolFencedError, PoolNotInitializedError, asyncpg.PostgresConnectionError, asyncpg.InterfaceError,
+    asyncpg.ReadOnlySQLTransactionError, asyncpg.CannotConnectNowError, asyncpg.AdminShutdownError,
+    asyncpg.CrashShutdownError, asyncpg.TooManyConnectionsError, OSError,
+)
+_FINISH_RETRY_INVALID = (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError)
 
 _TOKEN_COLUMNS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
 
@@ -304,6 +318,9 @@ class Guard:
         self._pending: dict[str, Reservation] = {}
         self._records: dict[int, Reservation] = {}
         self._unfinished_writes: dict[int, dict] = {}
+        self._finish_retry_after = float('-inf')
+        self._finish_retry_logged_at = float('-inf')
+        self._finish_rebuild_pending = False
         self._queued: dict[tuple, deque] = defaultdict(deque)
         self._samples = defaultdict(list)
         self._limits: dict = {}
@@ -318,12 +335,14 @@ class Guard:
         async with self._lock:
             await self._rebuild()
 
-    async def _rebuild(self):
+    async def _rebuild(self, *, only_if_needed=False):
         await self._retry_finishes()
         now = self.clock()
+        day = self.day_start(now)
+        if only_if_needed and self.day == day and not self._finish_rebuild_pending:
+            return
         rows = await store.history(now, pool=self.pool)
         limits = await store.limits(pool=self.pool)
-        day = self.day_start(now)
         spent, reserved, samples = defaultdict(float), defaultdict(float), defaultdict(list)
         records, scopes, recent, daily = {}, {}, deque(maxlen=20), defaultdict(lambda: defaultdict(float))
         persisted_tokens = set()
@@ -401,19 +420,50 @@ class Guard:
             days = [day-timedelta(days=i) for i in range(1, 31)]
             self._recommendations = {c: percentile([daily[c].get(d, 0.) for d in days])*1.5 for c in Currency}
         self.problem = None
+        self._finish_rebuild_pending = False
 
     async def _retry_finishes(self):
         from ..db import llm_records
 
-        # Only this controller's failed terminal writes enter the queue. Use the same
-        # fenced pool and running-only update as the original close.
-        for record_id, fields in tuple(self._unfinished_writes.items()):
+        loop = asyncio.get_running_loop()
+        if loop.time() < self._finish_retry_after:
+            return
+        # Use the same fenced pool and running-only update as the original close.
+        for record_id in tuple(islice(self._unfinished_writes, _FINISH_RETRY_BATCH)):
+            fields = self._unfinished_writes.get(record_id)
+            if fields is None:  # The bounded queue can evict a write while another is in flight.
+                continue
             try:
                 await llm_records.finish_record(record_id, **fields)
-            except Exception:
-                logger.debug('could not reconcile terminal record %s', record_id, exc_info=True)
+            except _FINISH_RETRY_INVALID:
+                self._unfinished_writes.pop(record_id, None)
+                logger.warning('dropping invalid terminal write for record %s', record_id, exc_info=True)
+            except Exception as exc:
+                now = loop.time()
+                if now - self._finish_retry_logged_at >= _UNRESOLVED_LOG_SECONDS:
+                    self._finish_retry_logged_at = now
+                    logger.warning('could not reconcile terminal record %s (%d queued)',
+                                   record_id, len(self._unfinished_writes), exc_info=True)
+                else:
+                    logger.debug('could not reconcile terminal record %s (%d queued)',
+                                 record_id, len(self._unfinished_writes), exc_info=True)
+                if isinstance(exc, _FINISH_RETRY_OUTAGES):
+                    self._finish_retry_after = now + _FINISH_RETRY_DELAY
+                    break
+                # A record-specific failure is not an outage. Leave it queued, behind writes that were
+                # already waiting, and do not touch it again on the next admission until the outage delay.
+                # Otherwise one stuck head is retried forever and the healthy writes behind it never run.
+                waiting = self._unfinished_writes.pop(record_id, None)
+                if waiting is not None:
+                    self._unfinished_writes[record_id] = waiting
+                self._finish_retry_after = now + _FINISH_RETRY_DELAY
             else:
-                del self._unfinished_writes[record_id]
+                self._unfinished_writes.pop(record_id, None)
+                self._finish_rebuild_pending = True
+                logger.info('reconciled terminal record %s', record_id)
+                self._finish_retry_logged_at = float('-inf')
+        if not self._unfinished_writes:
+            self._finish_retry_logged_at = float('-inf')
 
     def _warn_unknown(self, scopes, currency):
         for scope in scopes:
@@ -646,6 +696,7 @@ class Guard:
                               for key, scope in self._scopes.items() for currency in [key[2]]
                               for coverage in [self._coverage.get(key, ScopeCoverage())]],
                 'recent': list(reversed(self._recent)),
+                'pending_terminal_writes': len(self._unfinished_writes),
                 'recommended_daily_usd': self._recommendations[Currency.PROVIDER],
                 'recommended_daily_equivalent_usd': self._recommendations[Currency.EQUIVALENT],
                 'problem': '; '.join(p for p in (self.problem, price_problem) if p) or None}
@@ -808,7 +859,13 @@ async def abandon(reservation):
 def defer_finish(record_id, fields):
     guard = current()
     if guard.config.mode is settings.Mode.ENFORCE:
-        guard._unfinished_writes[record_id] = fields
+        queue = guard._unfinished_writes
+        if record_id not in queue and len(queue) >= _FINISH_RETRY_QUEUE_LIMIT:
+            oldest = next(iter(queue))
+            del queue[oldest]
+            logger.warning('terminal write queue full; dropping record %s', oldest)
+        # These are exactly the original finish_record keyword arguments.
+        queue[record_id] = fields.copy()
 
 
 async def finish(record_id, *, cost_usd=None, cost_source=None, model=None, unknown_models=(),
@@ -920,8 +977,7 @@ async def refresh_day():
         if guard.config.mode is settings.Mode.OFF:
             return
         async with guard._lock:
-            if guard._unfinished_writes or guard.day != guard.day_start(guard.clock()):
-                await guard._rebuild()
+            await guard._rebuild(only_if_needed=True)
         if guard.config.mode is settings.Mode.ENFORCE:
             await cost_alerts.rollover(guard.day)
         await _flush_problem(guard)
