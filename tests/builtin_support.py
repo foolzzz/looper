@@ -21,7 +21,7 @@ BUILTIN_PROFILE_IDS = {profile.id for profile in BUILTIN_PROFILES.values()}
 FROZEN_PROFILES = {"agent-claude-code-opus": "claude-code/opus", "agent-claude-code-fable-5-2": "claude-code/fable-5-2",
                    "agent-claude-code-sonnet-5-5": "claude-code/sonnet-5-5",
                    "agent-claude-code-haiku-5-5": "claude-code/haiku-5-5"}
-FROZEN_PROVIDERS = {"prov-claude-subscription": "claude-subscription", "prov-coco-login": "coco login",
+FROZEN_PROVIDERS = {"prov-agy-login": "agy-login", "prov-claude-subscription": "claude-subscription", "prov-coco-login": "coco login",
                     "prov-codex-login": "codex-login", "prov-cursor-login": "cursor-login",
                     "prov-grok-login": "grok-login"}
 

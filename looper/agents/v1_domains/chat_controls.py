@@ -4,7 +4,10 @@ from .. import api_v1, chat_settings, mid_turn_input, profile_registry, task_con
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..model_uses import Incompatibility
+from ..operator_sessions import OperatorSessionError
 from ..ops import ErrorCode, OpError
+from ..session_routing import OPERATOR_THREAD
+from ...db import operator_sessions as db_operator_sessions
 
 
 def _nullable(schema):
@@ -72,9 +75,9 @@ def _op(name, description, request, result, risk="read", *, operator_only=False)
 
 OPERATIONS = (
     _op("manager_session.get", "Read a Manager's session and available Agent Profiles.",
-        _object({"manager": _STR}, [], closed=True), SESSION_VIEW),
+        _object({"manager": _STR, "session_id": _ID}, [], closed=True), SESSION_VIEW),
     _op("manager_session.select_profile", "Choose a Manager session's profile; null follows Settings.",
-        _object({"manager": _STR, "profile_id": _NULL_STR}, ["profile_id"], closed=True),
+        _object({"manager": _STR, "session_id": _ID, "profile_id": _NULL_STR}, ["profile_id"], closed=True),
         _object({**SESSION_VIEW["properties"], "effect": EFFECT, "text": _STR}), "write"),
     _op("operator_chat.turn", "Read the live Manager turn answering a dashboard conversation.",
         _object({"session_id": _ID}, closed=True), _object({"turn": _nullable(CHAT_TURN)}), operator_only=True),
@@ -204,6 +207,20 @@ def _check_operator(values, principal):
             raise OpError(ErrorCode.FORBIDDEN, f"{field} requires operator identity")
 
 
+async def operator_session_row(agent, session_id, principal):
+    """The registry row of an operator session of ``agent``. Only the operator reaches one (403 otherwise, before
+    any read); an id that is no operator thread or has no row is 404."""
+    if principal.kind != "operator":
+        raise OpError(ErrorCode.FORBIDDEN, "operator identity is required")
+    row = None
+    if OPERATOR_THREAD.fullmatch(session_id) is not None:
+        row = await db_operator_sessions.get(agent.agent_id, session_id)
+    if row is None:
+        raise OpError(ErrorCode.NOT_FOUND, "no such operator session",
+                      details={"reason": OperatorSessionError.SESSION_NOT_FOUND.value})
+    return row
+
+
 def _manager(server, manager_id):
     agent = server._manager_for(manager_id)
     if server._managers is None and manager_id not in (None, "", "manager"):
@@ -242,8 +259,11 @@ async def run(server, operation, arguments, principal, headers):
             raise OpError(ErrorCode.INVALID, str(exc)) from None
     if name.startswith("manager_session."):
         agent = _manager(server, arguments.get("manager"))
+        operator_row = None
+        if "session_id" in arguments:  # an operator session's own profile; absent: main, as before
+            operator_row = await operator_session_row(agent, arguments["session_id"], principal)
         if name == "manager_session.get":
-            return await agent.session_view()
+            return await agent.session_view(operator_row)
         # The caller cannot supply provenance, or impersonate the dashboard or a Manager.
         origin = {"channel": "web", "chat": None, "sender": "dashboard", "group": False}
         via = "api"
@@ -252,11 +272,21 @@ async def run(server, operation, arguments, principal, headers):
                       "client": {"id": principal.client_id, "name": principal.client_name}}
             via = f"client:{principal.client_name or principal.client_id}"
         try:
-            result = await agent.select_session_profile(arguments["profile_id"], origin=origin, via=via,
-                                                        input_text="POST /api/v1/manager_session/select_profile")
+            if operator_row is not None:
+                if operator_row["state"] != "active":
+                    raise OpError(ErrorCode.CONFLICT, "session_archived: restore the session before choosing its profile",
+                                  details={"state": "archived", "reason": "session_archived"})
+                result = await agent.select_operator_profile(operator_row, arguments["profile_id"])
+                operator_row = await db_operator_sessions.get(agent.agent_id, operator_row["thread_id"])
+            else:
+                result = await agent.select_session_profile(arguments["profile_id"], origin=origin, via=via,
+                                                            input_text="POST /api/v1/manager_session/select_profile")
+        except db_operator_sessions.WrongState:
+            raise OpError(ErrorCode.CONFLICT, "session_archived: restore the session before choosing its profile",
+                          details={"state": "archived", "reason": "session_archived"}) from None
         except (ValueError, profile_registry.RegistryError) as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
-        return {**await agent.session_view(), "effect": result.effect.value, "text": result.text}
+        return {**await agent.session_view(operator_row), "effect": result.effect.value, "text": result.text}
     if name == "operator_chat.turn":
         session_id = arguments["session_id"]
         if server._managers is None:

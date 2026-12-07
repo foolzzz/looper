@@ -26,7 +26,7 @@ from looper.agents.ops import prompt_fields
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform
 from looper.agents.tiers.manager import _with_blocks
 from looper.db import agent_sessions
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, run_db, stored_lead
 from tests.test_manager_schedule_tools_db import _schedule
 from tests.test_ops_tasks_db import _Chat, _error, _project
 
@@ -80,6 +80,7 @@ async def _setup(pool: Any) -> str:
     """A project ``calc`` and a profile ``fast``; the profile's model."""
     await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true') "
                        "ON CONFLICT (key) DO UPDATE SET value = 'true'")
+    await stored_lead(pool)  # the leads search needs a source and a lead
     await _project(pool)
     model = next(m for m in (await registry.list_models(provider_id="prov-claude-subscription"))["models"]
                  if m["name"] == "sonnet")

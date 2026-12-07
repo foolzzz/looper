@@ -21,10 +21,10 @@ _ID = _object({"import_id": {"type": "string", "minLength": 1}}, closed=True)
 OPERATIONS = (
     Operation("config.import_upload", "POST", "/api/v1/config/import_upload", "Upload and preview a configuration.",
               "Upload and preview a configuration. Stream a raw portable document; no configuration is written.",
-              CONFIG_IMPORT_DOCUMENT, UPLOAD, risk="read"),
+              CONFIG_IMPORT_DOCUMENT, UPLOAD, risk="read", operator_only=True),
     Operation("config.import_cancel", "POST", "/api/v1/config/import_cancel", "Cancel a staged configuration import.",
               "Cancel a staged configuration import. Only this caller's staged file is removed.",
-              _ID, _object({"deleted": _STR}), risk="write"),
+              _ID, _object({"deleted": _STR}), risk="write", operator_only=True),
 )
 
 

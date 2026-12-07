@@ -27,10 +27,11 @@ keeper_protocols = ["1.0"]
 
 [ignore]
 paths = [
-  "docs/**", "tests/**", "evals/**", "*.md", "looper/__init__.py",
+  "docs/**", "rfc/**", "changes/**", "tests/**", "evals/**", "*.md", "looper/__init__.py",
   "looper/cli.py", "looper/loopercli.py", "looper/file_edit.py", "looper/skill/**", "looper/upgrade.py", "looper/agents/service.py", "looper/agents/auth_commands.py",
-  ".claude-plugin/**", ".github/**", ".env.example", ".gitignore",
-  "LICENSE", "LICENSE-MIT", "NOTICE", "install.sh", "setup.py",
+  ".claude-plugin/**", ".github/**", ".env.example", ".gitignore", ".dockerignore",
+  "Dockerfile", "LICENSE", "LICENSE-MIT", "NOTICE", "install.sh", "setup.py",
+  "compose.yaml", "docker/**",
   "examples/**", "plugins/**", "scripts/**",
   "web/README.md", "web/.gitignore", "web/.oxlintrc.json",
 ]

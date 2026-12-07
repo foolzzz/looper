@@ -363,7 +363,7 @@ def test_directory_update_refuses_a_command_enabled_after_an_empty_preview(monke
                 fields = {"work_dir": "/srv/b"}
                 body = {"project_id": project["id"], "fields": fields} if entry == "project_admin.update" else {
                     "project": "calc", **fields}
-                status, answer = await call(entry, body, client=True)
+                status, answer = await call(entry, body)
                 assert status == 409, answer
                 return answer
 

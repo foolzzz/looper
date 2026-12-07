@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from looper.agents import proc_tree
 from looper.agents.bus import MessageBus
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType
 from looper.agents.tiers.manager import NEW_SESSION_REPLY, ManagerAgent, ManagerConfig
@@ -97,14 +98,14 @@ def _chat(
     message, whether each started Claude was still ``running``.
     """
     spawned: list[tuple[list[str], Any]] = []
-    real_exec = asyncio.create_subprocess_exec
+    real_exec = proc_tree._start_process
 
     async def _exec(*args: Any, **kwargs: Any) -> Any:
         process = await real_exec(*args, **kwargs)
         spawned.append(([str(a) for a in args[1:]], process))
         return process
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec)
+    monkeypatch.setattr(proc_tree, "_start_process", _exec)
 
     async def _run() -> tuple[list[str], list[str], list[list[bool]]]:
         with tempfile.TemporaryDirectory() as tmp:

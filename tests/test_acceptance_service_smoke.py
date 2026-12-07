@@ -77,6 +77,11 @@ def test_serve_gates_acceptance_and_delivers_retry_and_reviewer_evidence(tmp_pat
     }
     monkeypatch.setattr(runner, "_SERVE", "import sys\nfrom looper.cli import main\n"
         "from looper.agents import proc_tree\n"
+        "from looper.agents.agent_settings import Launch\n"
+        "record = Launch.record\n"
+        "def observed_record(self, *args, **kwargs):\n"
+        "    return dict(record(self, *args, **kwargs), fixture_use_id=self.use_id)\n"
+        "Launch.record = observed_record\n"
         "spawn = proc_tree.spawn\n"
         "async def fenced_spawn(*args, **kwargs):\n"
         "    if args[0].endswith(('sandbox-exec', 'unshare')):\n"
@@ -134,7 +139,11 @@ def test_serve_gates_acceptance_and_delivers_retry_and_reviewer_evidence(tmp_pat
                 try:
                     rows = await conn.fetch("SELECT run_kind, metadata FROM llm_records WHERE task_id=$1 "
                         "AND run_kind IN ('worker', 'reviewer') ORDER BY id LIMIT 10", task_id)
-                    return [(row["run_kind"], json.loads(row["metadata"])["system_prompt"]) for row in rows]
+                    records = [(row["run_kind"], json.loads(row["metadata"])) for row in rows]
+                    assert [(kind, metadata["fixture_use_id"]) for kind, metadata in records] == [
+                        ("worker", "worker"), ("worker", "worker"), ("reviewer", "reviewer"),
+                    ]
+                    return [(kind, metadata["system_prompt"]) for kind, metadata in records]
                 finally:
                     await conn.close()
 

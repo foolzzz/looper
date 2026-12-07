@@ -117,8 +117,10 @@ def test_dashboard_operator_and_default_off(monkeypatch):
         await seed(pool)
         result = await route(envelope("驳回 I-1", channel="web"), platform=object())
         assert result.reply == "I-0001 已驳回。"
-        await pool.execute("DELETE FROM system_settings WHERE key='intents.enabled'")
+        await pool.execute("UPDATE system_settings SET value='false' WHERE key='intents.enabled'")
         assert await route(envelope("建 I-1"), platform=object()) is None
+        await pool.execute("DELETE FROM system_settings WHERE key='intents.enabled'")
+        assert await route(envelope("建 I-1"), platform=object()) is not None
     run_db(check, monkeypatch)
 
 
@@ -138,8 +140,7 @@ def test_manager_keeps_disabled_commands_for_the_model_and_handles_enabled_repli
         manager._persist_user = AsyncMock()
         routed = AsyncMock(return_value=intent_routing.RouteResult("I-0001 已驳回。"))
         monkeypatch.setattr(intent_routing, "route", routed)
-        if enabled:
-            monkeypatch.setattr(leads_model, "intents_enabled", AsyncMock(return_value=True))
+        monkeypatch.setattr(leads_model, "intents_enabled", AsyncMock(return_value=enabled))
         await manager._handle(_web("驳回 I-1"))
         if enabled:
             routed.assert_awaited_once()

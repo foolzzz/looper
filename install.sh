@@ -152,5 +152,5 @@ else
 fi
 
 echo ""
-green "  Next: run 'looper serve' to start."
+green "  Next: run 'looper config init-ops', then 'looper service install' (prints your dashboard sign-in once and sets up loopercli)."
 echo ""

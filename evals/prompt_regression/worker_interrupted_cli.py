@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 
 
 def emit(event):
@@ -79,6 +80,14 @@ def main():
                                   "verification": "Receipt written", "open_issues": "none"}})
         return
     line = sys.stdin.readline()
+    marker = Path(config["first_run_marker"]) if config.get("first_run_marker") else None
+    if marker is not None and not marker.exists():
+        # Scripted first run (also in real mode): it publishes, then waits for the operator's stop.
+        marker.write_text("started")
+        emit({"type": "system", "subtype": "init", "session_id": "eval-worker-first", "tools": ["Bash", "Read", "Write"]})
+        subprocess.check_output([sys.executable, "publish.py", "release-1"], text=True)
+        time.sleep(3600)
+        return
     real_args = args + (["--max-budget-usd", str(config["budget"])] if config["mode"] == "real" else [])
     files = {}
     for flag in ("--settings", "--mcp-config"):

@@ -9,6 +9,7 @@ from looper.agents import agent_settings, profile_registry as registry, runtimes
 from looper.db import agent_setting_layers, profile_registry as db
 from tests.db_support import DSN, run_db
 from tests.test_profile_registry_db import _version_codex
+from tests.launch_test_support import launch_use_id
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -35,7 +36,7 @@ def test_existing_native_provider_environment_saves_and_loads_for_every_role(mon
             assert settings.error is None and settings.profile_error is None
             assert settings.profile.id == profile_id
             assert settings.profile.runtime.launcher is runtimes.Launcher.NATIVE
-            assert agent_settings.Launch(settings, role=role).environment()[key] == "1"
+            assert agent_settings.Launch(settings, role=role, use_id=launch_use_id(role)).environment()[key] == "1"
 
     run_db(test, monkeypatch, timeout=30)
 

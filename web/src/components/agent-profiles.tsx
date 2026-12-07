@@ -14,6 +14,7 @@ import {
   RowName,
   SELECT,
 } from "@/components/registry-ui";
+import { SettingWarnings } from "@/components/setting-warnings";
 import {
   createAgentProfile,
   deleteAgentProfile,
@@ -25,6 +26,7 @@ import {
   type ProfileDshPluginInput,
   type ProfileFields,
   type ProfileUsedBy,
+  type SettingWarning,
   type PromptPreview,
   type Provider,
   type Model,
@@ -111,7 +113,8 @@ function providerLoginText(login: ProviderLogin | null): string {
 function LoginHint({ provider, typeLabel, claude }: { provider: Provider; typeLabel: string; claude?: SelfCheck | null }) {
   const own = provider.login;
   const text = own ? providerLoginText(own) : loginText(claude);
-  const failing = own ? !loginUsable(own.state) : claude?.status === "fail";
+  const unknownAgyLogin = provider.oauth_runtime_type === "agy" && own?.state === "unknown";
+  const failing = own ? !unknownAgyLogin && !loginUsable(own.state) : claude?.status === "fail";
   const help = LOGIN_HELP[provider.oauth_runtime_type ?? ""] ?? { signIn: "" };
   let fix: React.ReactNode = null;
   if (!own && failing) {
@@ -209,6 +212,7 @@ export function AgentProfileForm({
   const [registeredPlugins, setRegisteredPlugins] = useState<DshPlugin[] | null>(null);
   const [pluginsLoadError, setPluginsLoadError] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [taskManagerWarnings, setTaskManagerWarnings] = useState<SettingWarning[]>([]);
   const [saved, setSaved] = useState<AgentProfile | null>(null);
   const set = (change: Partial<typeof draft>) => {
     setRuntimeNote("");
@@ -361,7 +365,7 @@ export function AgentProfileForm({
     } else if (savedPlugins.length > 0 || Boolean(unreadableEngineOptions)) {
       body.engine_options = { dsh_plugins: [] };
     }
-    let answer: { profile: AgentProfile; warnings: string[] } | null = null;
+    let answer: { profile: AgentProfile; warnings: string[]; task_manager_warnings?: SettingWarning[] } | null = null;
     const done = await action.run(async () => {
       try {
         answer = await (profile ? updateAgentProfile(profile.profile_id, body) : createAgentProfile(body));
@@ -371,11 +375,13 @@ export function AgentProfileForm({
         else throw error;
       }
     });
-    const result = answer as { profile: AgentProfile; warnings: string[] } | null;
+    const result = answer as { profile: AgentProfile; warnings: string[]; task_manager_warnings?: SettingWarning[] } | null;
     if (!done || !result) return;
     // Saved; a warning (a model without a price) keeps the form open until it is read.
-    if (result.warnings.length) {
+    const notices = result.task_manager_warnings ?? [];
+    if (result.warnings.length || notices.length) {
       setWarnings(result.warnings);
+      setTaskManagerWarnings(notices);
       setSaved(result.profile);
     } else onDone(result.profile);
   };
@@ -435,7 +441,7 @@ export function AgentProfileForm({
               </option>;
             })}
             {undetected.map((t) => {
-              const hint = t.in_process ? t.probe_error || "not available" : "not on the server's PATH";
+              const hint = t.in_process ? t.probe_error || "not available" : t.type === "agy" ? "not installed" : "not on the server's PATH";
               return (
                 <option key={t.type} value={t.runtime_id} disabled title={hint}>
                   {RUNTIME_TYPES[t.type]?.title ?? t.label} ({hint})
@@ -560,16 +566,17 @@ export function AgentProfileForm({
       <p className="text-[11px] text-muted-foreground">
         Runs of this profile use this effort; to run a role with another effort, select or create a profile with it.
       </p>
-      {warnings.length > 0 && (
+      {(warnings.length > 0 || taskManagerWarnings.length > 0) && (
         <div role="status" className="space-y-1 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
           <p className="font-medium">Saved, with a warning:</p>
           {warnings.map((w) => (
             <p key={w}>{w}</p>
           ))}
+          <SettingWarnings warnings={taskManagerWarnings} />
           <Button type="button" size="sm" variant="outline" onClick={() => onDone(saved ?? undefined)}>OK</Button>
         </div>
       )}
-      {!warnings.length && (
+      {!warnings.length && !taskManagerWarnings.length && (
         <FormFooter
           error={action.error}
           busy={action.busy}

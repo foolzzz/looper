@@ -290,6 +290,42 @@ def test_a_manager_that_is_not_running_takes_no_message(monkeypatch: pytest.Monk
     run_db(test, monkeypatch)
 
 
+@pytest.mark.skip(reason="enabled once the client chat scenario-Manager change is on main")
+def test_a_client_always_talks_to_the_default_manager_whatever_manager_it_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``client_policy``: a client's chat runs in the default Manager's session of that client (its allowlist
+    session), never in a scenario Manager's session with that Manager's whole tool scope; a conversation a scenario
+    Manager holds from before takes no more client messages."""
+    from looper.db import chat
+
+    async def test(pool: Any) -> None:
+        await _manager(pool, "review", name="Code review")
+        await _manager(pool, "off", name="Off", enabled=False)
+        fleet = _Fleet(_Stub("manager", "Manager"), _Stub("manager-review", "Code review"))
+        mine, other = await _client(pool), await _client(pool, "other")
+        web = _Web()
+        for named in ("manager-review", "manager-off", "manager-none"):
+            status, events = await _send(web, mine, {"text": "开始", "manager_id": named}, fleet)
+            cid = events[0][1]["conversation_id"]
+            assert status == 200 and cid.startswith("cli-") and events[0][1]["manager_id"] == "manager", events
+            assert await chat.thread_owner(cid) == "manager" and await chat.thread_client(cid) == mine.client_id
+            delivered = web.sent[-1]
+            assert delivered["target"].agent_id == "manager", delivered
+            assert delivered["client"] == {"id": mine.client_id, "name": mine.client_name}
+        status, events = await _send(web, mine, {"text": "确认", "conversation_id": cid, "manager_id": "manager-review"},
+                                     fleet)
+        assert status == 200 and web.sent[-1]["target"].agent_id == "manager" and web.sent[-1]["session_id"] == cid
+
+        await chat.claim_thread("cli-review", "manager-review", client_id=mine.client_id)
+        sent = len(web.sent)
+        status, answer = await _send(web, mine, {"text": "确认", "conversation_id": "cli-review"}, fleet)
+        assert status == 403 and answer["error"]["code"] == "forbidden", answer
+        status, answer = await _send(web, other, {"text": "x", "conversation_id": cid}, fleet)
+        assert status == 404
+        assert len(web.sent) == sent
+
+    run_db(test, monkeypatch)
+
+
 def test_a_dropped_client_closes_the_stream(monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(pool: Any) -> None:
         from looper.agents.http_server import AgentHTTPServer

@@ -11,7 +11,8 @@ The static check looks only at direct calls, by name, in the source of
 ``ProxyControl.cache_reported``. It does not follow helpers, does not see an
 httpx client that builds its own context, does not see other blocking calls such
 as ``stat`` or file reads, and does not cover other directory scans such as
-route-file globs or the named-file reads of chats.json and users.json.
+route-file globs. The named-file reads of chats.json and users.json have their
+own thread check in test_source_names_off_loop.py.
 """
 
 from __future__ import annotations

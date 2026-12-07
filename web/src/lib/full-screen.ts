@@ -20,7 +20,7 @@ export interface FullScreen {
   exit(): Promise<void>;
   /** A key pressed on the page, heard last: while full screen, an Esc nothing else took (a node's card takes it
    * first) leaves it and goes no further. */
-  key(event: Pick<KeyboardEvent, "key" | "defaultPrevented" | "preventDefault" | "stopImmediatePropagation">): void;
+  key(event: Pick<KeyboardEvent, "key" | "defaultPrevented" | "preventDefault" | "stopImmediatePropagation"> & Partial<Pick<KeyboardEvent, "isComposing" | "keyCode">>): void;
   dispose(): void;
 }
 
@@ -72,7 +72,7 @@ export function fullScreen(
     },
     exit,
     key(event) {
-      if (mode === "off" || event.key !== "Escape" || event.defaultPrevented) return;
+      if (mode === "off" || event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       void exit();

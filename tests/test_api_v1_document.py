@@ -11,7 +11,9 @@ from looper.agents import api_v1
 from looper.agents.ops import ErrorCode, OpError, check_arguments
 from looper.agents.ops.clients import CLIENT_TOOLS
 
-HAND = {"chat.send", "chat.messages", "chat.conversations", "confirm", "openapi", "llm_requests.export"}
+# system.health is hand-written: the degraded start's liveness body must be readable without a credential.
+HAND = {"chat.send", "chat.messages", "chat.conversations", "confirm", "openapi", "llm_requests.export",
+        "system.health"}
 
 
 def test_operator_history_paging_is_closed_and_has_no_model_tool():

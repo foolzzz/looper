@@ -10,7 +10,6 @@ gits and real repositories.
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -40,12 +39,11 @@ def test_the_database_url_is_shown_without_its_password(dsn: str, shown: str) ->
     assert mask_dsn(dsn) == shown
 
 
-def test_serve_without_postgresql_stops_with_the_fix(tmp_path: Path) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+def test_serve_with_an_invalid_dsn_stops_with_the_fix(tmp_path: Path) -> None:
+    # A malformed DSN is a configuration error: the process exits as it always did, instead of degrading and
+    # retrying a connection string that can never become reachable. No PostgreSQL is needed.
     ops = ops_config.OpsConfig(runtime_root=tmp_path, path=tmp_path / ops_config.FILE,
-                               database_url=f"postgresql://looper:s3cret-pw@127.0.0.1:{port}/loopx")
+                               database_url="postgresql://looper:s3cret-pw@127.0.0.1:not-a-port/loopx")
     ops_config.write_private(ops.path, ops_config.render(ops))
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
     serve = ("from pathlib import Path; from looper.agents.serve import serve_agent; "
@@ -55,7 +53,7 @@ def test_serve_without_postgresql_stops_with_the_fix(tmp_path: Path) -> None:
                           timeout=60)
 
     assert proc.returncode == 1, proc.stderr
-    assert f"fail  PostgreSQL  cannot connect to postgresql://looper:***@127.0.0.1:{port}/loopx" in proc.stderr
+    assert "fail  PostgreSQL  cannot connect to postgresql://looper:***@127.0.0.1:not-a-port/loopx" in proc.stderr
     assert "docker run" in proc.stderr and "Traceback" not in proc.stderr
     assert "s3cret-pw" not in proc.stdout + proc.stderr
 
