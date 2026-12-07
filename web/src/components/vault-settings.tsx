@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { AlertTriangle, CheckCircle2, CircleOff } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -62,13 +63,10 @@ export function VaultSettingsSection() {
   }, [saved]);
 
   const testConnection = async () => {
-    // TODO(obs-srv-save-probe): run the same probe the save path uses, then show
-    // reachable, token_ok, root_ok and the error text. Until that probe is part
-    // of this tree, reload the existing settings view. Never send or log the token.
     setProbing(true);
     setError("");
     try {
-      const value = await fetchVaultSettings();
+      const value = await fetchVaultSettings({ probe: true });
       setSettings((current) => current ? { ...current, probe: value.probe ?? null } : value);
     } catch (err) {
       setError(errorText(err));
@@ -143,13 +141,21 @@ export function VaultSettingsSection() {
             <span className="min-w-0">{status}</span>
           </p>
           {settings.backend === "obs-srv" && (
-            <p className="break-words text-xs text-muted-foreground">
-              {settings.obs_srv_scope === "whole_vault"
-                ? "Scope: the whole vault, including personal areas."
-                : settings.obs_srv_scope === "root" && settings.obs_srv_root
-                  ? `Scope: the folder ${settings.obs_srv_root} only.`
-                  : "Scope: not configured. Choose a folder, or the whole vault, and save."}
-            </p>
+            <div className="space-y-1 text-xs text-muted-foreground">
+              {settings.obs_srv_url && (
+                <p className="break-all">
+                  Backend address:{" "}
+                  <code className="font-mono text-foreground">{settings.obs_srv_url}</code>
+                </p>
+              )}
+              <p className="break-words">
+                {settings.obs_srv_scope === "whole_vault"
+                  ? "Scope: the whole vault, including personal areas."
+                  : settings.obs_srv_scope === "root" && settings.obs_srv_root
+                    ? `Scope: the folder ${settings.obs_srv_root} only.`
+                    : "Scope: not configured. Choose a folder, or the whole vault, and save."}
+              </p>
+            </div>
           )}
           <div className="space-y-1.5">
             <label htmlFor={`${id}-backend`} className="text-xs font-medium text-muted-foreground">Backend</label>
@@ -260,12 +266,6 @@ export function VaultSettingsSection() {
   );
 }
 
-function probeWord(value: boolean | null | undefined): string {
-  if (value === true) return "yes";
-  if (value === false) return "no";
-  return "unknown";
-}
-
 /** Drop a token the operator just typed. The stored token is not in the page. */
 function redactToken(text: string, token: string): string {
   const secret = token.trim();
@@ -282,23 +282,43 @@ function ObsSrvProbe({ id, settings, token, probing, disabled, onTest }: {
   disabled: boolean;
   onTest: () => void;
 }) {
-  const probe = settings.probe;
-  const probeError = redactToken(probe?.error ?? "", token);
-  return <div className="space-y-1.5">
-    <p id={`${id}-probe`} className="text-xs font-medium text-muted-foreground">Last connection check</p>
-    <ul aria-labelledby={`${id}-probe`} className="space-y-0.5 text-xs text-muted-foreground">
-      <li>Reachable: {probeWord(probe?.reachable)}</li>
-      <li>Token ok: {probeWord(probe?.token_ok)}</li>
-      <li>Root ok: {probeWord(probe?.root_ok)}</li>
-    </ul>
-    <p role={probeError ? "alert" : "status"}
-       className={probeError ? "break-words text-sm text-destructive" : "text-xs text-muted-foreground"}>
-      {probeError || (probe ? "No error." : "Not tested yet.")}
-    </p>
-    <Button type="button" variant="outline" disabled={disabled} onClick={onTest}>
-      {probing ? "Testing…" : "Test connection"}
-    </Button>
-  </div>;
+  const probe = settings.probe ?? null;
+  const canTest = settings.configured && settings.backend === "obs-srv";
+  const failed = probe !== null && !probe.ok;
+  const passed = probe !== null && probe.ok;
+  const probeError = failed ? redactToken(probe.problem ?? "", token) || "The connection check failed." : "";
+  const ProbeIcon = failed ? AlertTriangle : passed ? CheckCircle2 : CircleOff;
+  return (
+    <div aria-labelledby={`${id}-probe`} className="space-y-2 rounded-md border border-border bg-muted/30 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p id={`${id}-probe`} className="text-xs font-medium text-foreground">Connection check</p>
+        <Badge variant={passed ? "success" : failed ? "destructive" : "outline"}>
+          {passed ? "Connected" : failed ? "Failed" : "Not tested"}
+        </Badge>
+      </div>
+      <p role={failed ? "alert" : "status"}
+         className={`flex items-start gap-2 break-words text-xs ${failed ? "text-destructive" : "text-muted-foreground"}`}>
+        <ProbeIcon aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+        <span className="min-w-0">
+          {failed
+            ? probeError
+            : passed
+              ? `Connected${settings.obs_srv_url ? ` to ${settings.obs_srv_url}` : ""}. Token and vault accepted.`
+              : "Not tested yet. Checks the saved obs-srv connection without saving form edits."}
+        </span>
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" variant="outline" size="sm" disabled={disabled || !canTest} onClick={onTest}>
+          {probing ? "Testing…" : "Test connection"}
+        </Button>
+        {!canTest && (
+          <span className="text-xs text-muted-foreground">
+            Save a valid obs-srv configuration first to test the connection.
+          </span>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function ResidentProfileSwitch() {

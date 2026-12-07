@@ -792,11 +792,12 @@ def _effective(view: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # A files vault keeps the path the Manager already sees. obs-srv has no path: show the
-# backend, URL and scope (a root folder, or the whole vault). Never the token or its file.
+# backend, URL and scope (a root folder, or the whole vault). Never the token, its file, admin URL or probe.
 _MANAGER_VAULT_KEYS = ("configured", "path", "writable", "rules_file", "problem")
 _MANAGER_OBS_SRV_KEYS = ("configured", "backend", "obs_srv_url", "obs_srv_root", "obs_srv_scope",
                          "writable", "rules_file", "problem")
-_MANAGER_VAULT_HIDDEN = ("obs_srv_token", "token", "token_configured", "obs_srv_token_file", "obs_srv_vault")
+_MANAGER_VAULT_HIDDEN = ("obs_srv_token", "token", "token_configured", "obs_srv_token_file", "obs_srv_vault",
+                         "obs_srv_admin_url", "probe")
 
 
 def _knowledge_vault_for_manager(view: Mapping[str, Any]) -> dict[str, Any]:

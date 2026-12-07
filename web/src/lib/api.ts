@@ -5408,22 +5408,20 @@ export interface VaultSettings {
   obs_srv_root?: string | null;
   obs_srv_scope?: "root" | "whole_vault" | null;
   /**
-   * Last obs-srv connection check. Absent until a probe has been stored.
+   * Read-only obs-srv connection check returned when `knowledge_vault.get` is called with `probe: true`.
    * The token is never included.
    */
   probe?: VaultProbe | null;
 }
 
-/** Reachable, token accepted, root present, and the error text. No token. */
+/** Result of a read-only obs-srv connection check (`knowledge_vault.get` with `probe: true`). No token. */
 export interface VaultProbe {
-  reachable: boolean | null;
-  token_ok: boolean | null;
-  root_ok: boolean | null;
-  error: string | null;
+  ok: boolean;
+  problem: string | null;
 }
 
-export async function fetchVaultSettings(): Promise<VaultSettings> {
-  const result = await callV1<VaultSettings>("/api/v1/knowledge_vault/get", {});
+export async function fetchVaultSettings(options?: { probe?: boolean }): Promise<VaultSettings> {
+  const result = await callV1<VaultSettings>("/api/v1/knowledge_vault/get", options?.probe ? { probe: true } : {});
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }

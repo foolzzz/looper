@@ -289,15 +289,16 @@ def test_the_manager_view_shows_obs_srv_backend_url_and_scope_without_a_path_or_
         VAULT_SETTINGS, _COMPACT_VAULT_EXCLUDED, _COMPACT_VAULT_FILES, _COMPACT_VAULT_OBS_SRV)
 
     assert set(_COMPACT_VAULT_FILES["properties"]) == set(VAULT_SETTINGS["properties"]) - set(_COMPACT_VAULT_EXCLUDED)
-    assert {"token_configured", "obs_srv_token_file"} <= set(_COMPACT_VAULT_EXCLUDED)
+    assert {"token_configured", "obs_srv_token_file", "obs_srv_admin_url", "probe"} <= set(_COMPACT_VAULT_EXCLUDED)
     assert "path" not in _COMPACT_VAULT_OBS_SRV["properties"]
     assert {"backend", "obs_srv_url", "obs_srv_root", "obs_srv_scope"} <= set(_COMPACT_VAULT_OBS_SRV["properties"])
-    for hidden in ("token_configured", "obs_srv_token_file", "obs_srv_vault"):
+    for hidden in ("token_configured", "obs_srv_token_file", "obs_srv_vault", "obs_srv_admin_url", "probe"):
         assert hidden not in _COMPACT_VAULT_OBS_SRV["properties"]
 
     token = "obs-srv-token-value"
     vault_view = {**_view(), "configured": True, "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9",
                   "token_configured": True, "obs_srv_token_file": "/tmp/token", "obs_srv_vault": "work",
+                  "obs_srv_admin_url": "http://127.0.0.1:19090", "probe": {"ok": True, "problem": None},
                   "obs_srv_root": "codex-mem", "obs_srv_scope": "root",
                   "path": None, "obs_srv_token": token}
     monkeypatch.setattr(gateway, "settings", AsyncMock(return_value={"enabled": False, "port": None, "aliases": []}))
@@ -313,10 +314,13 @@ def test_the_manager_view_shows_obs_srv_backend_url_and_scope_without_a_path_or_
                      "obs_srv_root": "codex-mem", "obs_srv_scope": "root",
                      "writable": [], "rules_file": None, "problem": None}
     assert "path" not in shown and token not in json.dumps(shown)
-    assert "token_configured" not in shown and "obs_srv_token_file" not in shown
+    for hidden in ("token_configured", "obs_srv_token_file", "obs_srv_admin_url", "probe"):
+        assert hidden not in shown
     api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, shown)
-    with pytest.raises(OpError):
-        api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, {**shown, "obs_srv_token": token})
+    for extra in ({"obs_srv_token": token}, {"obs_srv_admin_url": "http://127.0.0.1:19090"},
+                  {"probe": {"ok": True, "problem": None}}):
+        with pytest.raises(OpError):
+            api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, {**shown, **extra})
 
     vault.settings_view.return_value = {**vault_view, "obs_srv_root": None, "obs_srv_scope": "whole_vault"}
     whole = asyncio.run(settings._settings(call))["knowledge_vault"]

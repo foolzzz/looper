@@ -194,12 +194,11 @@ describe("Knowledge vault settings", () => {
     expect(JSON.parse(String(sent().body))).toMatchObject({ obs_srv_root: null, obs_srv_scope: "whole_vault" });
   });
 
-  it("shows the last obs-srv connection check and does not repeat a typed token", async () => {
-    settings = { ...OBS, probe: { reachable: false, token_ok: false, root_ok: true, error: "secret-value" } };
+  it("shows the saved obs-srv address and a failed connection check without repeating a typed token", async () => {
+    settings = { ...OBS, probe: { ok: false, problem: "secret-value" } };
     await render();
-    expect(container.textContent).toContain("Reachable: no");
-    expect(container.textContent).toContain("Token ok: no");
-    expect(container.textContent).toContain("Root ok: yes");
+    expect(container.textContent).toContain("Backend address: http://obs.local:9000");
+    expect(container.textContent).toContain("Failed");
     expect(container.textContent).toContain("secret-value");
     await edit("obs-srv token", "secret-value");
     const alerts = [...container.querySelectorAll('[role="alert"]')].map((node) => node.textContent ?? "");
@@ -207,29 +206,46 @@ describe("Knowledge vault settings", () => {
     expect(alerts.join("\n")).not.toContain("secret-value");
   });
 
-  it("reloads the settings view to test the connection and does not save or send a token", async () => {
+  it("tests the saved obs-srv connection with probe=true without saving or sending a token", async () => {
     settings = { ...OBS };
     await render();
+    expect(container.textContent).toContain("Backend address: http://obs.local:9000");
     expect(container.textContent).toContain("Not tested yet.");
-    expect(container.textContent).toContain("Reachable: unknown");
-    settings = { ...OBS, probe: { reachable: true, token_ok: true, root_ok: null, error: null } };
+    await edit("obs-srv URL", "http://unsaved.local:9000");
+    settings = { ...OBS, probe: { ok: true, problem: null } };
     await act(async () => button("Test connection").click());
-    expect(container.textContent).toContain("Reachable: yes");
-    expect(container.textContent).toContain("Token ok: yes");
-    expect(container.textContent).toContain("Root ok: unknown");
-    expect(container.textContent).toContain("No error.");
+    expect(container.textContent).toContain("Connected");
+    expect(container.textContent).toContain("Token and vault accepted.");
     const gets = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/v1/knowledge_vault/get"));
     expect(gets).toHaveLength(2);
+    expect(JSON.parse(String(gets[0][1]?.body ?? "{}"))).toEqual({});
+    expect(JSON.parse(String(gets[1][1]?.body ?? "{}"))).toEqual({ probe: true });
     expect(String(gets[1][1]?.body ?? "")).not.toContain("token");
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/api/v1/knowledge_vault/update"))).toBe(false);
-    expect(field("obs-srv URL").value).toBe("http://obs.local:9000");
+    expect(field("obs-srv URL").value).toBe("http://unsaved.local:9000");
   });
 
-  it("does not show the connection check for a local folder", async () => {
+  it("stays untested when a connection check response carries no probe", async () => {
+    settings = { ...OBS };
+    await render();
+    await act(async () => button("Test connection").click());
+    expect(container.textContent).toContain("Not tested yet.");
+    expect(container.textContent).not.toContain("Connected");
+  });
+
+  it("disables Test connection until a valid obs-srv configuration is saved", async () => {
+    settings = { ...OBS, configured: false, problem: "scope is not configured" };
+    await render();
+    expect(button("Test connection").disabled).toBe(true);
+    expect(container.textContent).toContain("Save a valid obs-srv configuration first");
+  });
+
+  it("does not show the connection check or backend address for a local folder", async () => {
     settings = CONFIGURED;
     await render();
     expect(button("Test connection")).toBeUndefined();
-    expect(container.textContent).not.toContain("Last connection check");
+    expect(container.textContent).not.toContain("Connection check");
+    expect(container.textContent).not.toContain("Backend address:");
   });
 
   it("does not send the admin address, so the server keeps the stored one", async () => {
