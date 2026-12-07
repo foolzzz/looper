@@ -103,7 +103,7 @@ def test_request_retries_telegram_429_before_ptb_parsing():
 
 
 @pytest.mark.parametrize('failure,expected', [('connect', 'transient'), ('timeout', 'unknown'),
-                                             ('http_408', 'unknown'), ('rejected', 'rejected')])
+                                             ('rejected', 'rejected')])
 def test_request_classifies_delivery_certainty(failure, expected):
     import httpx
     from telegram.error import NetworkError
@@ -114,8 +114,6 @@ def test_request_classifies_delivery_certainty(failure, expected):
         async def http(**kwargs):
             if failure == 'rejected':
                 return 400, b'{"ok":false,"description":"Bad Request"}'
-            if failure == 'http_408':
-                return 408, b'{"ok":false,"description":"Request Timeout"}'
             cause = httpx.ConnectError('connect failed') if failure == 'connect' else httpx.ReadTimeout('lost')
             raise NetworkError('synthetic network error') from cause
 
@@ -672,3 +670,25 @@ def test_replay_with_outbox_enabled_keeps_uncertain_direct_part(tmp_path, monkey
             await bot2.stop()
             await bus2.shutdown()
     run_db(check, monkeypatch)
+
+
+def test_request_classifies_http_408_as_unknown():
+    from looper.agents.channels.outbound import ErrorClass, classify
+    from looper.agents.channels.telegram_request import GatedRequest, TelegramWriteError
+
+    async def run():
+        async def http(**kwargs):
+            return 408, b'{"ok":false,"description":"Request Timeout"}'
+
+        class Once:
+            async def write(self, kind, call):
+                return await call()
+
+        request = GatedRequest(Once(), enabled=lambda: True, inner=http)
+        try:
+            with pytest.raises(TelegramWriteError) as caught:
+                await request.do_request('https://synthetic.invalid/sendMessage', method='POST')
+            assert classify(caught.value)[0] == ErrorClass.UNKNOWN
+        finally:
+            await request.shutdown()
+    asyncio.run(run())
