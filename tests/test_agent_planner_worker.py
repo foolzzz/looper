@@ -19,6 +19,7 @@ from agent_fixtures import profile_json
 
 from fake_claude import fake_claude
 from library_fixtures import ALPHA_SKILL, DEMO_PLUGIN, plugin_dirs
+from looper.agents import proc_tree
 from looper.agents.bus import MessageBus
 from looper.agents.claude_cli import ISOLATION_ID, isolation_args
 from looper.agents.message import (
@@ -340,14 +341,14 @@ def _start_warm(monkeypatch: pytest.MonkeyPatch, claude: str) -> list[asyncio.su
     """
     subprocess.run([claude], check=True, env={**os.environ, "WARM_UP": "1"})
     started: list[asyncio.subprocess.Process] = []
-    real_exec = asyncio.create_subprocess_exec
+    real_exec = proc_tree._start_process
 
     async def _start(program: str, *_args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
         process = await real_exec(program, **kwargs)
         started.append(process)
         return process
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _start)
+    monkeypatch.setattr(proc_tree, "_start_process", _start)
     return started
 
 
@@ -947,13 +948,13 @@ class TestWorkerHarnessAndLaunch:
         self._settings(agent_db, env=[{"key": "LOOPER_TEST_FLAVOUR", "value": "mint"}])
         monkeypatch.setenv("LOOPER_SERVER_SIDE", "kept")
         launched: list[dict[str, Any]] = []
-        real_exec = asyncio.create_subprocess_exec
+        real_exec = proc_tree._start_process
 
         async def _exec(*args: Any, **kwargs: Any) -> Any:
             launched.append(kwargs)
             return await real_exec(*args, **kwargs)
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec)
+        monkeypatch.setattr(proc_tree, "_start_process", _exec)
         for verify in (False, True):
             _run_step(verify=verify)
         assert len(launched) == 2

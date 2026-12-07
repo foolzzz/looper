@@ -29,16 +29,19 @@ def test_metrics_setting_is_high_risk_and_separate_from_manager_tools():
 def test_metrics_switch_is_operator_only_and_reloadable(monkeypatch, tmp_path):
     async def check(pool):
         async with v1_api(tmp_path, pool) as call:
+            await chat_settings.load()  # the view as a started service reads it (no stored rows)
             previous = await chat_settings.settings_view()
             for action in ("get", "update"):
                 status, body = await call(f"manager_metrics_settings.{action}",
                                           {"enabled": True} if action == "update" else {}, client=True)
                 assert status == 403 and body["error"]["code"] == "forbidden"
                 assert await pool.fetchval("SELECT count(*) FROM system_settings") == 0
-            assert (await call("manager_metrics_settings.get"))[1]["result"] == {"enabled": False}
+            assert (await call("manager_metrics_settings.get"))[1]["result"] == {
+                "enabled": False, "enabled_is_default": True}
             for value in (True, False, None):
                 status, body = await call("manager_metrics_settings.update", {"enabled": value})
-                assert status == 200 and body["result"] == {"enabled": bool(value)}
+                assert status == 200 and body["result"] == {
+                    "enabled": bool(value), "enabled_is_default": value is None}
                 chat_settings.set_metrics_enabled(not bool(value))
                 await chat_settings.load()
                 assert chat_settings.metrics_enabled() is bool(value)

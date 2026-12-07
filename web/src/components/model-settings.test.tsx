@@ -105,6 +105,21 @@ async function add(protocol = "openai-chat", name = "exact[1m]") {
 async function submit() { await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))); }
 const edit = (protocol = "openai-chat") => click(`Edit model exact[1m] (${protocol})`);
 
+it("adds an operator-entered model to the empty Agy login catalog", async () => {
+  data.providers = [provider({
+    vendor_type: "agy-login", auth: "oauth", oauth_runtime_type: "agy", builtin: true, api_key: null,
+    endpoints: [{ protocol: "openai-responses", base_url: "", use_runtime_default: false }], endpoint_count: 1,
+  })];
+  await open();
+  await add("openai-responses", "operator-selected-model");
+  await submit();
+  expect(writes[0]).toEqual({
+    url: "/api/v1/models/add_many", method: "POST",
+    body: { provider_id: "provider-1", models: [{ name: "operator-selected-model", protocol: "openai-responses" }] },
+  });
+  expect(container.textContent).toContain("operator-selected-model");
+});
+
 it("places models only inside the expanded provider and scopes them to that account", async () => {
   data.models = [model(), model({ model_id: "model-other", provider_id: "other", name: "Other account model" })];
   await render(); expect(container.textContent).not.toContain("exact[1m]");

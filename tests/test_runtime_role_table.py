@@ -20,7 +20,8 @@ from looper.agents.model_uses import _role_reasons
 from looper.agents.profile_registry import RegistryError, check_roles, servable_roles
 
 OPENED_ON_DSH = {"outbound_check", "memory_draft", "memory_retro", "processor", "leads_check"}
-# The second exception: DSH no longer serves the task Manager (it needs a Claude Code sandbox).
+# The second exception: the CLI path of DSH does not serve the task Manager (only the runner path does, see
+# ``test_the_runner_path_serves_the_task_manager_and_the_cli_path_does_not``).
 CLOSED_ON_DSH = {"task_manager"}
 # The two roles whose result is read as extracted items (the processor's four uses and the leads check).
 EXTRACTION_ROLES = {"processor", "leads_check"}
@@ -41,6 +42,22 @@ BEFORE = {
         "reviewer": (None, []),
         "task_manager": ("Agent Profile 'p' cannot run the task_manager: the ACP reviewer (pilot) runtime runs only the reviewer", ['runtime_excludes_role', 'runtime_lacks_resident_session', 'runtime_lacks_role_capabilities']),
         "worker": ("Agent Profile 'p' cannot run the worker: the ACP reviewer (pilot) runtime runs only the reviewer", ['runtime_excludes_role']),
+    },
+    "agy": {
+        "servable": ['worker', 'reviewer'],
+        "advice_check": ("Agent Profile 'p' cannot run the advice_check: its runtime 'agy' (Agy) lacks no_tools, which a advice_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "advisor": ("Agent Profile 'p' cannot run the advisor: its runtime 'agy' (Agy) lacks no_tools, which a advisor needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "explorer": ("Agent Profile 'p' cannot run the explorer: its runtime cannot enforce read-only exploration", ['read_only_not_enforced']),
+        "leads_check": ("Agent Profile 'p' cannot run the leads_check: its runtime 'agy' (Agy) lacks no_tools, which a leads_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "manager": ("Agent Profile 'p' cannot run the manager: its runtime 'agy' (Agy) lacks resident_session, resume, which a manager needs (resident_session, resume)", ['runtime_lacks_resident_session', 'runtime_lacks_resume']),
+        "memory_draft": ("Agent Profile 'p' cannot run the memory_draft: its runtime 'agy' (Agy) lacks no_tools, which a memory_draft needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "memory_retro": ("Agent Profile 'p' cannot run the memory_retro: its runtime 'agy' (Agy) lacks no_tools, which a memory_retro needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "outbound_check": ("Agent Profile 'p' cannot run the outbound_check: its runtime 'agy' (Agy) lacks no_tools, which a outbound_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "planner": ("Agent Profile 'p' cannot run the planner: its runtime 'agy' (Agy) lacks resident_session, resume, which a planner needs (resident_session, resume)", ['runtime_lacks_resident_session', 'runtime_lacks_resume']),
+        "processor": ("Agent Profile 'p' cannot run the processor: its runtime 'agy' (Agy) lacks no_tools, which a processor needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "reviewer": (None, []),
+        "task_manager": ("Agent Profile 'p' cannot run the task_manager: its runtime 'agy' (Agy) lacks resident_session, resume, which a task_manager needs (resident_session, resume)", ['runtime_lacks_resident_session', 'runtime_lacks_resume']),
+        "worker": (None, []),
     },
     "api": {
         "servable": ['manager'],
@@ -260,3 +277,16 @@ def test_a_runtime_that_declares_no_shapes_serves_every_role():
     claude = runtimes.ADAPTERS["claude-code"]
     assert claude.result_shapes is None and runtimes.served_roles(claude) is None
     assert all(runtimes.serves_role(claude, role) for role in ROLES)
+
+
+def test_the_runner_path_serves_the_task_manager_and_the_cli_path_does_not(monkeypatch):
+    from looper.agents.runtimes.dsh import DshRuntime
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+
+    for adapter, served in ((DshRuntime(), False), (DshRunnerRuntime(None, dsh=None), True)):
+        monkeypatch.setitem(runtimes.ADAPTERS, "dsh", adapter)
+        assert runtimes.serves_role(adapter, "task_manager") is served
+        assert (_check("dsh", "task_manager") is None) is served
+        assert ([r.value for r in _role_reasons(_profile("dsh"), AgentType.TASK_MANAGER)] == []) is served
+        # every other role is served the same by both
+        assert all(runtimes.serves_role(adapter, role) for role in ROLES if role != "task_manager")

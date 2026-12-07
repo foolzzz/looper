@@ -64,9 +64,9 @@ async def capture(pool, root, monkeypatch, *, routing: bool, legacy_router=None)
         settled = []
         original = chat.bus.settle_handled
 
-        def settle(envelope):
+        async def settle(envelope):
             settled.append(envelope.message_id)
-            original(envelope)
+            await original(envelope)
 
         monkeypatch.setattr(chat.bus, "settle_handled", settle)
         await chat.bus.start()

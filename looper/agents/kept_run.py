@@ -4,21 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
+from typing import BinaryIO
 
 import looper
-from . import keeper, proc_tree
+from . import file_io, keeper, output_gate, proc_tree, thread_spawn, worker_confinement
 from .agent_settings import AgentType
 from .keeper.client import KeeperClient, KeeperGone
 from .keeper.protocol import ErrorCode, KeeperError, MAX_STDIN_BYTES, Stream
+from .process_confinement import ConfinementError, ConfinementReason
 from .runtimes.channel import RunStartError, RunStartTimeout
 
 logger = logging.getLogger(__name__)
@@ -39,6 +43,33 @@ def _keeper_log_tail(path: Path) -> str:
         return f"<unreadable: {exc}>"
 
 
+def _write_child_environment(directory: Path, environment: dict[str, str]) -> BinaryIO:
+    source = tempfile.TemporaryFile(dir=directory)
+    try:
+        source.write(json.dumps(environment).encode("utf-8"))
+        source.seek(0)
+        return source
+    except BaseException:
+        source.close()
+        raise
+
+
+async def _child_environment_source(directory: Path, environment: dict[str, str]) -> BinaryIO:
+    creating = asyncio.create_task(file_io.run(_write_child_environment, directory, environment))
+    try:
+        return await asyncio.shield(creating)
+    except asyncio.CancelledError:
+        # Finish the file operation before launch cleanup can remove its directory.
+        while not creating.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait((creating,))
+        if not creating.cancelled() and creating.exception() is None:
+            creating.result().close()
+        raise
+    except OSError as exc:
+        raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, str(exc)) from exc
+
+
 class KeptRunState(StrEnum):
     STARTING = "starting"
     ATTACHED = "attached"
@@ -54,6 +85,28 @@ class DetachKind(StrEnum):
     FINISHING = "finishing"
     NOT_ATTACHED = "not_attached"
     LOST = "lost"
+    # A guarded detach found that its controller no longer holds the keeper, or a detach record already exists.
+    SUPERSEDED = "superseded"
+
+
+def _create_json(path: Path, data: dict) -> None:
+    """``keeper.write_json`` that never replaces a file: FileExistsError when ``path`` exists (the link is atomic)."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.new")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        keeper._write_all(fd, json.dumps(data, ensure_ascii=True).encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -120,6 +173,24 @@ class KeptStream:
         self.eof_delivered = False
         self.replay_until: int | None = None
         self.replay_finished = asyncio.Event()
+        # Bytes the consumer read but has not handed on while it waits at the closed output gate (``wait_at_gate``).
+        self.held = 0
+        self.handed_off = False
+
+    async def wait_at_gate(self, held: int) -> None:
+        """The consumer's wait while run output is not consumed (``output_gate``), ``held`` being what it read and has
+        not handed on yet. Waiting there, it has processed everything before ``delivered - held`` (what it has not
+        read yet was never delivered), as when it waits in ``read``: ``idle`` says so, and a detach may record that
+        offset. Once the stream was handed to the next controller the consumer never goes on (its task is
+        cancelled)."""
+        if output_gate.paused():
+            self.held = held
+            self.idle.set()
+            await output_gate.wait_open()
+            self.held = 0
+            self.idle.clear()  # it goes on: what it hands on or reads next is not processed yet
+        if self.handed_off:
+            await asyncio.Future()
 
     def feed(self, offset, data):
         if offset != self.offset or self._eof:
@@ -155,6 +226,7 @@ class KeptStream:
     async def read(self, n=-1) -> bytes:
         if n == 0:
             return b""
+        self.held = 0
         while not self._readable:
             if (self.replay_until is not None and not self.replay_finished.is_set()
                     and self.delivered == self.replay_until):
@@ -256,16 +328,24 @@ class KeptProcess:
 
 class KeptRun:
     def __init__(self, runtime, command, *, launch, cwd, session_dir, label, run_dir,
-                 runtime_root, epoch, on_stale: Callable[[str], None], grant: dict | None = None):
+                 runtime_root, epoch, on_stale: Callable[[str], None], grant: dict | None = None,
+                 prompt_file: Path | None = None, project_id: str | None = None,
+                 confinement_host: worker_confinement.Host | None = None):
         from looper import components
 
         self._runtime, self._command, self._launch = runtime, command, launch
         self._cwd, self._session_dir, self._label = cwd, session_dir, label
+        self._prompt_file, self._project_id = prompt_file, project_id
+        self._confinement_host = confinement_host
         self.run_dir, self._runtime_root = Path(run_dir), Path(runtime_root)
         self._epoch, self._on_stale = epoch, on_stale
         self._grant = grant
         self.state = KeptRunState.STARTING
+        # False once a write of what this run's output produced failed and was dropped: the delivered offset then
+        # runs ahead of what is stored, so ``detach`` must not record it.
+        self.clean = True
         self._client = KeeperClient()
+        self._client.hold = output_gate.wait_open
         self._process = KeptProcess(self)
         self._keeper_process = self._channel = None
         self._finished = asyncio.Event()
@@ -287,6 +367,12 @@ class KeptRun:
     @property
     def command(self):
         return self._command
+
+    @property
+    def launch_record(self):
+        if record := self.manifest.get("process_confinement"):
+            return {"process_confinement": record}
+        return {}
 
     @property
     def pid(self):
@@ -432,6 +518,13 @@ class KeptRun:
         self._check_launch()
         created = False
         try:
+            confined = await worker_confinement.prepare(
+                self.command, host=self._confinement_host, runtime_root=self._runtime_root, project_id=self._project_id,
+                cwd=self._cwd, launch=self._launch, env=self._launch.environment(),
+                prompt_file=self._prompt_file, session_dir=self._session_dir)
+            self._check_launch()
+            if confined.record:
+                self.manifest["process_confinement"] = confined.record
             self.run_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.run_dir.mkdir(mode=0o700)
             created = True
@@ -442,11 +535,26 @@ class KeptRun:
             fd = os.open(self.run_dir / keeper.LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 spawned = asyncio.get_running_loop().time()
-                self._keeper_process = await asyncio.create_subprocess_exec(
-                    *keeper.boot_argv(sys.executable, Path(looper.__file__).resolve().parent.parent,
-                                      self.run_dir, self._runtime_root, str(self._cwd), self.command),
-                    env=self._launch.environment(), stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL, stderr=fd, cwd=self.run_dir, start_new_session=True)
+                with contextlib.ExitStack() as stack:
+                    environment = confined.environment
+                    boot_options = {}
+                    inherited_fds = {}
+                    if confined.record and confined.record["mode"] == "enforced":
+                        # The keeper runs on the host. Hand the runtime environment to its child
+                        # separately so the runtime's variables never configure the keeper itself.
+                        source = stack.enter_context(await _child_environment_source(self.run_dir, environment))
+                        self._check_launch()
+                        descriptor = source.fileno()
+                        boot_options["child_env_fd"] = descriptor
+                        inherited_fds["pass_fds"] = (descriptor,)
+                        environment = {"PATH": os.defpath}
+                    self._keeper_process = await thread_spawn.start(
+                        *keeper.boot_argv(sys.executable, Path(looper.__file__).resolve().parent.parent,
+                                          self.run_dir, self._runtime_root, str(self._cwd), confined.argv,
+                                          **boot_options),
+                        env=environment, stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL, stderr=fd, cwd=self.run_dir, start_new_session=True,
+                        **inherited_fds)
             finally:
                 os.close(fd)
             deadline = spawned + KEEPER_START_TIMEOUT_S
@@ -589,10 +697,23 @@ class KeptRun:
             if record.get("started") == state["child_started"]:
                 path.unlink(missing_ok=True)
 
-    async def detach(self, *, epoch: int, timeout: float) -> DetachOutcome:
+    def mark_dirty(self) -> None:
+        self.clean = False
+
+    def _still_ours(self, epoch: int) -> bool:
+        """For a guarded detach: the keeper's state file still names ``epoch`` as its controller."""
+        state = keeper.read_json(self.run_dir / keeper.STATE) or {}
+        return type(state.get("controller_epoch")) is int and state["controller_epoch"] == epoch
+
+    async def detach(self, *, epoch: int, timeout: float, guarded: bool = False) -> DetachOutcome:
+        """Record where the next controller resumes consuming (``detach.json``) and let go of the run.
+
+        ``guarded`` (a control plane that is giving up its lock without a planned stop): the record is written only
+        while the keeper's state file still names ``epoch`` as its controller, and never over an existing record, so
+        nothing written late by a replaced control plane can be believed by its successor."""
         if self.state is not KeptRunState.ATTACHED:
             return DetachOutcome(DetachKind.LOST if self.state is KeptRunState.LOST else DetachKind.NOT_ATTACHED)
-        if self._ending:
+        if self._ending or not self.clean:
             return DetachOutcome(DetachKind.BUSY)
         stream, stdin = self._process.stdout, self._process.stdin
         if stdin.inflight is not None:
@@ -614,15 +735,29 @@ class KeptRun:
             if stream._eof:
                 stream.resume()
                 return DetachOutcome(DetachKind.FINISHING)
-            if self._ending or stdin.inflight is not None:
+            # A write dropped while waiting makes the offset run ahead of what is stored; a consumer let through the
+            # output gate meanwhile is handing on what it held.
+            if self._ending or stdin.inflight is not None or not self.clean or not stream.idle.is_set():
                 stream.resume()
                 return DetachOutcome(DetachKind.BUSY)
             # A second restart must retain the prefix persisted before this replay began.
-            consumed = max(stream.delivered, stream.replay_until or 0)
-            keeper.write_json(self.run_dir / keeper.DETACH, {
-                "format": 1, "epoch": epoch, "consumed": {"stdout": consumed},
-                "stdin_offset": stdin.offset, "at": datetime.now(timezone.utc).isoformat(),
-            })
+            consumed = max(stream.delivered - stream.held, stream.replay_until or 0)
+            record = {"format": 1, "epoch": epoch, "consumed": {"stdout": consumed},
+                      "stdin_offset": stdin.offset, "at": datetime.now(timezone.utc).isoformat()}
+            if guarded:
+                # Checked and written with no await in between; a successor adopts only after reading a record,
+                # so it cannot take the keeper over between the check and the write.
+                if not self._still_ours(epoch):
+                    stream.resume()
+                    return DetachOutcome(DetachKind.SUPERSEDED)
+                try:
+                    _create_json(self.run_dir / keeper.DETACH, record)
+                except FileExistsError:
+                    stream.resume()
+                    return DetachOutcome(DetachKind.SUPERSEDED)
+            else:
+                keeper.write_json(self.run_dir / keeper.DETACH, record)
+            stream.handed_off = True
         except (TimeoutError, OSError):
             stream.resume()
             return DetachOutcome(DetachKind.BUSY)
@@ -631,7 +766,10 @@ class KeptRun:
             raise
         self.state = KeptRunState.DETACHED
         await self._client.close()
-        await self._client.wait_closed()
+        if not output_gate.paused():
+            # While output is paused the client holds its queued callbacks at the gate, and once detached each of
+            # them is a no-op: waiting for them would last as long as the pause.
+            await self._client.wait_closed()
         return DetachOutcome(DetachKind.DETACHED, consumed)
 
     async def end(self):

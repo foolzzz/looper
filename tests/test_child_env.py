@@ -137,7 +137,7 @@ def _launch(runtime: str, auth: str) -> Launch:
         if auth != "login":
             resolved = _api_key_model(runtime, auth, "opus")
             profile = replace(profile, model_id=resolved.model.id, resolved_model=resolved)
-        launch = Launch(AgentSettings(profile=profile))
+        launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
     elif runtime == "codex":
         launch = codex_launch(provider=_login_provider() if auth == "login" else _api_key_model(runtime, auth, "gpt-5.5"))
     elif runtime == "grok":
@@ -282,7 +282,7 @@ def test_dsh_child_uses_private_homes_and_explicit_binding(tmp_path, monkeypatch
     provider = replace(DSH_PROVIDER, env=overrides + (("PROVIDER_SETTING", "bound"), ("LOOPER_AGENT_TOKEN", token)))
     profile = resolved_profile("test", "test", RuntimeSpec("test", "test", dsh_policy.type),
                                replace(DSH_PROVIDER, env=(("PROVIDER_SETTING", "bound"),)), "deepseek-flash")
-    launch = _with_stored_env(Launch(AgentSettings(profile=profile, env=overrides + (("RUN_SETTING", "configured"),))),
+    launch = _with_stored_env(Launch(AgentSettings(profile=profile, env=overrides + (("RUN_SETTING", "configured"),)), use_id="task_manager"),
                               *overrides, ("LOOPER_AGENT_TOKEN", token))
     home = dsh.write_home(tmp_path / ".local", {"looper.yml": '{"apiKeyEnv":"DEEPSEEK_API_KEY"}\n',
                           "prompt.md": "A synthetic prompt with {{literal}} text.\n"}, owner="child")
@@ -336,7 +336,7 @@ def test_dsh_missing_binding_key_cannot_fall_back_to_project_dotenv(tmp_path, mo
                                replace(DSH_PROVIDER, api_key=None), "deepseek-flash")
     # The registry refuses a blank key; a row stored before that rule could still hold one.
     object.__setattr__(profile.resolved_model.provider, "api_key", key)
-    launch = Launch(AgentSettings(profile=profile))
+    launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
     with pytest.raises(RuntimeUnsupported, match="API key") as failure:
         dsh.environment(launch, home)
     assert "synthetic-project-key" not in repr(failure.value)

@@ -238,10 +238,11 @@ def test_a_v1_operations_level_is_its_own(monkeypatch: pytest.MonkeyPatch, tmp_p
 
 
 @pytest.mark.parametrize("action", ["update", "run", "confirm_target"])
-def test_a_v1_stored_external_target_is_reviewed_and_linked(
+def test_a_v1_client_write_of_a_stored_external_target_is_refused_before_any_review(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str,
 ) -> None:
     from looper.agents import outbound_hook
+    from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 
     async def test(pool: Any) -> None:
         await _schedule(pool, tmp_path)
@@ -254,11 +255,14 @@ def test_a_v1_stored_external_target_is_reviewed_and_linked(
             arguments["fields"] = {"requirement": "Summarize the week."}
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call(f"schedule_admin.{action}", arguments, client=True)
-        assert status == 403 and answer["error"]["code"] == "blocked", answer
-        review = await pool.fetchrow("SELECT target_kind, target, manager_action_id FROM outbound_reviews")
-        assert (review["target_kind"], review["target"]) == ("notify_target", "lark:oc_partners")
-        trail = await pool.fetchrow("SELECT tool, error_code FROM manager_actions WHERE id = $1",
-                                    review["manager_action_id"])
-        assert tuple(trail) == (f"schedule_admin.{action}", "blocked")
+        assert status == 403, answer
+        assert answer == {"status": "error", "error": {"code": "forbidden", "message": CLIENT_REFUSAL}}
+        # the policy refuses first: no outbound review ran, nothing was classified, the schedule is unchanged
+        assert await pool.fetchval("SELECT count(*) FROM outbound_reviews") == 0 and _seen(tmp_path) == []
+        trail = await pool.fetchrow("SELECT tool, status, error_code FROM manager_actions "
+                                    "WHERE tool = $1", f"schedule_admin.{action}")
+        assert tuple(trail) == (f"schedule_admin.{action}", "error", "forbidden")
+        row = await pool.fetchrow("SELECT enabled, requirement FROM schedules WHERE name = 'daily'")
+        assert not row["enabled"] and row["requirement"] == "Summarize the day."
 
     run_db(test, monkeypatch, setup=_setup)

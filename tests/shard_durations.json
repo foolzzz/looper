@@ -219,7 +219,7 @@
   "tests/test_chat_targets.py": 0.0,
   "tests/test_child_env.py": 0.9,
   "tests/test_ci_environment.py": 0.0,
-  "tests/test_ci_shards.py": 180.2,
+  "tests/test_ci_shards.py": 660.0,
   "tests/test_claude_cli.py": 7.3,
   "tests/test_claude_code_address.py": 6.5,
   "tests/test_claude_code_entry.py": 10.9,

@@ -46,12 +46,12 @@ def test_setting_is_default_off_persisted_loaded_and_reset(settings):
     async def check():
         await chat_settings.load()
         assert chat_settings.delivery_guard_enabled() is False
-        assert await chat_settings.update_delivery_guard(True) == {"enabled": True}
+        assert await chat_settings.update_delivery_guard(True) == {"enabled": True, "enabled_is_default": False}
         assert stored[chat_settings.DELIVERY_GUARD_KEY] == "true"
         chat_settings.set_delivery_guard_enabled(False)
         await chat_settings.load()
         assert chat_settings.delivery_guard_enabled() is True
-        assert await chat_settings.update_delivery_guard(False) == {"enabled": False}
+        assert await chat_settings.update_delivery_guard(False) == {"enabled": False, "enabled_is_default": False}
         assert stored[chat_settings.DELIVERY_GUARD_KEY] == "false"
         await chat_settings.update_delivery_guard(None)
         assert chat_settings.DELIVERY_GUARD_KEY not in stored
@@ -78,9 +78,13 @@ def test_default_off_preserves_chat_settings_view_and_writes(settings):
     async def check():
         await chat_settings.load()
         assert await chat_settings.settings_view() == {
-            "stop_enabled": False, "completion_turns": "off", "research_order": False, "ledger_enabled": False}
+            "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True,
+            "research_order": False, "research_order_is_default": True,
+            "ledger_enabled": False, "ledger_enabled_is_default": True}
         assert await chat_settings.update({"research_order": False}) == {
-            "stop_enabled": False, "completion_turns": "off", "research_order": False, "ledger_enabled": False}
+            "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True,
+            "research_order": False, "research_order_is_default": False,
+            "ledger_enabled": False, "ledger_enabled_is_default": True}
         assert settings[1] == [{"manager.research_order": "false"}]
         with pytest.raises(ValueError, match="unknown setting"):
             chat_settings.checked({"delivery_guard_enabled": True})
@@ -116,11 +120,11 @@ def test_operator_reads_and_updates_through_v1(tmp_path, monkeypatch, settings):
         await chat_settings.load()
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            for action, body, expected in (("get", {}, False), ("update", {"enabled": True}, True),
-                                           ("get", {}, True), ("update", {"enabled": None}, False)):
+            for action, body, expected, is_default in (("get", {}, False, True), ("update", {"enabled": True}, True, False),
+                                                        ("get", {}, True, False), ("update", {"enabled": None}, False, True)):
                 status, _, answer = await _send(server, f"POST /api/v1/delivery_guard/{action}",
                                                 _bearer(TOKEN), json.dumps(body))
-                assert status == 200 and answer["result"] == {"enabled": expected}, answer
+                assert status == 200 and answer["result"] == {"enabled": expected, "enabled_is_default": is_default}, answer
     asyncio.run(check())
 
 
@@ -151,12 +155,17 @@ def test_chat_settings_reject_session_routing_without_writing(tmp_path, monkeypa
         assert chat_settings.stop_enabled() is False
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            for token in (TOKEN, CLIENT_TOKEN):
-                status, _, answer = await _send(server, "POST /api/v1/chat_settings/update", _bearer(token),
-                                                json.dumps({"stop_enabled": True, **body}))
-                assert status == 400 and answer["error"]["code"] == "invalid"
-                assert "unknown setting" in answer["error"]["message"]
-                assert settings == ({}, [])
+            status, _, answer = await _send(server, "POST /api/v1/chat_settings/update", _bearer(TOKEN),
+                                            json.dumps({"stop_enabled": True, **body}))
+            assert status == 400 and answer["error"]["code"] == "invalid"
+            assert "unknown setting" in answer["error"]["message"]
+            assert settings == ({}, [])
+            # a client is refused by the client policy (the operator's setting waits for the operator) before
+            # the body is validated
+            status, _, answer = await _send(server, "POST /api/v1/chat_settings/update", _bearer(CLIENT_TOKEN),
+                                            json.dumps({"stop_enabled": True, **body}))
+            assert status == 403 and answer["error"]["code"] == "forbidden"
+            assert settings == ({}, [])
     asyncio.run(check())
 
 

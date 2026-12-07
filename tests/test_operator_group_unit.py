@@ -96,12 +96,12 @@ def test_denied_tools_are_the_stored_content_readers() -> None:
         session_search.TOOL_NAME, leads.LEADS_TOOL, *manager_vault.TOOL_NAMES, memory_propose.TOOL_NAME,
         reminders.LIST, "looper_config_export", *attention_ack.TOOL_NAMES})
     key = f"group:channel-lark:oc_x~{'a' * 16}"
-    assert session_visibility.denied_tools(key, manager_id=DEFAULT_MANAGER_ID) == session_visibility.OPERATOR_GROUP_DENIED_TOOLS
+    assert session_visibility.denied_tools(session_routing.parse_key_text(key), manager_id=DEFAULT_MANAGER_ID) == session_visibility.OPERATOR_GROUP_DENIED_TOOLS
     for other in ("main", "group:channel-lark:oc_x", "client:api:c1", "dm:channel-lark:oc_x"):
-        assert session_visibility.denied_tools(other, manager_id=DEFAULT_MANAGER_ID) == frozenset()
-    assert session_visibility.denied_tools(key, manager_id="scenario") == frozenset()
-    assert session_visibility.for_session(key, manager_id=DEFAULT_MANAGER_ID) is None
-    assert session_visibility.for_session("group:channel-lark:oc_x", manager_id=DEFAULT_MANAGER_ID) is not None
+        assert session_visibility.denied_tools(session_routing.parse_key_text(other), manager_id=DEFAULT_MANAGER_ID) == frozenset()
+    assert session_visibility.denied_tools(session_routing.parse_key_text(key), manager_id="scenario") == frozenset()
+    assert session_visibility.for_session(session_routing.parse_key_text(key), manager_id=DEFAULT_MANAGER_ID) is None
+    assert session_visibility.for_session(session_routing.parse_key_text("group:channel-lark:oc_x"), manager_id=DEFAULT_MANAGER_ID) is not None
 
 
 def test_the_operator_group_inputs_exclude_main_context() -> None:

@@ -115,7 +115,7 @@ def _model_launch():
                       input_usd_per_mtok=2)
     resolved = ResolvedModel(model, provider, Endpoint(provider.id, model.protocol, "https://example.invalid"))
     profile = ResolvedAgentProfile("profile-test", "test", BUILTIN_RUNTIME, model.id, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 def test_launch_records_identity_and_the_prices_used_without_credentials() -> None:
@@ -148,7 +148,7 @@ def test_subscription_records_preserve_auth_and_the_runtime_cost_rule(normalized
     from looper.agents.profile_registry import builtin_resolved_profile
     from looper.agents.runtimes.pricing import PRICES_AS_OF
 
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile())) if normalized else Launch()
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager") if normalized else Launch(use_id="task_manager")
     record = launch.record()
     assert record["profile"]["provider"]["auth"] == "oauth"
     assert record["pricing"] == {"cost_source": "runtime", "rule": "runtime_reported",
@@ -293,7 +293,10 @@ def test_registry_price_edits_and_deletion_do_not_reprice_a_run_or_its_history(
         ended = await llm_records.get_record(recorder.record_id, pool=pool)
         assert ended["cost_usd"] == 6.4 and ended["input_tokens"] == ended["output_tokens"] == 1_000_000
         assert ended["model"] == "glm-5.3-20261001[1m]"
-        assert ended["metadata"] == {**opened["metadata"], "model_reported": "glm-5.3-20261001[1m]"}
+        assert ended["metadata"] == {
+            **opened["metadata"], "model_reported": "glm-5.3-20261001[1m]",
+            "models_reported": ["glm-5.3-20261001[1m]"],
+        }
         assert await llm_records.get_record(historical_id, pool=pool) == historical
 
     run_db(test, monkeypatch)

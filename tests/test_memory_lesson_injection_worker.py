@@ -15,7 +15,7 @@ from looper.agents.tiers import worker
 from looper.agents.runtimes import ADAPTERS
 from looper.agents.runtimes.claude_code import ClaudeCodeRuntime
 from tests.run_handle_support import ScriptedRun
-from tests.worker_preparation_support import _configured_pool, _item
+from tests.worker_preparation_support import _baseline_launch, _configured_pool, _item
 
 
 LESSONS = "## Lessons from earlier tasks in this project\n- M-0001 (11-01): Run the build first — it produces inputs"
@@ -221,7 +221,7 @@ def test_disabled_prepare_matches_the_fixed_revision(tmp_path, monkeypatch, agen
                       if isinstance(node, ast.ClassDef) and node.name == "WorkerPool")
     method = next(node for node in definition.body
                   if isinstance(node, ast.AsyncFunctionDef) and node.name == "_prepare")
-    namespace = dict(vars(worker))
+    namespace = dict(vars(worker), Launch=_baseline_launch)
     exec(compile(ast.Module(body=[method], type_ignores=[]), "fixed-worker-prepare", "exec"), namespace)
     async def scenario():
         item = _item(tmp_path / "work")

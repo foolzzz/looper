@@ -64,7 +64,7 @@ async def _enable(pool, tmp_path, targets, *, enabled: bool = True, tasks: bool 
 
 
 def _agent(tmp_path, monkeypatch, *, task_id: str = "task-off"):
-    agent = planner.PlannerAgent(task_id=task_id, runtime_root=tmp_path, ops=object())
+    agent = planner.PlannerAgent(task_id=task_id, runtime_root=tmp_path, ops=SimpleNamespace(revoke=lambda token: None))
     agent._token = "planner.test"
     agent._read_execution = AsyncMock(return_value=SimpleNamespace(vault_on=True))
     agent._activity = AsyncMock()
@@ -192,7 +192,7 @@ def test_memory_turn_does_not_write_a_configured_vault_folder(tmp_path, monkeypa
         await pool.execute("UPDATE projects SET vault = 'on' WHERE id = $1", project["id"])
         repo = await _enable(pool, tmp_path, LESSON_TARGETS)
         (repo / "codex-mem").mkdir()
-        await vault.update_settings({"path": str(repo), "writable": ["codex-mem"]})
+        await vault.update_settings({"path": str(repo), "writable": ["codex-mem"], "generated_folders": ["codex-mem"]})
         await _rows(pool, project["id"], task_id="task-memory")
         ops = PlannerOps(object(), url="http://127.0.0.1:9")
         token = ops.issue("task-memory")

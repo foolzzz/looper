@@ -1,10 +1,12 @@
 """Full dashboard profiles and previews, alongside compact Manager results."""
 
-from .. import env_guard, profile_registry, prompt_preview
+from .. import env_guard, profile_registry, prompt_preview, task_manager_runtime
 from ..acp_guards import refuse_client_selection
+from ..fallback_policy import CROSS_RUNTIME, save_notices
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _BOOL, _OBJ
 from ..ops.config import answered, profile_deletion_impact
 from .global_settings import ROLE
+from .task_direct import SETTING_WARNING
 from .registry import AGENT_PROFILE, ENGINE_OPTIONS_VIEW, PROFILE_MODEL, PROFILE_PROVIDER, RUNTIME_TYPE, SAVE_WARNINGS
 
 # The plugins a profile loads: written by the operator only (``env_guard.profile_data``).
@@ -16,9 +18,14 @@ _FIELDS = {"name": _STR, "runtime_id": _STR, "model_id": _STR, "effort": _NULL_S
            "engine_options": ENGINE_OPTIONS}
 PROFILE_PATCH = {**_object(_FIELDS, [], closed=True), "minProperties": 1,
                  "anyOf": [{"required": [name]} for name in _FIELDS]}
+FALLBACK_NOTICES = _array(_object({
+    "kind": {"const": CROSS_RUNTIME}, "profile_id": _STR, "chain": _array(_object(
+        {"profile_id": _STR, "name": _STR, "runtime": _STR, "provider_id": _STR, "provider": _STR},
+        closed=True)), "message": _STR}, closed=True))
 PROFILE_RESULT = _object({"profile": AGENT_PROFILE, "warnings": _array(_STR),
-                          "save_warnings": SAVE_WARNINGS},
-                         ["profile", "warnings"], closed=True)
+                          "save_warnings": SAVE_WARNINGS,
+                          "task_manager_warnings": _array(SETTING_WARNING),
+                          "fallback_notices": FALLBACK_NOTICES}, ["profile", "warnings"], closed=True)
 COMPACT_PROFILE = _object({
     "profile_id": _STR, "name": _STR, "runtime": _STR, "provider": PROFILE_PROVIDER,
     "model_id": _STR, "model": PROFILE_MODEL, "effort": _NULL_STR, "agent_teams": _BOOL, "web_search": _BOOL,
@@ -40,8 +47,8 @@ PROMPT_PREVIEW = _object({
 SCHEMAS = {"EngineOptions": ENGINE_OPTIONS, "ProfilePatch": PROFILE_PATCH, "CompactProfile": COMPACT_PROFILE,
            "PromptPreview": PROMPT_PREVIEW, "PromptBlock": PROMPT_BLOCK}
 _COMPACT_RESULT = _object({"profile": COMPACT_PROFILE, "warnings": _array(_STR),
-                           "save_warnings": SAVE_WARNINGS},
-                          ["profile", "warnings"], closed=True)
+                           "save_warnings": SAVE_WARNINGS,
+                           "fallback_notices": FALLBACK_NOTICES}, ["profile", "warnings"], closed=True)
 RESULTS = {
     "agent_profiles.list": _object({
         "profiles": _array(COMPACT_PROFILE),
@@ -102,13 +109,23 @@ async def run(server, operation, arguments, principal, headers):
                                                      arguments.get("project_id")))
     if name == "profiles.create":
         data = await answered(env_guard.profile_data(principal.kind != "operator", arguments, None))
-        return await answered(profile_registry.create_profile(data))
+        result = await answered(profile_registry.create_profile(data))
+        if notices := await save_notices(result["profile"]["profile_id"]):
+            result["fallback_notices"] = notices
+        return result
     if name == "profiles.update":
         data = await answered(env_guard.profile_data(principal.kind != "operator", arguments["fields"],
                                                      arguments["profile_id"]))
         if not data:
             # Nothing but an unchanged engine option was sent: there is nothing to write.
             return await answered(profile_registry.profile_result(arguments["profile_id"]))
-        return await answered(profile_registry.update_profile(arguments["profile_id"], data))
+        result = await answered(profile_registry.update_profile(arguments["profile_id"], data,
+                                                                operator=principal.kind == "operator"))
+        # An edit can move the runtime of a profile the task Manager uses: say what that runtime lacks.
+        if found := await task_manager_runtime.in_use_notice(arguments["profile_id"]):
+            result["task_manager_warnings"] = [found]
+        if notices := await save_notices(arguments["profile_id"]):
+            result["fallback_notices"] = notices
+        return result
     # The service repeats every usage check at execution, including after client confirmation.
     return await answered(profile_registry.delete_profile(arguments["profile_id"]))

@@ -130,7 +130,7 @@ def test_isolated_config_reuses_the_login_namespace_not_its_histories(monkeypatc
     manager = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
     session = manager._router.session(SessionKey(SessionKind.GROUP, "synthetic-bot", "synthetic-chat"))
     manager._current.set(session)
-    environment = manager._session_environment(Launch(AgentSettings(profile=builtin_resolved_profile())))
+    environment = manager._session_environment(Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager"))
     # Claude's keychain service name otherwise acquires the new config directory's hash and cannot log in.
     namespace = str(tmp_path / config) if config else ("" if platform == "darwin" else str(original_home / ".claude"))
     assert environment["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == namespace
@@ -144,7 +144,7 @@ def test_isolated_config_reuses_the_login_namespace_not_its_histories(monkeypatc
 
 
 def test_platform_tools_argv_excludes_builtin_tools_without_a_database() -> None:
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=Access.PLATFORM_TOOLS)
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=Access.PLATFORM_TOOLS, use_id="task_manager")
     argv = CLAUDE_CODE.launch_args(launch)
     assert argv.count("--tools") == 1 and argv[argv.index("--tools") + 1] == ""
     assert "--dangerously-skip-permissions" not in argv
@@ -156,7 +156,7 @@ def test_platform_tools_argv_excludes_builtin_tools_without_a_database() -> None
 def test_unverified_platform_restriction_refuses_launch_without_a_database(monkeypatch: pytest.MonkeyPatch) -> None:
     from looper.agents.runtimes import RuntimeUnsupported
 
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=Access.PLATFORM_TOOLS)
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=Access.PLATFORM_TOOLS, use_id="task_manager")
     monkeypatch.setattr(CLAUDE_CODE, "launch_modes", frozenset({LaunchMode.FULL}))
     with pytest.raises(RuntimeUnsupported, match="cannot restrict a routed Manager session"):
         launch.args()
@@ -174,20 +174,20 @@ def test_routing_on_with_chat_tools_off_keeps_the_empty_tools_public_prompt(monk
     session = manager._router.session(SessionKey(SessionKind.GROUP, "channel-lark", "oc_synthetic_freeze"))
     manager._current.set(session)
     manager._stable_context = False
-    version = session_visibility.for_session(session.key, manager_id=manager.agent_id).version
+    version = session_visibility.for_session(session.route, manager_id=manager.agent_id).version
     ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9", token="synthetic-token")
     assert {tool["name"] for tool in asyncio.run(ops.current_listing(session_key=session.key))} == set(
         session_visibility.SESSION_TOOL_RULES)
     assert session_visibility.PUBLIC_PROMPT_TOOLS in manager._composed_prompt(
         AgentSettings(profile=builtin_resolved_profile())).text
     monkeypatch.setattr(session_tools_settings, "_enabled", False)
-    assert session_visibility.for_session(session.key, manager_id=manager.agent_id).version == version
+    assert session_visibility.for_session(session.route, manager_id=manager.agent_id).version == version
     expected = (
         "You are Looper's chat assistant for this conversation. Answer the current message using only this chat. "
         "You have no access to the operator's projects, tasks, settings, memories or other conversations, and no "
         "platform tools. Do not claim to read or change them. Ask the operator to use their own chat for those actions."
     )
-    assert session_visibility.for_session(session.key, manager_id=manager.agent_id) is session_visibility.NON_MAIN_ALLOWLIST
+    assert session_visibility.for_session(session.route, manager_id=manager.agent_id) is session_visibility.NON_MAIN_ALLOWLIST
     assert manager._composed_prompt(AgentSettings(profile=builtin_resolved_profile())).text.encode() == expected.encode()
     assert asyncio.run(ops.current_listing(session_key=session.key)) == []
 

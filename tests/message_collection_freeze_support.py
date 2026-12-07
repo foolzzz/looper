@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from dataclasses import fields
 from pathlib import Path
 
 BASELINE = "39f329ac444f0f6d9783011b258626dc3679095d"
@@ -35,6 +36,8 @@ def snapshot():
     profile = ResolvedAgentProfile("profile-synthetic", "Synthetic", RuntimeSpec("runtime-synthetic", "Synthetic",
         "claude-code", capabilities=adapter("claude-code").capabilities), model.id, resolved_model=binding)
     settings = AgentSettings(profile=profile)
+    # This helper runs against both the current tree and the pinned baseline revision.
+    has_use_id = any(field.name == "use_id" for field in fields(Launch))
     for role, (prompt, contract) in roles.items():
         if role == "processor":
             final = processor._system_prompt(settings, processor._Role(prompt, True, 600, 0, True),
@@ -42,7 +45,10 @@ def snapshot():
         else:
             final = system_prompt.build_system_prompt(harness=settings.harness, role_id=role, role=prompt,
                 recommended=True, contract_name=role.upper() + "_CONTRACT", contract=contract).text
-        launch = Launch(settings, role=AgentType(role), access=Access.ADVISOR if role == "processor" else None)
+        use_id = "processor.subscription" if role == "processor" else role
+        launch_kwargs = {"use_id": use_id} if has_use_id else {}
+        launch = Launch(settings, role=AgentType(role), access=Access.ADVISOR if role == "processor" else None,
+                        **launch_kwargs)
         values[f"prompt/{role}"] = final
         values[f"contract/{role}"] = contract
         argv = launch.runtime.launch_args(launch, cwd=Path("/synthetic-work"))

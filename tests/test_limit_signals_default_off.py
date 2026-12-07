@@ -3,6 +3,7 @@
 Prompts and tools are the shared per-item catalog. Each role's command and each
 recorder call list is frozen on its own (``fixtures/limit_signals/default_off.json``).
 A prompt section, tool or recorder added since is not compared.
+The finish payload includes Claude Code's ordered model reports.
 """
 import asyncio
 import hashlib

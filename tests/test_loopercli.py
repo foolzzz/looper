@@ -161,6 +161,16 @@ def cli(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, cli
     return Run(capsys, monkeypatch, client)
 
 
+@pytest.fixture
+def operator_args(tmp_path: Path, looper: FakeLooper) -> list[str]:
+    """What configuration commands need: the operator's token (an API client's is refused), and where to send it."""
+    looper.token = "operator-config-test"  # the fake accepts the one token it is given
+    token_file = tmp_path / "operator-token"
+    token_file.write_text(looper.token + "\n")
+    token_file.chmod(0o600)
+    return ["--url", looper.url, "--operator-token-file", str(token_file)]
+
+
 def closed_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -242,10 +252,11 @@ def test_handwritten_children_and_flags_do_not_discover_openapi(
      {"document": {"format": "looper-config/v4"}}),
 ])
 def test_generated_config_children_discover_the_document_from_main(cli: Run, looper: FakeLooper,
-                                                                  action: str, flags: list[str], body: Any) -> None:
+                                                                  action: str, flags: list[str], body: Any,
+                                                                  operator_args: list[str]) -> None:
     answer = {"status": "ok", "result": {"import_id": "cfgimp-example"}}
     looper.answers.append((200, answer))
-    code, out, err = cli("config", action, "--session", "config-test", *flags, "--json")
+    code, out, err = cli("config", action, "--session", "config-test", *flags, "--json", *operator_args)
     assert code == 0 and json.loads(out) == answer and err == ""
     assert [(r[0], r[1]) for r in looper.requests] == [
         ("GET", "/api/v1/openapi.json"), ("POST", "/api/v1/config/" + action.replace("-", "_"))]
@@ -259,11 +270,12 @@ def test_generated_config_children_discover_the_document_from_main(cli: Run, loo
     (["import", "--cancel", "cfgimp-example"], "import_cancel", {"import_id": "cfgimp-example"}),
 ])
 def test_handwritten_config_commands_keep_their_parsers(cli: Run, looper: FakeLooper,
-                                                       argv: list[str], operation: str, body: Any) -> None:
+                                                       argv: list[str], operation: str, body: Any,
+                                                       operator_args: list[str]) -> None:
     document = {"format": "looper-config/v4"}
     answer = {"status": "ok", "result": {"document": document}}
     looper.answers.append((200, answer))
-    code, out, err = cli("--json", "config", *argv, stdin=json.dumps(document))
+    code, out, err = cli("--json", "config", *argv, *operator_args, stdin=json.dumps(document))
     assert code == 0 and json.loads(out) == (document if operation == "export" else answer) and err == ""
     assert [r[1] for r in looper.requests] == ["/api/v1/openapi.json", "/api/v1/config/" + operation]
     assert looper.calls()[0][3] == body
@@ -516,6 +528,14 @@ def test_task_create_reads_a_string_option_from_a_file(cli: Run, looper: FakeLoo
 def test_a_string_option_reads_stdin_when_the_file_is_a_dash(cli: Run, looper: FakeLooper) -> None:
     assert cli("task-create", "--requirement-file", "-", "--title", "T", stdin="from stdin")[0] == 0
     assert looper.calls()[0][3] == {"requirement": "from stdin", "title": "T"}
+
+
+@pytest.mark.parametrize(("flag", "started"), [("--no-start", False), ("--start", True)])
+def test_task_create_sends_the_typed_start_boolean(cli: Run, looper: FakeLooper, flag: str, started: bool) -> None:
+    looper.answers.append((200, {"status": "ok", "result": {"task_id": "t-new", "status": "ready"}}))
+    code, _, err = cli("task-create", "--requirement", "Build it", "--title", "T", "--project", "P", flag)
+    assert code == 0, err
+    assert looper.calls()[0][3] == {"requirement": "Build it", "title": "T", "project": "P", "start": started}
 
 
 def test_only_one_option_may_read_stdin(cli: Run, looper: FakeLooper) -> None:
@@ -1758,6 +1778,83 @@ def test_gateway_env_refuses_unavailable_alias_without_revealing_key(tmp_path, m
         assert captured.out == '' and message in captured.err
     finally:
         server.close()
+
+
+def _health_server(respond):
+    return Server(respond)
+
+
+def test_system_health_prints_the_degraded_state_without_a_client_file(tmp_path, capsys):
+    from looper.agents.degraded import HINT, REASON
+
+    body = {"state": "degraded", "reason": REASON, "since": "2030-01-01T00:00:00+00:00",
+            "attempts": 3, "last_error_class": "ConnectError"}
+
+    def respond(handler, request):
+        method, path, headers, _ = request
+        assert (method, path) == ("POST", "/api/v1/system/health")
+        assert "authorization" not in headers  # degraded liveness must be readable without a credential
+        _send(handler, 200, body)
+
+    server = _health_server(respond)
+    try:
+        code = loopercli.main(["--client-file", str(tmp_path / "missing.json"),
+                               "system", "health", "--url", server.url])
+        out, err = capsys.readouterr()
+    finally:
+        server.close()
+    assert code == loopercli.EXIT_ERROR and err == ""
+    assert out.startswith("state      degraded (database_unreachable) for ")
+    assert "3 database connection attempt(s); last error ConnectError" in out and HINT in out
+
+
+def test_system_health_json_prints_the_degraded_body(tmp_path, capsys):
+    body = {"state": "degraded", "reason": "database_unreachable", "since": "2030-01-01T00:00:00+00:00",
+            "attempts": 0, "last_error_class": None}
+
+    def respond(handler, request):
+        _send(handler, 200, body)
+
+    server = _health_server(respond)
+    try:
+        code = loopercli.main(["--json", "--client-file", str(tmp_path / "missing.json"),
+                               "system", "health", "--url", server.url])
+        out, _ = capsys.readouterr()
+    finally:
+        server.close()
+    assert code == loopercli.EXIT_ERROR and json.loads(out) == body
+
+
+def test_system_health_of_a_running_server_is_ok(tmp_path, capsys):
+    def respond(handler, request):
+        assert request[2].get("authorization") == f"Bearer {TOKEN}"
+        _send(handler, 200, {"status": "ok", "result": {"status": "ok", "version": "v-test",
+                                                         "scheduler": {"running": True}}})
+
+    server = _health_server(respond)
+    try:
+        write_client_file(tmp_path / "client.json", server.url)
+        code = loopercli.main(["--client-file", str(tmp_path / "client.json"),
+                               "system", "health", "--url", server.url])
+        out, err = capsys.readouterr()
+    finally:
+        server.close()
+    assert code == loopercli.EXIT_OK and err == ""
+    assert "state      running; scheduler running=True; version=v-test" in out
+
+
+def test_system_health_is_a_hand_command_without_fetching_the_document(tmp_path, capsys):
+    # A hand command parses while the server serves no OpenAPI document at all.
+    def respond(handler, request):
+        raise AssertionError(f"unexpected request {request}")
+
+    server = _health_server(respond)
+    try:
+        code = loopercli.main(["system", "health", "--help"])
+        out = capsys.readouterr().out
+    finally:
+        server.close()
+    assert code == 0 and "system health" in out.replace("\n", " ")
 
 
 def test_render_names_a_typed_save_warning_and_its_uses(capsys):

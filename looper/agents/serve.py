@@ -35,12 +35,13 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .llmrec.control import ProxyControl
+    from .subagents import SpawnService
     from .managers import ManagerFleet
 
 from .. import ops_config
 from ..ops_config import KeeperMode, OpsConfig
 from ..db import connection
-from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld
+from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld, LossKind
 from . import manager_shell_sandbox
 from .broadcast import Broadcaster
 from .bus import MessageBus
@@ -49,14 +50,17 @@ from .channels.startup import ChannelStartError
 from .channels.base import ChannelAdapter
 from .channels.bots import BOT_TYPES, builtin_env_token, clashes, lark_app_id
 from .channels.lark import LarkChannelAdapter
+from .channels.outbound import OutboxShutdownBudget, outbox_shutdown_budget
 from .channels.registry import ChannelRegistry
+from .channels.startup_gate import OutboundStartupGate
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
-from . import admission, db_backup, keeper, self_check
-from .kept_run import KeeperSettings
+from . import admission, db_backup, host_admission, keeper, output_gate, overload_recovery, self_check, task_containers
+from .kept_run import DetachKind, KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
+from .degraded import DatabaseDegraded, backoff_delay
 from .drain import DrainPhase, DrainScope, DrainState
 from .wait_service import WaitService
 from .ledger_reconciler import LedgerReconciler
@@ -72,7 +76,7 @@ from .idle_checks import IdleCheckService, PostFn
 from .morning_brief import MorningBriefService
 from .metrics_alerts import MetricsAlertService
 from .http_server import AgentHTTPServer
-from .loop_watch import LoopWatch
+from .loop_watch import LoopWatch, LoopWatchConfig
 from .log_redaction import log_to_stderr
 from .scheduler import Scheduler
 from .message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS, planner_address
@@ -82,6 +86,7 @@ from .tiers import triage_background
 from .tiers.manager import DEFAULT_MANAGER_ID, ManagerConfig
 from .tiers.task import TaskRouter
 from .tiers.worker import WorkerConfig, WorkerPool
+from .worker_confinement import Host as WorkerConfinementHost
 
 logger = logging.getLogger(__name__)
 
@@ -586,14 +591,85 @@ async def tasks_left_running(pool: Any) -> LeftRunning:
     return LeftRunning(resumable, starting)
 
 
-async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning) -> None:
-    """Resume the tasks with a live plan and start those the previous server had not given a Planner yet."""
+async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning, *,
+                         after_overload: list[asyncio.Task[None]] | None = None,
+                         after_resume: Callable[[], None] | None = None,
+                         streams_paused_seconds: float = 0.0) -> None:
+    """Resume the tasks with a live plan and start those the previous server had not given a Planner yet.
+    With ``after_overload`` (the previous server exited because the host was too overloaded to confirm its lock)
+    they resume in a background task that waits for the host first; the task is appended to that list, and
+    ``after_resume`` runs once they have resumed (the candidates' adoption window starts then, not before)."""
+    if after_overload is not None:
+        after_overload.append(asyncio.create_task(carry_on_after_overload(
+            task_router, left, after_resume=after_resume, streams_paused_seconds=streams_paused_seconds)))
+        return
+    await resume_left_running(task_router, left)
+
+
+async def resume_left_running(task_router: TaskRouter, left: LeftRunning) -> None:
     if left.resumable:
         logger.info("resuming %d task(s) from their saved plans", len(left.resumable))
         await task_router.resume_tasks(left.resumable)
     if left.starting:
         logger.info("starting %d task(s) the previous server had not given a Planner yet", len(left.starting))
         await task_router.start_tasks(left.starting)
+
+
+async def _interrupted_steps(left: LeftRunning) -> dict[str, list[str]]:
+    """Per task the previous server was running: the steps it had dispatched, by key (or index)."""
+    from ..db import plans as db_plans
+
+    found: dict[str, list[str]] = {}
+    for task_id in [*left.resumable, *left.starting]:
+        try:
+            saved = await db_plans.load(task_id)
+        except Exception:
+            logger.exception("cannot read the plan of task %s", task_id)
+            continue
+        found[task_id] = [str(step.get("step_key") or step["step_index"]) for step in (saved or {}).get("steps", [])
+                          if step.get("status") == "dispatched"]
+    return found
+
+
+async def carry_on_after_overload(task_router: TaskRouter, left: LeftRunning, *,
+                                  wait: Callable[[], Awaitable[tuple[float, bool]]] | None = None,
+                                  after_resume: Callable[[], None] | None = None,
+                                  streams_paused_seconds: float = 0.0) -> None:
+    """The previous server exited because the host was too overloaded to confirm its lock: hold the interrupted
+    tasks back while the host stays overloaded (bounded), resume them, and tell each task what was delayed."""
+    from ..db import activity as db_activity
+
+    steps = await _interrupted_steps(left)
+    waited, recovered = await (wait or overload_recovery.wait_for_recovery)()
+    logger.warning("resuming interrupted tasks after a host-overload exit (waited %.0f s, recovered=%s)",
+                   waited, recovered)
+    try:
+        await resume_left_running(task_router, left)
+    finally:
+        if after_resume is not None:
+            after_resume()
+    for task_id, keys in steps.items():
+        try:
+            await db_activity.insert_activity(
+                task_id=task_id, kind="notice", category=db_activity.ActivityCategory.MESSAGE,
+                summary=overload_recovery.delay_note(keys, waited, recovered, streams_paused_seconds),
+                metadata={"streams_paused_seconds": round(streams_paused_seconds, 1)})
+        except Exception:
+            logger.exception("cannot record the overload delay note for task %s", task_id)
+
+
+async def note_proven_exit(left: LeftRunning, streams_paused_seconds: float) -> None:
+    """The previous server exited on proof that it lost its lock: tell each interrupted task."""
+    from ..db import activity as db_activity
+
+    for task_id, keys in (await _interrupted_steps(left)).items():
+        try:
+            await db_activity.insert_activity(
+                task_id=task_id, kind="notice", category=db_activity.ActivityCategory.MESSAGE,
+                summary=overload_recovery.proven_note(keys, streams_paused_seconds),
+                metadata={"streams_paused_seconds": round(streams_paused_seconds, 1)})
+        except Exception:
+            logger.exception("cannot record the lock loss note for task %s", task_id)
 
 
 # How long a shutdown may take before the server exits without finishing it: under the configured 30 s service budget
@@ -616,13 +692,22 @@ def shutdown_mode(*, keeper_on: bool, drain: DrainState, sig: int) -> ShutdownMo
 
 @dataclass
 class Fence:
-    """Loss bypasses normal shutdown: stop database writes and end only owned processes."""
+    """Loss bypasses normal shutdown: stop database writes and end only owned processes.
+
+    A lock that could not be confirmed (``LossKind.UNCONFIRMED``; run output was paused while it was degraded) first
+    hands the clean kept runs to the next server under ``KeptRun.detach``'s guard, with this server's epoch; proof of
+    loss never does. A lease degraded past ``DEGRADED_RESTART_SECONDS`` with a fresh connection still showing this
+    server as the holder restarts the planned way (``restart``)."""
 
     http_server: AgentHTTPServer | None = None
     worker_pool: WorkerPool | None = None
     recording_proxy: ProxyControl | None = None
     exit_now: Callable[[int], Any] = os._exit
+    runtime_root: Path | None = None
+    lease: ControlPlaneLease | None = None
+    explorers: SpawnService | None = None
     _lost: bool = False
+    _restarting: bool = False
     _backstop: asyncio.TimerHandle | None = None
     _ending: asyncio.Task | None = None
 
@@ -633,20 +718,37 @@ class Fence:
         from . import proc_tree
 
         proc_tree.fence_spawns()
+        if self.lease is not None and self.lease.loss_kind is not None and self.runtime_root is not None:
+            overload_recovery.write(self.runtime_root, self.lease.loss_kind.value,
+                                    streams_paused_seconds=output_gate.current_pause_seconds())
         loop = asyncio.get_running_loop()
-        self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
+        if self._backstop is None:
+            self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
         connection.fence()
-        if self.worker_pool is not None:
+        # Only an unconfirmed loss out of the degraded state, whose output pause keeps every offset exact, hands
+        # runs over; while a restart is handing them over, a loss stops it here (a fenced run does not detach).
+        hand_over = (not self._restarting and self.lease is not None
+                     and self.lease.loss_kind is LossKind.UNCONFIRMED and output_gate.paused())
+        if self.worker_pool is not None and not hand_over:
             self.worker_pool.fence_kept()
         logger.error("fenced the database pool")
         if self.http_server is not None:
             self.http_server.close_listener()
             logger.error("closed the HTTP listener")
 
+        async def hand_over_then_close_proxy() -> None:
+            handed = await self._hand_over()
+            if self.worker_pool is not None:
+                self.worker_pool.fence_kept()  # the runs that did not detach: the next start ends them
+            if self.recording_proxy is not None:
+                await self.recording_proxy.close(handover=handed > 0)
+
         async def end_owned() -> None:
             try:
                 cleanups = [proc_tree.end_owned(deadline=10)]
-                if self.recording_proxy is not None:
+                if hand_over:
+                    cleanups.append(hand_over_then_close_proxy())
+                elif self.recording_proxy is not None and not self._restarting:
                     cleanups.append(self.recording_proxy.close())
                 results = await asyncio.gather(*cleanups, return_exceptions=True)
                 for result in results:
@@ -657,11 +759,73 @@ class Fence:
 
         self._ending = loop.create_task(end_owned())
 
+    def restart(self) -> None:
+        """Restart out of a long degraded state while the lock is still this server's: hand the clean kept runs and
+        the recording proxy over as a planned stop does, fence the database, release the lock and exit 75."""
+        if self._lost or self._restarting:
+            return
+        self._restarting = True
+        from . import proc_tree
+
+        proc_tree.fence_spawns()
+        if self.runtime_root is not None:
+            overload_recovery.write(self.runtime_root, overload_recovery.DEGRADED_RESTART,
+                                    streams_paused_seconds=output_gate.current_pause_seconds())
+        loop = asyncio.get_running_loop()
+        self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
+        if self.http_server is not None:
+            self.http_server.close_listener()
+
+        async def hand_over_and_release() -> None:
+            await self._hand_over()
+            connection.fence()  # before the lock can pass to another server
+            if self.worker_pool is not None:
+                self.worker_pool.fence_kept()  # the runs that did not detach: the next start ends them
+            if self.recording_proxy is not None:
+                await self.recording_proxy.close(handover=True)
+            if self.lease is not None:
+                await self.lease.release()
+
+        async def run() -> None:
+            try:
+                results = await asyncio.gather(proc_tree.end_owned(deadline=10), hand_over_and_release(),
+                                               return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+            finally:
+                self.exit(EXIT_LOCK_LOST)
+
+        self._ending = loop.create_task(run())
+
+    async def _hand_over(self) -> int:
+        """Detach the clean kept Workers, Reviewers and explorers under the guard; how many were handed over."""
+        if self.worker_pool is None and self.explorers is None:
+            return 0
+        epoch = self.lease.epoch if self.lease is not None else None
+        if epoch is None:
+            return 0
+        handed = 0
+        try:
+            if self.worker_pool is not None:
+                outcomes = await self.worker_pool.detach_kept(epoch=epoch, guarded=True)
+                handed += len(outcomes.get(DetachKind.DETACHED, []))
+            if self.explorers is not None:
+                # Output is paused: a clean explorer is idle at once or not at all, so a short wait each.
+                handed += await self.explorers.detach(epoch=epoch, timeout=1.0, guarded=True, stop=self._lost_proven)
+        except Exception:
+            logger.exception("could not hand kept runs over before the exit")
+        logger.error("handed %d kept run(s) to the next server with epoch %d", handed, epoch)
+        return handed
+
+    def _lost_proven(self) -> bool:
+        return self._lost and self.lease is not None and self.lease.loss_kind is not LossKind.UNCONFIRMED
+
     def exit(self, code: int) -> None:
         # Loss wins even when a normal shutdown's deadline or second signal fires first.
-        if self._lost:
+        if self._lost or self._restarting:
             logger.error("exiting with 75")
-        self.exit_now(EXIT_LOCK_LOST if self._lost else code)
+        self.exit_now(EXIT_LOCK_LOST if self._lost or self._restarting else code)
 
 
 def stop_signal_handler(stop: asyncio.Event, *, exit_now: Callable[[int], Any] = os._exit,
@@ -684,7 +848,11 @@ def stop_signal_handler(stop: asyncio.Event, *, exit_now: Callable[[int], Any] =
 async def shut_down_within(shutdown: Awaitable[None], *, deadline: float = SHUTDOWN_DEADLINE_SEC,
                            exit_now: Callable[[int], Any] = os._exit) -> None:
     """Run ``shutdown``; once it has taken ``deadline`` seconds, exit at once."""
-    stopping = asyncio.ensure_future(shutdown)
+    token = outbox_shutdown_budget.set(OutboxShutdownBudget(asyncio.get_running_loop().time() + deadline))
+    try:
+        stopping = asyncio.ensure_future(shutdown)
+    finally:
+        outbox_shutdown_budget.reset(token)
     if not (await asyncio.wait({stopping}, timeout=deadline))[0]:
         logger.error("the shutdown did not finish within %.0f s; exiting now (the next start ends what is left)",
                      deadline)
@@ -701,6 +869,63 @@ async def stop_recording_and_channel_checks(*tasks: asyncio.Task[Any] | None) ->
 async def stop_advisory_checks(task: asyncio.Task[Any] | None) -> None:
     """Stop the advisory check loop. A failure other than cancellation still surfaces."""
     await cancel_tasks([task], raise_errors=True)
+
+
+async def _start_degraded_listener(
+    *, ops: OpsConfig, host: str, port: int, runtime_root: Path,
+    operator_token: str, dashboard_url: str, state: DatabaseDegraded,
+) -> AgentHTTPServer:
+    """Open the HTTP listener in degraded mode while the database is still unreachable.
+
+    Only file-based dependencies exist yet, so the database-backed collaborators are stubs that never get a
+    request: ``DatabaseDegraded`` refuses every database-backed API before they are touched.
+    """
+    from types import SimpleNamespace
+
+    server = AgentHTTPServer(
+        host=host,
+        port=port,
+        web_adapter=SimpleNamespace(),
+        task_router=SimpleNamespace(),
+        supervisor=SimpleNamespace(),
+        runtime_root=runtime_root,
+        operator_token=operator_token,
+        dashboard_url=dashboard_url,
+        ops_config=ops,
+        degraded=state,
+    )
+    await server.start()
+    return server
+
+
+async def _wait_for_database(
+    dsn: str, state: DatabaseDegraded, stop_event: asyncio.Event,
+) -> bool:
+    """Retry the unreachable database with capped exponential backoff.
+
+    Returns True once it answers, False when ``stop_event`` fires first (a shutdown during the outage).
+    The wait is interruptible on every retry boundary, so stopping the service never blocks for a full backoff.
+    A failure that is not a typed unreachable error (a mid-episode configuration change) raises the same fatal
+    pre-lease check error a cold start produces, instead of retrying a condition that cannot recover by itself.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            async with asyncio.timeout(backoff_delay(attempt)):
+                await stop_event.wait()
+        except TimeoutError:
+            pass
+        else:
+            return False
+        exc = await self_check.database_connection_error(dsn)
+        if exc is None:
+            return True
+        if not self_check.is_unreachable_database_error(exc):
+            raise StartupCheckFailed(
+                self_check.format_checks([self_check.database_failure_check(dsn, exc)]))
+        state.record_failure(
+            type(exc).__name__, cause=self_check.redacted_database_cause(exc))
 
 
 def _local_url(host: str, port: int) -> str:
@@ -781,7 +1006,7 @@ async def _run_agent_system_owned(
     previous_lanes = lanes_settings.enabled()
     previous_routing = session_routing.routing_enabled()
     previous_max_resident = session_routing.max_resident()
-    loop_watch = LoopWatch()
+    loop_watch = LoopWatch(LoopWatchConfig(ops.loop_stack_seconds, ops.loop_count_seconds))
     loop_watch.start()  # Observe synchronous startup work before the first await.
     try:
         await _run_agent_system_watched(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
@@ -804,7 +1029,9 @@ async def _run_agent_system_watched(
 ) -> None:
     # --- Database (required) ---
     from ..db import init_pool, ensure_schema, close_pool
+    from .runtimes.runner import turn as runner_turn
 
+    runner_turn.reset_service_shutdown()
     from . import chat_settings, links, operator_notes, persona, projects, scheduler_settings, waits
     from . import git_confinement, git_jail, manager_work_dir
     from .runtimes import instructions
@@ -837,14 +1064,64 @@ async def _run_agent_system_watched(
             raise StartupCheckFailed(str(exc)) from None
 
     dsn = ops.database_url
+    # Set inside the degraded branch to the already-listening server, which the full start-up then reuses.
+    http_server: AgentHTTPServer | None = None
+    # One gate for this start. The degraded path creates it and leaves it closed; the healthy path opens it
+    # with the early stop handlers. A later construction would close it again.
+    outbound_gate: OutboundStartupGate | None = None
     with startup.measure("database_check"):
         database_check = await self_check.check_database(dsn)
     if database_check.status != self_check.OK:
-        raise StartupCheckFailed(self_check.format_checks([database_check]))
-    fence = Fence(exit_now=exit_now)
+        # Only a typed unreachable database may enter the degraded retry state. A configuration error (wrong
+        # credentials, missing database, malformed DSN) cannot recover by retrying, so it keeps the old fatal
+        # exit with the identical redacted message; a FAIL check carrying no exception fails closed the same way.
+        if not self_check.is_unreachable_database_error(database_check.error):
+            raise StartupCheckFailed(self_check.format_checks([database_check]))
+        # The database is not reachable: stay up in a typed degraded state instead of exiting and letting a
+        # service manager restart us into the same failure. The listener answers liveness; nothing database-backed
+        # starts (no lease, no pool) until the database answers again, then the normal start-up runs unchanged.
+        degraded_state = DatabaseDegraded.begin(
+            cause=self_check.redacted_database_cause(database_check.error))
+        degraded_stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        # Install the shutdown handlers before the listener accepts: a signal that lands the moment the port
+        # is open must start a graceful shutdown, not hit the default disposition and kill the process.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop_signal_handler(degraded_stop))
+        # Leave the gate closed. Nothing here sends; a waiter that outlasts the deadline opens it by fallback.
+        outbound_gate = OutboundStartupGate()
+        http_server = await _start_degraded_listener(
+            ops=ops, host=host, port=port, runtime_root=runtime_root,
+            operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
+        try:
+            database_came_back = await _wait_for_database(dsn, degraded_state, degraded_stop)
+            if not database_came_back:
+                await http_server.stop()
+                return
+            degraded_state.recovered()
+        except BaseException:
+            await http_server.stop()
+            raise
+        finally:
+            # These handlers shadow the process defaults and point at an event nobody awaits once the episode
+            # ends; remove them so a signal during the remaining start-up behaves like a healthy start's (the
+            # default disposition until normal start-up takes ownership of SIGINT and SIGTERM).
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(sig)
+        # Re-run the same check the healthy path runs: its Check feeds the status API and advisory checks.
+        with startup.measure("database_check"):
+            database_check = await self_check.check_database(dsn)
+        if database_check.status != self_check.OK:
+            raise StartupCheckFailed(self_check.format_checks([database_check]))
+    fence = Fence(exit_now=exit_now, runtime_root=runtime_root)
+    # Kept until the interrupted tasks are scheduled: a start that fails first leaves it for the next one.
+    overload_exit = overload_recovery.read(runtime_root, consume=False)
+    if overload_exit is not None:
+        logger.warning("the previous server exited after losing its control plane lock (%s; load per CPU %.2f then)",
+                       overload_exit.kind, overload_exit.load_per_cpu)
     lease = None
     advisory_checks: asyncio.Task[None] | None = None
-    http_server: AgentHTTPServer | None = None
+    delayed_carry_on: list[asyncio.Task[None]] = []
     control = None
     recognition_service: intent_recognition.IntentRecognitions | None = None
     memory_writer: MemoryWriteService | None = None
@@ -852,15 +1129,180 @@ async def _run_agent_system_watched(
     memory_retro_service: MemoryRetroService | None = None
     memory_push_service: MemoryPushService | None = None
     mode = ShutdownMode.END_RUNS
-    if ops.keeper_mode is KeeperMode.ON:
-        with startup.measure("lease"):
+    startup_signal_previous: list[tuple[int, Any]] = []
+    running_signals: set[signal.Signals] = set()
+    drain = DrainState()  # Drain is never stored across starts.
+    loop = asyncio.get_running_loop()
+    startup_task = asyncio.current_task()
+    assert startup_task is not None
+    starting = True
+    stop_event = asyncio.Event()
+    shutdown_timer: asyncio.TimerHandle | None = None
+    bus = registry = supervisor = fleet = worker_pool = task_managers = None
+    scheduler = gate_reminders = container_steward = gate_courier = None
+    failure_service = wait_service = completion_service = source_service = None
+    intent_rule_service = intent_push_service = reminder_service = None
+    idle_check_service = morning_brief_service = metrics_alert_service = ledger_reconciler = None
+    explorers = consults = end_explorers = proxy_checks = channel_checks = None
+
+    def prepare_stop(sig: int, *, during_startup: bool) -> None:
+        nonlocal mode, shutdown_timer
+        mode = shutdown_mode(keeper_on=lease is not None, drain=drain, sig=sig)
+        logger.info("shutdown mode=%s", mode)
+        runner_turn.begin_service_shutdown()
+        if registry is not None:
+            registry.prepare_stop_all()
+        if during_startup:
+            shutdown_timer = loop.call_later(SHUTDOWN_DEADLINE_SEC, fence.exit, 1)
+            if bus is not None:
+                bus.mark_send_returned()
+            if registry is not None:
+                registry.cancel_outbound()
+            startup_task.cancel()
+
+    def check_starting() -> None:
+        # Some startup coroutines handle cancellation and return normally.
+        if stop_event.is_set():
+            raise asyncio.CancelledError
+
+    def stop_callback(sig: int, *, during_startup: bool) -> Callable[[], None]:
+        return stop_signal_handler(stop_event, exit_now=fence.exit,
+                                   prepare_stop=lambda: prepare_stop(sig, during_startup=during_startup))
+
+    async def stop_component(component: Any, method: str = "stop", **kwargs: Any) -> None:
+        if component is not None:
+            await getattr(component, method)(**kwargs)
+
+    async def shut_down() -> None:
+        from ..db import tasks as task_rows
+        from . import failure_handling, intent_rule_engine, managers_api
+        from .llmrec.control import install
+        from .room import stop_run_session_sweep
+
+        await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+        # Before any agent closes its runner turn: those waits add to the downtime of this stop.
+        runner_turn.begin_service_shutdown()
+        stop_run_session_sweep()
+        await stop_component(task_managers, "shutdown")
+        await stop_advisory_checks(advisory_checks)
+        if mode is ShutdownMode.DETACH_KEPT:
+            await stop_component(worker_pool, "detach_kept", epoch=lease.epoch)
+            await stop_component(explorers, epoch=lease.epoch)
+            if control is not None:
+                await control.close(handover=True)
+        if end_explorers in task_rows.task_ended_listeners:
+            task_rows.task_ended_listeners.remove(end_explorers)
+        logger.info("shutting down agent system...")
+        await cancel_tasks(delayed_carry_on)
+        if mode is not ShutdownMode.DETACH_KEPT:
+            await stop_component(explorers)
+        await stop_component(consults)
+        await stop_component(gate_reminders)
+        # Cancel and reap in-flight wait checks before stopping agents and their bus.
+        await stop_component(wait_service)
+        await stop_component(completion_service)
+        await stop_component(source_service)
+        await stop_component(recognition_service)
+        await stop_component(intent_rule_service)
+        intent_rule_engine.install(None)
+        await stop_component(intent_push_service)
+        await stop_component(memory_drafter)
+        await stop_component(memory_retro_service)
+        await stop_component(memory_push_service)
+        await stop_component(memory_writer)
+        await stop_component(reminder_service)
+        await stop_component(idle_check_service)
+        await stop_component(metrics_alert_service)
+        await stop_component(morning_brief_service)
+        await stop_component(ledger_reconciler)
+        await stop_component(gate_courier)
+        task_containers.install(None)
+        await stop_component(container_steward)
+        await stop_component(scheduler)
+        await stop_component(http_server)
+        await stop_component(fleet)
+        await stop_component(supervisor, "stop_all")
+        for runner_supervisor in runner_supervisors:
+            await runner_supervisor.stop()
+        await admission.stop()
+        await stop_component(failure_service, "close")
+        admission.configure_recovery_recheck(None)
+        failure_handling.configure(None)
+        await stop_component(registry, "stop_all")
+        if bus is not None:
+            bus.mark_send_returned()
+        await stop_component(bus, "shutdown")
+        if control is not None:
+            await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
+        await close_pool()
+        if lease is not None:
+            await lease.release()
+        managers_api.set_change_listener(None)
+        install(None)
+        logger.info("agent system stopped")
+
+    async def clean_up_failed_start() -> None:
+        from . import managers_api
+        from .llmrec.control import install
+        from .room import stop_run_session_sweep
+
+        await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+        stop_run_session_sweep()
+        managers_api.set_change_listener(None)
+        install(None)
+        if control is not None:
             try:
-                lease = await ControlPlaneLease.acquire(dsn, on_lost=fence.lost, loop_watch=loop_watch)
-            except LockHeld as exc:
-                raise StartupCheckFailed(
-                    f"another looper serve already runs on this database: {exc.holder.describe()}. "
-                    "Stop it first: one database runs one control plane.") from None
+                await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
+            except Exception:
+                logger.warning("request recording proxy shutdown failed", exc_info=True)
+        if advisory_checks is not None:
+            await stop_advisory_checks(advisory_checks)
+        try:
+            if recognition_service is not None:
+                await recognition_service.stop()
+            if memory_drafter is not None:
+                await memory_drafter.stop()
+            if memory_retro_service is not None:
+                await memory_retro_service.stop()
+            if memory_push_service is not None:
+                await memory_push_service.stop()
+            if memory_writer is not None:
+                await memory_writer.stop()
+            if http_server is not None:
+                await http_server.stop()
+        finally:
+            try:
+                await close_pool()
+            finally:
+                if lease is not None:
+                    await lease.release()
+
     try:
+        if outbound_gate is None:
+            outbound_gate = OutboundStartupGate()
+
+        def receive_stop(signum: int, _frame: Any) -> None:
+            loop.call_soon_threadsafe(stop_callback(signum, during_startup=starting))
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            startup_signal_previous.append((sig, signal.getsignal(sig)))
+            signal.signal(sig, receive_stop)
+        # Open in this turn, before any await. Replay, adapters, HTTP, and cost notices all send after this.
+        # A fallback that already opened the degraded gate makes this a no-op, so the log keeps that one reason.
+        outbound_gate.release()
+
+        if ops.keeper_mode is KeeperMode.ON:
+            with startup.measure("lease"):
+                try:
+                    lease = await ControlPlaneLease.acquire(dsn, on_lost=fence.lost, loop_watch=loop_watch)
+                except LockHeld as exc:
+                    raise StartupCheckFailed(
+                        f"another looper serve already runs on this database: {exc.holder.describe()}. "
+                        "Stop it first: one database runs one control plane.") from None
+                fence.lease = lease
+                lease.on_restart = fence.restart
+                lease.on_recovered = lambda seconds, paused: delayed_carry_on.append(
+                    asyncio.ensure_future(overload_recovery.note_lease_episode(seconds, paused)))
         if ops.keeper_mode is KeeperMode.ON:
             n = len(str(runtime_root / keeper.RUNS_DIR / ("reviewer-" + "0" * 12) / keeper.SOCKET).encode())
             if n > keeper.SOCKET_PATH_MAX:
@@ -894,6 +1336,7 @@ async def _run_agent_system_watched(
                 await git_confinement.load_profile_denies(runtime_root, ops.path)
                 await git_confinement.report_unconfined()
                 await admission.initialize()
+                await host_admission.initialize()
                 await persona.load()
                 from .channels import down_alert_settings
                 await down_alert_settings.load()
@@ -1039,16 +1482,26 @@ async def _run_agent_system_watched(
             broadcaster = Broadcaster()
 
             bus = MessageBus(runtime_root=runtime_root)
-            supervisor = AgentSupervisor(bus=bus, runtime_root=runtime_root)
+            if ownership is not None:
+                ownership.push_async_callback(bus.shutdown)
+            supervisor = AgentSupervisor(bus=bus, runtime_root=runtime_root, startup_checkpoint=check_starting,
+                                         owns_bus=False)
             if ownership is not None:
                 ownership.push_async_callback(supervisor.stop_all)
+            assert outbound_gate is not None
             registry = ChannelRegistry(bus=bus)
+            registry.outbound_gate = outbound_gate
+
+        # Dispatch a signal queued during synchronous construction before any adapter starts.
+        await asyncio.sleep(0)
+        check_starting()
 
         # --- Channel Adapters ---
 
         with startup.measure("channel:web"):
             web_adapter = WebChannelAdapter(host=host, port=port)
             await registry.register(web_adapter)
+            check_starting()
 
         # Every enabled bot runs as its own adapter (RFC §9.1), read once at startup.
         with startup.measure("channel_configs"):
@@ -1074,7 +1527,6 @@ async def _run_agent_system_watched(
 
             # It fires the schedules once the agents and the HTTP server are up, and hears from the TaskRouter when a
             # task ends, to record a scheduled run's outcome.
-            drain = DrainState()  # A new control plane always starts serving; drain is never stored.
             admission.configure_drain(lambda: drain.draining)
             drain.add_waker(lambda: asyncio.create_task(admission.wake()))
             scheduler = Scheduler(bus=bus, sender=registry.notify_outcome, dashboard_url=dashboard_url,
@@ -1101,6 +1553,9 @@ async def _run_agent_system_watched(
             # It notes the user gates that have waited for the user for their project's reminder interval; the courier
             # posts what the gates' discussions say to the chats their tasks came from.
             gate_reminders = GateReminders()
+            container_steward = task_containers.Steward(runtime_root=runtime_root)
+            task_containers.install(container_steward)  # stop, restart, end and delete only queue events for it
+            container_steward.start()
             gate_courier = GateCourier(registry.post, dashboard_url=dashboard_url, post_card=registry.post_card)
             from . import memory_lessons
             await memory_lessons.load()
@@ -1138,6 +1593,7 @@ async def _run_agent_system_watched(
             recognition_service = intent_recognition.IntentRecognitions(
                 registry, runtime_root=runtime_root, claude_bin=claude_bin, drain=drain)
             await recognition_service.start()
+            check_starting()
             intent_recognition.install(recognition_service)
             memory_writer = MemoryWriteService(runtime_root=runtime_root, drain=drain)
             memory_push_service = MemoryPushService(registry, drain=drain, dashboard_url=dashboard_url)
@@ -1151,7 +1607,8 @@ async def _run_agent_system_watched(
             worker_config = WorkerConfig(claude_bin=claude_bin)
             worker_pool = WorkerPool(config=worker_config, runtime_root=runtime_root, drain=drain,
                                      keeper=KeeperSettings(epoch) if lease is not None else None,
-                                     on_stale=lease.lose if lease is not None else None)
+                                     on_stale=lease.lose if lease is not None else None,
+                                     confinement_host=WorkerConfinementHost(ops.path, ops.database_url, port))
             worker_pool.set_candidates(scan.candidates)
             worker_pool._ended_at_start.update(scan.ended)
             if lease is not None:
@@ -1182,20 +1639,31 @@ async def _run_agent_system_watched(
             metrics_alert_service = MetricsAlertService(registry)
             from .completion_service import CompletionService
             completion_service = CompletionService(
-                bus=bus, manager_running=fleet.is_running, drain=drain,
+                bus=bus, manager_running=fleet.is_running, drain=drain, outbound_gate=outbound_gate,
                 running_managers=lambda: [agent.agent_id for agent in fleet.agents()])
         # Start receiving only once every enabled Manager is known, so backlog is not lost or sent to a disabled one.
+        check_starting()
         await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("telegram",),
                              stop_chat=fleet.stop_chat, startup=startup)
+        check_starting()
         await _register_bots(registry, bot_rows, runtime_root, fleet.is_running, ("lark", "lark_bot"),
                              stop_chat=fleet.stop_chat, startup=startup)
+        check_starting()
         from . import cost_alerts, cost_holds
         cost_alerts.configure(registry.notify, dashboard_url=dashboard_url)
-        # The web adapter is registered long before these bots. Deliver only after every adapter is registered:
-        # a Telegram or Lark question sent earlier is "not running" and stays unsent. A later unanswered pass
-        # retries a send that still fails.
-        await cost_holds.deliver_unsent_questions(
-            platform, sender=registry.notify, dashboard_url=dashboard_url, pool=pool)
+        # The web adapter is registered long before these bots. Send only after every adapter is registered:
+        # a Telegram or Lark question sent earlier is "not running" and stays unsent. The gate is already open.
+        # A later unanswered pass retries a send that still fails.
+        cost_holds.configure(platform, sender=registry.notify, poster=registry.post, dashboard_url=dashboard_url)
+
+        async def recover_cost_questions() -> None:
+            # The first unanswered check can retry these same questions. Run recovery
+            # first, in the scheduler's own background task, after writes may proceed.
+            await outbound_gate.wait_until_open()
+            await cost_holds.resume_unanswered_questions(pool=pool)
+
+        scheduler.before_first_tick = recover_cost_questions
+        check_starting()
 
         # Receive and persist backlog before listening. Managers wait for HTTP readiness;
         # advisory checks run afterwards and only warn here and on system/status.
@@ -1232,6 +1700,7 @@ async def _run_agent_system_watched(
                 keeper=KeeperSettings(epoch) if lease is not None else None,
                 on_stale=lease.lose if lease is not None else None), room, worker_pool=worker_pool)
             room_ops.subagents = explorers
+            fence.explorers = explorers.service
             planner_ops.subagents = PlannerSubagents(explorers)
             from ..db import tasks as task_rows
             from ..db.agent_spawns import CancelReason
@@ -1248,33 +1717,60 @@ async def _run_agent_system_watched(
 
             # --- HTTP Server ---
 
-            http_server = AgentHTTPServer(
-                drain=drain,
-                host=host,
-                port=port,
-                web_adapter=web_adapter,
-                task_router=task_router,
-                supervisor=supervisor,
-                worker_pool=worker_pool,
-                manager=manager,
-                broadcaster=broadcaster,
-                runtime_root=runtime_root,
-                operator_token=operator_token,
-                dashboard_url=dashboard_url,
-                self_checks=checks,
-                claude_bin=claude_bin,
-                scheduler=scheduler,
-                manager_ops=manager_ops,
-                managers=fleet,
-                planner_ops=planner_ops,
-                task_manager_ops=task_manager_ops,
-                room_ops=room_ops,
-                client_ops=client_ops,
-                ops_config=ops,
-                channels=registry,
-                startup_steps=startup.steps,
-                loop_watch=loop_watch,
-            )
+            if http_server is None:
+                http_server = AgentHTTPServer(
+                    drain=drain,
+                    host=host,
+                    port=port,
+                    web_adapter=web_adapter,
+                    task_router=task_router,
+                    supervisor=supervisor,
+                    worker_pool=worker_pool,
+                    manager=manager,
+                    broadcaster=broadcaster,
+                    runtime_root=runtime_root,
+                    operator_token=operator_token,
+                    dashboard_url=dashboard_url,
+                    self_checks=checks,
+                    claude_bin=claude_bin,
+                    scheduler=scheduler,
+                    manager_ops=manager_ops,
+                    managers=fleet,
+                    planner_ops=planner_ops,
+                    task_manager_ops=task_manager_ops,
+                    room_ops=room_ops,
+                    client_ops=client_ops,
+                    ops_config=ops,
+                    channels=registry,
+                    startup_steps=startup.steps,
+                    loop_watch=loop_watch,
+                )
+            else:
+                # The degraded start already opened this listener: hand it the fully started services on the
+                # same port and clear the degraded provider, so the running process needs no restart or rebind.
+                http_server.attach_services(
+                    drain=drain,
+                    web_adapter=web_adapter,
+                    task_router=task_router,
+                    supervisor=supervisor,
+                    worker_pool=worker_pool,
+                    manager=manager,
+                    broadcaster=broadcaster,
+                    self_checks=checks,
+                    claude_bin=claude_bin,
+                    scheduler=scheduler,
+                    manager_ops=manager_ops,
+                    managers=fleet,
+                    planner_ops=planner_ops,
+                    task_manager_ops=task_manager_ops,
+                    room_ops=room_ops,
+                    client_ops=client_ops,
+                    ops_config=ops,
+                    channels=registry,
+                    startup_steps=startup.steps,
+                )
+            from .runtimes.dsh_sdk import steer as sdk_steer
+            sdk_steer.listen_for_bind(host, _local_url(host, port))  # the sdk Worker path's steer plugins pull from here
             from . import intent_rule_engine
             intent_rule_service = intent_rule_engine.IntentRuleService(platform, registry, drain=drain, dashboard_url=dashboard_url)
             intent_rule_engine.install(intent_rule_service)
@@ -1283,8 +1779,10 @@ async def _run_agent_system_watched(
             http_server._source_service = source_service
             http_server._memory_drafter = memory_drafter
         fence.http_server = http_server
+        # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
         with startup.measure("http"):
             await http_server.start()
+            check_starting()
         logger.info("startup steps: %s", startup.finish())
         if keep_sessions is not None:
             from .room import start_run_session_sweep
@@ -1299,65 +1797,100 @@ async def _run_agent_system_watched(
         # Listen before starting any of their consumers.
         try:
             await explorers.start()
+            check_starting()
             await consults.resume_all()
+            check_starting()
             # Before any Planner resumes: a consult of the advisor a stopped server left running cannot finish.
             from .advisor import fail_interrupted
 
             if interrupted := await fail_interrupted():
                 logger.warning("%d consult(s) of the advisor were interrupted by the restart and failed", interrupted)
+            check_starting()
             idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
+            check_starting()
             await supervisor.start_all()
+            check_starting()
             await fleet.sweep()
-            await carry_on_tasks(task_router, left_running)
+            check_starting()
+            expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
+            delayed = overload_exit is not None and overload_exit.kind in (LossKind.UNCONFIRMED.value,
+                                                                           overload_recovery.DEGRADED_RESTART)
+
+            def after_delayed_resume() -> None:
+                # The exit record goes only once the delayed resume ran: a server that exits again while it
+                # waits leaves the record, so the next start delays too.
+                overload_recovery.clear(runtime_root)
+                if expiry is not None:
+                    expiry()
+
+            await carry_on_tasks(
+                task_router, left_running,
+                after_overload=delayed_carry_on if delayed else None,
+                after_resume=after_delayed_resume if delayed else None,
+                streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
+            check_starting()
+            if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
+                await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
+                check_starting()
+            if overload_exit is not None and not delayed:
+                overload_recovery.clear(runtime_root)
             await failure_service.restore()
-            if lease is not None:
-                worker_pool.schedule_candidate_expiry()
+            check_starting()
+            if expiry is not None and not delayed:
+                expiry()
+            await task_containers.sweep()  # a stop the last server never saw, tasks deleted meanwhile, grace periods
+            check_starting()
+        except asyncio.CancelledError:
+            raise
         except BaseException:
             await http_server.stop()
             raise
 
         # Its first pass handles the fires missed while the server was down.
         await scheduler.start()
+        check_starting()
         await gate_reminders.start()
+        check_starting()
         # Check due waits only after the task router and HTTP API are ready.
         await wait_service.start()
+        check_starting()
         # Once every Manager started (and recovered its own turns): the chats' completion events, as they come due.
         await completion_service.start()
+        check_starting()
         # Sources that are off (the default) cost one query per tick.
         await source_service.start()
+        check_starting()
         await intent_rule_service.start()
+        check_starting()
         await intent_push_service.start()
+        check_starting()
         await memory_writer.start()
+        check_starting()
         await memory_drafter.start(dsn)
+        check_starting()
         await memory_retro_service.start(dsn)  # off ticks and terminal callbacks only check the in-memory switch
+        check_starting()
         await memory_push_service.start()
+        check_starting()
         await reminder_service.start()  # idle while reminders are off
+        check_starting()
         triage_background.configure(registry.post)
         await idle_check_service.start()
+        check_starting()
         await morning_brief_service.start()  # idle while the morning brief is off
+        check_starting()
         await metrics_alert_service.start()
+        check_starting()
         await ledger_reconciler.start()  # idle while the ledger is off
+        check_starting()
         await gate_courier.start()
+        check_starting()
 
         logger.info(
             "agent system running on http://%s:%d (channels=%s)",
             host, port,
             ",".join(c["channel_id"] for c in registry.list_channels() if c.get("healthy")),
         )
-
-        # Wait for shutdown signal
-        stop_event = asyncio.Event()
-        loop = asyncio.get_running_loop()
-
-        def prepare_stop(sig: int) -> None:
-            nonlocal mode
-            mode = shutdown_mode(keeper_on=lease is not None, drain=drain, sig=sig)
-            logger.info("shutdown mode=%s", mode)
-            registry.prepare_stop_all()
-
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop_signal_handler(
-                stop_event, exit_now=fence.exit, prepare_stop=lambda sig=sig: prepare_stop(sig)))
 
         async def check_recording_proxy() -> None:
             suspend_detector = _SuspendDetector()
@@ -1376,103 +1909,75 @@ async def _run_agent_system_watched(
         proxy_checks = asyncio.create_task(check_recording_proxy(), name="llmrec-health")
         from .channels.down_alerts import Monitor
         channel_checks = asyncio.create_task(Monitor(registry).run(), name="channel-health")
-        try:
-            await stop_event.wait()
-        finally:
-            await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+        starting = False
+        # Replace the startup handler directly, without restoring the process disposition between handlers.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop_callback(sig, during_startup=False))
+            running_signals.add(sig)
+        await stop_event.wait()
 
-        # --- Shutdown ---
-
-        async def shut_down() -> None:
-            from .room import stop_run_session_sweep
-            stop_run_session_sweep()
-            await task_managers.shutdown()
-            await stop_advisory_checks(advisory_checks)
-            if mode is ShutdownMode.DETACH_KEPT:
-                await worker_pool.detach_kept(epoch=lease.epoch)
-                await explorers.stop(epoch=lease.epoch)
-                if control is not None:
-                    await control.close(handover=True)
-            if end_explorers in task_rows.task_ended_listeners:
-                task_rows.task_ended_listeners.remove(end_explorers)
-            logger.info("shutting down agent system...")
-            if mode is not ShutdownMode.DETACH_KEPT:
-                await explorers.stop()
-            await consults.stop()
-            await gate_reminders.stop()
-            # Cancel and reap in-flight wait checks before stopping agents and their bus.
-            await wait_service.stop()
-            await completion_service.stop()
-            await source_service.stop()
-            await recognition_service.stop()
-            await intent_rule_service.stop()
-            intent_rule_engine.install(None)
-            await intent_push_service.stop()
-            await memory_drafter.stop()
-            await memory_retro_service.stop()
-            await memory_push_service.stop()
-            await memory_writer.stop()
-            await reminder_service.stop()
-            await idle_check_service.stop()
-            await metrics_alert_service.stop()
-            await morning_brief_service.stop()
-            await ledger_reconciler.stop()
-            await gate_courier.stop()
-            await scheduler.stop()
-            await http_server.stop()
-            await fleet.stop()
-            await supervisor.stop_all()
-            for runner_supervisor in runner_supervisors:
-                await runner_supervisor.stop()
-            await admission.stop()
-            await failure_service.close()
-            admission.configure_recovery_recheck(None)
-            failure_handling.configure(None)
-            await registry.stop_all()
-            await bus.shutdown()
-            if control is not None:
-                await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
-            await close_pool()
-            if lease is not None:
-                await lease.release()
-            logger.info("agent system stopped")
-
-        await shut_down_within(shut_down(), exit_now=fence.exit)
-
+    except asyncio.CancelledError:
+        if not stop_event.is_set():
+            raise
     finally:
-        from . import managers_api
-        from .llmrec.control import install
-        from .room import stop_run_session_sweep
-
-        stop_run_session_sweep()
-        managers_api.set_change_listener(None)
-        install(None)
-        if control is not None:
-            try:
-                await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
-            except Exception:
-                logger.warning("request recording proxy shutdown failed", exc_info=True)
-        if advisory_checks is not None:
-            await stop_advisory_checks(advisory_checks)
         try:
-            if recognition_service is not None:
-                await recognition_service.stop()
-            if memory_drafter is not None:
-                await memory_drafter.stop()
-            if memory_retro_service is not None:
-                await memory_retro_service.stop()
-            if memory_push_service is not None:
-                await memory_push_service.stop()
-            if memory_writer is not None:
-                await memory_writer.stop()
-            if http_server is not None:
-                await http_server.stop()
+            if stop_event.is_set():
+                async def stop_owned_components() -> None:
+                    try:
+                        await shut_down()
+                    except Exception:
+                        await clean_up_failed_start()
+                        raise
+
+                remaining = SHUTDOWN_DEADLINE_SEC if shutdown_timer is None else shutdown_timer.when() - loop.time()
+                await shut_down_within(stop_owned_components(), deadline=remaining, exit_now=fence.exit)
+            else:
+                await clean_up_failed_start()
         finally:
-            try:
-                await close_pool()
-            finally:
-                if lease is not None:
-                    await lease.release()
+            if shutdown_timer is not None:
+                shutdown_timer.cancel()
+            for sig, previous in startup_signal_previous:
+                if sig in running_signals:
+                    loop.remove_signal_handler(sig)
+                signal.signal(sig, previous)
+
+
+# The start-up exposure verdict's self-check; None when the sign-in needs no word (nothing else changes).
+_exposure_check: self_check.Check | None = None
+
+
+def _exposure_gate(ops: OpsConfig) -> None:
+    """Decide, before anything listens or connects, whether this server may start with this bind address and
+    dashboard credential. A refusal exits non-zero. Never logs a user name or password."""
+    global _exposure_check
+    from . import exposure, operator_auth
+
+    root = ops.runtime_root
+    try:
+        if operator_auth.bootstrap(root):
+            logger.info("generated a dashboard sign-in in %s (0600); show it with looper auth show-password",
+                        root / operator_auth.CREDENTIALS_FILE)
+        state, detail = exposure.password_state(root)
+    except operator_auth.OperatorTokenError as exc:
+        logger.error("looper serve cannot start: %s", exc)
+        raise SystemExit(1) from None
+    verdict = exposure.decide(ops, state, detail)
+    _exposure_check = None
+    if verdict.kind is exposure.Kind.REFUSE:
+        logger.error("%s", verdict.message)
+        raise SystemExit(1)
+    if verdict.kind is exposure.Kind.START_WARN:
+        logger.warning("%s", verdict.message)
+        _exposure_check = self_check.Check("exposure", "Dashboard sign-in", self_check.WARN, verdict.message,
+                                           "put an https reverse proxy in front and set [server] public_url")
+    elif verdict.kind is exposure.Kind.START_NOTICE_ONCE:
+        try:
+            if operator_auth.take_notice(root):
+                logger.warning("%s", verdict.message)
+        except (operator_auth.OperatorTokenError, OSError) as exc:
+            logger.warning("%s (could not record that this was shown: %s)", verdict.message, exc)
+        # The notice is the log line above and nothing more: a self-check line would repeat it on every start
+        # (self_check.log_problems logs every WARN) and keep `looper service status` reporting a problem.
 
 
 def _pending_advisory_checks() -> list[list[self_check.Check]]:
@@ -1483,11 +1988,13 @@ def _pending_advisory_checks() -> list[list[self_check.Check]]:
         (("cursor_login", "Cursor login"),), (("ttadk", "TTADK"),),
         (("llmrec", "Model request recording"),), (("gateway", "Local gateway"),),
         (("lark_cli", "Lark channel"),), (("git", "git"),), (("projects_root", "Projects root"),),
+        (("process_confinement", "Process confinement"),),
+        (("agy_login", "Agy login"),),
+        (("turn_context_off", "Turn context"),),
         (("provider_limits", "Provider quotas"),),
     )
-    from .runtimes import agy as agy_runtime
-    if agy_runtime.enabled():
-        groups += ((("agy_login", "Agy login"),),)
+    if _exposure_check is not None:
+        groups += ((("exposure", "Dashboard sign-in"),),)
     if admission.enabled():
         groups += ((("admission", "Account admission"),),)
     from . import failure_handling, failures
@@ -1526,12 +2033,13 @@ async def _advisory_startup_checks(snapshot: list[dict[str, str]], database: sel
             asyncio.to_thread(self_check.check_lark_cli, lark_enabled),
             asyncio.to_thread(self_check.check_git),
             asyncio.to_thread(self_check.check_projects_root, projects_root),
+            self_check.agy_login_check(),
+            self_check.check_process_confinement(database.status == self_check.OK),
+            self_check.turn_context_off_checks(),
             self_check.provider_limit_checks(),
         )
-        # Keep the disabled path's checks unchanged; every enabled probe needs its own slots.
-        from .runtimes import agy as agy_runtime
-        if agy_runtime.enabled():
-            probes += (self_check.agy_login_check(),)
+        if _exposure_check is not None:
+            probes += (asyncio.sleep(0, _exposure_check),)
         if admission.enabled():
             probes += (self_check.admission_checks(),)
         from . import failure_handling, failures
@@ -1577,6 +2085,7 @@ def serve_agent(
     _configure_logging(ops.log_level)
     for warning in ops.warnings:
         logger.warning("%s", warning)
+    _exposure_gate(ops)
 
     resolved_work_dir = work_dir or Path.cwd()
 

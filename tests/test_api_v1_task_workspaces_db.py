@@ -9,6 +9,7 @@ import pytest
 
 from looper.agents import api_v1, operator_notes, room, step_workspaces as ws, task_workspaces as tw
 from looper.agents.bus import MessageBus
+from looper.agents.ops.client_policy import MESSAGE, Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import api_clients, connection, projects, step_workspaces, task_worktrees, tasks
@@ -66,13 +67,14 @@ async def _prepared(pool, tmp_path, task_id="task-a", *, status="stopped"):
     return repo, Path(path), session
 
 
-@pytest.mark.parametrize("operation", ["tasks/delete", "workspaces/discard"])
-def test_client_pending_replaced_and_foreign_confirmation_preserve_real_state(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize("operation,refusal", [("tasks/delete", MESSAGE),
+                                                ("workspaces/discard", never_message(Never.WORKSPACE_DISCARD))])
+def test_a_client_is_refused_deleting_a_task_or_discarding_a_workspace_and_real_state_is_preserved(
+        tmp_path, monkeypatch, operation, refusal):
     async def run(pool):
         repo, checkout, session = await _prepared(pool, tmp_path)
         workspace = await _workspace(str(checkout), tmp_path, "task-a", "s1")
         client, token = await api_clients.create("first", pool=pool)
-        _, other = await api_clients.create("other", pool=pool)
         data = {"task_id": "task-a", **({"workspace_id": workspace.id} if operation.endswith("discard") else {})}
         before_task, before_workspace = await tasks.get_task("task-a"), await step_workspaces.get(workspace.id)
 
@@ -83,29 +85,25 @@ def test_client_pending_replaced_and_foreign_confirmation_preserve_real_state(tm
             assert git(checkout, "rev-parse", "--verify", workspace.branch)
 
         async with _workspaces(tmp_path) as (_, post):
-            status, abandoned = await post(operation, data, token=token)
-            assert status == 202 and abandoned["status"] == "needs_confirmation"
-            assert "task-a" in abandoned["impact"] and abandoned["expires_in_seconds"] > 0
+            # The client policy refuses before anything is asked or registered: no confirmation exists to confirm.
+            status, refused = await post(operation, data, token=token)
+            assert status == 403 and refused["error"]["code"] == "forbidden", refused
+            assert refused["error"]["message"] == refusal and "confirmation_id" not in refused
             await unchanged()
-            status, pending = await post(operation, data, token=token)
-            assert status == 202 and pending["confirmation_id"] != abandoned["confirmation_id"]
-            assert (await post("confirm", {"confirmation_id": abandoned["confirmation_id"]}, token=token))[0] == 404
-            confirmation = {"confirmation_id": pending["confirmation_id"]}
-            for wrong in ({"token": token, "session": "two"}, {"token": other}, {}):
-                status, answer = await post("confirm", confirmation, **wrong)
-                assert status == 404 and answer["error"]["code"] == "not_found"
-                await unchanged()
-            status, answer = await post("confirm", confirmation, token=token)
+            status, answer = await post("confirm", {"confirmation_id": "none"}, token=token)
+            assert status == 404 and answer["error"]["code"] == "not_found"
+            await unchanged()
+            actions = await pool.fetch("SELECT status FROM manager_actions WHERE client_id = $1", client["id"])
+            assert [row["status"] for row in actions].count("ok") == 0
+            # The operator's own call is unchanged: it runs at once and removes the real state.
+            status, answer = await post(operation, data)
             assert status == 200 and answer["status"] == "ok", answer
             assert not Path(workspace.path).exists()
-            assert (await post("confirm", confirmation, token=token))[0] == 404
             if operation.endswith("delete"):
                 assert await tasks.get_task("task-a") is None and not checkout.exists() and not session.exists()
             else:
                 assert (await step_workspaces.get(workspace.id))["state"] == "discarded"
                 assert await tasks.get_task("task-a") == before_task and checkout.exists() and session.exists()
-            actions = await pool.fetch("SELECT status FROM manager_actions WHERE client_id = $1", client["id"])
-            assert [row["status"] for row in actions].count("ok") == 1
     run_db(run, monkeypatch, timeout=30)
 
 

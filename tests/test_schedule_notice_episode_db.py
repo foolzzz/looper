@@ -216,6 +216,11 @@ class _World:
     async def _deliver(self, role: str, episode: int) -> None:
         kind = Kind(f"{self.family}_{'alert' if role == 'alert' else 'recovered'}")
         word = "告警" if role == "alert" else "恢复"
+        if role == "alert":
+            # Send ordering, not the 24-hour chat limit: each alert episode of a sequence is its own send.
+            await self.env.pool.execute(
+                "DELETE FROM schedule_notice_pacing WHERE schedule_id = $1 AND kind = $2",
+                self.sid, self.family)
         before = len(self.channel.flights)
         await self.notifier._deliver(self.schedule, kind, f"{word}：ep{episode}", episode=episode)
         assert len(self.channel.flights) == before, "delivery itself sent"
@@ -446,6 +451,9 @@ def test_episode_sequences_keep_alert_and_recovery_sends_apart(monkeypatch: pyte
                 await env.pool.execute("DELETE FROM schedule_notice_retries WHERE schedule_id = $1", sid)
                 await env.pool.execute("DELETE FROM schedule_notice_episodes WHERE schedule_id = $1", sid)
                 await env.pool.execute("DELETE FROM schedule_notifications WHERE schedule_id = $1", sid)
+                # Each sequence is its own scenario. The 24-hour chat window is per schedule, so it must not
+                # carry from the previous sequence into this one.
+                await env.pool.execute("DELETE FROM schedule_notice_pacing WHERE schedule_id = $1", sid)
                 await env.pool.execute(
                     "UPDATE schedules SET failures_alert_at = NULL, stale_alert_at = NULL, deadline_alert_at = NULL, "
                     "overlap_alert_at = NULL, consecutive_failures = 0 WHERE id = $1", sid)

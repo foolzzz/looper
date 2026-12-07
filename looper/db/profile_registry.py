@@ -351,7 +351,8 @@ async def login_profile_count(runtime_type: str, *, pool: asyncpg.Pool | asyncpg
 # Planner choose any profile; that possibility selects none, so it does not count.)
 _PROFILE_SELECTIONS = (
     "SELECT profile_id FROM agent_setting_layers", "SELECT profile_id FROM managers",
-    "SELECT selected_profile_id FROM agent_sessions", "SELECT profile_id FROM task_profile_overrides",
+    "SELECT selected_profile_id FROM agent_sessions", "SELECT selected_profile_id FROM operator_sessions",
+    "SELECT profile_id FROM task_profile_overrides",
     "SELECT profile_id FROM task_planner_profiles", "SELECT profile_id FROM task_roles",
     "SELECT profile_id FROM project_role_templates", "SELECT profile_id FROM schedule_profile_overrides",
     "SELECT planner_profile_id FROM manager_task_templates", "SELECT worker_profile_id FROM manager_task_templates",
@@ -496,6 +497,11 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
         "AND ($1::text IS NULL OR p.profile_id = $1) AND ($2::text IS NULL OR m.id = $2) "
         "ORDER BY lower(m.name), t.key", profile_id, manager_id,
     )
+    model_uses = await pool.fetch(
+        "SELECT profile_id, use_id FROM model_use_profile_overrides "
+        "WHERE ($1::text IS NULL OR profile_id = $1) AND $2::text IS NULL ORDER BY use_id",
+        profile_id, manager_id,
+    )
     uses: dict[str, dict[str, Any]] = {}
 
     def use(profile: str) -> dict[str, Any]:
@@ -525,6 +531,8 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
         names = use(row["profile_id"])["workflows"]
         if row["name"] not in names:
             names.append(row["name"])
+    for row in model_uses:
+        use(row["profile_id"]).setdefault("model_uses", []).append(row["use_id"])
     return uses
 
 
