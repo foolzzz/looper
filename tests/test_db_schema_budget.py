@@ -180,6 +180,57 @@ def test_schema_phase_bounds_scale_with_time_scale(monkeypatch, env_scale, facto
     ]
 
 
+async def _assert_until_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    expected_timeout: float,
+    until_timeout: float | None = None,
+) -> None:
+    loop = asyncio.get_running_loop()
+    real_sleep = asyncio.sleep
+    start = 100.0
+    expected_deadline = start + expected_timeout
+    now = [start]
+
+    async def yield_once(_delay: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(loop, "time", lambda: now[0])
+    monkeypatch.setattr(db_support.asyncio, "sleep", yield_once)
+    until_kwargs = {} if until_timeout is None else {"timeout": until_timeout}
+
+    checks = 0
+
+    def ready_just_before_deadline() -> bool:
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            now[0] = expected_deadline - 0.1
+            return False
+        return True
+
+    await db_support.until(ready_just_before_deadline, "before deadline", **until_kwargs)
+    assert checks == 2
+
+    now[0] = start
+    at_deadline = 0
+
+    def never_ready() -> bool:
+        nonlocal at_deadline
+        at_deadline += 1
+        if at_deadline == 1:
+            now[0] = expected_deadline
+            return False
+        # Fail on the second poll rather than stepping the clock so any deadline overshoot fails in O(1) without spinning.
+        raise RuntimeError(
+            f"until did not time out at expected deadline {expected_deadline:g}s (polled again at {now[0]:g}s)"
+        )
+
+    with pytest.raises(AssertionError, match="timed out waiting for past deadline"):
+        await db_support.until(never_ready, "past deadline", **until_kwargs)
+    assert at_deadline == 1
+
+
 @pytest.mark.parametrize(
     ("env_scale", "factor"),
     [
@@ -246,39 +297,7 @@ def test_db_support_helper_bounds_scale_with_time_scale(monkeypatch, tmp_path, e
         {"command_timeout": 60 * factor},
     ]
 
-    async def check_until() -> None:
-        loop = asyncio.get_running_loop()
-        now = [100.0]
-        monkeypatch.setattr(loop, "time", lambda: now[0])
-        monkeypatch.setattr(db_support.asyncio, "sleep", noop)
-
-        checks = 0
-
-        def ready_just_before_deadline() -> bool:
-            nonlocal checks
-            checks += 1
-            if checks == 1:
-                now[0] = 100.0 + 15.0 * factor - 0.1
-                return False
-            return True
-
-        await db_support.until(ready_just_before_deadline, "before deadline")
-        assert checks == 2
-
-        now[0] = 100.0
-        at_deadline = 0
-
-        def never_ready() -> bool:
-            nonlocal at_deadline
-            at_deadline += 1
-            if at_deadline == 1:
-                now[0] = 100.0 + 15.0 * factor
-            return False
-
-        with pytest.raises(AssertionError, match="timed out waiting for past deadline"):
-            await db_support.until(never_ready, "past deadline")
-
-    asyncio.run(check_until())
+    asyncio.run(_assert_until_deadline(monkeypatch, expected_timeout=15.0 * factor))
 
     http_timeouts: list[object] = []
 
@@ -306,3 +325,10 @@ def test_db_support_helper_bounds_scale_with_time_scale(monkeypatch, tmp_path, e
 
     asyncio.run(check_v1_api())
     assert http_timeouts == [10 * factor]
+
+
+def test_until_deadline_check_fails_fast_when_deadline_exceeds_expected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deadline larger than expected must fail loudly on the second poll instead of spinning forever."""
+    monkeypatch.delenv("LOOPER_TEST_TIME_SCALE", raising=False)
+    with pytest.raises(RuntimeError, match="did not time out at expected deadline"):
+        asyncio.run(_assert_until_deadline(monkeypatch, expected_timeout=15.0, until_timeout=16.0))

@@ -235,8 +235,9 @@ def run_db(
 
     ``before`` (SQL, or a coroutine function of the pool) runs ahead of the migration, ``setup(pool)`` after it and
     ahead of the test. ``timeout`` bounds ``setup`` and the test body only. Opening the schema, ``before``, and
-    ``ensure_schema`` share a 30s budget, and dropping the schema has its own 30s budget. A timeout names the phase,
-    so a slow migration is schema setup and a slow body is still the test.
+    ``ensure_schema`` share a 30s base budget (scaled by ``LOOPER_TEST_TIME_SCALE``), and dropping the schema has its
+    own 30s base budget. A timeout names the phase, so a slow migration is schema setup and a slow body is still the
+    test.
     """
     if not DSN:
         pytest.skip("LOOPER_TEST_DATABASE_URL is not set")

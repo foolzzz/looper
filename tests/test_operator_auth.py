@@ -859,10 +859,10 @@ def test_unsafe_password_file_is_refused(tmp_path: Path, kind: str, monkeypatch:
 
     thread = threading.Thread(target=load, daemon=True)
     thread.start()
-    thread.join(2)
+    thread.join(2 * time_scale())
     if thread.is_alive():
         os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
-        thread.join(2)
+        thread.join(2 * time_scale())
         pytest.fail("password reader blocked on FIFO")
     assert isinstance(outcomes[0], operator_auth.OperatorTokenError)
     assert str(path) in str(outcomes[0])
