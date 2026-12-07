@@ -776,6 +776,12 @@ _REPAIR_MARKER = "invalid reply after a repair turn: "
 # The same fence the reply contract uses (a ```json line, closed by ```).
 _CHECKPOINT_OPEN = re.compile(r"^```json[ \t]*\n", re.MULTILINE)
 _CHECKPOINT_CLOSE = re.compile(r"\s*```")
+# One short plain-text sentence on a side of the checkpoint block. Longer text is not the reply's own checkpoint.
+_CHECKPOINT_ASIDE_CHARS = 160
+_CHECKPOINT_SHAPE = (
+    "the checkpoint reply must be one ```json block with at most one short plain-text sentence "
+    "before it and one after it; a block in a quote or another fence is not the checkpoint"
+)
 
 
 def checkpoint_skip_reason(exc: BaseException) -> str:
@@ -786,11 +792,30 @@ def checkpoint_skip_reason(exc: BaseException) -> str:
     return _clip(text, CHECKPOINT_SKIP_REASON_CHARS)
 
 
-def _one_closed_json_block(text: str) -> str | None:
-    """The one closed ```json object in ``text``, fences included, or None when that is not the reply's shape.
+def _short_plain_sentence(text: str) -> bool:
+    """True when ``text`` is empty or one short plain-text sentence.
+
+    A markdown quote (a line starting with ``>``) or a fence is not plain text. More than one sentence, a line
+    break inside the sentence, or more than ``_CHECKPOINT_ASIDE_CHARS`` characters is not short: the reply then
+    fails closed instead of treating a quoted block as the checkpoint.
+    """
+    body = text.strip()
+    if not body:
+        return True
+    if "\n" in body or "```" in body or len(body) > _CHECKPOINT_ASIDE_CHARS or body.lstrip().startswith(">"):
+        return False
+    terminators = sum(body.count(mark) for mark in ".!?…")
+    if terminators > 1:
+        return False
+    return terminators == 0 or body.rstrip(" \t\"'`)]").endswith((".", "!", "?", "…"))
+
+
+def _one_closed_json_block(text: str) -> tuple[str, str, str] | None:
+    """The one closed ```json object and the text before and after it, or None when that is not the reply's shape.
 
     None leaves the reply unchanged, so two or more blocks, an unclosed block, invalid JSON or a non-object
-    fail the contract exactly as they do for every other turn.
+    fail the contract exactly as they do for every other turn. The text on each side is not dropped here: the
+    caller keeps the block only when each side is one short plain-text sentence.
     """
     openings = list(_CHECKPOINT_OPEN.finditer(text))
     if len(openings) != 1:
@@ -806,14 +831,25 @@ def _one_closed_json_block(text: str) -> str | None:
     closing = _CHECKPOINT_CLOSE.match(text, end)
     if closing is None:
         return None
-    return text[opening.start():closing.end()]
+    return text[opening.start():closing.end()], text[:opening.start()], text[closing.end():]
 
 
 def parse_checkpoint(text: str, context: DecisionContext, plan: PlanView, *,
                      lessons_enabled: bool = False) -> DecisionReply:
-    """Parse a checkpoint reply. Plain text before or after its one closed JSON block is not part of the reply."""
-    block = _one_closed_json_block(text)
-    return parse_decision(text if block is None else block, context, plan, lessons_enabled=lessons_enabled)
+    """Parse a checkpoint reply.
+
+    One closed ```json block is the checkpoint when each side of it is empty or one short plain-text sentence.
+    A block in a ``>`` quote or another fence, or a block with more prose after it, is not taken: the reply
+    fails closed, so the repair round and the review gate still apply. Two or more blocks, an unclosed block
+    and invalid JSON stay contract failures.
+    """
+    found = _one_closed_json_block(text)
+    if found is not None:
+        block, before, after = found
+        if not (_short_plain_sentence(before) and _short_plain_sentence(after)):
+            raise ProtocolError(_CHECKPOINT_SHAPE)
+        text = block
+    return parse_decision(text, context, plan, lessons_enabled=lessons_enabled)
 
 
 def _keep_review_skipped(previous: Mapping[str, Any] | None, result: dict[str, Any]) -> dict[str, Any]:
