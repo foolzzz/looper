@@ -11371,6 +11371,8 @@ the running service has keeper mode on, the service manager preserves keepers
 one protocol the target supports, and the adoption contract is unchanged.
 Otherwise it plans `FULL`; a systemd unit whose effective `KillMode` is not
 `process` gets only the reinstall reason before it can keep runs across restarts.
+Any change to a Worker or Reviewer tool declaration (name, description or input
+schema) requires a full restart, and the dry run lists the affected runs.
 If keeper liveness cannot be checked, the
 upgrade refuses. With keeper mode off, previews and full-drain reports retain
 their existing behavior. The upgrade refuses unless it runs with the service's
@@ -12501,6 +12503,8 @@ implementation supplies it and is retested.
   carry a caller-supplied event key to deduplicate retries. A failed insert leaves a journaled answer
   unsettled for replay. Other calls fall back to the gateway. Status edits and reactions use the gateway
   alone; Telegram's first status message uses the outbox.
+  During graceful shutdown, Telegram outboxes share up to five seconds within the service's shutdown
+  budget to record successful responses for sends already in the transport, without resending them.
   Housekeeping retains sent rows for seven days and other rows
   for thirty. The CLI mapping for real HTTP 429 remains unverified on the real platform. Dashboard metrics
   follow separately; the standalone probe remains independent.

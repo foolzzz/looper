@@ -11,7 +11,7 @@ import random
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable
-from contextvars import Context
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
@@ -47,6 +47,23 @@ MAX_BACKOFF = 60
 DELIVERY_DEADLINE = 900
 OFF_RECOVERY_TIMEOUT = 30
 STATE_WRITE_TIMEOUT = 5
+TELEGRAM_STOP_WAIT_SECONDS = 5
+# Leave time to cancel workers and close transports before the service backstop.
+STOP_CLEANUP_RESERVE_SECONDS = 0.1
+
+
+@dataclass
+class OutboxShutdownBudget:
+    service_deadline: float = math.inf
+    settle_until: float = math.inf
+
+    def remaining_grace(self, now: float) -> float:
+        # A service can stop several Telegram outboxes in sequence.
+        self.settle_until = min(self.settle_until, now + TELEGRAM_STOP_WAIT_SECONDS)
+        return min(self.settle_until, self.service_deadline - STOP_CLEANUP_RESERVE_SECONDS) - now
+
+
+outbox_shutdown_budget: ContextVar[OutboxShutdownBudget | None] = ContextVar('outbox_shutdown_budget', default=None)
 
 
 class ErrorClass(StrEnum):
@@ -437,9 +454,8 @@ class Outbox:
         self._transport_receipts: dict[str, set[Callable[[], None]]] = {}
         # Commits that must wake the scanner even if send() is cancelled after they land.
         self._rejected_updates: set[asyncio.Task] = set()
-        # Claims whose delivery task has not entered _deliver. A cancel before that
-        # coroutine starts never runs its handler, so the scanner releases them.
-        self._unentered: dict[asyncio.Task, dict] = {}
+        # Track claims from worker creation, including cancellations before _deliver starts.
+        self._deliveries: dict[asyncio.Task, dict] = {}
         self._claim_releases: dict[asyncio.Task, int] = {}
 
     async def start_if_needed(self):
@@ -476,7 +492,24 @@ class Outbox:
             await cancel_tasks([self._recovery_task])
             self._recovery_task = None
         tasks = [*self._workers, *([self._task] if self._task else [])]
-        await cancel_tasks(tasks)
+        settling = set()
+        if self.protocol == OutboundProtocol.TELEGRAM:
+            settling = {task for task, row in self._deliveries.items() if row.get('transport_entered')}
+            for task in settling:
+                self._deliveries[task]['settling_on_stop'] = True
+        try:
+            if settling:
+                # Freeze claims and pre-transport workers before yielding to the workers that can settle.
+                for task in tasks:
+                    if task not in settling:
+                        task.cancel()
+                budget = outbox_shutdown_budget.get() or OutboxShutdownBudget()
+                grace = budget.remaining_grace(asyncio.get_running_loop().time())
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(grace):
+                        await asyncio.wait(settling)
+        finally:
+            await cancel_tasks(tasks)
         # Workers can start releases during cancellation. Drain them before a restart can reclaim rows.
         releases = self._claim_releases.copy()
         try:
@@ -681,7 +714,7 @@ class Outbox:
                     row['claim_token'] = claim_token
                     task = asyncio.create_task(self._deliver(row))
                     self._workers.add(task)
-                    self._unentered[task] = row
+                    self._deliveries[task] = row
                     task.add_done_callback(self._finished)
                 at = await self.db.next_attempt(self.channel_id, delivery_deadline=DELIVERY_DEADLINE)
                 if self.gateway.breaker.probe_in_flight:
@@ -698,7 +731,7 @@ class Outbox:
 
     def _finished(self, task):
         self._workers.discard(task)
-        row = self._unentered.pop(task, None)
+        row = self._deliveries.pop(task, None)
         if row is not None and not row.get('deliver_entered'):
             # Cancelled before the first line of _deliver. That handler cannot
             # release the claim, and the row would block its chat while this
@@ -821,6 +854,9 @@ class Outbox:
             await self._persist(lambda: self.db.defer_unsent(row['id'], self.clock() + timedelta(
                 seconds=max(0.1, breaker.open_until - self.gateway.clock()))))
         except Exception as exc:
+            if row.get('settling_on_stop'):
+                # Preserve interrupted-send recovery if a late error would otherwise schedule a retry.
+                return
             error_class, retry_after = classify(exc)
             error = json.dumps({'code': getattr(exc, 'code', None), 'message': str(exc)[:200]},
                                ensure_ascii=False)

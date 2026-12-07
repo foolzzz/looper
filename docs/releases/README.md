@@ -90,7 +90,7 @@ so every release carries one, built from its tag. Users upgrade by running
       it as the latest release, so the latest release never lacks its wheel.
 
 The wheel-only job and the image prepare job both run this check after the
-tag and file checks and before the release-body check. A tag below v2.15.65
+tag and file checks and before the release-body check. A tag below v2.15.66
 follows this list. Image releases differ from it as described below.
 
 A failed run can be repeated for the same tag from the Actions tab
@@ -102,21 +102,21 @@ after the registry lock is held, so a tag that appeared while the attempt
 was queued is not overwritten. It does not turn a published release back
 into a draft.
 
-## Image release, from v2.15.65
+## Image release, from v2.15.66
 
-v2.15.65 is the first release that publishes
-`ghcr.io/foolzzz/looper`. v2.15.64 ships wheel-only. A tag below v2.15.65,
-including a `workflow_dispatch` rerun of v2.15.64, stays on the wheel-only
-path. The workflow pushes `linux/amd64` and
-`linux/arm64` as one index, with BuildKit provenance in `mode=min`, and
+v2.15.66 is the first release that publishes
+`ghcr.io/foolzzz/looper`. v2.15.64 and v2.15.65 ship wheel-only. A tag below
+v2.15.66, including a `workflow_dispatch` rerun of v2.15.64 or v2.15.65, stays
+on the wheel-only path. The workflow pushes `linux/amd64` and `linux/arm64`
+as one index, with BuildKit provenance in `mode=min`, and
 moves the `latest` image tag only from the promote job. `latest` is a
 movable tag: a rerun of an older version does not move it backwards.
 
-v2.15.64 and earlier skip the Docker wheel export. They build the wheel
-with `uv build` and publish it from the wheel-only job. v2.15.65 and later
+v2.15.65 and earlier skip the Docker wheel export. They build the wheel
+with `uv build` and publish it from the wheel-only job. v2.15.66 and later
 export the wheel with the Dockerfile `wheel` target (the same bytes the
 image installs), run `agent-serve-wheel-smoke.py` on that wheel, and upload
-it. v2.15.64 and earlier skip the image gate. v2.15.65 and later build each
+it. v2.15.65 and earlier skip the image gate. v2.15.66 and later build each
 platform once, run the upgrade acceptance on that pushed image, and assign
 the version tag only after the index contains those platform digests and
 their provenance attestations. For an image release the draft is not created
@@ -137,7 +137,7 @@ wheel, pushes an image, or publishes the release:
    surfaces.
 
 The release body for an image release must contain the pull command for
-that version, the sentence `The latest tag is movable.`, and, for v2.15.65
+that version, the sentence `The latest tag is movable.`, and, for v2.15.66
 only, the sentence `The package is permanently public.` The workflow
 rejects the release without them. Point readers at the deployment page for
 the compose setup.
@@ -146,14 +146,13 @@ The first image release does not pull a previous GHCR image. Its upgrade
 acceptance installs the locked previous public wheel through the image's
 runtime target. `scripts/release/first_image_baseline.json` is locked to the
 public [v2.15.64](https://github.com/foolzzz/looper/releases/tag/v2.15.64) wheel.
-v2.15.65 is the first image release. If a newer public release exists below
-v2.15.65, the job fails until that file is re-locked to that wheel's URL
-and SHA-256.
+v2.15.66 is the first image release. Once v2.15.65 is public, the job fails
+until that file is re-locked to the v2.15.65 wheel's URL and SHA-256.
 
 To verify the lock, download the public wheel at the recorded `url` and
 compare its digest from `sha256sum` (or `shasum -a 256`) with `sha256`.
 
-From v2.15.66 on, the job pulls the previous formal image by digest. A
+From v2.15.67 on, the job pulls the previous formal image by digest. A
 bootstrap tag, `latest`, the candidate tag, and a release that only has a
 wheel are not that previous image. If the registry query fails, or the
 expected previous image is missing, the job fails instead of treating the
@@ -163,7 +162,7 @@ The upgrade acceptance calls
 `docker/acceptance/upgrade.sh --previous-image <ref> --candidate-image <ref>`
 before the version tag is assigned. Each platform is pushed once by digest;
 the candidate ref is that accepted image, tagged locally as
-`looper:candidate`. The previous ref is `looper:previous` for v2.15.65 and
+`looper:candidate`. The previous ref is `looper:previous` for v2.15.66 and
 `ghcr.io/foolzzz/looper@sha256:…` afterwards.
 
 Nothing in a pull request builds or pushes this image. `packages: write`
@@ -178,7 +177,7 @@ publication uses a contents-only token.
 
 ## One-time bootstrap
 
-An administrator publishes the package once, before the v2.15.65 tag,
+An administrator publishes the package once, before the v2.15.66 tag,
 from the default branch of `foolzzz/looper`. Forks cannot run it. The
 maintainer opens Actions → Docker bootstrap image → Run workflow and sets
 both inputs:
