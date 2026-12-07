@@ -398,30 +398,29 @@ def _regression_notes(new: Mapping[str, Any], base: Mapping[str, Any]) -> list[s
     shared = [task_id for task_id in new_groups if task_id in base_groups]
     differing = set(_case_model_diffs(new_groups, base_groups))
     comparable = [task_id for task_id in shared if task_id not in differing]
+    subset_suffix = " (unchanged-model cases)" if differing else ""
     lines = []
     if comparable:
-        if not differing:
-            before = {task_id: base_groups[task_id] for task_id in shared}
-            after = {task_id: new_groups[task_id] for task_id in shared}
-            old_interval, new_interval = wilson(*_suite_passes(before)), wilson(*_suite_passes(after))
-            if old_interval and new_interval and (old_interval[1] < new_interval[0] or new_interval[1] < old_interval[0]):
-                lines.append("- 回退")
+        before = {task_id: base_groups[task_id] for task_id in comparable}
+        after = {task_id: new_groups[task_id] for task_id in comparable}
+        old_interval, new_interval = wilson(*_suite_passes(before)), wilson(*_suite_passes(after))
+        if old_interval and new_interval and (old_interval[1] < new_interval[0] or new_interval[1] < old_interval[0]):
+            lines.append(f"- 回退{subset_suffix}")
         regressed = [task_id for task_id in comparable
                      if len(_ran(base_groups[task_id])) >= 2 and len(_ran(new_groups[task_id])) >= 2
                      and _ran(base_groups[task_id]) and all(outcome(row) == Outcome.PASS for row in _ran(base_groups[task_id]))
                      and any(outcome(row) == Outcome.FAIL for row in new_groups[task_id])]
         if regressed:
             lines.append("- 用例回退: " + ", ".join(regressed))
-        if not differing:
-            old_cost = _passing_mean([row for task_id in shared for row in base_groups[task_id]], "cost_usd")
-            new_cost = _passing_mean([row for task_id in shared for row in new_groups[task_id]], "cost_usd")
-            old_attempts = _passing_mean([row for task_id in shared for row in base_groups[task_id]], "attempts")
-            new_attempts = _passing_mean([row for task_id in shared for row in new_groups[task_id]], "attempts")
-            cost_up = (old_cost is not None and new_cost is not None
-                       and ((old_cost == 0 and new_cost > 0) or (old_cost > 0 and new_cost + 1e-9 >= old_cost * 1.25)))
-            attempts_up = old_attempts is not None and new_attempts is not None and new_attempts + 1e-9 >= old_attempts + 0.5
-            if cost_up or attempts_up:
-                lines.append("- 代价回退")
+        old_cost = _passing_mean([row for task_id in comparable for row in base_groups[task_id]], "cost_usd")
+        new_cost = _passing_mean([row for task_id in comparable for row in new_groups[task_id]], "cost_usd")
+        old_attempts = _passing_mean([row for task_id in comparable for row in base_groups[task_id]], "attempts")
+        new_attempts = _passing_mean([row for task_id in comparable for row in new_groups[task_id]], "attempts")
+        cost_up = (old_cost is not None and new_cost is not None
+                   and ((old_cost == 0 and new_cost > 0) or (old_cost > 0 and new_cost + 1e-9 >= old_cost * 1.25)))
+        attempts_up = old_attempts is not None and new_attempts is not None and new_attempts + 1e-9 >= old_attempts + 0.5
+        if cost_up or attempts_up:
+            lines.append(f"- 代价回退{subset_suffix}")
     return lines
 
 

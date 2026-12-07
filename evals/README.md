@@ -256,8 +256,9 @@ two non-skipped reps on both sides went from all passes to any failure.
 and a new cost above 0 counts; 24% does not) or mean attempts rose by 0.5 or
 more. Dialogs do not get these columns or markers. When the two runs used
 different resolved models for a shared role, the first line notes
-`model differs: <old> → <new>`, and a `model differs` line is not counted as a
-case regression. Read the errors as well as `k/n`: a task
+`model differs: <old> → <new>`, and differing cases are excluded from
+regression markers (suite-level 「回退」 and 「代价回退」 then cover only
+unchanged-model cases and are marked `(unchanged-model cases)`). Read the errors as well as `k/n`: a task
 that never finishes is a `timeout` error, not a fail, so a change that makes
 the Planner loop shows up as more timeouts. The exit code is 0 only
 when every row ran and passed, 1 when a row failed, is an error or was

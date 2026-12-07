@@ -322,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         provider = runner.ProviderChoice(args.provider_preset, args.agent_model, args.provider_base_url,
                                          env.get(runner.API_KEY_ENV)) if args.provider_preset else None
         ledger = _ledger(args, args.model, None) if real else None
+        worker_agent = json.loads(args.worker_agent.read_text(encoding="utf-8")) if args.worker_agent else None
         result, path = runner.run(
             ledger=ledger,
             mode=args.mode,
@@ -332,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
             agent=args.agent,
             provider=provider,
             register=json.loads(args.register_agent.read_text(encoding="utf-8")) if args.register_agent else None,
-            worker_agent=json.loads(args.worker_agent.read_text(encoding="utf-8")) if args.worker_agent else None,
+            worker_agent=worker_agent,
             max_budget_usd=args.max_budget_usd if real else None,
             total_cap_usd=args.total_cap_usd if real else None,
             task_timeout=args.task_timeout,
@@ -353,14 +354,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if real and not result.get("aborted"):
             pinned = args.model if not args.agent and provider is None and not args.register_agent else None
-            worker_override = {"worker": None} if args.worker_agent else {}
+            tasks_by_id = {task.id: task for task in selected}
             runner.check_run_pinned_models(
                 result,
                 default_model=pinned,
-                role_models=worker_override,
-                role_models_by_id={
-                    task.id: runner._task_role_overrides(task, worker_agent=args.worker_agent) for task in selected
-                },
+                row_exemptions=lambda row: runner.task_pinned_model_exemptions(
+                    tasks_by_id.get(str(row.get("id") or "")), worker_agent=worker_agent, row=row
+                ),
             )
         _report(result, path, args, is_dialogs=False)
     except runner.EvalError as exc:

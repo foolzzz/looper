@@ -187,8 +187,10 @@ def extract_model_calls(records: Iterable[Mapping[str, Any]]) -> list[dict[str, 
             continue
         status = str(record.get("status") or "")
         model = str(record["model"]) if record.get("model") else None
+        raw_reported = metadata.get("model_reported")
+        model_reported = raw_reported.strip() if isinstance(raw_reported, str) and raw_reported.strip() else None
         error = " ".join(str(record["error"]).split()) if record.get("error") else None
-        if model is None and error is None and status != metrics.RECORD_FAILED:
+        if model is None and model_reported is None and error is None and status != metrics.RECORD_FAILED:
             continue
         profile = metadata.get("profile") if isinstance(metadata.get("profile"), Mapping) else {}
         model_choice = metadata.get("model_choice") if isinstance(metadata.get("model_choice"), Mapping) else {}
@@ -205,6 +207,8 @@ def extract_model_calls(records: Iterable[Mapping[str, Any]]) -> list[dict[str, 
             entry["status"] = status
         if model is not None:
             entry["model"] = model
+        if model_reported is not None:
+            entry["model_reported"] = model_reported
         if error is not None:
             entry["error"] = error
         if isinstance(profile.get("name"), str) and profile["name"]:
@@ -227,18 +231,56 @@ def _model_unavailable_detail(texts: Iterable[str]) -> str | None:
     return None
 
 
-def _task_role_overrides(task: EvalTask, *, worker_agent: Any = None) -> dict[str, str | None]:
-    """Roles not governed by the system-layer pinned model (worker override or scripted stand-in roles)."""
+def _worker_agent_profile_name(
+    worker_agent: Any = None,
+    *,
+    worker_profile_name: str | None = None,
+    row: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Profile name registered for ``--worker-agent``, from the registered profile, row metadata, or spec."""
+    if isinstance(worker_profile_name, str) and worker_profile_name:
+        return worker_profile_name
+    if worker_agent is None:
+        return None
+    if isinstance(row, Mapping):
+        row_worker = row.get("worker_agent")
+        if isinstance(row_worker, Mapping):
+            name = row_worker.get("name")
+            if isinstance(name, str) and name:
+                return name
+    if isinstance(worker_agent, Mapping):
+        agent = worker_agent.get("agent")
+        if isinstance(agent, Mapping) and isinstance(agent.get("name"), str) and agent["name"]:
+            return agent["name"]
+        name = worker_agent.get("name")
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
+def task_pinned_model_exemptions(
+    task: EvalTask | None = None,
+    *,
+    worker_agent: Any = None,
+    worker_profile_name: str | None = None,
+    row: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, str | None], tuple[str, ...]]:
+    """Shared ``(role_models, exempt_profiles)`` rule for one task row in both per-row guard and CLI recheck."""
     overrides: dict[str, str | None] = {"worker": None} if worker_agent is not None else {}
-    if task.real_reviewer:
-        overrides["planner"] = None
-        overrides["worker"] = None
-    elif task.fake.get("real_planner"):
-        overrides["worker"] = None
-        overrides["reviewer"] = None
-    elif task.fake.get("scripted_planner"):
-        overrides["planner"] = None
-    return overrides
+    if task is not None:
+        if task.real_reviewer:
+            overrides["planner"] = None
+            overrides["worker"] = None
+        elif task.fake.get("real_planner"):
+            overrides["worker"] = None
+            overrides["reviewer"] = None
+        elif task.fake.get("scripted_planner"):
+            overrides["planner"] = None
+    profile_name = _worker_agent_profile_name(
+        worker_agent, worker_profile_name=worker_profile_name, row=row
+    )
+    exempt_profiles = (profile_name,) if profile_name else ()
+    return overrides, exempt_profiles
 
 
 def _is_exempt_unattributed_error(
@@ -327,12 +369,13 @@ def check_pinned_model_row(
             expected = expected_for_call(call)
             if expected is None:
                 continue
-            resolved = call.get("model")
-            if isinstance(resolved, str) and resolved and resolved != expected:
-                role = str(call.get("role") or "?")
-                bucket = wrong_by_role.setdefault((role, expected), [])
-                if resolved not in bucket:
-                    bucket.append(resolved)
+            for field in ("model", "model_reported"):
+                resolved = call.get(field)
+                if isinstance(resolved, str) and resolved and resolved != expected:
+                    role = str(call.get("role") or "?")
+                    bucket = wrong_by_role.setdefault((role, expected), [])
+                    if resolved not in bucket:
+                        bucket.append(resolved)
         mismatches = [(role, expected, wrong) for (role, expected), wrong in sorted(wrong_by_role.items())]
     else:
         models = row.get("models")
@@ -376,6 +419,7 @@ def check_run_pinned_models(
     exempt_profiles: Iterable[str] = (),
     role_models_by_id: Mapping[str, Mapping[str, str | None]] | None = None,
     exempt_profiles_by_id: Mapping[str, Iterable[str]] | None = None,
+    row_exemptions: Callable[[Mapping[str, Any]], tuple[Mapping[str, str | None], Iterable[str]]] | None = None,
 ) -> None:
     """Check every row of a finished run against any requested pinned model ID(s)."""
     rows = result.get("dialogs") if "dialogs" in result else result.get("tasks", ())
@@ -389,6 +433,10 @@ def check_run_pinned_models(
         row_id = str(row.get("id") or "")
         merged_roles = {**base_roles, **dict(per_id_roles.get(row_id) or {})}
         merged_profiles = (*base_profiles, *tuple(per_id_profiles.get(row_id) or ()))
+        if row_exemptions is not None:
+            extra_roles, extra_profiles = row_exemptions(row)
+            merged_roles.update(extra_roles)
+            merged_profiles = (*merged_profiles, *tuple(extra_profiles))
         check_pinned_model_row(
             row,
             default_model=default_model,
@@ -1887,9 +1935,9 @@ def run(
 
             def check_row(row: dict[str, Any]) -> None:
                 task = tasks_by_id.get(str(row.get("id") or ""))
-                overrides = (_task_role_overrides(task, worker_agent=worker_agent) if task is not None
-                             else ({"worker": None} if worker_agent is not None else {}))
-                exempt = (worker_profile_name,) if worker_profile_name else ()
+                overrides, exempt = task_pinned_model_exemptions(
+                    task, worker_agent=worker_agent, worker_profile_name=worker_profile_name, row=row
+                )
                 check_pinned_model_row(
                     row, default_model=pinned_default, role_models=overrides, exempt_profiles=exempt
                 )

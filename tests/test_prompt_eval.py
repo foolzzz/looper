@@ -2477,6 +2477,269 @@ def test_exempt_role_unknown_model_error_does_not_trigger_pinned_model_stop(
     assert written_dialog["aborted"] is None
 
 
+@pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+def test_pinned_model_stops_when_runtime_reported_model_differs_in_db_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from evals.prompt_regression import dialogs
+    from looper.db import llm_records
+    from tests.db_support import fresh_database_without_recording
+    import asyncpg
+
+    pinned = cli.DEFAULT_REAL_MODEL
+
+    def profile(name: str) -> dict[str, Any]:
+        return {
+            "name": f"claude-code/{name}",
+            "model": {"name": name, "protocol": "anthropic-messages", "model_id": f"model-{name}",
+                      "provider_id": "prov-test"},
+        }
+
+    @contextmanager
+    def server(**_: Any) -> Any:
+        yield SimpleNamespace(post=lambda *_: {"status": "ok", "result": {"project": {"project_id": "project-test"}}})
+
+    monkeypatch.setattr(dialogs, "fresh_database", fresh_database_without_recording)
+    monkeypatch.setattr(dialogs, "running_server", server)
+    monkeypatch.setattr(dialogs, "install_claude", lambda *_, **__: None)
+    monkeypatch.setattr(dialogs, "_git", lambda: {})
+    monkeypatch.setattr(dialogs, "select_agent", lambda _api, *, model=None, **__: profile(model or pinned))
+    monkeypatch.setattr(cli, "_ledger", lambda *_: None)
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/claude" if name == "claude"
+                        else real_which(name, *a, **k))
+
+    def make_dialog_runner(reported_model: str, started: list[str]) -> Any:
+        def run_dialog_stub(_api: Any, case: Any, *, database_url: str, **_: Any) -> dict[str, Any]:
+            started.append(case.id)
+
+            async def write_record() -> None:
+                pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2)
+                try:
+                    rec_id = await llm_records.start_record(
+                        agent_id="manager",
+                        metadata={
+                            "profile": {"name": f"claude-code/{pinned}", "model": pinned,
+                                        "runtime": {"type": "claude-code"}},
+                            "model_choice": {"model": pinned, "source": "system"},
+                        },
+                        pool=pool,
+                    )
+                    await llm_records.finish_record(
+                        rec_id, status="completed", model=pinned, cost_usd=0.01,
+                        metadata={"model_reported": reported_model},
+                        pool=pool,
+                    )
+                finally:
+                    await pool.close()
+
+            asyncio.run(write_record())
+            return {"id": case.id, "outcome": "pass", "success": True, "problems": [], "turns": []}
+
+        return run_dialog_stub
+
+    # Init event kept pinned ID in `model`, while root assistant event reported another model in metadata.model_reported.
+    mismatch_started: list[str] = []
+    monkeypatch.setattr(dialogs, "run_dialog", make_dialog_runner("claude-sonnet-4-5", mismatch_started))
+    bad_dir = tmp_path / "reported-mismatch"
+    capsys.readouterr()
+    code = cli.main(["dialogs", "--mode", "real", "--dialogs", "status,ask_project",
+                     "--pg-url", str(DSN), "--out-dir", str(bad_dir)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert pinned in captured.err
+    assert len(mismatch_started) == 1
+    written_bad = json.loads(next(bad_dir.glob("*-real.json")).read_text(encoding="utf-8"))
+    assert written_bad["aborted"] and pinned in written_bad["aborted"]
+    assert written_bad["dialogs"][0]["model_calls"][0]["model_reported"] == "claude-sonnet-4-5"
+
+    # Matching control: both model and metadata.model_reported equal the pinned ID -> passes and runs all cases.
+    ok_started: list[str] = []
+    monkeypatch.setattr(dialogs, "run_dialog", make_dialog_runner(pinned, ok_started))
+    ok_dir = tmp_path / "reported-match"
+    capsys.readouterr()
+    ok_code = cli.main(["dialogs", "--mode", "real", "--dialogs", "status,ask_project",
+                        "--pg-url", str(DSN), "--out-dir", str(ok_dir)])
+    assert ok_code == 0
+    assert len(ok_started) == 2
+    written_ok = json.loads(next(ok_dir.glob("*-real.json")).read_text(encoding="utf-8"))
+    assert written_ok["aborted"] is None
+
+
+def test_custom_worker_profile_consult_passes_row_guard_and_cli_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    pinned = cli.DEFAULT_REAL_MODEL
+    worker_spec = tmp_path / "worker.json"
+    worker_spec.write_text(json.dumps({
+        "runtime": {"type": "api"},
+        "provider": {"provider_id": "prov-custom"},
+        "model": {"name": "custom-worker-model", "protocol": "openai-chat"},
+        "agent": {"name": "custom/worker"},
+    }), encoding="utf-8")
+
+    def profile(name: str, *, runtime_type: str = "claude-code", profile_id: str = "prof-1") -> dict[str, Any]:
+        return {
+            "profile_id": profile_id, "name": name, "runtime_id": "rt-1", "runtime_type": runtime_type,
+            "model_id": f"model-{name}", "effort": None,
+            "model": {"name": name.split("/", 1)[-1], "protocol": "anthropic-messages",
+                      "model_id": f"model-{name}", "provider_id": "prov-test"},
+        }
+
+    def make_api(consult_profile: str, consult_model: str) -> Any:
+        class StubApi:
+            def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+                if path == "/api/v1/tasks/create":
+                    work_dir = Path(body["project"]["work_dir"])
+                    (work_dir / "hello.txt").write_text("hello world\n", encoding="utf-8")
+                    return {"status": "ok", "result": {"task_id": "task-1", "project_id": "proj-1"}}
+                if path == "/api/v1/tasks/detail":
+                    return {"status": "ok", "result": {
+                        "task_id": body["task_id"], "status": "completed", "error": None,
+                        "steps": [{"id": "s1", "step_key": "s1", "status": "completed", "retries": 0}],
+                        "cost": {"cost_usd": 0.02, "runs": 3},
+                    }}
+                if path == "/api/v1/runs/list":
+                    return {"status": "ok", "result": {"records": [
+                        {"id": 1, "status": "completed"},
+                        {"id": 2, "status": "completed"},
+                        {"id": 3, "status": "completed"},
+                    ]}}
+                if path == "/api/v1/runs/get":
+                    rec_id = body["record_id"]
+                    if rec_id == 1:
+                        return {"status": "ok", "result": {"record": {
+                            "id": 1, "agent_id": "planner-task-1", "status": "completed", "model": pinned,
+                            "error": None, "metadata": {
+                                "profile": {"name": f"claude-code/{pinned}", "model": pinned,
+                                            "runtime": {"type": "claude-code"}},
+                                "model_choice": {"model": pinned, "source": "system"},
+                            },
+                        }}}
+                    if rec_id == 2:
+                        return {"status": "ok", "result": {"record": {
+                            "id": 2, "agent_id": "worker-task-1-s1", "status": "completed",
+                            "model": "custom-worker-model", "error": None, "metadata": {
+                                "profile": {"name": "custom/worker", "model": "custom-worker-model",
+                                            "runtime": {"type": "api"}},
+                                "model_choice": {"model": "custom-worker-model", "source": "role"},
+                            },
+                        }}}
+                    return {"status": "ok", "result": {"record": {
+                        "id": 3, "agent_id": "consult-abc123def456", "run_kind": "consult",
+                        "status": "completed", "model": consult_model, "error": None, "metadata": {
+                            "profile": {"name": consult_profile, "model": consult_model,
+                                        "runtime": {"type": "api" if consult_profile == "custom/worker" else "claude-code"}},
+                            "model_choice": {"model": consult_model, "source": "role"},
+                        },
+                    }}}
+                if path == "/api/v1/runs/events":
+                    return {"status": "ok", "result": {"events": []}}
+                if path == "/api/v1/tasks/activity":
+                    return {"status": "ok", "result": {"activity": []}}
+                if path == "/api/v1/metrics/step_attempts":
+                    return {"status": "ok", "result": {"steps": []}}
+                return {"status": "ok", "result": {"project": {"project_id": "proj-1"}}}
+
+        return StubApi()
+
+    @contextmanager
+    def database(*_: Any) -> Any:
+        yield "unused", 0.0
+
+    monkeypatch.setattr(runner, "fresh_database", database)
+    monkeypatch.setattr(runner, "install_claude", lambda *_, **__: None)
+    monkeypatch.setattr(runner, "_git", lambda: {})
+    monkeypatch.setattr(runner, "select_agent", lambda _api, *, model=None, **__: profile(f"claude-code/{model or pinned}"))
+    monkeypatch.setattr(
+        runner, "register_agent",
+        lambda _api, spec: profile(spec["agent"]["name"], runtime_type="api", profile_id="prof-worker"),
+    )
+    monkeypatch.setattr(cli, "_ledger", lambda *_: None)
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/claude" if name == "claude"
+                        else real_which(name, *a, **k))
+
+    # Consult inheriting the custom Worker profile passes both per-row guard and end-of-run CLI recheck.
+    @contextmanager
+    def ok_server(**_: Any) -> Any:
+        yield make_api("custom/worker", "custom-worker-model")
+
+    monkeypatch.setattr(runner, "running_server", ok_server)
+    ok_dir = tmp_path / "worker-consult-ok"
+    capsys.readouterr()
+    code = cli.main(["run", "--mode", "real", "--worker-agent", str(worker_spec),
+                     "--tasks", "single_step", "--pg-url", "unused", "--out-dir", str(ok_dir)])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert pinned not in captured.err
+    written = json.loads(next(ok_dir.glob("*-real.json")).read_text(encoding="utf-8"))
+    assert written["aborted"] is None
+
+    # Consult on a non-exempt profile (e.g. Reviewer seat) resolving to another model must still exit 2.
+    @contextmanager
+    def bad_server(**_: Any) -> Any:
+        yield make_api(f"claude-code/{pinned}", "claude-sonnet-4-5")
+
+    monkeypatch.setattr(runner, "running_server", bad_server)
+    bad_dir = tmp_path / "reviewer-consult-bad"
+    capsys.readouterr()
+    bad_code = cli.main(["run", "--mode", "real", "--worker-agent", str(worker_spec),
+                         "--tasks", "single_step", "--pg-url", "unused", "--out-dir", str(bad_dir)])
+    assert bad_code == 2
+    assert pinned in capsys.readouterr().err
+
+
+def test_compare_reports_subset_suite_regression_labels_for_unchanged_model_cases() -> None:
+    def row(task_id: str, outcome: str, worker_model: str, *, cost: float = 0.05) -> dict[str, Any]:
+        return {
+            "id": task_id, "outcome": outcome, "success": outcome == "pass",
+            "cost_usd": cost, "attempts": 1, "first_pass_steps": 1, "accepted_steps": 1,
+            "models": {"planner": ["claude-haiku-4-5-20251001"], "worker": [worker_model]},
+        }
+
+    m1, m2 = "claude-haiku-4-5-20251001", "claude-haiku-5-5"
+    # Case A doubles cost with unchanged models; case B swaps models -> subset cost-regression label appears.
+    base = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "c9ac42d5c"},
+        "tasks": [row("case_a", "pass", m1, cost=0.05), row("case_b", "pass", m1, cost=0.05)],
+    }
+    cost_up = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "68f2e550a"},
+        "tasks": [row("case_a", "pass", m1, cost=0.10), row("case_b", "pass", m2, cost=0.05)],
+    }
+    table = compare.markdown(cost_up, base)
+    assert "model differs:" in table.splitlines()[0]
+    assert "- 代价回退 (unchanged-model cases)" in table.splitlines()
+
+    # Cost jump only on the model-changed case remains suppressed.
+    only_changed_cost_up = {
+        **cost_up,
+        "tasks": [row("case_a", "pass", m1, cost=0.05), row("case_b", "pass", m2, cost=0.20)],
+    }
+    suppressed = compare.markdown(only_changed_cost_up, base)
+    assert "model differs:" in suppressed.splitlines()[0]
+    assert "- 代价回退" not in suppressed
+
+    # Suite pass-rate drop among unchanged-model cases also reports the subset label, while changed-model fails do not.
+    base_reps = {
+        **base,
+        "tasks": [row("case_a", "pass", m1) for _ in range(4)] + [row("case_b", "pass", m1) for _ in range(4)],
+    }
+    subset_fail = {
+        **cost_up,
+        "tasks": [row("case_a", "fail", m1) for _ in range(4)] + [row("case_b", "pass", m2) for _ in range(4)],
+    }
+    subset_fail_table = compare.markdown(subset_fail, base_reps)
+    assert "- 回退 (unchanged-model cases)" in subset_fail_table.splitlines()
+
+    changed_only_fail = {
+        **cost_up,
+        "tasks": [row("case_a", "pass", m1) for _ in range(4)] + [row("case_b", "fail", m2) for _ in range(4)],
+    }
+    assert "- 回退" not in compare.markdown(changed_only_fail, base_reps)
+
+
 # --- The spending cap -----------------------------------------------------------------------------------
 
 
