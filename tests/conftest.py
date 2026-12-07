@@ -1170,6 +1170,40 @@ def _clean_dsh_key_handoff() -> Iterator[None]:
     clear_dsh_key_handoff()
 
 
+def _assert_dsh_handoff_cleared_after_teardown(item: pytest.Item) -> None:
+    """The check on the other side of ``_clean_dsh_key_handoff``'s yield.
+
+    A test stashes the handoff it left armed. This runs after fixture teardown, so removing that fixture's
+    ``autouse`` leaves the handoff in place and fails the test. Nothing here prints a key, a token or an environment.
+    """
+    state = getattr(item, "_dsh_handoff_leftover", None)
+    if not state:
+        return
+    del item._dsh_handoff_leftover
+    handoff = sys.modules.get("looper.agents.dsh_key_handoff")
+    if handoff is None or handoff._keys or handoff._timers:
+        raise AssertionError("a DSH key handoff outlived the test")
+    if any(not timer.finished.is_set() for timer in state["timers"]):
+        raise AssertionError("a DSH key handoff timer was not cancelled")
+    for env in state["envs"]:
+        try:
+            _child, fd = handoff.take(env)
+        except RuntimeError as exc:
+            if "not registered" not in str(exc):
+                raise
+            continue
+        if fd is not None:
+            os.close(fd)
+        raise AssertionError("a DSH key handoff could still be taken after the test")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
+    """Fixture teardown, including ``_clean_dsh_key_handoff``, finishes before the leftover-handoff check."""
+    yield
+    _assert_dsh_handoff_cleared_after_teardown(item)
+
+
 @pytest.fixture(autouse=True)
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test starts with the chat's settings at their defaults (``chat_settings``: stopping a reply, completion
