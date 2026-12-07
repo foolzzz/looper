@@ -33,7 +33,7 @@ PACKAGE = "looper"
 REGISTRY = "ghcr.io"
 IMAGE = f"{REGISTRY}/{REPOSITORY}"
 BOOTSTRAP_PREFIX = "bootstrap-"
-FIRST_IMAGE_VERSION = (2, 15, 65)
+FIRST_IMAGE_VERSION = (2, 15, 66)
 API = "https://api.github.com"
 API_VERSION = "2026-03-10"
 PACKAGE_SETTINGS_PATH = (
@@ -1584,7 +1584,7 @@ def evaluate_bootstrap(
 
 
 # Characters that extend an image reference. A match needs a boundary on both sides,
-# so v2.15.650 and v2.15.65-rc1 do not satisfy the check for v2.15.65.
+# so v2.15.660 and v2.15.66-rc1 do not satisfy the check for v2.15.66.
 _REFERENCE_EDGE = "A-Za-z0-9._/+@-"
 
 

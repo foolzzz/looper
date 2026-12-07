@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence, TypeVar
 
 from . import file_io
-from .message import BOT_CHANNEL_TYPES, MessageEnvelope, MessageType
+from .message import BOT_CHANNEL_TYPES, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +319,7 @@ class MessageBus:
     def __init__(self, runtime_root: Path) -> None:
         self.runtime_root = runtime_root
         self._queues: dict[str, asyncio.Queue[MessageEnvelope]] = {}
+        self._pending_task_starts: dict[str, str] = {}
         self._topic_subscribers: dict[str, list[Callable[[MessageEnvelope], Any]]] = {}
         self._topic_consumers: dict[str, list[Callable[[MessageEnvelope], bool]]] = {}
         self._journal = MessageJournal(runtime_root / ".local" / "agent-bus")
@@ -507,6 +508,8 @@ class MessageBus:
         msg_type = envelope.message_type.value if isinstance(envelope.message_type, MessageType) else envelope.message_type
         consumed = self._hand_to_consumer(envelope, msg_type)
         if not consumed:
+            if envelope.target == TASK_ROUTER_ADDRESS and msg_type == MessageType.TASK_START.value:
+                self._pending_task_starts[envelope.message_id] = envelope.payload.get("task_id", "")
             await self.get_queue(envelope.target.agent_id).put(envelope)
             if journaled and not self._started:
                 self._queued_before_start.add(envelope.message_id)
@@ -527,6 +530,13 @@ class MessageBus:
         # Last, so the reply future and observers never wait on (or are skipped by a cancellation during) the write.
         if consumed and journaled:
             await self._journal.mark_delivered_async(envelope.message_id)
+
+    def has_pending_task_start(self, task_id: str) -> bool:
+        """Whether the router still has a queued or in-flight start for the task."""
+        return task_id in self._pending_task_starts.values()
+
+    def finish_task_start(self, message_id: str) -> None:
+        self._pending_task_starts.pop(message_id, None)
 
     def _hand_to_consumer(self, envelope: MessageEnvelope, msg_type: str) -> bool:
         for callback in self._topic_consumers.get(msg_type, []):
@@ -604,9 +614,11 @@ class MessageBus:
         result: list[MessageEnvelope] = []
         while not q.empty():
             try:
-                result.append(q.get_nowait())
+                envelope = q.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            self.finish_task_start(envelope.message_id)
+            result.append(envelope)
         await self._journal.mark_delivered_many_async([envelope.message_id for envelope in result])
         return result
 
@@ -617,9 +629,11 @@ class MessageBus:
         result: list[MessageEnvelope] = []
         while q is not None and not q.empty():
             try:
-                result.append(q.get_nowait())
+                envelope = q.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            self.finish_task_start(envelope.message_id)
+            result.append(envelope)
         return result
 
     def queue_ids(self) -> list[str]:
@@ -655,6 +669,7 @@ class MessageBus:
                         self._journal.save_reply_parts, self._reply_parts, self._reply_part_stages)
                 self._started = False
                 self._sent_during_shutdown.clear()
+                self._pending_task_starts.clear()
                 self._save_reply_parts = False
                 self._reply_parts.clear()
                 self._reply_part_stages.clear()

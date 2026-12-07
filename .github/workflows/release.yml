@@ -6,10 +6,10 @@ name: Release
 # surfaces, one per line (empty: the release declares none). A run can be
 # repeated for an existing tag from the Actions tab.
 #
-# Tags below v2.15.65 stay on the wheel job, including a workflow_dispatch
-# rerun of v2.15.64. That job checks out the tag. The classify job checks out
-# this workflow's own commit, never the tag, and is the only extra job on
-# that path. From v2.15.65 the image job publishes
+# Tags below v2.15.66 stay on the wheel job, including a workflow_dispatch
+# rerun of v2.15.64 or v2.15.65. That job checks out the tag. The classify
+# job checks out this workflow's own commit, never the tag, and is the only
+# extra job on that path. From v2.15.66 the image job publishes
 # ghcr.io/foolzzz/looper and shares its write lock with the bootstrap workflow.
 # Nothing here runs on a pull request or a branch push.
 on:
