@@ -2103,7 +2103,7 @@ class WorkerPool:
     def drain_waiting(self) -> dict[str, Any]:
         # Keep the slot counted through result publication, not just subprocess completion.
         return {"runs": [{"worker_id": wp.worker_id, "task_id": wp.parent_task_id or wp.task_id,
-                          "role": wp.role.value, "since": wp.since.isoformat(),
+                          "step": wp.step, "role": wp.role.value, "since": wp.since.isoformat(),
                           "keepable": wp.keepable and self._ready_to_keep(wid, wp.handle),
                           "runtime_id": wp.runtime_id, "runtime_type": wp.runtime_type}
                          for wid, wp in self._active.items()

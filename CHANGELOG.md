@@ -18,6 +18,91 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.64] - 2026-12-06
+
+### Added
+
+- **Agy Worker and Reviewer profiles.** The built-in `agy-login` provider shows
+  sign-in status based on runs. Agy quota is unavailable. Add an exact model ID under the
+  provider's Models list, then select an Agy profile for Worker or Reviewer in
+  Model uses. Other uses report the capabilities they require.
+- **Default registration.** Agy now appears in Agent Runtimes on every installation.
+  A missing executable is shown as uninstalled.
+- **Task Manager sandbox.** Its protected workspace configuration includes the
+  Agy `.agents` directory.
+- **Agy launch checks.** Looper refuses workspace hooks and agent definitions in
+  the work directory, added directories, and their subdirectories, and names the
+  configuration path in the refusal.
+
+- **Agy diagnostics.** ACP output, stderr and the CLI log stay in the private
+  run directory until it is cleaned up. Version detection uses an isolated
+  probe directory.
+
+- **Independent Agent Profile overrides for `manager.background` and `gate`**: operators can pin a dedicated read-only-enforcing Agent Profile for background Manager turns (completion, idle check, triage) and Planner user-gate turns via `model_uses.set` / `model_uses.clear` and `loopercli model-uses`, stored in `model_use_profile_overrides` and carried by configuration export/import (`model_use_overrides`). When set, those turns execute in a short-lived read-only side session without changing the main session's resident process or binding, and main flows validate scope/generation/snapshots before committing results and injecting provenance-tagged summaries into the next main turn. When unset, default behavior is unchanged.
+
+- Worker and Reviewer subprocesses use OS process confinement when enabled by an operator. The run record shows the confinement decision, including project exemptions and launch refusals.
+- Enforced confinement refuses hosted Pi and DSH runs unless the project has an explicit exemption.
+
+- Operators can pin an Agent Profile for read-only consults through the model-use API and CLI. A consult checks the chosen Profile against the source session's runtime and provider. Clearing the pin restores seat inheritance.
+- The model-use API reports that Manager handoffs require the previous session to author them.
+
+- Add a Docker example for building a Looper image with a pinned Claude Code CLI
+  and a dedicated login volume.
+
+- Docker Compose deployment with PostgreSQL 16, persistent volumes, and English and Chinese deployment guides. Build the image locally from the repository.
+
+### Changed
+
+- `looper service` in the Looper image directs operators to Docker Compose for lifecycle management.
+
+- **Docker image build definition**: added a multi-stage `Dockerfile`, `.dockerignore`, and PR build verification workflow for building the Looper wheel and non-root base image (no published image yet).
+
+- Open named sessions in the default Manager's dashboard chat. Switch between separate histories, rename or archive a session, and return to the existing main conversation.
+- Task completions, gates and task budget questions follow the named session that started the task.
+- When named sessions are in use, briefs and global budget questions without a configured destination can reach the main dashboard conversation.
+
+- Operators can read and store a global process-confinement mode and a per-project exemption with a reason. The mode defaults to off, so current runs are unchanged. The engine can build a macOS Seatbelt or Linux bubblewrap policy that would refuse reads of the runtime root and outbound connections to the configured database port. A read grant whose resolved path is the runtime root, an ancestor of it, or anything inside it is refused, including built-in auth directories, login files and Keychain exceptions. A directory is not accepted as a prompt, Claude settings, or mcp file grant. A prompt, Claude settings, or mcp path that exists but whose type cannot be determined is refused. A path that is not there yet is unchanged. macOS Seatbelt denies that database TCP port on every address. Linux bubblewrap does not kernel-block the TCP port; it confines the filesystem and unix sockets only. The Seatbelt policy lets setuid `ps` run outside the sandbox so a confined process can still identify processes. Nothing launches under that policy yet. When enforced mode is stored and the host cannot apply it, the dashboard start-up checks include that failure.
+
+### Changed
+
+- A source install without built dashboard assets explains the missing build at start-up and on the dashboard URL.
+
+### Fixed
+
+- **DSH tool-less roles keep the provider key out of the child environment** (`looper/agents/runtimes/dsh.py`, `looper/agents/runtimes/dsh_runner.py`, `looper/agents/runtimes/dsh_bootstrap.mjs`): `[runtimes] dsh = "runner"` and `[runtimes] dsh = "cli"` both omit it. The child reads the key from an inherited descriptor at process start, before its packages load, and supplies it through the credentials service.
+- **The first upstream error is scrubbed before it is stored or emitted** (`looper/agents/runtimes/dsh.py`, `looper/agents/single_run.py`, `runners/dsh/src/failure.ts`, `runners/dsh/src/provider.ts`, `runners/dsh/src/turn.ts`): the raw key and the encodings an error can echo are removed from the message and from every other error field, on the CLI path and the runner path, including an attempt that is not retried.
+- **The DSH session and its bash command each drop provider-key variable names** (`runners/dsh/src/session.ts`, `runners/dsh/src/exec.ts`, `runners/dsh/src/key-env.ts`).
+- **The inherited descriptor is readable only by that child.** The key is not kept for a later launch. A launch that never starts drops its key 30 seconds after it was armed, even while the process is otherwise idle. A key that does not fit in one bounded write is refused.
+- **Encoded forms are registered for DSH only.** Other runners keep the previous diagnostic text for a secret registered as itself.
+
+- Settings → Model uses marks DSH runner profiles as incompatible with Explorer. Explorer requires a CLI launch command, and the spawn tool now reports that requirement before reserving a run.
+
+- Failed Lark and Telegram answers now retry when safe, including with the outbound outbox disabled. Failed answers, including failed card text fallbacks, stay unsettled. Terminal failures stop replay before sending again and appear in Needs you and on the chat status line. Telegram sends with an unknown outcome are shown as uncertain and are never resent.
+
+- **Retrying a send the platform explicitly refused starts a new delivery deadline** ([#2203](https://github.com/foolzzz/looper/pull/2203)): The same outbox row is used again, with the same idempotency key. A new body and the same body both leave the refused state in one update, and that update sets the deadline. A scanner that is already running delivers that committed row even if the caller is cancelled after the update. A retry that cannot read its row does not call the platform. A sent row, an uncertain row, or a failure that was not an explicit refusal is left unchanged. Callers that do not ask for the retry keep the previous behavior, except that replacing a refused body uses the same update and therefore the same new deadline.
+
+- **A claimed outbox send that never reached the platform is sent once** ([#2208](https://github.com/foolzzz/looper/pull/2208)). A `sending` row with no attempt timestamp returns to pending on recovery, for Telegram and Lark, and does not use up a retry. A graceful stop or a cancellation after the timestamp is written, but before the platform call, also sends once and drops that timestamp when this attempt wrote it. If that delivery task is cancelled before it starts, the running scanner releases the claim and sends the row; a cancel after the platform has accepted the call does not. A timestamp left by a kill stays: Telegram becomes `uncertain` and is not sent again, and Lark retries the same idempotency key while its one-hour window holds. A timestamp exactly one hour old is outside that window. A timestamp stored by an earlier attempt is kept.
+
+- The Planner starts work only after saving the plan. If the save still fails after retrying, the task reports a planning failure and can be retried.
+
+- **Lark thread replies stay in their thread across restarts and cache evictions** ([#2200](https://github.com/foolzzz/looper/issues/2200)): inbound Lark messages now record `reply_in_thread` on their persisted `reply_route` (and task `origin_reply_route` copies keep it), and outbound Lark sends (answers, cards, status lines, task progress, and restart replays) treat the envelope's `reply_route` as authoritative over the in-memory `_correlation_chat`, `_group_message` and `_thread_messages` caches. Envelopes stored without the flag keep the existing cache fallback; answers and live task progress outside threads remain unchanged.
+
+- **Tool schemas declare array items**
+  ([#2224](https://github.com/foolzzz/looper/issues/2224)): every array in a
+  tool schema Looper hands to a model now declares its `items` (room post
+  `to`/`files`/`commits`, catalog `roles`, ledger `refs`, settings
+  `add`/`remove`). Backends that validate tool declarations strictly, such as
+  the Gemini backend behind agy, rejected the whole request with HTTP 400
+  before. A test walks every model-facing tool schema and fails on an array
+  without `items`. Accepted tool arguments do not change: the tool argument
+  check already refused non-string entries in these arrays.
+
+### Internal
+
+Validate each agent launch's role against its model use when constructing the launch.
+
+- **RFC 0001: model uses are configurable** ([#2177](https://github.com/foolzzz/looper/pull/2177)): adds `rfc/0001-model-uses-are-configurable.md` and its module-level static check (`tests/test_model_use_launch_sites.py`), while documenting the static check's known gaps (untyped-helper `replace` dict/`**changes` updates, local `replace` aliases, `functools.partial`, `getattr`, and reflective `Launch` lookups) for runtime enforcement at the `Launch` construction boundary in [#2205](https://github.com/foolzzz/looper/issues/2205).
+
 ## [2.15.63] - 2026-12-05
 
 Frozen at `3b43efa190e067ab04adc33e42ad33628c768240`: everything merged to main after the v2.15.62 release merge ([#2160](https://github.com/foolzzz/looper/pull/2160)): #2123, #2159, #2127, #2155, #2158, #2161, #2104, #2162, #2092, #2163, #2166, #2167, #2165, #2171, #2193. Three migrations (2340, 2380 and 2390, additive); no dependency change.
