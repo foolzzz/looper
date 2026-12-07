@@ -26,12 +26,13 @@ pytestmark = [pytest.mark.installed, pytest.mark.skipif(os.environ.get("LOOPER_T
                                 reason="Installed dsh verification requires LOOPER_TEST_INSTALLED_DSH=1")]
 KEY = "synthetic-offline-key"
 # The plugin ids the Worker composition leaves enabled in DSH 0.2.2-rc.5: the sdk entry, the model adapter, the
-# fixed file tools and the services they need, and the two Looper-shipped plugins. A new id after a DSH upgrade or
+# fixed file tools and the services they need, and the Looper-shipped plugins (guard, shell, deadline; the steer plugin only with an endpoint). A new id after a DSH upgrade or
 # a change to the disabled set turns this red: review the new plugin before changing the pin.
 PINNED_ENABLED = frozenset({
     "agent", "agent-default-model", "agent-loop", "approval", "attachment-local", "command-compact",
     "command-feedback", "commands", "compaction-basic", "deepseek-llm-api-extensions", "fs-sandbox", "image-offload",
-    "llm", "llm-deepseek", "looper-dsh-bash", "looper-dsh-guard", "repeat-tool-reminder", "sandbox",
+    "llm", "llm-deepseek", "looper-dsh-bash", "looper-dsh-guard", "looper-dsh-timeouts", "repeat-tool-reminder",
+    "sandbox",
     "sandbox-policy", "sdk-app-startup", "sdk-jsonrpc-server", "session", "session-checkpoint-policy",
     "session-persistence-jsonl", "session-projection", "session-projection-cache", "session-query-sqlite",
     "shell-env", "spill-local", "storage", "storage-domain", "storage-json", "subprocess", "system-prompt",

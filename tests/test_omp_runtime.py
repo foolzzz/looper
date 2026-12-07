@@ -37,6 +37,7 @@ from looper.agents.runtimes.omp import (
     KEY_ENV, MCP_PLUGIN, OVERLAY, RESTORED_VARS, SHELL_PREFIX_VAR, OmpRuntime, ResidentOmp, edited_paths, write_prompt,
 )
 from looper.agents.system_prompt import SystemPrompt
+from tests.launch_test_support import launch_use_id
 
 FIXTURES = Path(__file__).parent / "fixtures" / "omp_json"
 OMP: OmpRuntime = adapter("omp")  # type: ignore[assignment]
@@ -65,7 +66,7 @@ def _launch(*, executable: str = "omp", library: AgentLibrary | None = None,
                                    resolved.model.id, effort or None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env, max_budget_usd=budget),
                   library or AgentLibrary(),
-                  knowledge or AgentKnowledge())
+                  knowledge or AgentKnowledge(), use_id="task_manager")
 
 
 def test_a_suffix_free_deepseek_model_gets_its_million_token_catalog_window() -> None:
@@ -902,7 +903,7 @@ def test_a_run_that_keeps_its_session_names_its_directory_instead_of_no_session(
 
 @pytest.mark.parametrize("role", [AgentType.PLANNER, None, AgentType.WORKER])
 def test_only_a_planner_launch_limits_its_tools(tmp_path: Path, role: AgentType | None) -> None:
-    launch = replace(_launch(), role=role)
+    launch = replace(_launch(), role=role, use_id=launch_use_id(role))
     command = OMP.resident_command("omp", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)
     assert OMP.read_only is ReadOnly.TOOLS
     if role is AgentType.PLANNER:
@@ -923,7 +924,7 @@ def test_a_planners_read_only_mode_uses_its_probed_capabilities(
         capabilities |= {Capability.READ_TOOLS}
     runtime = replace(launch.profile.runtime, capabilities=capabilities)
     profile = replace(launch.profile, runtime=runtime)
-    launch = replace(launch, settings=replace(launch.settings, profile=profile), role=AgentType.PLANNER)
+    launch = replace(launch, settings=replace(launch.settings, profile=profile), role=AgentType.PLANNER, use_id="planner")
     command = OMP.resident_command("omp", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)
 
     assert launch.read_only_mode is mode
@@ -935,7 +936,7 @@ def test_a_planners_read_only_mode_uses_its_probed_capabilities(
 
 
 def test_a_planner_keeps_its_mcp_plugin(tmp_path: Path) -> None:
-    launch = replace(_launch(library=_library(tmp_path)), role=AgentType.PLANNER)
+    launch = replace(_launch(library=_library(tmp_path)), role=AgentType.PLANNER, use_id="planner")
     command = OMP.resident_command("omp", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)
     home = Path(command[1].removeprefix("HOME="))
     plugin = home / "plugins" / MCP_PLUGIN
@@ -1045,7 +1046,7 @@ def test_resolved_omp_launch_preserves_prompt_and_transport_modes(
     from looper.agents.runtimes import SystemPromptMode
 
     launch = _launch(resolved=_resolved_model(protocol=ApiProtocol.OPENAI_CHAT, name="exact[1m]"))
-    launch = replace(launch, role=AgentType.WORKER, settings=replace(launch.settings, system_prompt_mode=(
+    launch = replace(launch, role=AgentType.WORKER, use_id="worker", settings=replace(launch.settings, system_prompt_mode=(
         SystemPromptMode.REPLACE if replacing else SystemPromptMode.APPEND)))
     command = (OMP.steer_command if steer else OMP.run_command)(
         "omp", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)

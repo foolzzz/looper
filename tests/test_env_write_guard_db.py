@@ -1,11 +1,14 @@
-"""An API client cannot change a settings layer's environment or a provider's endpoints and environment; the
-operator can, and a model's call asks first for a provider's."""
+"""An API client cannot change a settings layer's environment or a provider's endpoints and environment: the client
+policy refuses it as a NEVER field or operation (typed ``forbidden``, never requestable). The operator can, and a
+model's call asks first for a provider's. A settings call of a client that carries no NEVER field is refused as an
+operator change that waits for the operator (``client_policy.MESSAGE``)."""
 
 import json
 
 import pytest
 
 from looper.agents import agent_settings, profile_registry
+from looper.agents.ops import client_policy
 from looper.db import agent_setting_layers, projects
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_auth import clients as clients
@@ -17,8 +20,11 @@ from tests.test_task_agents_db import _profiles
 pytestmark = [pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set"),
               pytest.mark.usefixtures("clients")]
 
-LAYER_MESSAGE = "env changes need the operator: use the dashboard or the operator credential"
-PROVIDER_MESSAGE = "endpoint and env changes need the operator: use the dashboard or the operator credential"
+LAYER_MESSAGE = client_policy.never_message(client_policy.Never.ENVIRONMENT)
+PROVIDER_MESSAGE = client_policy.never_message(client_policy.Never.PROVIDER)
+AWAIT_MESSAGE = client_policy.MESSAGE
+# The writing step's own refusal (a second guard behind the policy, for a call that reaches it directly)
+STEP_MESSAGE = "endpoint and env changes need the operator: use the dashboard or the operator credential"
 STORED = [{"key": "KEPT", "value": "stored"}]
 URL = "https://stored.example.invalid"
 OTHER = "https://other.example.invalid"
@@ -95,19 +101,21 @@ def test_client_cannot_change_a_layer_env_and_the_operator_can(tmp_path, monkeyp
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_a_staged_settings_change_is_checked_again_when_the_client_confirms(tmp_path, monkeypatch):
+def test_a_clients_settings_call_is_refused_at_staging_so_nothing_is_confirmed_later(tmp_path, monkeypatch):
     async def run(pool):
         await _seed(pool)
         await agent_settings.update_role("worker", {"env": STORED})
+        before = await _state(pool)
         async with _configured(tmp_path) as server:
-            # Staged while its env repeats the stored one (so nothing about the env is refused yet).
+            # Repeating the stored env still carries the NEVER field: refused whole, no confirmation is staged.
             arguments = {"role": "worker", "values": {"env": {"KEPT": "stored"}, "max_concurrency": 3}}
             status, answer = await _post(server, "ops/settings/set", arguments)
-            assert status == 202 and answer["status"] == "needs_confirmation", answer
-            await agent_settings.update_role("worker", {"env": ENV_CHANGES["change"]})  # the operator changes it meanwhile
-            before = await _state(pool)
-            status, answer = await _post(server, "confirm", {"confirmation_id": answer["confirmation_id"]})
             assert status == 403 and answer["error"] == {"code": "forbidden", "message": LAYER_MESSAGE}, answer
+            assert "confirmation_id" not in answer
+            # Without a NEVER field the settings call still waits for the operator: refused, not staged.
+            status, answer = await _post(server, "ops/settings/set", {"role": "worker", "values": {"harness_prompt": "Example"}})
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": AWAIT_MESSAGE}, answer
+            assert "confirmation_id" not in answer
             assert await _state(pool) == before
     run_db(run, monkeypatch, timeout=30)
 
@@ -129,17 +137,21 @@ def test_client_cannot_unset_or_restore_an_inherited_variable(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("operation", LAYERS)
-def test_client_may_send_the_stored_env_back_and_change_other_fields(tmp_path, monkeypatch, operation):
+def test_client_resending_the_stored_env_or_changing_other_fields_is_refused_too(tmp_path, monkeypatch, operation):
     async def run(pool):
         project_id = await _seed(pool)
         await _write_layer(operation, project_id, STORED)
+        before = await _state(pool)
         async with _configured(tmp_path) as server:
+            # Any call that carries env is refused whole, even with the stored value.
             for values in ({"env": STORED, "harness_prompt": "Example"}, {"env": STORED}):
                 status, answer = await _post(server, LAYERS[operation][0], _body(operation, project_id, values))
-                if answer["status"] == "needs_confirmation":
-                    status, answer = await _post(server, "confirm", {"confirmation_id": answer["confirmation_id"]})
-                assert status == 200 and answer["status"] == "ok", answer
-            assert await _layer(pool, operation, project_id) == (STORED, "Example")
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": LAYER_MESSAGE}, answer
+            # A call without env waits for the operator (refused for a client).
+            status, answer = await _post(server, LAYERS[operation][0],
+                                         _body(operation, project_id, {"harness_prompt": "Example"}))
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": AWAIT_MESSAGE}, answer
+            assert await _state(pool) == before
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -186,18 +198,16 @@ def test_client_cannot_change_a_providers_endpoints_or_env(tmp_path, monkeypatch
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_client_may_send_a_providers_stored_route_back(tmp_path, monkeypatch):
+def test_client_resending_a_providers_stored_route_is_refused_too(tmp_path, monkeypatch):
     async def run(pool):
         await _provider(pool)
         route = {"endpoints": [{"protocol": "openai-chat", "base_url": URL}], "env": STORED}
         before = await _state(pool)
         async with _configured(tmp_path) as server:
-            status, answer = await _post(server, "ops/providers/update", {"provider": "stored", **route})
-            assert status == 200 and answer["status"] == "ok", answer
+            for extra in ({}, {"name": "renamed"}):
+                status, answer = await _post(server, "ops/providers/update", {"provider": "stored", **extra, **route})
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": PROVIDER_MESSAGE}, answer
             assert await _state(pool) == before
-            status, answer = await _post(server, "ops/providers/update",
-                                         {"provider": "stored", "name": "renamed", **route})
-            assert status == 200 and answer["result"]["provider"]["name"] == "renamed", answer
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -220,11 +230,13 @@ def test_client_cannot_register_a_provider_with_its_own_route(tmp_path, monkeypa
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_client_registers_a_provider_on_the_vendors_defaults(tmp_path, monkeypatch):
+def test_client_registering_a_provider_on_the_vendors_defaults_is_refused_too(tmp_path, monkeypatch):
     async def run(pool):
+        before = await _state(pool)
         async with _configured(tmp_path) as server:
             status, answer = await _post(server, "ops/providers/register", {"name": "new", "vendor_type": "deepseek"})
-            assert status == 200 and answer["status"] == "ok", answer
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": PROVIDER_MESSAGE}, answer
+            assert await _state(pool) == before
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -284,13 +296,14 @@ def test_a_taken_provider_name_is_refused_before_asking(tmp_path, monkeypatch):
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("call", [
-    ("looper_providers", {"action": "register", "name": "new", "vendor_type": "custom",
-                          "endpoints": [{"protocol": "openai-chat", "base_url": OTHER}]}),
-    ("looper_providers", {"action": "update", "provider": "stored", "env": []}),
-    ("looper_settings", {"action": "set", "role": "worker", "values": {"env": {"NODE_OPTIONS": "--example"}}}),
+@pytest.mark.parametrize("call, message", [
+    (("looper_providers", {"action": "register", "name": "new", "vendor_type": "custom",
+                           "endpoints": [{"protocol": "openai-chat", "base_url": OTHER}]}), PROVIDER_MESSAGE),
+    (("looper_providers", {"action": "update", "provider": "stored", "env": []}), PROVIDER_MESSAGE),
+    (("looper_settings", {"action": "set", "role": "worker", "values": {"env": {"NODE_OPTIONS": "--example"}}}),
+     LAYER_MESSAGE),
 ])
-def test_a_model_answering_a_clients_chat_is_refused(tmp_path, monkeypatch, call):
+def test_a_model_answering_a_clients_chat_is_refused(tmp_path, monkeypatch, call, message):
     async def run(pool):
         from looper.agents.ops import Turn
 
@@ -302,7 +315,7 @@ def test_a_model_answering_a_clients_chat_is_refused(tmp_path, monkeypatch, call
         chat.ops.begin_turn(turn)
         answer = await chat.ops.call(*call)
         assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", answer
-        assert "need the operator" in answer["error"]["message"], answer
+        assert answer["error"]["message"] == message, answer
         assert await _state(pool) == before
     run_db(run, monkeypatch, timeout=30)
 
@@ -331,7 +344,7 @@ def test_the_step_that_writes_a_providers_route_refuses_a_client_by_itself(tmp_p
             given = {**given, "provider": await pool.fetchval("SELECT id FROM llm_providers WHERE name='stored'")}
         with pytest.raises(OpError) as refused:
             await _providers(Call(given, turn, None))
-        assert refused.value.code.value == "forbidden" and PROVIDER_MESSAGE in str(refused.value), message
+        assert refused.value.code.value == "forbidden" and STEP_MESSAGE in str(refused.value), message
         assert await _state(pool) == before
     run_db(run, monkeypatch, timeout=30)
 
@@ -347,55 +360,6 @@ def _document(section=None):
     return {"format": config_transfer.FORMAT, "providers": [provider], "settings": {"layers": [layer]}}
 
 
-@pytest.mark.parametrize("section", ["layers", "providers"])
-def test_client_config_import_cannot_change_env_or_endpoints(tmp_path, monkeypatch, section):
-    async def run(pool):
-        from looper.agents.config_imports import ConfigImports
-
-        await _provider(pool)
-        await agent_settings.update_system({"env": STORED, "harness_prompt": "Example"})
-        async with _configured(tmp_path) as server:
-            server._config_imports = ConfigImports(tmp_path)
-
-            async def staged(document, operator=False):
-                return await _post(server, "config/import_preview", {"document": document}, operator=operator)
-
-            async def applied(import_id):
-                status, answer = await _post(server, "config/import_apply", {"import_id": import_id})
-                if answer["status"] == "needs_confirmation":
-                    status, answer = await _post(server, "confirm", {"confirmation_id": answer["confirmation_id"]})
-                return status, answer
-
-            # A file that changes no guarded field imports.
-            status, answer = await staged(_document())
-            assert status == 200 and not any(c["skipped"] for c in answer["result"]["plan"]["counts"].values()), answer
-            status, answer = await applied(answer["result"]["import_id"])
-            assert status == 200 and answer["status"] == "ok", answer
-            before = await _state(pool)
-            status, answer = await staged(_document(section))
-            assert status == 403 and "need the operator" in answer["error"]["message"], answer
-            assert await _state(pool) == before
-            # A file staged while it changed nothing is checked again when it is applied.
-            status, answer = await staged(_document())
-            import_id = answer["result"]["import_id"]
-            if section == "layers":
-                await agent_settings.update_system({"env": []})
-            else:
-                provider_id = await pool.fetchval("SELECT id FROM llm_providers WHERE name='stored'")
-                await profile_registry.update_provider(provider_id, {"env": []})
-            before = await _state(pool)
-            status, answer = await applied(import_id)
-            assert status == 403 and "need the operator" in answer["error"]["message"], answer
-            assert await _state(pool) == before
-            status, answer = await staged(_document(section), operator=True)
-            assert status == 200, answer
-            status, answer = await _post(server, "config/import_apply",
-                                         {"import_id": answer["result"]["import_id"]}, operator=True)
-            assert status == 200 and answer["status"] == "ok" and await _state(pool) != before, answer
-    run_db(run, monkeypatch, timeout=60)
-
-
 def test_every_guarded_api_operation_has_a_refusal_case_here():
-    covered = {*LAYERS, "settings.set", "providers.update", "providers.register", "config.import_apply",
-               "config.import_preview", "config.import_upload"}
+    covered = {*LAYERS, "settings.set", "providers.update", "providers.register"}
     assert covered == API_CASES

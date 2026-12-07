@@ -16,7 +16,7 @@ def _launch() -> Any:
     from looper.agents.agent_settings import AgentSettings, Launch
     from looper.agents.profile_registry import builtin_resolved_profile
 
-    return Launch(AgentSettings(profile=builtin_resolved_profile()))
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager")
 
 
 def _recorder(agent_id: str = "worker-failure") -> Any:

@@ -219,7 +219,7 @@ def test_existing_runtime_fakes_work_with_the_same_capture_interface(
     profile = profile_cls("profile-parity", "parity", registry.RuntimeSpec(
         f"rt-{runtime}", runtime, runtime, executable, adapter_.capabilities), provider,
         "grok-4.7" if runtime == "grok" else "gpt-5.5", "low")
-    launch = Launch(AgentSettings(profile=profile, max_budget_usd=0.5), role=AgentType.WORKER)
+    launch = Launch(AgentSettings(profile=profile, max_budget_usd=0.5), role=AgentType.WORKER, use_id="worker")
     prompt = SystemPrompt("The portable capture prompt.").write_file(tmp_path / "runtime")
     state: dict[str, Any] = {}
 

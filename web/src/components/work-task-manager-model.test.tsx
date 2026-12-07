@@ -240,6 +240,37 @@ describe("task manager model choices", () => {
   });
 });
 
+const NO_SANDBOX = {
+  reason: "task_manager_runtime_without_sandbox",
+  message: "This runtime has no OS shell sandbox.",
+  fixes: ["Choose an Agent Profile on a runtime with a shell sandbox (Claude Code)."],
+};
+
+describe("task manager model notice", () => {
+  it("renders the typed no-sandbox notice next to the effective profile, and nothing without one", async () => {
+    await show(<TaskBox taskId="A" snapshot={snap({ warnings: [NO_SANDBOX] })} onReread={async () => snap()} />);
+    const notice = host.querySelector("[data-setting-warnings]");
+    expect(notice?.textContent).toContain("运行时没有 OS shell 沙箱");
+    expect(notice?.textContent).toContain(NO_SANDBOX.message);
+    expect(notice?.textContent).toContain(NO_SANDBOX.fixes[0]);
+    await show(<TaskBox taskId="B" snapshot={snap()} onReread={async () => snap()} />);
+    expect(host.querySelector("[data-setting-warnings]")).toBeNull();
+  });
+  it("still confirms a switch whose view carries the notice", async () => {
+    const view = {
+      task_id: "A", override_profile_id: OPUS.profile_id, source: "task", warnings: [NO_SANDBOX],
+      effective: { profile_id: OPUS.profile_id, model: OPUS.model, runtime: "codex", provider: "p", effort: null },
+      choices: [{ profile_id: OPUS.profile_id, label: OPUS.name, model: OPUS.model, runtime: "codex" }],
+    };
+    handle = (url) => (url.includes(TASK_MANAGER_PROFILE_SET_PATH) ? ok(view) : ok({}));
+    await show(<TaskBox taskId="A" snapshot={snap()} onReread={async () => snap({ effective: { ...OPUS, source: "task" }, selectedProfileId: OPUS.profile_id })} />);
+    await choose(OPUS.profile_id);
+    await click("切换模型");
+    expect(host.textContent).toContain("已按读回更新");
+    expect(host.textContent).not.toContain("切换结果尚未确认");
+  });
+});
+
 describe("task manager model writes", () => {
   it("posts one set while a switch is in flight, then shows the confirmed profile", async () => {
     let release: ((response: Response) => void) | null = null;

@@ -80,7 +80,12 @@ def test_other_turns_are_refused_in_the_tools_own_words(monkeypatch, tmp_path, f
         service = sup.ops()
         assert tool.TOOL_NAME not in [t['name'] for t in await service.current_listing(current)]
         answer = await sup.propose(service, current)
-        assert answer['error'] == {'code':'forbidden','message':tool.REFUSAL}
+        # An API client is refused earlier, by the client policy (the tool is not on its table); the tool's own
+        # words are for the other turns.
+        from looper.agents.ops import client_policy
+
+        message = client_policy.MESSAGE if 'client_id' in fields else tool.REFUSAL
+        assert answer['error'] == {'code':'forbidden','message':message}
     run_with_channel_configs(check, monkeypatch)
 
 

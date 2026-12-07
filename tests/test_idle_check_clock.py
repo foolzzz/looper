@@ -27,7 +27,7 @@ def _agent(root, monkeypatch, routing):
     agent._sessions["main"].turn_ended_at = 100.0
     agent._router._user_key = AsyncMock(return_value=MAIN_KEY)
     settled = []
-    agent._bus = SimpleNamespace(settle_handled=lambda e: settled.append(e.message_id))
+    agent._bus = SimpleNamespace(settle_handled=AsyncMock(side_effect=lambda e: settled.append(e.message_id)))
     return agent, clock, settled
 
 

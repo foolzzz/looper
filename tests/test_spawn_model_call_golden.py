@@ -40,7 +40,7 @@ def test_generic_spawn_keeps_its_launch_records_and_failure(
             settings = replace(settings, error="settings unavailable")
         child = spawn.ChildRun(spawn.SpawnKind.ADVISOR, SystemPrompt("Answer from the request alone.", {}),
                                "Which execution strategy bounds CPU concurrency?", timeout_s=10 if mode == "timeout" else 20,
-                               role=AgentType.ADVISOR)
+                               role=AgentType.ADVISOR, use_id="advisor")
         result = await spawn.spawn(
             spawn.SpawnKind.ADVISOR, spawn.SpawnParent("task-golden", "step-golden", parent),
             {"why": "Choose an execution strategy."}, {"language": "Python"}, settings, 0.2,
@@ -78,7 +78,7 @@ def test_a_cancelled_spawn_keeps_its_failed_row_and_propagates_cancellation(
         await pool.execute("INSERT INTO tasks (id, project_id, requirement, status) "
                            "VALUES ('task-cancel', 'project-cancel', 'Read data.', 'running')")
         settings = replace(resolve(AgentType.ADVISOR, {}), profile=builtin_resolved_profile())
-        child = spawn.ChildRun(spawn.SpawnKind.ADVISOR, SystemPrompt("Read the input.", {}), "Example input", 2)
+        child = spawn.ChildRun(spawn.SpawnKind.ADVISOR, SystemPrompt("Read the input.", {}), "Example input", 2, use_id="advisor")
         with pytest.raises(asyncio.CancelledError):
             await spawn.spawn(spawn.SpawnKind.ADVISOR, spawn.SpawnParent("task-cancel"), {}, {}, settings, 0.2,
                               child=child, runtime_root=tmp_path)

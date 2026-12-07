@@ -18,6 +18,7 @@ from agent_fixtures import profile_json
 
 from fake_claude import fake_claude
 from library_fixtures import ALPHA_SKILL, DEMO_PLUGIN, plugin_dirs
+from looper.agents import proc_tree
 from looper.agents.agent_settings import DEFAULT_HARNESS_PROMPT
 from looper.agents.bus import MessageBus
 from looper.agents.claude_cli import ISOLATION_ID, isolation_args
@@ -363,7 +364,7 @@ def _converse(
 
     spawned: list[tuple[list[str], Any]] = []
     launched: list[dict[str, Any]] = []
-    real_exec = asyncio.create_subprocess_exec
+    real_exec = proc_tree._start_process
 
     async def _exec(*args: Any, **kwargs: Any) -> Any:
         process = await real_exec(*args, **kwargs)
@@ -383,7 +384,7 @@ def _converse(
     async def _list_layers(*_: Any, **__: Any) -> list[dict[str, Any]]:
         return [dict(row) for row in layers[current["message"]]] if layers else []
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec)
+    monkeypatch.setattr(proc_tree, "_start_process", _exec)
     monkeypatch.setattr(role_configs, "get_config", _get_config)
     monkeypatch.setattr(agent_setting_layers, "list_layers", _list_layers)
 

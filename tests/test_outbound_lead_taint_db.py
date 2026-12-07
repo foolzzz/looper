@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from looper import child_env
-from tests.db_support import DSN, fresh_connection, run_db, until
+from tests.db_support import DSN, fresh_connection, run_db, stored_lead, until
 from tests.fake_claude import fake_claude
 from tests.test_outbound_db import ALLOW, _STAND_IN, _isolated, _seen, _setup  # noqa: F401 - the fixture
 
@@ -82,6 +82,7 @@ def test_a_session_that_found_leads_marks_the_tasks_it_writes_until_a_new_sessio
     async def test(pool: Any) -> None:
         await projects.create_project(name="calc", work_dir=str(tmp_path), pool=pool)
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
+        await stored_lead(pool)  # the leads search needs a source and a lead
         session: dict[str, str | None] = {"id": "s-1", "leads": None}
         ops, manager = _ops(tmp_path, session, monkeypatch)
         create = ("looper_task_create", {"project": "calc", "title": "Import", "requirement": "Fix the import."})
@@ -333,6 +334,7 @@ def test_a_mark_that_cannot_be_written_fails_the_call(monkeypatch: pytest.Monkey
     async def test(pool: Any) -> None:
         await projects.create_project(name="calc", work_dir=str(tmp_path), pool=pool)
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
+        await stored_lead(pool)  # the leads search needs a source and a lead
         session: dict[str, str | None] = {"id": "s-1", "leads": "发布窗口改到周五"}
         ops, manager = _ops(tmp_path, session, monkeypatch)
         search = ("looper_leads_search", {"query": "发布"})

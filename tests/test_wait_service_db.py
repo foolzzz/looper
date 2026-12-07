@@ -707,9 +707,10 @@ def test_serve_loads_wait_settings_and_owns_wait_service_lifecycle(
                                    task_ended=AsyncMock(), list_channels=lambda: [],
                                    observe_user=MagicMock())
 
-        bus = SimpleNamespace(shutdown=AsyncMock(), queue_ids=lambda: [],
+        bus = SimpleNamespace(shutdown=fake("bus").stop, queue_ids=lambda: [],
                               subscribe_topic=lambda *args, **kwargs: None,
-                              unsubscribe_topic=lambda *args, **kwargs: None)
+                              unsubscribe_topic=lambda *args, **kwargs: None,
+                              mark_send_returned=lambda: events.append("bus.mark_send_returned"))
         router = SimpleNamespace(has_planner=lambda task_id: task_id == "task-active")
         for name in ("Broadcaster", "ManagerConfig", "WorkerConfig"):
             monkeypatch.setattr(serve, name, MagicMock())
@@ -830,6 +831,7 @@ def test_serve_loads_wait_settings_and_owns_wait_service_lifecycle(
         assert events.count("registry.prepare_stop_all") == 1
         assert events.index("registry.prepare_stop_all") < events.index("waits.stop")
         assert events.index("waits.stop") < events.index("supervisor.stop")
+        assert events.index("registry.stop") < events.index("bus.mark_send_returned") < events.index("bus.stop")
 
     run_db(test, monkeypatch)
 

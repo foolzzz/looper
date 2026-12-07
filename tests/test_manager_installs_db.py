@@ -124,7 +124,11 @@ def test_operator_only_closed_api_audit_and_confirm_boundary(tmp_path, monkeypat
             status, installed = await call('manager_installs.put', {'manager_id': 'manager-alpha', 'item_id': 'plugin'})
             assert status == 200 and installed['result']['installs'][0]['item_id'] == 'plugin'
             assert await pool.fetchval("SELECT count(*) FROM manager_actions WHERE tool='manager_installs.put' AND status='ok'") == 1
-            status, _ = await call('installs.create', {'item_id': 'skill', 'scope': 'manager'}, client=True)
+            body = {'item_id': 'skill', 'scope': 'manager'}
+            # a client gets the policy refusal first; the operator's call is still validated
+            status, refused = await call('installs.create', body, client=True)
+            assert status == 403 and refused['error']['code'] == 'forbidden' and 'confirmation_id' not in refused
+            status, _ = await call('installs.create', body)
             assert status == 400
             status, view = await call('manager_installs.delete', {'manager_id': 'manager-alpha', 'item_id': 'plugin'})
             assert status == 200 and view['result']['installs'] == []

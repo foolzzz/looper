@@ -213,6 +213,8 @@ def home(tmp_path, monkeypatch):
     for name in ("CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "CODEX_HOME", "GROK_HOME", "TRAE_HOME", "COPILOT_HOME"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(task_manager_sandbox, "SUPPORTED_PLATFORM", sys.platform)
+    # A runner may have a container engine socket; the counts below are about the operator home only.
+    monkeypatch.setattr(task_manager_sandbox, "SYSTEM_CONTAINER_SOCKETS", ())
     return home
 
 
@@ -444,7 +446,8 @@ def test_an_agent_state_entry_that_is_not_denied_still_fails(home, tmp_path, nam
 
 
 def every_variable(tmp_path):
-    names = ("CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "CODEX_HOME", "GROK_HOME", "TRAE_HOME", "COPILOT_HOME")
+    names = ("CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "CODEX_HOME", "GROK_HOME", "TRAE_HOME", "COPILOT_HOME",
+             "CURSOR_CONFIG_DIR", "GEMINI_CLI_HOME", "PI_CODING_AGENT_DIR")
     return {"HOME": str(tmp_path / "h"), **{name: str(tmp_path / name.lower()) for name in names}}
 
 
@@ -458,9 +461,12 @@ def test_the_agent_state_entries_are_exactly_the_agent_clis_own(tmp_path):
     classes = task_manager_sandbox.read_deny_classes(env, tmp_path / "runtime", tmp_path / "ops")
     assert tuple(classes) == task_manager_sandbox.read_deny_paths(env, tmp_path / "runtime", tmp_path / "ops")
     home = tmp_path / "h"
-    expected = [home / name for name in (".claude", ".claude.json", ".codex", ".grok", ".trae", ".copilot")]
+    expected = [home / name for name in (".claude", ".claude.json", ".codex", ".grok", ".trae", ".copilot",
+                                                         ".cursor", ".gemini", ".omp")]
     expected += [Path(env[name]) for name in
-                 ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "TRAE_HOME", "COPILOT_HOME")]
+                 ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "TRAE_HOME", "COPILOT_HOME", "CURSOR_CONFIG_DIR",
+                  "PI_CODING_AGENT_DIR")]
+    expected.append(Path(env["GEMINI_CLI_HOME"]) / ".gemini")
     state = {path for path, found in classes.items() if found is task_manager_sandbox.DenyClass.AGENT_STATE}
     assert state == {os.path.realpath(path) for path in expected}
 

@@ -51,9 +51,9 @@ def _observe_settles(bus, monkeypatch):
     settled = []
     original = bus.settle_handled
 
-    def settle(envelope):
+    async def settle(envelope):
         settled.append(envelope.message_id)
-        original(envelope)
+        await original(envelope)
 
     monkeypatch.setattr(bus, "settle_handled", settle)
     return settled
