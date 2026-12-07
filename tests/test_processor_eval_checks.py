@@ -55,8 +55,14 @@ def test_no_tools_is_read_from_the_init_event_where_the_runtime_sends_one_and_fr
 
 
 def _triage_reply_for(case_key: str) -> str:
+    from looper.agents import extraction
+
     case = evaluate.TRIAGE_CASES[case_key]
-    seq_to_ref = {row["seq"]: f"m{idx}" for idx, row in enumerate(case["rows"], 1)}
+    _, refs = extraction.render(
+        "triage", case["rows"], context=case.get("context", []),
+        participants=extraction.Participants(evaluate._NAMES, evaluate._USER), known=[],
+        zone_name="Asia/Shanghai", text_max_chars=500)
+    seq_to_ref = {seq: ref for ref, seq in refs.items() if ref.startswith("m")}
     events = []
     ignored = []
     for seq, label in case["labels"].items():

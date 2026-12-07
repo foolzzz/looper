@@ -323,8 +323,8 @@ def test_only_own_progress_day_sends_nothing_and_carries_notes_to_next_nonempty_
             await events(pool, 1, sender="ou_alice", run_id="day2-peer", now=day2_now, title_prefix="Peer event")
         else:
             await pool.execute(
-                "INSERT INTO reminders (channel_id, chat, text, due_at, status) "
-                "VALUES ($1, $2, 'Day 2 reminder', $3, 'pending')",
+                "INSERT INTO reminders (channel_id, chat, text, due_at, timezone, status) "
+                "VALUES ($1, $2, 'Day 2 reminder', $3, 'America/Los_Angeles', 'pending')",
                 CHANNEL, DM, day2_now + timedelta(hours=2))
 
         await morning_brief.MorningBriefService(Channel(), clock=lambda: day2_now).run_once()
