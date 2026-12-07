@@ -1,0 +1,3 @@
+### Fixed
+
+- When enforcement is on, Cost Guard caps its failed terminal write queue. A database outage pauses retries briefly. Any other failure that is not a permanent data error waits behind the other queued writes and uses that same pause, so one stuck write cannot block the queue or be retried on every admission. A new failure is logged again after a write is reconciled or the queue drains; repeats during the same incident stay on the hourly warning, with a debug line in between. Scheduler ticks refresh history after reconciliation or a day rollover. The operator API reports the number of queued writes.

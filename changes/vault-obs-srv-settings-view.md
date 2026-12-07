@@ -1,0 +1,3 @@
+### Changed
+
+- **obs-srv knowledge vault settings view and read-only connection check** ([#2009](https://github.com/foolzzz/looper/pull/2009)): the Manager's compact settings view now reports `backend`, `obs_srv_url`, `obs_srv_scope` and `obs_srv_root` for an obs-srv vault instead of `path: null` while excluding tokens, token file paths, admin URLs and probe data; Settings → Knowledge vault displays the saved obs-srv backend address and runs a read-only Test connection probe (`knowledge_vault.get` with `probe: true`) without saving edits or sending credentials, with server-side token redaction on probe errors.
