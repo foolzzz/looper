@@ -273,6 +273,31 @@ def test_status_is_unhealthy_when_the_obs_srv_probe_fails(monkeypatch, tmp_path)
     assert code == claude_code_entry.EMPTY and "probe: not probed" in text
 
 
+def test_status_reports_unattended_vault_writes(monkeypatch, tmp_path):
+    """The deploy readback prints enabled or disabled and the typed reason from knowledge_vault.get."""
+    code, text = _status(monkeypatch, tmp_path, {
+        **_REMOTE, "unattended_writes": {"enabled": False, "reason": "no_generated_folders"}})
+    assert code == claude_code_entry.EMPTY
+    assert "unattended vault writes: disabled (no_generated_folders)" in text
+    code, text = _status(monkeypatch, tmp_path, {
+        **_REMOTE, "probe": {"ok": True, "problem": None},
+        "unattended_writes": {"enabled": True, "reason": "registered"}})
+    assert code == claude_code_entry.OK
+    assert "unattended vault writes: enabled (registered)" in text
+    _, text = _status(monkeypatch, tmp_path, _REMOTE)
+    assert "unattended vault writes: unknown" in text
+    _, text = _status(monkeypatch, tmp_path, {**_REMOTE, "unattended_writes": {"enabled": "yes", "reason": 3}})
+    assert "unattended vault writes: unknown" in text
+
+
+def test_an_undefined_unattended_reason_prints_unknown(monkeypatch, tmp_path):
+    """A reason outside the five ``knowledge_vault.get`` values is not shown as a real state."""
+    _, text = _status(monkeypatch, tmp_path, {
+        **_REMOTE, "unattended_writes": {"enabled": True, "reason": "not-a-reason"}})
+    assert "unattended vault writes: unknown" in text
+    assert "not-a-reason" not in text
+
+
 def test_status_of_a_files_vault_is_unchanged(monkeypatch, tmp_path):
     code, text = _status(monkeypatch, tmp_path, {"configured": True, "path": "/srv/notes", "manager_read": True,
                                                   "problem": None})
