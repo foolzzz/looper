@@ -21,7 +21,9 @@ _ORPHAN = (
     "if child == 0:\n"
     "    os.setsid()\n"
     "    os.execv('/bin/sleep', ['sleep', '311'])\n"
-    "path.write_text(str(child) + '\\n' + str(os.getpid()) + '\\n')\n"
+    "temporary = path.with_name(path.name + '.tmp')\n"
+    "temporary.write_text(str(child) + '\\n' + str(os.getpid()) + '\\n')\n"
+    "os.replace(temporary, path)\n"
     "time.sleep(300)\n"
 )
 
@@ -129,9 +131,16 @@ def main() -> None:
             raise SystemExit("orphan mode needs --marker")
         subprocess.Popen([sys.executable, "-c", _ORPHAN, args.marker])
     if args.report:
+        token = None
+        fd_name = os.environ.get("LOOPER_GATEWAY_FD")
+        if fd_name:
+            with os.fdopen(int(fd_name), "rb") as channel:  # the token's inherited pipe, read to EOF
+                token = channel.read().decode()
         Path(args.report).write_text(
             json.dumps(
                 {
+                    "env": dict(os.environ),
+                    "gateway_token": token,
                     "home": os.environ.get("HOME"),
                     "cwd": os.getcwd(),
                     "has_api_key": "DEEPSEEK_API_KEY" in os.environ,

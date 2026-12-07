@@ -119,9 +119,9 @@ def test_failed_quota_probe_survives_recording_timeout(monkeypatch, tmp_path, de
             settled = []
             settle = chat.bus.settle_handled
 
-            def handled(envelope):
+            async def handled(envelope):
                 settled.append(envelope.message_id)
-                settle(envelope)
+                await settle(envelope)
 
             monkeypatch.setattr(chat.bus, "settle_handled", handled)
             await chat.bus.start()

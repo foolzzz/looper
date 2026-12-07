@@ -43,6 +43,7 @@ OTHER_CHAT = "1000002"  # a second allowed Telegram chat
 @pytest.fixture(autouse=True)
 def turns_on(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    monkeypatch.setattr(chat_settings, "_completion_turns_explicit", True)  # an explicit dm_only covers schedules
     yield
     completion_events.set_scheduler(None)
 
@@ -192,6 +193,24 @@ def test_with_the_switch_off_a_runs_message_goes_as_before_with_no_event_in_the_
         (note,) = await _outbox(env)
         assert (note["manager_event_id"], note["status"]) == (None, "sent")
         assert [(r["state"], r["reason"], r["delivery"]) for r in await _events(env)] == [("skipped", "off", None)]
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_under_the_built_in_default_an_unattended_runs_message_is_the_code_notice_and_no_turn_is_due(
+        monkeypatch, tmp_path):
+    """Nobody started a schedule's firing: the default (no stored value) does not make each one pay for a turn;
+    an explicit ``dm_only`` (the fixture) still does (see the test above)."""
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.DEFAULT_COMPLETION_TURNS)
+    monkeypatch.setattr(chat_settings, "_completion_turns_explicit", False)
+
+    async def test(env: ScheduleEnv):
+        http = await _telegram(env)
+        await _failed_run(env)
+        assert len(http.sent) == 1  # the code notice, at once
+        (note,) = await _outbox(env)
+        assert (note["manager_event_id"], note["status"]) == (None, "sent")
+        assert [(r["state"], r["reason"], r["due_at"]) for r in await _events(env)] == [("skipped", "off", None)]
 
     run_scheduled(test, monkeypatch, tmp_path)
 

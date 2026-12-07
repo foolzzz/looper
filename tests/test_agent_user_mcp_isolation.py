@@ -155,9 +155,15 @@ def _claude(settings_env: tuple[tuple[str, str], ...] = (), root: Path | None = 
     return dataclasses.replace(launch, settings=dataclasses.replace(launch.settings, env=settings_env))
 
 
+def _agy(settings_env: tuple[tuple[str, str], ...] = (), root: Path | None = None) -> Launch:
+    from tests.test_agy_runtime import _launch
+
+    return _launch(env=settings_env)
+
+
 LAUNCHES: dict[str, Callable[..., Launch]] = {
     "claude-code": _claude, "codex": _codex, "grok": _grok, "omp": _omp, "coco": _coco, "cursor-agent": _cursor,
-    "pi": _pi, "dsh": _dsh,
+    "pi": _pi, "dsh": _dsh, "agy": _agy,
 }
 
 

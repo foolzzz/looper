@@ -347,7 +347,8 @@ def looper_checkouts(package: Path | None = None) -> tuple[Unconfined, ...]:
 
 
 async def unconfined_places() -> tuple[Unconfined, ...]:
-    """The knowledge vault (as configured, whether or not the setting still checks out) and Looper's checkout."""
+    """The knowledge vault (as configured, whether or not the setting still checks out) and Looper's checkout.
+    An obs-srv vault has no directory here (``vault.NO_LOCAL_DIRECTORY``), so only the checkout is named."""
     from . import vault
 
     return (*((Kind.VAULT, path) for path in await vault.configured_paths()), *looper_checkouts())

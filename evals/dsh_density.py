@@ -158,7 +158,7 @@ def launch_for(executable: str, endpoint: str, model: str, effort: str) -> Launc
     profile = ResolvedAgentProfile('density', 'Density',
         RuntimeSpec('density-dsh', 'DSH', 'dsh', executable, dsh.DshRuntime.capabilities), selected.id, effort,
         resolved_model=ResolvedModel(selected, account, Endpoint(account.id, protocol, endpoint)))
-    return Launch(AgentSettings(profile=profile), role=AgentType.WORKER)
+    return Launch(AgentSettings(profile=profile), role=AgentType.WORKER, use_id="worker")
 
 
 def cli_command(root: Path, executable: str, launch: Launch, *, workspace: Path | None = None) -> list[str]:

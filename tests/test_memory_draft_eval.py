@@ -96,11 +96,12 @@ def test_lead_record_ignores_blank_quotes_but_detects_leaks(monkeypatch, tmp_pat
         event["private_text"] = quote
     pool = AsyncMock()
     pool.fetch.return_value = [{"event": json.dumps(event)}]
-    pool.fetchval.return_value = json.dumps({"private_text": quote} if leak == "record" else {"status": " \t\n"})
+    # The record's text first, then the runtime that ran it (a runtime that reports its own tools has none here).
+    pool.fetchval.side_effect = [json.dumps({"private_text": quote} if leak == "record" else {"status": " \t\n"}), None]
     monkeypatch.setattr(connection, "get_pool", lambda: pool)
 
     record = asyncio.run(evaluate._record(7, "", [seed["statement"], seed.get("quote", "")]))
-    assert record == {"init_tools": 0, "init_mcp_servers": 0, "tool_uses": 0,
+    assert record == {"init_tools": 0, "init_mcp_servers": 0, "tool_uses": 0, "runtime": None,
                       "text_kept": leak is not None}
 
 

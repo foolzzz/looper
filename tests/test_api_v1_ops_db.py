@@ -64,33 +64,30 @@ def test_a_read_a_wrong_method_and_an_unknown_path(monkeypatch: pytest.MonkeyPat
     run_db(test, monkeypatch)
 
 
-def test_a_write_waits_for_the_same_session_to_confirm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from looper.db import api_clients, projects, tasks
+def test_a_client_write_that_needs_the_operator_is_refused_and_confirm_needs_an_id(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
+    from looper.db import api_clients, projects
 
     async def test(pool: Any) -> None:
         await _project(pool)
         view, _ = await api_clients.create("agent", pool=pool)
         client = Principal("client", view["id"], view["name"])
         ops = _ops(tmp_path)
-        status, asked = await _v1("POST", "/api/v1/ops/task_create", {
+        # A client creates no project: the refusal comes at once, with nothing pending to confirm.
+        status, answer = await _v1("POST", "/api/v1/ops/task_create", {
             "requirement": "build tetris", "title": "Tetris", "project": "Tetris", "work_dir": "/srv/tetris"},
             principal=client, session="s1", ops=ops)
-        assert status == 202 and asked["status"] == "needs_confirmation"
+        assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+        assert "confirmation_id" not in answer and "confirmation_id" not in answer["error"]
         assert await projects.find_project_by_name("Tetris", pool=pool) is None
 
-        status, answer = await _v1("POST", "/api/v1/confirm", {"confirmation_id": asked["confirmation_id"]},
-                                   principal=client, session="s2", ops=ops)
-        assert status == 404 and answer["error"]["code"] == "not_found"
         status, answer = await _v1("POST", "/api/v1/confirm", {}, principal=client, session="s1", ops=ops)
         assert status == 400 and answer["error"]["code"] == "invalid"
         status, answer = await _v1("POST", "/api/v1/confirm", {"confirmation_id": 7}, principal=client,
                                    session="s1", ops=ops)
         assert status == 400
-        status, done = await _v1("POST", "/api/v1/confirm", {"confirmation_id": asked["confirmation_id"]},
-                                 principal=client, session="s1", ops=ops)
-        assert status == 200 and done["result"]["project_created"] is True
-        row = await tasks.get_task(done["result"]["task_id"], pool=pool)
-        assert row["client_id"] == client.client_id
+        assert await projects.find_project_by_name("Tetris", pool=pool) is None
 
     run_db(test, monkeypatch)
 

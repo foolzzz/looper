@@ -140,7 +140,7 @@ def test_models_have_natural_keys_and_preserve_price_metadata():
         provider = data["providers"][0]
         assert provider == {
             "name": "Account", "vendor_type": "custom", "auth": "api_key", "oauth_runtime_type": None,
-            "env": [{"key": "REGION", "value": "test"}], "max_concurrency": 3,
+            "env": [{"key": "REGION", "value": transfer.PLACEHOLDER}], "max_concurrency": 3,
             "api_key": transfer.PLACEHOLDER,
             "endpoints": {"anthropic-messages": {"base_url": "", "use_runtime_default": True},
                           "openai-chat": {"base_url": "https://chat.example.invalid/v1"}},
@@ -168,7 +168,7 @@ def test_models_have_natural_keys_and_preserve_price_metadata():
              "effort": None, "agent_teams": False, "web_search": True, "custom_prompt": "", "fallback": None},
         ]
         assert summary.counts["models"] == 3 and summary.counts["providers"] == 2
-        assert summary.secrets == 1
+        assert summary.secrets == 2  # the API key and the provider's one environment value
         _no_local_references(data)
     _run(test)
 
@@ -206,7 +206,7 @@ def test_export_drops_only_retired_layer_agent_teams_environment():
               (scope, role, profile_id, harness_prompt, env, run_budget_usd, max_concurrency)
             VALUES ('role', 'worker', 'agent-export-chat', 'Portable harness', $1::jsonb, 12.5, 3)
         """, json.dumps(env))
-        data, _ = await _export(pool)
+        data, _ = await _export(pool, secrets=True)  # without secrets the value is the placeholder
         assert data["settings"]["layers"] == [{
             "scope": "role", "role": "worker", "profile": "Chat profile",
             "harness_prompt": "Portable harness", "env": env[:1], "run_budget_usd": 12.5,
@@ -298,7 +298,7 @@ def test_file_export_keeps_sections_secrets_repoint_and_read_only_snapshot(tmp_p
         assert data["channels"][0]["config"]["webhook_secret"] == secret
         servers = {item["server"]["transport"]: item["server"] for item in data["catalog"] if item["kind"] == "mcp"}
         assert servers["stdio"]["env"]["TOKEN"] == servers["http"]["headers"]["Authorization"] == secret
-        assert summary.secrets == 4 and summary.bytes == path.stat().st_size
+        assert summary.secrets == 5 and summary.bytes == path.stat().st_size
         assert (SECRET in path.read_text()) is include_secrets
         assert data["secrets"] == ("included" if include_secrets else "omitted")
         if include_secrets:

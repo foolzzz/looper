@@ -682,10 +682,13 @@ def test_a_run_whose_kind_is_turned_off_is_skipped_without_a_processor_and_keeps
         run = await fire(env, sid)
         assert (run["status"], run["error"]) == ("skipped_gate", extraction.TURNED_OFF[kind])
         assert fake.calls == [] and await cursor(env, sid) == before
-        await env.pool.execute("DELETE FROM system_settings WHERE key = $1", f"{kind}.enabled")  # absent is off too
-        assert (await fire(env, sid))["status"] == "skipped_gate" and fake.calls == []
-        await switch(env, kind, True)
+        await env.pool.execute("DELETE FROM system_settings WHERE key = $1", f"{kind}.enabled")  # absent is on
         assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 1
+        await add(env.pool, "and this too", chat_id="oc_dm", kind="p2p", sent_at=minutes_ago(env, 3))
+        await switch(env, kind, False)  # an explicit off still skips, with the same reason
+        assert (await fire(env, sid))["status"] == "skipped_gate" and len(fake.calls) == 1
+        await switch(env, kind, True)
+        assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 2
         assert await cursor(env, sid) == await committed(env.pool)
 
     scenario(check, monkeypatch, tmp_path, reply="NONE")

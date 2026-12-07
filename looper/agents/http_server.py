@@ -27,13 +27,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .drain import DrainState
+from .degraded import HEALTH_PATH as DEGRADED_HEALTH_PATH
+from .degraded import HINT as DEGRADED_HINT
+from .degraded import REASON as DEGRADED_REASON
+from .degraded import DatabaseDegraded
 from ..db import api_clients as db_api_clients
 from ..db.timing import ApiTiming, current_api_timing
 from .loop_watch import LoopWatch
 from ..ops_config import OpsConfig
 from . import (
     api_v1, attention, config_imports, config_transfer, keeper, kept_dirs, knowledge,
-    operator_auth, overview, projects, request_guard,
+    links, operator_auth, overview, projects, request_guard,
     self_check,
 )
 from .broadcast import Broadcaster
@@ -42,10 +46,11 @@ from .message import AgentAddress
 from .channels.web import WebChannelAdapter
 from .channels.chat_routing import log_refusal
 from .channels.registry import ChannelRegistry
+from .channels.startup_gate import outbound_startup_status
 from .scheduler import Scheduler
 from .supervisor import AgentSupervisor, cancel_tasks
 from .task_roles import record_role
-from .ops import Call, ErrorCode, OpError, PublicOpError, Risk, Tool, check_arguments
+from .ops import Call, ErrorCode, OpError, PublicOpError, Risk, Tool, check_arguments, client_policy
 from .ops.clients import DEFAULT_SESSION, ClientOps
 from .ops.planner import PlannerOps
 from .ops.room import GrantState, RoomOps
@@ -92,6 +97,11 @@ def _snapshot_awaiting(task: asyncio.Task, timing: ApiTiming) -> None:
     timing.awaiting = " -> ".join([*locations[-6:], type(awaiting).__name__])
 
 
+# The operations that change the password or end sessions; any other name (an ``auth.`` read added later too) is
+# not one of them and must never sign anyone out.
+CREDENTIAL_OPERATIONS = frozenset({"auth.set_password", "auth.clear_password", "auth.sign_out_everywhere"})
+
+
 class _FirstByteWriter:
     """Observe the first write without buffering or changing stream backpressure."""
 
@@ -113,6 +123,7 @@ class _FirstByteWriter:
 # wheel serves the copy staged into the package (looper/web/dashboard).
 _CHECKOUT_DASHBOARD = Path(__file__).resolve().parents[2] / "web" / "dist"
 _PACKAGED_DASHBOARD = Path(__file__).resolve().parents[1] / "web" / "dashboard"
+_DASHBOARD_BUILD_FIX = "Run `npm run build --prefix web` from the source checkout, then restart Looper"
 
 
 def default_static_dir() -> Path:
@@ -165,6 +176,29 @@ DASHBOARD_HEADERS = {
 }
 
 V1_HEADERS = {"Cache-Control": "no-store"}
+
+# The dashboard build ships a small, fixed set of files; cap their cached bytes so a rebuilt
+# static directory cannot grow the cache without bound. LRU order is the dict's insertion order.
+# The per-file cap bounds the worst case at _STATIC_CACHE_MAX_ENTRIES * _STATIC_CACHE_MAX_FILE_BYTES;
+# a larger asset is still served, just read from disk on every request.
+_STATIC_CACHE_MAX_ENTRIES = 128
+_STATIC_CACHE_MAX_FILE_BYTES = 512 * 1024
+
+
+def _stat_or_read_static(
+        file_path: Path, resolved: Path,
+        cached_keys: frozenset[tuple[Path, int, int]]) -> tuple[tuple[Path, int, int], bytes | None]:
+    """Worker-thread job for a dashboard request: stat the resolved file, read it only on a miss.
+
+    Both the stat and the blocking open() stay off the event loop. The key snapshot is taken on
+    the loop thread, so the worker never touches the cache itself; ``None`` bytes mark a hit.
+    """
+    stat = os.stat(resolved)
+    key = (resolved, stat.st_mtime_ns, stat.st_size)
+    if key in cached_keys:
+        return key, None
+    return key, file_path.read_bytes()
+
 
 # The Manager's tools (``ops.service``).
 AGENT_API = "/api/agent/v1/"
@@ -263,6 +297,7 @@ class AgentHTTPServer:
         drain: DrainState | None = None,
         startup_steps: dict[str, float] | None = None,
         loop_watch: LoopWatch | None = None,
+        degraded: DatabaseDegraded | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clock = clock
@@ -286,6 +321,17 @@ class AgentHTTPServer:
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
         self._static_dir = static_dir or default_static_dir()
+        self._dashboard_assets_check: self_check.Check | None = None
+        if (static_dir is None and self._static_dir == _PACKAGED_DASHBOARD
+                and not (self._static_dir / "index.html").is_file()):
+            self._dashboard_assets_check = self_check.Check(
+                "dashboard_assets", "Dashboard assets", self_check.WARN,
+                "No dashboard index.html found in web/dist or looper/web/dashboard",
+                _DASHBOARD_BUILD_FIX,
+            )
+        # Dashboard file bytes keyed by the resolved (path, st_mtime_ns, st_size). The stat and any
+        # blocking open() run in a worker thread; only files at or below the per-file cap are stored.
+        self._static_cache: dict[tuple[Path, int, int], bytes] = {}
         # Where the agents' files live: project knowledge is materialized under it.
         self._runtime_root = runtime_root
         # The CLI's credential. Browsers use sessions, from a password or a one-time sign-in link.
@@ -293,12 +339,15 @@ class AgentHTTPServer:
         self._dashboard_url = dashboard_url
         self._sessions = operator_auth.Sessions(runtime_root, token=operator_token)
         self._sign_in_codes = operator_auth.SignInCodes()
-        self._login_limiter = operator_auth.LoginLimiter()
+        self._login_limiter = operator_auth.LoginLimiter(runtime_root)
+        # Only the ops file's public_url names a host of the server; the address it listens on is not "public".
+        self._public_host = (urllib.parse.urlsplit(dashboard_url).hostname
+                             if dashboard_url and links.is_public(dashboard_url) else None)
+        self._allowed_hosts = ops_config.allowed_hosts if ops_config is not None else ()
+        self._trusted_proxy = ops_config.trusted_proxy if ops_config is not None else False
         self._sign_in_lock = asyncio.Lock()
-        self._password_lock = threading.Lock()
-        self._password_key: tuple[int, ...] | None = None
-        self._password: operator_auth.PasswordRecord | None = None
-        self._password_error: operator_auth.OperatorTokenError | None = None
+        self._password_cache = None if runtime_root is None else operator_auth.PasswordCache(runtime_root)
+        self._password_reported: str | None = None
         # The startup self-check (self_check.Check.to_dict), reported on /api/v1/system/status.
         self._self_checks = self_checks or []
         self._check_tasks: dict[str, asyncio.Task] = {}
@@ -329,8 +378,61 @@ class AgentHTTPServer:
         # One accepted task message per (task_id, message_id). A retry waits for that turn instead of starting another.
         self._task_message_claims: dict[tuple[str, str], _TaskMessageClaim] = {}
         self._task_message_claim_lock = asyncio.Lock()
+        # Set only while serve waits for an unreachable database; None on a normally started server.
+        self._degraded = degraded
+
+    @property
+    def listening(self) -> bool:
+        """Whether ``start`` opened a listener that still accepts connections (the degraded start does, before the
+        database answers). A listener closed by ``close_listener`` does not count: ``start`` opens a new one."""
+        return self._server is not None and self._server.is_serving()
+
+    def attach_services(self, *, drain: DrainState, web_adapter: WebChannelAdapter, task_router: TaskRouter,
+                        supervisor: AgentSupervisor, worker_pool: WorkerPool | None = None,
+                        manager: ManagerAgent | None = None, broadcaster: Broadcaster | None = None,
+                        self_checks: list[dict[str, str]] | None = None, claude_bin: str = "claude",
+                        scheduler: Scheduler | None = None, manager_ops: ManagerOps | None = None,
+                        managers: ManagerFleet | None = None, planner_ops: PlannerOps | None = None,
+                        task_manager_ops: TaskManagerOps | None = None, room_ops: RoomOps | None = None,
+                        client_ops: ClientOps | None = None, ops_config: OpsConfig | None = None,
+                        channels: ChannelRegistry | None = None,
+                        startup_steps: dict[str, float] | None = None) -> None:
+        """Replace the degraded-mode stubs with the fully started services on the already-listening server.
+
+        The listener, sessions and static cache stay untouched, so recovery needs no port rebind or restart;
+        clearing the degraded provider last restores normal routing atomically with the new dependencies.
+        """
+        self._drain = drain
+        self._web_adapter = web_adapter
+        self._task_router = task_router
+        self._worker_pool = worker_pool
+        self._manager = manager
+        self._supervisor = supervisor
+        self._broadcaster = broadcaster or Broadcaster()
+        self._self_checks = self_checks or []
+        self._claude_bin = claude_bin
+        self._scheduler = scheduler
+        self._manager_ops = manager_ops
+        self._client_ops = client_ops
+        self._managers = managers
+        self._planner_ops = planner_ops
+        self._task_manager_ops = task_manager_ops
+        self._room_ops = room_ops
+        self._ops_config = ops_config
+        self._channels = channels
+        self._startup_steps = startup_steps
+        if self.listening:
+            # The degraded start registered the status checks before any channel existed, so the Lark catch-up
+            # windows a recovery's channels report (dropped ones are a Needs-you item) are registered here.
+            attention.use_status_checks(self._checks_now, owner=self._checks_now,
+                                        catchup=getattr(channels, "catchup_checks", None))
+        self._degraded = None
 
     async def start(self) -> None:
+        # A degraded start already opened this listener and ran the preparation below; recovery reuses the same
+        # server, so a second start is a no-op rather than binding the port twice.
+        if self.listening:
+            return
         from .. import components
 
         # Snapshot the loaded installation once, before accepting requests.
@@ -343,6 +445,8 @@ class AgentHTTPServer:
         self._server = await asyncio.start_server(
             self._handle_connection, self._host, self._port
         )
+        if self._dashboard_assets_check is not None:
+            self_check.log_problems([self._dashboard_assets_check])
         catchup: attention.CatchupChecks | None = getattr(self._channels, "catchup_checks", None)
         attention.use_status_checks(self._checks_now, catchup=catchup)
         if self._port == 0:
@@ -537,6 +641,8 @@ class AgentHTTPServer:
         self._handlers[connection_task] = writer
         peer = writer.get_extra_info("peername")
         peer_host = peer[0] if peer else None
+        own = writer.get_extra_info("sockname")
+        listen_host = own[0] if own else None
         sign_in_headers = None
         try:
             request_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
@@ -560,11 +666,15 @@ class AgentHTTPServer:
             path = parsed.path
             streamed = method == "POST" and path == "/api/v1/config/import_upload"
 
+            # From this machine itself, no proxy in between: the only place an operator or agent token is taken from.
+            local = operator_auth.direct_local(headers, peer_host=peer_host, listen_host=listen_host,
+                                               bind_host=self._host)
             area = operator_auth.access(path)
             sign_in_headers = SIGN_IN_HEADERS if area is operator_auth.Access.SIGN_IN else None
 
             # Refused before its body is read: another site's page cannot even upload.
-            refused = request_guard.refusal(headers, bind_host=self._host)
+            refused = request_guard.refusal(headers, bind_host=self._host, public_host=self._public_host,
+                                            allowed_hosts=self._allowed_hosts)
             if refused:
                 logger.warning("refused %s %s: %s", method, path, refused)
                 status, answer = (api_v1.error(ErrorCode.FORBIDDEN, refused) if streamed
@@ -574,13 +684,29 @@ class AgentHTTPServer:
                 writer.close()
                 return
 
-            if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers):
+            # While the database is unreachable only liveness and the file-based dashboard paths work;
+            # every database-backed API is refused with one typed 503 before token validation (which needs the database).
+            if await self._handle_degraded(method, path, writer):
+                return
+
+            if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers, local=local):
                 credential = operator_auth.presented(headers, port=self._port)
                 reason = operator_auth.WRONG if credential else operator_auth.REFUSAL
+                if (credential is not None and not local
+                        and operator_auth.is_operator(headers, token=self._operator_token)):
+                    reason = operator_auth.NOT_LOCAL
                 logger.warning("refused %s %s from %s: no operator credential%s", method, path, peer_host,
                                " matched (one was presented)" if credential is not None else " was presented")
                 writer.write(_json_response(HTTP_401, {"error": reason},
                                             headers={"WWW-Authenticate": 'Bearer realm="looper"'}))
+                await writer.drain()
+                writer.close()
+                return
+
+            if area is operator_auth.Access.AGENT and not local:
+                logger.warning("refused %s %s from %s: agent tokens are taken from this machine only", method, path,
+                               peer_host)
+                writer.write(_json_response(HTTP_401, {"error": operator_auth.NOT_LOCAL}))
                 await writer.drain()
                 writer.close()
                 return
@@ -591,7 +717,8 @@ class AgentHTTPServer:
                     credential = operator_auth.bearer(headers)
                     token = (await asyncio.to_thread(operator_auth.read_token, self._runtime_root)
                              if self._runtime_root and credential and credential.startswith("lmr_") else None)
-                    if operator_auth.is_retrieval(headers, token=token, peer_host=peer_host):
+                    if operator_auth.is_retrieval(headers, token=token, peer_host=peer_host,
+                                                  listen_host=listen_host, bind_host=self._host):
                         # Scope is checked before body reads, uploads, streams or v1 dispatch. Never trust a
                         # caller-supplied client label to restrict an unrestricted operator credential.
                         if (method, path) not in operator_auth.RETRIEVAL_READS:
@@ -602,7 +729,7 @@ class AgentHTTPServer:
                             return
                         principal = api_v1.OPERATOR
                     else:
-                        principal = await self._client_principal(headers, peer_host)
+                        principal = await self._client_principal(headers, local=local)
                 except Exception:
                     logger.warning("could not check an API client token for %s %s from %s", method, path, peer_host,
                                    exc_info=True)
@@ -693,7 +820,7 @@ class AgentHTTPServer:
             elif area is operator_auth.Access.OPERATOR:
                 await self._route_api(method, path, query, body, writer, headers)
             else:
-                await self._serve_static(path, writer, headers=headers, query=query)
+                await self._serve_static(path, writer, headers=headers, query=query, local=local)
 
         except (asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError):
             pass
@@ -713,16 +840,35 @@ class AgentHTTPServer:
             finally:
                 self._handlers.pop(connection_task, None)
 
-    async def _client_principal(self, headers: Mapping[str, str], peer_host: str | None) -> api_v1.Principal | None:
+    async def _handle_degraded(self, method: str, path: str, writer: asyncio.StreamWriter) -> bool:
+        """Answer what still works without the database. True when this connection has its response already.
+
+        The liveness route stays open without a credential (nothing it returns is private, and probes carry no
+        database-backed session); sign-in and the dashboard pages are file-based and keep flowing through the
+        normal path; every other API gets the same typed 503 instead of reaching a database-backed operation.
+        """
+        if self._degraded is None:
+            return False
+        if method == "POST" and path == DEGRADED_HEALTH_PATH:
+            writer.write(_json_response(HTTP_200, self._degraded.health_body(), headers=V1_HEADERS))
+            await writer.drain()
+            return True
+        if path.startswith("/api/") and path != operator_auth.SIGN_IN_LINK_PATH:
+            status, answer = api_v1.error(
+                ErrorCode.UNAVAILABLE, f"Looper is degraded: {DEGRADED_HINT}",
+                details={"reason": DEGRADED_REASON})
+            writer.write(_json_response(status, answer, headers=V1_HEADERS))
+            await writer.drain()
+            return True
+        return False
+
+    async def _client_principal(self, headers: Mapping[str, str], *, local: bool = False) -> api_v1.Principal | None:
         """Who calls ``/api/v1``: the operator, an API client (a local, direct caller with an ``lpc_`` bearer token),
         or nobody. ``find`` raises when the database is down."""
-        if await self._is_operator(headers):
+        if await self._is_operator(headers, local=local):
             return api_v1.OPERATOR
         token = operator_auth.bearer(headers)
-        if (token is None or not token.startswith(db_api_clients.TOKEN_PREFIX)
-                or peer_host is None or not operator_auth.is_loopback(peer_host)
-                or not operator_auth.is_loopback(operator_auth.hostname(headers.get("host", "")))
-                or "forwarded" in headers or "x-forwarded-for" in headers):
+        if token is None or not token.startswith(db_api_clients.TOKEN_PREFIX) or not local:
             return None
         client = await db_api_clients.find(token)
         if client is None:
@@ -809,12 +955,26 @@ class AgentHTTPServer:
             await writer.drain()
             return {}
 
-        if upload is not None:
-            domain = api_v1.domain_for(operation)
-            status, answer = await domain.receive(self, *upload, principal, headers)
+        # An API client's write is refused here unless ``client_policy`` allows it: before an upload's body is read,
+        # and before any operation (domain, tool, online or hand) validates, asks or runs.
+        policy = (await client_policy.refusal(
+            operation.operation_id, {} if upload is not None else self._v1_body(body),
+            client_id=principal.client_id, write=client_policy.writes(operation))
+            if principal.kind != "operator" and operation is not None and not operation.operator_only else None)
+        if policy is not None:
+            log_refusal(logger, operation, principal, "forbidden")
+            if self._client_ops is not None:  # the action trail keeps the refused call, by name only
+                await self._client_ops.refused(principal, headers.get("x-looper-session") or DEFAULT_SESSION,
+                                               operation.operation_id, self._v1_body(body) if upload is None else {},
+                                               operation.risk)
+            status, answer = api_v1.error(ErrorCode.FORBIDDEN, policy)
         elif operation is not None and operation.operator_only and principal.kind != "operator":
+            # Before any upload byte is read or staged, as for every operator-only operation.
             log_refusal(logger, operation, principal, "forbidden")
             status, answer = api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+        elif upload is not None:
+            domain = api_v1.domain_for(operation)
+            status, answer = await domain.receive(self, *upload, principal, headers)
         elif operation is not None and operation.stream and api_v1.domain_for(operation) is not None:
             refused = await self._v1_domain(operation, headers, body, principal, writer=writer)
             status, answer = refused or (api_v1.OK, {"status": "ok"})
@@ -985,6 +1145,8 @@ class AgentHTTPServer:
                          principal: api_v1.Principal, *, json_export: Callable[..., Awaitable[Any]] | None = None
                          ) -> tuple[str, dict[str, Any]]:
         name = operation.operation_id
+        # The password and session operations; other operator-only ones (configuration, system check) are not them.
+        credential = name in CREDENTIAL_OPERATIONS
         # Refuse before validating arguments: credential requests never enter the ops argument audit trail.
         if operation.operator_only and principal.kind != "operator":
             return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
@@ -1000,10 +1162,10 @@ class AgentHTTPServer:
                     schema = {**schema, "properties": {**schema["properties"], "password": {"type": "string"}}}
                 data = check_arguments(schema, data)
             except OpError:
-                if operation.operator_only:
+                if credential:
                     raise OpError(ErrorCode.INVALID, "invalid credential request") from None
                 raise
-            if operation.operator_only:
+            if credential:
                 if self._runtime_root is None:
                     raise OpError(ErrorCode.UNAVAILABLE, "the server has no runtime root")
                 async with self._sign_in_lock:
@@ -1020,8 +1182,8 @@ class AgentHTTPServer:
                         result = {"signed_out": True}
                     # The password functions end the stored sessions; unused sign-in links end here.
                     self._sign_in_codes = operator_auth.SignInCodes()
-                    with self._password_lock:
-                        self._password_key = None
+                    if self._password_cache is not None:
+                        self._password_cache.drop()
                 return api_v1.OK, {"status": "ok", "result": result}
             if name == "system.check":
                 if self._ops_config is None:
@@ -1077,7 +1239,7 @@ class AgentHTTPServer:
         except OpError as exc:
             return api_v1.error(exc.code, str(exc))
         except ValueError:
-            return api_v1.error(ErrorCode.INVALID, "invalid credential request" if operation.operator_only
+            return api_v1.error(ErrorCode.INVALID, "invalid credential request" if credential
                                 else "invalid request")
         except Exception:
             # No exception text or traceback: credential failures must not expose request values.
@@ -1319,6 +1481,15 @@ class AgentHTTPServer:
         JSON body as its arguments and answers the protocol's object, 200 also for a refused call. Only the
         token of this server's Manager gets in, or a Planner's token, for that Planner's own tools
         (``ops.planner``)."""
+        from .runtimes.dsh_sdk import steer as sdk_steer
+
+        if (steering := sdk_steer.current()) is not None and steering.claims(headers.get("authorization")):
+            # A DSH sdk session's steer token: pull this session's messages, nothing else (no route takes text).
+            status, answer = steering.handle(method, path, headers.get("authorization"), body)
+            writer.write(_json_response(
+                {200: HTTP_200, 400: HTTP_400, 401: HTTP_401, 413: HTTP_413}.get(status, HTTP_404), answer))
+            await writer.drain()
+            return
         if self._planner_ops is not None and self._planner_ops.claims(headers.get("authorization")):
             await self._handle_planner_api(method, path, headers, body, writer)
             return
@@ -1429,7 +1600,7 @@ class AgentHTTPServer:
         still works (its Planner runs), for that task."""
         ops, header = self._planner_ops, headers.get("authorization")
         assert ops is not None
-        if not ops.authorized(header):
+        if not await ops.works(header):
             writer.write(_json_response(HTTP_401, {"error": "this Planner's token no longer works: its task ended or "
                                                             "a new Planner took over"}))
         elif path == f"{AGENT_API}tools" and method == "GET":
@@ -1557,8 +1728,18 @@ class AgentHTTPServer:
         checks = [now.get(check.get("id"), check) if check.get("id") in now else
                   self._check_results.get(check.get("id"), check) if check.get("id") in self_check.CLAUDE_CHECK_IDS
                   else check for check in self._self_checks]
+        dashboard_assets_check: self_check.Check | None = getattr(self, "_dashboard_assets_check", None)
+        if dashboard_assets_check is not None:
+            checks.append(dashboard_assets_check.to_dict())
         if (registry := getattr(self, "_channels", None)) is not None:
-            checks.extend(registry.start_checks())
+            checks.extend(await attention.settle_catchup_checks(registry.start_checks()))
+        if (failed_sign_ins := self._login_limiter.recent_failures()) > operator_auth.ATTEMPT_ALERT_FAILURES:
+            checks.append({"id": "sign_in_attempts", "status": "warn", "label": "P2: sign-in attempts",
+                           "detail": f"{failed_sign_ins} failed sign-ins in the last "
+                                     f"{operator_auth.ATTEMPT_ALERT_WINDOW_SECONDS // 60} minutes, from all sources "
+                                     "together; each source is limited by itself and nobody is locked for the total",
+                           "fix": "look for the sources in the server log; a password that was guessed is changed "
+                                  "with looper auth set-password"})
         pool = self._worker_pool
         if pool is None or not (status := pool.keeper_status()):
             return checks
@@ -1622,6 +1803,7 @@ class AgentHTTPServer:
             "channels": {"web": web_health},
             "checks": await self._checks_now(),
             "can_sign_out": await self._has_session(headers),
+            **outbound_startup_status(getattr(self, "_channels", None)),
         }
         channels: Callable[[], list[dict[str, Any]]] = getattr(getattr(self, "_channels", None), "list_channels", list)
         status["channels"].update({channel["channel_id"]: channel for channel in channels() if "catchup" in channel})
@@ -1969,38 +2151,25 @@ class AgentHTTPServer:
         await recheck_limits(self._worker_pool)
 
     def _password_record(self) -> operator_auth.PasswordRecord | None:
-        """Reads files: call it off the loop (``asyncio.to_thread``). The lock keeps the cache pair consistent."""
-        with self._password_lock:
-            return self._password_record_locked()
-
-    def _password_record_locked(self) -> operator_auth.PasswordRecord | None:
-        if self._runtime_root is None:
+        """Reads files: call it off the loop (``asyncio.to_thread``)."""
+        if self._password_cache is None:
             return None
         try:
-            info = os.stat(self._runtime_root / operator_auth.PASSWORD_FILE, follow_symlinks=False)
-            key = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid)
-        except FileNotFoundError:
-            self._password_key, self._password, self._password_error = None, None, None
-            return None
-        except OSError as exc:
-            raise operator_auth.OperatorTokenError(f"cannot stat password file: {exc}") from None
-        if key != self._password_key:
-            self._password, self._password_error = None, None
-            try:
-                self._password = operator_auth.load_password(self._runtime_root)
-            except operator_auth.OperatorTokenError as exc:
-                self._password_error = exc
+            record = self._password_cache.get()
+            self._password_reported = None
+            return record
+        except operator_auth.OperatorTokenError as exc:
+            if str(exc) != self._password_reported:
                 logger.error("%s", exc)
-            self._password_key = key
-        if self._password_error:
-            raise self._password_error
-        return self._password
+                self._password_reported = str(exc)
+            raise
 
     def _session_cookie_name(self) -> str:
         return operator_auth.session_cookie_name(self._port)
 
-    async def _is_operator(self, headers: Mapping[str, str]) -> bool:
-        return (operator_auth.is_operator(headers, token=self._operator_token)
+    async def _is_operator(self, headers: Mapping[str, str], *, local: bool = False) -> bool:
+        """The operator token as a Bearer only from this machine itself (``local``); a browser's session from anywhere."""
+        return ((local and operator_auth.is_operator(headers, token=self._operator_token))
                 or await self._has_session(headers))
 
     async def _has_session(self, headers: Mapping[str, str]) -> bool:
@@ -2062,7 +2231,7 @@ class AgentHTTPServer:
             unusable = True
             status, error = HTTP_503, "the server's password file is unusable; see the server log"
         form = ("<form method=\"post\" action=\"/login\"><label>User name"
-                "<input name=\"username\" value=\"admin\" autocomplete=\"username\" required></label>"
+                "<input name=\"username\" autocomplete=\"username\" required></label>"
                 "<label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required>"
                 "</label><button type=\"submit\">Sign in</button></form>") if record else (
                 "<p>No password is set. To sign in from another machine, run <code>looper auth set-password</code> "
@@ -2147,8 +2316,9 @@ class AgentHTTPServer:
             await self._sign_in_response(writer, HTTP_303, headers={"Location": "/login"}, cookies=cookies)
             return
         # One attempt at a time, so parallel guesses can't all pass the limiter before a failure counts.
+        source = operator_auth.source_key(peer_host, headers, trusted_proxy=self._trusted_proxy)
         async with self._sign_in_lock:
-            retry_after = self._login_limiter.retry_after(peer_host)
+            retry_after = await asyncio.to_thread(self._login_limiter.retry_after, source)
             if retry_after:
                 logger.warning("sign-in from %s locked", peer_host)
                 await self._login_page(writer, HTTP_429, "Please wait before signing in again.",
@@ -2175,11 +2345,11 @@ class AgentHTTPServer:
                                        "the server's password file is unusable; see the server log")
                 return
             if not matched:
-                self._login_limiter.failure(peer_host)
+                await asyncio.to_thread(self._login_limiter.failure, source)
                 logger.warning("sign-in from %s failed", peer_host)
                 await self._login_page(writer, HTTP_401, "wrong user name or password")
                 return
-            self._login_limiter.success(peer_host)
+            await asyncio.to_thread(self._login_limiter.success, source)
             try:
                 session_id = await asyncio.to_thread(self._sessions.create, record.hash)
             except operator_auth.OperatorTokenError as exc:
@@ -2196,7 +2366,7 @@ class AgentHTTPServer:
 
     async def _serve_static(
         self, path: str, writer: asyncio.StreamWriter, *, headers: Mapping[str, str] | None = None,
-        query: Mapping[str, str] | None = None,
+        query: Mapping[str, str] | None = None, local: bool = False,
     ) -> None:
         page = path in ("/", "/index.html")
         file_path = self._static_dir / ("index.html" if path == "/" else path.lstrip("/"))
@@ -2212,6 +2382,16 @@ class AgentHTTPServer:
                     file_path = index_path
                     resolved = index_path.resolve()
                     page = True
+                elif (check := self._dashboard_assets_check) is not None:
+                    await self._sign_in_response(
+                        writer, HTTP_503,
+                        '<!doctype html><html lang="en"><meta charset="utf-8">'
+                        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                        "<title>Looper dashboard unavailable</title>"
+                        "<h1>Looper dashboard unavailable</h1>"
+                        f"<p>{html.escape(check.detail)}.</p><p>{html.escape(check.fix)}.</p></html>",
+                    )
+                    return
                 else:
                     writer.write(_json_response(HTTP_404, {"error": "not found"}))
                     await writer.drain()
@@ -2225,7 +2405,7 @@ class AgentHTTPServer:
             await writer.drain()
             return
 
-        if page and not await self._is_operator(headers or {}):
+        if page and not await self._is_operator(headers or {}, local=local):
             await self._login_page(writer, cookies=self._expired_token_cookie(headers or {}))
             return
 
@@ -2235,7 +2415,7 @@ class AgentHTTPServer:
         if content_type is None:
             content_type = "application/octet-stream"
 
-        data = file_path.read_bytes()
+        data = await self._read_static_bytes(file_path, resolved)
         policy = "".join(f"{key}: {value}\r\n" for key, value in DASHBOARD_HEADERS.items())
         response_headers = (
             f"HTTP/1.1 {HTTP_200}\r\n"
@@ -2248,3 +2428,29 @@ class AgentHTTPServer:
         )
         writer.write(response_headers.encode("utf-8") + data)
         await writer.drain()
+
+    async def _read_static_bytes(self, file_path: Path, resolved: Path) -> bytes:
+        """Return dashboard bytes from the stat-keyed cache.
+
+        One worker-thread hop per request runs the ``os.stat`` (a cold filesystem call can stall
+        for hundreds of milliseconds on this host) and, only on a miss, the blocking open(). The
+        key uses the resolved path from the traversal/symlink checks, so equivalent request
+        spellings of one file share an entry. A changed mtime or size invalidates the entry, so a
+        rebuilt dashboard is picked up without a restart. Files larger than
+        ``_STATIC_CACHE_MAX_FILE_BYTES`` are served but never cached.
+        """
+        key, data = await asyncio.to_thread(
+            _stat_or_read_static, file_path, resolved, frozenset(self._static_cache))
+        if data is None:
+            cached = self._static_cache.pop(key, None)
+            if cached is not None:
+                self._static_cache[key] = cached  # refresh LRU position
+                return cached
+            # The entry was evicted between the key snapshot and this hop; re-read off the loop.
+            data = await asyncio.to_thread(file_path.read_bytes)
+        if len(data) <= _STATIC_CACHE_MAX_FILE_BYTES:
+            self._static_cache[key] = data
+            if len(self._static_cache) > _STATIC_CACHE_MAX_ENTRIES:
+                for stale_key in list(self._static_cache)[:-_STATIC_CACHE_MAX_ENTRIES]:
+                    del self._static_cache[stale_key]
+        return data

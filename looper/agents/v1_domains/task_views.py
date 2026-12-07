@@ -130,6 +130,10 @@ TASK_DETAIL["properties"]["holds"] = _array(HOLD)
 TASK_DETAIL["properties"]["network_pause"] = _object({
     "id": _INT, "state": {"type": "string", "enum": ["paused", "waiting_user"]},
     "reason": _STR, "started_at": _STR, "deadline": _STR}, closed=True)
+# A turn of the task held by account admission for usage now (admission.WaitHold.view()); absent otherwise.
+TASK_DETAIL["properties"]["usage_hold"] = _object({
+    "reason": {"type": "string", "enum": ["high_utilization", "quota_failure", "quota_cooldown"]},
+    "until": _NULL_STR, "reset_known": _BOOL, "window": _NULL_STR, "utilization": _NULL_NUMBER}, closed=True)
 TASK_DETAIL["properties"]["run_roles"] = {"type": "object", "additionalProperties": _object({
     "id": _STR, "kind": _STR, "version": _INT})}
 # Its Planner's consults of the advisor, in a task with some.

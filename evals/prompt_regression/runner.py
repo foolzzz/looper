@@ -460,7 +460,7 @@ def _set_json(database_url: str, key: str, value: str) -> None:
 @contextmanager
 def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_path: Path,
                    home: Path | None = None, notes_root: Path | None = None,
-                   projects_root: Path | None = None,
+                   projects_root: Path | None = None, manager_work_dir: Path | None = None,
                    gh_diffs: dict[str, str] | None = None, gh_views: dict[str, dict[str, Any]] | None = None,
                    startup_timeout: float = 90.0, env: dict[str, str] | None = None,
                    pi_runtime: str = "cli", dsh_runtime: str = "cli",
@@ -482,6 +482,7 @@ def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_
                                database_url=database_url, host="127.0.0.1", port=port,
                                operator_notes_root=str(notes_root) if notes_root else "",
                                projects_root=str(projects_root) if projects_root is not None else "",
+                               manager_work_dir=str(manager_work_dir) if manager_work_dir is not None else "",
                                pi_runtime=pi_runtime, dsh_runtime=dsh_runtime,
                                keeper_mode=ops_config.KeeperMode(keeper_mode))
     ops_config.write_private(ops.path, ops_config.render(ops))
@@ -550,6 +551,21 @@ def _query_value(database_url: str, sql: str) -> Any:
             await conn.close()
 
     return asyncio.run(read())
+
+
+def _own_task(database_url: str, task_id: str, client_id: str) -> None:
+    """Record ``client_id`` as the creator of ``task_id``, as if that client had created it: a client acts only on the
+    tasks it created."""
+    import asyncpg
+
+    async def write() -> None:
+        conn = await asyncpg.connect(database_url, timeout=10, command_timeout=30)
+        try:
+            await conn.execute("UPDATE tasks SET client_id = $1 WHERE id = $2", client_id, task_id)
+        finally:
+            await conn.close()
+
+    asyncio.run(write())
 
 
 def _running_turns(database_url: str) -> int:
@@ -860,6 +876,7 @@ def run_task(
             raise EvalError(f"{task.id} needs the operator's notes, and the server has no notes root")
         write_notes(notes_root, work_dir, task.operator_notes)
         project["operator_notes"] = "on"
+    project.update(task.project_fields)
     if task.vault:
         if vault_dir is None:
             raise EvalError(f"{task.id} needs the knowledge vault, and the server has no eval vault")
@@ -944,6 +961,9 @@ def run_task(
         if task.gate_answers_from_client:
             created = api.post("/api/v1/clients/create", {"name": f"eval-{uuid.uuid4().hex[:8]}"})["result"]
             replier = Api(api.base_url, token=created["token"], timeout=api.timeout)
+            if lesson_database_url is None:
+                raise EvalError("a client's gate answer needs the run's disposable database URL")
+            _own_task(lesson_database_url, task_id, created["client"]["id"])  # a client answers its own task's gate
 
         chat_pending = task.chat is not None
         edit_pending = task.edit_requirement is not None
@@ -1019,6 +1039,11 @@ def run_task(
                           for row in listed if row.get("project_id") == owned]
             detail = {**detail, "memory_candidates": candidates,
                       "activity_summaries": [str(row.get("summary") or "") for row in _all_activity(api, task_id)]}
+        if task.project_fields.get("subagents"):
+            # The refusals the admission code recorded, in order: why each refused explorer was refused.
+            detail = {**detail, "subagent_refusals": [
+                (row.get("metadata") or {}).get("reason") for row in _all_activity(api, task_id)
+                if row.get("kind") == "subagent_refused"]}
         acceptance = None
         if any(step.get("checks") for step in (detail.get("steps") or [])):
             evidence = api.post("/api/v1/task_evidence/get", {"task": task_id})["result"]
@@ -1191,6 +1216,8 @@ TASK_SETS: dict[str, tuple[str, ...]] = {
     "hard": ("hidden_precondition", "rethink_bug", "misleading_error"),
     # Executable acceptance (RFC section 12): checks on, checks off, a trivial check, a rewritten test, a recheck.
     "acceptance": ("checks_per_criterion", "checks_off", "weak_check", "edited_test", "check_error_recheck"),
+    # Project sub-agents: explorers on, bounded by the project's budgets and counts, and the switch off.
+    "subagents": ("explorer_survey", "explorer_bounds", "explorer_off"),
     # The tasks whose pass or fail turns on the Planner's judgment: the opus tier (evals/README.md).
     "planner": ("dependent_steps", "parallel_parts", "interface_first", "supplement_replan", "supplement_no_change",
                 "requirement_edit", "roles_tester_docs", "roles_not_needed", "roles_multi_platform",

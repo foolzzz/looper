@@ -3,6 +3,7 @@
 import pytest
 
 from looper.agents import api_v1, schedules
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.db import projects
 from tests.db_support import DSN, run_db, v1_api
 from tests.test_api_v1_project_role_templates_db import _api
@@ -47,7 +48,7 @@ def test_project_list_reports_configured_root(tmp_path, monkeypatch, root):
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_projects_root_applies_to_operator_and_client_creation(tmp_path, monkeypatch):
+def test_projects_root_applies_to_operator_creation_and_client_creation_is_refused(tmp_path, monkeypatch):
     from looper.agents import projects as core
 
     async def run(pool):
@@ -55,9 +56,14 @@ def test_projects_root_applies_to_operator_and_client_creation(tmp_path, monkeyp
         async with _api(tmp_path, pool) as call:
             for client in (False, True):
                 status, answer = await call("project_admin.create", {"name": f"Project {client}"}, client=client)
+                directory = tmp_path / "projects" / f"project-{str(client).lower()}"
+                if client:
+                    assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                    assert not directory.exists()
+                    assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'Project True'") == 0
+                    continue
                 assert status == 200, answer
                 made = answer["result"]["project"]
-                directory = tmp_path / "projects" / f"project-{str(client).lower()}"
                 assert made["work_dir"] == str(directory) and directory.is_dir()
                 assert (await projects.get_project(made["project_id"], pool=pool))["work_dir"] == str(directory)
 
@@ -65,12 +71,17 @@ def test_projects_root_applies_to_operator_and_client_creation(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("client", [False, True], ids=["operator", "client"])
-def test_real_crud_reads_back_changes_and_deletes_only_after_required_confirmation(tmp_path, monkeypatch, client):
+def test_real_crud_reads_back_changes_and_deletes_for_operator_and_is_refused_for_clients(tmp_path, monkeypatch, client):
     async def run(pool):
         keep = await projects.create_project(name="Keep", pool=pool)
         async with _api(tmp_path, pool) as call:
             status, answer = await call("project_admin.create", {"name": "Example", "description": "Description",
                 "work_dir": "/srv/example", "background": "Background"}, client=client)
+            if client:
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert "confirmation_id" not in answer
+                assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'Example'") == 0
+                return
             assert status == 200, answer
             made = answer["result"]["project"]
             pid = made["project_id"]
@@ -85,11 +96,6 @@ def test_real_crud_reads_back_changes_and_deletes_only_after_required_confirmati
             status, listed = await call("project_admin.list", client=client)
             assert status == 200 and view in listed["result"]["projects"]
             status, deleted = await call("project_admin.delete", {"project_id": pid}, client=client)
-            if client:
-                assert status == 202 and deleted["status"] == "needs_confirmation", deleted
-                assert pid in deleted["impact"] or "Renamed" in deleted["impact"]
-                assert await projects.get_project(pid, pool=pool)
-                status, deleted = await call("confirm", {"confirmation_id": deleted["confirmation_id"]}, client=True)
             assert status == 200 and deleted["result"] == {"deleted": pid}, deleted
             assert await projects.get_project(pid, pool=pool) is None
             assert (await projects.get_project(keep["id"], pool=pool))["name"] == "Keep"
@@ -98,7 +104,7 @@ def test_real_crud_reads_back_changes_and_deletes_only_after_required_confirmati
 
 @pytest.mark.parametrize("path", ["project_admin.update", "/api/v1/ops/projects/update"])
 @pytest.mark.parametrize("client", [True, False], ids=["client", "operator"])
-def test_a_client_directory_change_asks_first_when_command_schedules_run_in_it(tmp_path, monkeypatch, path, client):
+def test_directory_change_with_command_schedules_runs_for_operator_and_is_refused_for_clients(tmp_path, monkeypatch, path, client):
     async def run(pool):
         project = await projects.create_project(name="Example", work_dir="/srv/a", pool=pool)
         made = await schedules.create_schedule(project["id"], {
@@ -110,21 +116,17 @@ def test_a_client_directory_change_asks_first_when_command_schedules_run_in_it(t
         async with _api(tmp_path, pool) as call:
             status, answer = await call(path, body, client=client)
             if client:
-                assert status == 202 and answer["status"] == "needs_confirmation", answer
-                assert "定时任务「pull」（已启用）：" in answer["impact"]
-                assert "\n```\ngit pull\n```\n" in answer["impact"]
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert "confirmation_id" not in answer and "impact" not in answer
                 assert (await projects.get_project(project["id"], pool=pool))["work_dir"] == "/srv/a"
-                status, answer = await call("confirm", {"confirmation_id": answer["confirmation_id"]}, client=True)
+                return
             assert status == 200 and answer["status"] == "ok", answer
             assert (await projects.get_project(project["id"], pool=pool))["work_dir"] == "/srv/b"
     run_db(run, monkeypatch, timeout=30)
 
 
 @pytest.mark.parametrize("path", ["project_admin.update", "/api/v1/ops/projects/update"])
-@pytest.mark.parametrize("change", ["command", "directory_already_changed"])
-def test_a_client_directory_confirmation_refuses_changed_command_configuration(tmp_path, monkeypatch, path, change):
-    from looper.agents.projects import DIRECTORY_CHANGED
-
+def test_a_client_directory_change_is_refused_and_leaves_no_pending_confirmation(tmp_path, monkeypatch, path):
     async def run(pool):
         project = await projects.create_project(name="Example", work_dir="/srv/a", pool=pool)
         made = await schedules.create_schedule(project["id"], {
@@ -136,17 +138,10 @@ def test_a_client_directory_confirmation_refuses_changed_command_configuration(t
             "project": "Example", "work_dir": "/srv/b"}
         async with _api(tmp_path, pool) as call:
             status, answer = await call(path, body, client=True)
-            assert status == 202 and answer["status"] == "needs_confirmation", answer
-            if change == "command":
-                await schedules.update_schedule(sid, {"command": "git fetch"})
-            else:
-                # Another actor reaches the requested destination before this answer; it is still stale.
-                await projects.update_project(project["id"], work_dir="/srv/b", pool=pool)
-            status, refused = await call("confirm", {"confirmation_id": answer["confirmation_id"]}, client=True)
-            assert status == 409 and refused["error"]["code"] == "conflict", refused
-            assert refused["error"]["message"] == DIRECTORY_CHANGED
-            assert (await projects.get_project(project["id"], pool=pool))["work_dir"] == (
-                "/srv/a" if change == "command" else "/srv/b")
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+            assert "confirmation_id" not in answer and "impact" not in answer
+            assert (await projects.get_project(project["id"], pool=pool))["work_dir"] == "/srv/a"
+            assert (await schedules.get_schedule(sid))["schedule"]["command"] == "git pull"
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -166,7 +161,7 @@ def test_execution_fields_have_canonical_create_update_and_db_readback(tmp_path,
             if field == "distill_lessons":
                 alternate = "draft" if expected == "off" else "off"
             await projects.update_project(pid, execution={field: alternate}, pool=pool)
-            status, answer = await call("project_admin.update", {"project_id": pid, "fields": {field: value}}, client=True)
+            status, answer = await call("project_admin.update", {"project_id": pid, "fields": {field: value}})
             assert status == 200 and answer["result"]["project"][field] == expected, answer
             row = await projects.get_project(pid, pool=pool)
             assert row[field] == expected
@@ -182,7 +177,7 @@ def test_integer_execution_fields_reject_nonintegers_without_persisting(tmp_path
         row = await projects.create_project(name="Example", execution={field: EXECUTION[field]}, pool=pool)
         async with _api(tmp_path, pool) as call:
             status, answer = await call("project_admin.update", {"project_id": row["id"],
-                "fields": {"description": "Must not persist", field: invalid}}, client=True)
+                "fields": {"description": "Must not persist", field: invalid}})
             assert status == 400 and answer["error"]["code"] == "invalid", answer
             saved = await projects.get_project(row["id"], pool=pool)
             assert saved[field] == EXECUTION[field] and saved["description"] == ""
@@ -199,7 +194,7 @@ def test_name_collision_is_conflict_and_preserves_original_project(tmp_path, mon
         if action == "update":
             body = {"project_id": other["id"], "fields": body}
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("project_admin." + action, body, client=True)
+            status, answer = await call("project_admin." + action, body)
             assert status == 409 and answer["error"]["code"] == "conflict", answer
             assert await projects.get_project(original["id"], pool=pool) == before
             assert (await projects.get_project(other["id"], pool=pool))["name"] == "Other"
@@ -224,7 +219,7 @@ def test_project_delete_preview_names_scoped_managers_without_changing_project_o
 
 
 @pytest.mark.parametrize("occupancy", ["task", "schedule", "manager_template"])
-def test_project_delete_confirms_tasks_and_schedules_but_refuses_template_use(tmp_path, monkeypatch, occupancy):
+def test_project_delete_names_tasks_and_schedules_but_refuses_template_use_and_clients(tmp_path, monkeypatch, occupancy):
     async def run(pool):
         row = await projects.create_project(name="Occupied", pool=pool)
         if occupancy == "task":
@@ -236,13 +231,19 @@ def test_project_delete_confirms_tasks_and_schedules_but_refuses_template_use(tm
             await pool.execute("INSERT INTO manager_task_templates (manager_id, key, name, project_id) "
                 "VALUES ('manager', 'example', 'Example', $1)", row["id"])
         async with _api(tmp_path, pool) as call:
+            # A client is refused by the policy before any occupancy is looked at.
             status, answer = await call("project_admin.delete", {"project_id": row["id"]}, client=True)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+            assert "confirmation_id" not in answer and "impact" not in answer
+            assert await projects.get_project(row["id"], pool=pool)
+            # The operator's preview still names what a delete would remove, or refuses template use.
+            status, answer = await call("project_admin.preview_delete", {"project_id": row["id"]})
             if occupancy == "manager_template":
                 assert status == 409 and answer["error"]["code"] == "conflict", answer
             else:
-                assert status == 202 and answer["status"] == "needs_confirmation", answer
+                assert status == 200 and answer["status"] == "ok", answer
                 assert ("停止它正在运行的 1 个任务" if occupancy == "task" else
-                        "1 个定时任务（含运行记录）") in answer["impact"]
+                        "1 个定时任务（含运行记录）") in answer["result"]["impact"]
             assert await projects.get_project(row["id"], pool=pool)
     run_db(run, monkeypatch, timeout=30)
 

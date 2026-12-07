@@ -685,3 +685,70 @@ def test_ready_command_keeps_output_out_of_the_resolution(monkeypatch: pytest.Mo
         assert OUTPUT_MARKER not in moved.await_args.kwargs["resolution"]
 
     asyncio.run(test())
+
+
+def _wait_row(tmp_path: Path, now: datetime, *, step_id: str, task_id: str):
+    from looper.agents.waits import WaitSpec
+
+    spec = WaitSpec("deployment ready", 3600, check=CommandCheck("true"), every_seconds=600)
+    return spec, {"step_id": step_id, "task_id": task_id, "step_key": "w1", "topic": spec.topic,
+                  "spec": spec.row(), "next_check_at": now, "due_at": now, "work_dir": str(tmp_path),
+                  "last_result": None}
+
+
+def test_host_gate_off_runs_a_wait_check_without_a_task_lookup(monkeypatch: pytest.MonkeyPatch,
+                                                                tmp_path: Path) -> None:
+    """Default off is byte-identical to a server without the gate: a wait check runs even when no database pool is
+    initialised, because the lane lookup (and the host slot) are skipped entirely."""
+    from looper.agents import host_admission
+    from looper.agents.host_admission import Mode
+
+    async def forbidden_get_task(task_id: str):
+        raise AssertionError("the gate is off: the wait check must not look up the task or touch a database pool")
+
+    async def test() -> None:
+        host_admission.reset_for_tests(Mode.OFF)
+        monkeypatch.setattr(wait_service.db_tasks, "get_task", forbidden_get_task)
+        monkeypatch.setattr(wait_service, "_commands_allowed", AsyncMock(return_value=True))
+        now = datetime.now(timezone.utc)
+        spec, row = _wait_row(tmp_path, now, step_id="step-off", task_id="task-off")
+        service = wait_service.WaitService(bus=None, has_planner=lambda _: False)
+        result, _output, error, _extra = await service._run_under_host_gate(
+            "task-off", "step-off", spec.check, row)
+        assert result is CheckResult.READY and error == ""
+
+    asyncio.run(test())
+
+
+def test_host_gate_observe_looks_up_the_lane_but_never_delays(monkeypatch: pytest.MonkeyPatch,
+                                                               tmp_path: Path) -> None:
+    """Positive control: only an enabled gate consults the task for its lane; observe mode still runs at once even
+    when every host signal says overloaded."""
+    from looper.agents import host_admission
+    from looper.agents.host_admission import Mode, Signals
+
+    async def test() -> None:
+        looked_up: list[str] = []
+
+        async def get_task(task_id: str):
+            looked_up.append(task_id)
+            return {"task_id": task_id, "schedule_id": None}
+
+        async def overloaded_reader():
+            return Signals(load_per_cpu=99.0, available_memory_ratio=0.01, fenced=False)
+
+        host_admission.reset_for_tests(Mode.OBSERVE, signal_reader=overloaded_reader)
+        try:
+            monkeypatch.setattr(wait_service.db_tasks, "get_task", get_task)
+            monkeypatch.setattr(wait_service, "_commands_allowed", AsyncMock(return_value=True))
+            now = datetime.now(timezone.utc)
+            spec, row = _wait_row(tmp_path, now, step_id="step-obs", task_id="task-obs")
+            service = wait_service.WaitService(bus=None, has_planner=lambda _: False)
+            result, _output, error, _extra = await service._run_under_host_gate(
+                "task-obs", "step-obs", spec.check, row)
+            assert looked_up == ["task-obs"]
+            assert result is CheckResult.READY and error == ""
+        finally:
+            host_admission.reset_for_tests(Mode.OFF)
+
+    asyncio.run(test())

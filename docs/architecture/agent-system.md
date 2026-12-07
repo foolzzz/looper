@@ -136,9 +136,10 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   to its conversation (the resident runtime and its lifecycle lock, the saved
   session, the turn lock and the turn holding it, the turn's research sources,
   what the next turn is told) is one `ManagerSession`
-  (`looper/agents/tiers/manager_session.py`). Every Manager has `main`; by
-  default it is the only one, and a group chat's turns run in the operator's
-  session. [Session routing](#manager-session-routing) gives the default
+  (`looper/agents/tiers/manager_session.py`). Every Manager has `main`, where
+  group chat turns run by default. The dashboard operator can open named
+  conversations alongside the default Manager's existing main conversation.
+  [Session routing](#manager-session-routing) gives the default
   Manager more, and each API client has [a session of its own](#manager-client-sessions) whatever the switch
   says; a scenario Manager can independently opt into one session per group.
   `session_routing.group_isolation` tells a feature that must
@@ -148,13 +149,36 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   [task templates](#task-templates), and can have its own Telegram or Lark bots
   ([Channels](#channels)). What follows holds for each Manager unless it says
   otherwise
+- **Named operator sessions** are available in the default Manager's chat.
+  The switcher opens a session with its own history, runtime context, Agent
+  Profile choice and session budget. The daily budget still applies across
+  sessions. Rename and archive are available in the switcher. Archiving
+  preserves history, and restoring makes the session available to open again.
+  `/new` resets the open session. The existing main conversation remains
+  available, and named sessions work with source routing off. Named sessions
+  share the Manager's resident cap with its other sessions.
+  Once the operator has created a named session, new dashboard chat tasks
+  send their completion, gate notices and task budget question to the
+  conversation that started them. The delivery uses the recorded task
+  origin, independent of which conversation the operator has open.
+  Scheduled briefs and global budget questions keep their configured
+  destinations. After the operator opens a named session, a brief or global
+  budget question without a configured destination goes to the most recent
+  dashboard thread of main, when available. A brief already sent that day
+  keeps its delivery when the dashboard thread or configured bot changes.
+  The main session's recent-conversation brief skips named histories.
+  With operator credentials, the generated CLI provides `manager-sessions`
+  for creation and management and `operator-chat send` and
+  `operator-chat messages` with `--session-id` for the named thread.
+  Lark and Telegram still use their existing chat bindings.
 - <a id="manager-client-sessions"></a>**API client sessions** (always on; no setting): the default Manager runs
   every turn of an API client (a `chat/send` message from a client's token) in a session of that client's own,
   `client:api:<client id>` (`session_routing.client_key`), with session routing on or off. Another client's, and
   the operator's, turns never run in it. A scenario Manager has no client sessions: its clients keep its main.
   - Tools: an explicit list, `session_visibility.CLIENT_TOOLS`, run through the Manager's own tool path (the same
     checks as in main: risk, a user turn for a write, the outbound review): `looper_tasks` (read tasks),
-    `looper_task_create`, `looper_task_control`, `looper_task_instruct` and `looper_task_update`. `looper_confirm` is not listed: a pending confirmation is keyed by chat only, so a client turn could confirm another session's item; a client's high-risk request (cancelling or restarting a task) is shown to the operator as waiting for confirmation, and only the operator confirms, in their own conversation. Any other name
+    `looper_task_create`, `looper_task_control` and `looper_task_instruct`; every write among them is also judged by
+    [the client write policy](#api-client-write-policy) (its own tasks only). `looper_confirm` is not listed: a pending confirmation is keyed by chat only, so a client turn could confirm another session's item; a client's high-risk request (cancelling or restarting a task) is shown to the operator as waiting for confirmation, and only the operator confirms, in their own conversation. Any other name
     is refused as `forbidden` before its arguments are read, whether or not the Manager has the tool, and the
     refusal is recorded by tool name only. A new Manager tool is not on the list until someone adds it there.
   - Inputs (`CLIENT_ALLOWLIST`): the client's own contract (`CLIENT_CONTRACT`, instead of the role prompt, the
@@ -208,6 +232,15 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     dashboard and generated CLI use these operations; `chat_settings` keeps
     only reply stopping, completion turns, research order and the ledger.
     Lark and Telegram need no new configuration command.
+  - The runtime gap is visible at configuration time, before the first restricted turn. When routing or the
+    operator profile makes a platform-tools-only session possible, the Manager's `model_uses.list` row gains a
+    conditional `PLATFORM_TOOLS` requirement and, when the chosen profile's runtime adapter does not declare that
+    launch mode, the typed `restricted_sessions_unsupported` problem. It is never part of a use's static
+    requirements or its hard incompatibility list, so a save is warned, never refused. Turning routing or the
+    profile on, and saving the default Manager's Agent Profile (`agent_settings.update_role`, `model_uses.set`),
+    return a typed `warnings` entry with the same reason and the fixes: set the bot's operator id, or choose a
+    profile whose runtime declares the mode. The dashboard and the generated CLI print it; while no restricted
+    session can occur, every view stays unchanged.
   - Group turns of the default Manager never run in a main session that holds the operator
     profile (`session_routing.group_isolation`). That is so while the profile is on
     (`manager.profile.enabled`) and, after it goes off, while main's current session still holds
@@ -343,8 +376,18 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     when the operator speaks in a group. Runtimes declare their supported launch
     modes (`platform_tools`, `restricted_read`, `full`); a non-main turn requires
     the `platform_tools` mode and is refused otherwise, without falling back to
-    main. Claude Code and the in-process API runtime declare that mode; the other
-    runtimes do not. Main's launch is unchanged.
+    main. Claude Code, the in-process API runtime and the DSH runner pool
+    (`[runtimes] dsh = "runner"`, the default) declare that mode. When the
+    runner's Node/DSH prerequisites are missing there is no CLI fallback: the
+    installed adapter still declares `platform_tools`, and every launch fails
+    at start with a hint to set `dsh = "cli"` in the ops file by hand. The
+    one-shot CLI path (`dsh = "cli"`) declares only the full mode, and so does
+    the `dsh = "sdk"` transport while its experimental worker is off
+    (`SdkBoundRuntime` extends the CLI adapter), so their non-main turns are
+    refused. With `dsh_sdk_worker = "on"` the sdk Worker adapter extends the
+    runner adapter and keeps `platform_tools`. The other runtimes (Codex, Coco,
+    OMP, Grok, Cursor Agent, pi and the ACP reviewer) also declare only the
+    full mode. Main's launch is unchanged.
     Claude Code shares only its CLI login with the operator (the original
     keychain namespace on macOS), keeping settings and histories separate.
     A default macOS keychain login retains the original `HOME` so its native
@@ -359,7 +402,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     process. Starts reserve capacity atomically, including saved-session
     restores; successful, failed and cancelled starts release their reservation.
     The shared setting applies independently to each routed Manager: count
-    its main process, its group/DM processes and starts with a reservation,
+    its main process, its named operator, client and group/DM processes and starts with a reservation,
     never another Manager's residents.
     A session other than main that would start one at the cap stops
     the least recently active idle one other than main; its session id stays
@@ -712,7 +755,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   permission mode at a launch or resume). A mismatch, an unanswered request, a launch that cannot be built or a
   machine that cannot run the sandbox refuses the turn: the process is killed, the message is not written, the reply
   names the failed check and a typed reason (`manager_shell_sandbox.RefusalReason`: `sandbox_unavailable`,
-  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`), the turn's record and the chat's status line start
+  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`, `vault_setting_unreadable`), the turn's record and the chat's status line start
   with `shell_sandbox/<reason>`, and the log has the detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
   own between messages run in the process as it was started. Verified on macOS only, by the opt-in
   `tests/test_manager_shell_sandbox_probe.py`. The sandbox covers Bash and its children: file tools are held by the
@@ -741,6 +784,10 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   follow-up, produce the fixed failure notice with the turn's existing blocks. Off, replies, prompts,
   command lines, record writes and channel calls retain their existing behavior. Dashboard controls and
   turn metrics await their respective UI and metrics work.
+- **Host admission** (`host_admission.py`, `engine.host_admission.mode`, default off): the operator-only v1
+  operations `host_admission.get`, `host_admission.update` and `host_admission.release` read the mode and
+  waiters, switch between `off`/`observe`/`enforce`, or release one waiting run. They are not chat settings and
+  change no model-visible content; see [Host admission for heavy work](#host-admission-for-heavy-work).
 - **Session budget** (`session_budget.py`, `tiers/manager_budget.py`, `manager.turn_budget_usd`, default off;
   assistant-layer RFC section 5.4): after handing a user or completion turn's reply to its channel, the Manager
   keeps that session's lock while it records the final main-loop context and turn cost and applies `decide`.
@@ -1079,9 +1126,56 @@ is already resident or inside a turn (that turn finishes, and the process is
 reclaimed by the idle ticker or by closing the task). The tool tokens it holds
 (`ops/task_manager.py`) check both switches, so once it is off the running turn's
 further tool calls are refused with the token's usual rejection.
-The independent `task_manager` role defaults to Sonnet; task profile overrides take
-precedence over that role and never inherit the owning Manager's profile. Other
-runtimes are refused rather than substituted.
+The independent `task_manager` role defaults to Sonnet. Its global default is the role
+layer, set through Settings → Roles, as a profile layer only (`agent_settings.update_role`) and `model_uses.set`,
+and read back from `agent_settings.get` and `model_uses.list`. A task profile override
+still takes precedence and does not rewrite that role layer. The role never inherits
+the owning Manager's profile or the shared default's profile. Saving a profile whose
+runtime cannot host the task Manager (every runtime but Claude Code and the DSH runner path) is refused at save time: `agent_settings.update_role`
+answers `invalid` with `details.reason` `not_claude_code`; `model_uses.set` keeps
+`details.reason` `incompatible_profile` and lists `not_claude_code` in `details.reasons`.
+Other runtimes are refused rather than substituted, with a text that names `[runtimes] dsh = "runner"` as the way to host the task Manager on DSH. The role has no configuration row that the DSH launch reads, so `roles.*` (Enabled, prompt, turns, timeout) does not take it. The Manager settings tool's role list is unchanged.
+
+Which runtime may run the task Manager is decided from what the runtime adapter declares, not from its name
+(`task_manager_runtime.problem`): `task_manager_launch` (Looper can start the session on it; Claude Code and the DSH runner path) and
+`shell_sandbox` (its shell can run in an OS sandbox Looper configures and reads back; Claude Code only). The
+operator-only setting `task_manager_direct_sandbox` (`task_manager_direct_sandbox.get/update`; `required` or
+`not_required`; not stored means `not_required`; action level `machine`) decides whether a runtime without a shell
+sandbox is refused. With `required`, saving such a profile (`agent_settings.update_role`, `model_uses.set`, a task's
+own profile, a draft, clearing a choice back to a role default) and launching on it are refused with
+`sandbox_required_runtime_unsupported`, and a resident process that has no sandbox is stopped before its next turn.
+With `not_required` such a runtime is allowed, and a save returns a `warnings` notice
+(`task_manager_runtime_without_sandbox`) that the task Manager will face task content with an unrestricted shell in
+the operator's checkout, with the tool policy and MCP boundary still applying; the model-uses row carries the same
+notice. Moving a profile the task Manager uses (its role default or a task's own choice) onto a runtime without a
+shell sandbox takes the operator (`task_manager_runtime.check_edit`): a `profiles.update` by an API client, the
+Manager's `looper_agent_profiles` update and an API client's configuration import are refused (`forbidden`, reason
+`operator_only`; the import skips the profile); the operator's edit or import is refused with
+`sandbox_required_runtime_unsupported` while the setting is `required`, and otherwise saved, `profiles.update`
+answering the notice in `task_manager_warnings`. A launch refused for the setting counts in
+`task_manager_launch_refusals_total`, and a task's refused profile switch records the same reason in its
+conversation event. The setting never changes Claude Code's launch: its command line, settings and prompt are identical under
+both values, and `model_uses.list` shows the sandbox requirement only while the setting is `required`. A stored value
+the code does not know, or a failed read, counts as `required`. An install that does not set `[runtimes] dsh = "runner"`
+sees no change: the DSH CLI path declares neither `task_manager_launch` nor the result shape, and a profile on it is
+refused for the task Manager as before. On the runner path the DSH runtime declares the launch and no shell sandbox, so
+the rules above apply to it as to any runtime without a sandbox.
+
+**The task Manager on the DSH runner.** A direct session is a resident runner session with the role `task_manager`.
+Its built-in tools are `read`, `glob`, `grep`, `write`, `edit` and `bash`, plus the task tools `task_status` and
+`task_requirement_set` served in-process under the task's own token; a background session has the read tools and
+`task_status` only. The file tools' roots are the task directory alone (no knowledge or linked directory is added), and
+a path resolved outside them is refused. `bash` is not sandboxed: it runs as the user in the operator's checkout, with
+their files, network and local ports. That is a residual risk the notice and the `required` setting exist for, and the
+brief says so. The runner loads no MCP server (a configuration with one is refused), the project's instruction files
+reach the prompt only as the fenced section of the brief, and the direct session's process environment drops the same
+variables as a Claude Code direct session (the SSH agent socket, proxies, and the variables its Agent Profile adds that
+the runtime does not need). Looper refuses to launch while the outbound review is on (the runner has no tool hook) and a
+direct session while `tasks.conversations.manager_mcp` names servers (`mcp_unsupported_on_runtime`). It verifies the runner's
+startup report (the exact tool names and roots) before the first turn and the tool names the runner admits for each
+prompt when the runner accepts it; a mismatch, or an acceptance that names no tools, cancels the turn before any of its
+events is delivered, stops the session and refuses with `runner_setup_mismatch`. That per-turn decision is made at the
+acceptance, as early as the host can know; the runner's own tool guard remains the enforcement.
 
 Direct launches append the fixed task instructions and a bounded, fenced brief.
 They run inside Claude Code's Bash sandbox with the fixed configuration described below, keep the
@@ -1641,6 +1735,10 @@ directly. It is not an isolation boundary.
   plans it anew, deleting its steps, its plan, its Planner's session and its
   step worktrees and branches first; `at_cap` continues a task that failed at
   its spend cap once the cap is raised (`POST /api/tasks/:id/continue`). A
+  task its Planner stopped at the model-request limit (`stopped`, `fail_kind`
+  `planner_request_cap`, below) is continued by the same `continue`: the
+  router hands the kind to the Planner, which continues planning in its kept
+  session instead of planning anew. A
   ready task started this way is simply planned. A new Planner drops whatever
   an earlier Planner of the task left unread on the bus (a stop's cancel that
   came during its turn would otherwise end it at once)
@@ -1872,14 +1970,18 @@ directly. It is not an isolation boundary.
   session back and carries on without planning again: a step whose Worker was
   running and cannot be adopted runs again as the same attempt with its feedback
   and workspace kept. With `worker.interrupted_hint.enabled` on (default off),
-  only when that attempt's latest Worker record ended `interrupted`, its new
+  only when the step's latest Worker record ended `interrupted` (the attempt's
+  own, else the same step's earlier attempts, so an operator stop followed by a
+  restart, which opens a new run and attempt, counts; never another step or
+  task) or was cut off by a model API connection failure (typed
+  `network failure`, written only with the switch on), its new
   Worker's first user message adds one fixed English line immediately after
   "Start your step": it names a typed, short reason (`deploy drain`,
-  `restart not adopted` or `run stopped`), warns about partial workspace changes,
+  `restart not adopted`, `run stopped` or `network failure`), warns about partial workspace changes,
   asks it to inspect git status and the files it will touch, and to check whether
   external side effects already happened before repeating them. Free-form errors
-  never reach this line. First runs, normal failures, new attempts and other
-  roles' prompts stay unchanged. The operator-only `worker_interrupted_hint.get`
+  never reach this line. First runs, other failures, steps whose last Worker record
+  completed and other roles' prompts stay unchanged. The operator-only `worker_interrupted_hint.get`
   and `worker_interrupted_hint.update` operations read/store the switch; null
   restores off. These operations also provide the generated CLI control;
   dashboard and channel task entry points need no companion changes because
@@ -2339,7 +2441,9 @@ can adopt detached runs as described below.
 ### Kept runs across a planned restart
 
 A turns-drain SIGTERM writes `detach.json` at the last fully processed stdout
-line and leaves the run's record `running`. On startup, `proc_tree.sweep`
+line and leaves the run's record `running`. An exit on an unconfirmed
+control-plane lock and a restart out of a long degraded state write it too,
+under a guard (see "One control plane per database"). On startup, `proc_tree.sweep`
 runs first, then the server identifies resumable tasks and scans run directories
 before interrupting unfinished records. With keeper mode on, a candidate needs
 valid version-1 manifest, keeper and detach files, an unchanged adoption
@@ -2428,6 +2532,21 @@ Every way Looper ends an agent goes through `looper/agents/proc_tree.py`:
   code 1, and a second SIGINT or SIGTERM during the shutdown exits at once the
   same way. The next start ends what such an exit leaves: the agents'
   processes (`proc_tree.sweep`) and their records (`end_unfinished_records`).
+
+Closing a runner joins the tool calls the runner had already started, but only
+for a bounded time, and it never retries one. A normal stop (a user's stop, a
+finished task, an idle runner being disposed) waits at most `TOOL_JOIN_SECONDS`
+(30 s). A service stop waits at most `SHUTDOWN_TOOL_JOIN_SECONDS` (2 s), because
+that wait adds straight to the downtime. The shorter bound is switched on at the very start of the
+service shutdown (before agents close their own turns) and every wait reads the bound in force when it starts; a keeper cannot take over, since
+keepers hold only Claude Code Worker and Reviewer processes, not runner
+connections. A call still running at the bound is cancelled and abandoned. The
+turn closes as failed (a lost connection stays `lost`), and the tool result
+the model sees and the result event the operator sees both say that the
+tool did not return before the runner closed, that its result is unknown, and
+that it was not retried. A result an abandoned call returns later is
+discarded with one log line (tool, call id, trace id, seconds late) and is
+never written into the closed turn.
 
 A user's stop of a Manager turn (`ManagerAgent.stop_turn`) is the one stop
 that does not end the session. It ends the turn, as Esc does in Claude Code;
@@ -2849,12 +2968,26 @@ Manager tools.
 
   The adapter can also build a tool-less launch (`Launch.no_tools`), always on
   that CLI path (the runner mode delegates it) and only for the pinned version.
-  Two roles select it: the advisor and its judge (`advice_check`). A DSH
-  profile is refused, where it is chosen and again where the run launches
-  (`RuntimeAdapter.roles`, checked by `check_roles`, `spawn` and the processor),
-  for every other tool-less role (the processor, the leads check, the outbound
-  check and the two memory roles); the roles it served before keep working,
-  the task Manager included. Only this launch replaces the system prompt
+  Seven roles select it: the advisor and its judge (`advice_check`), the
+  outbound check, the two memory roles (`memory_draft`, `memory_retro`), the
+  processor (its four uses: subscription, extraction, intent recognition, leads
+  backfill) and the leads check. The first five run as spawned runs and read
+  only their final text reply; the processor and the leads check run through
+  `processor.run`, the same one-shot CLI path, and their code parses the reply
+  (a failed, empty or unreadable run behaves as on any runtime, and its cost is
+  checked by the processor's own path). A runtime serves a role when its
+  capabilities cover what the role needs (`ROLE_CAPABILITIES`) and, when it
+  declares `RuntimeAdapter.result_shapes`, the role's `ROLE_RESULT_SHAPES` entry
+  is among them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and
+  the processor). DSH declares every shape, so every role whose launch has no
+  tool is served; a stored DSH runtime without `no_tools` is still refused. The
+  roles it served before keep working, except the task Manager, which only the runner path serves (see "The task Manager on the DSH runner"); on the CLI path DSH does not declare its result shape and a DSH profile is refused for it. The processor runs on DSH only when a DSH profile is chosen for it
+  (its role layer, its role in a project, or its schedule): a DSH profile it
+  merely inherits from the shared or the project default is refused with the
+  runtime's earlier reason (`agent_settings._inherited_processor_problem`),
+  because those layers are not checked for the processor when saved and chat
+  messages must not move to another provider without that choice. The outbound check's verdict gates a message the same way on DSH as
+  elsewhere: a timeout, a crash, an empty or an unparseable reply blocks it. Only this launch replaces the system prompt
   (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
   Looper's text is then the whole system prompt and DSH adds no section. The
   provider's answer does not name the model that gave it, so a DSH run cannot
@@ -2953,16 +3086,59 @@ Manager tools.
   budget cap cannot be checked before each model request here, so such a launch is refused before
   any process starts (`budget_cap_unsupported`); the request-count limit is counted by the guard
   plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
-  receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
-  Profile's model API key, and so can the model's shell through the process table. The step's
-  output, usage and session id are recorded as on the runner path. A Worker whose Agent Profile pins plugins
+  receives it (every model call counts, including the session's own helper calls). The provider
+  key is not in the process: its model adapter points at a Looper loopback gateway (in the serve
+  process) and its key is a per-session token that Looper writes to an inherited pipe, which a
+  Looper-shipped plugin reads once into memory and closes (never an environment variable or a file).
+  The gateway forwards a request with the real key only while the session has a turn that Looper
+  opened and that is still running, the token is that session's own, the session's request limit
+  holds, and the request's path, model and tool list are the session's; any other request gets a
+  typed refusal with a status DSH does not retry (401, 402, 403, 404), and the session is revoked
+  before its process is ended. Token usage is metered per session from the response (kept as the
+  gateway's own counts; it is not yet booked into the run's usage record). Every admitted request
+  counts toward the request limit, a provider 429 or 5xx and DSH's retry after it included. Known limits:
+  admission is decided when a request starts, so one already forwarded when the session is revoked
+  is still answered and metered (ending the process cuts it);
+  the gateway constrains the model's requests, not the code of a plugin (which runs in the process
+  as the operator and can read the token from its own memory); the token only works against this
+  gateway, for that session, during a turn; a same-user process that can attach to the dsh process
+  can still read its memory. The step's
+  output, usage and session id are recorded as on the runner path. A read-only Worker is composed with `read`,
+  `glob` and `grep` only: no shell plugin, no writer, and the guard (told `readOnly`) refuses any other call with the
+  runner path's read-only denial and refuses to start with an allowlist that names a writer or the shell. Every tool
+  but the shell runs under the deadline of `tool-deadlines.json` (the file the runner path reads; the shell keeps its
+  own). A message sent while the turn runs is queued in a per-session mailbox and delivered by a Looper-shipped steer
+  plugin, loaded only when the API server listens on loopback (a wider bind starts no steering): the plugin's token sits in
+  the session's 0600 patch file, which the model's shell can read as the operator, and it can fetch that session's
+  messages and hand ids back, and nothing else (no route takes text, so a leaked token cannot enqueue; it can delay or
+  swallow this session's own steer messages, and reaches no other session). The plugin
+  calls `agent.steer` only while the agent is running a turn; a message it finds with no turn running is handed back
+  and reported as `steer_dropped` (kept for the Planner's decision) instead of opening a turn. A message counts as
+  delivered (`steer_applied`) only when Looper sees it as a `user/message` event with the `looper-steer` source, and is
+  offered again until then.
+  A Worker whose Agent Profile pins plugins
   takes this path with a launch plan made when the run launches: the operator's switch is read then, every plugin
   is verified against the store (a changed byte, a missing or unselected version refuses the launch before any
   model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
   allowlist is extended by exactly the tools recorded at registration, and the launch manifest (plugin names,
   versions, fingerprints, config hashes, patch hash) is added to the step's run record. A refusal is a typed
-  step failure (`plugin_launch_refused`). Platform tools, per-request admission, steering, agent rooms and
-  read-only runs are not on this path yet.
+  step failure (`plugin_launch_refused`).
+  The composition can also carry the role's
+  platform tools: a Looper-shipped plugin (`looper-dsh-platform`, loaded from the package and fingerprinted
+  like the guard, shell and gateway plugins) registers the `looper_*` tools it is given and forwards each call to the
+  serve's agent API with the run's own bearer token, DSH's call id (`X-Looper-Call`) and, when set, the turn
+  (`X-Looper-Turn`). The serve still decides which tools the token may use, at which action level and with which
+  confirmation; the guard's allowlist is the role's tools plus exactly those names, and those names are part of the
+  composition's tool list, so the launch's gateway grant (which admits exactly that list) lets a `looper_*` call
+  through while any name the launch did not declare is refused. Two different tokens are involved: the run's
+  platform token authenticates the platform calls to the serve's agent API, the gateway token authenticates the model
+  requests to the gateway. Neither is in the patch file or in a process environment (the process table shows an
+  environment to the model's shell): the platform token waits in a private file in the launch's control directory
+  whose path is the only thing passed, and the plugin reads and removes the file before any tool runs; the gateway
+  token arrives over an inherited descriptor as described above. The turn is a launch-time constant, so a role that
+  spans several turns must take it from Looper's channel per call before it uses this plugin. A user plugin cannot
+  register `looper_*` tools. Answers are bounded to 100 KB as on the runner path. The Worker adapter does not hand
+  the plugin platform tools yet: a run that has a token also keeps a session, which this path refuses. Agent rooms are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
@@ -2979,8 +3155,8 @@ Manager tools.
   `shutdown`, closes stdin, then SIGTERM, and SIGKILL after three seconds.
   Startup sweeps processes recorded by pid and start time and does not touch a
   reused pid. A message sent while a turn is running is a follow-up for the
-  next turn, not an in-trace steer. Platform tools, admission, the read-only
-  guard, plugins and cancel have no behaviour on this path yet. Selecting
+  next turn, not an in-trace steer (the experimental Worker path above steers through its plugin).
+  Platform tools, admission, plugins and cancel have no behaviour on this path yet. Selecting
   `"sdk"` does not start the Node runner, and a runner failure still does not
   fall back to the CLI.
 
@@ -3005,7 +3181,11 @@ Manager tools.
   cleanup phases, with a command hash rather than command text. These changes
   affect only operators who select the opt-in DSH runtime; dashboard, channels
   and CLI continue to show the paired tool result through their existing paths.
-  An unset run request limit becomes 1,000 requests.
+  A run's request limit is its role's `max_turns` when set, else 10,000 requests; a resident session's
+  turn has the same limit, read when the turn starts. A [PLAN] turn that ends at it is continued up to
+  three times in the same session; if the planning is still at the limit, the Planner stops the task
+  (`stopped`, `fail_kind` `planner_request_cap`, one progress notice) instead of failing it, and a
+  restart (`continue`) continues the planning with new continuations.
   Spend and request caps are checked before every model request, including
   compaction, with no provider retry. Per-request token buckets use the saved
   model's effective prices (`cost_source=provider_price`); these reservations
@@ -3254,6 +3434,75 @@ Manager tools.
   `userInfo` contents are never retained or shown. The suggested models
   are `auto`, `gpt-5.3-codex`, `gpt-5.6-sol-high`, `composer-2.5` and
   `gemini-3.7-flash-high`, without built-in prices.
+- **Agy** (`looper/agents/runtimes/agy.py` and `agy_channel.py`) serves
+  Worker and Reviewer runs. Looper lists the runtime by default and probes
+  the executable when installed. A missing executable appears as **Not installed**
+  in Settings → Agent Runtimes. The built-in **agy-login** OAuth provider uses
+  Agy's own login and starts with an empty model catalog. In LLM Providers,
+  add the exact model ID you use with Agy to the provider's Models list.
+  Create an Agent Profile with this runtime and that model, then select it
+  under Worker or Reviewer in **Model uses**. The registry and save API report
+  typed reasons for the other uses: resident-session and resume support for
+  Manager, Planner and their following uses; enforced read-only access for Explorer and
+  Consult; a no-tool launch for processor and other tool-less uses; and Claude
+  Code support for the task Manager. Explorer admission reports the same
+  `read_only_not_enforced` reason. Agy has no steering, resume, mid-turn input,
+  or plugin support and reports token usage. A run is one `agy acp --gemini-dir <private>
+  --log-file <private>/cli.log --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
+  Looper's prompt file and the task as two text parts, the model by
+  `session/set_model`, the run's MCP servers and extra directories in
+  `session/new` (never in a file). A refusal of the model or of a directory
+  ends the run before the prompt. The argv is fixed in code and never carries
+  the remote-agent, remote-control, skip-permissions or IDE flags; print mode
+  is not used, since it has no permission gate and no cancel.
+  **Isolation:** `--gemini-dir` points agy at a per-run directory of Looper's
+  (owner-only, MCP configuration empty, idle ones removed after a day)
+  instead of the operator's `~/.gemini`; measured, the operator's MCP
+  servers (the knowledge vault's among them), rules and skills do not load.
+  No `OBS_*` variable and none of the key variables agy would take instead of
+  its login (`CREDENTIAL_VARS`) reach it. The project's own `AGENTS.md`,
+  `.agents/skills` and `.agents/hooks.json` do load from the work directory,
+  and the hooks run commands. agy has no switch that turns workspace hooks
+  off (`--sandbox` and `--disable-slash-commands` leave them running), so a
+  repository that carries them can run arbitrary commands with the operator's
+  rights. Looper therefore refuses to start a run when the work directory,
+  an added directory, a subdirectory of either, or a parent up to the
+  repository root holds `.agents/hooks.json` or `.agents/agents`. Looper
+  resolves supplied roots, skips Git metadata and directory symlinks during
+  descent, and counts dangling config links. The refusal names the path and
+  the run fails as a refused
+  launch, so the Agent Profile has to use another runtime for that
+  repository or the file has to go. Without a repository the check stops
+  below the operator's `HOME`. `AGENTS.md` and `.agents/skills` still load.
+  Agy's ACP log is directed to `cli.log` with `--log-file`. The private run
+  directory also keeps `stderr.log`, the ACP stdout stream, and outgoing
+  request envelopes without parameters. As with Codex run homes, creation
+  of a new run sweeps homes idle for over a day, removing their logs together.
+  Version detection uses an isolated HOME, Gemini directory and log path
+  under the server runtime root and removes the probe directory on completion.
+  **Login:** Agy runs keep the operator's HOME for the macOS login keychain.
+  Looper learns the login status from ACP successes and authentication errors,
+  which surface in Needs you and the provider view. An operator can retry a
+  run after signing back in. Agy 1.5.25's `models` help does not list an
+  isolated Gemini directory or log option, so Looper skips that login probe.
+  **Limits:** no Agy version currently has a verified model-free quota
+  collector. The Agent Runtimes page shows that quota is unavailable and
+  Looper writes no quota windows for Agy. A 429 JSON-RPC error (code or
+  status) or a rate-limit error message still fails the run as `rate_limit`
+  (typed for the status, text for the words).
+  **Sandbox:** a task Manager's shell cannot read `~/.gemini` (sessions,
+  MCP configuration with its keys, hooks), `~/Library/Application
+  Support/antigravity` or `~/Library/Keychains` (the login item). The task
+  Manager sandbox also protects the workspace's auto-loaded `.agents` directory.
+  **Permissions:** every permission request is answered by the
+  run's access (a read-only gate of `read` and `search` stays in the channel as
+  a second line, though no read-only launch reaches it): a full
+  run `read`, `search`, `edit`, `delete`, `move`, `execute`, `fetch`
+  (agy's web tools cannot be turned off, and a Profile's `web_search: false` is Grok only) and `other` (its MCP tools); an unknown kind, a missing
+  kind, another session's request and every client file or terminal request
+  are refused and reported as permission denials. Tokens come from the end of
+  the prompt (`usage`, thinking counted as output); agy reports no money, so a
+  cost needs a price set for the model.
 - **Coco (TRAE CLI)** (`looper/agents/runtimes/coco.py`, the `coco` CLI)
   runs Manager and Planner through the Codex adapter's `exec --json` path.
   Workers and Reviewers use `coco app-server` and the shared `CodexChannel`
@@ -3551,6 +3800,18 @@ Manager tools.
   `profile_fallback` journal entries and the ordered `{from, to, reason}` chain in
   `metadata.fallback` on the target run, including failed launches. `metadata.fallback_from`
   retains the last hop's source for compatibility. An old session's HANDOFF has no fallback metadata.
+  The operator-only switch `model_uses.cross_runtime_fallback` (`allow` by default) can
+  refuse a fallback that crosses: a different runtime type or a different provider
+  identity. A launcher change within one runtime type and one provider (native or
+  TTADK, for example) does not count as crossing, because the provider that sees the
+  run's data is the same; its start record is still written. Under `refuse`, an
+  unreadable switch or an invalid stored value also refuses, and so do launches whose
+  settings layers cannot be read (they would start the built-in default): the settings
+  store and the switch live in the same database, so an unreadable settings layer
+  usually means an unreadable switch too, and a default installation then refuses
+  these launches with `unreadable_settings_refused` instead of starting the default.
+  The records of a planner fallback and of unreadable settings have their own activity
+  kind (`profile_fallback`), which the task Manager's brief leaves out.
   Manager sessions do not follow fallback chains. Settings exposes the target;
   the same operator Profile API serves the CLI, without channel-specific settings.
   `runs.get` and `runs.list` expose `model_requested` and `model_reported`
@@ -3727,8 +3988,11 @@ cost. The task cap and "raise the cap and continue" sum the recorded costs, so
 they use the same basis. `GET /api/tasks/:id` counts the runs of each basis
 (`equivalent_runs`: a runtime's own login, `provider_price_runs`: an API key provider).
 
-**Unknown prices.** `run_usage.CostStatus` is the shared `known` / `unknown` state for model prices,
-usage, cap accounting, consults and cost metrics. The Claude Code alias table follows actual reported model ids
+**Unknown prices.** `run_usage.CostStatus` is the shared coverage state for model prices,
+usage, cap accounting, consults and cost metrics: `known` and `unknown` keep their meaning, and the cost guard
+adds `estimated` (token-priced read-side for an interrupted or failed record) and `subscription_unpriced`
+(a subscription run without a per-token price, counted outside dollars). The Claude Code alias table follows
+actual reported model ids
 (`model` and `modelUsage`), including `haiku` → `claude-haiku-5-5`. Haiku 5.5 has no authoritative token-rate
 source in this repository, so it stays unknown; the Haiku 4.5 price is not reused. Known model rates retain their
 existing sources in `runtimes/pricing.py`; provider/protocol catalog overrides still take precedence.
@@ -4099,6 +4363,33 @@ results include `held: quota` and the known reset time. Kept explorers register
 their slots on adoption and release them on collection. The switch defaults off
 and refuses activation while failure typing is off. The independent cost guard can still hold runs
 for spending; admission's 95% background pause does not change that policy.
+The background pause (a window at 95% or more whose reset is still ahead) is
+never silent. Background waiters get a code-written pause status (window,
+utilization, reset) instead of the slot-wait status. A waiter that a paused lane
+or a frozen account holds also carries the typed hold: its activity row's
+`metadata.usage_hold`, and the task detail's `usage_hold` while it waits
+(`reason`, `until` — the reset, null when unknown — `reset_known`, `window`,
+`utilization`). The operator's dashboard
+chat gets one alert when an account's pause begins (window, utilization, reset
+time, scheduled firings deferred and background turns waiting) and one when it
+ends. Both are keyed by the account, window and reset (the start day when the
+reset is unknown), so a restart does not repeat them, and a second pause of the
+same window before the same reset (utilization dipping under 95% and back) is
+not announced again: the first alert already named that reset.
+A scheduled agent or subscription firing on a frozen account or a paused lane
+does not start: it stays due with a typed `usage_hold` (`quota_failure`,
+`quota_cooldown` or `high_utilization`, with `until` and the window), as with
+the cost guard's usage-window hold. No Planner waits for a slot and no run
+timeout counts the wait; when the hold lifts, the latest occurrence fires as
+scheduled, once for all the occurrences it covered. A scheduled agent run
+already under way when the pause begins keeps its timeout clock still while a
+turn of its task waits on the paused lane with a known reset (in memory: a
+restart counts again from the run's start). An operator's Run now is not held. Claude Code's synthetic refusal
+message is a limit signal: an `assistant` event whose `error` is `rate_limit`
+and whose `api_error_params.rate_limit_info` (the transcript's
+`apiErrorParams` or `quotaLimits`) is rejected. It records the refused window
+with its reset and freezes the account until that reset. A rejected
+`rate_limit_event` alone does not freeze, because overage can still admit calls.
 The converted alarm-like
 project (Planner 3, Worker 8, Reviewer 3) moves from at most 8 Workers and 3
 Reviewers across the project to its parallel schedule's 3 runs × (8, 3): 24
@@ -4108,6 +4399,47 @@ start, and they reach the provider's rate limits, the machine's processes and
 memory, and the spend at once. The knobs that bound it: a schedule's
 `max_parallel_runs` and `task_limits`, the role defaults in Settings → Roles,
 and a task's own limits.
+
+### Host admission for heavy work
+
+`engine.host_admission.mode` (`off` by default; operator-only
+`host_admission.get/update/release`, never part of chat settings) adds a
+host-level gate in front of the account slot. It only wraps heavy process
+starts — Worker and Reviewer runs, acceptance checks and wait-command checks —
+and never a Manager or Planner turn, a consult, the processor or the routing
+loop, so decisions and message draining continue while the machine cannot
+start another heavy process. The verdict is a pure function of the host's
+one-minute load per CPU, available-memory ratio, the control-plane fence and
+the number of heavy runs already admitted, evaluated per lane with separate
+background and user-task thresholds and a lower resume threshold (hysteresis).
+At most one heavy run is admitted per 15 s check interval.
+
+In `observe` mode every entry reads the signals once, counts and logs what
+enforce mode would hold, and starts immediately: nothing is ever delayed. In
+`enforce` mode eligible runs queue in memory, oldest and highest-priority lane
+first. Background and scheduled work stops waiting after 30 minutes and fails
+with the typed transient cause `host_overload`, handled by the existing failure
+flow; a user task is never failed automatically — after 10 minutes it appears
+in the operator's "needs you" summary (`host_holds`) and keeps waiting until an
+operator releases it with `host_admission.release`. A run waiting here is
+excluded from a service drain, and a stop while waiting cancels it immediately
+without leaving state behind. The gate holds no durable state, so a server
+restart starts with an empty queue.
+
+The host signals describe the machine that runs the service. When heavy work
+shares a container VM with the service's database, the VM can run out of memory
+while the host looks fine, and the default signals cannot see it. An optional,
+default-off source covers that blind spot: set the environment variable
+`LOOPER_HOST_ADMISSION_VM_CONTAINER` to the name of a running container on the
+same VM and the gate reads `MemAvailable` and `SwapFree` from inside it
+(`docker exec <name> cat /proc/meminfo`, 5 s timeout) in a background refresher: one read in flight, refreshed every 30 s, and the start path only looks at the cached value (missing or older than 60 s counts as unknown, so the first starts after boot see no reading). Low
+available memory (hold below 10%, resume above 15%; background 15%/20%) or
+nearly exhausted swap (hold below 5%, resume above 10%; background 10%/15%)
+holds with reason `vm_memory`. A failed or timed-out read is "unknown" and
+never holds, delays or fails a start by itself; in `observe` mode the
+reading is only counted and logged. Without the variable nothing is read.
+Observe mode does not register running owners, so the concurrency-limit
+reason is not counted there; calibrate that limit in `enforce` only.
 
 ### Project lessons: bounded hints with frozen task snapshots
 
@@ -4267,6 +4599,18 @@ The tools are Looper's MCP tools, the same on every runtime.
     the root, so they read the same as on the `files` backend. A root deeper
     than one folder fetches 30 hits and keeps those inside, so a rare match
     can be missed;
+  - `obs_srv_admin_url` (optional; same checks as `obs_srv_url`): the server's
+    admin address. Looper never calls it; the Manager's shell sandbox denies it
+    like `obs_srv_url`. When it is empty, only `obs_srv_url` is denied: the admin
+    port is not guessed. A save that leaves the field out keeps the stored
+    address (like the token); naming it as null or empty clears it.
+
+  With the obs-srv backend the Manager's shell sandbox also denies the vault
+  client's key directory, the configured token file for reading (real path and
+  as written), and the homes of the other agent CLIs that can hold an inline
+  key in an MCP configuration. The addresses and the token file come from the
+  raw stored setting; when it cannot be read the turn is refused with
+  `vault_setting_unreadable` and no shell starts.
 
   To get a key: `obs-cli admin key add --user looper --name looper --vault
   default` prints the token once; paste it into the dashboard's token field.
@@ -4299,8 +4643,29 @@ The tools are Looper's MCP tools, the same on every runtime.
   `/v1/read` (at most 64 KiB, as for the tools), with the same compiler and
   output as the `files` backend. Changing `profile_source` checks the note can
   be read. Memory (the write path that stages candidates and commits them
-  through a local git worktree) and project `knowledge_dir` need a local
-  directory and still report that the vault does not use the `files` backend.
+  through a local git worktree) and `looper knowledge migrate` need a local
+  git directory and still report that the vault does not use the `files`
+  backend. A project's `knowledge_dir` is accepted under obs-srv after a check
+  of the path's shape only (a relative path of plain names: no local directory
+  exists to test for links or files, and obs-srv confines paths to its vault);
+  only the migration uses it, and that refuses with the backend message.
+  `looper claude-code status` names the backend and URL and asks obs-srv one
+  small question (`knowledge_vault.get` with `probe: true` runs a one-result
+  search with the configured token and vault), so a down service or a rejected
+  token shows as a failed probe and an unhealthy retrieval line.
+  **Outbound level.** An obs-srv URL whose host is not `localhost` or a
+  loopback address is a remote service: `looper_vault_write` is then
+  `external` instead of `machine`, and so is a `looper_settings`
+  `knowledge_vault` call that points the backend at such a URL. Judged by the
+  host text only (a container host alias or LAN name counts as remote). Search
+  and read stay `inside`: they send a query, not notes. **Directory-based
+  protections.** The direct-session sandbox and git confinement record
+  (`task_manager_dirs.unconfined_places`, `git_confinement`) and the ACP
+  reviewer's write policy protect the vault *directory*. Under obs-srv there is
+  none on this machine, so they protect nothing about the vault and name only
+  Looper's own checkout; the ACP reviewer's write-policy record carries a
+  `vault_protection` note saying so. The only boundary for obs-srv notes is the
+  service's token and vault binding.
   The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
   folder, or obs-srv server with URL, a password-type token field (shows only
   whether one is configured; typing a new one replaces it), token file and
@@ -4756,6 +5121,34 @@ Verified with Claude Code 2.1.285 under the isolation flags and
   under one prefix;
 - no `~/.claude/plugins/data/project-inline/` directory was created for a
   plugin with only skills.
+
+### Manager work directories
+
+Unset, every Manager's main session (and its full-scope sessions) works in the
+server process's current directory, as before. With the ops file's
+`[manager] work_dir = "/absolute/path"` (file only, unset by default) that path
+is a base and each Manager works in `<base>/<Manager id>`, created with mode
+0700 when the server starts or the Manager is built. A Manager then no longer starts inside the
+service's checkout, and no two Managers share a directory whose instruction
+files (`CLAUDE.md`, `AGENTS.md`) Claude Code loads as project memory. Routed
+chat sessions keep their own directories under the runtime root.
+
+The server checks the base at start (`looper/agents/manager_work_dir.py`) and
+refuses to start, naming the key, when it is not absolute or not a directory;
+is inside or holds the service's own tree (checkout, package, environment,
+static files) or the runtime root; is inside or holds `~/.looper` or
+`~/.config/looper`; or has a `.git` or `.venv` of its own. A refused path is
+not created. The same checks decide the default Manager's isolation precondition for the
+optional shell sandbox, now on its own directory.
+
+Because the Manager no longer reads the checkout's development rules from its
+directory, its prompt gains one sentence (contract name `SOURCE_LOCATION`) that
+says its directory is scratch space and gives the absolute path of the Looper
+source and docs to read, never to write. Without the key the prompt is
+unchanged. A session saved in the old directory resumes by its id from the
+new one: Claude Code finds a session by id and keeps writing to its original
+transcript (measured across directories on the installed CLI; this is the CLI's
+behaviour, not a documented promise).
 
 ### Project directories
 
@@ -6036,6 +6429,12 @@ through one JSON file. Every export is `format: looper-config/v4`. The registry 
 `models` (settings keyed by provider name, exact model name and protocol), and
 `profiles` (runtime name and a composite `model` reference). Built-ins exist
 everywhere and are not exported. Registry database ids are never portable references.
+When `consult`, `manager.background`, or `gate` has a pinned Agent Profile, the optional top-level
+`model_use_overrides` maps each pinned use id to the Profile's portable name.
+Operator imports resolve the name in the destination and validate the candidate.
+The destination can fill in omitted credentials before the first launch.
+An omitted field preserves the destination's current pins. Older readers reject
+the unknown top-level field.
 `settings` carries the system/role layers, role prompts, timeouts and enabled
 flags; `channels`, global `installs` and `catalog` carry their existing content.
 In v4, `managers` carries immutable full ids, definitions, idle timeout,
@@ -6450,8 +6849,18 @@ use the same role/currency's last 30 days' P95, at least $0.50 ($0.05 for proces
 No samples uses the floor with `estimate_source=floor_no_samples`. OAuth subscription equivalents and real spend
 use separate counters. Startup and each new scheduler day rebuild history, P95 and running reservations; the
 scheduler, subscriptions and guard share `Scheduler.day_start`, with the existing server-local default.
-A completed record replaces its reservation with actual cost. Unknown costs remain unknown; these estimates are
-admission accounting, not a provider billing guarantee.
+A completed record replaces its reservation with its reported cost. A finished record whose runtime never reported
+a cost is classified read-side into one of four coverage states instead of one undifferentiated unknown flag:
+`known` (a reported cost, or a run that ended before any model call — no model and no tokens — which counts zero
+dollars and leaves the scope's status untouched); `estimated` (recorded tokens priced from the run's frozen price
+snapshot, its provider catalog first and then the built-in table; the estimated dollars count toward the scope's
+caps and nothing is written back to the record); `subscription_unpriced` (a subscription/OAuth run whose runtime
+has no per-token price, counted by runs and never in dollars — its limits are the admission reservation and
+usage-window holds, not dollar caps); and `unknown` (a genuine price gap on a priced account, whose scope's cap
+cannot be verified). A scope's status is the worst of its records, ordered known < estimated < subscription_unpriced
+< unknown, and each scope also carries the typed run counts and its `unpriced_models`. A price gap is fixed by
+setting the model's price in the provider's model catalog, after which the next rebuild prices the records from
+that catalog. These estimates are admission accounting, not a provider billing guarantee.
 
 Observe adds only internal `metadata.reservation` and `metadata.cost_guard` and server log records. It records
 would-admit/ask/deny outcomes, but never enforces, asks, sends, changes retries, adds a soft cap or changes a
@@ -6526,7 +6935,10 @@ used-up window). `record` leaves the task's existing control flow unchanged; `ac
   - Codex: the app-server's `codexErrorInfo`, which its `codex_error` events and failed result now carry as
     `codex_error_info` (with `will_retry`; a retried error is not the run's failure), only when Codex sends one. Codex
     exec reports messages only, matched against codex-cli 0.169.0's texts for a used-up limit, a rate limit, a model
-    at capacity and a broken stream (`signal: text`).
+    at capacity and a broken stream (`signal: text`). Its own transport-layer messages (`stream disconnected before
+    completion`, `workspace routing discovery timed out`, `error sending request`) are the exception: they appear only
+    in Codex's error envelope (the failed result's `errors[]` or a `codex_error` system event, never tool output or
+    model prose), so they classify as a typed `connection_failed`.
   - The API runtime: its loop's error kind, which a failed result now carries (`error_kind`, `error_status`).
   - Other runtimes give no signal yet: their failures are `unknown`.
 - **Settings.** `engine_settings.get` and `engine_settings.update` (`{"failure_typing": "off" | "record" | "act" | null}`,
@@ -6597,9 +7009,14 @@ when structured runtime evidence identifies a model API connection failure.
 The existing typed connection classifier is reused, alongside exact API error
 codes `ENOTFOUND`, `ECONNRESET`, `EAI_AGAIN` and `ECONNREFUSED`. Tool output,
 free text, authentication failures, quota errors and HTTP server errors do not
-qualify. This policy works with failure typing off and takes precedence over
-its transient retries when both policies are enabled. The runtime's own
-internal retries still finish before Looper receives the final failure.
+qualify. The one text-based exception is Codex's own transport-layer messages
+(`stream disconnected before completion`, `workspace routing discovery timed
+out`, `error sending request`): they pause the task only when Codex reports
+them in its error envelope, the failed result's `errors[]` or a `codex_error`
+system event; the same words inside tool output or the model's reply never do.
+This policy works with failure typing off and takes precedence over its
+transient retries when both policies are enabled. The runtime's own internal
+retries still finish before Looper receives the final failure.
 
 The task projects `waiting`, retains its plan, workspace and Planner session,
 and starts no new model executions while paused. Already running parallel
@@ -6635,6 +7052,95 @@ adds global lifetime `network_pause` counts, active paused/human waits and total
 pause duration in seconds (bounded by each pause deadline); those counters
 are independent of the task metric window and project filters. With the
 switch off, ordinary failure and retry behavior is unchanged.
+
+### Containers a task leaves behind
+
+`task_container_guard.get/update` is an independent operator-only switch
+(`enabled`, default false) with two grace periods: `stop_after_hours` (default
+24) and `remove_after_days` (default 7; 0 keeps stopped containers forever). An
+update changes only the fields it carries; null restores a default. A Worker's
+container runs in Docker's own machine, outside the agent process tree, so
+ending the agent does not stop it.
+
+Ownership is read only from what Docker records. A container is strong when it
+is a one-off compose container whose working directory is the task's worktree,
+one of its step worktrees (`<runtime>/task-worktrees/<task>` and
+`<runtime>/worktrees/<task>`, plus the path recorded for the task) or inside
+them, compared by whole path components with symlinks resolved. Any other
+container in those directories or in the task's work directory is weak: it is
+listed in the task's activity and never touched. Only strong containers are
+ever paused, stopped or removed.
+
+Each strong container has one row in `task_containers` (state `running`,
+`pausing`, `paused`, `stopped`, `removed`; `paused_at` and `stopped_at` start a
+grace period only when the state really changes). The `ContainerSteward`
+(`task_containers.py`) is its only writer and the only caller of Docker's
+mutating verbs. `TaskRouter` stop, restart and end (`_task_ended`), and
+`projects.delete_task`, only put an event on the steward's bounded queue and
+return; a full queue turns into a sweep, never a wait. One event has a 20 s
+deadline. The transitions are the table `plan()`:
+
+| event | effect on a strong container |
+|---|---|
+| stop | running → `pausing` → `paused` (`docker pause`) |
+| restart | paused → running (`docker unpause`); a stopped one stays stopped |
+| ended (completed, failed, cancelled) | `docker stop -t 10`, any live state |
+| still paused after `stop_after_hours` | `docker stop -t 10` |
+| deleted | stopped at once; removed at once when removal is on |
+| stopped for `remove_after_days` | `docker rm` (never `-v` or `-f`); only a task in a terminal state, only when the days are set and its age reached them |
+
+While the switch is on and a task runs, a 30 s poll registers its containers;
+the hourly housekeeping pass and the start-up sweep (after `carry_on_tasks`)
+read every task's real state (a stop the last server never saw, a task deleted
+meanwhile, a task that runs again) and carry the registry to it. When Docker
+cannot be read nothing is done and a stop, restart or end leaves one note.
+With the switch off no entry makes a Docker call; a restart still unpauses
+what an earlier stop paused. Docker is read from the service's own environment
+only: containers behind another Docker context are neither paused nor stopped.
+`end()` is unchanged.
+
+#### Default memory cap
+
+Looper never creates a container itself — the Worker's `docker compose run`
+client does — so the only place a default cap can be applied is right after a
+strong container's first registration, where the steward runs
+`docker update --memory <bytes> --memory-swap <bytes> <id>` once.
+`--memory-swap` is pinned to the same value as `--memory`: Docker otherwise
+defaults the swap limit to twice the memory limit, so the container could keep
+allocating up to two caps through swap and the cap would not mean what it
+says. The default cap is the Docker machine's total memory (`docker info`
+`MemTotal`) minus a 2 GiB reserve for the live database, 1 GiB of headroom,
+and the memory limits of the other long-running (non one-off) containers that
+have a positive limit (`docker inspect` `HostConfig.Memory`), floored at
+512 MiB. A container already registered is never updated again.
+
+Registration is not limited to a container's first seconds — enabling the
+guard, a Looper restart or a container that ran for a long time before being
+registered all cap an already-running container — so before the update the
+steward reads its current memory usage with the read-only
+`docker stats --no-stream` call (served by the daemon from the container's
+cgroup, which works on both a native Linux daemon and Docker Desktop). The
+cap is applied only while usage is below 90 % of it: at or above that line
+the limit could sit below what the workload already uses, which on cgroup v2
+can OOM-kill its processes, so the container keeps running uncapped and the
+row records `skipped-over-usage` with the usage and the planned cap. When the
+usage cannot be read nothing is guessed and the outcome is `unknown-usage`.
+
+The operator-only `task_container_memory_cap.get/update` gives one project an
+override: an explicit whole number of bytes, the literal `none` to run its
+tasks' containers uncapped, or null to inherit the computed default. An
+override needs no Docker read. When the machine's total memory cannot be read
+no cap is guessed: the container runs uncapped and its `task_containers` row
+records the typed outcome `unknown-total`; `no-cap` marks a deliberate `none`
+override, `failed` an update that did not succeed, and `applied` a successful
+one. The usage-guard outcomes additionally store the planned cap and the
+usage read in the row's JSONB `limit_detail`. Each outcome is surfaced in the
+task's container activity.
+
+The steward's activity rows use `kind="containers"` and `worker="looper"`.
+They are kept out of the task Manager's brief and `task_status` tool and out of
+`list_worker_activity` (the Planner's SUPERVISE view), so the model-visible
+text is the same with the switch on or off.
 
 ### Translated models (local gateway)
 
@@ -6692,8 +7198,8 @@ Key reveal and rotation stay in the dashboard; the Manager receives neither
 keys nor client environment commands. Enablement, port and aliases can also
 be configured in Settings or through `/api/v1/gateway/{update,alias_set,alias_delete}`.
 The generated `loopercli settings gateway --gateway '{"port": 9000}'` command
-uses the same settings action, with confirmation for API clients and the
-existing direct-write behavior for authenticated operators. `loopercli gateway-env`
+uses the same settings action, which an API client is refused ([client write
+policy](#api-client-write-policy)), with the existing direct-write behavior for authenticated operators. `loopercli gateway-env`
 provides the client environment for an existing alias.
 
 Run this before starting Claude Code (replace `NAME` with the configured alias):
@@ -7245,7 +7751,40 @@ prompt, name, turns and switch, changing or removing a provider, or adding
 items to the catalog.
 
 API clients run the same catalog. `ClientOps` wraps it for an API client: a request is a turn (a write runs; one of risk
-`high` answers 202 until the client confirms its own request at `/api/v1/confirm`), and reads are not recorded. Attribution is kept: `client_id` on the
+`high` answers 202 until the client confirms its own request at `/api/v1/confirm`), and reads are not recorded.
+
+<a id="api-client-write-policy"></a>**What an API client may change** (`looper/agents/ops/client_policy.py`; changes to
+it need review). A client reads what it could read before; its writes are refused (`forbidden`, "This change needs
+the operator: use the dashboard, or the CLI with the operator token.") unless the one typed table `POLICY` allows
+them. Each entry has one of four classes, its reason and, where it applies, the arguments it may carry:
+`ALLOW_OWN` — creating a task in an existing project with a requirement and a title only (a directory, Agent
+Profiles, a workflow, task configuration, a new project or any project field are refused), and a supplement, start,
+stop, restart, start over or cancel, and a user gate's reply or end, each only for a task whose `client_id` is exactly
+the caller's (a task without one, older or the operator's, is not). A task creation may also carry `start` with the
+typed boolean `false`: a client's task is created ready and can never be started in the creation call, so `start:
+false` is normalized away as a no-op, exactly like not sending the field; `start: true` (only an operator's own
+direct turn creates and starts in one call) and any non-boolean `start` value stay refused, as does every other
+field not listed above; `ALLOW` — its own conversation (`chat/send`),
+its confirmation (`/api/v1/confirm`, which runs only a call the policy let through), `runtimes.probe` and
+`schedule_admin.reset_planner_session` with its schedule id only; `AWAIT_REQUEST` — the operator's change, refused
+today, which the request-and-confirm flow for clients derives from this table (`client_policy.requestable`);
+`NEVER` — the operator's alone, never requestable: configuration export and import, the system check, provider
+endpoints and environment, gateway aliases, model ids and routing, concurrency, discarding a workspace, and the
+Manager's chat-only gate reply and confirmation. An entry lists the `NEVER` fields a call of it may carry (a new
+project's wait commands in a task creation, a profile's model, runtime or fallback, an agent-settings layer's profile, environment or concurrency, a
+schedule's command, gate command, environment or environment file, a project's wait commands, a role's extra
+arguments, a schedule cursor's `after`); a call carrying any of them is refused whole, whatever its other fields
+are. A `NEVER` refusal names the class of what caused it ("Not available to API clients (model routing): …"), so the
+caller does not retry blindly. One decision,
+`client_policy.refusal`, is asked before arguments are validated, a body is read, an impact is asked or a pending
+confirmation is registered: by the `/api/v1` dispatch for every domain, tool, online and hand operation and the
+configuration upload (`http_server._respond_v1`; an operation's risk says whether it writes, with the exceptions the
+policy lists), by the client's chat session for every tool call (`ManagerOps.call`), and by a client's configuration
+import (`config_imports.authorize`, never a client's). `tests/test_client_policy.py` enumerates the operations, the
+Manager's tools, the client session's tools and the import sections, and fails until a new write is in `POLICY`.
+Operators are not affected.
+
+Attribution is kept: `client_id` on the
 conversation's threads, on the tasks it creates and on the Manager calls, and `via` is `client:<name>` for a call made
 through the API and `manager:loopercli` for one the Manager made in a client conversation. The Manager sees such a
 message with the line `Channel: loopercli, client "<name>" …`, and a task created in a client conversation reports its
@@ -7276,8 +7815,8 @@ it to a chat (`origin = schedule`, `dm` for an allowlisted direct chat, `group`
 for a bound chat; only a run that ended its task, and only when `notify` sends
 that run's message). The row keeps the notice it stands for (`fallback`) and a
 `dedupe_key` (the `GOAL_STATUS` message's id, or `schedule_run:<run id>`).
-With the system setting `manager.completion_turns` at `off` (the default)
-every row is `skipped` with reason `off`: the notice is sent exactly as before
+With the system setting `manager.completion_turns` set to `off` (the earlier
+default; `dm_only` is the default now) every row is `skipped` with reason `off`: the notice is sent exactly as before
 and `sent_at` records that it was handed to the channel. A replayed message
 finds its row and sends nothing, unless `sent_at` is empty; a database that
 cannot be written logs the failure and sends the notice anyway. Rows older
@@ -7309,7 +7848,10 @@ recorded code notice is delivered; a schedule run whose message waits in that
 session does the same. This reason is not one of the failing-turn warnings.
 A schedule's run message to an allowlisted direct chat (only a run that
 ended its task, and only when `notify` sends it) is `pending` for the default
-Manager (`skipped` with `withheld_not_operator` when that chat is not the
+Manager only when `dm_only` is stored explicitly
+(`completion_turns_for_schedules()`; `completion_turns_is_default` is false
+then). Under the unset default it is `skipped` with `off`
+(`skipped` with `withheld_not_operator` when that chat is not the
 operator's and session routing is off); to a chat bound to a Manager it is
 `skipped` with `group_chat`. A
 pending event is due 60 seconds after it was recorded (`due_at`): the chat's
@@ -7591,9 +8133,17 @@ vault](#the-knowledge-vault-the-operators-notes-read-and-written-through-looper)
   kept as a hash and never logged); its MCP entry is the Manager's,
   `looper mcp-server` with `LOOPER_AGENT_URL` and that token, on all three
   runtimes the same way. The token stops working when that Planner stops (its
-  task ended, or a new Planner of the task replaced it) and once its task has
-  ended; the endpoint answers 401 then, and the Planner removes the MCP
-  configuration files that carried it. The same `/api/agent/v1/` endpoint
+  task ended, or a new Planner of the task replaced it), and before its task
+  shows as ended on every path: a completed or failed ending revokes it after
+  the closeout and before the phase and the final status; the TaskRouter
+  revokes it first on a stop or a cancel and before it writes any final
+  status. Every request also reads the task's status, so an ended (or
+  deleted) task's token is refused whatever that order: the endpoint answers
+  401 and every tool, the room's, the vault's and the explorers' included,
+  `forbidden`. The Planner removes the MCP configuration files that carried
+  it. Once the token is revoked the task must end: a phase or summary write
+  that fails after it still sends the router the final status, with a short
+  summary that names the error. The same `/api/agent/v1/` endpoint
   serves it: a `planner.` token lists and calls the Planner's tools only. A
   call naming another task, a Manager tool called with a Planner's token, or a
   Planner tool with the Manager's, is `forbidden`.
@@ -7917,8 +8467,9 @@ collector task or metadata is created and no user CLI runs. Existing sources run
   preview lists the limits: pushed outputs, processor run outputs, older upgrade
   backups (count and earliest date), and the external lark-chat archive/collector
   files remain. Schema-change backups now exclude `source_events` rows. When
-  enabled, daily message backups keep the newest 7 copies and older copies age
-  out through rotation; when disabled, no new message backup is created.
+  enabled, daily message backups keep only the newest copies, up to the
+  `messages_keep` number (7 by default), and older copies age out through
+  rotation; when disabled, no new message backup is created.
   Upgrade backups are inventoried without returning their paths.
 - **Import report** (`looper msgflow import [--per-file]`): per file, messages
   read, distinct ids, new, already stored or repeated, skipped, skipped by deletion,
@@ -7942,10 +8493,19 @@ collector task or metadata is created and no user CLI runs. Existing sources run
 - **Backups:** a schema-change `pg_dump` keeps the `source_events` schema and
   leaves out its rows. `[backup] messages = "daily"` (off unless the ops file
   says so; no environment variable) writes `looper-<database>-<stamp>.messages.dump`
-  in the same `backups/` directory at most once a day and keeps the newest 7.
-  That suffix cannot match a schema-change dump (`looper-<database>-<stamp>.dump`),
-  so each rotation deletes only its own files. Stopping the service terminates
-  the daily `pg_dump`, kills it if it is still running, and reaps it.
+  in the same `backups/` directory at most once a day and keeps the newest
+  `[backup] messages_keep` copies (an integer from 1 to 60, default 7; file
+  only). Each copy is a `pg_dump` of `source_events`, so the disk cost grows
+  with the message history: up to `messages_keep` times the size of one daily
+  dump. That suffix cannot match a schema-change dump
+  (`looper-<database>-<stamp>.dump`), so each rotation deletes only its own
+  files. To purge, lower `messages_keep` and let the next daily run rotate the
+  excess out, or delete old `*.messages.dump` files from `backups/` directly;
+  schema-change `*.dump` files are the migration recovery point and are rotated
+  by their own retention. The backups directory is owner-only: when it already
+  exists with group or other permissions, Looper tightens it to mode 0700
+  before writing and logs that once. Stopping the service terminates the daily
+  `pg_dump`, kills it if it is still running, and reaps it.
 - **Collection** (`message_collect.py`, migration `message_collection`, order
   1950) is opt-in. Its own default ten-minute cron has a persistent fire slot
   and generation, independent of the bridge rule. Each source runs in a background
@@ -8327,7 +8887,7 @@ leaves nothing behind. It prints counts only.
 
 Operator-only POST operations under `/api/v1/leads/` are `search`, `mark`,
 `delete`, `settings_get`, `settings_put`, `chats` and `set_chat`; API clients
-cannot call them. While `leads.enabled` is absent or false, only settings,
+cannot call them. While `leads.enabled` is stored as a value other than `true` (a missing row is on), only settings,
 lead deletion and chat exclusion with deletion are allowed; other operations
 conflict. Marking a promoted lead conflicts. `leads.mark` opts out of operator
 audit so lead content and inaccuracy notes do not remain in `manager_actions`.
@@ -8508,6 +9068,11 @@ here pushes: the intent push service polls `intents`.
   what a day of the last 24 hours' in-scope events would cost, by the unit costs
   measured on the real path (`extraction.COST_PER_RUN_USD`, about $0.005–0.008
   a run, and `COST_PER_EVENT_USD`, about $0.0002 an event, with the date).
+  On-request recognition preview multiplies those 2026-11-20 unit costs by five
+  (`intent_recognition.RECOGNITION_ESTIMATE_FACTOR`), because a measured recognition
+  of about 100 messages cost about five times that estimate. The actual cost of
+  one recognition can still be several times the corrected estimate. Subscription
+  confirmation and backfill keep the unscaled unit costs.
 - **Backfill** (`looper msgflow leads-backfill --days N`): by default it counts
   the in-scope events (imports included) of the last N days up to where the
   leads subscription started, by chat kind and day, its windows and the
@@ -8527,7 +9092,25 @@ here pushes: the intent push service polls `intents`.
 
 ### Intents
 
-Intent handling is off until `intents.enabled` is true. Extraction subscriptions
+Intent handling is on unless `intents.enabled` is stored as a value other than `true` (a missing row is on).
+Each model-visible or paid part also needs its precondition, a typed state read again on every use
+(`agents/message_parts.py`: `Part`, `Reason`, `PartState`): the recognition contract and tool (`RECOGNITION`)
+need a confirmed intents subscription on a message source that ingests, because preview refuses every request
+without one and a tool that can only refuse teaches the model to reach for it where it cannot run; extraction
+(`EXTRACTION`) needs a confirmed subscription, otherwise a run is `skipped_gate`;
+the leads contract and search tool (`LEADS`) need a message source and at least one stored lead, because a search
+that can only answer "nothing" teaches the model to look where nothing is. A part whose precondition is missing is
+absent: the default Manager's turn input has neither its contract nor its tool, byte-identical to switches stored
+off. `leads.settings_get` and `intents.settings_get` return `parts`, one `{part, present, reason}` per part
+(`reason` is `present`, `switch_off`, `no_message_source`, `no_confirmed_subscription`, `no_leads` or `unreadable`),
+so the settings show why a part is absent. A leads or intents run that extracts only because the kind's switch has
+no stored row (an install that confirmed a subscription before the switches defaulted to on) first stores a notice
+for the operator, once per kind (`message_parts.default_on_notice`): it names the subscription's daily budget, the
+on-request recognition cap and the commands that turn each off, and Needs you lists it under deliveries until it is
+acknowledged, whether or not a dashboard chat is set (that chat, when set, also gets it once). The run calls the
+processor only after the notice is stored; if it cannot be stored, the run ends `failed`, keeps its cursor and the
+next run tries again. Once is enough because the notice stays listed; a stored switch value never triggers it.
+Extraction subscriptions
 write typed suggestions; `IntentPushService` checks for deliveries every ten
 seconds and expiries every five minutes. It sends only to the configured bot's
 operator direct chat, only when that target is offered by the channel and the
@@ -8683,7 +9266,21 @@ The operator-only v1 operations (all POST) are:
   anonymous human-message windows and all sourced lead labels to an ignored or
   external file of mode 600, for local review and count-only intent evaluation.
 - `intent_recognitions.preview`, `start`, `list`, `settings_put`, under
-  `/api/v1/intent_recognitions/`, expose separately opt-in one-off recognition.
+  `/api/v1/intent_recognitions/`, expose one-off recognition, on unless
+  `intents.on_request.enabled` is stored as a value other than `true` (a missing
+  row is on). It spends only when the operator names a chat and a time window,
+  and that request carries the cost cap. Together, runs started in any 24 hours
+  may cost at most `intents.on_request.daily_cap_usd` (default $5, 0 to 100, set
+  by `settings_put` `daily_cap_usd`; a cap below $1 refuses every run): admission,
+  under one lock across sources, sums the runs of every source, finished ones at
+  their cost and a running one at its $1 ceiling, and refuses a run that could
+  take the total past the cap with a typed conflict. Deleting a chat or source
+  deletes its recognition records, and their cost leaves the 24-hour total.
+  Background extraction is bounded separately by each subscription's own daily
+  budget (preset: leads $10, intents $3, triage $3). Leads, intents and
+  recognition on by default add at most $10 + $3 + $5 = $18 per day with one
+  leads and one intents subscription; each further subscription adds its own
+  daily budget. Triage keeps its own switch (off when absent).
   A confirmed intents subscription supplies the project and processor Profile.
   Preview reports the collected human-message count and estimated cost; the
   dashboard and Manager ask for confirmation before starting a background run.
@@ -8856,6 +9453,89 @@ A quiet brief waits for an eligible tick before its catch-up cutoff; otherwise i
 unconsumed digest stays for the next workday. The brief has its own switch and
 still calls `deliver` while the delivery switch is off.
 
+### Needs you: acknowledging items
+
+An acknowledgement ("知道了") is reminder-layer state in `attention_acks` (migration order 2280): one row per
+item key with the item's title, the operator, the channel it came through (`web` or `todo`), a batch id, the filter
+that selected it and a fingerprint of the facts that decide when it shows again. It never stores a source status and
+never changes a source: an intent is built or rejected through `intents.build` / `intents.reject`, a ledger item
+closed through the ledger, a schedule turned off through the schedule update, all as before. Rejecting an intent
+persists a `rejected` state that the recognizer reads for 30 days (`extraction.REJECTED_WITHIN`: the same request is
+merged into the rejected intent instead of raised again); acknowledging persists only its own row, the intent stays
+pending and expires after 24 hours.
+
+`attention.collect()` and `attention.earliest()` read each section, split it into pending and acknowledged items and
+count the pending ones (the source's count less the acknowledged items it read), so the badge, `/todo`, the morning
+brief, the status card and idle checks all follow. A kind with acknowledgements is read up to 500 items before the
+split; a kind without any is read as before. Each section also carries `acknowledged_count` and up to 20
+`acknowledged` items (additive). An acknowledged item shows again as pending by its kind's rule: a schedule for a new
+alert kind at once, and after 24 hours when it failed since; a login for a different failure, or still failing after
+24 hours; an intent when it becomes urgent; a ledger item when it becomes overdue or its due time moves; a single
+delivery when its reason changes; a catch-up gap or message-stream alert when its detail changes or after 24 hours; a
+reminder when its state changes; a vault commit when the commit or reason changes. Gates, confirmations, spend holds,
+failure holds and task Manager reports cannot be acknowledged: `attention.ack` answers `not_ackable` with the
+operation that answers them.
+
+Operations (operator only, level inside): `attention.ack` takes `keys` (1 to 20 item keys) or `filter`
+`{kinds, older_than_days}` with `expect_count`, the number of pending items the operator saw: a different count
+answers conflict and writes nothing; `attention.undo` takes `keys` or a `batch_id`; `attention.intents_reject`
+rejects the pending intents of the same filter shape through `intents.reject`. There is no clear-all: a filter always
+names its kinds. In a chat only the operator's own turn can use `/todo 知道了 <分类>` (a category key or its title in
+the list) and `/todo 撤销` (the newest batch); a group, another sender and an API client are refused as for `/todo`.
+With nothing acknowledged the `/todo` and morning-brief text is unchanged; with acknowledgements one line is added
+at the end (「另有 N 项已确认（在 Needs you 页或用 /todo 撤销 可撤回）」).
+
+The Needs you page calls the same operations. An acknowledgeable item has 「知道了」 (a single delivery says 「已核对」).
+A section has 「全部知道了（N）」, which lists the titles on the page and sends `filter` `{kinds: [that kind]}` with
+`expect_count` equal to the pending count; a conflict says the count changed and reads the summary again. A collapsed
+「已确认（N）」 lists acknowledged items, each with 「撤销」 (`attention.undo` of that key). Intents also offer 「建任务」
+(`intents.build`), 「拒绝」 (`intents.reject`) and 「全部拒绝（N）」 (`attention.intents_reject`). A ledger item offers
+「完成」 (`ledger.action` close). A failing schedule offers 「停用」 (`schedule_admin.update` with `enabled` false).
+Gates, confirmations, spend holds and failure holds keep only the action they already had. The three labels are not
+interchangeable: 「知道了」 stops the reminder and leaves the item unchanged, 「拒绝」 rejects the intent, and 「完成」
+closes the ledger item.
+
+An acknowledged schedule's failure messages and alerts go to the dashboard only while the acknowledgement is
+less than 24 hours old and the alert kind is one it already named; a new kind of alert, an undone acknowledgement and
+a lapsed one send as before. Housekeeping notes items their source no longer lists (`missing_since`, cleared if they
+return) and deletes rows undone, or missing, for 30 days; a source that cannot be read is left alone.
+
+#### The Manager's acknowledgement tools
+
+`looper_attention_list` (read-only), `looper_attention_ack` (actions `preview`, `acknowledge`, `reject`) and `looper_attention_undo` are the default
+Manager's, behind their own switch `attention.manager_ack.enabled` (operator only: `attention.manager_ack_get` /
+`attention.manager_ack_update`, default off, and in effect only while `attention.enabled` is on). Off, the tool list
+and the system prompt are byte-identical to before. They are `RestrictedTool(Audience.OPERATOR)` mounted in
+`_with_operator_tools`, so they are not in `MANAGER_TOOLS` (and so not an API client's tools), they are in
+`OPERATOR_GROUP_DENIED_TOOLS` (the operator's group session does not list them), and each call, and each
+confirmation, checks again that the turn is the operator's own: not autonomous, not a group, `operator_call`.
+
+They add no rule of their own: acknowledging goes through `attention_acks.acknowledge` (so the same count check, the
+same refusal of gates, confirmations, spend holds and failure holds with the operation to use, the same "shows again"
+rules), undo through `attention_acks.undo`, and `reject` (intents only) through `attention_acks.reject_intents`, that
+is `intents.reject`. The tool description says the difference in one line: acknowledging stops the reminders and the
+intent stays pending until it expires; rejecting closes it and the same request is not proposed again for 30 days.
+`looper_attention_list` is how the model reads the list: per kind the pending count and up to 20 items (id, a one-line
+summary, since when), changing nothing, with the same availability as the other two (the operator's own direct chat
+and console turns; never a group, an API client or another person's chat, pinned by tests). The list
+gives every item its kind's fixed label and its id, never a title: a title (a schedule's name, which an API client or a
+group-level task Manager can change; an intent's text; a reminder's text) can come from someone other than the
+operator, so the list holds no such text and does not mark the turn. A preview of ids shows titles and marks the turn
+as holding outside content (every kind). Every acknowledge or reject that covers at least one item, of any kind and in
+any turn, marked or not, shows the confirmation page: a title can reach the model by a read that marks nothing (a
+schedule tool's own list, an earlier turn), so there is no list-to-act path that skips it, and the page says the titles
+may have been written or changed by others. `preview` needs a non-empty
+`keys` list (ids from the list) and shows what exactly those items are (key, kind, title; at most 20), changes nothing,
+and without ids is refused with an error that names the list tool; the model acts with keys or with kinds and
+`expect_count` (the count the list gave).
+
+A turn that holds outside content (`Call.outside`: leads the turn's search found, a session that found leads,
+another person's message, a session mark that cannot be read) does not run an acknowledge or a reject: the tool
+returns a confirmation whose page is generated by the server from its own read (the titles, quoted), and the
+confirmation covers exactly that list; a rejection confirmed after the pending intents changed is refused. Forwarded
+messages and attachments carry no mark on main, so a turn that only read those is a clean turn to this check; a
+`Turn.untrusted` mark would close that. The audit trail keeps the counts and keys of a call, never the titles.
+
 ### Morning brief
 
 On a workday (Monday to Friday; a weekday holiday still sends), at
@@ -8955,9 +9635,34 @@ when the channel has one.
 
 - **Where.** The bot-token Lark channel (`lark_bot`: card JSON 2.0, its
   presses as `card.action.trigger` events on its long connection, answered in
-  the frame's acknowledgement within 2.8 s) and Telegram (an inline keyboard,
-  callback queries). The lark-cli channel and the web chat show the text and
-  are answered by typing.
+  the frame's acknowledgement within 2.8 s), the lark-cli channel (`lark`, below)
+  and Telegram (an inline keyboard, callback queries). The web chat shows the
+  text and is answered by typing.
+- **On the lark-cli channel** cards are sent, replied and updated through
+  lark-cli as the bot (`im +messages-send` / `+messages-reply` with
+  `--msg-type interactive`, `im messages patch`), each through the outbound
+  gateway like a text write (`GatedLarkTransport`, `CardWrites`). While the
+  switch is on the channel adapter runs a second lark-cli consumer for
+  `card.action.trigger` as a task of its own beside the message consumer
+  (lark-cli subscribes to one event per process): the adapter's own supervisor
+  reads the switch every 10 s, stops the consumer when it goes off and starts it
+  again after it died (the pause doubles up to 5 min; the failure is logged), and
+  hands each press, at most 8 at a time, to `_card_action`; the transport maps a
+  press line, dropping a repeated `event_id` and any press whose `action_value`
+  carries no `looper` value. The message stream (`CliTransport.events`) is the
+  plain generator it always was: no queue, no pre-read, no switch read. With the
+  switch off there is no second process and no card. lark-cli acknowledges the callback itself, with no toast
+  or card in its answer, so the checks and the claim are those of `lark_bot`
+  but the answer is a card update: the card is patched to its result, or to a
+  "working" card first when the action outlasts the 2.5 s answer window, and
+  only when the press itself reported that every check passed
+  (`card_actions.press`'s `authorized` event, never inferred from timing); a
+  press that is refused, cannot be checked in time or is cancelled changes
+  nothing, its refusal text can only be logged, and an action that ends without
+  a card puts the card back as it was sent. A result over the platform's 30 KB
+  limit is cut to fit. Operator setup: the app's Callback
+  Configuration must have `card.action.trigger` enabled over the long
+  connection (no URL); lark-cli starts without it and then receives no press, silently: after enabling it, check with one real press.
 - **The table** (`card_actions`; migration `card_actions`): one row per card,
   keyed by the opaque token that is all a button carries (`<token>:<choice>`),
   with its `kind` (`confirmation`, `gate`, `intent`, `ledger`), `subject`, the `digest` of the
@@ -9464,10 +10169,14 @@ before.
   outside it (another path or the home directory) is neither prevented nor
   detected. The checkout and fork are removed even when preparing or running
   the consult fails. Claude Code ignores `fork_dir`: it keeps the fork in its
-  own session store, like every Claude Code session, and Looper leaves it
-  there, since Looper never changes anything in Claude Code's own directory.
-  Its answers
-  are posted as the seat (`via` `consult`, `cc_planner`); its final state,
+  own session store, like every Claude Code session.
+  An operator can pin a Profile for Consult through `model_uses.set`.
+  The runtime and provider must match the finished source session. Each launch
+  validates the actual Worker or Reviewer, the fork and read-only support, and
+  the selected binding's pricing. An invalid selection routes the questions to
+  the Planner. Clearing the pin restores the seat's current Profile.
+  Consult answers are posted as the seat (`via` `consult`, `cc_planner`).
+  Its final state,
   answers and unanswered questions' escalations and notices are stored in
   one transaction, with notifications after commit. A refused state change
   stores nothing, so finishing again cannot post the answers twice. If the
@@ -10162,7 +10871,10 @@ deleted.
 
 ## Data Persistence
 
-PostgreSQL is a hard startup dependency. All data paths:
+PostgreSQL backs every data path. It is still the first startup check, but a
+server whose database cannot be reached no longer exits: `looper serve` stays
+up in a typed degraded state (`looper/agents/degraded.py`) and finishes the
+normal startup once the database answers. All data paths:
 
 | Table | Purpose |
 |---|---|
@@ -10287,14 +10999,18 @@ files and historical rows stay.
 Deployment settings are the ops file, `<runtime root>/ops/server.toml`
 (`looper/ops_config.py`). `--config` on `looper serve`, `doctor`, `config init-ops` and `service install` names
 another file. The keys are `[database] url`, `[server]` `host`, `port`,
-`public_url` and `log_level` (`debug`, `info`, `warning`, `error`), `[backup]`
+`public_url`, `allowed_hosts` (file only; more Host names that may reach a non-loopback bind), `trusted_proxy` (file only, default false; true when a reverse proxy on this machine appends `X-Forwarded-For`, so sign-in limits count its clients), `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
 `pg_dump`, `command` (an argv array; `{dbname}` and `{user}` are filled
 in), `verify_command` (an argv array that lists the dump read on stdin like
-`pg_restore --list`) and `messages` (`"off"` by default, omitted from the file;
-`"daily"` dumps `source_events` once a day into the same backups directory and
-keeps 7 copies; file only), `[operator_notes] root` (an absolute path),
+`pg_restore --list`), `messages` (`"off"` by default, omitted from the file;
+`"daily"` dumps `source_events` once a day into the same backups directory;
+file only) and `messages_keep` (an integer from 1 to 60, default 7, how many
+daily message backups rotation keeps; omitted from the file at the default;
+file only), `[operator_notes] root` (an absolute path),
 `[projects] root` (an absolute parent directory for new projects; file only,
-unset by default), and
+unset by default), `[manager] work_dir` (an absolute base directory for the
+Managers' own work directories; file only, unset by default; see
+[Manager work directories](#manager-work-directories)), and
 `[runtimes] pi` and `dsh` (`"runner"` by default, or explicit `"cli"` opt-outs; file only), and
 `[agent_host] keeper` (`"off"` by default, or `"on"`; file only). Nothing is expanded: no
 variable, no `~`, no include. An unknown key, a wrong type or a bad value
@@ -10340,13 +11056,94 @@ Each successful start increments
 the `control_plane_epoch` key in `system_settings` after the schema check. If the connection
 closes or a health check finds the lock lost, the server
 fences its database pool, closes the HTTP listener, ends its own agents and exits
-with code 75, without updating run records or detaching runs. A health query
-that times out after 5 seconds, or overlaps a loop/process stall reported by
-the watchdog, instead makes ownership uncertain: new agent spawns are fenced
-while the HTTP listener stays open. The lease is rechecked immediately with
-a 15-second query timeout for at most 30 seconds. A clean held-lock reply
-removes only the temporary fence; a missing lock, connection failure, or
-exhausted recheck window takes the terminal exit path. Kept runs are
+with code 75, without updating run records. Proof of loss never detaches runs; an
+unconfirmed loss hands the clean kept runs over first (below). A health query
+that answers `held=True` on the open lock connection confirms the lock whatever
+loop lag the watchdog measured: the lock is session-scoped, so it outlives a
+stalled client and ends only when the database ends the backend or the
+connection drops. `held=False`, a closed lock connection or a connection error
+is proof of loss and takes the terminal exit path at once, while the lock is
+confirmed. Once it is unconfirmed (below), only `held=False` is: the client
+closes the lock connection itself when it cannot send the cancel request for a
+query that timed out, so a closed or failing lock connection then leaves the
+decision to the fresh-connection read. A health query that
+only times out (5 seconds) makes ownership uncertain, a typed degraded state:
+new agent spawns are refused, pooled database transactions are read-only on
+every checkout and every live pooled connection is ended when the state begins
+(an open transaction rolls back), the epoch cannot be bumped, and the HTTP
+listener stays open. Run output is held, not lost (`output_gate`): every write
+of run output (`ClaudeRunRecorder.persist`, its heartbeat and usage checkpoint,
+a Worker's activity rows and room-delivery confirmations) waits for the gate,
+so every runtime's consumer stops taking events whatever it reads from, and
+`iter_lines` and the keeper client's dispatcher also stop reading. A write under
+way when the state begins fails on its ended or read-only connection and is
+written again after recovery with the same `(record_id, seq)`; a key conflict on
+that retry means the first attempt had committed. Where output waits meanwhile:
+a directly started child fills the OS pipe (64 KiB) and the reader buffer and
+blocks in `write`; a kept run's keeper keeps appending to its own log (capped at
+512 MiB) while the client holds at most 64 queued frames and re-reads the rest
+from that log; the SDK runner channel's queue grows only by the rest of the model
+request under way, because the runner turn authorizes no new model request while
+the gate is closed; the Codex app-server channel reads through `iter_lines`; the
+DSH SDK path's reader thread keeps reading, so its queue grows with what that
+process writes during the pause. A write that still fails (any other error)
+marks the run's handle not clean, and `detach` on it returns busy. The
+lease is rechecked every second with a 15-second query timeout. The recheck
+deadline is 30 seconds plus the loop/process stall time measured since the
+uncertainty began, capped at 120 seconds. At the deadline a fresh connection
+asks who holds the lock, and the answer is typed (`HolderRead`): this server's
+own backend (`OURS`) means it stays degraded and asks again every 30 seconds;
+another backend (`OTHER`) or no backend (`NONE`) is a positive read that the
+lock is no longer this server's and takes the terminal exit path. A check that
+gets no answer (`UNKNOWN`: no reply within 30 seconds, a connection or query
+error) says nothing about the holder: the server stays degraded and asks again
+no sooner than 5 seconds later, doubling up to 30 seconds, while the lock
+connection keeps being rechecked in between. Degraded for 10 minutes
+(`UNKNOWN_ALERT_SECONDS`) with the latest check unanswered, it logs an ERROR,
+again every 10 minutes, and still does not exit. Meanwhile a second server
+cannot start: the session lock stays with this server's backend until the
+database ends that backend. If the database ends it and another server takes the
+lock, this server is still degraded (no writes, no spawns) and exits at its next
+answered fresh check. What counts as proof is an allow-list: a lock read of false, a lock connection
+that is closed or fails at the transport level while the lock is still confirmed,
+and a fresh connection's positive read of another holder or none. Everything else
+on the lock connection (a timeout, a statement cancelled by the server's statement
+timeout, any other error) is unknown and is decided by a fresh-connection read.
+A health task that ends with an error is a defect, not a reading, and fails
+closed. A positive reply on the lock connection at any time
+restores spawns and writes. Degraded for 10 minutes
+(`DEGRADED_RESTART_SECONDS`) while the fresh connection still shows this server
+as the holder, the server restarts the planned way while the lock is still its
+own: it detaches the clean kept runs and explorers, leaves the recording proxy
+for handover, fences its pool, releases the lock and exits 75, leaving a
+`degraded_restart` exit record that the next start treats like an unconfirmed
+exit (below).
+
+An exit on an unconfirmed lock (a fresh connection read another backend or none;
+never proof of loss) first detaches the clean kept runs with this server's epoch,
+before it fences the rest: output was paused for the whole degraded state, so a
+clean handle's consumed offset is exact (a handle with a dropped write is not
+clean and is not detached; a consumer held at a write that was under way when
+the state began is not idle, so its detach is busy). A kept stream knows where its consumer waits at the
+paused gate and how many bytes it read and has not handed on, so the record
+names exactly what was processed. These detaches are guarded: a record is
+written only while the keeper's state file still names this server's epoch as
+its controller, and never over an existing record (the outcome is otherwise
+`superseded`), so a server that lost its lock and wakes up late cannot make its
+successor believe a stale offset; the successor adopts only from a record it
+read, so it cannot take the keeper over between the check and the write. The
+recording proxy is left for handover when at least one run was handed over.
+Runs that are not clean, busy, finishing or still starting are fenced as
+before and ended by the next start (`no_detach`). The startup scan tolerates a
+late file in a run directory it removes: it retries, then leaves the directory
+for the next start's scan with a warning. An exit that came from an unconfirmable
+lock (not from proof of loss) leaves a typed record in the runtime root; the
+next start reads it once, holds the interrupted tasks back while the host's
+1-minute load average per CPU is at or above 1.0 (at most 10 minutes), then
+resumes them and adds one activity entry per task naming the delayed steps and
+how long run output was paused (`streams_paused_seconds` in the entry's metadata).
+The adoption window of kept-run candidates (300 seconds) starts after that delayed
+resume, not at startup. On proof of loss, kept runs are
 fenced synchronously before any owned agent cleanup: their sockets close
 without sending a request or touching their files. Command schedule runners
 are also left running: they deliberately start outside `proc_tree.spawn`,
@@ -10374,6 +11171,23 @@ is refused. Installing again replaces the old unit, so a
 database URL that unit carried is gone. The unit stays mode 0600, because it
 can hold API keys.
 
+When the database URL names a loopback host (`localhost`, `127.0.0.1` or
+`::1`) and either the backup command starts with `docker` or a `docker` CLI is
+on PATH, `looper service status` treats the database as Docker-hosted and,
+when the service is not answering or answers with a failing or warning check
+(a degraded service that still exits 0), probes Docker with read-only calls
+only: `docker info` (bounded by a 3 s timeout) says whether the daemon runs,
+then `docker ps` (also bounded by a 3 s timeout) says whether the container
+named by the backup command, or the one publishing the database URL's port,
+is up. If the daemon is down it adds one
+line telling the operator to start Docker Desktop, and if only the container
+is down it names that container; both point at Docker Desktop's "Start Docker
+Desktop when you sign in" setting. The probe never starts Docker or a
+container, and a remote or non-Docker database makes no Docker call and prints
+no extra line. On macOS, `looper service install` adds the same start-at-login
+recommendation once for a Docker-hosted database, without changing any Docker
+setting.
+
 Every process the server starts (an agent's runtime and the MCP servers that
 runtime starts, a schedule gate, a probe, and a git, ps or lark-cli helper)
 starts from an allowlist of the server's environment (`looper/child_env.py`:
@@ -10392,6 +11206,41 @@ A child runs as the server's user, so an agent with a shell can still read
 every file that user can read: the ops file, the operator token, a `.env`,
 the service unit. Isolating that needs a separate OS user or a sandbox, which
 is not done.
+
+### Degraded start with an unreachable database
+
+When the startup database check fails, `looper serve` does not exit and need
+no service-manager restart loop: it opens its HTTP listener at once in a
+typed degraded state and retries the database with exponential backoff
+(1 s, 2 s, 4 s, … capped at 60 s). The wait is interruptible, so a shutdown
+signal during the outage still stops the process promptly. Once a retry
+connects, the same startup steps run in the same order on the already
+listening server — the database pool, schema, lease, agents and channels —
+and the degraded routing is cleared without a port rebind or process
+restart. No lease is acquired and no connection pool is opened while the
+database is unreachable.
+
+While degraded, only file-based and liveness paths work:
+
+- `POST /api/v1/system/health` answers without a credential with the typed
+  body `{"state": "degraded", "reason": "database_unreachable", "since",
+  "attempts", "last_error_class"}` — no URL, host or credential. Every other
+  `/api/` path answers a typed 503 `unavailable` carrying the same reason;
+  the sign-in route and the static dashboard pages keep working, and the
+  dashboard shows a banner it polls from that health body.
+- `looper service status` and `loopercli system health` print the degraded
+  state, how long it has lasted, the retry count and the hint
+  "the database is not reachable — is its container or server running?".
+  Both keep a non-zero exit code while degraded: the process answers, but
+  the service is not healthy.
+- The service log gets one WARNING on each state change (`degraded:
+  database unreachable since …`, and `recovered after …`), plus at most one
+  summary line every ten minutes while retries continue — never one line per
+  retry.
+
+Recovery needs no Looper action: start the database (for example its
+container or server). The retry loop then finishes the startup itself; the
+banner clears on the dashboard's next health poll.
 
 ## Web Dashboard
 
@@ -10416,7 +11265,11 @@ Single-page React app served from `web/dist/` via the built-in HTTP server
 (`looper/agents/http_server.py`). Default port: 8767. An installed wheel has no
 `web/`; it serves the copy staged into the package (`looper/web/dashboard`,
 built by `scripts/stage-dashboard.sh` at release time), and it carries
-`looper/db/schema.sql` the same way.
+`looper/db/schema.sql` the same way. The page still loads during a degraded
+start: a banner polls the unauthenticated health route and shows the
+database outage, the retry count and the recovery hint, clearing itself once
+the server finishes starting (see
+[Degraded start with an unreachable database](#degraded-start-with-an-unreachable-database)).
 
 ### Pages
 
@@ -10431,7 +11284,7 @@ built by `scripts/stage-dashboard.sh` at release time), and it carries
 - **Message stream** (`#messages`, below Schedules): each source's state in words (healthy, degraded, stale, off), its counts and its recent passes with their errors, a switch that turns reading on or off, and, with no source, a form for the collector's directory. It also shows searchable chats with include/exclude switches and seven-day event counts, storage and retention stats, and two-step deletion for a message, a sent-time range or a whole chat, with the external copies that remain. It shows counts only, never message text.
 - **Task chat entry**: every Tasks row and the task detail header show “Talk to this task”, opening the existing `#chat?target=<agent-id>` route with the task’s Planner selected. Availability comes from `operator_chat.targets` (`kind: planner`, matching `task_id`, `can_send: true`), refreshed every 10 seconds while the list is visible. Task detail reads availability once, independently of its task polling; leaving the page aborts a pending read. A task status alone does not imply a live Planner. Without one, the entry has no link and explains that a running Planner is required; loading and failed or malformed availability reads have separate explanations. If the Planner ends after navigation, Chat keeps the selected target and disables its composer on its next target refresh.
 - **Agent history** (`#history/<agent-id>?task=<task-id>`, or `#history?role=<role>` for every recorded run of one role): opened from an Agent Timeline row, Settings → Roles, the Manager install note or the Chat page. The roles are manager, planner, worker, reviewer and processor; `#runs` and `#runs/<role>` redirect here, and a role outside that list opens History with no role filter. A role page lists that role's runs and opens the newest. Its Plugins & skills section shows what the run loaded, and a Runtime catalog skips section lists `metadata.runtime_catalog.skipped` beside it when that list is not empty. One agent's page for the Manager or a Planner starts with "Context & cost": the latest context size, the number of compactions, the total cost and the number of turns. Below them is a sparkline of the context at the end of each of the latest 100 turns, scaled between their lowest and highest value, with a dashed marker on each turn that compacted. A list of the compactions follows (turn, time, trigger, context before → after), then a folded table of the turns. The section is re-read every 10 s. For each Claude run it shows status, model, the run's own tokens (uncached input, cache read, cache write, output), its context at the end (`ctx`), a `compacted` badge, its own cost, the launch command (cwd and argv; a long argument such as the system prompt is shown by its length, and Copy copies the exact command), a collapsible System prompt section with what Looper supplied (the runtime's built-in system prompt is not included): its title shows the prompt's size, its short sha256, an `isolated` badge and, for replace runs, `replaced default`, and inside one line per layer (harness source and version, role recommended or edited, project and background version, task, contract), the model with its source and effort, and the Settings environment variable names, above the full text; runs recorded before the layers existed show the text only. A collapsible Plugins & skills section shows how many plugins and skills the run loaded from the library, with its hash, and how many project skills (from `metadata.project_skills`), and lists each with its short version hash. Then the full transcript, following a running run every 2 s. A running run shows its last output time from the record's heartbeat and is flagged after 2 minutes with no output. While Claude thinks it shows `thinking · ~N tokens` from Claude's `thinking_tokens` events. Those arrive about once a second, so the recorder keeps one row per thinking phase and updates its count in place. Hooks, background tasks and rate limits are shown as one line each, as are a compaction (`Context compacted (auto) · 25.1k → 1.36k tokens`) and a failed compaction attempt. The result line labels Claude's figure as the `session total`. Any other event type is an expandable line. A `/new` is one line, `new session`, with its channel, sender, chat and the session it ended. For a Planner each run is one of its turns, listed above your chat with it and its activity.
-- **Settings**: a folding group at the bottom of the sidebar, one page each (`#settings/<page>`): **LLM Providers** (`providers`: expandable accounts with endpoint editing and model create/edit/delete, price sources and unknown-cost warnings); **Agent Runtimes** (`runtimes`, read-only, as above); **Agent Profiles** (`profiles`: each profile's runtime, provider, model and effort, "agent teams on" when they are, the roles it can run and where it is used, with a form that picks the runtime, then a compatible saved model grouped by provider and labeled with its exact name and protocol; no free-text model fallback, and, for a Claude Code runtime, an "Agent teams" checkbox, checked by default); **Roles** (`roles`: a line naming the roles the server has, then a collapsible row for the Shared defaults (the system layer, which the dashboard calls the shared defaults wherever it names a value's source) and one per role, all closed at first and any number open. Wherever the dashboard names an Agent Profile (these summaries, its dropdowns), it adds " · <effort>" when the profile has an effort its name does not end with already. A closed row is a one-line summary: for the Shared defaults the number of roles, the Agent Profile, spend cap and how many environment variables are set; for a role its job, the Agent Profile in effect and whether it is shared or its own, the Workers' or Reviewers' default limit per task, and "Disabled" or "unsaved" when so. An open role has "Overrides for this role" (its layer, each field saying what applies now and from which layer, with the Workers' "Workers at once in each task (default)" or the Reviewers' "Reviewers at once in each task (default)") and "Role prompt and limits" (the role prompt as one text, with a line saying it is the role layer that Looper combines at launch with the harness, project, task and reply format into the system prompt a run's history shows, reset to the recommended one, max turns, timeout, enabled, and the note that every agent with tools has every tool with `--dangerously-skip-permissions`, or for the processor that it has none; the processor's row has no harness field and notes when the profile in effect cannot run it); closing a row keeps its unsaved edits, and `#settings/roles/<role>` or `#settings/roles/shared` opens that row and scrolls to it); **Skills & MCP** (`catalog`: how many of the imported items are loaded and their size, "Import from this machine" or "Re-import", the last import with what it changed and what it left out, a name filter, and the plugins and skills with their version, size and installs; a change applies to each agent's next run); **Channels** (`channels`: the Telegram and Lark channels, each with its sender allowlist, an add and remove list of Telegram user IDs or Lark open_ids, checked as you type, with blanks and repeats flagged, and, for an enabled channel that does not start, the reason); **Import / Export** (`transfer`: a `looper-config/v4` preview, then apply; an older format is refused). Wherever an Agent Profile is chosen (Roles, a project's settings, a new task's roles) it is the same dropdown, whose last entry, "+ New Agent Profile", opens the form in place and selects what it saves.
+- **Settings**: a folding group at the bottom of the sidebar, one page each (`#settings/<page>`): **LLM Providers** (`providers`: expandable accounts with endpoint editing and model create/edit/delete, price sources and unknown-cost warnings); **Agent Runtimes** (`runtimes`, read-only, as above); **Agent Profiles** (`profiles`: each profile's runtime, provider, model and effort, "agent teams on" when they are, the roles it can run and where it is used, with a form that picks the runtime, then a compatible saved model grouped by provider and labeled with its exact name and protocol; no free-text model fallback, and, for a Claude Code runtime, an "Agent teams" checkbox, checked by default); **模型使用 / Model uses** (`models`: every place Looper calls a model, grouped as `model_uses.list` groups them, with the effective profile, its source layer, constraints, problems and override counts. Each use with no `follows` target carries an inline selector listing its compatible profiles only — a profile that cannot run it stays a disabled option carrying the typed incompatibility reasons — and a reset shown while the use holds a role-layer choice; the selector posts `model_uses.set`, the reset posts `model_uses.clear`, and the section re-reads `model_uses.list` after every write. A `needs_acknowledgement` answer writes nothing and shows an inline confirm step that re-sends the same request with `acknowledge_invalidation: true`. The list's `operator` flag locks every write control on load when the viewer is not the operator (locked selectors use the same disabled style as buttons), with a write-time 403 `operator_only` answer as the fallback that locks them and shows the API's message; the operator-only `outbound_check` row is marked as such. The four processor rows carry an inline note that they share one role layer, so a switch or reset on any one of them changes all four. Uses that follow another (`manager.background`, `manager.handoff`, `consult`, `gate`) have no selector and their follows badge is an in-page link to the target row); **Roles** (`roles`: a line naming the roles the server has, then a collapsible row for the Shared defaults (the system layer, which the dashboard calls the shared defaults wherever it names a value's source) and one per role, all closed at first and any number open. Wherever the dashboard names an Agent Profile (these summaries, its dropdowns), it adds " · <effort>" when the profile has an effort its name does not end with already. A closed row is a one-line summary: for the Shared defaults the number of roles, the Agent Profile, spend cap and how many environment variables are set; for a role its job, the Agent Profile in effect and whether it is shared or its own, the Workers' or Reviewers' default limit per task, and "Disabled" or "unsaved" when so. An open role has "Overrides for this role" (its layer, each field saying what applies now and from which layer, with the Workers' "Workers at once in each task (default)" or the Reviewers' "Reviewers at once in each task (default)") and "Role prompt and limits" (the role prompt as one text, with a line saying it is the role layer that Looper combines at launch with the harness, project, task and reply format into the system prompt a run's history shows, reset to the recommended one, max turns, timeout, enabled, and the note that every agent with tools has every tool with `--dangerously-skip-permissions`, or for the processor that it has none; the processor's row has no harness field and notes when the profile in effect cannot run it); closing a row keeps its unsaved edits, and `#settings/roles/<role>` or `#settings/roles/shared` opens that row and scrolls to it); **Skills & MCP** (`catalog`: how many of the imported items are loaded and their size, "Import from this machine" or "Re-import", the last import with what it changed and what it left out, a name filter, and the plugins and skills with their version, size and installs; a change applies to each agent's next run); **Channels** (`channels`: the Telegram and Lark channels, each with its sender allowlist, an add and remove list of Telegram user IDs or Lark open_ids, checked as you type, with blanks and repeats flagged, and, for an enabled channel that does not start, the reason); **Import / Export** (`transfer`: a `looper-config/v4` preview, then apply; an older format is refused). Wherever an Agent Profile is chosen (Roles, a project's settings, a new task's roles) it is the same dropdown, whose last entry, "+ New Agent Profile", opens the form in place and selects what it saves.
 
 ### Real-Time Updates
 
@@ -10525,10 +11378,28 @@ the running service has keeper mode on, the service manager preserves keepers
 one protocol the target supports, and the adoption contract is unchanged.
 Otherwise it plans `FULL`; a systemd unit whose effective `KillMode` is not
 `process` gets only the reinstall reason before it can keep runs across restarts.
+Any change to a Worker or Reviewer tool declaration (name, description or input
+schema) requires a full restart, and the dry run lists the affected runs.
 If keeper liveness cannot be checked, the
 upgrade refuses. With keeper mode off, previews and full-drain reports retain
 their existing behavior. The upgrade refuses unless it runs with the service's
 own `looper` and checkout.
+
+Before anything is read from the service, drained, stopped or installed (and
+also in `--dry-run`), the upgrade checks the service's ops file with the
+target's own reader. It exports the target's `looper/**/*.py` from the Git ref
+or wheel into a temporary directory, imports that copy's `looper.ops_config` in
+a child interpreter started with `-I`, and calls its `read_file` on the ops
+file named by the unit's `--config`. A section or key the target does not know
+(for example a rollback to a version older than a `[manager]` section) raises
+the target's own `OpsConfigError`; the upgrade then fails with a
+`TargetOpsFileError` that names the target version, quotes that message and
+says what to remove, and nothing on the host changes. A target that has no
+`read_file`, no `ops_config.py`, or does not load is refused the same way,
+unless `--skip-ops-check` (default off) is given. A unit without `--config` has
+no ops file and skips the check. The check runs in the upgrade code of the
+installed version, so it protects rollbacks that start from a version that
+contains it; it cannot protect a rollback started from an older one.
 
 For source checkouts, an upgrade that changes the dashboard exports the target
 commit's web sources and fingerprint hook into a temporary directory, installs
@@ -10654,6 +11525,11 @@ from Settings → API clients, accepted only from a loopback peer with a loopbac
 and a client token is refused on every other `/api/` path; all other
 `/api/` paths, including unknown paths and `OPTIONS`, answer only the operator.
 Only dashboard `OPTIONS` requests return 204 without authentication.
+The one unauthenticated exception is a degraded start: while the database is
+unreachable, `POST /api/v1/system/health` answers with the typed degraded
+body (it carries no private data) and every other `/api/` path gets a typed
+503 `unavailable` with reason `database_unreachable`, before the normal
+credential checks; see [Degraded start with an unreachable database](#degraded-start-with-an-unreachable-database).
 At startup it creates a missing runtime root with mode 0700 and checks that
 the directory is owned by the current user and not writable by group or others
 (an existing 0755 directory is allowed; `looper service install` creates the
@@ -10824,10 +11700,10 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/resident_limits/{get,update}` | POST | `resident_limits.{get,update}` |
 | `/api/v1/clients/{list,create,revoke}` | POST | `clients.{list,create,revoke}` |
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
-| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. |
-| `/api/v1/model_uses/list` | POST | `model_uses.list`. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. |
-| `/api/v1/model_uses/set` | POST | `model_uses.set`. Sets the global (role-layer) Agent Profile of one use through `agent_settings.update_role`, the same write Settings → Roles makes. Refusals are typed in `details.reason`: `unknown_use`, `follows_other_use` (manager.background, manager.handoff, consult and gate have no setting of their own), `unknown_profile`, `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer, so a profile has to run all four. `outbound_check` needs the operator. A change that would make confirmed subscriptions stale (processor, and the leads check for extractions that check items) answers `needs_acknowledgement` with `affected_subscriptions` and writes nothing until `acknowledge_invalidation` is true. `task_manager` takes Claude Code profiles only. Runs already started keep the profile they started with. |
-| `/api/v1/model_uses/clear` | POST | `model_uses.clear`. Removes the use's role-layer choice, with the same refusals, operator requirement and acknowledgement as `model_uses.set`. A use with no built-in profile (`memory_retro`) then shows its `problem` and does not run. |
+| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. `update_role` for `task_manager` refuses a profile that is not Claude Code at save time with `details.reason` `not_claude_code` and writes nothing. |
+| `/api/v1/model_uses/list` | POST | `model_uses.list`. The result also carries `operator`, true only when the caller holds the operator identity; the `uses` payload is identical for every caller, so a non-operator dashboard can lock its write controls on load instead of waiting for a 403, and an API client still reads the full list. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. While routing or the operator profile makes a platform-tools-only session possible, the Manager row also lists a conditional `PLATFORM_TOOLS` requirement and, for a runtime whose adapter lacks that launch mode, the typed `restricted_sessions_unsupported` problem; the row is unchanged when no restricted session can occur. |
+| `/api/v1/model_uses/set` | POST | `model_uses.set` pins a per-use Profile (`consult`, `manager.background`, `gate`) or updates the use's role layer through `agent_settings.update_role`. `consult`, `manager.background`, `gate` and `outbound_check` require operator identity; `manager.background` and `gate` require enforced read-only (`READ_ONLY_ENFORCED`). Typed refusal reasons include `unknown_use`, `follows_other_use`, `requires_previous_session_author`, `unknown_profile` and `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer. A change that would invalidate confirmed subscriptions answers `needs_acknowledgement` with `affected_subscriptions` and writes only after `acknowledge_invalidation` is true. Runs already started keep their Profile. Manager selections can carry the advisory `restricted_sessions_unsupported` warning with a message and fixes. |
+| `/api/v1/model_uses/clear` | POST | `model_uses.clear` removes a per-use pin (`consult`, `manager.background`, `gate`) or the use's role-layer choice. The operator requirements, refusal reasons and acknowledgement match `model_uses.set`. A cleared pin follows its default target again. `memory_retro` requires an explicit Profile. |
 | `/api/v1/models/{get,add_many}` | POST | `models.{get,add_many}` |
 | `/api/v1/profiles/{create,update,delete,prompt_preview}` | POST | `profiles.{create,update,delete,prompt_preview}` |
 | `/api/v1/project_knowledge/{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` | POST | `project_knowledge.{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` |
@@ -10902,10 +11778,9 @@ over 20,000 characters, invalid spend caps, credential-like variables, more than
 `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` return 400 without partial writes. Concurrency is 1–64 and
 belongs only to global worker/reviewer role layers, not project layers or manager/planner layers.
 
-Operators execute these writes in one call, using the dashboard's existing dialogs. Clients receive
-202 `needs_confirmation` for shared-default updates, concurrency updates, raised/lifted effective spend
-caps, profile deletion and role-template deletion; the client confirms its own request with `POST /api/v1/confirm` in the same
-client/session (not an operator approval). Gate replies/end and wait controls execute directly. Client management is operator-only,
+Operators execute these writes in one call, using the dashboard's existing dialogs. An API client is refused
+them, except a gate reply or end on a task it created ([client write policy](#api-client-write-policy)), which
+executes directly. Client management is operator-only,
 with `Cache-Control: no-store` on responses; never log its one-time create token.
 
 The following request bodies illustrate the field nesting. Identifiers are placeholders for existing
@@ -11086,7 +11961,9 @@ the token only to that URL and never follows a redirect.
 - **Commands.** Each operation of `/api/v1/openapi.json` becomes a command at run time, so a new operation needs no
   command-line code; `loopercli --help` lists them. Hand-written are `login`, `confirm`, `chat`, `wait` and `skill`, and
   the aliases `create`, `list`, `status`, `pipeline`, `start`, `stop` and `delete` for the common task operations; stage 2a adds
-  `auth set-password` / `clear-password`, `doctor` and `config export` / `import`. Generated client-management
+  `auth set-password` / `clear-password`, `doctor`, `system health` and `config export` / `import`. `system health`
+  reads the liveness route directly without the OpenAPI document, so it still works while a degraded start answers
+  only liveness: it prints the degraded state, duration, retry count and the database hint, and exits non-zero. Generated client-management
   commands are `loopercli clients list`, `loopercli clients create --name NAME` and
   `loopercli clients revoke --client-id ID`. They require operator authentication via `--url URL` and
   `--operator-token-file PATH` (default stdin), never save that token, and create prints the new client token once.
@@ -11145,6 +12022,45 @@ goes through the API and `loopercli`. `looper config export` / `import` have bee
 `loopercli config export` / `import` replacements require the running service. The dashboard, Telegram and Lark
 keep their existing entry points and share the same configuration core.
 
+## Running review tests on the runner pool
+
+A reviewer who owes a test run, or a mutation check, can run it on the self-hosted runner pool instead of a laptop
+with the manually dispatched `Review tests` workflow (`.github/workflows/review-tests.yml`). It is dispatch-only (no
+pull request, push or schedule trigger), has a read-only token and no secrets, and only checks out an existing
+branch of this repository. Its inputs reach the shell through environment variables after a regex check, never
+through script text. The job sets `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache` and checks that Python starts without
+`LD_LIBRARY_PATH`, so child processes started with a clean environment can load Python's shared library on the pool
+(see the runner pool doc's "Python's shared library" section once it lands).
+
+### How a reviewer uses it
+
+Dispatch it for the branch under review. `gh workflow run` prints the URL of the run it created; follow and
+download exactly that run. Do not look the run up with `gh run list --limit 1`: another dispatch, yours or another
+reviewer's, can be listed first, and the result you record would belong to a different run.
+
+```bash
+gh workflow run review-tests.yml --ref main -f ref=<branch> -f pytest_args="tests/test_x.py -k name" -f expect=pass
+# prints: https://github.com/<owner>/<repo>/actions/runs/<run-id>
+gh run watch <run-id> --exit-status
+gh run download <run-id> -n review-tests
+```
+
+The step summary of the run lists the branch, the checked-out commit SHA, `pytest_args` and `expect`. Compare the
+SHA with the head of the pull request (or with the single mutation commit's parent) before you record a verdict.
+
+For a mutation check, a reviewer never pushes to the implementer's branch. Push a throwaway branch
+`review/<pr>-<mutation>` that holds only the mutation commit on top of the PR head and dispatch with `expect=fail`.
+The job succeeds only when the selected tests fail: pytest exits non-zero and the junit file shows at least one
+failure and no errors. A collection error or a missing junit file is not a caught mutation and fails the job.
+`expect=fail` is accepted only for refs under the fixed prefix `review/`; any other branch with `expect=fail` is
+refused before checkout. A `review/<pr>-<mutation>` branch holds only the mutation commit, is deleted right after the
+run (`git push origin --delete review/<pr>-<mutation>`), and never gets a pull request: a pull request would run
+regular CI on mutated code and could be merged by mistake.
+With `expect=pass` (the default) the job succeeds only when pytest exits 0.
+
+The run uses the same PostgreSQL service and Python version as the CI shards. `pytest_args` accepts only plain
+characters (letters, digits and `_ . / : = , @ [ ] - ` and space).
+
 ## Configuration
 
 Agent behavior is configured via the `role_configs` table (Settings → Roles); the harness, Agent Profile
@@ -11152,7 +12068,9 @@ Agent behavior is configured via the `role_configs` table (Settings → Roles); 
 and so are the [concurrency limits](#concurrency-limits):
 
 - **system_prompt**: The role prompt: what this kind of agent is responsible for
-- **max_turns**: Maximum conversation turns (0 = unlimited)
+- **max_turns**: On Claude Code, the agent turns of one run (`--max-turns`; 0 = unlimited). On the DSH,
+  Pi and API runtimes, the model requests of one turn or one-shot run (0 = the default 10,000; at most
+  100,000)
 - **timeout_seconds**: Execution timeout. For workers it limits one Claude
   run's total time (default 86400, 0 = no limit). Workers read
   `timeout_seconds` and `max_turns` for every run, so an edit applies to the
@@ -11417,7 +12335,19 @@ implementation supplies it and is retested.
   (`app_id_env` and `app_secret_env`, from before, are dropped from the row at
   startup, and from an imported file; a row without `profile` gets an empty
   one, so Settings shows the field). It receives with `lark-cli event
-  consume im.message.receive_v1 --as bot`, one flat JSON event per line. It
+  consume im.message.receive_v1 --as bot`, one flat JSON event per line.
+  It reads lines up to a cap of 4 MiB by default (an assumption: no official
+  figure was found; the channel's optional `max_event_bytes`, an integer from
+  65536 to 67108864, changes it, and a value outside that range is ignored
+  with one warning). A longer line is never buffered whole and never stops the
+  stream: the message id and chat are read from its first bytes, and the
+  message is fetched by id and handled like any other event (same dedup,
+  allowlist and attachment handling). When that fails, or the fetched message
+  is still over the cap, an allowlisted sender in a direct chat (or in a group,
+  when the fetched message @-mentions the bot) gets one short reply per message
+  id, and a `too_large` record (chat, time, message id and size, never the
+  content) appears with the catch-up records in system status and the
+  attention list. It
   handles direct messages (`chat_type` `p2p`) and, in a group chat (`group`),
   only a message that @-mentions the bot: one whose `mentions` hold the bot's
   own open_id (from the bot's info at startup; never a match on names).
@@ -11540,7 +12470,11 @@ implementation supplies it and is retested.
   attachment paths, including filenames with spaces and Unicode. Dashboard
   turns with attachments show the final answer without streaming text deltas,
   so a path split across chunks cannot escape redaction. With `channels.outbound.enabled` off (the default),
-  Lark and Telegram retain their original calls and write no new outbox rows. Settings → Chat reads and updates
+  Lark and Telegram send answers directly. A definite pre-send failure or rate limit retries within the outbox
+  limits. An exhausted retryable answer stays unsettled with a terminal checkpoint. The journal records
+  completed Telegram chunks so replay resumes from the next chunk. An unkeyed send whose outcome is unknown
+  is surfaced as uncertain. Failed answers close any open status line with a send failure and record a
+  terminal row for Needs you. Successful direct sends create no outbox rows. Settings → Chat reads and updates
   `outbound_enabled` through the separate operator-only `outbound_gateway.get/update` operations; the existing
   `chat_settings` response fields, accepted writes and Manager tools remain unchanged. Gateway updates are
   high-risk operations with confirmation for callers that require it; null restores each field's default.
@@ -11566,13 +12500,18 @@ implementation supplies it and is retested.
   retries; a database failure releases the app's shared slot and defers the unsent row without spending a retry
   or tripping the platform breaker. A successful send retries its state write independently without another
   platform call; claim tokens make a lost claim acknowledgement safe to retry. Restart recovery reuses the same
-  key within the window. Callers wait at most 30 seconds for a receipt,
-  while queued work continues, including after the switch is turned off. Startup also recovers unfinished
+  key within the window. Journaled answer bodies, including text sent after a rejected card, wait for a final receipt before closing
+  the status line. Only success settles the answer. A terminal failure checkpoint keeps replay from sending again. Other callers wait at most 30 seconds for a receipt. Queued work continues after the switch is
+  turned off. Failed and uncertain answer rows appear in Needs you, where the operator can acknowledge them.
+  Startup also recovers unfinished
   rows with the switch off in a background task with a 30-second probe/recovery deadline; unavailability adds no warning
   and cannot block legacy startup, receiving or catch-up. An empty disabled outbox performs no recovery writes. Waiters share in-process
   completion futures; the scanner sleeps until the earliest unblocked retry or new work. Notifications can
-  carry a caller-supplied event key to deduplicate retries. An insert failure logs a warning and falls back to the gateway. Status
-  edits and reactions use the gateway alone; Telegram's first status message uses the outbox.
+  carry a caller-supplied event key to deduplicate retries. A failed insert leaves a journaled answer
+  unsettled for replay. Other calls fall back to the gateway. Status edits and reactions use the gateway
+  alone; Telegram's first status message uses the outbox.
+  During graceful shutdown, Telegram outboxes share up to five seconds within the service's shutdown
+  budget to record successful responses for sends already in the transport, without resending them.
   Housekeeping retains sent rows for seven days and other rows
   for thirty. The CLI mapping for real HTTP 429 remains unverified on the real platform. Dashboard metrics
   follow separately; the standalone probe remains independent.
@@ -11581,7 +12520,7 @@ implementation supplies it and is retested.
   | --- | --- |
   | Non-polling `GatedRequest(HTTPXRequest)` | `sendMessage`, `editMessageText`, `setMessageReaction`, `sendDocument`, `sendPhoto`, `sendChatAction`, `setMyCommands` and `answerCallbackQuery` use the gateway, with limits shared by bot identity. Edits use `chat_id:message_id`. Reads and durable `PollingRequest` bypass it. |
   | Answers, notices, progress, command replies, posts, cards and notifications | Each chunk enters the outbox. Envelope ids derive stable per-chunk keys; caller keys win for posts and notifications. A rejected formatted chunk or card can replace only its own row's body with plain text. Earlier chunks are retained. The existing MarkdownV2 format stays in use; the same outbox rule covers HTML bodies. |
-  | Lost responses and restart | Telegram has no platform idempotency key: unknown attempts become `uncertain`, and every row left `sending` after a crash becomes `uncertain`, without resending. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; other 4xx responses are rejected. |
+  | Lost responses and restart | Telegram has no platform idempotency key. An unknown attempt, and a `sending` row that already has an attempt timestamp, becomes `uncertain` and is not resent. A `sending` row with no attempt timestamp has not reached the platform: recovery returns it to pending and the next start sends it once. A graceful stop or a cancellation after the timestamp but before the platform call also sends once. A delivery task cancelled before it starts is released by the scanner that is still running, and that row is sent once; a cancel after the platform has accepted the call is not released. Its platform dedupe window is zero. Explicit 429s (including JSON `parameters.retry_after`) and pre-send connection failures can retry; other 4xx responses are rejected. |
 
   Telegram uses the same configurable per-bot limits; there are no hardcoded per-chat caps.
   The [official FAQ](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)
@@ -11669,7 +12608,32 @@ implementation supplies it and is retested.
   Catch-up items in Attention read only `registry.catchup_checks()`, without
   additional status checks or their PostgreSQL reads. Dropped windows remain visible for
   `DELIVERY_WINDOW` (72 hours) from `recorded_at`; reads filter expired entries
-  and inbox status refreshes clean them up. There is no acknowledgement control.
+  and inbox status refreshes clean them up. A catch-up gap can be acknowledged like any Needs you item
+  ([Needs you: acknowledging items](#needs-you-acknowledging-items)); it shows again when its detail changes or after 24 hours.
+  **What the operator sees.** Each startup or retry pass that did not handle
+  messages writes one typed record per chat to the same inbox
+  (`catchup_unhandled`): chat id, chat name when observed, message count (unknown
+  for a window that was dropped without listing), oldest and newest time, and a
+  reason: `too_old` (older than the recovery start or the age cap),
+  `boundary_expired` (the restart boundary had expired) or `failure` (a window
+  dropped after a listing failure, with the drop reason in `detail`). Only
+  messages addressed to the bot (direct, or a group mention) that no earlier
+  pass handled are counted. Message ids and window keys already recorded are
+  remembered for `DELIVERY_WINDOW`, so replaying the same loss after a restart
+  adds nothing. `system.status.channels.<channel-id>.catchup.unhandled` lists the
+  records (omitted while there are none) and a dropped window a record covers
+  carries its `record_id`; the self-check shows the record instead of that window
+  (`lark_catchup:<channel>:record:<id>`).
+  After the records are written the adapter sends the operator one direct message
+  from the bot (the channel's `operator_sender_id`; never a chat, and nothing is
+  sent while that id is unset or not a user id): the chats by name, the message
+  counts, the time span and a request to forward what is still needed. Records are
+  marked noticed before the send, so a restart or a later pass does not repeat
+  it; a record written while no operator id is set is announced by the first pass
+  after one is set. Acknowledging the record's Needs you item
+  ([Needs you: acknowledging items](#needs-you-acknowledging-items)) turns its
+  self-check row to `ok`, under the same rule that lists the item again (its text
+  changes, or 24 hours pass).
   Thread containers use the same raw history API;
   no message search or search scopes are required. Raw parent/root ids take the
   same gate routing path as live replies.

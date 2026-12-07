@@ -37,7 +37,7 @@ def test_the_worker_recorder_keeps_the_skill_call_intact_and_the_usage_query_rea
     async def _test(pool: Any) -> None:
         world: World = await _world(pool, name="probe-skill")
         task = await world.task()
-        launch = Launch(AgentSettings(profile=builtin_resolved_profile()))
+        launch = Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager")
         # The Worker's recorder: whole process, no ``keep`` filter.
         async with ClaudeRunRecorder(agent_id="worker-probe", task_id=task, command=["claude"], cwd="/scratch/cwd",
                                      input_text="use the skill", launch=launch, whole_process=True) as recorder:
