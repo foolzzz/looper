@@ -531,6 +531,11 @@ def _stripped_document():
     # The per-message steer additions are optional and off by default; the frozen surface is the one without them.
     request_schema = send["requestBody"]["content"]["application/json"]["schema"]
     request_schema["properties"].pop("delivery")
+    assert "composition" in request_schema["properties"]
+    request_schema["properties"].pop("composition")
+    send["description"] = send["description"].replace(
+        "An optional composition says the page typed this text in the input box or that it came from a paste, "
+        "attachment, quote, forward, link or tool result; omitted, the message is not treated as typed. ", "")
     send["description"] = send["description"].replace(
         "delivery=steer asks to join the default Manager's running reply now (queue, the default, waits for its own "
         "turn); it conflicts with mid_turn_input_off when mid-turn input is off and is invalid with attachments or "

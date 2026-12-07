@@ -36,7 +36,7 @@ from typing import Any
 from ...db import agent_sessions as db_agent_sessions, system_settings
 from ...db import agent_setting_layers as db_layers, profile_registry as db_profiles, role_configs as db_roles
 from ...db import projects as db_projects
-from .. import agent_settings, processor_provider_notice, projects, schedules, scheduler_settings, vault, wait_service, waits
+from .. import agent_settings, processor_provider_notice, projects, schedules, scheduler_settings, task_provenance, vault, wait_service, waits
 from ..advice_lint import mask_secrets
 from ..log_redaction import redact
 from ..agent_settings import (
@@ -46,6 +46,7 @@ from ..agent_settings import (
 from ..agent_settings import default_concurrency, index_layers, layer_update, resolve
 from ..llmrec import settings as llmrec_settings
 from ..project_execution import format_usd
+from ..task_provenance import Provenance
 from ..tiers.journal import clip
 from ..tiers.worker import recheck_limits
 from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn, prompt_fields
@@ -691,18 +692,21 @@ async def _read(place: _Place) -> dict[str, Any]:
     return await answered(agent_settings.project_settings_view(place.project_id))
 
 
-async def _write(place: _Place, data: dict[str, Any],
+async def _write(place: _Place, data: dict[str, Any], provenance: Provenance,
                  expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
-    """Set the place's layer as the dashboard does; the view it answers with (as ``_read``). With ``expected_env``,
-    only while the layer's environment is that one (``db_layers.EnvChanged`` otherwise)."""
+    """Set the place's layer as the dashboard does, its prompt texts marked with ``provenance``; the view it answers
+    with (as ``_read``). With ``expected_env``, only while the layer's environment is that one
+    (``db_layers.EnvChanged`` otherwise)."""
+    checked, own = _checked(place, data), (await _layers(place)).get((place.layer, place.role), EMPTY_LAYER)
+    texts = tuple((checked.get(name), getattr(own, name)) for name in ("harness_prompt", "boundaries"))
     if place.layer is Layer.SYSTEM:
-        return await answered(agent_settings.update_system(data, expected_env=expected_env))
+        return await task_provenance.write_prompt(provenance, texts, lambda: answered(
+            agent_settings.update_system(data, expected_env=expected_env)))
     if place.layer is Layer.ROLE:
-        return await answered(agent_settings.update_role(place.role.value if place.role else "", data,
-                                                         expected_env=expected_env))
-    return await answered(agent_settings.update_project(place.project_id or "", data,
-                                                        role=place.role.value if place.role else None,
-                                                        expected_env=expected_env))
+        return await task_provenance.write_prompt(provenance, texts, lambda: answered(
+            agent_settings.update_role(place.role.value if place.role else "", data, expected_env=expected_env)))
+    return await task_provenance.write_prompt(provenance, texts, lambda: answered(agent_settings.update_project(
+        place.project_id or "", data, role=place.role.value if place.role else None, expected_env=expected_env)))
 
 
 def _own(place: _Place, view: Mapping[str, Any]) -> dict[str, Any]:
@@ -743,7 +747,7 @@ async def _set(call: Call) -> dict[str, Any]:
     timeout_before = await _timeout(place)
     try:
         # The write compares the environment again in its own transaction: a change since the read above wins.
-        view = await _write(place, data, expected_env) if data else None
+        view = await _write(place, data, call.provenance, expected_env) if data else None
     except db_layers.EnvChanged:
         raise OpError(ErrorCode.CONFLICT, _ENV_CHANGED) from None
     if "timeout_seconds" in values and place.role is not None:

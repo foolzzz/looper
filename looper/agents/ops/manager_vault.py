@@ -18,6 +18,7 @@ import hashlib
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from ...db.tasks import UntrustedInput
 from .. import vault
 from . import Audience, Call, ErrorCode, OpError, RestrictedTool, Risk
 from . import leads as ops_leads
@@ -77,16 +78,22 @@ async def read_answer(arguments: Mapping[str, Any]) -> tuple[dict[str, Any], lis
     return await vault.model_result(config, answer), [(note["path"], note["content"])]
 
 
-async def _search(call: Call) -> dict[str, Any]:
-    answer, texts = await search_answer(call.arguments)
+async def _taken(call: Call, answer: dict[str, Any], texts: list[tuple[str, str]]) -> dict[str, Any]:
+    """The answer of the Manager's own call: its texts go to the group backstop, and a note of the inbox marks the
+    turn (``Turn.untrusted``), whether or not the fence is on."""
+    config = await _config()
+    if any(vault.imported(config, path) for path, _ in texts):
+        call.turn.untrusted.add(UntrustedInput.VAULT_INBOX)
     _remember(call.manager_id, texts)
     return answer
+
+
+async def _search(call: Call) -> dict[str, Any]:
+    return await _taken(call, *await search_answer(call.arguments))
 
 
 async def _read(call: Call) -> dict[str, Any]:
-    answer, texts = await read_answer(call.arguments)
-    _remember(call.manager_id, texts)
-    return answer
+    return await _taken(call, *await read_answer(call.arguments))
 
 
 _SCHEMAS = {tool.name: tool.schema for tool in TASK_TOOLS}

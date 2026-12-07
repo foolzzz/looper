@@ -23,6 +23,7 @@ from tests.test_manager_config_tools_db import _ok, _trail
 from tests.test_manager_ops import _Clock
 from tests.test_ops_tasks_db import _Chat, _error, _project, _task
 from tests.test_catalog_db import _call
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -167,15 +168,15 @@ def test_command_confirmation_is_bound_to_the_schedule_and_configuration(
                 async def change_before_lock(conn: Any, schedule_id: str) -> Any:
                     # Edit after the operation resolves its target, just before its execution lock.
                     monkeypatch.setattr(db_schedules, "lock_schedule", lock)
-                    await schedules.update_schedule(sid, {"command": "exit 7"})
+                    await schedules.update_schedule(sid, {"command": "exit 7"}, provenance=DIRECT)
                     return await lock(conn, schedule_id)
 
                 monkeypatch.setattr(db_schedules, "lock_schedule", change_before_lock)
             elif when == "name-reused":
-                await schedules.update_schedule(sid, {"name": "renamed"})
+                await schedules.update_schedule(sid, {"name": "renamed"}, provenance=DIRECT)
                 await _schedule(project, "pull", kind="command", command="exit 7", requirement="")
             else:
-                await schedules.update_schedule(sid, {"command": "exit 7"})
+                await schedules.update_schedule(sid, {"command": "exit 7"}, provenance=DIRECT)
 
             refused = await _confirm(chat, asked)
             assert _error(refused) == "conflict", refused
@@ -226,7 +227,7 @@ def test_client_command_confirmation_rejects_changed_environment_values(
         try:
             asked = await client.call(OPERATOR, "s1", TOOL, {"action": action, "schedule": sid})
             assert asked["status"] == "needs_confirmation", asked
-            await schedules.update_schedule(sid, {"env": {"MODE": "apply"}})
+            await schedules.update_schedule(sid, {"env": {"MODE": "apply"}}, provenance=DIRECT)
             refused = await client.confirm(OPERATOR, "s1", asked["confirmation_id"])
             assert _error(refused) == "conflict", refused
             assert await _starting_state(pool, sid) == (False, 0)
@@ -264,9 +265,10 @@ async def _schedule(project: dict[str, Any], name: str, cron: str = "0 9 * * 1-5
 
     created = (await schedules.create_schedule(project["id"], {
         "name": name, "cron": cron, "timezone": "America/Los_Angeles", "requirement": "Look at the alerts.",
-        **fields}))["schedule"]
+        **fields}, provenance=DIRECT))["schedule"]
     if enabled:
-        created = (await schedules.update_schedule(created["schedule_id"], {"enabled": True}))["schedule"]
+        created = (await schedules.update_schedule(created["schedule_id"], {"enabled": True},
+            provenance=DIRECT))["schedule"]
     return created
 
 
@@ -429,18 +431,18 @@ def test_a_confirmed_directory_change_is_refused_when_what_it_showed_changed(mon
         (asked,) = await chat.say("改目录", ("looper_projects", arguments))
         assert asked["status"] == "needs_confirmation", asked
         if change == "command_edited":
-            await schedules.update_schedule(sid, {"command": "git fetch"})
+            await schedules.update_schedule(sid, {"command": "git fetch"}, provenance=DIRECT)
         elif change == "env_edited":
-            await schedules.update_schedule(sid, {"env": {"MODE": "dry-run"}})
+            await schedules.update_schedule(sid, {"env": {"MODE": "dry-run"}}, provenance=DIRECT)
         elif change == "env_file_edited":
             env_file = tmp_path / "pull.env"
             env_file.write_text("MODE=dry-run\n")
-            await schedules.update_schedule(sid, {"env_file": str(env_file)})
+            await schedules.update_schedule(sid, {"env_file": str(env_file)}, provenance=DIRECT)
         elif change == "schedule_enabled":
             other = await _schedule(project, "other", kind="command", command="exit 0", requirement="")
-            await schedules.update_schedule(other["schedule_id"], {"enabled": True})
+            await schedules.update_schedule(other["schedule_id"], {"enabled": True}, provenance=DIRECT)
         elif change == "schedule_disabled":
-            await schedules.update_schedule(sid, {"enabled": False})
+            await schedules.update_schedule(sid, {"enabled": False}, provenance=DIRECT)
         elif change == "queued_started":
             await pool.execute("UPDATE schedule_runs SET status='running' WHERE id=$1", run_id)
         else:
@@ -1146,7 +1148,7 @@ def test_confirmed_command_edit_is_refused_when_the_schedule_changed(monkeypatch
         (asked,) = await chat.say("修改命令", (TOOL, {"action": "update", "schedule": sid,
                                                     "fields": {"command": "exit 7"}}))
         assert asked["status"] == "needs_confirmation", asked
-        await schedules.update_schedule(sid, changed)
+        await schedules.update_schedule(sid, changed, provenance=DIRECT)
         refused = await _confirm(chat, asked)
         assert _error(refused) == "conflict", refused
         assert refused["error"]["message"] == "the schedule configuration changed; run the tool again to ask for confirmation"

@@ -9,6 +9,7 @@ from looper.agents import managers_api, schedules
 from looper.db import managers, tasks, role_templates, schedules as db_schedules
 from tests.db_support import DSN
 from tests.schedule_support import run_scheduled
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 OWNER = "manager-example"
@@ -77,7 +78,8 @@ def test_invalid_inputs_once(monkeypatch, tmp_path, inputs, reason):
         await setup(env)
         with pytest.raises(schedules.RequestError, match=reason):
             await schedules.create_schedule(env.project_id, {"name": "Example", "cron": "0 9 * * *",
-                "requirement": "Report", "manager_id": OWNER, "template_key": "report", "template_inputs": inputs})
+                "requirement": "Report", "manager_id": OWNER, "template_key": "report", "template_inputs": inputs},
+                provenance=DIRECT)
         assert await env.pool.fetchval("SELECT count(*) FROM schedules") == 0
     run_scheduled(test, monkeypatch, tmp_path)
 
@@ -89,7 +91,8 @@ def test_regex_subprocess_boundary(monkeypatch, tmp_path, pattern, value, reason
         await setup(env, inputs=[{"key": "url", "label": "Source", "pattern": pattern}])
         with pytest.raises(schedules.RequestError, match=reason):
             await schedules.create_schedule(env.project_id, {"name": "Report", "cron": "0 9 * * *",
-                "requirement": "Report", "manager_id": OWNER, "template_key": "report", "template_inputs": {"url": value}})
+                "requirement": "Report", "manager_id": OWNER, "template_key": "report", "template_inputs": {"url": value}},
+                provenance=DIRECT)
     run_scheduled(test, monkeypatch, tmp_path)
 
 
@@ -123,7 +126,7 @@ def test_fixed_settings_and_mutable_dependencies(monkeypatch, tmp_path, change, 
                 await env.pool.execute("UPDATE projects SET planner_roles='on' WHERE id=$1", env.project_id)
                 await env.pool.execute("UPDATE project_role_templates SET items='{missing}'")
         with pytest.raises(schedules.RequestError, match=reason):
-            await schedules.create_schedule(env.project_id, row)
+            await schedules.create_schedule(env.project_id, row, provenance=DIRECT)
         assert await env.pool.fetchval("SELECT count(*) FROM schedules") == 0
     run_scheduled(test, monkeypatch, tmp_path)
 
@@ -133,16 +136,19 @@ def test_policy_clear_and_patch_validation(monkeypatch, tmp_path):
         await setup(env)
         await env.pool.execute("UPDATE managers SET task_policy='templates_only' WHERE id=$1", OWNER)
         with pytest.raises(schedules.RequestError, match="requires a template"):
-            await schedules.create_schedule(env.project_id, {"name": "No template", "cron": "0 9 * * *", "requirement": "Report", "manager_id": OWNER})
+            await schedules.create_schedule(env.project_id, {"name": "No template", "cron": "0 9 * * *", "requirement": "Report", "manager_id": OWNER},
+                provenance=DIRECT)
         schedule = await create(env)
-        assert (await schedules.update_schedule(schedule["schedule_id"], {"enabled": True}))["schedule"]["enabled"]
+        assert (await schedules.update_schedule(schedule["schedule_id"], {"enabled": True},
+            provenance=DIRECT))["schedule"]["enabled"]
         with pytest.raises(schedules.RequestError, match="requires a template"):
-            await schedules.update_schedule(schedule["schedule_id"], {"template_key": None})
+            await schedules.update_schedule(schedule["schedule_id"], {"template_key": None}, provenance=DIRECT)
         await env.pool.execute("UPDATE managers SET task_policy='free' WHERE id=$1", OWNER)
-        cleared = (await schedules.update_schedule(schedule["schedule_id"], {"template_key": None}))["schedule"]
+        cleared = (await schedules.update_schedule(schedule["schedule_id"], {"template_key": None},
+            provenance=DIRECT))["schedule"]
         assert cleared["template_key"] is None and cleared["template_inputs"] == {}
         with pytest.raises(schedules.RequestError, match="go with"):
-            await schedules.update_schedule(schedule["schedule_id"], {"template_inputs": {}})
+            await schedules.update_schedule(schedule["schedule_id"], {"template_inputs": {}}, provenance=DIRECT)
     run_scheduled(test, monkeypatch, tmp_path)
 
 
@@ -156,7 +162,7 @@ def test_changed_dependency_and_insert_failure_leave_zero_task_writes(monkeypatc
         await managers.put_template(OWNER, "report", {"name": "Report", "inputs": [INPUT]})
         from looper.db import agent_setting_layers
         monkeypatch.setattr(agent_setting_layers, "set_task_limits", AsyncMock(side_effect=ValueError("insert refused")))
-        await schedules.update_schedule(schedule["schedule_id"], {"task_limits": {"worker": 2}})
+        await schedules.update_schedule(schedule["schedule_id"], {"task_limits": {"worker": 2}}, provenance=DIRECT)
         run = await fire(env, schedule)
         assert run["status"] == "failed" and "insert refused" in run["error"]
         for table in ("tasks", "task_roles", "task_profile_overrides", "task_concurrency_limits"):
@@ -211,7 +217,8 @@ def test_render_once_context_headroom_and_mode_fallback(monkeypatch, tmp_path):
             carried=[Carried("old", "failed", env.clock(), "c" * 20000)])
         assert len(text) <= TASK_REQUIREMENT_LIMIT and "gggg" in text and "cccc" in text
         with pytest.raises(schedules.RequestError, match="rendered"):
-            await schedules.update_schedule(schedule["schedule_id"], {"requirement": "r" * schedules.REQUIREMENT_MAX_CHARS})
+            await schedules.update_schedule(schedule["schedule_id"], {"requirement": "r" * schedules.REQUIREMENT_MAX_CHARS},
+                provenance=DIRECT)
         await env.end_task(task["id"], "completed")
         await managers.put_template(OWNER, "report", {"name": "Report", "workspace_mode": "in_place"})
         next_run = await fire(env, schedule)

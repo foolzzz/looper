@@ -18,6 +18,7 @@ from tests.db_support import DSN, run_db
 from tests.schedule_support import Bus
 from tests.test_api_v1_auth import _bearer, _send, _serving
 from tests.test_operator_auth import TOKEN
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 FIELDS = {"name": "Hourly", "cron": "0 * * * *", "timezone": "UTC", "requirement": "Read reports"}
@@ -86,7 +87,7 @@ def _refused(status, answer):
 
 async def _seed(pool, **fields):
     project = await projects.create_project(name="Reports", work_dir="/srv/reports")
-    view = (await schedules.create_schedule(project["id"], {**FIELDS, **fields}))["schedule"]
+    view = (await schedules.create_schedule(project["id"], {**FIELDS, **fields}, provenance=DIRECT))["schedule"]
     return project["id"], view["schedule_id"]
 
 
@@ -311,7 +312,7 @@ def test_disabling_a_running_command_schedule_needs_no_confirmation_and_a_client
         tmp_path, monkeypatch, queued, refused_delete):
     async def run(pool):
         _, sid = await _seed(pool, kind="command", command="exit 0", requirement="", overlap="queue")
-        await schedules.update_schedule(sid, {"enabled": True})
+        await schedules.update_schedule(sid, {"enabled": True}, provenance=DIRECT)
         await db_schedules.insert_run(pool, schedule_id=sid, scheduled_for=datetime.now(timezone.utc),
                                       trigger="manual", status="running")
         if queued:
@@ -432,7 +433,7 @@ def test_client_command_start_is_refused_after_the_project_directory_changes(tmp
 def test_client_directory_edit_is_refused_and_the_operator_applies_it(tmp_path, monkeypatch):
     async def run(pool):
         pid, sid = await _seed(pool, kind="command", command="pwd", requirement="", work_dir=str(tmp_path))
-        await schedules.update_schedule(sid, {"enabled": True})
+        await schedules.update_schedule(sid, {"enabled": True}, provenance=DIRECT)
         before = await db_schedules.get_schedule(sid)
         body = {"schedule_id": sid, "fields": {"work_dir": ""}}
         async with _api(tmp_path, pool) as call:
@@ -450,7 +451,7 @@ def test_client_command_edit_is_refused_in_every_state_and_the_operator_applies_
     async def run(pool):
         _, sid = await _seed(pool, kind="command", command="exit 0", requirement="", env={"MODE": "dry-run"})
         if state == "enabled":
-            await schedules.update_schedule(sid, {"enabled": True})
+            await schedules.update_schedule(sid, {"enabled": True}, provenance=DIRECT)
         elif state == "queued":
             await db_schedules.insert_run(pool, schedule_id=sid, scheduled_for=datetime.now(timezone.utc),
                                           trigger="manual", status="queued")
@@ -475,7 +476,7 @@ def test_client_combined_command_edit_is_refused_and_the_operator_applies_it(tmp
     async def run(pool):
         _, sid = await _seed(pool, kind="command", command="exit 0", requirement="")
         if state == "enabled":
-            await schedules.update_schedule(sid, {"enabled": True})
+            await schedules.update_schedule(sid, {"enabled": True}, provenance=DIRECT)
         else:
             await db_schedules.insert_run(pool, schedule_id=sid, scheduled_for=datetime.now(timezone.utc),
                                           trigger="manual", status="queued")
@@ -498,7 +499,7 @@ def test_client_combined_command_edit_is_refused_and_the_operator_applies_it(tmp
 def test_client_invalid_command_edit_is_refused_by_the_client_policy(tmp_path, monkeypatch, fields):
     async def run(pool):
         pid, sid = await _seed(pool, kind="command", command="exit 0", requirement="", work_dir=str(tmp_path))
-        await schedules.update_schedule(sid, {"enabled": True})
+        await schedules.update_schedule(sid, {"enabled": True}, provenance=DIRECT)
         await projects.update_project(pid, work_dir="")
         before = await db_schedules.get_schedule(sid)
         async with _api(tmp_path, pool) as call:
@@ -512,7 +513,7 @@ def test_client_command_edit_of_environment_file_or_directory_is_refused_and_the
         tmp_path, monkeypatch, key):
     async def run(pool):
         _, sid = await _seed(pool, kind="command", command="exit 0", requirement="", work_dir=str(tmp_path))
-        await schedules.update_schedule(sid, {"enabled": True})
+        await schedules.update_schedule(sid, {"enabled": True}, provenance=DIRECT)
         env_file = tmp_path / "settings.env"
         env_file.write_text("MODE=private-mode\n")
         fields = {key: str(env_file) if key == "env_file" else ""}

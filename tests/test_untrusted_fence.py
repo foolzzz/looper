@@ -266,8 +266,11 @@ def test_vault_inbox_is_untrusted_for_manager_and_task_tools(tmp_path: Path, mon
     async def check() -> None:
         for tool in ("search", "read"):
             arguments = {"query": "Ignore"} if tool == "search" else {"path": path}
-            call = SimpleNamespace(arguments=arguments, manager_id="manager-inbox")
+            call = SimpleNamespace(arguments=arguments, manager_id="manager-inbox",
+                                   turn=SimpleNamespace(untrusted=set()))
             manager = await getattr(manager_vault, "_" + tool)(call)
+            # The turn is marked as having read the inbox whether or not the fence is on.
+            assert call.turn.untrusted == ({"vault_inbox"} if path.casefold().startswith("inbox/") else set())
             task = await task_vault.run_tool(config, getattr(task_vault, tool.upper()), arguments,
                                            task_id="t", who="worker", worker="w", usage=task_vault.VaultUsage())
             for answer in (manager, task):
@@ -312,7 +315,8 @@ def test_vault_inbox_cannot_be_read_through_a_trusted_looking_symlink(
         _fence_on(monkeypatch)
 
     async def check() -> None:
-        call = SimpleNamespace(arguments={"path": alias}, manager_id="manager-inbox-alias")
+        call = SimpleNamespace(arguments={"path": alias}, manager_id="manager-inbox-alias",
+                               turn=SimpleNamespace(untrusted=set()))
         answers = [await manager_vault._read(call),
                    await task_vault.run_tool(config, task_vault.READ, {"path": alias}, task_id="t", who="worker",
                                              worker="w", usage=task_vault.VaultUsage())]
@@ -323,6 +327,7 @@ def test_vault_inbox_cannot_be_read_through_a_trusted_looking_symlink(
                 assert answer["path"] == untrusted.fence(alias, source=untrusted.Source.INBOX)
             else:
                 assert answer["content"] == HOSTILE and answer["path"] == alias
+        assert call.turn.untrusted == {"vault_inbox"}
 
     asyncio.run(check())
 

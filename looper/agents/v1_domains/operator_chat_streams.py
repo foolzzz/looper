@@ -105,11 +105,21 @@ OPERATIONS = (
         "new_session_profile_id requires /new to a Manager. delivery=steer asks to join the default Manager's "
         "running reply now (queue, the default, waits for its own turn); it conflicts with mid_turn_input_off when "
         "mid-turn input is off and is invalid with attachments or for any other target. "
+        "An optional composition says the page typed this text in the input box or that it came from a paste, "
+        "attachment, quote, forward, link or tool result; omitted, the message is not treated as typed. "
         "Returns correlation_id for reply_events; a thread owned by another Manager returns conflict with manager_id.",
         _object({"text": {"type": "string", "minLength": 1, "maxLength": 32000}, "session_id": _STR,
             "message_id": _STR, "target": CHAT_TARGET, "new_session_profile_id": _STR,
             "language": {"enum": ["zh", "en"]}, "goal_id": _STR,
-            "delivery": {"enum": ["queue", "steer"]}, "attachments": {
+            "delivery": {"enum": ["queue", "steer"]},
+            "composition": _object({
+                "source": {"enum": ["input"]}, "pasted": {"type": "boolean"},
+                "parts": {**_array(_object({"kind": {"enum": [
+                    "typed", "paste", "attachment", "quote", "forward", "link", "tool_result"]},
+                    "text": {"type": "string", "maxLength": 32000}}, ["kind"], closed=True)),
+                          "minItems": 1, "maxItems": 32}},
+                ["source", "pasted"], closed=True),
+            "attachments": {
                 **_array(_object({"filename": {"type": "string", "minLength": 1, "maxLength": 255},
                     "content_base64": {"type": "string", "maxLength": 4 * ((WEB_TOTAL_MAX_BYTES + 2) // 3)}},
                     ["filename", "content_base64"], closed=True)), "maxItems": PER_MESSAGE_MAX}},
@@ -206,6 +216,7 @@ async def run(server, operation, arguments, principal, headers):
     return await server._deliver_chat(text=delivered, target=target, session_id=session_id,
         message_id=arguments.get("message_id"), language=arguments.get("language", "zh"),
         goal_id=arguments.get("goal_id"), attachments=attachments, new_session_profile_id=profile,
+        composition=arguments.get("composition"),
         **({"delivery": delivery} if delivery is not None else {}))
 
 

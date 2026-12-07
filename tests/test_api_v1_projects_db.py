@@ -8,6 +8,7 @@ from looper.db import projects
 from tests.db_support import DSN, run_db, v1_api
 from tests.test_api_v1_project_role_templates_db import _api
 from tests.test_ops_tasks_db import _task
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 EXECUTION = {
@@ -109,8 +110,8 @@ def test_directory_change_with_command_schedules_runs_for_operator_and_is_refuse
         project = await projects.create_project(name="Example", work_dir="/srv/a", pool=pool)
         made = await schedules.create_schedule(project["id"], {
             "name": "pull", "cron": "0 * * * *", "timezone": "UTC", "kind": "command", "command": "git pull",
-            "requirement": ""})
-        await schedules.update_schedule(made["schedule"]["schedule_id"], {"enabled": True})
+            "requirement": ""}, provenance=DIRECT)
+        await schedules.update_schedule(made["schedule"]["schedule_id"], {"enabled": True}, provenance=DIRECT)
         body = {"project_id": project["id"], "fields": {"work_dir": "/srv/b"}} if path == "project_admin.update" else {
             "project": "Example", "work_dir": "/srv/b"}
         async with _api(tmp_path, pool) as call:
@@ -131,9 +132,9 @@ def test_a_client_directory_change_is_refused_and_leaves_no_pending_confirmation
         project = await projects.create_project(name="Example", work_dir="/srv/a", pool=pool)
         made = await schedules.create_schedule(project["id"], {
             "name": "pull", "cron": "0 * * * *", "timezone": "UTC", "kind": "command", "command": "git pull",
-            "requirement": ""})
+            "requirement": ""}, provenance=DIRECT)
         sid = made["schedule"]["schedule_id"]
-        await schedules.update_schedule(sid, {"enabled": True})
+        await schedules.update_schedule(sid, {"enabled": True}, provenance=DIRECT)
         body = {"project_id": project["id"], "fields": {"work_dir": "/srv/b"}} if path == "project_admin.update" else {
             "project": "Example", "work_dir": "/srv/b"}
         async with _api(tmp_path, pool) as call:
@@ -226,7 +227,7 @@ def test_project_delete_names_tasks_and_schedules_but_refuses_template_use_and_c
             await _task(pool, "task-example", "running", row)
         elif occupancy == "schedule":
             await schedules.create_schedule(row["id"], {"name": "Hourly", "cron": "0 * * * *",
-                "timezone": "UTC", "requirement": "Read reports", "work_dir": "/srv/example"})
+                "timezone": "UTC", "requirement": "Read reports", "work_dir": "/srv/example"}, provenance=DIRECT)
         else:
             await pool.execute("INSERT INTO manager_task_templates (manager_id, key, name, project_id) "
                 "VALUES ('manager', 'example', 'Example', $1)", row["id"])

@@ -11,6 +11,7 @@ from tests.db_support import DSN, run_db
 from tests.test_manager_config_tools_db import _ok
 from tests.test_manager_schedule_tools_db import _confirm, _starting_state
 from tests.test_ops_tasks_db import _Chat, _error, _project
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 OWNER = "manager-reports"
@@ -114,7 +115,7 @@ def test_cap_raise_confirmation_shows_every_committed_template_change(monkeypatc
         sid = await _create(chat)
         if key is None:
             await pool.execute("UPDATE managers SET task_policy='free' WHERE id=$1", OWNER)
-        await schedules.update_schedule(sid, {cap: 1})
+        await schedules.update_schedule(sid, {cap: 1}, provenance=DIRECT)
         before = await _read(sid)
         (asked,) = await chat.say("Raise cap and update selection", (TOOL, {
             "action": "update", "schedule": sid, "fields": {cap: 2, **patch}}))
@@ -177,7 +178,7 @@ def test_invalid_owner_template_input_combinations_leave_schedule_unchanged(monk
         await managers.put_template("manager", "foreign", {"name": "Private foreign report"})
         await managers.put_template("manager", "report", {"name": "Different owner report"})
         sid = await _create(chat)
-        await schedules.update_schedule(sid, {"daily_budget_usd": 1})
+        await schedules.update_schedule(sid, {"daily_budget_usd": 1}, provenance=DIRECT)
         before = await _read(sid)
         fields = {**patch, **({"daily_budget_usd": 2} if raise_cap else {})}
         (answer,) = await chat.say("Change selection", (TOOL, {"action": "update", "schedule": sid, "fields": fields}))
@@ -193,7 +194,8 @@ def test_scoped_manager_does_not_display_another_owners_template_selection(monke
         await managers.put_template("manager", "foreign", {"name": "Foreign private template", "inputs": [
             {"key": "note", "label": "Private note"}]})
         foreign = (await schedules.create_schedule(project["id"], {**FIELDS, "name": "foreign",
-            "template_key": "foreign", "template_inputs": {"note": "Private static value"}}))["schedule"]
+            "template_key": "foreign", "template_inputs": {"note": "Private static value"}},
+            provenance=DIRECT))["schedule"]
         assert _selection(await _read(foreign["schedule_id"])) == (
             "foreign", "Foreign private template", {"note": "Private static value"})
         listed, got = await chat.say("Read foreign schedule", (TOOL, {"action": "list"}),
@@ -215,9 +217,10 @@ def test_scoped_manager_refuses_another_owners_template_change_before_writing(mo
             {"key": "note", "label": "Private note"}]})
         await managers.put_template("manager", "optional", {"name": "Optional foreign template"})
         foreign = (await schedules.create_schedule(project["id"], {**FIELDS, "name": "foreign",
-            "template_key": "foreign", "template_inputs": {"note": "Private static value"}}))["schedule"]
+            "template_key": "foreign", "template_inputs": {"note": "Private static value"}},
+            provenance=DIRECT))["schedule"]
         sid = foreign["schedule_id"]
-        await schedules.update_schedule(sid, {"daily_budget_usd": 1})
+        await schedules.update_schedule(sid, {"daily_budget_usd": 1}, provenance=DIRECT)
         before = await _read(sid)
         patches = ({"template_inputs": {"note": "Replaced private value"}}, {"template_key": "optional"},
                    {"name": "should-not-stick", "template_inputs": {"note": "Replaced private value"}})

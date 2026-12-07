@@ -1839,7 +1839,7 @@ class AgentHTTPServer:
         self, *, text: str, target: AgentAddress, session_id: str | None, message_id: str | None,
         language: str = "zh", goal_id: Any = None, attachments: Any = None,
         new_session_profile_id: str | None = None, client: Mapping[str, str] | None = None,
-        delivery: str | None = None,
+        delivery: str | None = None, composition: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send ``text`` to ``target``: the one way a chat message goes in, for the dashboard and for an API client
         (``client``: its ``id`` and ``name``). Stores it as the Planner's supplement and as the thread's user message
@@ -1873,6 +1873,7 @@ class AgentHTTPServer:
                 **({"delivery": delivery} if delivery is not None else {}),
                 **({"new_session_profile_id": new_session_profile_id} if new_session_profile_id is not None else {}),
                 **({"client": client} if client is not None else {}),
+                **({"composition": composition} if composition is not None else {}),
             )
 
         if target.agent_type == "task_manager":

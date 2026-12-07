@@ -152,6 +152,8 @@ def _parser() -> argparse.ArgumentParser:
     talk.add_argument("--dialogs", help="comma-separated dialog ids (default: all)")
     talk.add_argument("--stable-context", action="store_true",
                       help="turn manager.stable_context on in every dialog's database (the Manager's state block)")
+    talk.add_argument("--turn-context", action="store_true",
+                      help="start every dialog's server with manager.turn_context.enabled on ([Turn context])")
     talk.add_argument("--manager-work-dir", action="store_true",
                       help="set [manager] work_dir in every dialog's ops file (each Manager works in a directory of its "
                            "own outside the checkout; its prompt names the source)")
@@ -381,6 +383,7 @@ def _dialogs(args: argparse.Namespace) -> int:
             pi_runtime=_selected_runtime(args, "pi"),
             dsh_runtime=_selected_runtime(args, "dsh"),
             stable_context=args.stable_context,
+            turn_context=args.turn_context,
             leads_fulltext=args.leads_fulltext,
             delivery_guard=args.delivery_guard,
             untrusted_fence=args.untrusted_fence,

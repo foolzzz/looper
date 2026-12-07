@@ -112,7 +112,7 @@ class _World:
                 async def library_with_server(library: Any, root: Any, **_: Any) -> Any:
                     return library
 
-                manager.ops = SimpleNamespace(platform=SimpleNamespace(task_router=SimpleNamespace(
+                manager.ops = SimpleNamespace(note_input=lambda turn, *sources: None, platform=SimpleNamespace(task_router=SimpleNamespace(
                     has_planner=lambda task_id: True)), tools_problem=tools_problem,
                     asks_in=lambda message_id: False, begin_turn=lambda turn, binding=None, **_: "", publish_binding=lambda binding, **_: None, end_turn=lambda turn: None,
                     library_with_server=library_with_server, current_scope=current_scope,

@@ -264,10 +264,13 @@ class WebChannelAdapter(ChannelAdapter):
         client: Mapping[str, str] | None = None,
         persist: bool = True,
         delivery: str | None = None,
+        composition: Mapping[str, Any] | None = None,
     ) -> dict[str, str]:
         """Send a chat message (``message_id``, in the chat ``session_id``) to its agent; its answer is saved to
         that chat under ``reply_message_id(message_id)``. ``supplement_id``: a message to a task's Planner, stored
-        as that supplement of the task. ``client`` (``id``, ``name``): the API client it comes from."""
+        as that supplement of the task. ``client`` (``id``, ``name``): the API client it comes from.
+        ``composition``, when the caller sends it, is copied onto ``channel_context`` unchanged. The dashboard
+        page does not send it, so a live dashboard message stays without one."""
         assert self._bus is not None
         correlation_id = await self.begin_reply(session_id, message_id, persist=persist)
         paths = [item["path"] for item in attachments or []
@@ -290,6 +293,7 @@ class WebChannelAdapter(ChannelAdapter):
                     "goal_id": goal_id,
                     "client_message_id": message_id,  # what the page's Stop button names (POST /api/chat/stop)
                     **({"client": {"id": client["id"], "name": client["name"]}} if client is not None else {}),
+                    **({"composition": dict(composition)} if composition is not None else {}),
                 },
                 **({"supplement_id": supplement_id} if supplement_id is not None else {}),
                 **({"delivery": delivery} if delivery is not None else {}),

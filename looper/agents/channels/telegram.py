@@ -1085,6 +1085,10 @@ class TelegramChannelAdapter(ChannelAdapter):
                 replied = getattr(update.message, "reply_to_message", None)
                 if replied is not None:
                     context["reply_to_message_id"] = str(replied.message_id)
+                    # A reply to the bot is still a reply for this message. It does not permanently mark the chat.
+                    author = getattr(replied, "from_user", None)
+                    if getattr(author, "is_bot", False) is True:
+                        context["reply_to_bot"] = True
         metadata = {"origin_channel_id": self.channel_id}
         if self._resolve_chat is not None:
             metadata["channel_manager_id"] = self._manager_id

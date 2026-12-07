@@ -86,8 +86,9 @@ def _read(database_url, query, *args):
     return asyncio.run(read())
 
 
-def seed_server(database_url):
-    """Initialize only this fresh database before serve reads enabled channels and switches."""
+def seed_server(database_url, *, routed=True):
+    """Initialize only this fresh database before serve reads enabled channels and switches: with ``routed`` each
+    chat runs in a session of its own (session routing and its task tools on), else in the Manager's main session."""
     import asyncpg
     from looper.db.connection import ensure_schema
     from looper.agents.serve import seed_channel_configs
@@ -101,9 +102,10 @@ def seed_server(database_url):
                                "WHERE channel_id='channel-lark'", json.dumps({
                                    "profile": "eval", "allowed_open_ids": [OPERATOR, OTHER],
                                    "operator_sender_id": OPERATOR, "allowlist_app_id": APP}))
-            await pool.executemany("INSERT INTO system_settings (key, value) VALUES ($1, 'true') "
-                                   "ON CONFLICT (key) DO UPDATE SET value='true'", [
-                                       ("manager.session_routing.enabled",), ("manager.session_tools.enabled",)])
+            if routed:
+                await pool.executemany("INSERT INTO system_settings (key, value) VALUES ($1, 'true') "
+                                       "ON CONFLICT (key) DO UPDATE SET value='true'", [
+                                           ("manager.session_routing.enabled",), ("manager.session_tools.enabled",)])
         finally:
             await pool.close()
 

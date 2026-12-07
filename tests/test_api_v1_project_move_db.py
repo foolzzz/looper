@@ -10,6 +10,7 @@ from looper.agents import api_v1, operator_notes, schedules
 from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.db import projects, tasks
 from tests.db_support import DSN, run_db, v1_api as _api
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -24,7 +25,7 @@ async def _schedule(project_id, kind, directory):
         "name": f"{kind} schedule", "kind": kind, "cron": "0 * * * *", "timezone": "UTC",
         "work_dir": str(directory), "requirement": "Read reports" if kind == "agent" else "",
         **({"command": "git status"} if kind == "command" else {}),
-    })
+    }, provenance=DIRECT)
 
 
 def _git(directory, *args):
@@ -281,7 +282,7 @@ def test_dashboard_move_rejects_configuration_changed_since_preview(tmp_path, mo
             body = {"project": project["id"], "to": str(new), "link_old": True}
             status, answer = await call("project_admin.preview_move_dir", body)
             assert status == 200, answer
-            await schedules.update_schedule(made["schedule"]["schedule_id"], {"command": "git diff"})
+            await schedules.update_schedule(made["schedule"]["schedule_id"], {"command": "git diff"}, provenance=DIRECT)
             status, answer = await call("project_admin.move_dir", {
                 **body, "move_version": answer["result"]["move_version"]})
             assert status == 409 and answer["error"]["code"] == "conflict", answer
