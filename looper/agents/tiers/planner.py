@@ -110,6 +110,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -767,6 +768,60 @@ def _allowed_text(context: DecisionContext) -> str:
 def _clip(text: Any, limit: int) -> str:
     flat = " ".join(str(text or "").split())
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+# How much of a failed checkpoint's parse error is kept on the step and in the task activity.
+CHECKPOINT_SKIP_REASON_CHARS = 240
+_REPAIR_MARKER = "invalid reply after a repair turn: "
+# The same fence the reply contract uses (a ```json line, closed by ```).
+_CHECKPOINT_OPEN = re.compile(r"^```json[ \t]*\n", re.MULTILINE)
+_CHECKPOINT_CLOSE = re.compile(r"\s*```")
+
+
+def checkpoint_skip_reason(exc: BaseException) -> str:
+    """The parse error an operator sees when a checkpoint is skipped, within ``CHECKPOINT_SKIP_REASON_CHARS``."""
+    text = str(exc)
+    if _REPAIR_MARKER in text:
+        text = text.split(_REPAIR_MARKER, 1)[1]
+    return _clip(text, CHECKPOINT_SKIP_REASON_CHARS)
+
+
+def _one_closed_json_block(text: str) -> str | None:
+    """The one closed ```json object in ``text``, fences included, or None when that is not the reply's shape.
+
+    None leaves the reply unchanged, so two or more blocks, an unclosed block, invalid JSON or a non-object
+    fail the contract exactly as they do for every other turn.
+    """
+    openings = list(_CHECKPOINT_OPEN.finditer(text))
+    if len(openings) != 1:
+        return None
+    opening = openings[0]
+    json_at = len(text) - len(text[opening.end():].lstrip())
+    try:
+        value, end = json.JSONDecoder().raw_decode(text, json_at)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    closing = _CHECKPOINT_CLOSE.match(text, end)
+    if closing is None:
+        return None
+    return text[opening.start():closing.end()]
+
+
+def parse_checkpoint(text: str, context: DecisionContext, plan: PlanView, *,
+                     lessons_enabled: bool = False) -> DecisionReply:
+    """Parse a checkpoint reply. Plain text before or after its one closed JSON block is not part of the reply."""
+    block = _one_closed_json_block(text)
+    return parse_decision(text if block is None else block, context, plan, lessons_enabled=lessons_enabled)
+
+
+def _keep_review_skipped(previous: Mapping[str, Any] | None, result: dict[str, Any]) -> dict[str, Any]:
+    """Keep a checkpoint skip reason on the step when a later result replaces the record."""
+    skipped = (previous or {}).get("review_skipped")
+    if isinstance(skipped, str) and skipped and "review_skipped" not in result:
+        return {**result, "review_skipped": skipped}
+    return result
 
 
 def _clip_ends(text: Any, limit: int) -> str:
@@ -1710,13 +1765,20 @@ class PlannerAgent:
         try:
             reply = await self._ask(TurnKind.DECISION,
                                     checkpoint_message(step.label, step.index + 1, PLAN_VIEW, local, spend),
-                                    lambda text: parse_decision(text, context, self._checked(view),
-                                                                lessons_enabled=self._lessons_enabled))
+                                    lambda text: parse_checkpoint(text, context, self._checked(view),
+                                                                  lessons_enabled=self._lessons_enabled))
         except PlannerTurnError as exc:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
-            await self._activity("error", f"The checkpoint of step {step.label} failed ({exc}); it starts as planned"
-                                 [:500], category=db_activity.ActivityCategory.PROGRESS)
+            # The step still starts as planned. The operator sees why the review did not happen.
+            reason = checkpoint_skip_reason(exc)
+            step.result = {**(step.result or {}), "review_skipped": reason}
+            await self._save(plan, step)
+            await self._activity(
+                "error",
+                f"Step {step.label} goes ahead without its plan review: {reason}"[:500],
+                category=db_activity.ActivityCategory.PROGRESS,
+            )
             return
         await self._start_consult(plan, step, reply.advice_request, reply.advice_bindings,
                                   _Consult.about(step, context, [], checkpoint=True, material=local))
@@ -1833,7 +1895,7 @@ class PlannerAgent:
     def _consult_parse(self, plan: TaskPlan, step: PlanStep, context: DecisionContext) -> Callable[[str], Any]:
         view = self._checked(plan.view())
         if context.checkpoint:
-            return lambda text: parse_decision(text, context, view, lessons_enabled=self._lessons_enabled)
+            return lambda text: parse_checkpoint(text, context, view, lessons_enabled=self._lessons_enabled)
         return lambda text: self._panel_decision(text, plan, step, context, view)
 
     async def _consult_returned(self, plan: TaskPlan, step: PlanStep | None, consult: _Consult, outcome: Any) -> None:
@@ -3393,13 +3455,14 @@ class PlannerAgent:
         if "engine_run" in result and await self._handle_engine_result(plan, step, envelope, review=False):
             return
 
+        prior = step.result if isinstance(step.result, Mapping) else None
         await self._record_profile_fallbacks(plan, step.role or "worker", _fallback_changes(result), step)
         if step.checks and (self._execution.acceptance_checks is not AcceptanceChecksMode.OFF
                             or (step.result or {}).get("acceptance")):
             from ..acceptance_context import worker_result
 
             result = worker_result(result, step.result, step.retries + 1)
-        step.result = result
+        step.result = _keep_review_skipped(prior, result)
         if blocked := result.get("prompt_blocked"):
             step.status = "failed"
             await self._save(plan, step)
