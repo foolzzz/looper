@@ -2,6 +2,7 @@
 import asyncio
 from datetime import timedelta
 import json
+import logging
 
 import pytest
 from telegram import Bot
@@ -337,3 +338,90 @@ def test_committed_telegram_message_id_survives_restart(monkeypatch):
             await restarted.stop()
 
     run_db(check, monkeypatch, timeout=5)
+
+
+def _telegram_stop_logs(caplog):
+    records = []
+    for record in caplog.records:
+        if record.name != outbound.__name__ or record.levelno != logging.INFO:
+            continue
+        message = record.getMessage()
+        if 'telegram' not in message:
+            continue
+        if 'waiting' in message or 'wait ended' in message or 'timed out' in message:
+            records.append(record)
+    return records
+
+
+@pytest.mark.parametrize('case', ['settles', 'times_out', 'idle'])
+def test_telegram_stop_logs_the_in_flight_wait(monkeypatch, caplog, case):
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+
+    caplog.set_level(logging.INFO, logger=outbound.__name__)
+    if case == 'times_out':
+        monkeypatch.setattr(outbound, 'TELEGRAM_STOP_WAIT_SECONDS', 0.2)
+
+    async def check(pool):
+        now = await pool.fetchval("SELECT clock_timestamp() + interval '10 seconds'")
+        channel = 'channel-telegram'
+        gateway = outbound.Gateway(channel)
+        entered = asyncio.Event()
+        response = asyncio.Event()
+
+        async def telegram_request(url, *, request_data, **kwargs):
+            assert url.endswith('/sendMessage')
+            entered.set()
+            await response.wait()
+            return 200, json.dumps({'ok': True, 'result': {
+                'message_id': 41, 'date': 0, 'chat': {'id': 123, 'type': 'private'},
+            }}).encode()
+
+        request = GatedRequest(gateway, enabled=lambda: True, inner=telegram_request)
+        bot = Bot('123:test', request=request, get_updates_request=request)
+        transport = TelegramOutboxTransport(lambda: bot)
+        box = outbound.Outbox(channel, transport, gateway, protocol='telegram', clock=lambda: now)
+        adapter = TelegramChannelAdapter(allowlist=SenderAllowlist(channel, frozenset({'123'})),
+                                         bot_token='123:test')
+        adapter._channel_outbox = box
+        adapter._requests = (request,)
+
+        async def submit():
+            return await box.send('send', '123', {'text': 'hello'}, None, 'stable-key', 'notify')
+
+        try:
+            await box.start()
+            if case == 'idle':
+                await adapter.stop()
+                return
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(submit())
+                await entered.wait()
+                stopping = tasks.create_task(adapter.stop())
+                await asyncio.sleep(0)
+                if case == 'settles':
+                    response.set()
+                await stopping
+        finally:
+            await request.shutdown()
+
+    run_db(check, monkeypatch, timeout=5)
+    records = _telegram_stop_logs(caplog)
+    if case == 'idle':
+        assert records == []
+        return
+    assert [record.msg for record in records] == [
+        'telegram stop: waiting up to %.1f s for %d in-flight send(s) to settle',
+        'telegram stop wait ended after %.2f s: %d settled, %d still in flight' if case == 'settles'
+        else 'telegram stop wait timed out after %.2f s: %d settled, %d still in flight',
+    ]
+    start, end = records
+    assert start.levelno == logging.INFO and end.levelno == logging.INFO
+    for banned in ('finished', 'timed out', 'drained', 'wait ended'):
+        assert banned not in start.getMessage()
+    assert 'waiting' in start.getMessage() and 'telegram' in start.getMessage()
+    assert start.args[1] == 1
+    expected_grace = 0.2 if case == 'times_out' else outbound.TELEGRAM_STOP_WAIT_SECONDS
+    assert start.args[0] == pytest.approx(expected_grace, abs=0.05)
+    assert end.args[1:] == ((1, 0) if case == 'settles' else (0, 1))
+    assert ('wait ended' if case == 'settles' else 'timed out') in end.getMessage()

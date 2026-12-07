@@ -33,6 +33,11 @@ _pooled: dict[int, asyncpg.Connection] = {}
 _conn_read_only: set[int] = set()
 _FENCED_MESSAGE = "the database pool is fenced: this control plane lost its lock"
 
+
+class PoolFencedError(RuntimeError):
+    """This process lost the control-plane lock and can no longer use the pool."""
+
+
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SEEDS_PATH = Path(__file__).with_name("seeds.sql")
 
@@ -41,7 +46,7 @@ async def _check_connection_fence(conn: asyncpg.Connection) -> None:
     # asyncpg < 0.32 can finish connecting after Pool.terminate(). setup runs
     # before every checkout; raising here also makes asyncpg close the connection.
     if _fenced:
-        raise RuntimeError(_FENCED_MESSAGE)
+        raise PoolFencedError(_FENCED_MESSAGE)
     pid = conn.get_server_pid()
     if pid not in _pooled:  # registered before the mode is read, so a degrade that follows ends this connection
         # The pool hands out a proxy that refuses calls once released; the real connection can be ended at any time.
@@ -64,13 +69,13 @@ async def init_pool(dsn: str, *, min_size: int = 2, max_size: int = 10) -> async
     """The pool for ``dsn``, the ops file's ``database.url`` (``looper.ops_config``)."""
     global _pool
     if _fenced:
-        raise RuntimeError(_FENCED_MESSAGE)
+        raise PoolFencedError(_FENCED_MESSAGE)
     pool = await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size,
                                      init=_init_connection, setup=_check_connection_fence)
     # Loss can happen while create_pool is connecting, before _pool exists.
     if _fenced:
         pool.terminate()
-        raise RuntimeError(_FENCED_MESSAGE)
+        raise PoolFencedError(_FENCED_MESSAGE)
     _pool = pool
     logger.info("database pool created (%s connections)", max_size)
     return _pool
@@ -115,7 +120,7 @@ class PoolNotInitializedError(RuntimeError):
 
 def get_pool() -> asyncpg.Pool:
     if _fenced:
-        raise RuntimeError(_FENCED_MESSAGE)
+        raise PoolFencedError(_FENCED_MESSAGE)
     if _pool is None:
         raise PoolNotInitializedError("database pool not initialised — call init_pool() first")
     return _pool

@@ -94,6 +94,27 @@ def test_get_reports_the_ledger_off_and_writes_nothing_when_unset(monkeypatch: p
     run_db(test, monkeypatch, timeout=30)
 
 
+def test_null_restore_of_an_on_ledger_lists_bots_without_an_operator_id(
+        monkeypatch: pytest.MonkeyPatch, shipped_defaults) -> None:
+    """Null restores the shipped default, which is on, so the answer names bots that have no My ID.
+    An explicit false does not."""
+
+    async def test(pool) -> None:
+        await pool.execute(
+            "INSERT INTO channel_configs (channel_id, channel_type, display_name, enabled, config) VALUES "
+            "('channel-lark', 'lark', 'Example Lark', true, '{}'), "
+            "('channel-telegram', 'telegram', 'Example Telegram', true, $1::jsonb)",
+            json.dumps({"operator_sender_id": "12345"}))
+        restored = await _call("chat_settings.update", {"ledger_enabled": None})
+        assert restored["ledger_enabled"] is True
+        assert restored["missing_operator_ids"] == [
+            {"channel_id": "channel-lark", "channel_type": "lark", "name": "Example Lark"}]
+        off = await _call("chat_settings.update", {"ledger_enabled": False})
+        assert off["ledger_enabled"] is False and "missing_operator_ids" not in off
+
+    run_db(test, monkeypatch, timeout=30)
+
+
 def test_checked_refuses_a_ledger_value_that_is_not_a_boolean_or_null() -> None:
     with pytest.raises(ValueError, match="ledger_enabled must be true, false or null"):
         chat_settings.checked({"ledger_enabled": "yes"})

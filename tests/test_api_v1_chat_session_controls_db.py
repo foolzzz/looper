@@ -124,7 +124,7 @@ def test_client_setting_update_is_refused_and_operator_null_restores_default(tmp
             assert status == 200 and answer["result"]["stop_enabled"] is True, answer
             assert await chat_settings.load() is True
             status, answer = await call("chat_settings.update", {"stop_enabled": None})
-            assert status == 200 and answer["result"] == {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
+            assert status == 200 and answer["result"] == {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
             assert await chat_settings.load() is chat_settings.DEFAULT_STOP_ENABLED
             assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key=$1", chat_settings.STOP_ENABLED_KEY) == 0
     run_db(run, monkeypatch, timeout=30)

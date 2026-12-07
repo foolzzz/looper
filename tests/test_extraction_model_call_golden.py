@@ -13,7 +13,7 @@ from looper.agents import extraction, processor, subscription_runs, subscription
 from looper.agents.serve import seed_role_configs
 from looper.db import schedules as db_schedules, subscriptions as db_subs
 from tests.db_support import DSN, run_db
-from tests.model_call_support import assert_golden, golden_cli, read_launches, table_rows
+from tests.model_call_support import assert_golden, pin_failure_typing_off, golden_cli, read_launches, table_rows
 from tests.subscription_support import SOURCE, add, source
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -39,6 +39,7 @@ def test_extraction_preserves_launch_prompt_records_and_window_outcome(
     case: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     runs, status, outcome, leads = _CASES[case]
+    pin_failure_typing_off(monkeypatch)
     executable = golden_cli(monkeypatch, tmp_path, runs=runs, uuid_modules=(processor,))
     # The enclosing retry shares a deadline; keep elapsed wall time outside its prompt and launch contract.
     monkeypatch.setattr(extraction, "time_", type("Clock", (), {"monotonic": staticmethod(lambda: 10.0)}))

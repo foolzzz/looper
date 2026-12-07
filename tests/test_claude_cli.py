@@ -560,7 +560,26 @@ class TestClaudeRunRecorder:
             "completed", "hi", "claude-x", "s-1")
         assert (finish["input_tokens"], finish["output_tokens"], finish["cost_usd"]) == (12, 3, 0.5)
         assert finish["error"] is None
-        assert finish["metadata"] == {"model_reported": "claude-x"}
+        assert finish["metadata"] == {"model_reported": "claude-x", "models_reported": ["claude-x"]}
+
+    def test_records_distinct_root_models_in_first_seen_order(self, agent_db: Any) -> None:
+        recorder = self._recorder()
+
+        async def run() -> None:
+            await recorder.start()
+            await recorder.record({"type": "system", "subtype": "init", "parent_tool_use_id": "subagent",
+                                   "model": "claude-other"})
+            await recorder.record({"type": "system", "subtype": "init", "model": "claude-sonnet"})
+            for model in ("claude-haiku", "claude-sonnet"):
+                await recorder.record({"type": "assistant", "message": {"model": model, "content": []}})
+            await recorder.record({"type": "assistant", "parent_tool_use_id": "subagent",
+                                   "message": {"model": "claude-other", "content": []}})
+            await recorder.finish(output_text="done", result_event={"type": "result", "subtype": "success"})
+
+        asyncio.run(run())
+        metadata = agent_db.finish_record.await_args.kwargs["metadata"]
+        assert metadata["model_reported"] == "claude-sonnet"
+        assert metadata["models_reported"] == ["claude-sonnet", "claude-haiku"]
 
     def test_the_calls_a_run_was_refused_and_how_a_turn_was_checked_are_kept(self, agent_db: Any) -> None:
         recorder = self._recorder()

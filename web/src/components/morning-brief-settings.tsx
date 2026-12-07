@@ -7,7 +7,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { callV1, confirmV1, type V1PendingConfirmation } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 
-interface MorningBriefSettings { enabled: boolean; time: string; cutoff: string | { kind: "end_of_day" } }
+interface MorningBriefSettings { enabled: boolean; time: string; cutoff: string | { kind: "end_of_day" }; task_sections: boolean }
 
 /** Operator-only timing controls use the brief's own operations, separate from chat settings. */
 export function MorningBriefSettingsSection() {
@@ -48,6 +48,7 @@ export function MorningBriefSettingsSection() {
     void finish(callV1<MorningBriefSettings>("/api/v1/morning_brief/update", {
       enabled: settings.enabled, time: settings.time || null,
       cutoff: typeof settings.cutoff === "string" ? settings.cutoff || null : null,
+      task_sections: settings.task_sections,
     }));
   };
 
@@ -62,6 +63,11 @@ export function MorningBriefSettingsSection() {
         <Switch label="启用工作日晨报" checked={settings.enabled} disabled={saving || !!asking}
           onChange={(enabled) => { setSettings({ ...settings, enabled }); setSaved(false); }} />
         <span>启用工作日晨报</span>
+      </div>
+      <div className="flex min-h-11 items-center gap-3 text-sm">
+        <Switch label="晨报附带异常和昨天结束的任务" checked={settings.task_sections} disabled={saving || !!asking}
+          onChange={(task_sections) => { setSettings({ ...settings, task_sections }); setSaved(false); }} />
+        <span>晨报附带异常和昨天结束的任务</span>
       </div>
       <div className="grid max-w-xl gap-4 sm:grid-cols-2">
         {([{ key: "time", label: "发送时间", default: "09:15" },

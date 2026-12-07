@@ -159,6 +159,7 @@ def test_failed_terminal_write_reconciles_without_restart(monkeypatch, recover_o
         monkeypatch.setattr(guard, '_usage_hold', AsyncMock(return_value=(None, None)))
         monkeypatch.setattr(cg.cost_alerts, 'flush', AsyncMock())
         monkeypatch.setattr(claude_cli, '_CLOSE_RETRY_SEC', 0)
+        monkeypatch.setattr(cg, '_FINISH_RETRY_DELAY', 0, raising=False)
         launch = builtin_launch(role=AgentType.PROCESSOR)
         recorder = claude_cli.ClaudeRunRecorder(agent_id='processor:recover', task_id=None, command=['claude'],
                                                cwd='/synthetic', input_text='test', launch=launch)
