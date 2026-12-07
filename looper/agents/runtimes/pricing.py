@@ -179,6 +179,12 @@ _CLAUDE_CODE = "claude-code"  # the Claude Code runtime's type, whose own login 
 _DATE = re.compile(r"-\d{8}$")
 
 
+def account_aliases(account: LegacyProviderSpec | ProviderSpec) -> Mapping[str, str]:
+    """Model aliases defined by ``account``'s own runtime login; empty for any other provider."""
+    return CLAUDE_CODE_ALIASES if (account.auth is AuthKind.OAUTH
+                                   and account.oauth_runtime_type == _CLAUDE_CODE) else {}
+
+
 def base_model(name: str) -> str:
     """``name`` without a context-window suffix (``[1m]``) or a date suffix (``-20251001``), lower case."""
     return _DATE.sub("", parse_model_name(name).base).lower()
@@ -223,8 +229,7 @@ def pricer(provider: LegacyProviderSpec | ProviderSpec | ResolvedModel, *,
     else:
         entries = provider.catalog if isinstance(provider, LegacyProviderSpec) else ()
         account = provider
-    aliases = dict(CLAUDE_CODE_ALIASES) if (account.auth is AuthKind.OAUTH
-                                           and account.oauth_runtime_type == _CLAUDE_CODE) else {}
+    aliases = dict(account_aliases(account))
     # Hosted/command-owned accounts require their own model prices; a name alone does not establish price.
     builtin = {} if account.auth is AuthKind.OAUTH and account.oauth_runtime_type in {"coco", "acp"} else dict(BUILTIN_PRICES)
     exact: dict[str, ModelPrice] = {}

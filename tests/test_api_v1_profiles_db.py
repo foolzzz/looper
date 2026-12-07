@@ -7,6 +7,7 @@ import pytest
 
 from looper.agents import api_v1, profile_registry, runtimes
 from looper.agents.bus import MessageBus
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import agent_setting_layers, agent_sessions, api_clients, profile_registry as db, projects, tasks
@@ -109,7 +110,7 @@ def test_full_and_compact_profiles_preserve_usage_shapes_and_warning_results(tmp
             assert status == 200 and created["result"]["profile"]["used_by"] is None
             assert isinstance(created["result"]["warnings"], list)
             await agent_sessions.select_profile("manager", pid)
-            status, full = await call("profiles.update", {"profile_id": pid, "fields": {"effort": None}}, client=True)
+            status, full = await call("profiles.update", {"profile_id": pid, "fields": {"effort": None}})
             assert status == 200 and full["result"]["warnings"] == full["result"]["profile"]["warnings"]
             full = full["result"]["profile"]
             assert full["used_by"]["manager_sessions"] == ["manager"] and full["custom_prompt"] == "Profile identity"
@@ -145,7 +146,7 @@ def test_profile_create_update_runtime_model_compatibility_is_atomic(tmp_path, m
             body = ({"name": "Another", "runtime_id": profile["runtime_id"], "model_id": profile["model_id"], **fields}
                     if action == "create" else {"profile_id": profile["profile_id"], "fields": fields})
             before = await pool.fetch("SELECT * FROM agent_profiles ORDER BY id")
-            status, answer = await call("profiles." + action, body, client=True)
+            status, answer = await call("profiles." + action, body)
             assert status == (200 if valid else 400), answer
             if valid:
                 assert answer["result"]["profile"]["effort"] == fields["effort"]
@@ -202,24 +203,29 @@ def test_builtin_and_every_live_reference_block_profile_deletion(tmp_path, monke
                 pid = await pool.fetchval("SELECT id FROM agent_profiles WHERE builtin LIMIT 1")
             else:
                 await _reference(pool, pid, kind)
-            status, answer = await call("profiles.delete", {"profile_id": pid}, client=kind != "planner-choice")
+            status, answer = await call("profiles.delete", {"profile_id": pid})
             assert status == (400 if kind == "builtin" else 409), answer
             assert answer["error"]["code"] == ("invalid" if kind == "builtin" else "conflict")
+            assert await db.get_profile(pid) is not None and "confirmation_id" not in answer
+            # A client is refused by the policy first, whatever references the Profile.
+            status, answer = await call("profiles.delete", {"profile_id": pid}, client=True)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
             assert await db.get_profile(pid) is not None and "confirmation_id" not in answer
     run_with_models(run, monkeypatch)
 
 
 @pytest.mark.parametrize("new_reference", [None, "session", "manager", "template", "task", "planner-choice"])
-def test_client_delete_has_no_mutation_before_confirmation_and_rechecks_references(tmp_path, monkeypatch, new_reference):
+def test_client_delete_is_refused_and_the_operator_still_rechecks_references(tmp_path, monkeypatch, new_reference):
     async def run(pool):
         async with _api(tmp_path, pool) as call:
             pid = (await _create(call))["profile_id"]
             status, pending = await call("profiles.delete", {"profile_id": pid}, client=True)
-            assert status == 202 and pending["status"] == "needs_confirmation" and pending["impact"]
+            assert status == 403 and pending["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, pending
+            assert "confirmation_id" not in pending and "impact" not in pending
             assert await db.get_profile(pid) is not None
             if new_reference:
                 await _reference(pool, pid, new_reference)
-            status, answer = await call("confirm", {"confirmation_id": pending["confirmation_id"]}, client=True)
+            status, answer = await call("profiles.delete", {"profile_id": pid})
             assert status == (409 if new_reference else 200), answer
             if new_reference:
                 assert answer["error"]["code"] == "conflict" and await db.get_profile(pid) is not None

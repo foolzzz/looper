@@ -44,13 +44,16 @@ Limits = TypedDict("Limits", {
     "max_requests_per_turn": Count, "tool_timeout_s": Positive, "tool_output_bytes": Literal[102400]})
 ForkFrom = TypedDict("ForkFrom", {"session_id": Name})
 NewSessionParams = TypedDict("NewSessionParams", {
-    "session_key": Annotated[str, r"[A-Za-z0-9_-]+"], "role": Literal["manager", "planner", "worker", "reviewer"], "cwd": Name,
+    "session_key": Annotated[str, r"[A-Za-z0-9_-]+"], "role": Literal["manager", "planner", "worker", "reviewer", "task_manager"], "cwd": Name,
     "add_dirs": list[str], "env": dict[str, str], "home": Name, "state_dir": Name, "provider": Provider,
     "system_prompt": SystemPrompt, "tools": Tools, "limits": Limits, "fork_from": NotRequired[ForkFrom]})
-Session = TypedDict("Session", {"session_id": Name})
+# What the runner set a session up with: the built-in tool names its guard admits (sorted) and the directories its
+# path guard allows (realpaths, the working directory first). Looper's task Manager checks it against what it asked for.
+StartupReport = TypedDict("StartupReport", {"tools": list[Name], "roots": list[str]})
+Session = TypedDict("Session", {"session_id": Name, "report": NotRequired[StartupReport]})
 _load_session_fields = {key: value for key, value in NewSessionParams.__annotations__.items() if key != "fork_from"}
 LoadSessionParams = TypedDict("LoadSessionParams", {**_load_session_fields, "session_id": Name})
-Loaded = TypedDict("Loaded", {"session_id": Name, "resumed": Literal[True]})
+Loaded = TypedDict("Loaded", {"session_id": Name, "resumed": Literal[True], "report": NotRequired[StartupReport]})
 Turn = TypedDict("Turn", {"session_id": Name, "trace_id": Name})
 CloseParams = TypedDict("CloseParams", {"session_id": Name, "trace_id": NotRequired[Name]})
 PromptParams = TypedDict("PromptParams", {"session_id": Name, "trace_id": Name, "text": str, "tools": list[PlatformTool]})
@@ -88,7 +91,9 @@ Settled = TypedDict("Settled", {
     "outcome": Literal["completed", "cancelled", "capped", "max_requests", "failed"], "final_text": str,
     "requests": Count, "usage_complete": bool, "error": NotRequired[TurnError]})
 Update = TextDelta | MessageUpdate | ToolResultUpdate | RequestEnd | SteerApplied | SteerDropped | Settled
-Accepted = TypedDict("Accepted", {"session_id": Name, "trace_id": Name, "accepted": Literal[True]})
+# ``tools``: the built-in names the session's guard admits for this prompt, after the platform tools were applied.
+Accepted = TypedDict("Accepted", {"session_id": Name, "trace_id": Name, "accepted": Literal[True],
+                                  "tools": NotRequired[list[Name]]})
 Queued = TypedDict("Queued", {"session_id": Name, "trace_id": Name, "status": Literal["queued"]})
 ToolResult = TypedDict("ToolResult", {"session_id": Name, "trace_id": Name, "text": str, "is_error": bool, "ran": bool})
 Allowed = TypedDict("Allowed", {"session_id": Name, "trace_id": Name, "allow": Literal[True]})

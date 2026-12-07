@@ -42,7 +42,7 @@ async def _setup(pool, tmp_path, monkeypatch, *, room_on=False):
         seat = Seat("worker@s1", "worker", MemberKind.WORK, "step", "s1", run, str(tmp_path))
         token = ops.issue("task", seat, room=room_on, subagents=True, kept=True)
         recorder = SimpleNamespace(record_id=record_id, _usage_so_far=SimpleNamespace(cost_usd=.1))
-        ops.bind_subagents(run, recorder, Launch(settings, role=AgentType.WORKER))
+        ops.bind_subagents(run, recorder, Launch(settings, role=AgentType.WORKER, use_id="worker"))
         return "Bearer " + token, record_id
 
     return ops, facade, project, grant
@@ -303,6 +303,6 @@ def test_unknown_event_model_is_not_repriced_as_the_parent_model(tmp_path, caplo
     recorder = SimpleNamespace(record_id=1, _usage_so_far=Usage(input_tokens=100),
                                _spend=SimpleNamespace(unknown_models={"claude-haiku-5-5"}))
     seat = SimpleNamespace(step_id="step", work_dir=str(tmp_path), key="worker@s1")
-    caller = _Parent("task", seat, recorder, Launch(settings, role=AgentType.WORKER)).caller()
+    caller = _Parent("task", seat, recorder, Launch(settings, role=AgentType.WORKER, use_id="worker")).caller()
     assert caller.spent_usd is None
     assert "claude-haiku-5-5" in caplog.text and "parent spend cap" in caplog.text

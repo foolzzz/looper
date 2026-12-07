@@ -13,6 +13,7 @@ from ..ops.config import answered
 from ..ops.schedules import CommandEdit, _command_edit, _raises_a_cap, _shown
 from ..ops.service import _plain
 from ..schedule_templates import MissingDirectory, effective_schedule
+from .global_settings import PROVIDER_NOTICES
 from .schedule_reads import SCHEDULE, RUN, LISTED_SCHEDULE, LISTED_RUN, _enum, _nullable
 
 ORDER = 12
@@ -86,7 +87,8 @@ SCHEDULE_PATCH = {**_object({**_FIELDS, "enabled": _BOOL}, [], closed=True),
 SCHEMAS = {"ScheduleCreate": SCHEDULE_CREATE, "SchedulePatch": SCHEDULE_PATCH}
 RESULTS = {
     "schedules.create": _object({"schedule": LISTED_SCHEDULE, "enabled": _BOOL}),
-    "schedules.update": _object({"schedule": LISTED_SCHEDULE, "changed": _array(_STR)}),
+    "schedules.update": _object({"schedule": LISTED_SCHEDULE, "changed": _array(_STR), **PROVIDER_NOTICES},
+                                ["schedule", "changed"]),
     **{f"schedules.{action}": _object({"schedule": LISTED_SCHEDULE, "note": _STR}, ["schedule"])
        for action in ("enable", "disable")},
     "schedules.run": _object({"schedule": _STR, "project": _STR, "run": LISTED_RUN, "note": _STR}),
@@ -121,7 +123,7 @@ def _op(action, fields, result, *, risk="write", required=None):
 _ID = {"schedule_id": _STR}
 OPERATIONS = (
     _op("create", {"project_id": _STR, "fields": SCHEDULE_CREATE}, _object({"schedule": SCHEDULE})),
-    _op("update", {**_ID, "fields": SCHEDULE_PATCH}, _object({"schedule": SCHEDULE})),
+    _op("update", {**_ID, "fields": SCHEDULE_PATCH}, _object({"schedule": SCHEDULE, **PROVIDER_NOTICES}, ["schedule"])),
     _op("delete", _ID, _object({"deleted": _STR}), risk="high"),
     _op("reset_planner_session", _ID, _object({"cleared": _BOOL}), risk="high"),
     _op("run", _ID, _object({"run": RUN}), risk="high"),

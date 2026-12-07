@@ -75,6 +75,18 @@ def test_post_receives_the_runs_delivery_mode(mode):
     assert room.post.await_args.kwargs["mode"] is mode
 
 
+def test_room_post_rejects_a_non_string_recipient():
+    room = SimpleNamespace(post=AsyncMock())
+    ops = room_ops.RoomOps(room, url="http://localhost:1234")
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, run="worker-1")
+    header = "Bearer " + ops.issue("task-1", seat)
+    result = asyncio.run(ops.call(header, room_ops.POST, {"kind": "question", "body": "Which port?", "to": [1]}))
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "invalid"
+    assert "to must be a list of strings" in result["error"]["message"]
+    room.post.assert_not_awaited()
+
+
 @pytest.mark.parametrize("reconnect_seconds", [None, 120])
 def test_the_room_mcp_entry_sets_reconnect_only_when_requested(tmp_path, reconnect_seconds):
     ops = room_ops.RoomOps(Mock(), url="http://localhost:1234")

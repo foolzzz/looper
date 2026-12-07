@@ -176,7 +176,7 @@ def test_runner_budget_uses_launched_fallback_profile(agent_db, monkeypatch, tmp
         assert selected.profile_error and "disabled" in selected.profile_error
         recovered = await fallback_settings(selected, AgentType.PLANNER)
         assert recovered is not None and recovered.profile_error is None
-        launch = Launch(recovered, role=AgentType.PLANNER)
+        launch = Launch(recovered, role=AgentType.PLANNER, use_id="planner")
         agent = module.PlannerAgent(task_id="fallback-budget", runtime_root=tmp_path)
         agent._plan = module.TaskPlan("plan", "goal", "Inspect", str(tmp_path))
         session = RunnerSession(agent.agent_id, None, runtime)
@@ -206,7 +206,7 @@ def test_run_recorder_retains_reported_model_separately(agent_db, tmp_path):
     from looper.agents.claude_cli import ClaudeRunRecorder
     async def run():
         recorder = ClaudeRunRecorder(agent_id="worker-dev", task_id="task", command=[], cwd=str(tmp_path),
-                                    input_text="Inspect", launch=Launch(AgentSettings(profile=builtin_resolved_profile())))
+                                    input_text="Inspect", launch=Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager"))
         async with recorder:
             await recorder.record({"type": "system", "subtype": "init", "model": "reported-model"})
             await recorder.finish(output_text="done", result_event={"type": "result", "subtype": "success"})
@@ -223,6 +223,7 @@ def test_invalid_fallback_binding_retains_its_next_target(agent_db, monkeypatch)
            "runtime_name": "Claude Code", "runtime_type": "claude-code", "model_id": "missing-model",
            "fallback_profile_id": "review_b"}
     monkeypatch.setattr(profile_registry, "get_profile", AsyncMock(return_value=row))
+    # The unresolved binding has no provider, so the move counts as a crossing: the default switch (allow) lets it through.
     recovered = asyncio.run(fallback_settings(initial, AgentType.WORKER))
     assert recovered.profile.id == "review_a" and recovered.profile_error
     assert recovered.profile.fallback_profile_id == "review_b"

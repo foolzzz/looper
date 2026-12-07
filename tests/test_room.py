@@ -318,7 +318,7 @@ def test_room_input_follows_the_launch(runtime_type: str, is_verify: bool, expec
     from looper.agents.agent_settings import Launch
     from looper.agents.tiers.worker import room_input
 
-    launch = Launch()
+    launch = Launch(use_id="task_manager")
     profile = replace(launch.profile, runtime=replace(launch.profile.runtime, type=runtime_type))
     launch = replace(launch, settings=replace(launch.settings, profile=profile))
     assert room_input(launch, is_verify=is_verify) is expected
@@ -334,7 +334,7 @@ def test_a_runtime_that_can_wait_still_pulls_without_room_deliveries(
 
     monkeypatch.setattr(CLAUDE_CODE, "room_push", RoomPush(push))
     monkeypatch.setattr(CLAUDE_CODE, "run_input", run_input)
-    assert room_input(Launch(), is_verify=False) is RoomInput.PULL
+    assert room_input(Launch(use_id="task_manager"), is_verify=False) is RoomInput.PULL
 
 
 @pytest.mark.parametrize(("seat", "mode"), [
@@ -653,7 +653,7 @@ def test_a_pi_room_run_persists_its_session(tmp_path: Any) -> None:
         "pi-test", "pi-test", RuntimeSpec("pi", "pi", "pi"),
         ProviderSpec("test", "test", auth=AuthKind.API_KEY, api_key="test-key",
                      protocols=frozenset({ApiProtocol.OPENAI_RESPONSES}), base_url="https://pi.example.invalid/v1"),
-        "selected")))
+        "selected")), use_id="task_manager")
     prompt = tmp_path / ".local" / "prompts" / "test.md"
     prompt.parent.mkdir(parents=True)
     prompt.write_text("worker instructions")

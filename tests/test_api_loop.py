@@ -202,7 +202,7 @@ async def test_events_follow_delta_request_tool_order():
 @async_test
 async def test_request_cap_counts_every_invocation(cap, resend):
     codec = Codec(*([[TextDelta('x'), broken()]] if resend else [[done(calls=CALLS[:1])]] * cap))
-    result, _ = await turn(codec, **({'max_requests': cap} if cap != 30 else {}))
+    result, _ = await turn(codec, max_requests=cap)
     assert result.outcome == Outcome.MAX_REQUESTS
     assert len(result.requests) == len(codec.requests) == cap
     with pytest.raises(ValueError):

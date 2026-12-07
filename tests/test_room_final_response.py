@@ -29,7 +29,7 @@ def test_room_read_crossing_last_tool_result_preserves_report_and_unread(
     if runtime_type.endswith("-runner"):
         adapter = PiRunnerRuntime(None, pi=None) if kind == "pi" else DshRunnerRuntime(None, dsh=None)
         monkeypatch.setitem(ADAPTERS, kind, adapter)
-    launch = Launch()
+    launch = Launch(use_id="task_manager")
     runtime = replace(launch.profile.runtime, type=kind, capabilities=ADAPTERS[kind].capabilities | {Capability.STEER})
     launch = replace(launch, settings=replace(launch.settings, profile=replace(launch.profile, runtime=runtime)))
 

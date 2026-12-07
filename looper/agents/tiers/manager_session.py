@@ -16,7 +16,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from ..run_usage import Usage
-from ..session_routing import MAIN_KEY, SessionKey
+from ..session_routing import SessionKey
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -79,7 +79,9 @@ class ManagerSession:
     and the turn holding it, and what the next turn is told."""
 
     key: str
-    route: SessionKey = MAIN_KEY  # the conversation it holds (``session_routing.session_key_for``); key is its text
+    # The conversation it holds (``session_routing.session_key_for``); ``key`` is its text. No default: a session
+    # built without one must not become the main session's capability.
+    route: SessionKey
     scope: SessionScope | None = None
     retired: Retirement | None = None
     activity_cursor: int | None = None
@@ -120,6 +122,10 @@ class ManagerSession:
     state_generation: int = 0
     # Told to the next user turn: the user stopped or withdrew the ones before.
     stopped_notes: list[str] = field(default_factory=list)
+    # Committed summaries from independent manager.background side runs, drained into the next user turn.
+    side_run_notes: list[str] = field(default_factory=list)
+    # Incremented on interactive user turns and session resets so stale background side runs cannot commit.
+    background_generation: int = 0
     lock_owner: TurnToken | None = None  # the turn that holds ``turn_lock`` from its preparation
     # When this session's last user turn, and its last background turn, released the lock.
     # Written only while metrics are on; read by queued_behind. Not persisted.
@@ -133,11 +139,17 @@ class ManagerSession:
     turn_ended_at: float | None = None  # this session's own worker/loop end, for main's idle-check clock
     budget: BudgetTurn | None = None  # enabled turn only; retained through reply and session maintenance
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.route, SessionKey) or self.route.text != self.key:
+            raise ValueError("a Manager session's key is the text of its route")
+
     def __setattr__(self, name: str, value: Any) -> None:
         # The one primitive every reset path goes through: a saved session cleared or replaced by another.
         old = self.__dict__.get("session_id") if name == "session_id" else None
         object.__setattr__(self, name, value)
         if old is not None and value != old:
+            object.__setattr__(self, "background_generation", self.__dict__.get("background_generation", 0) + 1)
+            object.__setattr__(self, "side_run_notes", [])
             _session_replaced(self.key)
 
 

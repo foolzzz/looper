@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
@@ -90,6 +90,7 @@ class ProcessorCall:
     role: AgentType = AgentType.LEADS_CHECK
     project_id: str | None = None
     schedule_id: str | None = None
+    use_id: str = field(kw_only=True)
 
 
 Request = ChildCall | ProcessorCall
@@ -125,7 +126,7 @@ class SubscriptionBackend:
         done = await run(owner=request.owner, instructions=request.instructions, input_text=request.input_text,
                          input_ref=request.input_ref, quiet_word=request.quiet_word, budget_usd=request.budget_usd,
                          timeout_s=request.timeout_s, runtime_root=request.runtime_root, claude_bin=request.claude_bin,
-                         metadata=request.metadata, contract=request.contract, **scope,
+                         metadata=request.metadata, contract=request.contract, use_id=request.use_id, **scope,
                          **({"role": request.role} if request.role is not AgentType.PROCESSOR else {}))
         failures = {ProcessorFailure.REFUSED: CallFailure.UNAVAILABLE, ProcessorFailure.TIMEOUT: CallFailure.TIMEOUT,
                     ProcessorFailure.BUDGET: CallFailure.BUDGET, ProcessorFailure.FAILED: CallFailure.RUNTIME,

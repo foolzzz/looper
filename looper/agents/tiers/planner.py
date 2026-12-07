@@ -121,13 +121,16 @@ from typing import Any, TypeVar
 
 from . import planner_budget
 from ..acceptance_checks import Check, parse_checks
+from ..turn_request_cap import load_request_cap
 from .. import turn_admission
 from .. import acceptance_decisions, acceptance_result
 from ..project_execution import AcceptanceChecksMode
 from ..bus import MessageBus
 from ..supervisor import cancel_and_wait
 from ..kept_run import AdoptOutcome, AdoptResult, RunHold
+from .. import fallback_policy
 from ..agent_settings import AgentSettings, AgentType, Harness, Launch, fallback_settings, load_agent_settings
+from ..model_use_override import OverrideUnavailable, load_override_settings
 from ..claude_cli import (
     AUTONOMOUS_INPUT,
     AutonomousHandler,
@@ -409,15 +412,26 @@ async def load_settings() -> PlannerSettings:
     )
 
 
+# How many turns follow one that stopped at its model-request limit before the request fails (a plan's stops instead).
+REQUEST_LIMIT_CONTINUATIONS = 3
+# What the [PLAN] turn of a task started again after planning stopped at the model-request limit adds.
+CONTINUE_PLANNING = ("Your planning stopped at its model-request limit before you replied, and the task was started "
+                     "again to continue it. What you did is kept in this conversation; continue from there and reply "
+                     "with the plan.")
+
+
 class PlannerTurnError(Exception):
     """A Planner turn produced no valid reply, retaining its runtime's typed cause."""
 
     def __init__(self, message: str, *, failure: failures.Failure | None = None,
-                 fail_kind: FailKind | None = None, network_unavailable: bool = False) -> None:
+                 fail_kind: FailKind | None = None, network_unavailable: bool = False,
+                 request_limit: bool = False) -> None:
         super().__init__(message)
         self.failure = failure
         self.fail_kind = fail_kind
         self.network_unavailable = network_unavailable
+        # The turn stopped at its model-request limit (``turn_request_cap``): its work so far is kept in the session.
+        self.request_limit = request_limit
 
 
 @dataclass
@@ -995,6 +1009,12 @@ class _NoWorkspace(Exception):
     """A step that needs a worktree could not get one; the message says why."""
 
 
+def _fallback_changes(result: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The profile fallbacks a worker or reviewer result reports, and its refused one (typed code) if any."""
+    refused = result.get("fallback_refused")
+    return [*(result.get("fallback") or []), *([{"refused": refused}] if refused else [])]
+
+
 class PlannerAgent:
     """Per-task Planner: one instance and one resident Claude per task."""
 
@@ -1024,6 +1044,7 @@ class PlannerAgent:
         self._plan_shown: PlanShown | None = None
         self._plan_staged: PlanShown | None = None
         self._plan_compacted = False
+        self._gate_side_run_notes: list[str] = []
         # What the task's template said when the task was created (None for a task from none); it never changes.
         self._template: Mapping[str, Any] | None = None
         self._workflow: Mapping[str, Any] | None = None
@@ -1135,8 +1156,7 @@ class PlannerAgent:
     async def stop(self) -> None:
         """Stop handling messages and end the Planner's Claude."""
         self._running = False
-        if self._ops is not None and self._token is not None:
-            self._ops.revoke(self._token)
+        self._retire_token()
         # The files that carry the token go with it, before this stop waits for anything: a stop the server's
         # shutdown cuts off would leave them behind.
         self._remove_token_files()
@@ -1196,6 +1216,11 @@ class PlannerAgent:
             if hurried:
                 raise asyncio.CancelledError
             cleaning.result()
+
+    def _retire_token(self) -> None:
+        """The Planner's token stops working (idempotent); ``stop`` does the same, later."""
+        if self._ops is not None and self._token is not None:
+            self._ops.revoke(self._token)
 
     def _remove_token_files(self) -> None:
         """Delete the MCP configuration files that carry this Planner's token, which no longer works."""
@@ -1354,13 +1379,64 @@ class PlannerAgent:
             reply = await self._ask(TurnKind.PLAN, self._plan_message(plan, [*await self._template_lines(plan), *offer]),
                                     await self._asking(plan, None, self._plan_parser(advise=spend is not None)))
         except PlannerTurnError as exc:
-            if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
-                return
-            await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+            await self._planning_failed(plan, exc)
             return
         if reply.advice_request is not None:
             await self._start_consult(plan, None, reply.advice_request, reply.advice_bindings,
                                       _Consult(changes=changes, envelope=envelope))
+            return
+        await self._planned(plan, reply, changes, envelope)
+
+    async def _planning_failed(self, plan: TaskPlan, exc: PlannerTurnError) -> None:
+        """A [PLAN] turn failed: the task fails, unless its turns stopped at the model-request limit after their
+        continuations (``_continuing``): planning then stops there, not failed (``_stop_at_request_cap``)."""
+        if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
+            return
+        if exc.request_limit:
+            await self._stop_at_request_cap(plan, exc)
+            return
+        await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+
+    async def _stop_at_request_cap(self, plan: TaskPlan, exc: PlannerTurnError) -> None:
+        """Planning stopped at the Planner's model-request limit (its ``max_turns``) after its continuations: the
+        task is stopped, not failed (``FailKind.PLANNER_REQUEST_CAP``), and the operator is told once, in its
+        progress. The plan and the Planner's session stay; a restart continues planning in that session with new
+        continuations (``_continue_planning``)."""
+        assert self._bus is not None
+        reason = (f"Planning paused at the Planner's model-request limit: its turns stopped there "
+                  f"{REQUEST_LIMIT_CONTINUATIONS + 1} times in a row ({_clip(str(exc), 200)}). Start the task again "
+                  "to continue planning where it stopped, or raise the Planner's max_turns first.")
+        plan.fail_reason = reason
+        await self._save(plan, plan_row=True)
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address, target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
+            payload={"task_id": self._task_id, "goal_id": plan.goal_id, "plan_id": plan.plan_id,
+                     "status": plan.status, "progress": plan.progress_summary(), "summary": reason},
+            correlation_id=plan.correlation_id, metadata={"origin_channel_id": plan.origin_channel_id}))
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_STOP,
+            payload={"task_id": self._task_id, "stop_note": reason,
+                     "fail_kind": FailKind.PLANNER_REQUEST_CAP.value},
+            correlation_id=plan.correlation_id))
+
+    async def _continue_planning(self, plan: TaskPlan, envelope: MessageEnvelope) -> None:
+        """A task stopped at the Planner's model-request limit (``_stop_at_request_cap``) started again: one [PLAN]
+        turn in the Planner's kept session continues the planning, with its continuations counted afresh; it ends
+        as a first plan's turn does."""
+        await self._refresh_project(plan)
+        plan.status, plan.fail_reason = "planning", ""
+        await self._save(plan, plan_row=True)
+        await update_task_phase(self._task_id, "planning")
+        await self._activity("phase", "Planner continues planning where the model-request limit stopped it",
+                             category=db_activity.ActivityCategory.PROGRESS)
+        changes = await self._pending_changes()
+        await self._read_changes(plan, changes)
+        try:
+            reply = await self._ask(TurnKind.PLAN, self._plan_message(
+                plan, [*await self._template_lines(plan), "", CONTINUE_PLANNING]),
+                await self._asking(plan, None, self._plan_parser()))
+        except PlannerTurnError as exc:
+            await self._planning_failed(plan, exc)
             return
         await self._planned(plan, reply, changes, envelope)
 
@@ -1378,8 +1454,18 @@ class PlannerAgent:
         """Start executing the plan of a PLAN reply."""
         assert self._bus is not None
         steps = self._add_steps(plan, reply.steps)
+        executing = replace(plan, status="executing")
+        # Retry briefly for a transient write failure, using the same step IDs on every attempt.
+        for delay in (0, 0.1, 0.2):
+            if delay:
+                await asyncio.sleep(delay)
+            if await self._save(executing, *steps, plan_row=True):
+                break
+        else:
+            plan.steps.clear()
+            await self._planning_failed(plan, PlannerTurnError("could not save the plan"))
+            return
         plan.status = "executing"
-        await self._save(plan, *steps, plan_row=True)
         await self._mark_delivered(changes)
         await update_task_phase(self._task_id, "executing")
         await self._activity("phase", f"Plan created: {len(steps)} step(s): {self._describe(plan, steps)}", category=db_activity.ActivityCategory.PROGRESS)
@@ -1857,9 +1943,7 @@ class PlannerAgent:
                 reply = await self._ask(TurnKind.PLAN, self._plan_message(
                     plan, [*await self._template_lines(plan), "", *lines]), self._plan_parser(answered=answered))
             except PlannerTurnError as exc:
-                if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
-                    return
-                await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+                await self._planning_failed(plan, exc)
                 return
             if answered:
                 await self._adopted(consult, reply.adoption, what)
@@ -2139,25 +2223,72 @@ class PlannerAgent:
         context = GateContext(step.label, gate.agenda, forced=forced, last_open=not others)
         view = self._checked(plan.view())
         newest = max(int(m["id"]) for m in messages)
+        side_run_profile: str | None = None
+        side_run_record_id: int | None = None
         try:
-            reply = await self._ask(TurnKind.GATE, self._gate_message(plan, step, messages, context,
-                                                                      fence=await untrusted.enabled()),
-                                    lambda text: parse_gate(text, context, view))
+            try:
+                override = await load_override_settings(
+                    "gate", AgentType.PLANNER, project_id=plan.project_id or None, task_id=self._task_id,
+                )
+                if override is not None:
+                    from . import gate_side_run
+
+                    snapshot = gate_side_run.capture_snapshot(self, plan, step, newest)
+                    reply, _raw_reply, side_run_profile, side_run_record_id = await gate_side_run.ask_gate(
+                        self, plan, step, messages, context, view, override_settings=override,
+                    )
+                    stale = await gate_side_run.verify_snapshot(self, plan, step, snapshot)
+                    if stale is not None:
+                        raise PlannerTurnError(f"stale gate side-run result ({stale})")
+                else:
+                    reply = await self._ask(TurnKind.GATE, self._gate_message(plan, step, messages, context,
+                                                                              fence=await untrusted.enabled()),
+                                            lambda text: parse_gate(text, context, view))
+            except OverrideUnavailable as exc:
+                raise PlannerTurnError(
+                    f"gate override unavailable ({exc.reason}): {exc}",
+                    failure=failures.Failure(failures.FailureCause.PROFILE),
+                ) from None
         except PlannerTurnError as exc:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
-            # The same messages again (an automatic retry) count on; a newer one starts the count again.
-            gate.failures = gate.failures + 1 if newest <= gate.failed_through else 1
-            gate.failed_through, gate.failed_at = newest, datetime.now(timezone.utc)
-            if gate.failures <= len(GATE_RETRY_WAIT_SEC):
-                again = (f"it tries again in {max(1, round(GATE_RETRY_WAIT_SEC[gate.failures - 1] / 60))} min, "
-                         "and your next message sends it again too.")
-            else:
-                again = "your message is kept, and your next message sends it again."
+            # Atomically compute the failure count and monotonic cursors/timestamps against the persisted
+            # gate row without overwriting agenda, delivery cursor, round count or step row, and build the
+            # error notice from the state the update actually committed. A gate already closed gets neither
+            # an update nor a thread notice.
+            failed_at = datetime.now(timezone.utc)
+
+            def build_error_message(updated_row: Mapping[str, Any]) -> dict[str, Any]:
+                count = int(updated_row.get("failures") or 1)
+                if count <= len(GATE_RETRY_WAIT_SEC):
+                    again = (f"it tries again in {max(1, round(GATE_RETRY_WAIT_SEC[count - 1] / 60))} min, "
+                             "and your next message sends it again too.")
+                else:
+                    again = "your message is kept, and your next message sends it again."
+                return self._looper_message(step, MessageKind.ERROR, f"The Planner could not take this ({exc}); {again}")
+
+            try:
+                updated = await db_user_gates.record_failure(
+                    step.step_id, self._task_id,
+                    failed_through=newest, failed_at=failed_at,
+                    build_message=build_error_message,
+                )
+            except Exception:
+                logger.exception("failed to record gate failure for task %s gate %s", self._task_id, step.label)
+                return
+            if updated is None:
+                try:
+                    rows = await db_user_gates.list_for_task(self._task_id)
+                except Exception:
+                    return
+                persisted = next((row for row in rows if row.get("step_id") == step.step_id), None)
+                if persisted is not None:
+                    step.gate = Gate.from_row(persisted)
+                return
+            step.gate = Gate.from_row(updated)
             await self._activity("error", f"Planner could not take the messages in gate {step.label} "
-                                          f"(failure {gate.failures}): {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
-            await self._save(plan, step, gate_messages=[self._looper_message(
-                step, MessageKind.ERROR, f"The Planner could not take this ({exc}); {again}")])
+                                          f"(failure {step.gate.failures}): {exc}"[:500],
+                                 category=db_activity.ActivityCategory.PROGRESS)
             return
         gate.agenda = reply.agenda
         gate.turns += 1
@@ -2171,9 +2302,21 @@ class PlannerAgent:
                                           f"{reply.chat.reply}"[:300], category=db_activity.ActivityCategory.MESSAGE)
             if reply.chat.action is not ChatAction.NONE:
                 await self._apply_chat(plan, reply.chat, None, at=f"gate {step.label}")
+            if side_run_profile is not None:
+                from . import gate_side_run
+
+                gate_side_run.record_gate_summary(
+                    self, step, reply, profile_name=side_run_profile, record_id=side_run_record_id,
+                )
             await self._report_progress(plan)
             return
         await self._close_gate(plan, step, reply, forced=forced, answer=answer)
+        if side_run_profile is not None:
+            from . import gate_side_run
+
+            gate_side_run.record_gate_summary(
+                self, step, reply, profile_name=side_run_profile, record_id=side_run_record_id,
+            )
 
     async def _close_gate(self, plan: TaskPlan, step: PlanStep, reply: GateReply, *, forced: bool,
                           answer: dict[str, Any]) -> None:
@@ -3250,7 +3393,7 @@ class PlannerAgent:
         if "engine_run" in result and await self._handle_engine_result(plan, step, envelope, review=False):
             return
 
-        await self._record_profile_fallbacks(plan, step.role or "worker", result.get("fallback") or [], step)
+        await self._record_profile_fallbacks(plan, step.role or "worker", _fallback_changes(result), step)
         if step.checks and (self._execution.acceptance_checks is not AcceptanceChecksMode.OFF
                             or (step.result or {}).get("acceptance")):
             from ..acceptance_context import worker_result
@@ -3424,7 +3567,7 @@ class PlannerAgent:
     async def _review_done(self, plan: TaskPlan, seat: PlanStep, result: dict[str, Any], *, ran: bool = True) -> None:
         from .review_panel import blocking, merged
         self._adopted_runs.discard(seat.reviewer_id)
-        await self._record_profile_fallbacks(plan, seat.role or "reviewer", result.get("fallback") or [], seat)
+        await self._record_profile_fallbacks(plan, seat.role or "reviewer", _fallback_changes(result), seat)
         seat.result, seat.status = result, "verified"
         if blocked := result.get("prompt_blocked"):
             await self._save(plan, seat)
@@ -4222,6 +4365,7 @@ class PlannerAgent:
         assert self._bus is not None
         plan = self._plan
         if plan is None:
+            self._retire_token()  # before the task shows as failed, as every ending does
             await self._bus.publish(MessageEnvelope.create(
                 source=self.agent_address,
                 target=TASK_ROUTER_ADDRESS,
@@ -4391,9 +4535,7 @@ class PlannerAgent:
                 plan, [*await self._template_lines(plan), "", *ended_lines("interrupted", "a server restart")]),
                 self._plan_parser())
         except PlannerTurnError as exc:
-            if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
-                return
-            await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+            await self._planning_failed(plan, exc)
             return
         await self._planned(plan, reply, changes, envelope)
 
@@ -4440,6 +4582,10 @@ class PlannerAgent:
         self._plan = None
         await self._load_plan(db_plans.STATUSES)
         plan = self._plan
+        if plan is not None and not plan.steps and \
+                envelope.payload.get("fail_kind") == FailKind.PLANNER_REQUEST_CAP.value:
+            await self._continue_planning(plan, envelope)
+            return
         if plan is None or not plan.steps:
             await self._activity("phase", "Restarted without a saved plan to continue from: planning anew", category=db_activity.ActivityCategory.PROGRESS)
             await self._plan_and_dispatch(envelope)
@@ -5107,7 +5253,7 @@ class PlannerAgent:
     ) -> T:
         self._turn_kind = kind
         await self._read_run_deadline()
-        run = run or self._turn
+        run = self._continuing(kind, run or self._turn)
         async with skill_proposal_sources.plan_message(self, kind, message) as message:
             reply = await run(message)
             await self._read_roles()  # a role the turn defined counts for its reply
@@ -5130,6 +5276,33 @@ class PlannerAgent:
                 except ProtocolError as second:
                     await attempts.count_contract_rejection(self._last_record_id, kind.value)
                     raise PlannerTurnError(f"invalid reply after a repair turn: {second}") from None
+
+    def _continuing(self, kind: TurnKind, run: Callable[[str], Awaitable[str]]) -> Callable[[str], Awaitable[str]]:
+        """``run``, where a turn that stops at its model-request limit is not a failed request: the session keeps
+        what the turn did, so the Planner gets up to ``REQUEST_LIMIT_CONTINUATIONS`` further turns to finish the same
+        request. The turn after the last one fails as before, saying so."""
+
+        async def continuing(text: str) -> str:
+            continued = 0
+            while True:
+                try:
+                    return await run(text)
+                except PlannerTurnError as exc:
+                    if not exc.request_limit:
+                        raise
+                    if continued >= REQUEST_LIMIT_CONTINUATIONS:
+                        raise PlannerTurnError(
+                            f"{exc} (still at the limit after {continued} continuation turns; raise the Planner's "
+                            "max_turns)"[:500], failure=exc.failure, request_limit=True) from None
+                    continued += 1
+                    await self._activity("error", f"The {kind.value} turn reached its model-request limit; the "
+                                                  f"Planner continues it ({continued}/{REQUEST_LIMIT_CONTINUATIONS})"
+                                                  [:500], category=db_activity.ActivityCategory.PROGRESS)
+                    text = (f"[{kind.value}] Your last turn stopped at its model-request limit before you "
+                            "replied. What you did is kept. Continue from there and finish the same request; end "
+                            "with the reply the request asked for.")
+
+        return continuing
 
     @property
     def _lessons_enabled(self) -> bool:
@@ -5366,18 +5539,51 @@ class PlannerAgent:
             library = await self._ops.library_with_server(library, self._runtime_root, self._token)
             self._token_files.add(library.mcp_config)
         agent_settings = await self._load_agent_settings(plan)
+        if agent_settings.error is not None:
+            # The first turn's layers could not be read: it would start the built-in default, not a chosen profile.
+            try:
+                unreadable_event = await fallback_policy.unreadable_settings("planner", agent_settings)
+            except fallback_policy.UnreadableSettingsRefused as exc:
+                logger.warning("planner %s: %s", self.agent_id, exc)
+                await self._activity(fallback_policy.REFUSED_EVENT_KIND, str(exc)[:500], metadata=exc.metadata,
+                                     category=db_activity.ActivityCategory.PROGRESS)
+                raise PlannerTurnError(f"{agent_settings.error} [{exc.code}]",
+                                       failure=failures.Failure(failures.FailureCause.PROFILE)) from None
+            await self._activity(fallback_policy.EVENT_KIND, "Agent settings unreadable; starting the built-in default",
+                                 metadata=unreadable_event, category=db_activity.ActivityCategory.PROGRESS)
         visited = {agent_settings.profile.id}
         changes = []
+        refused: fallback_policy.CrossRuntimeFallbackRefused | None = None
+        fired: list[dict[str, Any]] = []
         while agent_settings.profile_error and len(changes) < 3:
-            following = await fallback_settings(agent_settings, AgentType.PLANNER)
+            try:
+                following = await fallback_settings(agent_settings, AgentType.PLANNER)
+            except fallback_policy.CrossRuntimeFallbackRefused as exc:
+                refused = exc
+                break
             if following is None or following.profile.id in visited:
                 break
             changes.append({"from": agent_settings.profile.id, "to": following.profile.id, "reason": "profile_error"})
+            fired.append(fallback_policy.event("planner", agent_settings.profile, following.profile, "profile_error"))
             visited.add(following.profile.id)
             agent_settings = following
         await self._record_profile_fallbacks(plan, "planner", changes)
+        for event in fired:
+            await self._activity(fallback_policy.EVENT_KIND, f"Agent Profile fallback: {event['from']['name']} → {event['to']['name']} "
+                                          f"({event['reason']})", metadata=event,
+                                 category=db_activity.ActivityCategory.PROGRESS)
+        if refused is not None:
+            logger.warning("planner %s: %s", self.agent_id, refused)
+            await self._record_profile_fallbacks(plan, "planner", [{
+                "from": refused.from_profile["profile_id"], "to": refused.to_profile["profile_id"],
+                "reason": "profile_error", "refused": refused.code}])
+            await self._activity(fallback_policy.REFUSED_EVENT_KIND, str(refused)[:500],
+                                 metadata={"event": fallback_policy.REFUSED_EVENT_KIND, "use": "planner",
+                                           "from": refused.from_profile, "to": refused.to_profile,
+                                           "reason": "profile_error", "code": refused.code},
+                                 category=db_activity.ActivityCategory.PROGRESS)
         if agent_settings.profile_error:
-            raise PlannerTurnError(agent_settings.profile_error,
+            raise PlannerTurnError(agent_settings.profile_error + (f" [{refused.code}]" if refused else ""),
                                    failure=failures.Failure(failures.FailureCause.PROFILE))
         try:
             self._vault = await vault.active() if self._execution.vault_on else None
@@ -5385,6 +5591,7 @@ class PlannerAgent:
             self._vault = None
             logger.warning("planner %s cannot read the knowledge vault setting", self.agent_id, exc_info=True)
         launch = Launch(agent_settings, library, knowledge, role=AgentType.PLANNER,
+                        use_id="gate" if kind is TurnKind.GATE else "planner",
                         read_dirs=tuple(step.workspace.path for step in plan.steps
                                         if step.isolated and step.workspace is not None))  # never with agent teams
         launch = await llmrec.attach(launch, agent_id=self.agent_id, task_id=self._task_id,
@@ -5546,12 +5753,18 @@ class PlannerAgent:
                        Capability.COMPACTION_EVENTS not in process.launch.runtime.capabilities else None)
         self._fence = await untrusted.enabled()
         text, annotation = self._render_plan_message(plan, message, full_reason=full_reason)
+        gate_notes: list[str] = []
+        if self._gate_side_run_notes:
+            gate_notes, self._gate_side_run_notes = list(self._gate_side_run_notes), []
+            text = "\n\n".join([*gate_notes, text])
         try:
             self._turn_kind = kind
             return await self._exchange(f"{brief}\n\n{text}" if brief else text, process,
                                         settings.timeout_seconds, resuming=None if retried else resuming,
                                         fallbacks=changes, annotation=annotation)
         except _SessionNotResumed as exc:
+            if gate_notes:
+                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
             # Claude never started the saved session: it no longer exists, and resuming it again would fail
             # every turn. The Planner continues in a new session, which the resume brief starts.
             detail = str(exc).replace(f"session {resuming}", "the stored session") if self._scheduled else str(exc)
@@ -5567,6 +5780,10 @@ class PlannerAgent:
                 f"its saved session {resuming} could not be resumed", runtime=launch.runtime.type,
                 profile=launch.profile.id))
             return await self._run_turn(message, retried=True)
+        except BaseException:
+            if gate_notes:
+                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
+            raise
 
     def _render_plan_message(self, plan: TaskPlan, message: str, *,
                              full_reason: str | None) -> tuple[str, dict[str, str] | None]:
@@ -5870,6 +6087,7 @@ class PlannerAgent:
                 else:
                     self._ops.begin_turn(self._token)  # its tools may change things in this turn only
             try:
+                from ..runtimes.api.session import ApiSession
                 from ..runtimes.runner.session import RunnerSession
                 from ..runtimes.runner.turn import TurnLimits
 
@@ -5877,6 +6095,8 @@ class PlannerAgent:
                     from ..runtimes.api.tools import PlannerTurnTools
 
                     self._claude.set_turn_tools(PlannerTurnTools(self._ops, self._token))
+                if isinstance(self._claude, ApiSession):
+                    self._claude.set_turn_budget(max_requests=await load_request_cap("planner"))
                 if isinstance(self._claude, RunnerSession):
                     async def limits() -> TurnLimits:
                         settings = await load_agent_settings(AgentType.PLANNER, plan.project_id or None, self._task_id,
@@ -5890,7 +6110,8 @@ class PlannerAgent:
 
                     launch = process.launch
                     self._claude.set_turn_budget(provider_id=launch.profile.provider.id, model=launch.model,
-                                                 price=launch.price, limits=limits)
+                                                 price=launch.price, limits=limits,
+                                                 max_requests=await load_request_cap("planner"))
                 turn = await asyncio.wait_for(
                     self._claude.run_turn(text, on_event, stop=lambda: recorder.cap_stop, **turn_kwargs),
                     limit if limit > 0 else None)
@@ -6009,7 +6230,10 @@ class PlannerAgent:
                     logger.exception("cannot record schedule Planner usage for %s", self._task_id)
             if error:
                 raise PlannerTurnError(error, failure=recorder.failure_signal() if _delivery is not None else None,
-                                       network_unavailable=await self._exchange_network_unavailable(recorder))
+                                       network_unavailable=await self._exchange_network_unavailable(recorder),
+                                       request_limit=bool(
+                                           result_event is not None and process.launch.runtime.caps_turn_requests
+                                           and result_event.get("subtype") == "error_max_turns"))
             return final_text
 
     # --- The Planner changes no file ---
@@ -6087,6 +6311,7 @@ class PlannerAgent:
         """Forget the saved session, so the next process starts a new one, and journal why (with the handoff
         before it, in one transaction); the new session's first turn gets the resume brief."""
         self._plan_shown = None
+        self._gate_side_run_notes = []
         entries = [JournalEntry("", "", handoff, kind=JournalKind.HANDOFF)] if handoff else []
         entries.append(JournalEntry("", "", journal.clip(switch.describe(), journal.SUMMARY_MAX_CHARS),
                                     kind=JournalKind.SESSION_SWITCH))
@@ -6628,13 +6853,20 @@ class PlannerAgent:
         plan.status = "completed"
         await self._clear_failure_holds()
         await self._save(plan, plan_row=True)
-        await update_task_phase(self._task_id, "completed")
         await self._activity("phase", "All steps verified — task completed", category=db_activity.ActivityCategory.STEP_FINISHED)
         await self._remove_workspaces()
         if self._execution.lessons_on and not await self._project_lessons_enabled():
             # Before the final status: the TaskRouter ends the Planner when it gets it.
             await self._distill_lessons(plan)
         await self._vault_closeout(plan, "completed")
+        # The closeout was the last use of the token: it stops working before the task shows as completed.
+        self._retire_token()
+        await self._end_after_revoke(plan, "completed", self._send_completed(plan))
+
+    async def _send_completed(self, plan: TaskPlan) -> None:
+        """The task shows as completed and the router gets its final status, with the summary."""
+        assert self._bus is not None
+        await update_task_phase(self._task_id, "completed")
 
         summary = plan.final_summary
         if not summary:
@@ -6733,7 +6965,7 @@ class PlannerAgent:
             try:
                 self._vault_closed = True
                 self._fence = await untrusted.enabled()
-                line = await self._ask(TurnKind.VAULT, self._vault_message(plan, ended, config, rules), parse_vault)
+                line = await self._ask(TurnKind.VAULT, self._vault_message(plan, ended, config, rules, problem), parse_vault)
             except PlannerTurnError as exc:
                 if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                     return
@@ -6749,7 +6981,8 @@ class PlannerAgent:
             except Exception:
                 logger.warning("planner %s cannot record the vault closeout warning", self.agent_id, exc_info=True)
 
-    def _vault_message(self, plan: TaskPlan, ended: str, config: VaultConfig, rules: str | None) -> str:
+    def _vault_message(self, plan: TaskPlan, ended: str, config: VaultConfig, rules: str | None,
+                       rules_problem: str | None = None) -> str:
         return "\n".join([
             f"[VAULT] The task {ended}. Keep what later work should know in the operator's knowledge vault, "
             "following its rules below: search before you add, read a note before you change it (pass its "
@@ -6758,6 +6991,8 @@ class PlannerAgent:
             "still hold. Do not change any other files.",
             "",
             *([f"The vault's rules ({config.rules_file}):", rules] if config.rules_file and rules is not None else [
+                f"{rules_problem}. Keep notes short, one topic each, and update a note rather than add a "
+                "near-duplicate." if rules_problem else
                 "The vault has no rules file: keep notes short, one topic each, and update a note rather than "
                 "add a near-duplicate."]),
             "",
@@ -6828,7 +7063,6 @@ class PlannerAgent:
         await self._clear_failure_holds()
         plan.fail_reason = reason or plan.fail_reason
         await self._save(plan, plan_row=True)
-        await update_task_phase(self._task_id, "failed")
 
         await self._activity("error", f"Task failed: {plan.fail_reason or 'see step details'}"[:500],
                              category=db_activity.ActivityCategory.STEP_FAILED)
@@ -6839,6 +7073,15 @@ class PlannerAgent:
         if model_closeout:
             await self._vault_closeout(
                 plan, f"failed: {_clip(plan.fail_reason or 'a step failed and the Planner could not go on', 300)}")
+        self._retire_token()  # before the task shows as failed, as for a completed one
+        outcome = (attempts.TaskFailure.STEPS_FAILED if plan.has_failed else attempts.TaskFailure.PLANNER_FAILED).value
+        await self._end_after_revoke(plan, "failed", self._send_failed(plan, fail_kind, outcome),
+                                     fail_kind=fail_kind.value if fail_kind else None, outcome_failure_kind=outcome)
+
+    async def _send_failed(self, plan: TaskPlan, fail_kind: FailKind | None, outcome: str) -> None:
+        """The task shows as failed and the router gets its final status, with the summary."""
+        assert self._bus is not None
+        await update_task_phase(self._task_id, "failed")
 
         process = await self._process_record(plan)
         summary = closing_note(plan.fail_reason or "A step failed and the Planner could not go on.",
@@ -6862,14 +7105,36 @@ class PlannerAgent:
                 "summary": summary,
                 **({"acceptance": evidence.payload()} if evidence else {}),
                 "fail_kind": fail_kind.value if fail_kind else None,
-                "outcome_failure_kind": (attempts.TaskFailure.STEPS_FAILED if plan.has_failed else
-                                         attempts.TaskFailure.PLANNER_FAILED).value,
+                "outcome_failure_kind": outcome,
                 **({"process_record": process, "delivery_summary": workflows.process_record_summary(process)}
                    if process is not None else {}),
             },
             correlation_id=plan.correlation_id,
             metadata={"origin_channel_id": plan.origin_channel_id},
         ))
+
+    async def _end_after_revoke(self, plan: TaskPlan, status: str, sending: Awaitable[None], **fields: Any) -> None:
+        """Run ``sending``, the rest of an ending whose token is already revoked. Without its token the Planner can
+        do nothing more, so the task must end even when a step of it fails (a phase or summary that cannot be
+        written): the router still gets ``status``, with a short summary that says why, and persists it."""
+        try:
+            await sending
+        except Exception as exc:
+            assert self._bus is not None
+            logger.exception("planner %s: its %s ending broke off; it sends its final status anyway", self.agent_id,
+                             status)
+            why = f"Looper could not finish writing the task's ending ({type(exc).__name__}); see the server's log."
+            if status == "failed" and plan.fail_reason:
+                why = f"{plan.fail_reason}\n\n{why}"
+            await self._bus.publish(MessageEnvelope.create(
+                source=self.agent_address,
+                target=TASK_ROUTER_ADDRESS,
+                message_type=MessageType.GOAL_STATUS,
+                payload={"task_id": self._task_id, "goal_id": plan.goal_id, "plan_id": plan.plan_id,
+                         "status": status, "summary": why, **fields},
+                correlation_id=plan.correlation_id,
+                metadata={"origin_channel_id": plan.origin_channel_id},
+            ))
 
     async def _process_record(self, plan: TaskPlan) -> dict[str, Any] | None:
         if not self._workflow:
@@ -6912,12 +7177,12 @@ class PlannerAgent:
     # --- Persistence ---
 
     async def _activity(self, kind: str, summary: str, *, worker: str | None = None,
-                        category: db_activity.ActivityCategory) -> None:
+                        category: db_activity.ActivityCategory, metadata: dict[str, Any] | None = None) -> None:
         """Record planner activity; the writer always says which category the row means."""
         try:
             await db_activity.insert_activity(
                 task_id=self._task_id, worker=worker or self.agent_id, kind=kind, category=category,
-                summary=summary,
+                summary=summary, **({"metadata": metadata} if metadata is not None else {}),
             )
         except Exception:
             logger.exception("failed to record planner activity for task %s", self._task_id)
@@ -7182,14 +7447,14 @@ class PlannerAgent:
         self, plan: TaskPlan, *steps: PlanStep, plan_row: bool = False, entries: Sequence[JournalEntry] = (),
         gate_messages: Sequence[Mapping[str, Any]] = (),
         expect: Mapping[str, Sequence[str]] | None = None,
-    ) -> None:
+    ) -> bool:
         """Save ``steps`` (a gate step with its gate, a wait step with its wait), with ``plan_row`` the plan's own
         state, the journal ``entries`` (added to the plan's journal first) and the messages a gate's discussion
         gets, in one transaction.
 
         ``expect``, when given, maps a wait's step id to the states its saved row may still be in. It applies
-        only to this write and does not change the loop's check columns. A failed write is logged and the task
-        goes on from memory; only a restart would miss it.
+        only to this write and does not change the loop's check columns. A failed write is logged and returns
+        false. Only the initial save of executable steps requires success.
         """
         if entries and await self._project_lessons_enabled():
             marked = []
@@ -7215,6 +7480,7 @@ class PlannerAgent:
             if expect is not None and step.step_id in expect:
                 row["expect"] = list(expect[step.step_id])
             wait_rows.append(row)
+        saved = True
         try:
             await db_plans.save(self._task_id, plan=plan.row() if plan_row else None,
                                 steps=[_step_row(step) for step in unique],
@@ -7224,9 +7490,11 @@ class PlannerAgent:
                                 **({"waits": wait_rows} if wait_rows else {}))
         except Exception:
             logger.exception("failed to save the plan of task %s", self._task_id)
+            saved = False
         skipped = [step.label for step in unique if step.status == "skipped" and step.kind == "work"]
         if skipped:
             await attempts.close_attempts(self._task_id, decision=attempts.Decision.SKIP, step_keys=skipped)
+        return saved
 
     async def _claim_schedule_session(self, plan: TaskPlan) -> None:
         """Only a new non-parallel schedule plan borrows the stored conversation."""

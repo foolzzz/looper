@@ -11,6 +11,7 @@ from looper.agents import api_v1
 from looper.agents.agent_settings import CONCURRENCY_MAX
 from looper.agents.bus import MessageBus
 from looper.agents.message import TASK_ROUTER_ADDRESS, MessageType, channel_address
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.agents.tiers.task import Task, TaskRouter
@@ -44,6 +45,11 @@ async def _post(server, action, data, *, operator=False, session="one"):
     return status, body
 
 
+def _refused(status, body):
+    assert status == 403 and body["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, body
+    assert "confirmation_id" not in body and "confirmation_id" not in body["error"]
+
+
 def _result(action, body):
     op = next(op for op in api_v1.operations() if op.operation_id == action)
     return api_v1.validate_arguments(op.result, body["result"])
@@ -56,7 +62,7 @@ def test_init_configuration_saves_requirement_versions_path_and_config(tmp_path,
         async with _configured(tmp_path) as server:
             data = {"task_id": "task-a", "requirement": "Build calculator with tests",
                     "work_dir": str(tmp_path / "work" / ".." / "resolved"), "config": {"verify": True}}
-            status, body = await _post(server, "tasks/configure", data)
+            status, body = await _post(server, "tasks/configure", data, operator=True)
             assert status == 200, body
             result = _result("tasks.configure", body)
             row = await tasks.get_task("task-a")
@@ -76,7 +82,8 @@ def test_non_init_configure_has_no_field_or_requirement_version_changes(tmp_path
         before = await tasks.get_task("task-a")
         async with _configured(tmp_path) as server:
             status, body = await _post(server, "tasks/configure", {"task_id": "task-a", "requirement": "Changed",
-                                                                  "work_dir": "/changed", "config": {"new": True}})
+                                                                  "work_dir": "/changed", "config": {"new": True}},
+                                    operator=True)
             assert status == 400 and body["error"]["code"] == "invalid"
             assert await tasks.get_task("task-a") == before
             assert await task_changes.requirement_versions("task-a") == []
@@ -90,7 +97,8 @@ def test_move_updates_database_and_live_router_in_every_valid_state(tmp_path, mo
         await _task(pool, "task-a", state, old)
         async with _configured(tmp_path) as server:
             server._task_router._tasks["task-a"] = Task("task-a", "build calc", "", "/w", old["id"], status=state)
-            status, body = await _post(server, "tasks/move", {"task_id": "task-a", "project_id": new["id"]})
+            status, body = await _post(server, "tasks/move", {"task_id": "task-a", "project_id": new["id"]},
+                                    operator=True)
             assert status == 200, body
             assert _result("tasks.move", body) == {"task_id": "task-a", "project_id": new["id"], "project_name": "next"}
             assert (await tasks.get_task("task-a"))["project_id"] == new["id"]
@@ -109,7 +117,7 @@ def test_agent_profile_limit_and_mode_set_and_clear_respect_completed_restrictio
         async with _configured(tmp_path) as server:
             data = {"task_id": "task-a", "profiles": {"worker": "profile-test"}, "concurrency": {"worker": CONCURRENCY_MAX},
                     "system_prompt_modes": {"worker": "replace"}}
-            status, body = await _post(server, "tasks/agents", data)
+            status, body = await _post(server, "tasks/agents", data, operator=True)
             if state == "completed":
                 assert status == 409 and body["error"]["code"] == "conflict"
                 assert await pool.fetchval("SELECT count(*) FROM task_profile_overrides WHERE task_id='task-a'") == 0
@@ -121,7 +129,8 @@ def test_agent_profile_limit_and_mode_set_and_clear_respect_completed_restrictio
             assert role["system_prompt_mode"] == {"value": "replace", "source": "task"}
             server._worker_pool.recheck.assert_awaited_once()
             status, body = await _post(server, "tasks/agents", {"task_id": "task-a", "profiles": {"worker": None},
-                "concurrency": {"worker": None}, "system_prompt_modes": {"worker": None}})
+                "concurrency": {"worker": None}, "system_prompt_modes": {"worker": None}},
+                operator=True)
             assert status == 200, body
             role = _result("tasks.agents", body)["agents"]["roles"]["worker"]
             assert role["profile"]["source"] != "task" and role["concurrency"]["task"] is None
@@ -157,22 +166,18 @@ def test_continue_invalid_state_or_cap_never_writes_or_publishes(tmp_path, monke
 
 
 @pytest.mark.parametrize("own_cap", [False, True])
-def test_client_continue_waits_for_same_client_session_and_operator_executes_once(tmp_path, monkeypatch, clients, own_cap):
+def test_client_continue_is_refused_and_operator_executes_once(tmp_path, monkeypatch, clients, own_cap):
     async def run(pool):
         project_id = await _at_cap(pool)
         if own_cap:
             await tasks.set_task_budget("task-a", 0.4)
         async with _configured(tmp_path) as server:
             data = {"task_id": "task-a", "task_budget_usd": 2}
-            status, asked = await _post(server, "tasks/continue", data)
-            assert status == 202 and asked["status"] == "needs_confirmation"
-            assert ("project" in asked["impact"].lower()) == (not own_cap)
+            status, body = await _post(server, "tasks/continue", data)
+            _refused(status, body)
             queue = server._supervisor.bus.get_queue(TASK_ROUTER_ADDRESS.agent_id)
             assert queue.empty() and (await _cap(pool)) == 0.4
-            confirmation = {"confirmation_id": asked["confirmation_id"]}
-            assert (await _post(server, "confirm", confirmation, session="other"))[0] == 404
-            assert (await _post(server, "confirm", confirmation, operator=True))[0] == 404
-            status, body = await _post(server, "confirm", confirmation)
+            status, body = await _post(server, "tasks/continue", data, operator=True)
             assert status == 200, body
             assert _result("tasks.continue", body) == {"task_id": "task-a", "project_id": project_id,
                 "task_budget_usd": 2, "spent_usd": 0.5, "continued": "task-a"}
@@ -180,10 +185,7 @@ def test_client_continue_waits_for_same_client_session_and_operator_executes_onc
             assert (await projects.get_project(project_id))["task_budget_usd"] == (0.4 if own_cap else 2)
             event = queue.get_nowait()
             assert event.message_type is MessageType.TASK_RESTART and event.payload == {"task_id": "task-a", "mode": "at_cap"}
-            assert (await _post(server, "confirm", confirmation))[0] == 404 and queue.empty()
-            status, body = await _post(server, "tasks/continue", {**data, "task_budget_usd": 3}, operator=True)
-            assert status == 200 and body["result"]["task_budget_usd"] == 3
-            assert queue.qsize() == 1
+            assert queue.empty()
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -191,7 +193,8 @@ def test_existing_concurrency_operation_returns_actual_typed_changes(tmp_path, m
     async def run(pool):
         await _task(pool, "task-a", "running", await _project(pool))
         async with _configured(tmp_path) as server:
-            status, body = await _post(server, "ops/concurrency", {"task_id": "task-a", "limits": {"worker": 3}})
+            status, body = await _post(server, "ops/concurrency", {"task_id": "task-a", "limits": {"worker": 3}},
+                                    operator=True)
             assert status == 200, body
             change, = _result("concurrency", body)["changes"]
             assert change["role"] == "worker" and change["after"] == {"value": 3, "source": "task"}
@@ -205,25 +208,24 @@ def test_failed_config_write_never_reports_success(tmp_path, monkeypatch, client
         before = await tasks.get_task("task-a")
         monkeypatch.setattr(tasks, "update_task_config", AsyncMock(return_value=False))
         async with _configured(tmp_path) as server:
-            status, body = await _post(server, "tasks/configure", {"task_id": "task-a", "config": {"new": True}})
+            status, body = await _post(server, "tasks/configure", {"task_id": "task-a", "config": {"new": True}},
+                                    operator=True)
             assert status == 503 and body["error"]["code"] == "unavailable"
             assert await tasks.get_task("task-a") == before
     run_db(run, monkeypatch, timeout=30)
 
 
-def test_abandoned_continue_is_replaced_without_writes_or_dispatch(tmp_path, monkeypatch, clients):
+def test_refused_client_continue_leaves_nothing_pending_or_dispatched(tmp_path, monkeypatch, clients):
     async def run(pool):
         await _at_cap(pool)
         async with _configured(tmp_path) as server:
             data = {"task_id": "task-a", "task_budget_usd": 2}
-            status, abandoned = await _post(server, "tasks/continue", data)
-            assert status == 202
-            status, replacement = await _post(server, "tasks/continue", {**data, "task_budget_usd": 3})
-            assert status == 202 and replacement["confirmation_id"] != abandoned["confirmation_id"]
+            for cap in (2, 3):
+                status, body = await _post(server, "tasks/continue", {**data, "task_budget_usd": cap})
+                _refused(status, body)
             assert (await _cap(pool)) == 0.4
             assert server._supervisor.bus.get_queue(TASK_ROUTER_ADDRESS.agent_id).empty()
-            assert (await _post(server, "confirm", {"confirmation_id": abandoned["confirmation_id"]}))[0] == 404
-            status, body = await _post(server, "confirm", {"confirmation_id": replacement["confirmation_id"]})
+            status, body = await _post(server, "tasks/continue", {**data, "task_budget_usd": 3}, operator=True)
             assert status == 200 and body["result"]["task_budget_usd"] == 3
             assert server._supervisor.bus.get_queue(TASK_ROUTER_ADDRESS.agent_id).qsize() == 1
     run_db(run, monkeypatch, timeout=30)
@@ -250,18 +252,20 @@ def test_retired_routes_are_404_with_successful_v1_control(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("change", ["project", "own_cap"])
-def test_continue_confirmation_refuses_a_changed_budget_scope(tmp_path, monkeypatch, clients, change):
+def test_client_continue_is_refused_whatever_the_budget_scope(tmp_path, monkeypatch, clients, change):
     async def run(pool):
         original = await _at_cap(pool)
         other = await _project(pool, "other")
         async with _configured(tmp_path) as server:
-            _, pending = await _post(server, "tasks/continue", {"task_id": "task-a", "task_budget_usd": 2})
+            status, body = await _post(server, "tasks/continue", {"task_id": "task-a", "task_budget_usd": 2})
+            _refused(status, body)
             if change == "project":
-                assert (await _post(server, "tasks/move", {"task_id": "task-a", "project_id": other["id"]}))[0] == 200
+                assert (await _post(server, "tasks/move", {"task_id": "task-a", "project_id": other["id"]},
+                                    operator=True))[0] == 200
             else:
                 await tasks.set_task_budget("task-a", 0.6)
-            status, body = await _post(server, "confirm", {"confirmation_id": pending["confirmation_id"]})
-            assert status == 409 and body["error"]["code"] == "conflict"
+            status, body = await _post(server, "tasks/continue", {"task_id": "task-a", "task_budget_usd": 2})
+            _refused(status, body)
             assert (await projects.get_project(original))["task_budget_usd"] == 0.4
             assert (await projects.get_project(other["id"]))["task_budget_usd"] is None
             assert server._supervisor.bus.get_queue(TASK_ROUTER_ADDRESS.agent_id).empty()

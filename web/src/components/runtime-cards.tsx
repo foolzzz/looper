@@ -56,7 +56,9 @@ function RuntimeCard({ type, runtime, launcher }: { type: RuntimeType | undefine
   const custom = runtime ? !runtime.builtin : false;
   const inProcess = runtime ? runtime.in_process : type?.in_process ?? false;
   const probeError = runtime?.probe_error ?? type?.probe_error;
-  const state = ttadk && !runtime?.path ? "missing" : detection(runtime);
+  const agy = (runtime?.type ?? type?.type) === "agy";
+  const agyMissing = agy && !runtime?.path;
+  const state = ((ttadk || agy) && !runtime?.path) ? "missing" : detection(runtime);
   const { label, variant, icon: Icon } = DETECTION[state];
   const capabilities = runtime ? runtime.capabilities : launcher ? [] : type?.capabilities ?? [];
   const roles = runtime ? runtime.roles : launcher ? [] : type?.roles ?? [];
@@ -75,7 +77,7 @@ function RuntimeCard({ type, runtime, launcher }: { type: RuntimeType | undefine
             {ttadk && <Badge variant="outline">TTADK</Badge>}
             <Badge variant={variant}>
               <Icon className="mr-1 h-3 w-3" aria-hidden="true" />
-              {label}
+              {agyMissing ? "Not installed" : label}
             </Badge>
           </>
         }
@@ -87,7 +89,7 @@ function RuntimeCard({ type, runtime, launcher }: { type: RuntimeType | undefine
             <span className="font-mono">{runtime.path}</span>
           ) : (
             <span className="text-muted-foreground">
-              <span className="font-mono text-foreground">{command}</span> is not on the server&apos;s PATH
+              <span className="font-mono text-foreground">{command}</span>{agy ? " was not found" : " is not on the server's PATH"}
             </span>
           )}
         </Fact>}
@@ -109,6 +111,9 @@ function RuntimeCard({ type, runtime, launcher }: { type: RuntimeType | undefine
             </p>
           )}
         </Fact>
+        {agy && !agyMissing && (
+          <Fact label="Quota">Unavailable for this Agy version</Fact>
+        )}
         <Fact label="Roles">
           <span className="flex flex-wrap gap-x-3 gap-y-0.5">
             {ROLES.map((role) => {
@@ -143,6 +148,8 @@ function RuntimeCard({ type, runtime, launcher }: { type: RuntimeType | undefine
             ? "Install TTADK and sign in (ttadk auth login sso), then Re-detect."
             : custom
             ? "Registered by hand before runtimes were built in; read-only, and kept while an Agent Profile uses it."
+            : agy
+            ? agyMissing ? <>Install Agy at <code className="font-mono text-foreground">{command}</code>, then Re-detect.</> : null
             : state === "detected"
               ? `Found as ${command} on the server's PATH.`
               : info?.install

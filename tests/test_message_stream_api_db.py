@@ -113,7 +113,7 @@ def test_chat_controls_and_two_step_deletion_do_not_return_bodies(monkeypatch, t
             assert preview["events"] == 1 and preview["backups"]["count"] == 2
             assert preview["backups"]["earliest_at"].startswith("2026-11-01")
             assert len(preview["limits"]) == 5
-            assert any("daily message backups keep the newest 7 copies" in limit and "older copies age out" in limit
+            assert any("daily message backups keep only the newest copies" in limit and "older copies age out" in limit
                        for limit in preview["limits"])
             assert "private synthetic body" not in str(preview)
             token = preview["confirmation_token"]

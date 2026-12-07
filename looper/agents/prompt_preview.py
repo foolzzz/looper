@@ -84,7 +84,7 @@ async def preview(profile_id: str, role: str, project_id: str | None = None) -> 
         notes.append("Injected project instruction files require the task's working directory at launch.")
     else:
         notes.append("Injected project instruction files use the project directory; a task may use another directory.")
-    launch = Launch(settings, knowledge=knowledge, role=agent)
+    launch = Launch(settings, knowledge=knowledge, role=agent, use_id="prompt_preview")
     if agent is AgentType.MANAGER:
         from .tiers.manager import TOOLS_CONTRACT, root_adjusted
 
