@@ -8,4 +8,5 @@
 
 ### Changed
 
-- New tasks in projects with the advisor on no longer consult the advisor unless the Planner (or the user) picks an advisor profile for the task.
+- **Tasks without a selected advisor Agent Profile no longer consult the advisor** ([#2179](https://github.com/foolzzz/looper/pull/2179)): in projects with `advisor` enabled, new tasks whose Planner saves a plan without selecting an advisor profile now stay `off` (`not_chosen`) and do not open advisor consults or checkpoints. To enable advisor consultation on a task, pick a compatible advisor profile in the **Task Create** modal (`advisor_profile_id`), select one on the task's **Agents** tab, call `POST /api/v1/tasks/advisor_profile` (or `loopercli tasks advisor-profile`), or let the Planner choose one during planning with `looper_task_advisor_init`. Pre-upgrade tasks (`advisor_profile_state IS NULL`) and projects with `advisor` off are unchanged.
+- **未选定顾问 Agent Profile 的新任务不再发起顾问咨询**（[#2179](https://github.com/foolzzz/looper/pull/2179)）：在开启顾问（`advisor`）功能的项目中，若规划者（Planner）保存计划时未为新任务选定顾问 Profile，该任务将转为关闭状态（`off` / `not_chosen`）且不再发起顾问咨询或关键步骤检查点。如需启用，可在新建任务弹窗中选择顾问 Profile（`advisor_profile_id`）、在任务页 **Agents** 标签页中选择、调用 `POST /api/v1/tasks/advisor_profile`（或 `loopercli tasks advisor-profile`）指定，或由规划者在规划阶段通过 `looper_task_advisor_init` 选定；升级前已有任务与关闭顾问的项目行为不变。

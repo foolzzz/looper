@@ -134,7 +134,7 @@ def incompatibilities_for(
         reasons.append(Incompatibility.RUNTIME_EXCLUDES_ROLE.value)
     adapter = ADAPTERS.get(profile.runtime.type)
     if adapter is not None:
-        launch = Launch(AgentSettings(profile=profile), role=role)
+        launch = Launch(AgentSettings(profile=profile), role=role, use_id=role.value)
         if not can_replace_for(adapter, launch):
             reasons.append("runtime_cannot_replace_prompt")
     if allowed_ids is not None and profile.id not in allowed_ids:

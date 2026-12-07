@@ -973,12 +973,21 @@ def test_plan_save_failure_rolls_back_advisor_finalization_for_recovery(
         task_id = await _make_task(pool, tmp_path, proj["id"])
         assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "pending"
 
+        dispatched: list[str] = []
+        published: list[MessageEnvelope] = []
+
+        async def _record_dispatch(p: TaskPlan) -> None:
+            dispatched.append(p.plan_id)
+
+        async def _record_publish(env_msg: MessageEnvelope) -> None:
+            published.append(env_msg)
+
         async def _noop_async(*args: Any, **kwargs: Any) -> None:
             return None
 
         agent = PlannerAgent(task_id=task_id, runtime_root=tmp_path)
-        agent._bus = SimpleNamespace(publish=_noop_async)
-        monkeypatch.setattr(agent, "_dispatch_ready", _noop_async)
+        agent._bus = SimpleNamespace(publish=_record_publish)
+        monkeypatch.setattr(agent, "_dispatch_ready", _record_dispatch)
         monkeypatch.setattr(agent, "_report_progress", _noop_async)
         plan = TaskPlan("plan-1", "goal-1", "req", str(tmp_path), project_id=proj["id"])
         agent._plan = plan
@@ -987,7 +996,7 @@ def test_plan_save_failure_rolls_back_advisor_finalization_for_recovery(
                                           acceptance_criteria=("output exists",)),))
         env = MessageEnvelope.create(source="router", target=agent.agent_address, message_type=MessageType.TASK_REQUEST, payload={})
 
-        # 1) Plan write fails -> NO plan saved AND advisor_profile_state stays 'pending'!
+        # 1) Plan write fails -> NO plan saved, NO TASK_ACCEPTED, NO dispatch, AND advisor_profile_state stays 'pending'!
         orig_write = db_plans.write
 
         async def _failing_write(*args: Any, **kwargs: Any) -> None:
@@ -998,24 +1007,41 @@ def test_plan_save_failure_rolls_back_advisor_finalization_for_recovery(
         await agent._planned(plan, reply, empty_changes, env)
         assert await db_plans.load(task_id) is None
         assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "pending"
+        assert not dispatched
+        assert not any(msg.message_type is MessageType.TASK_ACCEPTED for msg in published)
 
         # Restarted Planner still sees looper_task_advisor_init!
         ops, hdr = _planner_ops(task_id)
         assert "looper_task_advisor_init" in [t["name"] for t in await ops.listing(hdr)]
 
-        # 2) Finalize fails after plan write inside the same transaction -> plan write ALSO rolls back!
+        # 2a) Direct atomic transaction check: if after_write raises, db_plans.save rolls back the plan write too.
         monkeypatch.setattr(db_plans, "write", orig_write)
         orig_finalize = advisor_profile.finalize_unset_advisor_profile
 
         async def _failing_finalize(*args: Any, **kwargs: Any) -> Any:
             raise RuntimeError("simulated finalize failure")
 
+        with pytest.raises(RuntimeError, match="simulated finalize failure"):
+            await db_plans.save(
+                task_id,
+                plan=TaskPlan("plan-tx", "goal-1", "req", str(tmp_path), project_id=proj["id"], status="executing").row(),
+                steps=[{"id": "step-tx", "index": 0, "instruction": "Write output", "status": "pending"}],
+                after_write=_failing_finalize,
+            )
+        assert await db_plans.load(task_id) is None
+        assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "pending"
+
+        # 2b) Through _planned: finalize fails -> executing plan/steps roll back, planning fails cleanly without
+        #     TASK_ACCEPTED or dispatch, and advisor_profile_state remains 'pending' for retry.
         monkeypatch.setattr(advisor_profile, "finalize_unset_advisor_profile", _failing_finalize)
         plan2 = TaskPlan("plan-2", "goal-1", "req", str(tmp_path), project_id=proj["id"])
         agent._plan = plan2
         await agent._planned(plan2, reply, empty_changes, env)
-        assert await db_plans.load(task_id) is None
+        loaded2 = await db_plans.load(task_id)
+        assert loaded2 is None or (loaded2["plan"]["status"] == "failed" and loaded2["steps"] == [])
         assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "pending"
+        assert not dispatched
+        assert not any(msg.message_type is MessageType.TASK_ACCEPTED for msg in published)
 
         # 3) Recovery: when both succeed, BOTH plan and off advisor state commit together.
         #    advise is refused with advisor_off and no agent_spawns row.
@@ -1023,6 +1049,8 @@ def test_plan_save_failure_rolls_back_advisor_finalization_for_recovery(
         plan3 = TaskPlan("plan-3", "goal-1", "req", str(tmp_path), project_id=proj["id"])
         agent._plan = plan3
         await agent._planned(plan3, reply, empty_changes, env)
+        assert dispatched == ["plan-3"]
+        assert any(msg.message_type is MessageType.TASK_ACCEPTED for msg in published)
         loaded = await db_plans.load(task_id)
         assert loaded is not None and loaded["plan"]["plan_id"] == "plan-3"
         row = await db_tasks.get_task(task_id)
@@ -1300,5 +1328,112 @@ def test_partial_project_config_import_uses_target_provider_key_presence(
             preview_added = await config_transfer.run_import(conn, add_key_import, apply=False)
         added_changes = [e for e in preview_added.changes if e.section == "projects" and e.key == "PartialImpProj"]
         assert added_changes and added_changes[0].action is config_transfer.Action.CHANGED, added_changes
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_unset_plan_save_turns_advisor_off_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Binding default policy (unset -> off):
+    - Saving a plan with a critical step while the task is still ``pending`` atomically stores ``off/not_chosen``.
+    - ``_dispatch_ready`` / ``_checkpoints`` skips the checkpoint consult and dispatches the Worker directly with
+      zero ``agent_spawns`` rows and zero advisor/judge runs.
+    - ``_advice_offer`` returns None, ``_asking`` refuses ``advise`` with ``advisor_off``, ``open_consult`` refuses
+      with ``advisor_off``, and ``task_detail`` / ``_advisor_summary`` report the typed ``off`` summary.
+    - Clearing a user-selected advisor profile on an active (non-ready/draft) task via ``tasks.advisor_profile``
+      follows the same policy and stores ``off/not_chosen`` (never ``defaulted``).
+    """
+    from looper.agents import advisor, advisor_profile, projects as agent_projects
+    from looper.agents.message import MessageEnvelope, MessageType
+    from looper.agents.ops import OpError
+    from looper.agents.tiers.planner import PlannerAgent, TaskPlan
+    from looper.agents.tiers.planner_protocol import PlanReply, ProtocolError, StepSpec, parse_plan
+    from looper.db import tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, name="UnsetOffE2EProj", advisor="on")
+        task_id = await _make_task(pool, tmp_path, proj["id"])
+        assert (await db_tasks.get_task(task_id))["advisor_profile_state"] == "pending"
+
+        published: list[MessageEnvelope] = []
+
+        async def _publish(env_msg: MessageEnvelope) -> None:
+            published.append(env_msg)
+
+        async def _noop(*args: Any, **kwargs: Any) -> None:
+            return None
+
+        agent = PlannerAgent(task_id=task_id, runtime_root=tmp_path)
+        agent._bus = SimpleNamespace(publish=_publish)
+        monkeypatch.setattr(agent, "_report_progress", _noop)
+        plan = TaskPlan("plan-unset-e2e", "goal-1", "req", str(tmp_path), project_id=proj["id"])
+        agent._plan = plan
+        await agent._refresh_project(plan)
+
+        reply = PlanReply(steps=(
+            StepSpec(
+                id="s1",
+                instruction="Migrate schema carefully",
+                depends_on=(),
+                review=False,
+                difficulty="critical",
+                acceptance_criteria=("migration succeeds",),
+            ),
+        ))
+        env = MessageEnvelope.create(
+            source="router", target=agent.agent_address, message_type=MessageType.TASK_REQUEST, payload={},
+        )
+        # Planner saves plan WITHOUT calling looper_task_advisor_init.
+        await agent._planned(plan, reply, SimpleNamespace(empty=True), env)
+
+        row = await db_tasks.get_task(task_id)
+        assert row is not None
+        assert (row["advisor_profile_state"], row["advisor_profile_code"], row["advisor_profile_id"]) == (
+            "off", "not_chosen", None,
+        )
+        # Critical step bypassed checkpoint consultation and dispatched directly to Worker.
+        work_items = [m for m in published if m.message_type is MessageType.WORK_ITEM]
+        assert len(work_items) == 1
+        assert "advisor_consult" not in work_items[0].payload
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", task_id) == 0
+        assert _seen(tmp_path) == []
+
+        # No optional advice offer, contract refuses advise, and open_consult refuses with advisor_off.
+        assert await agent._advice_offer(plan, plan.steps[0]) is None
+        checked = await agent._asking(plan, None, lambda text: parse_plan(text, advisor=True, advise=True))
+        advise_reply = f"```json\n{json.dumps({'advise': {'advice_request': _request()}})}\n```"
+        with pytest.raises(ProtocolError, match="advisor_off"):
+            checked(advise_reply)
+        with pytest.raises(OpError) as exc_off:
+            await advisor.open_consult(advisor.Brief(task_id, plan.steps[0].step_id, 1, advisor.Source.OPTIONAL),
+                                       budget_usd=1.0)
+        assert exc_off.value.details and exc_off.value.details.get("reason") == "advisor_off"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", task_id) == 0
+
+        # Typed off summary is surfaced without mislabeling skipped checkpoints.
+        summary = await agent._advisor_summary()
+        assert "not_chosen" in summary
+        detail = await agent_projects.task_detail(task_id)
+        assert detail["advisor"]["consults"] == []
+        assert "not_chosen" in detail["advisor"]["summary"]
+
+        # Clearing a user-selected profile on an active (running) task via tasks.advisor_profile also stores off/not_chosen.
+        await pool.execute("UPDATE tasks SET status = 'running' WHERE id = $1", task_id)
+        async with v1_api(tmp_path, pool) as call:
+            st_set, body_set = await call("tasks.advisor_profile", {
+                "task_id": task_id, "role": "advisor", "profile_id": "claude-code/opus",
+            })
+            assert st_set == 200 and body_set["result"]["result"]["state"] == "user"
+            st_clr, body_clr = await call("tasks.advisor_profile", {
+                "task_id": task_id, "role": "advisor", "profile_id": None,
+            })
+            assert st_clr == 200
+            assert body_clr["result"]["result"]["state"] == "off" and body_clr["result"]["result"]["code"] == "not_chosen"
+        with pytest.raises(OpError) as exc_clr:
+            await advisor.open_consult(advisor.Brief(task_id, plan.steps[0].step_id, 2, advisor.Source.OPTIONAL),
+                                       budget_usd=1.0)
+        assert exc_clr.value.details and exc_clr.value.details.get("reason") == "advisor_off"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", task_id) == 0
 
     run_db(test, monkeypatch, setup=_seed)
