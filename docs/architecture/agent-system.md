@@ -12501,6 +12501,8 @@ implementation supplies it and is retested.
   carry a caller-supplied event key to deduplicate retries. A failed insert leaves a journaled answer
   unsettled for replay. Other calls fall back to the gateway. Status edits and reactions use the gateway
   alone; Telegram's first status message uses the outbox.
+  During graceful shutdown, Telegram outboxes share up to five seconds within the service's shutdown
+  budget to record successful responses for sends already in the transport, without resending them.
   Housekeeping retains sent rows for seven days and other rows
   for thirty. The CLI mapping for real HTTP 429 remains unverified on the real platform. Dashboard metrics
   follow separately; the standalone probe remains independent.
