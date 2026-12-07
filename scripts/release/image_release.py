@@ -456,10 +456,16 @@ def _same_collection_reason(
             return "the link addresses a different repository"
         return None
     # GitHub rewrites a named repository URL to /repositories/<id>/... on the
-    # next page. The id is pinned once seen so a later page cannot switch repos.
+    # next page. That id must be the one the repository endpoint returned for
+    # this owner and name. Later pages keep the pinned id.
     if candidate.form == "numeric" and collection.form == "named":
-        if pinned_repository_id is not None and candidate.repository_id != pinned_repository_id:
-            return "the link addresses a different repository"
+        if pinned_repository_id is None:
+            return "the link addresses a different repository because its id was not resolved"
+        if candidate.repository_id != pinned_repository_id:
+            return (
+                "the link addresses a different repository "
+                f"{candidate.repository_id}, not the named repository {pinned_repository_id}"
+            )
         return None
     return "the link addresses a different repository"
 
@@ -481,16 +487,94 @@ def _numeric_repository_id(url: str) -> str | None:
     return collection.repository_id
 
 
-def _next_link(
-    headers: Mapping[str, str],
+def _repository_endpoint(collection: _GitHubCollection) -> str:
+    owner = quote(collection.owner, safe="")
+    repository = quote(collection.repository, safe="")
+    return f"{API}/repos/{owner}/{repository}"
+
+
+def _canonical_repository_id(value: object) -> str | None:
+    """Digit string for a GitHub repository id. The API field is an integer."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    text = str(value)
+    if not _ascii_repository_id(text):
+        return None
+    return text
+
+
+def _resolve_named_repository_id(
+    transport: Transport,
+    collection: _GitHubCollection,
+    request_headers: Mapping[str, str],
+    link: str,
+) -> str:
+    """Read this owner/name's id from the repository endpoint. Never guess it."""
+    identity = f"{collection.owner}/{collection.repository}"
+    try:
+        status, _response_headers, payload = _get_json(transport, _repository_endpoint(collection), request_headers)
+    except ReleaseFailure as exc:
+        raise ReleaseFailure(
+            exc.kind,
+            f"refusing a pagination link {link!r}: cannot resolve repository {identity}: {exc}",
+        ) from exc
+    if status != 200:
+        body = json.dumps(payload).encode() if payload is not None else b""
+        kind, message = _error_kind_for_status(status, body)
+        raise ReleaseFailure(
+            kind,
+            f"refusing a pagination link {link!r}: cannot resolve repository {identity}: {message}",
+        )
+    repository_id = _canonical_repository_id(payload.get("id")) if isinstance(payload, dict) else None
+    if repository_id is None:
+        raise ReleaseFailure(
+            "query",
+            f"refusing a pagination link {link!r}: cannot resolve repository {identity}: "
+            "the repository endpoint returned no id",
+        )
+    return repository_id
+
+
+def _repository_id_for_numeric_page(
+    url: str,
     collection_url: str,
-    pinned_repository_id: str | None = None,
+    pinned_repository_id: str | None,
+    transport: Transport,
+    request_headers: Mapping[str, str],
 ) -> str | None:
-    for part in _header(headers, "link").split(","):
+    """Resolve the named repository before accepting its first numeric page."""
+    if pinned_repository_id is not None:
+        return pinned_repository_id
+    candidate, candidate_reason = _parse_github_collection(url)
+    if candidate_reason is not None or candidate is None:
+        return None
+    base, base_reason = _parse_github_collection(collection_url)
+    if base_reason is not None or base is None:
+        return None
+    if candidate.form != "numeric" or base.form != "named" or candidate.tail != base.tail:
+        return None
+    return _resolve_named_repository_id(transport, base, request_headers, url)
+
+
+def _next_link(
+    response_headers: Mapping[str, str],
+    collection_url: str,
+    pinned_repository_id: str | None,
+    transport: Transport,
+    request_headers: Mapping[str, str],
+) -> str | None:
+    for part in _header(response_headers, "link").split(","):
         if 'rel="next"' not in part:
             continue
         url = part.split(";", 1)[0].strip().strip("<>")
-        reason = _pagination_refusal(url, collection_url, pinned_repository_id)
+        pinned = _repository_id_for_numeric_page(
+            url,
+            collection_url,
+            pinned_repository_id,
+            transport,
+            request_headers,
+        )
+        reason = _pagination_refusal(url, collection_url, pinned)
         if reason is not None:
             raise ReleaseFailure("query", f"refusing a pagination link {url!r}: {reason}")
         return url
@@ -520,7 +604,7 @@ def _collect_pages(transport: Transport, url: str, headers: Mapping[str, str], *
         if not isinstance(payload, list):
             raise ReleaseFailure("query", f"{what}: expected a JSON list")
         pages.extend(payload)
-        url = _next_link(response_headers, collection_url, pinned_repository_id) or ""
+        url = _next_link(response_headers, collection_url, pinned_repository_id, transport, headers) or ""
         if not url:
             return pages
         pinned_repository_id = _numeric_repository_id(url) or pinned_repository_id
@@ -1335,7 +1419,7 @@ def _artifact_pages(transport: Transport, url: str, headers: Mapping[str, str]) 
         if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
             raise ReleaseFailure("query", "artifact list is not an object")
         found.extend(payload["artifacts"])
-        url = _next_link(response_headers, collection_url, pinned_repository_id) or ""
+        url = _next_link(response_headers, collection_url, pinned_repository_id, transport, headers) or ""
         if not url:
             return found
         pinned_repository_id = _numeric_repository_id(url) or pinned_repository_id

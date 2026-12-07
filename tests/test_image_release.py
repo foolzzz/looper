@@ -1412,6 +1412,37 @@ def _pagination_header(link: str) -> dict[str, str]:
     return {"link": f'<{link}>; rel="next"'}
 
 
+def _named_repository_endpoint() -> str:
+    return f"{image_release.API}/repos/{image_release.REPOSITORY}"
+
+
+def _repository_identity(repository_id: int) -> dict[str, object]:
+    return {"id": repository_id, "full_name": image_release.REPOSITORY}
+
+
+def _release_collection() -> str:
+    return f"{image_release.API}/repos/{image_release.REPOSITORY}/releases?per_page=100"
+
+
+def _artifact_collection() -> str:
+    return f"{image_release.API}/repos/{image_release.REPOSITORY}/actions/artifacts?per_page=100"
+
+
+def _numeric_release_page(repository_id: int, page: int) -> str:
+    return f"{image_release.API}/repositories/{repository_id}/releases?per_page=100&page={page}"
+
+
+def _numeric_artifact_page(repository_id: int, page: int) -> str:
+    return (
+        f"{image_release.API}/repositories/{repository_id}/actions/artifacts"
+        f"?per_page=100&page={page}"
+    )
+
+
+def _call_urls(transport: ScriptedTransport) -> list[str]:
+    return [url for _method, url, _headers in transport.calls]
+
+
 def _credentialed_calls(transport: ScriptedTransport) -> list[tuple[str, str]]:
     return [
         (url, headers.get("authorization", ""))
@@ -1579,6 +1610,8 @@ def test_fetch_state_follows_numeric_repository_release_pagination() -> None:
     def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
         if url.endswith("/packages/container/looper"):
             return _http(404, {"message": "not found"})
+        if url == _named_repository_endpoint():
+            return _http(200, _repository_identity(123456))
         if url == page:
             return _http(200, second)
         return _http(200, first, _pagination_header(page))
@@ -1644,6 +1677,8 @@ def test_fetch_state_pins_the_numeric_repository_id_across_release_pages() -> No
     def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
         if url.endswith("/packages/container/" + image_release.PACKAGE):
             return _http(404, {"message": "not found"})
+        if url == _named_repository_endpoint():
+            return _http(200, _repository_identity(123456))
         if url == releases:
             return _http(200, [_release_page("v2.15.66")], _pagination_header(page))
         if url == page:
@@ -1655,6 +1690,7 @@ def test_fetch_state_pins_the_numeric_repository_id_across_release_pages() -> No
     transport = ScriptedTransport(respond)
     state = image_release.fetch_state(transport, "token")
     assert state.error_kind == "query"
+    assert _call_urls(transport).count(_named_repository_endpoint()) == 1
     _assert_link_was_credentialed(transport, page)
     _assert_link_was_not_requested(transport, switched, state.error_message)
 
@@ -1667,6 +1703,8 @@ def test_fetch_state_follows_several_pages_for_the_same_numeric_repository() -> 
     def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
         if url.endswith("/packages/container/" + image_release.PACKAGE):
             return _http(404, {"message": "not found"})
+        if url == _named_repository_endpoint():
+            return _http(200, _repository_identity(123456))
         if url == releases:
             return _http(200, [_release_page("v2.15.66")], _pagination_header(page))
         if url == page:
@@ -1679,6 +1717,7 @@ def test_fetch_state_follows_several_pages_for_the_same_numeric_repository() -> 
     state = image_release.fetch_state(transport, "token")
     assert state.error_kind is None
     assert [release.version for release in state.releases] == [(2, 15, 66), (2, 15, 65), (2, 15, 64)]
+    assert _call_urls(transport).count(_named_repository_endpoint()) == 1
     _assert_link_was_credentialed(transport, page)
     _assert_link_was_credentialed(transport, again)
 
@@ -1691,6 +1730,8 @@ def test_artifact_pages_follows_numeric_repository_pagination() -> None:
     headers = {"Authorization": "Bearer token"}
 
     def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url == _named_repository_endpoint():
+            return _http(200, _repository_identity(123456))
         if url == page:
             return _http(200, {"artifacts": second})
         return _http(200, {"artifacts": first}, _pagination_header(page))
@@ -1707,6 +1748,8 @@ def test_artifact_pages_pins_the_numeric_repository_id_across_pages() -> None:
     headers = {"Authorization": "Bearer token"}
 
     def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url == _named_repository_endpoint():
+            return _http(200, _repository_identity(123456))
         if url == collection:
             return _http(200, {"artifacts": [{"id": 1}]}, _pagination_header(page))
         if url == page:
@@ -1719,8 +1762,182 @@ def test_artifact_pages_pins_the_numeric_repository_id_across_pages() -> None:
     with pytest.raises(image_release.ReleaseFailure) as caught:
         image_release._artifact_pages(transport, collection, headers)
     assert caught.value.kind == "query"
+    assert _call_urls(transport).count(_named_repository_endpoint()) == 1
     _assert_link_was_credentialed(transport, page)
     _assert_link_was_not_requested(transport, switched, str(caught.value))
+
+
+def test_fetch_state_refuses_a_numeric_page_for_a_different_repository() -> None:
+    """A numeric continuation must match the id from the named repository endpoint."""
+    releases = _release_collection()
+    repository = _named_repository_endpoint()
+    foreign = _numeric_release_page(999999, 2)
+    further = _numeric_release_page(999999, 3)
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith("/packages/container/" + image_release.PACKAGE):
+            return _http(404, {"message": "not found"})
+        if url == repository:
+            return _http(200, _repository_identity(123456))
+        if url == releases:
+            return _http(200, [_release_page("v2.15.66")], _pagination_header(foreign))
+        if url == foreign:
+            return _http(200, [_release_page("v2.15.65")], _pagination_header(further))
+        return _http(500, {"message": "unexpected url"})
+
+    transport = ScriptedTransport(respond)
+    state = image_release.fetch_state(transport, "token")
+    assert state.error_kind == "query"
+    assert "123456" in state.error_message
+    assert "999999" in state.error_message
+    urls = _call_urls(transport)
+    assert repository in urls
+    assert foreign not in urls
+    assert further not in urls
+    _assert_link_was_not_requested(transport, foreign, state.error_message)
+
+
+def test_artifact_pages_refuses_a_numeric_page_for_a_different_repository() -> None:
+    collection = _artifact_collection()
+    repository = _named_repository_endpoint()
+    foreign = _numeric_artifact_page(999999, 2)
+    further = _numeric_artifact_page(999999, 3)
+    headers = {"Authorization": "Bearer token"}
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url == repository:
+            return _http(200, _repository_identity(123456))
+        if url == collection:
+            return _http(200, {"artifacts": [{"id": 1}]}, _pagination_header(foreign))
+        if url == foreign:
+            return _http(200, {"artifacts": [{"id": 2}]}, _pagination_header(further))
+        return _http(500, {"message": "unexpected url"})
+
+    transport = ScriptedTransport(respond)
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        image_release._artifact_pages(transport, collection, headers)
+    message = str(caught.value)
+    assert caught.value.kind == "query"
+    assert "123456" in message
+    assert "999999" in message
+    urls = _call_urls(transport)
+    assert repository in urls
+    assert foreign not in urls
+    assert further not in urls
+    _assert_link_was_not_requested(transport, foreign, message)
+
+
+def test_fetch_state_follows_a_numeric_page_after_resolving_the_repository_id() -> None:
+    releases = _release_collection()
+    repository = _named_repository_endpoint()
+    page = _numeric_release_page(123456, 2)
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith("/packages/container/" + image_release.PACKAGE):
+            return _http(404, {"message": "not found"})
+        if url == repository:
+            return _http(200, _repository_identity(123456))
+        if url == releases:
+            return _http(200, [_release_page("v2.15.66")], _pagination_header(page))
+        if url == page:
+            return _http(200, [_release_page("v2.15.65")])
+        return _http(500, {"message": "unexpected url"})
+
+    transport = ScriptedTransport(respond)
+    state = image_release.fetch_state(transport, "token")
+    assert state.error_kind is None
+    assert [release.version for release in state.releases] == [(2, 15, 66), (2, 15, 65)]
+    urls = _call_urls(transport)
+    assert urls.index(repository) < urls.index(page)
+    _assert_link_was_credentialed(transport, repository)
+    _assert_link_was_credentialed(transport, page)
+
+
+def test_artifact_pages_follows_a_numeric_page_after_resolving_the_repository_id() -> None:
+    collection = _artifact_collection()
+    repository = _named_repository_endpoint()
+    page = _numeric_artifact_page(123456, 2)
+    headers = {"Authorization": "Bearer token"}
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url == repository:
+            return _http(200, _repository_identity(123456))
+        if url == collection:
+            return _http(200, {"artifacts": [{"id": 1}]}, _pagination_header(page))
+        if url == page:
+            return _http(200, {"artifacts": [{"id": 2}]})
+        return _http(500, {"message": "unexpected url"})
+
+    transport = ScriptedTransport(respond)
+    assert image_release._artifact_pages(transport, collection, headers) == [{"id": 1}, {"id": 2}]
+    urls = _call_urls(transport)
+    assert urls.index(repository) < urls.index(page)
+    _assert_link_was_credentialed(transport, page)
+
+
+@pytest.mark.parametrize("failure", ["status", "missing-id"])
+def test_fetch_state_refuses_numeric_pagination_when_repository_resolution_fails(failure: str) -> None:
+    releases = _release_collection()
+    repository = _named_repository_endpoint()
+    page = _numeric_release_page(123456, 2)
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url.endswith("/packages/container/" + image_release.PACKAGE):
+            return _http(404, {"message": "not found"})
+        if url == repository:
+            if failure == "status":
+                return _http(500, {"message": "unavailable"})
+            return _http(200, {"full_name": image_release.REPOSITORY})
+        if url == releases:
+            return _http(200, [_release_page("v2.15.66")], _pagination_header(page))
+        if url == page:
+            return _http(200, [_release_page("v2.15.65")])
+        return _http(500, {"message": "unexpected url"})
+
+    transport = ScriptedTransport(respond)
+    state = image_release.fetch_state(transport, "token")
+    assert state.error_kind == "query"
+    assert "cannot resolve repository" in state.error_message
+    if failure == "status":
+        assert "500" in state.error_message
+    else:
+        assert "no id" in state.error_message
+    urls = _call_urls(transport)
+    assert repository in urls
+    assert page not in urls
+
+
+@pytest.mark.parametrize("failure", ["status", "missing-id"])
+def test_artifact_pages_refuses_numeric_pagination_when_repository_resolution_fails(failure: str) -> None:
+    collection = _artifact_collection()
+    repository = _named_repository_endpoint()
+    page = _numeric_artifact_page(123456, 2)
+    headers = {"Authorization": "Bearer token"}
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url == repository:
+            if failure == "status":
+                return _http(500, {"message": "unavailable"})
+            return _http(200, {"id": None})
+        if url == collection:
+            return _http(200, {"artifacts": [{"id": 1}]}, _pagination_header(page))
+        if url == page:
+            return _http(200, {"artifacts": [{"id": 2}]})
+        return _http(500, {"message": "unexpected url"})
+
+    transport = ScriptedTransport(respond)
+    with pytest.raises(image_release.ReleaseFailure) as caught:
+        image_release._artifact_pages(transport, collection, headers)
+    message = str(caught.value)
+    assert caught.value.kind == "query"
+    assert "cannot resolve repository" in message
+    if failure == "status":
+        assert "500" in message
+    else:
+        assert "no id" in message
+    urls = _call_urls(transport)
+    assert repository in urls
+    assert page not in urls
 
 
 @pytest.mark.parametrize(("case_id", "link"), _HOSTILE_RELEASE_LINKS, ids=[case for case, _link in _HOSTILE_RELEASE_LINKS])
