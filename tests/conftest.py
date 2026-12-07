@@ -1179,11 +1179,14 @@ def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session_routing, "_scenario_routing", {})
 
     monkeypatch.setattr(chat_settings, "_stop_enabled", chat_settings.DEFAULT_STOP_ENABLED)
-    # Pinned to the earlier behaviour (off): the suite's notice paths assume it; the real default is pinned in
-    # tests/test_chat_settings_db.py and tests/test_completion_default_on_db.py.
+    # Completion turns ship dm_only. The suite's notice paths assume the earlier off; the real default is pinned in
+    # tests/test_chat_settings_db.py and tests/test_completion_default_on_db.py. The six Manager-context switches
+    # also ship on; this fixture keeps the earlier off, and shipped_defaults restores them.
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.OFF)
     monkeypatch.setattr(chat_settings, "_completion_turns_explicit", False)
-    monkeypatch.setattr(chat_settings, "_metrics_enabled", chat_settings.DEFAULT_METRICS_ENABLED)
+    monkeypatch.setattr(chat_settings, "_metrics_enabled", False)
+    monkeypatch.setattr(chat_settings, "_research_order", False)
+    monkeypatch.setattr(chat_settings, "_delivery_guard_enabled", False)
     monkeypatch.setattr(chat_settings, "_delivery_enabled", chat_settings.DEFAULT_DELIVERY_ENABLED)
     monkeypatch.setattr(chat_settings, "_morning_brief_enabled", chat_settings.DEFAULT_MORNING_BRIEF_ENABLED)
     monkeypatch.setattr(chat_settings, "_morning_brief_time", chat_settings.DEFAULT_MORNING_BRIEF_TIME)
@@ -1193,8 +1196,49 @@ def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(persona, "_current", persona.Persona())
     monkeypatch.setattr(persona, "_warned", None)
     monkeypatch.setattr(chat_settings, "_turn_context_enabled", False)
+    monkeypatch.setattr(chat_settings, "_turn_context_explicit", False)
+    monkeypatch.setattr(chat_settings, "_research_order_explicit", False)
+    monkeypatch.setattr(chat_settings, "_delivery_guard_explicit", False)
+    monkeypatch.setattr(chat_settings, "_metrics_explicit", False)
     monkeypatch.setattr(chat_settings, "_timezone", None)
     monkeypatch.setattr(chat_settings, "_reply_language", "zh-CN")
+
+
+def _pre_default_on_switches() -> tuple[tuple[Any, str], ...]:
+    from looper.agents import chat_settings
+    from looper.agents.tiers import state_view
+    from looper.db import ledger
+
+    return ((chat_settings, "DEFAULT_RESEARCH_ORDER"), (chat_settings, "DEFAULT_METRICS_ENABLED"),
+            (chat_settings, "DEFAULT_DELIVERY_GUARD_ENABLED"), (chat_settings, "DEFAULT_TURN_CONTEXT_ENABLED"),
+            (state_view, "DEFAULT_ENABLED"), (ledger, "DEFAULT_ENABLED"))
+
+
+@pytest.fixture(autouse=True)
+def _pre_default_on_world(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[Any, str], bool]:
+    """Six switches (stable context, turn context, research order, delivery guard, ledger, metrics) ship on by
+    default. A test written against the old default (off) sees an empty settings table the way an explicit stored
+    ``false`` made it behave, which the default-on change promises is unchanged. Returns the shipped values; tests
+    of the shipped default use the ``shipped_defaults`` fixture."""
+    shipped: dict[tuple[Any, str], bool] = {}
+    for module, name in _pre_default_on_switches():
+        shipped[(module, name)] = getattr(module, name)
+        monkeypatch.setattr(module, name, False)
+    return shipped
+
+
+@pytest.fixture
+def shipped_defaults(monkeypatch: pytest.MonkeyPatch,
+                     _pre_default_on_world: dict[tuple[Any, str], bool]) -> None:
+    """The six default-on switches at their shipped values (an empty settings table turns them on)."""
+    from looper.agents import chat_settings
+
+    for (module, name), value in _pre_default_on_world.items():
+        monkeypatch.setattr(module, name, value)
+    for attr, name in (("_metrics_enabled", "DEFAULT_METRICS_ENABLED"), ("_research_order", "DEFAULT_RESEARCH_ORDER"),
+                       ("_delivery_guard_enabled", "DEFAULT_DELIVERY_GUARD_ENABLED"),
+                       ("_turn_context_enabled", "DEFAULT_TURN_CONTEXT_ENABLED")):
+        monkeypatch.setattr(chat_settings, attr, getattr(chat_settings, name))
 
 
 @pytest.fixture(scope="session", autouse=True)
