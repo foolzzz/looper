@@ -163,7 +163,7 @@ def completion_in_a_pass(task):
 
 
 def outbox(task):
-    return _stop(outbound.Outbox, _recovery_task=task(), _task=task(), _workers={task()}, _waiters={})
+    return _stop(outbound.Outbox, _recovery_task=task(), _task=task(), _workers={task()}, _waiters={}, _claim_releases={})
 
 
 def lark_stream_connection(task):
