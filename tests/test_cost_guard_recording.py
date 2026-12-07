@@ -536,7 +536,7 @@ def test_scheduler_retries_history_read_after_reconciled_write(finish_queue):
     asyncio.run(refresh())
 
 
-def test_terminal_retry_tolerates_eviction_during_write(finish_queue, monkeypatch):
+def test_terminal_retry_tolerates_eviction_during_write(finish_queue, monkeypatch, caplog):
     _, pool = finish_queue
     monkeypatch.setattr(cost_guard, '_FINISH_RETRY_QUEUE_LIMIT', 2, raising=False)
     for record_id in (101, 102):
@@ -552,3 +552,4 @@ def test_terminal_retry_tolerates_eviction_during_write(finish_queue, monkeypatc
     asyncio.run(cost_guard.refresh_day())
     assert [call.args[1] for call in pool.execute.await_args_list] == [101]
     assert cost_guard.store.history.await_count == 1
+    assert not any(record.msg.startswith("could not reconcile") for record in caplog.records)
