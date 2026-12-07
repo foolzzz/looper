@@ -97,6 +97,23 @@ async def reopen_rejected(id: int, *, pool: asyncpg.Pool | None = None) -> dict[
     return row
 
 
+async def reopen_transient(id: int, *, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
+    """Try a provably unsent row again, with the same body and key.
+
+    A row failed with ``transient`` never reached the platform, so reopening it gets a new
+    retry budget and deadline. A sent, uncertain, or otherwise-failed row is not reopened.
+    """
+    pool = pool or get_pool()
+    await pool.execute("""
+        UPDATE channel_outbox SET state='pending', next_attempt_at=now(), attempts=0, created_at=now(),
+          error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL
+        WHERE id=$1 AND state='failed' AND error_class='transient'
+        """, id)
+    row = await get(id, pool=pool)
+    assert row is not None
+    return row
+
+
 async def next_due(channel_id: str, now: datetime, *, expired_before: datetime | None = None, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
     return _row(await (pool or get_pool()).fetchrow("""
         SELECT o.* FROM channel_outbox o

@@ -118,6 +118,16 @@ class ReplyProgress:
         stage = self._stages.get(part)
         return ReplyPartStage(stage) if stage is not None else None
 
+    def uncertain(self, part: str) -> bool:
+        return self.stage(part) in (ReplyPartStage.UNCERTAIN, ReplyPartStage.IN_FLIGHT)
+
+    def has_records(self, prefix: str | None = None) -> bool:
+        keys = (*self._resumed, *self._sent, *self._stages)
+        if prefix is None:
+            return bool(keys)
+        lead = f"{prefix}:"
+        return any(key == prefix or key.startswith(lead) for key in keys)
+
     def card_stage(self, part: str) -> ReplyPartStage | None:
         if (stage := self.stage(part)) is not None:
             return stage
@@ -299,6 +309,7 @@ class PostReceipt:
     # Set by an adapter that can tell a refusal from a lost answer; a failure that says nothing is ``UNKNOWN``.
     outcome: PostOutcome | None = None
     pending: bool = False
+    provably_unsent: bool = False
 
     @property
     def result(self) -> PostOutcome:

@@ -175,3 +175,46 @@ def test_rejected_replacement_database_failure_returns_unknown(monkeypatch, capl
         assert (await db.get(item['id']))['state'] == 'failed'
         transport.send.assert_not_awaited()
     run_db(check, monkeypatch, timeout=5)
+
+
+@pytest.mark.parametrize('state,error_class,should_reopen', [
+    ('failed', 'transient', True),
+    ('failed', 'rejected', False),
+    ('failed', 'rate_limited', False),
+    ('uncertain', 'unknown', False),
+    ('sent', None, False),
+])
+def test_transient_reopen_only_retries_provably_unsent_rows(monkeypatch, state, error_class, should_reopen):
+    from looper.agents.channels import outbound
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        row = await db.insert_or_get(dict(channel_id='telegram-test', idempotency_key='notice-part', kind='send',
+                                         chat='123', body={'text': 'part'}, source='notice'))
+        if state == 'sent':
+            await db.mark_sent(row['id'], '44')
+        elif state == 'uncertain':
+            await db.mark_uncertain(row['id'], 'lost response')
+        else:
+            await db.mark_failed(row['id'], error_class, 'synthetic failure')
+        transport = AsyncMock()
+        transport.send.return_value = '45'
+        box = outbound.Outbox('telegram-test', transport, outbound.Gateway('telegram-test'),
+                              protocol=outbound.OutboundProtocol.TELEGRAM)
+        try:
+            stored = await db.get(row['id'])
+            assert box._receipt(stored).provably_unsent is should_reopen
+            receipt = await box.send('send', '123', {'text': 'part'}, None, 'notice-part', 'notice',
+                                     retry_transient=True)
+            if should_reopen:
+                assert receipt.success and receipt.external_ids == ('45',)
+                assert transport.send.await_count == 1
+                assert (await db.get(row['id']))['state'] == 'sent'
+            else:
+                assert receipt.success is (state == 'sent')
+                assert not receipt.provably_unsent
+                transport.send.assert_not_awaited()
+                assert (await db.get(row['id']))['state'] == state
+        finally:
+            await box.stop()
+    run_db(check, monkeypatch, timeout=5)
