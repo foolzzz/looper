@@ -12465,9 +12465,10 @@ implementation supplies it and is retested.
   so a path split across chunks cannot escape redaction. With `channels.outbound.enabled` off (the default),
   Lark and Telegram send answers directly. A definite pre-send failure or rate limit retries within the outbox
   limits. An exhausted retryable answer stays unsettled with a terminal checkpoint. The journal records
-  completed Telegram chunks so replay resumes from the next chunk. A direct or group notice that failed before
-  the platform could accept a part stays in that journal, including chunks already accepted, and a later send
-  continues at the unsent part. A definite platform rejection still settles the notice. An HTTP 408 on a direct
+  completed Telegram chunks so replay resumes from the next chunk. On a direct send, a direct or group notice
+  that failed before the platform could accept a part stays in that journal, including chunks already accepted,
+  and a later send continues at the unsent part. A definite platform rejection or an outbox-exhausted notice
+  still settles the notice. An HTTP 408 on a direct
   send, including a body that carries `retry_after`, is an unknown outcome and does not fall back to plain text;
   the outbox uses the same classification. An unkeyed send whose outcome is unknown
   is surfaced as uncertain. Failed answers close any open status line with a send failure and record a

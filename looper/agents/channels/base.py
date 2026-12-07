@@ -309,7 +309,6 @@ class PostReceipt:
     # Set by an adapter that can tell a refusal from a lost answer; a failure that says nothing is ``UNKNOWN``.
     outcome: PostOutcome | None = None
     pending: bool = False
-    provably_unsent: bool = False
 
     @property
     def result(self) -> PostOutcome:

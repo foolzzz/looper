@@ -594,12 +594,10 @@ class Outbox:
         return PostReceipt(False, error=detail.get('message', raw_error),
                            parent_gone=detail.get('code') in MESSAGE_GONE_CODES,
                            outcome=PostOutcome.REJECTED if row.get('error_class') == ErrorClass.REJECTED
-                           else PostOutcome.UNKNOWN,
-                           provably_unsent=row['state'] == 'failed' and row.get('error_class') == ErrorClass.TRANSIENT)
+                           else PostOutcome.UNKNOWN)
 
     async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False,
-                   retry_rejected: bool = False, retry_transient: bool = False,
-                   wait_for_terminal: bool = False):
+                   retry_rejected: bool = False, wait_for_terminal: bool = False):
         if WriteKind(kind) not in {WriteKind.SEND, WriteKind.REPLY}:
             raise ValueError('outbox only accepts sends and replies')
         OutboxSource(source)
@@ -630,8 +628,7 @@ class Outbox:
                 error_class, _ = classify(exc)
                 return PostReceipt(False, error=str(exc), parent_gone=getattr(exc, 'code', None) in MESSAGE_GONE_CODES,
                                    outcome=PostOutcome.REJECTED if error_class == ErrorClass.REJECTED
-                                   else PostOutcome.UNKNOWN,
-                                   provably_unsent=error_class == ErrorClass.TRANSIENT)
+                                   else PostOutcome.UNKNOWN)
         if replace_rejected:
             refused = row
             row = await self._commit_rejected_update(
@@ -659,14 +656,6 @@ class Outbox:
             if row is None:
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery',
                                    pending=wait_for_terminal)
-        if retry_transient and row['state'] == 'failed' and row.get('error_class') == ErrorClass.TRANSIENT:
-            transient = row
-            row = await self._commit_rejected_update(
-                lambda: self.db.reopen_transient(transient['id']),
-                failure_log='outbound transient reopen failed; delivery remains unsent')
-            if row is None:
-                return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot reopen unsent delivery',
-                                   pending=wait_for_terminal, provably_unsent=True)
         if row['state'] in {'sent', 'failed', 'uncertain'}:
             return self._receipt(row)
         # Begin the receipt timeout only once the worker is allowed to attempt delivery.

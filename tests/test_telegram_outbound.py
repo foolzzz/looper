@@ -1081,65 +1081,6 @@ def test_bus_replays_direct_presend_notice(tmp_path, monkeypatch, telegram_http,
     asyncio.run(run())
 
 
-@pytest.mark.skipif(not DSN, reason='disposable PostgreSQL required')
-@pytest.mark.parametrize('group', [False, True], ids=['direct', 'group'])
-def test_outbox_exhausted_presend_notice_stays_recoverable(tmp_path, monkeypatch, telegram_http, group):
-    from telegram.error import TimedOut
-    from looper.agents.channels import outbound
-
-    async def check(pool):
-        monkeypatch.setattr(chat_settings, '_outbound_enabled', True)
-        monkeypatch.setattr(outbound, 'MAX_RETRIES', 0)
-        bus, bot = MessageBus(tmp_path), adapter()
-        seen = asyncio.Event()
-        original = telegram_http.request
-        message = notice(group=group, text='a' * 3996 + '\n' + 'b' * 100)
-        receipts = []
-
-        def record(envelope, receipt):
-            receipts.append(receipt)
-            seen.set()
-
-        async def fail(**kwargs):
-            if (kwargs['url'].endswith('/sendMessage')
-                    and kwargs['request_data'].parameters['text'].startswith('b')):
-                raise TimedOut('pre-send') from httpx.PoolTimeout('pool')
-            return await original(**kwargs)
-
-        bot.record_envelope_delivery = record
-        telegram_http.request = fail
-        await bus.start()
-        await bot.start(bus)
-        try:
-            await bus.publish(message)
-            async with asyncio.timeout(5):
-                await seen.wait()
-            rows = await pool.fetch('SELECT state, error_class FROM channel_outbox ORDER BY id')
-            assert [tuple(row) for row in rows] == [('sent', None), ('failed', 'transient')]
-            assert [data['text'][0] for method, data in telegram_http.calls if method == 'sendMessage'] == ['a']
-        finally:
-            bus.mark_send_returned()
-            await bot.stop()
-            await bus.shutdown()
-
-        replay, receiver = MessageBus(tmp_path), adapter()
-        pending = replay.journal.undelivered()
-        assert len(pending) == 1, (pending, receipts[0])
-        assert receipts[0].provably_unsent
-        telegram_http.request = original
-        await receiver.start(replay)
-        try:
-            assert (await receiver.deliver(pending[0])).success
-            assert [data['text'][0] for method, data in telegram_http.calls if method == 'sendMessage'] == ['a', 'b']
-            rows = await pool.fetch('SELECT state, error_class FROM channel_outbox ORDER BY id')
-            assert [tuple(row) for row in rows] == [('sent', None), ('sent', None)]
-        finally:
-            await receiver.stop()
-            await replay.shutdown()
-
-    run_db(check, monkeypatch)
-
-
 @pytest.mark.parametrize('enable_outbox_on_replay', [False, True])
 @pytest.mark.parametrize('accepted_first', [False, True])
 @pytest.mark.skipif(not DSN, reason='disposable PostgreSQL required')
