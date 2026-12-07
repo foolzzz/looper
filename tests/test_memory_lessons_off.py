@@ -71,7 +71,7 @@ def recorded_surfaces(root=ROOT):
         resolved = ResolvedModel(spec, provider, Endpoint(provider.id, protocol, ""))
         profile = ResolvedAgentProfile("synthetic-profile", "Synthetic", RuntimeSpec("rt", runtime_name, runtime_name,
             runtime.default_executable, runtime.capabilities), spec.id, "low", resolved_model=resolved)
-        launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge())
+        launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), use_id="task_manager")
         result[f"argv:{runtime_name}"] = _hash(runtime.launch_args(launch))
     for role, contract in (("worker", system_prompt.WORK_CONTRACT), ("reviewer", system_prompt.review_contract())):
         prompt = system_prompt.build_system_prompt(harness=Harness("Work carefully.", Layer.BUILTIN),

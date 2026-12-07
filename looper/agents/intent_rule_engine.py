@@ -290,17 +290,17 @@ async def claim_and_create(conn, candidate, decision, fresh_facts, versions, *, 
     flags = {row["key"]: row["value"] for row in await conn.fetch(
         "SELECT key,value FROM system_settings WHERE key=ANY($1::text[])",
         ["intents.rules.enabled", "intents.enabled", "delivery.enabled", "user.timezone"])}
-    # delivery.enabled defaults on: a missing row is on, only an explicit other value is off.
-    stored_delivery = flags.get("delivery.enabled")
-    delivery_on = (chat_settings.DEFAULT_DELIVERY_ENABLED if stored_delivery is None
-                   else stored_delivery == "true")
+    # A missing row is on for intents.enabled and for delivery.enabled. Rules stay opt-in.
+    # A stored value other than "true" is off. Manual admission still ignores rules and delivery.
     reason = None
-    for key, code in (("intents.rules.enabled", "switch_off"), ("intents.enabled", "intents_off")):
-        if flags.get(key) != "true" and (not manual or key == "intents.enabled"):
+    for key, code, default in (
+            ("intents.rules.enabled", "switch_off", False),
+            ("intents.enabled", "intents_off", True),
+            ("delivery.enabled", "delivery_off", chat_settings.DEFAULT_DELIVERY_ENABLED)):
+        off = not leads_model.stored_switch_on(flags.get(key), default=default)
+        if off and (not manual or key == "intents.enabled"):
             reason = code
             break
-    if reason is None and not manual and not delivery_on:
-        reason = "delivery_off"
     if not manual and flags.get("intents.rules.enabled") != "true":
         raise _AdmissionPaused
     if config["generation"] != work["generation"] or versions.get("timezone") != flags.get("user.timezone"):

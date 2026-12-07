@@ -94,7 +94,7 @@ def test_the_manager_launch_command_and_signature_equal_the_main_baseline(tmp_pa
     agent._session_now().session_id = session_id
     monkeypatch.setattr(manager.session_routing, "_routing_enabled", False)
     monkeypatch.setattr(agent, "_session_work_dir", lambda: pytest.fail("the off path used routed workspace code"))
-    launch = agent_settings.Launch(agent_settings.AgentSettings(profile=builtin_resolved_profile()))
+    launch = agent_settings.Launch(agent_settings.AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager")
     namespace = {"Path": Path, "Launch": agent_settings.Launch}
     exec(_MAIN_COMMAND, namespace)
     prompt_file = tmp_path / "system.md"
@@ -118,20 +118,20 @@ def test_the_manager_launch_command_and_signature_equal_the_main_baseline(tmp_pa
     assert without_scope_signature(assignments(preparation)) == assignments(ast.parse(_MAIN_SIGNATURE))
 
 
-@pytest.mark.parametrize("setting", [None, "false"])
+@pytest.mark.parametrize("setting", ["false", "off"])
 def test_recognition_off_keeps_the_frozen_catalog_and_operator_tools(monkeypatch, setting):
     from looper.agents import leads_model
     from looper.agents.ops import Turn
     from looper.agents.ops import intents_recognize
-    from tests.db_support import explicit_proactive_switches_off, run_db
+    from tests.db_support import explicit_message_switches_off, explicit_proactive_switches_off, run_db
 
     async def test(pool):
-        # Pin the now default-on proactive switches off so the frozen catalog is an explicit opt-out's listing.
+        # Pin the now default-on switches off so the frozen catalog is an explicit opt-out's listing.
         await explicit_proactive_switches_off(pool)
-        await pool.execute("INSERT INTO system_settings (key,value) VALUES ('intents.enabled','true')")
-        if setting is not None:
-            await pool.execute("INSERT INTO system_settings (key,value) VALUES ($1,$2)",
-                               leads_model.INTENTS_ON_REQUEST_KEY, setting)
+        await explicit_message_switches_off(pool)
+        await pool.execute("UPDATE system_settings SET value = 'true' WHERE key = 'intents.enabled'")
+        await pool.execute("UPDATE system_settings SET value = $2 WHERE key = $1",
+                           leads_model.INTENTS_ON_REQUEST_KEY, setting)
         ops = service.ManagerOps(service.Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok")
         listing = await ops.current_listing(Turn(channel="web", chat="c", message_id="m"))
         assert [tool["name"] for tool in listing] == [tool.name for tool in service.MANAGER_TOOLS]

@@ -115,6 +115,22 @@ def test_missing_configuration_refuses_before_any_backup(tmp_path, monkeypatch, 
     run_db(run, monkeypatch)
 
 
+@pytest.mark.parametrize("execute", [False, True])
+def test_an_obs_srv_vault_refuses_with_the_backend_not_a_path_message(tmp_path, monkeypatch, execute):
+    async def run(pool):
+        project = await projects.create_project(name="Example", pool=pool)
+        await pool.execute("UPDATE projects SET knowledge_dir='projects/example' WHERE id=$1", project["id"])
+        token = tmp_path / "token"
+        token.write_text("synthetic-token")
+        await pool.execute("INSERT INTO system_settings(key,value) VALUES('knowledge_vault',$1)", json.dumps({
+            "backend": "obs-srv", "obs_srv_root": "codex-mem", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_token_file": str(token)}))
+        with pytest.raises(ValueError, match="needs the files knowledge vault backend; this vault uses obs-srv") as refused:
+            await knowledge_migrate.migrate(pool, "Example", tmp_path / "runtime", execute=execute)
+        assert "resolves elsewhere" not in str(refused.value)
+        assert not (tmp_path / "runtime").exists()
+    run_db(run, monkeypatch)
+
+
 def test_execute_reports_all_conflicting_files_without_overwriting_or_backup(tmp_path, monkeypatch):
     async def run(pool):
         root, _ = await _seed(pool, tmp_path)

@@ -20,6 +20,7 @@ def test_planner_vault_dispatch_checks_turn_and_live_access(monkeypatch: pytest.
         access = AsyncMock(return_value=(config, ""))
         monkeypatch.setattr(vault, "for_task", access)
         monkeypatch.setattr(planner, "_roles_on", AsyncMock(return_value=False))
+        monkeypatch.setattr(planner.db_tasks, "get_task", AsyncMock(return_value={"status": "running"}))
         perform = AsyncMock(return_value={"bytes": 1})
         refusal = AsyncMock()
         monkeypatch.setattr(tools, "run_tool", perform)

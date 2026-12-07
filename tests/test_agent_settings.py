@@ -220,7 +220,7 @@ class TestEnvironment:
         monkeypatch.setenv("TZ", "Asia/Shanghai")
         launch = Launch(replace(
             resolve("worker", {(Layer.SYSTEM, None): LayerValues(env=(("TZ", "UTC"), ("LANG", "C.UTF-8")))}),
-            profile=builtin_resolved_profile()))
+            profile=builtin_resolved_profile()), use_id="task_manager")
         env = launch.environment()
         assert "LOOPER_SERVER_ONLY" not in env
         assert (env["TZ"], env["LANG"]) == ("UTC", "C.UTF-8")
@@ -231,11 +231,11 @@ class TestEnvironment:
         # A profile without agent teams still gets an explicit child environment; the built-in profile
         # adds its agent teams variable.
         monkeypatch.delenv(AGENT_TEAMS, raising=False)
-        plain = Launch(resolve("worker", {(Layer.SYSTEM, None): LayerValues(profile=_profile("opus"))}))
+        plain = Launch(resolve("worker", {(Layer.SYSTEM, None): LayerValues(profile=_profile("opus"))}), use_id="task_manager")
         marked = {child_env.AGENT_RUN_ENV: "agent"}
         assert plain.environment() == {**child_env.inherited(), **marked} and plain.env_sha256 is None
-        assert Launch(_builtin_settings()).environment() == {**child_env.inherited(), AGENT_TEAMS: "1", **marked}
-        assert Launch(_builtin_settings(), role=AgentType.WORKER).environment()[child_env.AGENT_RUN_ENV] == "worker"
+        assert Launch(_builtin_settings(), use_id="task_manager").environment() == {**child_env.inherited(), AGENT_TEAMS: "1", **marked}
+        assert Launch(_builtin_settings(), role=AgentType.WORKER, use_id="worker").environment()[child_env.AGENT_RUN_ENV] == "worker"
 
 
 class TestReviewerHarness:
@@ -270,7 +270,7 @@ class TestRecord:
                   (Layer.PROJECT, None): LayerValues(run_budget_usd=0.5),
                   (Layer.ROLE_PROJECT, AgentType.WORKER): LayerValues(harness_prompt="H", env=(("LANG", "C"),))}
         settings = resolve("worker", layers, "proj-a")
-        launch = Launch(settings)
+        launch = Launch(settings, use_id="task_manager")
         record = launch.record()
         assert record["model_choice"] == {"model": "sonnet", "source": "role", "effort": "high"}
         assert record["profile"] == {"id": "agent-sonnet", "name": "claude-code/sonnet", "model": "sonnet",
@@ -291,7 +291,7 @@ class TestRecord:
         from looper.agents.claude_cli import permission_args
 
         # It has agent teams, which keep SendMessage.
-        launch = Launch(_builtin_settings())
+        launch = Launch(_builtin_settings(), use_id="task_manager")
         assert launch.args() == [*permission_args(), "--disallowedTools", "ListAgents", "--model", "opus",
                                  *TEAMMATE_MODE_ARGS]
         assert launch.record() == {
@@ -647,3 +647,15 @@ class TestMovedFields:
         monkeypatch.setattr(role_configs, "set_config", set_config)
         status, body = _call("PUT", "/api/roles/worker", {field: "x", "system_prompt": "y"})
         assert status == 400 and "agent_settings.update_role" in body["error"] and updates == []
+
+
+@pytest.mark.parametrize("layer", ["SYSTEM", "PROJECT"])
+def test_a_default_that_declares_no_shapes_still_runs_the_processor(layer: str) -> None:
+    """The common installation: Claude Code (or any runtime without declared result shapes) as the shared or the
+    project default, no profile of the processor's own. Nothing is refused and nothing raises."""
+    from looper.agents.agent_settings import BUILTIN_PROFILE, AgentSettings, AgentType, Layer, _inherited_processor_problem
+    from looper.agents.runtimes import ADAPTERS
+
+    assert ADAPTERS[BUILTIN_PROFILE.runtime.type].result_shapes is None
+    settings = AgentSettings(profile=BUILTIN_PROFILE, profile_source=Layer[layer])
+    assert _inherited_processor_problem(AgentType.PROCESSOR, settings) is None

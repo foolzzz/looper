@@ -36,7 +36,7 @@ from typing import Any
 from ...db import agent_sessions as db_agent_sessions, system_settings
 from ...db import agent_setting_layers as db_layers, profile_registry as db_profiles, role_configs as db_roles
 from ...db import projects as db_projects
-from .. import agent_settings, projects, schedules, scheduler_settings, vault, wait_service, waits
+from .. import agent_settings, processor_provider_notice, projects, schedules, scheduler_settings, vault, wait_service, waits
 from ..advice_lint import mask_secrets
 from ..log_redaction import redact
 from ..agent_settings import (
@@ -758,7 +758,9 @@ async def _set(call: Call) -> dict[str, Any]:
     if "timeout_seconds" in values:
         changes.append({"setting": "timeout_seconds", "before": timeout_before, "after": await _timeout(place)})
     answer = {"layer": place.name, "changes": changes,
-              "effective": {role.value: _effective(view["roles"][role.value]["effective"]) for role in place.roles}}
+              "effective": {role.value: _effective(view["roles"][role.value]["effective"]) for role in place.roles},
+              **processor_provider_notice.carried(view)}
+    call.turn.blocks.extend(processor_provider_notice.fact_lines(answer))
     if place.layer is Layer.ROLE and place.role is AgentType.MANAGER and place.project_id is None:
         if (session := await _manager_session(profiles, call.manager_id)) is not None:
             answer["manager_session"] = session
@@ -947,8 +949,8 @@ TOOLS: tuple[Tool, ...] = (
                                                               "gap), run_timeout_seconds (default), run_retention_days "
                                                               "(days a finished schedule run is kept; each schedule "
                                                               "keeps its newest 100); null: built-in."},
-                "add": {"type": "array", "description": "allowed_profiles: profile ids or names."},
-                "remove": {"type": "array", "description": "allowed_profiles: as add."},
+                "add": {"type": "array", "items": {"type": "string"}, "description": "allowed_profiles: profile ids or names."},
+                "remove": {"type": "array", "items": {"type": "string"}, "description": "allowed_profiles: as add."},
             },
         },
         risk=Risk.WRITE, run=_settings, escalate=_confirming, read_actions=frozenset({"view"}),

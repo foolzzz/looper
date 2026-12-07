@@ -143,7 +143,7 @@ def test_saved_row_with_other_scope_fields_is_reopened_not_restored(monkeypatch,
                "chat": GROUP_A, "session_id": "saved-model-session", "session_totals": {}, "runtime_type": None,
                "profile_id": None, "provider_id": None, "clean_start": False, "pending_handoff": None,
                "activity_cursor": None, "context_policy_version": session_visibility.for_session(
-                   session.key, manager_id=MANAGER).version, "scope_id": scope.resolved.scope_id,
+                   session.route, manager_id=MANAGER).version, "scope_id": scope.resolved.scope_id,
                "scope_version": scope.version, "audience": scope.resolved.audience.value,
                "scope_fingerprint": scope.fingerprint}
         # Positive control: a row of the same scope is restored.

@@ -27,8 +27,9 @@ from tests.test_catalog_db import _Writer, _global_settings_request
 from tests.test_dsh_runtime import MODELS as DSH_MODELS, dsh_policy as dsh_policy
 from tests.role_support import EVERY_ROLE, ROLES_WITH_TOOLS, RUN_ONLY_ROLES
 
-# What a DSH profile serves: the roles with tools, and the advisor and its judge, which run without tools.
-DSH_ROLES = [*ROLES_WITH_TOOLS, "advisor", "advice_check"]
+# What a DSH profile serves: the roles with tools, and every role that runs without tools.
+DSH_ROLES = [*ROLES_WITH_TOOLS, "processor", "advisor", "advice_check", "leads_check", "outbound_check",
+             "memory_draft", "memory_retro"]
 from tests.builtin_support import BUILTIN_PROFILES, FROZEN_PROFILES, FROZEN_PROVIDERS, builtin_providers
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -1522,10 +1523,10 @@ def test_a_provider_keeps_its_model_catalog_and_concurrency_with_unknowns_as_nul
         unlimited = (await _ok("POST", "/api/v1/provider_accounts/update", {"provider_id": provider['provider_id'], "fields": {"max_concurrency": None}}))
         assert unlimited["provider"]["max_concurrency"] is None
         builtins = [p for p in (await _registry())["providers"] if p["builtin"]]
-        # Coco discovers its catalog from the CLI; the other logins have pinned models.
+        # Coco discovers its catalog from the CLI, and Agy starts with an empty catalog for operator-entered models.
         assert {b["provider_id"]: (b["max_concurrency"], b["model_count"]) for b in builtins
                 if b["provider_id"] in FROZEN_PROVIDERS} == {
-            "prov-claude-subscription": (None, 6), "prov-coco-login": (None, 0),
+            "prov-agy-login": (None, 0), "prov-claude-subscription": (None, 6), "prov-coco-login": (None, 0),
             "prov-codex-login": (None, 7), "prov-cursor-login": (None, 5), "prov-grok-login": (None, 4)}
 
     run_db(_test, monkeypatch)

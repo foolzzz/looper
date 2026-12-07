@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { AgentProfileSelect } from "@/components/agent-profiles";
 import { CollapsibleRow } from "@/components/collapsible-row";
 import { LayerSettingsForm } from "@/components/layer-settings";
+import { ProviderNotices } from "@/components/provider-notices";
 import { cannotRun } from "@/components/role-settings";
 import { LABEL } from "@/components/registry-ui";
 import {
@@ -18,6 +19,7 @@ import {
   type LayerValues,
   type ProjectAgentSettings,
   type ProjectRole,
+  type ProviderNotice,
   type Registry,
   type SettingSource,
 } from "@/lib/api";
@@ -199,6 +201,8 @@ const setsAny = (values: LayerValues) =>
 export function ProjectAgentSettingsSection({ projectId, linked }: { projectId: string; linked: string }) {
   const id = useId();
   const [settings, setSettings] = useState<ProjectAgentSettings | null>(null);
+  // What the last save of a role's profile told: where the next runs of the project's subscriptions go.
+  const [providerNotice, setProviderNotice] = useState<{ role: ProjectRole; notices?: ProviderNotice[]; omitted?: number } | null>(null);
   const [error, setError] = useState("");
   const [allowed, setAllowed] = useState<AllowedProfile[] | null>(null);
   const [allowedError, setAllowedError] = useState("");
@@ -310,9 +314,13 @@ export function ProjectAgentSettingsSection({ projectId, linked }: { projectId: 
                     onSave={async (changes) => {
                       const next = await updateProjectRoleSettings(projectId, role, changes);
                       setSettings(next);
+                      setProviderNotice({ role, notices: next.notices, omitted: next.notices_omitted });
                       return next.roles[role].values;
                     }}
                   />
+                  {providerNotice?.role === role && (
+                    <ProviderNotices notices={providerNotice.notices} omitted={providerNotice.omitted} />
+                  )}
                 </>
               )}
             </CollapsibleRow>

@@ -10,6 +10,7 @@ import pytest
 from looper.agents import api_v1
 from looper.agents.room import MemberKind, RoomService, Seat
 from looper.agents.message import channel_address
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import api_clients, plans, projects, room as db_room, task_roles, tasks
@@ -75,6 +76,13 @@ async def _api(tmp_path, pool, *, live=False, workers=None):
         yield request, bus
 
 
+async def _own_task(pool, task_id="task-a"):
+    """Make the API client the creator of the task: a client may only answer the gates of its own task."""
+    client_id = await pool.fetchval("SELECT id FROM api_clients")
+    await pool.execute("UPDATE tasks SET client_id = $1 WHERE id = $2", client_id, task_id)
+    return client_id
+
+
 @pytest.mark.parametrize(("method", "suffix", "operation"), [
     ("GET", "/api/gates", "ops.gates.list"),
     ("GET", "/api/tasks/task-a/gates/g1/messages", "ops.gates.messages"),
@@ -104,6 +112,17 @@ def test_retired_routes_have_authenticated_successful_v1_controls(tmp_path, monk
                 body.update(key="tester", role_prompt="Check edge cases.", harness=None, profile_id=None)
         async with _api(tmp_path, pool, live=True) as (call, bus):
             assert (await call(suffix, method=method))[0] == 404
+            if client and operation in ("ops.gates.reply", "ops.gates.end"):
+                await _own_task(pool)
+            if client and operation in ("waits.resume", "waits.cancel", "tasks.role_update"):
+                # A client's write of these is the operator's: refused, nothing applied or sent.
+                before = await pool.fetchval("SELECT count(*) FROM task_roles")
+                status, answer = await call(operation, body, client=True)
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert "confirmation_id" not in answer["error"] and not bus.sent
+                assert await pool.fetchval("SELECT count(*) FROM task_roles") == before
+                assert await pool.fetchval("SELECT count(*) FROM manager_actions WHERE status = 'ok'") == 0
+                return
             status, answer = await call(operation, body, client=client)
             assert status == 200 and answer["status"] == "ok", answer
             assert answer["result"]
@@ -123,6 +142,8 @@ def test_gate_writes_preserve_queued_text_and_authenticated_via(tmp_path, monkey
         await _seed(pool)
         body = {"task_id": "task-a", "gate": "g1"}
         async with _api(tmp_path, pool) as (call, bus):
+            if client:
+                await _own_task(pool)
             status, answer = await call("ops.gates." + action, {**body, **extra}, client=client)
             assert status == 200 and answer["result"]["delivered"] == "kept", answer
             assert not bus.sent
@@ -208,6 +229,12 @@ def test_interaction_requests_reject_undeclared_or_wrong_typed_input(tmp_path, m
             status, view = await call("tasks.room_view", {"task_id": "task-a"}, client=client)
             assert status == 200 and view["result"]["counts"]["messages"] == 0
             status, answer = await call(name, body, client=client)
+            if client and name != "tasks.room_view":  # a read keeps its own validation
+                # The client's policy refusal comes before the body is validated.
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert not bus.sent
+                assert await pool.fetchval("SELECT count(*) FROM task_roles") == 0
+                return
             assert status == 400 and answer["error"]["code"] == "invalid" and not bus.sent
             assert await pool.fetchval("SELECT count(*) FROM task_roles") == 0
     run_db(run, monkeypatch, timeout=30)

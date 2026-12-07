@@ -43,7 +43,7 @@ class _Stub:
         self.turn_asked.append((channel, chat))
         return None
 
-    async def session_view(self) -> dict[str, Any]:
+    async def session_view(self, operator_row: Any = None) -> dict[str, Any]:
         return {"manager": self.agent_id}
 
     async def select_session_profile(self, profile_id: Any, *, via: str, origin: Any, input_text: str) -> Any:

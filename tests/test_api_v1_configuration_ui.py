@@ -81,6 +81,31 @@ def test_upload_refusals_are_typed_and_remove_private_files(tmp_path, body, head
     asyncio.run(run())
 
 
+@pytest.mark.usefixtures("clients")
+def test_an_api_clients_configuration_upload_is_refused_before_its_body_is_read(tmp_path):
+    body = b'{"format":"looper-config/v4"}' + b" " * 4000
+
+    async def run():
+        async with _serving(tmp_path) as server:
+            server._client_ops = ClientOps(SimpleNamespace())
+            reader = asyncio.StreamReader()
+            reader.feed_data((f"POST /api/v1/config/import_upload HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                              f"Authorization: Bearer {CLIENT_TOKEN}\r\nContent-Type: application/json\r\n"
+                              f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+            reader.feed_eof()
+            writer = _Writer("127.0.0.1")
+            await server._handle_connection(reader, writer)
+            head, _, payload = writer.data.partition(b"\r\n\r\n")
+            answer = json.loads(payload)
+            # Collected here and asserted in the test body: the refusal itself must not depend on reading it.
+            unread = len(reader._buffer)
+            assert int(head.split()[1]) == 403 and answer["error"] == {
+                "code": "forbidden", "message": "operator identity is required"}, answer
+            assert unread == len(body), "the client's upload body was read"
+            assert not list((tmp_path / config_imports.DIRNAME).glob("*.json"))
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("action", "flags", "body"), [
     ("import-upload", ["--format", "looper-config/v4", "--catalog", '[{"name":"portable"}]'],
      {"format": "looper-config/v4", "catalog": [{"name": "portable"}]}),
@@ -111,21 +136,26 @@ def test_cli_cancels_its_uploaded_import_over_http(tmp_path, monkeypatch, capsys
             server._client_ops = ClientOps(SimpleNamespace())
             client = tmp_path / "client.json"
             loopercli.write_client(client, f"http://127.0.0.1:{server._port}", CLIENT_TOKEN)
+            token_file = tmp_path / "operator-token"
+            token_file.write_text(TOKEN + "\n")
+            token_file.chmod(0o600)
+            # Configuration commands send the operator's token: an API client's is refused.
             argv = ["--client-file", str(client), "--json", "config"]
+            operator = ["--url", f"http://127.0.0.1:{server._port}", "--operator-token-file", str(token_file)]
             try:
                 assert await asyncio.to_thread(loopercli.main, [*argv, "import-upload", "--format",
-                                                                "looper-config/v4"]) == 0
+                                                                "looper-config/v4", *operator]) == 0
                 import_id = json.loads(capsys.readouterr().out)["result"]["import_id"]
                 staged = tmp_path / config_imports.DIRNAME / f"{import_id}.json"
                 assert json.loads(staged.read_text()) == {"format": "looper-config/v4"}
-                cancel = [*argv, "import-cancel", "--import-id", import_id]
+                cancel = [*argv, "import-cancel", "--import-id", import_id, *operator]
                 assert await asyncio.to_thread(loopercli.main, cancel) == 0
                 assert json.loads(capsys.readouterr().out)["result"] == {"deleted": import_id}
                 assert not staged.exists()
                 assert await asyncio.to_thread(loopercli.main, cancel) == 1
                 captured = capsys.readouterr()
                 assert json.loads(captured.out)["error"]["code"] == "not_found"
-                assert CLIENT_TOKEN not in captured.out + captured.err
+                assert TOKEN not in captured.out + captured.err
             finally:
                 server._config_imports.clear()
     asyncio.run(run())

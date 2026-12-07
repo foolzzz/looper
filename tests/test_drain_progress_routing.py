@@ -156,7 +156,8 @@ def test_task_progress_reaches_original_chat_once(agent_db, tmp_path, monkeypatc
         elif restart:
             assert transport.calls == [("reply", {"message_id": "om_question", "markdown": text})]
         else:
-            assert transport.calls == [("send", {"chat_id": "oc_live", "markdown": text})]
+            # Online non-thread progress keeps main's chat send; for Lark the route's chat_id wins over stale cache.
+            assert transport.calls == [("send", {"chat_id": chat, "markdown": text})]
 
         # Another startup replays the same journal; the acknowledged task report cannot send again.
         bus = MessageBus(runtime_root=tmp_path)

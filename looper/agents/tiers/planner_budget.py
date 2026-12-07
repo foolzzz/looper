@@ -34,7 +34,7 @@ async def _launch(planner, plan, kind, step=None, same_attempt=False):
             task_role = (chosen.key, chosen.version) if chosen else None
     config = await load_agent_settings(role, plan.project_id or None, planner._task_id,
                                        step.step_id if step else None, task_role=task_role, wait=False)
-    return Launch(config, role=role)
+    return Launch(config, role=role, use_id=role.value)
 
 
 async def hold(planner, plan, admission):

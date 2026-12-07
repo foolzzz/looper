@@ -351,7 +351,7 @@ def test_kept_resume_compares_only_execution_boundary(tmp_path, monkeypatch, cha
         service.keeper = KeeperSettings(2)
         row = await service.admit(caller, brief(), key='resume-boundary')
         settings = await subagents.load_agent_settings(AgentType.EXPLORER)
-        launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
+        launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
         saved = launch.record()
         if changed == 'metadata':
             saved['pricing'] = {'builtin_prices_as_of': 'previous'}

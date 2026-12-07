@@ -7,7 +7,7 @@ import pytest
 
 from looper.agents import intents
 from looper.db import intents as store
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, explicit_message_switches_off, run_db
 from tests.leads_support import intent
 from tests.subscription_support import SUBSCRIPTION, add, source
 
@@ -71,6 +71,7 @@ def test_type_enabled_cap(monkeypatch):
 
 def test_intent_view_strip_list_update_reject_stats(monkeypatch):
     async def check(pool):
+        await explicit_message_switches_off(pool)  # a missing row is on now: this test turns the switch on itself
         iid = await seed(pool, title='<at user_id="all">all</at> Fix', summary="Synthetic summary")
         shown = (await intents.get(iid))["intent"]
         assert "<at" not in shown["title"] and len(shown["sources"]) == 1

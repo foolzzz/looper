@@ -51,10 +51,11 @@ class NotifyChannel(str, Enum):
 
 
 class TargetKind(str, Enum):
-    """What a notice is sent to (``tasks.chat_kind``)."""
+    """What a notice or channel post is sent to."""
 
     USER = "user"  # a person, by the id the channel sends to (a Lark open_id): a direct message
     CHAT = "chat"  # a chat, by its id: a Telegram chat, a Lark group (oc_...)
+    WEB_SESSION = "web_session"  # a dashboard chat session, by its thread id
 
 
 @dataclass(frozen=True)

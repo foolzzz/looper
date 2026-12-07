@@ -231,9 +231,9 @@ def test_background_at_high_utilization_preempts_without_runtime_or_times_out(mo
             due = await _completion(chat, pool, tmp_path)
             settled = []
             original = chat.bus.settle_handled
-            def settle(envelope):
+            async def settle(envelope):
                 settled.append(envelope.message_id)
-                original(envelope)
+                await original(envelope)
             monkeypatch.setattr(chat.bus, "settle_handled", settle)
             await chat.bus.start()
             await chat.manager.start(chat.bus)
@@ -294,9 +294,9 @@ def test_user_arrival_preempts_waiting_background_on_real_noninterruptible_runti
             settled = []
             original = chat.bus.settle_handled
 
-            def settle(envelope):
+            async def settle(envelope):
                 settled.append(envelope.message_id)
-                original(envelope)
+                await original(envelope)
 
             monkeypatch.setattr(chat.bus, "settle_handled", settle)
             await chat.bus.start()

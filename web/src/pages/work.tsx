@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Maximize2, Minimize2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
@@ -25,6 +26,7 @@ import {
   workSelection, workStorage,
 } from "@/lib/work";
 import { isGateShown } from "@/lib/gates";
+import { useFullScreen } from "@/lib/full-screen";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
 
 const LINK = "text-sm text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -57,6 +59,30 @@ function useMedia(query: string): boolean {
     return () => media.removeEventListener("change", onChange);
   }, [query]);
   return matches;
+}
+
+function WorkFullScreenButton({ full, onToggle }: { full: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      // Keep textarea focus and active IME composition undisturbed when toggled with a pointer.
+      onMouseDown={(event) => event.preventDefault()}
+      aria-label={full ? "退出全屏" : "全屏显示对话"}
+      title={full ? "退出全屏" : "全屏显示对话"}
+      aria-pressed={full}
+      className="flex h-9 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors pointer-coarse:h-11 pointer-coarse:min-w-11 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {full ? (
+        <>
+          <Minimize2 className="h-4 w-4" aria-hidden="true" />
+          <span>退出全屏</span>
+        </>
+      ) : (
+        <Maximize2 className="h-4 w-4" aria-hidden="true" />
+      )}
+    </button>
+  );
 }
 
 function rootRem(): number {
@@ -118,17 +144,23 @@ function ColumnHandle({ label, edge, value, min, max, onChange }: {
 
 /** Centre shows Manager, or the selected task. Task conversations on uses the task thread; off keeps the Planner. */
 export function WorkPage({
-  sub, onNavigate,
-}: { sub: string; onNavigate: (sub: string, replace?: boolean) => void }) {
-  return <WorkConversationStateProvider><WorkPageContent sub={sub} onNavigate={onNavigate} /></WorkConversationStateProvider>;
+  sub, onNavigate, onFullScreenChange,
+}: { sub: string; onNavigate: (sub: string, replace?: boolean) => void; onFullScreenChange?: (full: boolean) => void }) {
+  return (
+    <WorkConversationStateProvider>
+      <WorkPageContent sub={sub} onNavigate={onNavigate} onFullScreenChange={onFullScreenChange} />
+    </WorkConversationStateProvider>
+  );
 }
 
 function WorkPageContent({
   sub,
   onNavigate,
+  onFullScreenChange,
 }: {
   sub: string;
   onNavigate: (sub: string, replace?: boolean) => void;
+  onFullScreenChange?: (full: boolean) => void;
 }) {
   const conversations = useWorkConversationStore();
   const [detail, setDetail] = useState<{ id: string; task?: TaskDetail; error?: string; missing?: boolean }>({ id: "" });
@@ -149,6 +181,41 @@ function WorkPageContent({
   const [gateTarget, setGateTarget] = useState<{ taskId: string; step: string } | null>(null);
   const [gateError, setGateError] = useState("");
   const conversation = useRef<HTMLDivElement>(null);
+  const conversationColumn = useRef<HTMLDivElement>(null);
+  const [full, toggleFull] = useFullScreen(conversationColumn);
+  const isFull = full !== "off";
+  const preFullScroll = useRef<{ top: number; atBottom: boolean } | null>(null);
+  const prevFull = useRef(full);
+  const handleToggleFull = useCallback(() => {
+    if (!isFull) {
+      setDrawers([]);
+      const scroller = conversationColumn.current?.querySelector<HTMLElement>('[aria-label="对话历史"]');
+      if (scroller) {
+        const scrollable = scroller.scrollHeight > scroller.clientHeight;
+        const atBottom = scrollable && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
+        preFullScroll.current = { top: scroller.scrollTop, atBottom };
+      } else {
+        preFullScroll.current = null;
+      }
+    }
+    toggleFull();
+  }, [isFull, toggleFull]);
+  useEffect(() => {
+    onFullScreenChange?.(isFull);
+  }, [isFull, onFullScreenChange]);
+  useEffect(() => () => { onFullScreenChange?.(false); }, [onFullScreenChange]);
+  useLayoutEffect(() => {
+    if (prevFull.current !== "off" && full === "off") {
+      const saved = preFullScroll.current;
+      preFullScroll.current = null;
+      const scroller = conversationColumn.current?.querySelector<HTMLElement>('[aria-label="对话历史"]');
+      if (scroller && saved) {
+        scroller.scrollTop = saved.atBottom ? scroller.scrollHeight : saved.top;
+        scroller.dispatchEvent(new Event("scroll"));
+      }
+    }
+    prevFull.current = full;
+  }, [full]);
   const panelRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLElement>(null);
   const panelOpener = useRef<HTMLButtonElement>(null);
@@ -416,11 +483,18 @@ function WorkPageContent({
       if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k" || event.repeat) return;
       if (!finder) return;
       event.preventDefault();
+      // Native fullscreen shows only the conversation column. The finder is a sibling
+      // outside that element, so opening it would leave Ctrl+K with nothing on screen.
+      if (full === "api") return;
       if (!switcher) openSwitcher();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [finder, switcher, openSwitcher]);
+  }, [finder, switcher, openSwitcher, full]);
+
+  useEffect(() => {
+    if (full === "api") setSwitcher(false);
+  }, [full]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -493,20 +567,23 @@ function WorkPageContent({
     <div className="flex h-full min-h-0 w-full min-w-0 overflow-x-hidden">
       <aside
         ref={listRef}
+        data-work-list-pane=""
         aria-label="任务列表"
-        inert={(listInFlow && detailOpen) || (!listInFlow && !listOpen) ? true : undefined}
-        hidden={!listInFlow && !listOpen ? true : undefined}
-        role={listOpen ? "dialog" : undefined}
-        aria-modal={listOpen ? true : undefined}
-        onKeyDown={event => { if (listOpen && topDrawer === "list") trapTab(event, listRef.current); }}
-        className={listInFlow
-          ? "flex h-full min-h-0 shrink-0 flex-col border-r border-border"
-          : "fixed inset-y-0 left-0 flex min-h-0 w-[min(20rem,calc(100vw-3rem))] flex-col overflow-y-auto border-r border-border bg-background"}
+        inert={isFull || (listInFlow && detailOpen) || (!listInFlow && !listOpen) ? true : undefined}
+        hidden={isFull || (!listInFlow && !listOpen) ? true : undefined}
+        role={listOpen && !isFull ? "dialog" : undefined}
+        aria-modal={listOpen && !isFull ? true : undefined}
+        onKeyDown={event => { if (listOpen && !isFull && topDrawer === "list") trapTab(event, listRef.current); }}
+        className={isFull
+          ? "hidden"
+          : listInFlow
+            ? "flex h-full min-h-0 shrink-0 flex-col border-r border-border"
+            : "fixed inset-y-0 left-0 flex min-h-0 w-[min(20rem,calc(100vw-3rem))] flex-col overflow-y-auto border-r border-border bg-background"}
         style={listInFlow
           ? { width: threeColumns ? `${fitted.leftRem}rem` : "20rem" }
           : { zIndex: drawerZ("list") }}
       >
-        {listOpen && <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("list")}>关闭</Button></div>}
+        {listOpen && !isFull && <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("list")}>关闭</Button></div>}
         <div className="min-h-0 flex-1">
         <WorkList
           selection={selection}
@@ -518,22 +595,36 @@ function WorkPageContent({
         />
         </div>
       </aside>
-      {threeColumns && <ColumnHandle label="调整左栏宽度" edge="left" value={fitted.leftRem} min={Math.min(WORK_LEFT_COLUMN.min, leftMax)} max={leftMax} onChange={next => commitColumn("left", next)} />}
-      <div inert={topDrawer ? true : undefined} className="flex h-full min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
-        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+      {threeColumns && !isFull && <ColumnHandle label="调整左栏宽度" edge="left" value={fitted.leftRem} min={Math.min(WORK_LEFT_COLUMN.min, leftMax)} max={leftMax} onChange={next => commitColumn("left", next)} />}
+      <div inert={!isFull && topDrawer ? true : undefined} className="flex h-full min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
+        <div
+          ref={conversationColumn}
+          data-work-fullscreen={isFull ? full : undefined}
+          className={full === "overlay"
+            ? "fixed inset-0 z-50 flex h-dvh min-h-0 w-screen flex-col bg-background"
+            : full === "api"
+              ? "flex h-full min-h-0 w-full flex-1 flex-col bg-background"
+              : "flex h-full min-h-0 min-w-0 flex-1 flex-col"}
+        >
           {selection.kind === "manager" ? (
             <>
               <header aria-label="当前任务" className="flex shrink-0 items-center gap-2 border-b border-border p-4">
-                {listButton}
-                <h1 className="min-w-0 truncate text-lg font-semibold" title="管家">管家</h1>
+                {!isFull && listButton}
+                <h1 className="min-w-0 flex-1 truncate text-lg font-semibold" title="管家">管家</h1>
+                <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
               </header>
               <ManagerWorkConversation />
             </>
           ) : !selected ? (
             <div className="flex min-h-0 flex-1 flex-col">
-              {listButton && <div className="shrink-0 border-b border-border p-3">{listButton}</div>}
+              {!isFull && listButton && <div className="shrink-0 border-b border-border p-3">{listButton}</div>}
               <div className="min-h-0 flex-1 overflow-y-auto p-4">
                 <header aria-label="当前任务" className="space-y-3">
+                  {isFull && (
+                    <div className="flex justify-end">
+                      <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
+                    </div>
+                  )}
                   {detail.id !== taskId || !detail.error ? <p role="status">正在加载任务…</p>
                     : detail.missing ? <PlannerWorkConversation taskId={taskId} missing />
                       : <div role="alert"><p className="[overflow-wrap:anywhere]">{detail.error}</p><Button variant="outline" onClick={() => setRetry(n => n + 1)}>重试</Button></div>}
@@ -544,11 +635,12 @@ function WorkPageContent({
             <>
               <header aria-label="当前任务" className="shrink-0 space-y-2 border-b border-border p-4">
                 <div className="flex min-w-0 items-center gap-2">
-                  {listButton}
+                  {!isFull && listButton}
                   <h1 className="min-w-0 flex-1 truncate text-lg font-semibold" title={heading}>{heading}</h1>
                   <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status)} />
-                  {!threeColumns && <Button ref={panelOpener} type="button" variant="outline" aria-haspopup="dialog" aria-expanded={detailOpen}
+                  {!threeColumns && !isFull && <Button ref={panelOpener} type="button" variant="outline" aria-haspopup="dialog" aria-expanded={detailOpen}
                     onClick={() => openDrawer("detail")}>任务详情</Button>}
+                  <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
                 </div>
                 {selected.project_name && <p className="truncate text-sm text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
                 <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
@@ -569,25 +661,31 @@ function WorkPageContent({
             </>
           )}
         </div>
-        {showAttention && <WorkAttention />}
+        {showAttention && <WorkAttention hidden={isFull} />}
       </div>
-      {threeColumns && selected && !rightCollapsed && (
+      {threeColumns && selected && !rightCollapsed && !isFull && (
         <ColumnHandle label="调整右栏宽度" edge="right" value={fitted.rightRem} min={Math.min(WORK_RIGHT_COLUMN.min, rightMax)} max={rightMax} onChange={next => commitColumn("right", next)} />
       )}
-      {threeColumns && selected && rightCollapsed && (
+      {threeColumns && selected && rightCollapsed && !isFull && (
         <div className="flex shrink-0 items-start border-l border-border p-2">
           <Button type="button" variant="outline" aria-expanded={false} onClick={() => collapseRight(false)}>任务详情</Button>
         </div>
       )}
       {threeColumns && selected && !rightCollapsed && (
-        <aside aria-label="任务详情" className="flex min-h-0 shrink-0 flex-col overflow-y-auto border-l border-border" style={{ width: `${fitted.rightRem}rem` }}>
+        <aside
+          aria-label="任务详情"
+          hidden={isFull || undefined}
+          inert={isFull || undefined}
+          className={isFull ? "hidden" : "flex min-h-0 shrink-0 flex-col overflow-y-auto border-l border-border"}
+          style={{ width: `${fitted.rightRem}rem` }}
+        >
           <div className="shrink-0 border-b border-border p-3">
             <Button type="button" variant="outline" aria-expanded={true} onClick={() => collapseRight(true)}>收起</Button>
           </div>
           {detailBody}
         </aside>
       )}
-      {detailOpen && selected && (
+      {detailOpen && selected && !isFull && (
         <aside ref={panelRef} aria-label="任务详情" role="dialog" aria-modal="true"
           onKeyDown={event => trapTab(event, panelRef.current)}
           className={`fixed inset-y-0 right-0 flex min-h-0 flex-col overflow-y-auto border-l border-border bg-background ${listInFlow ? "w-[min(24rem,calc(100vw-3rem))]" : "w-[min(20rem,calc(100vw-3rem))]"}`}
