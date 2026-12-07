@@ -434,3 +434,55 @@ def test_disabled_calls_match_main_script(tmp_path, monkeypatch, telegram_http):
             await bot.stop()
             await bus.shutdown()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('path', ['tracked', 'untracked', 'card_fallback'])
+def test_direct_chunks_format_fallback_does_not_resend_delivered_parts(tmp_path, monkeypatch, telegram_http, path):
+    from unittest.mock import AsyncMock
+    from looper.agents import card_actions
+
+    monkeypatch.setattr(chat_settings, '_outbound_enabled', False)
+    monkeypatch.setattr(card_actions, 'bind', AsyncMock())
+
+    async def run():
+        bot, bus = adapter(), MessageBus(tmp_path)
+        text = 'a' * 4000 + 'b' * 10
+        try:
+            await bot.start(bus)
+            telegram_http.calls.clear()
+            if path == 'card_fallback':
+                original = telegram_http.request
+
+                async def reject_card_and_chunk2(**kwargs):
+                    data = kwargs['request_data'].parameters if kwargs.get('request_data') else {}
+                    if kwargs['url'].endswith('/sendMessage'):
+                        if data.get('reply_markup'):
+                            telegram_http.calls.append(('sendMessage', data))
+                            return 400, b'{"ok":false,"description":"Bad Request: invalid keyboard"}'
+                        if data.get('parse_mode') and data['text'].startswith('b'):
+                            telegram_http.calls.append(('sendMessage', data))
+                            return 400, b'{"ok":false,"description":"Bad Request: invalid formatting"}'
+                    return await original(**kwargs)
+
+                telegram_http.request = reject_card_and_chunk2
+                card = card_actions.Card(text, (card_actions.Button('Confirm', 'synthetic:confirm'),))
+                message = answer(text)
+                message.metadata['cards'] = [card.to_dict()]
+                receipt = await bot.deliver(message)
+            else:
+                telegram_http.mode = 'reject'
+                if path == 'tracked':
+                    receipt = await bot.deliver(answer(text))
+                else:
+                    receipt = await bot._send_answer(7, text)
+            assert receipt.success
+            sends = [data for method, data in telegram_http.calls if method == 'sendMessage']
+            expected = [('a', True), ('b', True), ('b', False)]
+            if path == 'card_fallback':
+                assert sends[0].get('reply_markup')
+                sends = sends[1:]
+            assert [(d['text'][0], bool(d.get('parse_mode'))) for d in sends] == expected
+        finally:
+            await bot.stop()
+            await bus.shutdown()
+    asyncio.run(run())

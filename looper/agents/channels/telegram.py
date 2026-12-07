@@ -809,24 +809,27 @@ class TelegramChannelAdapter(ChannelAdapter):
                 if not receipt.success or receipt.pending:
                     break
             return await answer.complete(receipt)
+        chunks = self._split_message(text, max_len=4000)
+        sent = 0
         try:
             bot = self._app.bot
             # Split long messages (Telegram limit: 4096 chars)
-            for chunk in self._split_message(text, max_len=4000):
+            for chunk in chunks:
                 msg = await bot.send_message(
                     chat_id=chat_id,
                     text=chunk,
                     parse_mode=telegram.constants.ParseMode.MARKDOWN_V2,
                 )
+                sent += 1
             return DeliveryReceipt(
                 channel="telegram",
                 success=True,
                 external_id=str(msg.message_id),
             )
         except Exception:
-            # Fallback: try without markdown if parse fails
+            # Fallback: try without markdown if parse fails, without resending already delivered chunks
             try:
-                for chunk in self._split_message(text, max_len=4000):
+                for chunk in chunks[sent:]:
                     msg = await bot.send_message(chat_id=chat_id, text=chunk)
                 return DeliveryReceipt(
                     channel="telegram",

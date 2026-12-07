@@ -103,12 +103,13 @@ class ReplyProgress:
     def __init__(self, bus: MessageBus | None, envelope: MessageEnvelope) -> None:
         self._message_id = envelope.message_id
         self._resumed = frozenset(envelope.metadata.get("delivered_reply_parts", ()))
+        self._sent: set[str] = set()
         self._stages = dict(envelope.metadata.get("reply_part_stages", {}))
         self._record = getattr(bus, "note_reply_part", None)
         self._record_stage = getattr(bus, "note_reply_part_stage", None)
 
     def resumed(self, part: str) -> bool:
-        return part in self._resumed
+        return part in self._resumed or part in self._sent
 
     def stage(self, part: str) -> ReplyPartStage | None:
         stage = self._stages.get(part)
@@ -146,6 +147,7 @@ class ReplyProgress:
         return self._record is not None or bool(self._resumed)
 
     def sent(self, part: str) -> None:
+        self._sent.add(part)
         self._stages.pop(part, None)
         if self._record is not None:
             self._record(self._message_id, part)
