@@ -286,7 +286,8 @@ def test_the_manager_view_shows_obs_srv_backend_url_and_scope_without_a_path_or_
     from looper.agents import api_v1
     from looper.agents.v1_domains import gateway
     from looper.agents.v1_domains.settings_pages import (
-        VAULT_SETTINGS, _COMPACT_VAULT_EXCLUDED, _COMPACT_VAULT_FILES, _COMPACT_VAULT_OBS_SRV)
+        VAULT_SETTINGS, _COMPACT_VAULT, _COMPACT_VAULT_EXCLUDED, _COMPACT_VAULT_FILES, _COMPACT_VAULT_OBS_SRV)
+    nested = {"type": "object", "properties": {"knowledge_vault": _COMPACT_VAULT}, "required": ["knowledge_vault"]}
 
     assert set(_COMPACT_VAULT_FILES["properties"]) == set(VAULT_SETTINGS["properties"]) - set(_COMPACT_VAULT_EXCLUDED)
     assert {"token_configured", "obs_srv_token_file", "obs_srv_admin_url", "probe"} <= set(_COMPACT_VAULT_EXCLUDED)
@@ -316,17 +317,17 @@ def test_the_manager_view_shows_obs_srv_backend_url_and_scope_without_a_path_or_
     assert "path" not in shown and token not in json.dumps(shown)
     for hidden in ("token_configured", "obs_srv_token_file", "obs_srv_admin_url", "probe"):
         assert hidden not in shown
-    api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, shown)
+    api_v1.validate_arguments(nested, {"knowledge_vault": shown})
     for extra in ({"obs_srv_token": token}, {"obs_srv_admin_url": "http://127.0.0.1:19090"},
                   {"probe": {"ok": True, "problem": None}}):
         with pytest.raises(OpError):
-            api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, {**shown, **extra})
+            api_v1.validate_arguments(nested, {"knowledge_vault": {**shown, **extra}})
 
     vault.settings_view.return_value = {**vault_view, "obs_srv_root": None, "obs_srv_scope": "whole_vault"}
     whole = asyncio.run(settings._settings(call))["knowledge_vault"]
     assert whole["obs_srv_scope"] == "whole_vault" and whole["obs_srv_root"] is None
     assert "obs_srv_token_file" not in whole and token not in json.dumps(whole)
-    api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, whole)
+    api_v1.validate_arguments(nested, {"knowledge_vault": whole})
 
 
 def test_the_global_settings_view_includes_the_vault_without_git(monkeypatch: pytest.MonkeyPatch) -> None:
