@@ -27,7 +27,8 @@ async def impact(server, operation, arguments, principal, headers):
     if operation.operation_id != "stable_context_settings.update":
         return None
     value = arguments["enabled"]
-    return (f"Set manager.stable_context to {str(value is True).lower()}"
+    enabled = state_view.DEFAULT_ENABLED if value is None else value
+    return (f"Set manager.stable_context to {str(enabled).lower()}"
             f"{' (built-in default)' if value is None else ''}? "
             "The next Manager turn changes its state context and contract, which can restart its resident process. "
             "Off restores the original sections.")

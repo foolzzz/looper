@@ -19,8 +19,9 @@ OPERATIONS = (
               level=ActionLevel.INSIDE),  # reads only Looper's own turn-context settings
     Operation("turn_context_settings.update", "POST", "/api/v1/turn_context_settings/update",
               "Change named turn context settings; null restores defaults.",
-              "Change named turn context settings; null restores defaults. Enabling lists bots without operator IDs; "
-              "Manager wiring is separate.",
+              "Change named turn context settings; null restores defaults. Enabling lists bots without operator IDs. "
+              "The next user message includes or omits the turn-context block; high-risk confirmation still refuses "
+              "a non-operator.",
               _object({"turn_context_enabled": {"type": ["boolean", "null"]}, "timezone": _NULL_STR,
                        "reply_language": {"type": ["string", "null"], "enum": ["zh-CN", "en", None]}},
                       [], closed=True), UPDATED, risk="high", confirms=True, operator_only=True,
@@ -41,9 +42,16 @@ async def impact(server, operation, arguments, principal, headers):
     values = _checked(arguments)
     changes = []
     if "turn_context_enabled" in values:
-        enabled = values["turn_context_enabled"] is True
-        changes.append(f"Set manager.turn_context.enabled to {str(enabled).lower()}? "
-                       "The turn context and speaker authorization are awaiting Manager integration.")
+        value = values["turn_context_enabled"]
+        enabled = chat_settings.DEFAULT_TURN_CONTEXT_ENABLED if value is None else value
+        default = " (built-in default)" if value is None else ""
+        if enabled:
+            changes.append(f"Set manager.turn_context.enabled to true{default}? From the next user message, the "
+                           "Manager's prompt includes the turn-context contract and the message carries local time, "
+                           "speaker and reply language. High-risk confirmation still refuses a non-operator.")
+        else:
+            changes.append(f"Set manager.turn_context.enabled to false{default}? From the next user message, the model "
+                           "no longer sees the turn-context block. High-risk confirmation still refuses a non-operator.")
         if enabled:
             from ..channels.operator_ids import missing
 

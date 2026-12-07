@@ -280,7 +280,7 @@ export function ChatSettingsSection() {
               账本：登记等你确认的事、决定和谁在做什么
             </label>
             <p id={`${id}-ledger-help`} className="text-xs text-muted-foreground">
-              默认关闭。打开后开始登记，默认管家得到账本工具；关掉后不再登记，已经记下的还在。
+              默认打开。没有存过这一项时是开的；关掉后不再登记新的，已经记下的还在。显式关掉的安装升级后仍是关。
             </p>
             {missingBots.length > 0 && <BotsNotice text={LEDGER_NOTICE} bots={missingBots} />}
           </div>
@@ -327,7 +327,7 @@ export function ChatSettingsSection() {
               记录管家体验指标
             </label>
             <p id={`${id}-metrics-help`} className="text-xs text-muted-foreground">
-              每轮记下回执、首条回复、工具调用次数和是否交付；主动消息记一行。只记录，不改变管家的行为。
+              默认打开。没有存过这一项时是开的。每轮记下回执、首条回复、工具调用次数和是否交付；主动消息记一行。只记录，不改变管家的行为。显式关掉的安装升级后仍是关。
             </p>
             {metricsError && <p role="alert" className="break-words text-sm text-destructive">{metricsError}</p>}
           </div>
@@ -341,7 +341,7 @@ export function ChatSettingsSection() {
                 每轮上下文
               </label>
               <p id={`${id}-context-help`} className="text-xs text-muted-foreground">
-                默认关闭。设置会保存；每轮上下文功能接入后，管家才会获得本地时间、说话人、聊天来源和回复语言，并检查授权。
+                默认打开。每条用户消息带上本地时间、说话人和回复语言。关掉后模型看不到这段，但代码仍按说话人拒绝非操作者的高风险确认。显式关掉的安装升级后仍是关。
               </p>
               {context.turn_context_enabled && (context.missing_operator_ids?.length ?? 0) > 0 && (
                 <div role="alert" className="space-y-1 text-sm text-muted-foreground">

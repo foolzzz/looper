@@ -11,7 +11,8 @@ OPERATIONS = (
               _object({}, closed=True), VIEW, operator_only=True),
     Operation("delivery_guard.update", "POST", "/api/v1/delivery_guard/update",
               "Set the delivery guard setting.",
-              "Set the delivery guard setting. Null restores the default, enabled; Manager wiring is separate.",
+              "Set the delivery guard setting. Null restores the default, enabled. A successful empty reply to a user "
+              "turn continues the same Manager session, at most twice.",
               _object({"enabled": {"type": ["boolean", "null"]}}, closed=True), VIEW,
               risk="high", confirms=True, operator_only=True),
 )
@@ -24,7 +25,8 @@ async def impact(server, operation, arguments, principal, headers):
     enabled = chat_settings.DEFAULT_DELIVERY_GUARD_ENABLED if value is None else value
     return (f"Set {chat_settings.DELIVERY_GUARD_KEY} to {str(enabled).lower()}"
             f"{' (built-in default)' if value is None else ''}? "
-            "This stores the delivery guard setting. Manager wiring is separate; replies are unchanged.")
+            "A successful empty reply to a user turn continues the same Manager session, at most twice. "
+            "A reply that already has text is unchanged.")
 
 
 async def run(server, operation, arguments, principal, headers):

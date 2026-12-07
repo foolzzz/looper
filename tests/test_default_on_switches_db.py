@@ -8,7 +8,7 @@ import logging
 
 import pytest
 
-from looper.agents import attention, chat_settings
+from looper.agents import api_v1, attention, chat_settings
 from looper.agents.tiers import state_view
 from looper.db import ledger
 from tests.db_support import DSN, run_db
@@ -122,3 +122,52 @@ def test_switches_without_model_visible_text_leave_the_manager_input_unchanged(m
         assert_main_surfaces(tools, system, tmp_path, variant="default")
 
     run_db(check, monkeypatch, timeout=60)
+
+
+@pytest.mark.parametrize("name", KEYS)
+def test_an_explicit_false_row_is_not_rewritten_when_the_default_is_on(monkeypatch, shipped_defaults, name):
+    """An upgrade leaves a stored ``false`` as the string ``false``. ``load`` does not rewrite the row, and the
+    reader stays off."""
+
+    async def check(pool):
+        await setting(pool, KEYS[name], "false")
+        await chat_settings.load()
+        assert await pool.fetchval("SELECT value FROM system_settings WHERE key = $1", KEYS[name]) == "false"
+        assert await read(pool, name) is False
+
+    run_db(check, monkeypatch, timeout=40)
+
+
+# Null deletes the row. The confirmation must name the shipped default (on), and must not describe the feature as
+# unwired. ``also`` is an extra phrase the corrected confirmation has to carry.
+NULL_RESTORE = (
+    ("/api/v1/stable_context_settings/update", {"enabled": None},
+     "manager.stable_context to true (built-in default)", None),
+    ("/api/v1/turn_context_settings/update", {"turn_context_enabled": None},
+     "manager.turn_context.enabled to true (built-in default)", "still refuses a non-operator"),
+    ("/api/v1/chat_settings/update", {"research_order": None},
+     "manager.research_order to true (built-in default)", None),
+    ("/api/v1/delivery_guard/update", {"enabled": None},
+     "manager.delivery_guard.enabled to true (built-in default)", "at most twice"),
+    ("/api/v1/chat_settings/update", {"ledger_enabled": None},
+     "ledger.enabled to true (built-in default)", None),
+    ("/api/v1/manager_metrics_settings/update", {"enabled": None},
+     "manager.metrics.enabled to true (built-in default)", None),
+)
+
+
+@pytest.mark.parametrize(("path", "body", "expected", "also"), NULL_RESTORE, ids=(
+    "stable_context", "turn_context", "research_order", "delivery_guard", "ledger", "metrics"))
+def test_a_null_restore_names_the_shipped_default(monkeypatch, shipped_defaults, path, body, expected, also):
+    async def check(pool):
+        operation = api_v1.find("POST", path)
+        assert operation is not None
+        impact = await api_v1.domain_for(operation).impact(None, operation, body, api_v1.OPERATOR, {})
+        assert expected in impact
+        if also is not None:
+            assert also in impact
+        assert "awaiting Manager integration" not in impact
+        assert "wiring is separate" not in impact
+        assert "replies are unchanged" not in impact
+
+    run_db(check, monkeypatch, timeout=40)
