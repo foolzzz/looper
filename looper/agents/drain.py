@@ -41,6 +41,8 @@ class DrainState:
         self._serving.set()
         self._wakers: list[Callable[[], None]] = []
         self._sources: list[Callable[[], Mapping[str, Any]]] = []
+        # Called from a drained or expired turns snapshot, before that snapshot is returned.
+        self._pins: list[Callable[[], None]] = []
         self._poll_timeout: float | None = None
         self._poll_timer: asyncio.TimerHandle | None = None
 
@@ -57,6 +59,10 @@ class DrainState:
 
     def add_source(self, callback: Callable[[], Mapping[str, Any]]) -> None:
         self._sources.append(callback)
+
+    def add_pin(self, callback: Callable[[], None]) -> None:
+        """Run ``callback`` inside a turns snapshot that is drained or past its deadline, before the snapshot returns."""
+        self._pins.append(callback)
 
     async def wait_serving(self) -> None:
         while self.draining:
@@ -124,7 +130,13 @@ class DrainState:
                 logger.info("drain phase=%s waiting=%s", phase.value, waiting)
                 self._status = replace(self._status, phase=phase)
         status = self._status
+        deadline_passed = bool(status.deadline and self._clock() >= status.deadline)
+        # Pin before the snapshot is returned, so a keepable run cannot finish between this count and the pin.
+        if (self.draining and status.scope is DrainScope.TURNS
+                and (status.phase is DrainPhase.DRAINED or deadline_passed)):
+            for pin in list(self._pins):
+                pin()
         return {"phase": status.phase.value, "scope": status.scope.value if status.scope else None,
                 "since": status.since.isoformat() if status.since else None,
                 "deadline": status.deadline.isoformat() if status.deadline else None,
-                "deadline_passed": bool(status.deadline and self._clock() >= status.deadline), "waiting": waiting}
+                "deadline_passed": deadline_passed, "waiting": waiting}

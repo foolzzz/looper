@@ -11430,13 +11430,21 @@ it starts again once only turns block. `--no-force` cancels deployment when
 either the total drain timeout or the turns timeout passes.
 The report's `turns_wait_seconds` is the time since that turns clock started,
 or 0 while it is unset.
-The report counts keepable runs in the final drain status as `kept_before`;
-only non-keepable runs interrupted at the deadline are listed in `interrupted`,
+When the stopping process writes a handover record, the report's `kept_before`
+is the number of runs that record detached. Runs that were keepable in the
+final drain status and finished before detach are listed in
+`finished_before_detach` with outcome `finished`; their results are delivered
+to the Planner and those steps are not dispatched again. `kept_before` does
+not include them. Without a handover record from that process, `kept_before`
+stays the keepable count from the final drain status.
+Only non-keepable runs interrupted at the deadline are listed in `interrupted`,
 with reason `not_keepable`. `cut_turns` lists each Manager or Planner turn cut
 at that deadline, with its `agent_id` and `role`. Full drains continue to use reason `deadline`.
 After restart, the CLI waits up to 330 seconds for pending adoptions and reports
 `adopted` from `keepers.adopted_at_start`, plus `ended_at_start` and
-`failed_after_start` reason counts. If fewer runs were adopted than kept,
+`failed_after_start` reason counts. If that wait is never reached, `adopted`
+is null, and when `kept_before` is non-zero the report adds a P1 alert that
+adoption was not observed. If fewer runs were adopted than kept,
 a run was ended at startup, or an adoption failed after startup, it
 adds a P1 alert and prints a warning. A serving upgrade still exits successfully.
 

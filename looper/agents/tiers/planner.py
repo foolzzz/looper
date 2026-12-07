@@ -4352,6 +4352,34 @@ class PlannerAgent:
         await self._activity("phase", f"{len(items)} project learning(s) from the {who} of step {step.index + 1} "
                                       f"({step.label}) saved as a draft to review in project knowledge", category=db_activity.ActivityCategory.PROGRESS)
 
+    async def _deliver_finished_handover(self, run_id: str, record: Mapping[str, Any]) -> bool:
+        """Deliver a result recorded because the run finished before detach. False: the step must run again."""
+        logger.info("planner %s run %s finished before detach; delivering its result", self._task_id, run_id)
+        label = "Reviewer" if record.get("role") == AgentType.REVIEWER.value else "Worker"
+        await self._activity("phase", f"{label} {run_id} finished before detach; delivering its result",
+                             worker=run_id, category=db_activity.ActivityCategory.PROGRESS)
+        message_type = record.get("message_type")
+        if message_type == MessageType.VERIFY_RESULT:
+            kind, handler = MessageType.VERIFY_RESULT, self._handle_verify_result
+        elif message_type == MessageType.WORK_RESULT:
+            kind, handler = MessageType.WORK_RESULT, self._handle_work_result
+        else:
+            logger.info("planner %s run %s finished before detach with result type %s; running the step again",
+                        self._task_id, run_id, message_type)
+            return False
+        body = record.get("result")
+        if not isinstance(body, dict):
+            logger.info("planner %s run %s finished before detach without a result; running the step again",
+                        self._task_id, run_id)
+            return False
+        task_id = record.get("task_id") if isinstance(record.get("task_id"), str) else ""
+        plan_id = record.get("plan_id") if isinstance(record.get("plan_id"), str) else ""
+        envelope = MessageEnvelope.create(
+            source=worker_address(run_id), target=self.agent_address, message_type=kind,
+            payload={"task_id": task_id, "plan_id": plan_id, **body})
+        await handler(envelope)
+        return True
+
     # --- Resuming after a server restart ---
 
     async def _resume(self, envelope: MessageEnvelope) -> None:
@@ -4437,6 +4465,9 @@ class PlannerAgent:
                 if result.outcome is AdoptOutcome.FAILED:
                     await self._activity("phase", f"{role.value.title()} {run_id} could not carry on across the "
                                          f"restart ({result.failure}); running the step again", worker=run_id, category=db_activity.ActivityCategory.PROGRESS)
+                if result.outcome is AdoptOutcome.FINISHED and isinstance(result.handover, Mapping):
+                    if await self._deliver_finished_handover(run_id, result.handover):
+                        continue
             repeat.append((step, status))
         redispatched = decisions = 0
         try:

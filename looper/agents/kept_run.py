@@ -10,12 +10,12 @@ import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import looper
 from . import file_io, keeper, output_gate, proc_tree, thread_spawn, worker_confinement
@@ -127,6 +127,8 @@ class AdoptOutcome(StrEnum):
     END_PENDING = "end_pending"
     FAILED = "failed"
     NOT_CANDIDATE = "not_candidate"
+    # The run finished after the drain snapshot and before detach. ``handover`` carries the result.
+    FINISHED = "finished"
 
 
 class AdoptFailure(StrEnum):
@@ -144,6 +146,7 @@ class AdoptResult:
     outcome: AdoptOutcome
     failure: AdoptFailure | None = None
     detail: str = ""
+    handover: Mapping[str, Any] | None = None
 
 
 class AttachError(Exception):

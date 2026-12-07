@@ -1666,6 +1666,18 @@ def _install_target(host: Host, source: str, *, wheel: bool, build_web: bool,
     return prepared_web.expected
 
 
+def _kept_handover_for(root: Path, pid: int | None) -> dict | None:
+    """The stopping process's handover, when that process wrote it. A missing or foreign record is ignored."""
+    from .tiers.worker import kept_handover_path, read_kept_handover
+
+    if type(pid) is not int:
+        return None
+    record = read_kept_handover(kept_handover_path(root))
+    if record is None or record.get("pid") != pid:
+        return None
+    return record
+
+
 def _deploy_report(report: dict, log_path: Path | None) -> str:
     line = json.dumps({"event": "service_upgrade", **report}, sort_keys=True)
     if log_path is not None:
@@ -1830,6 +1842,8 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
               "installed_package_version": running.version, "status": "failed"}
     if control_plane:
         report["cut_turns"] = []
+        # Unknown until the adoption wait. A failure before that wait must not report a false 0.
+        report["adopted"] = None
     draining, stopped, stop_attempted, start_attempted, restart_started = False, False, False, False, False
     state = mgr.state()
     before = state.pid
@@ -1917,6 +1931,15 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             stop_attempted = True
             _stop_for_install(mgr, before, renew)
             stopped = True
+            if control_plane:
+                handover = _kept_handover_for(root, before)
+                if handover is not None:
+                    # Count runs that were detached. Runs that finished inside the window are a separate outcome.
+                    report["kept_before"] = len(handover["detached"])
+                    finished = [{"worker_id": item["worker_id"], "outcome": "finished"}
+                                for item in handover["finished"]]
+                    if finished:
+                        report["finished_before_detach"] = finished
             if installer:
                 expected = installer()
                 report["installed_package_version"] = target.version
@@ -2051,6 +2074,9 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             report["running_code_fingerprint_error"] = "the service is not serving"
             if not isinstance(exc, _InstallFailed):
                 report["restart_hint"] = "looper service restart"
+        if control_plane and report.get("adopted") is None and report.get("kept_before"):
+            report.setdefault("alerts", []).append(
+                {"level": "P1", "message": "adoption was not observed"})
         line = _deploy_report(report, log_path)
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise

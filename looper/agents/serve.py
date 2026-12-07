@@ -57,7 +57,7 @@ from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
 from . import admission, db_backup, host_admission, keeper, output_gate, overload_recovery, self_check, task_containers
-from .kept_run import DetachKind, KeeperSettings
+from .kept_run import AdoptOutcome, AdoptResult, DetachKind, KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
 from .degraded import DatabaseDegraded, backoff_delay
@@ -1611,8 +1611,15 @@ async def _run_agent_system_watched(
                                      confinement_host=WorkerConfinementHost(ops.path, ops.database_url, port))
             worker_pool.set_candidates(scan.candidates)
             worker_pool._ended_at_start.update(scan.ended)
+            worker_pool.load_kept_handover()
             if lease is not None:
-                task_router.adopter = worker_pool.adopt
+                async def adopt_kept(run_id, hold):
+                    record = worker_pool.take_finished(run_id)
+                    if record is not None:
+                        return AdoptResult(AdoptOutcome.FINISHED, handover=record)
+                    return await worker_pool.adopt(run_id, hold)
+
+                task_router.adopter = adopt_kept
             fence.worker_pool = worker_pool
             supervisor.register(worker_pool)
 
