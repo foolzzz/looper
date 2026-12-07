@@ -101,7 +101,7 @@
 - **角色和模型：** 任务管家有自己的角色 `task_manager`，`role_configs` 一行，拥有自己的职责提示和配置，不沿用所属管家的 Profile。今天角色枚举在 `agent_settings.py:146-158`，角色表在 `schema.sql:555-567`；模型和运行时由 Agent Profile 承载，不能塞回 `role_configs.model`（`agent_settings.py:1432-1452`）。新增角色的默认 Profile 是 Claude Code + **Sonnet**，角色层可以选 Profile；任务的显式选择优先于角色层，不读所属管家的选择。按任务覆盖复用 `task_profile_overrides`，将其 role CHECK 扩展为允许 `task_manager`（今天只有三个角色，`schema.sql:573-578`），不借用 `agent_sessions.selected_profile_id`。
 - **按任务切换：** 新建任务时和任务面板里都能选模型，至少有 Sonnet、Opus 两个 Claude Code Profile；`tasks.create_draft` 可带 `task_manager_profile_id`，另有操作者专用 `tasks.task_manager_profile_set(task_id, profile_id)`，返回读回的有效模型、运行时、provider 和配置来源。切换和发送共用任务串行队列：有回合时返回 `task_manager_busy`（409，让操作者先 Stop），空闲时停掉进程、写覆盖、按新模型和原 `session_id` 重启续接；续接失败才走第 10 节的显式 `session_fresh`。不清对话、计划或累计花费，也不改 Planner/Worker/Reviewer。模型、effort、provider、模式和提示哈希都进启动签名。切换前后同会话的真实 CLI 验证在 1.0，Opus 的少量真实确认在第 20 节。
 - **配置读回：** 操作者专用 `tasks.task_manager_profile_get(task_id)` 返回 `task_id`、`override_profile_id`（无任务覆盖时为 null）、`effective: {profile_id, model, runtime, provider, effort}`、`source: task | role | default` 和 `choices: [{profile_id, label, model, runtime}]`。runtime 为运行时类型，provider 为注册 id，effort 可为 null；choices 恰为注册表中 `check_selection` 接受用于 `task_manager` 的 Profile。set 返回相同视图；create_draft 保留原结果字段，并增加 `task_manager_profile` 同一视图。创建前验证显式选择（省略或 null 时验证角色默认），草稿和覆盖同事务落库；无效选择不留下草稿。三个操作都只给操作者、开关关着时返回 `conflict`，get/set 对未知任务返回 `not_found`。不增加任何模型可见工具或 schema。
-- **运行时：** v0 只在 Claude Code 上（能中断常驻回合，`runtimes/claude_code.py:169`）。创建、角色配置、按任务切换和每次启动都校验有效 Profile；其他运行时拒绝，类型化原因 `task_manager_runtime_unsupported`（`details.requested_runtime` 和 `details.supported = "claude_code"`）。未知或未注册 Profile 保持独立的 `invalid`。配置无效就不启动，不悄悄换成 Claude Code；两个入口读回同一原因。
+- **运行时：** v0 只在 Claude Code 上（能中断常驻回合，`runtimes/claude_code.py:169`）；第 25.14 节加入 DSH runner 路径，按适配器声明的能力（`task_manager_launch`、`shell_sandbox`）而不是按名字判断。创建、角色配置、按任务切换和每次启动都校验有效 Profile；其他运行时拒绝，类型化原因 `task_manager_runtime_unsupported`（`details.requested_runtime` 和 `details.supported = "claude_code"`）。未知或未注册 Profile 保持独立的 `invalid`。配置无效就不启动，不悄悄换成 Claude Code；两个入口读回同一原因。
 
 ### 3.4 它的工具
 
@@ -126,7 +126,7 @@
 | D1 | 任务是第一位的对象，每个任务从建出来就有对话，地址 `task:<task_id>`；主管家的临时对话仍是一条 | 第 1、5 节 |
 | D2 | 任务里和操作者说话的是任务管家：一个只属于这个任务的 Claude Code 会话；规划者不变，留在它背后编排 | 第 3 节、23.1 |
 | D3 | 任务管家是独立的一层，建在 `ResidentClaude` 上，会话存在 `agent_sessions`，不走管家的会话路由、不用 `manager_sessions`；共用文件的独立改动按第 19 节协调 | 3.2、第 19 节 |
-| D4 | 启动：在任务的工作区里，直接模式在 Bash 沙箱和固定启动配置里（第 25 节，v1 只支持原地任务）、编排模式只读；只载入操作者的用户层设置，加上拒绝跨会话消息和禁掉撞名的工具，不注入对外动作审查钩子；`APPEND` 加任务简报和 Looper 读取并围起来的项目指令；v0 只在 Claude Code 上 | 3.3、25 |
+| D4 | 启动：在任务的工作区里，直接模式在 Bash 沙箱和固定启动配置里（第 25 节，v1 只支持原地任务）、编排模式只读；只载入操作者的用户层设置，加上拒绝跨会话消息和禁掉撞名的工具，不注入对外动作审查钩子；`APPEND` 加任务简报和 Looper 读取并围起来的项目指令；Claude Code，或第 25.14 节的 DSH runner 路径 | 3.3、25 |
 | D5 | 消息：直接模式由任务管家自己做；编排模式仍先到任务管家，进展问题它读任务状态回答，要改计划时用 `task_supplement`，原话由代码附上；关卡回答由代码送到关卡；控制由代码执行 | 第 5 节 |
 | D6 | 新状态 `draft`（从没交给过后台）；模式（`direct`、`orchestrated`）由状态推出，不另存一列；结束后模式回到直接，再交给后台就是又一次运行 | 第 7 节 |
 | D7 | 交给后台和接手都是类型化的转换，由代码执行交接、检查点和写权限的移交 | 第 6 节 |
@@ -893,3 +893,13 @@ worktree 任务的工作区改成 `git clone --shared`（借用主仓库的对�
 | 加固的 git 封装 | Looper 对任务和步骤目录跑的每条 git 都走它（第 25.9 节 H3） |
 | 升级探针 | 读回协议和「第一个回合前可读回」、工具清单（含 `EndConversation`、`WaitForMcpServers`、`task_status` 可调用）、临时目录、`denyRead` 对沙箱内命令的强制、内置技能的内联 shell（第 25.9 节） |
 | 敌意配置测试 | 第 25.9 节的整张表，含阳性对照 |
+
+### 25.14 DSH runner 路径上的任务管家
+
+runner 路径（`[runtimes] dsh = "runner"`）声明 `task_manager_launch`，不声明 `shell_sandbox`；CLI 路径两者都不声明，DSH 的 CLI Profile 对任务管家仍以类型化原因 `task_manager_runtime_unsupported` 拒绝，拒绝文字点名 `[runtimes] dsh = "runner"`。本节是它的边界，其余沙箱章节只适用于 Claude Code。
+
+- **没有 OS 沙箱：** 直接会话的 `bash` 以用户身份运行，能碰操作者的真实检出目录、网络和本机端口。边界只有三层：工具集（`read`、`glob`、`grep`、`write`、`edit`、`bash` 加进程内的 `task_status`、`task_requirement_set`，编排模式只有读工具和 `task_status`）、文件工具的 roots（只有任务目录，不加知识或链接目录；路径先 realpath 再比对）、不载入任何 MCP 服务器。bash 不受 roots 约束，这是残余风险，不能声称挡得住；简报如实告诉模型。
+- **谁能把任务管家挪到没有沙箱的运行时：** 只有操作者。Manager 的 `looper_agent_profiles` 工具、API 客户端的 `profiles.update` 和客户端的配置导入一律 `forbidden`/`operator_only`；操作者的保存在 `task_manager_direct_sandbox` 为 `required` 时以 `sandbox_required_runtime_unsupported` 拒绝，否则保存并返回 `task_manager_runtime_without_sandbox` 通知。任务级选择（`tasks.task_manager_profile_set`）和草稿的 `task_manager_profile_id` 本身是操作者专用操作，走同一个判定并带同一个通知。角色层选择（全局默认，所有没有任务级选择的任务都用它）由 `agent_settings.update_role`（`role = task_manager`）和 `model_uses.set`（`use_id = task_manager`）写入，两者共用同一个写路径，调用方身份一路传到该判定：非操作者选没有 shell 沙箱的运行时得 `forbidden`/`operator_only`，操作者的结果同上；清空选择保持开放（回到内置的 Claude Code Profile）。选择（角色层、`model_uses.set`、任务级、草稿）的判定与写入，和 profile 运行时的挪动（`profiles.update`、Manager 工具、配置导入），在同一把注册表建议锁（`looper.profile_fallbacks`）下完成：先提交的一方，后到的一方就能看到；两者不能各自通过对方即将改掉的状态。选择侧在持锁的那条连接上读判定、写入，提交时释放锁，不再向连接池借第二条连接（等锁的请求各占一条池连接，持锁方再等连接会让整个池卡死）；草稿先创建，只在锁下重读并写覆盖，被拒时删除刚建的草稿；锁序为任务准入闸门、再注册表锁。
+- **启动前和每回合的核对：** 出站审查开启时拒绝（runner 没有工具钩子）；直接会话在 `manager_mcp` 非空时拒绝（`mcp_unsupported_on_runtime`）；首个回合前核对 runner 的启动报告（工具名和 roots 必须与请求完全一致，没有报告也算不一致）；每个 prompt 被接受时核对 runner 为它放行的内置工具名，不符、或接受结果里没有工具名，都在任何事件下发之前取消该回合、停掉会话，并以 `runner_setup_mismatch` 拒绝。这个回合级判定在 runner 接受 prompt 的当下做出，是宿主能做到的最早时点；真正拦截内置工具调用的仍是 runner 自己的工具守卫，宿主侧是检测加取消，不需要协议变更。
+- **进程环境：** 直接会话和 Claude Code 直接会话一样去掉 `DIRECT_DROPPED_ENV`（含 `SSH_AUTH_SOCK`、代理变量）和 Profile 自带但运行时不需要的变量；提供方密钥不走这份环境。
+- **项目指令：** 任务目录的指令文件只以简报里围起来的不可信内容出现，runner 的 prompt 不再带一份不加围栏的副本。

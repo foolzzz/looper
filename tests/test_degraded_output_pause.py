@@ -156,7 +156,7 @@ def _detachable(clean: bool, run_dir) -> KeptRun:
     idle = asyncio.Event()
     idle.set()
     stdout = SimpleNamespace(pause=Mock(), resume=Mock(), eof_delivered=False, idle=idle, _eof=False,
-                             delivered=7, replay_until=None)
+                             delivered=7, held=0, replay_until=None)
     run._process = SimpleNamespace(stdout=stdout, stdin=SimpleNamespace(inflight=None, offset=0))
     run.run_dir = run_dir
     run._client = SimpleNamespace(close=AsyncMock(), wait_closed=AsyncMock())

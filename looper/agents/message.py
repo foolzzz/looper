@@ -86,6 +86,10 @@ class MessageType(str, Enum):
     SYSTEM_EVENT = "system_event"
 
 
+# TASK_STOP metadata from shared task controls: stop only the run the request accepted.
+STOP_RUN_NO = "stop_run_no"
+
+
 class CancelBy(StrEnum):
     """The control caller responsible for a task cancellation, carried in its envelope."""
 

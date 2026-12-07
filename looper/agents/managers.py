@@ -477,9 +477,12 @@ class ManagerFleet:
                     if stopped and result != "deleted" and agent is not None:
                         # Rollback or a new dependent during drain: replay the interrupted turn before the queue,
                         # without journaling it again or settling any of the user's pending messages.
+                        # Read the journal first: nothing may await between taking the queue and putting it back, or a
+                        # message published meanwhile would jump ahead of the interrupted turn and the older queue.
+                        pending = {envelope.message_id
+                                   for envelope in await self._bus.journal.run_exclusive(self._bus.journal.undelivered)}
                         taken = self._bus.take_queue(manager_id)
                         queued = {envelope.message_id for envelope in taken}
-                        pending = {envelope.message_id for envelope in self._bus.journal.undelivered()}
                         queue = self._bus.get_queue(manager_id)
                         for envelope, _ in agent.stopped_in_flight:
                             if envelope.message_id in pending and envelope.message_id not in queued:
@@ -515,37 +518,38 @@ class ManagerFleet:
                                                  outcome=ReplyOutcome.STOPPED,
                                                  manager_session=agent.stopped_in_flight_sessions.get(
                                                      envelope.message_id, MAIN_SESSION)))
-                bus.settle(envelope.message_id)  # a user message's token ended as stopped
+                await bus.settle(envelope.message_id)  # a user message's token ended as stopped
         await self._deal_with(manager_id, taken)
         self._retiring.discard(manager_id)
         self._drop(manager_id)
 
-    async def _deal_with(self, manager_id: str, taken: list[MessageEnvelope]) -> None:
+    async def _deal_with(self, manager_id: str, taken: list[MessageEnvelope], *, defer_notices: bool = False) -> None:
         source = manager_address(manager_id)
         for envelope in taken:
             if envelope.message_type == MessageType.USER_MESSAGE:
                 # No session has taken this queued message: the fleet answers on main.
                 await self._bus.publish(reply_envelope(envelope, TURNED_OFF_REPLY, source,
                                                        manager_session=MAIN_SESSION))
-                self._bus.settle(envelope.message_id)
+                await self._bus.settle(envelope.message_id)
             elif envelope.message_type in _TASK_REPORTS:
                 await self._hand_over(envelope, manager_id)
             elif envelope.message_type == MessageType.COMPLETION_DUE:
-                await self._completion_off(envelope, ("pending",))
+                await self._completion_off(envelope, ("pending",), defer_notice=defer_notices)
             else:
-                self._bus.settle(envelope.message_id)
+                await self._bus.settle(envelope.message_id)
 
-    async def _completion_off(self, envelope: MessageEnvelope, states: Sequence[str]) -> None:
+    async def _completion_off(self, envelope: MessageEnvelope, states: Sequence[str], *,
+                              defer_notice: bool = False) -> None:
         """A Manager that no longer runs cannot tell its chats that their tasks ended: their notices go instead
         (``completion_events``, reason ``manager_off``), and only then is the wake-up settled."""
         target = completion_events.Target.from_payload(envelope.payload)
         if target is not None:
             try:
                 await completion_events.fall_back(self._bus, manager_address(target.manager_id), target=target,
-                                                  reason="manager_off", states=states)
+                                                  reason="manager_off", states=states, defer_notice=defer_notice)
             except Exception:
                 logger.exception("could not send the notices of %s's completion events", target.manager_id)
-        self._bus.settle(envelope.message_id)
+        await self._bus.settle(envelope.message_id)
 
     async def _hand_over(self, envelope: MessageEnvelope, manager_id: str | None = None) -> None:
         """Pass a task's report to the default Manager (a new message), and only then settle the original: a crash
@@ -555,7 +559,7 @@ class ManagerFleet:
             source=envelope.source, target=MANAGER_ADDRESS, message_type=envelope.message_type,
             payload=envelope.payload, correlation_id=envelope.correlation_id,
             metadata={**envelope.metadata, "handed_over_from": origin}))
-        self._bus.settle(envelope.message_id)
+        await self._bus.settle(envelope.message_id)
 
     async def sweep(self) -> None:
         """After the supervisor started: deal with what the bus replayed to a Manager that does not run (turned
@@ -572,4 +576,5 @@ class ManagerFleet:
                 continue
             logger.warning("Manager %s does not run; dealing with its %d queued message(s)", manager_id,
                            self._bus.pending_count(manager_id))
-            await self._deal_with(manager_id, self._bus.take_queue(manager_id))
+            # The completion service will deliver any notices once the startup gate opens.
+            await self._deal_with(manager_id, self._bus.take_queue(manager_id), defer_notices=True)

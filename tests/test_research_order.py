@@ -89,12 +89,12 @@ def _claude_launch(library: AgentLibrary, *, base_url: str | None = None, env: t
     from tests.runtime_model_helpers import resolved_profile
 
     if base_url is None:
-        return Launch(AgentSettings(profile=builtin_resolved_profile(), env=env), library)
+        return Launch(AgentSettings(profile=builtin_resolved_profile(), env=env), library, use_id="task_manager")
     provider = LegacyProviderSpec("compatible", "Compatible", AuthKind.API_KEY, frozenset({ApiProtocol.ANTHROPIC_MESSAGES}),
                                   base_url=base_url, api_key="synthetic-key")
     profile = resolved_profile("compatible-agent", "Compatible agent",
                                RuntimeSpec("rt-claude", "Claude Code", "claude-code"), provider, "model-x")
-    return Launch(AgentSettings(profile=profile, env=env), library)
+    return Launch(AgentSettings(profile=profile, env=env), library, use_id="task_manager")
 
 
 def test_the_installed_tools_are_what_the_runtime_really_loads(library: AgentLibrary) -> None:

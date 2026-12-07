@@ -167,7 +167,7 @@ def report_overlaps(places: Iterable[tuple[Any, str | Path]]) -> None:
 
 async def report_unconfined() -> None:
     """At server start: ``report_overlaps`` for the vault and Looper's checkout. With nothing recorded nothing is
-    read, and a failed read is only logged."""
+    read, and a failed read is only logged. An obs-srv vault is not compared: it has no directory here."""
     if not _roots:
         return
     from . import task_manager_dirs

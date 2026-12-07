@@ -29,6 +29,7 @@ from looper.agents.runtimes.runner.session import Descriptor, RunnerSession
 from looper.agents.system_prompt_mode import SystemPromptMode
 from looper.agents.tiers.planner import PlannerAgent
 from tests.pi_runtime_support import KEY, launch, provider
+from tests.launch_test_support import launch_use_id
 
 
 @pytest.mark.parametrize("value", ["cli", "runner"])
@@ -106,7 +107,7 @@ def runtime(tmp_path, monkeypatch):
 def test_resident_descriptor_prompt_environment_and_session(tmp_path, monkeypatch, runtime, role, mode, efforts):
     adapter, executable = runtime
     selected = launch(provider(catalog=(CatalogModel("selected", context_window=123456, efforts=efforts),)))
-    selected = replace(selected, role=role, settings=replace(selected.settings, system_prompt_mode=mode),
+    selected = replace(selected, role=role, use_id=launch_use_id(role), settings=replace(selected.settings, system_prompt_mode=mode),
                        knowledge=AgentKnowledge(add_dirs=(str(tmp_path / "knowledge"),)),
                        read_dirs=(str(tmp_path / "readable"),))
     monkeypatch.setenv("LOOPER_OPERATOR_TOKEN", "operator-private-value")
@@ -121,6 +122,12 @@ def test_resident_descriptor_prompt_environment_and_session(tmp_path, monkeypatc
     assert descriptor.protocol is ApiProtocol.OPENAI_RESPONSES
     assert (descriptor.provider_id, descriptor.model, descriptor.effort) == ("prov-test", "selected", "high")
     assert descriptor.context_window == 123456
+    # A resident session starts at the ceiling, whatever the role's max_turns: each turn's own limit
+    # (``set_turn_budget``, read at the turn's start) is what applies, so raising max_turns needs no restart.
+    for max_turns in (0, 50, 100_000):
+        limited = adapter.resident_command(executable, cwd=tmp_path, prompt_file=prompt, launch=selected,
+                                           max_turns=max_turns)
+        assert Descriptor.parse(limited).max_requests == 100_000
     assert descriptor.builtin == (("read", "grep", "find", "ls") if role is AgentType.PLANNER
                                   else ("read", "bash", "edit", "write"))
     assert descriptor.read_only is (role is AgentType.PLANNER)
@@ -145,12 +152,12 @@ def test_resident_descriptor_prompt_environment_and_session(tmp_path, monkeypatc
 
 def test_resident_launch_rejects_mismatch_provider_env_and_unavailable(tmp_path, runtime):
     adapter, executable = runtime
-    selected = replace(launch(provider()), role=AgentType.MANAGER)
+    selected = replace(launch(provider()), role=AgentType.MANAGER, use_id="manager")
     kwargs = dict(cwd=tmp_path, prompt_file=tmp_path / "absent", launch=selected)
     with pytest.raises(RuntimeUnsupported, match="launch executable") as mismatch:
         adapter.resident_command("missing-other-pi", **kwargs)
     assert executable in str(mismatch.value) and "missing-other-pi" in str(mismatch.value)
-    selected = replace(launch(provider(env=(("HTTPS_PROXY", "private-provider-value"),))), role=AgentType.MANAGER)
+    selected = replace(launch(provider(env=(("HTTPS_PROXY", "private-provider-value"),))), role=AgentType.MANAGER, use_id="manager")
     with pytest.raises(RuntimeUnsupported, match="provider's environment") as caught:
         adapter.resident_command(executable, **{**kwargs, "launch": selected})
     assert "private-provider-value" not in str(caught.value)
@@ -158,15 +165,15 @@ def test_resident_launch_rejects_mismatch_provider_env_and_unavailable(tmp_path,
     with pytest.raises(RuntimeUnsupported, match="fixture missing runner"):
         unavailable.resident_command(executable, **kwargs)
     with pytest.raises(RuntimeUnsupported, match="Manager and Planner"):
-        adapter.resident_command(executable, **{**kwargs, "launch": replace(selected, role=AgentType.WORKER)})
+        adapter.resident_command(executable, **{**kwargs, "launch": replace(selected, role=AgentType.WORKER, use_id="worker")})
 
 
 @pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER])
-@pytest.mark.parametrize("max_turns,timeout_s,requests,tool_timeout", [(7, 360, 7, 360), (0, 0, 1000, 86400)])
+@pytest.mark.parametrize("max_turns,timeout_s,requests,tool_timeout", [(7, 360, 7, 360), (0, 0, 10000, 86400)])
 def test_hosted_run_descriptor_environment_and_session(tmp_path, monkeypatch, runtime, role,
                                                        max_turns, timeout_s, requests, tool_timeout):
     adapter, executable = runtime
-    selected = replace(launch(provider()), role=role,
+    selected = replace(launch(provider()), role=role, use_id=launch_use_id(role),
                        knowledge=AgentKnowledge(add_dirs=(str(tmp_path / "knowledge"),)),
                        read_dirs=(str(tmp_path / "readable"),))
     monkeypatch.setenv("LOOPER_AGENT_URL", "http://private-agent.invalid")
@@ -199,7 +206,7 @@ def test_hosted_run_descriptor_environment_and_session(tmp_path, monkeypatch, ru
 @pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER])
 def test_hosted_consult_forks_read_only_snapshot(tmp_path, runtime, role):
     adapter, executable = runtime
-    selected = replace(launch(provider()), role=role, access=Access.CONSULT)
+    selected = replace(launch(provider()), role=role, use_id="consult", access=Access.CONSULT)
     prompt = tmp_path / ".local" / "prompts" / "input.md"
     prompt.parent.mkdir(parents=True)
     prompt.write_text("Consult prompt")
@@ -222,7 +229,7 @@ def test_hosted_consult_forks_read_only_snapshot(tmp_path, runtime, role):
 
 def test_hosted_consult_missing_source_leaves_no_fork(tmp_path, runtime):
     adapter, executable = runtime
-    selected = replace(launch(provider()), role=AgentType.REVIEWER, access=Access.CONSULT)
+    selected = replace(launch(provider()), role=AgentType.REVIEWER, use_id="consult", access=Access.CONSULT)
     prompt = tmp_path / ".local" / "prompts" / "input.md"
     prompt.parent.mkdir(parents=True)
     prompt.write_text("Consult prompt")
@@ -236,7 +243,7 @@ def test_hosted_consult_missing_source_leaves_no_fork(tmp_path, runtime):
 @pytest.mark.parametrize("failure", ["unavailable", "executable", "provider_env", "manager"])
 def test_hosted_run_refuses_invalid_launch_before_writes(tmp_path, runtime, failure):
     adapter, executable = runtime
-    selected = replace(launch(provider()), role=AgentType.WORKER)
+    selected = replace(launch(provider()), role=AgentType.WORKER, use_id="worker")
     expected = "launch executable"
     if failure == "unavailable":
         adapter.unavailable = expected = "fixture missing runner"
@@ -246,7 +253,7 @@ def test_hosted_run_refuses_invalid_launch_before_writes(tmp_path, runtime, fail
         selected = replace(selected, settings=launch(provider(env=(("HTTPS_PROXY", "private-provider-value"),))).settings)
         expected = "provider's environment"
     else:
-        selected = replace(selected, role=AgentType.MANAGER)
+        selected = replace(selected, role=AgentType.MANAGER, use_id="manager")
         expected = "Worker, Reviewer and consult"
     with pytest.raises(RuntimeUnsupported, match=expected) as caught:
         adapter.hosted_run(executable, cwd=tmp_path, prompt_file=tmp_path / "absent", launch=selected,
@@ -259,7 +266,7 @@ def test_hosted_run_refuses_invalid_launch_before_writes(tmp_path, runtime, fail
 def test_opt_in_refuses_cli_run_commands(tmp_path, runtime, method):
     adapter, executable = runtime
     kwargs = dict(cwd=tmp_path, prompt_file=tmp_path / "absent",
-                  launch=replace(launch(provider()), role=AgentType.WORKER))
+                  launch=replace(launch(provider()), role=AgentType.WORKER, use_id="worker"))
     if method == "consult_command":
         kwargs.update(session_id="saved", session_dir=None, fork_dir=tmp_path / "fork")
     with pytest.raises(RuntimeUnsupported, match="hosts this run; there is no Pi CLI command"):
@@ -270,7 +277,7 @@ def test_opt_in_refuses_cli_run_commands(tmp_path, runtime, method):
     "generation lost; prompt rejected"), (["x" * 600], "x" * 500)])
 def test_runner_failure_detail_preserves_bounded_reason(runtime, errors, expected):
     adapter, _ = runtime
-    selected = replace(launch(provider()), role=AgentType.WORKER)
+    selected = replace(launch(provider()), role=AgentType.WORKER, use_id="worker")
     assert adapter.failure_detail({"type": "result", "errors": errors}, launch=selected,
                                   command=["looper-runner"]) == expected
 
@@ -293,7 +300,7 @@ def test_enable_records_unavailability_without_fallback(tmp_path, monkeypatch, n
     assert isinstance(installed, PiRunnerRuntime) and installed.pi is None
     with pytest.raises(RuntimeUnsupported, match="Pi runner"):
         installed.resident_command("pi", cwd=tmp_path, prompt_file=tmp_path / "absent",
-                                   launch=replace(launch(provider()), role=AgentType.MANAGER))
+                                   launch=replace(launch(provider()), role=AgentType.MANAGER, use_id="manager"))
 
 
 @pytest.mark.parametrize("version", ["v22.19.0", "v24.20.0"])

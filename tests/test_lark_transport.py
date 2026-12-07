@@ -960,7 +960,8 @@ def test_protocol_writes_require_explicit_gateway_wrappers():
     reads = {'download', 'events', 'names', 'available', 'aclose'}
     methods = {name for name, value in vars(transport.LarkTransport).items()
                if not name.startswith('_') and callable(value)}
-    assert methods - reads == transport.LARK_WRITE_METHODS
+    # The card writes belong to the transports that have cards, not to the protocol every transport meets.
+    assert (methods - reads) | transport.LARK_CARD_WRITE_METHODS == transport.LARK_WRITE_METHODS
     assert all(name in vars(transport.GatedLarkTransport) for name in transport.LARK_WRITE_METHODS)
 
 
@@ -969,7 +970,7 @@ def test_unknown_transport_write_cannot_bypass_gateway():
     from looper.agents.channels.outbound import Gateway
 
     inner = CliTransport()
-    inner.send_card = lambda: None
+    inner.delete_message = lambda: None
     wrapped = GatedLarkTransport(inner, Gateway('synthetic'), enabled=lambda: True)
     with pytest.raises(AttributeError):
-        wrapped.send_card
+        wrapped.delete_message

@@ -338,8 +338,8 @@ def test_a_write_between_the_check_and_the_write_is_not_overwritten(
         assert asked["status"] == "needs_confirmation", asked
         check, fired = agent_settings._check_profile, []
 
-        async def inject(*args: Any) -> None:
-            await check(*args)
+        async def inject(*args: Any, **kwargs: Any) -> None:
+            await check(*args, **kwargs)
             if not fired:
                 fired.append(True)
                 await _write(role, project_id, {"DASHBOARD": "added"})

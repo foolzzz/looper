@@ -397,6 +397,26 @@ print('child finished', flush=True)
     assert _live(list(tree.values())) == set(tree.values())
 
 
+def test_a_detached_descendant_holding_only_stdin_does_not_stop_the_exit_being_recorded(
+        launch: Callable[..., Run]) -> None:
+    """The child's stdout and stderr reach EOF, but a descendant outside its group keeps the stdin pipe open: the
+    keeper's final ``wait`` returns as soon as the child is reaped (as asyncio's does) and EXITED is written."""
+    run = launch("""\
+import json, subprocess, sys
+grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+with open('tree.json', 'w') as output:
+    json.dump({'grandchild': grandchild.pid}, output)
+print('child finished', flush=True)
+""")
+    tree = run.tree()
+    assert run.process is not None
+    assert run.process.wait(timeout=2 * proc_tree.REAP_SEC + 2) == 0
+    state = run.state()
+    assert state["state"] == "exited" and state["end_reason"] == "exited" and state["exit_code"] == 0
+    assert _live(list(tree.values())) == set(tree.values())
+
+
 def test_a_descendants_output_during_sigterm_is_logged(launch: Callable[..., Run]) -> None:
     descendant = """\
 import os, signal, time

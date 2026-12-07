@@ -153,6 +153,11 @@ function ManagedHooks() {
 
 // --- A role's own fields (role_configs) ---
 
+/** The roles whose max_turns is also the model-request limit of a turn on the DSH, Pi and API runtimes. */
+const REQUEST_LIMITED_ROLES: readonly string[] = ["manager", "planner", "worker", "reviewer"];
+const DEFAULT_REQUEST_LIMIT = 10000;
+const MAX_TURNS_LIMIT = 100000;
+
 /** The fields the form edits, as saved. */
 function fieldsOf(config: RoleConfig) {
   return {
@@ -179,6 +184,7 @@ function RoleConfigForm({
   saving: boolean;
 }) {
   const id = useId();
+  const limitsRequests = REQUEST_LIMITED_ROLES.includes(config.role);
   const [form, setForm] = useState(() => fieldsOf(config));
 
   useEffect(() => {
@@ -206,10 +212,23 @@ function RoleConfigForm({
             id={`${id}-turns`}
             type="number"
             min={0}
-            value={form.max_turns}
+            max={limitsRequests ? MAX_TURNS_LIMIT : undefined}
+            // An empty field is 0 (not set): the role runs with the default shown as its placeholder.
+            placeholder={limitsRequests ? `default ${DEFAULT_REQUEST_LIMIT}` : undefined}
+            value={limitsRequests && form.max_turns === 0 ? "" : form.max_turns}
             onChange={(e) => setForm({ ...form, max_turns: Number(e.target.value) })}
           />
-          <p className="text-[11px] text-muted-foreground">{config.role === "memory_retro" ? "Always one turn" : "0 = unlimited"}</p>
+          {limitsRequests ? (
+            <p className="text-[11px] text-muted-foreground" data-max-turns-help="true">
+              Empty or 0: not set. Claude Code: agent turns per run (no limit when not set). DSH, Pi and API
+              runtimes: model requests in one turn, or in one one-shot run; the default is {DEFAULT_REQUEST_LIMIT}{" "}
+              when not set. At the limit the turn stops (the task does not fail) and this role continues on its next
+              wake. 1 to {MAX_TURNS_LIMIT}; a value below 100 is flagged in Settings → Models. Changing it applies to
+              the next turn.
+            </p>
+          ) : (
+            <p className="text-[11px] text-muted-foreground">{config.role === "memory_retro" ? "Always one turn" : "0 = unlimited"}</p>
+          )}
         </div>
         <div className="space-y-1.5">
           <label htmlFor={`${id}-timeout`} className="text-xs font-medium text-muted-foreground">Timeout (s)</label>
@@ -395,7 +414,7 @@ export function RolesSection({ sub }: { sub: string }) {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ role: string; text: string } | null>(null);
-  const [managerWarnings, setManagerWarnings] = useState<SettingWarning[]>([]);
+  const [roleWarnings, setRoleWarnings] = useState<{ role: string; warnings: SettingWarning[] } | null>(null);
   // A link to a row (an Agent Profile's "used by") opens it, also while the page is showing.
   const row = useCollapsibleRows(sub.split("/")[0], !loading);
   const { registry } = useRegistry();
@@ -542,7 +561,7 @@ export function RolesSection({ sub }: { sub: string }) {
                         </div>
                         {runs}
                       </div>
-                      {config.role === "manager" && <SettingWarnings warnings={managerWarnings} />}
+                      {roleWarnings?.role === config.role && <SettingWarnings warnings={roleWarnings.warnings} />}
                       <LayerSettingsForm
                         idPrefix={`role-${config.role}`}
                         layer="role"
@@ -556,7 +575,7 @@ export function RolesSection({ sub }: { sub: string }) {
                           const next = await updateRoleSettings(config.role, changes);
                           setSettings(next);
                           setProviderNotice({ role: config.role, notices: next.notices, omitted: next.notices_omitted });
-                          if (config.role === "manager") setManagerWarnings(next.warnings ?? []);
+                          if (config.role === "manager" || config.role === "task_manager") setRoleWarnings({ role: config.role, warnings: next.warnings ?? [] });
                           return roleLayer(next, config.role)!.values;
                         }}
                         harnessHint={

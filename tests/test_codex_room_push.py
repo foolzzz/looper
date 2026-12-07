@@ -26,7 +26,7 @@ from tests.run_handle_support import ScriptedRun
 
 
 def _launch(steer: bool, runtime_type: str = "codex") -> Launch:
-    launch = Launch()
+    launch = Launch(use_id="task_manager")
     runtime = replace(launch.profile.runtime, type=runtime_type,
                       capabilities=(ADAPTERS[runtime_type].capabilities - {Capability.STEER})
                       | ({Capability.STEER} if steer else set()))

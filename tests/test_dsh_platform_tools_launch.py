@@ -17,13 +17,14 @@ from looper.agents.runtimes import RuntimeUnsupported, dsh
 from looper.agents.runtimes.dsh_runner import READ_ONLY_TOOLS, RUN_TOOLS
 from looper.agents.runtimes.runner.session import Descriptor
 from tests.test_dsh_runner_opt_in import launch, runtime  # noqa: F401  (the fixture)
+from tests.launch_test_support import launch_use_id
 
 PROJECT_MARKER = "PROJECT-INSTRUCTION-MARKER-7c1e"
 
 
 def _platform(role: AgentType = AgentType.MANAGER) -> Launch:
     base = launch(role)
-    return Launch(base.settings, EMPTY_LIBRARY, role=role, access=Access.PLATFORM_TOOLS)
+    return Launch(base.settings, EMPTY_LIBRARY, role=role, access=Access.PLATFORM_TOOLS, use_id=launch_use_id(role))
 
 
 def _cwd(tmp_path: Path) -> Path:

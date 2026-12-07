@@ -12,10 +12,10 @@ from typing import Any
 from uuid import uuid4
 
 from ..db import agent_setting_layers as db_layers, chat, profile_registry as db_registry, role_configs as db_role_configs, tasks
-from ..db.connection import get_pool
 from .agent_settings import AgentSettings, AgentType, Layer, index_layers, load_agent_settings, resolve
+from . import task_manager_runtime
 from .ops import ErrorCode, OpError
-from .profile_registry import AgentProfile, RegistryError, builtin_profile, check_selection
+from .profile_registry import AgentProfile, RegistryError, builtin_profile, check_selection, selection_lock
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +26,13 @@ class ModelSwitchRejection(str, Enum):
     BUSY = "busy"
     INVALID_PROFILE = "invalid_profile"
     RUNTIME_UNSUPPORTED = "runtime_unsupported"
+    SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = task_manager_runtime.SANDBOX_REQUIRED_REASON
 
 
-def _rejection_reason(code: ErrorCode) -> ModelSwitchRejection | None:
-    """The closed conversation reason for a profile refusal, or None when the refusal is not one of those three."""
+def _rejection_reason(code: ErrorCode, details: Mapping[str, Any] | None = None) -> ModelSwitchRejection | None:
+    """The closed conversation reason for a profile refusal, or None when the refusal is not one of those."""
+    if (details or {}).get("reason") == task_manager_runtime.SANDBOX_REQUIRED_REASON:
+        return ModelSwitchRejection.SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED
     return {
         ErrorCode.TASK_MANAGER_BUSY: ModelSwitchRejection.BUSY,
         ErrorCode.INVALID: ModelSwitchRejection.INVALID_PROFILE,
@@ -61,25 +64,41 @@ async def load_task_manager_settings(task: Mapping[str, Any]) -> AgentSettings:
 
 
 def _check_runtime(profile: Any) -> None:
-    if profile.runtime.type != "claude-code":
+    found = task_manager_runtime.problem(profile.runtime.type)
+    if found is task_manager_runtime.Problem.UNSUPPORTED:
         raise OpError(ErrorCode.TASK_MANAGER_RUNTIME_UNSUPPORTED,
-                      f"Profile {profile.name}: the task Manager runs only on Claude Code for now.",
+                      task_manager_runtime.unsupported_text(profile.name),
                       details={"requested_runtime": profile.runtime.type, "supported": "claude_code"})
+    if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
+        raise OpError(ErrorCode.TASK_MANAGER_RUNTIME_UNSUPPORTED,
+                      task_manager_runtime.sandbox_required_text(profile.name),
+                      details={"requested_runtime": profile.runtime.type,
+                               "reason": task_manager_runtime.SANDBOX_REQUIRED_REASON,
+                               "setting": task_manager_runtime.SETTING})
 
 
-async def validate_task_manager_profile(profile_id: str | None) -> None:
-    """Validate before creating or writing; clearing a choice must also yield a supported role profile."""
+async def role_default_profile_id() -> str:
+    """The profile clearing a task's choice would leave the task Manager on, refused when it cannot run it."""
+    chosen = await load_task_manager_settings({"id": None, "project_id": None})
+    if chosen.error:
+        raise OpError(ErrorCode.UNAVAILABLE, chosen.error)
+    _check_runtime(chosen.profile)
+    return chosen.profile.id
+
+
+async def validate_task_manager_profile(profile_id: str | None, *, pool: Any = None) -> None:
+    """Validate before creating or writing; clearing a choice must also yield a supported role profile.
+
+    ``pool`` is the connection to read the profile on; a caller holding ``selection_lock`` passes the lock's own
+    (the role default of a clearing is read before taking the lock, see ``role_default_profile_id``).
+    """
     if profile_id is None:
-        chosen = await load_task_manager_settings({"id": None, "project_id": None})
-        if chosen.error:
-            raise OpError(ErrorCode.UNAVAILABLE, chosen.error)
-        _check_runtime(chosen.profile)
-        profile_id = chosen.profile.id
+        profile_id = await role_default_profile_id()
     try:
-        profile = await check_selection(profile_id, ["task_manager"])
+        profile = await check_selection(profile_id, ["task_manager"], pool=pool)
     except RegistryError as exc:
         # Even a runtime lacking role capabilities has the same typed runtime refusal.
-        if row := await db_registry.get_profile(profile_id):
+        if row := await db_registry.get_profile(profile_id, pool=pool):
             _check_runtime(AgentProfile.from_row(row))
         raise OpError(ErrorCode.INVALID, str(exc)) from None
     _check_runtime(profile)
@@ -100,11 +119,15 @@ async def task_manager_profile_get(task: Mapping[str, Any]) -> dict[str, Any]:
         choices.append({"profile_id": profile.id, "label": profile.name,
                         "model": row["model"]["name"], "runtime": profile.runtime.type})
     profile = chosen.profile
-    return {"task_id": task["id"], "override_profile_id": overrides.get("task_manager", {}).get("id"),
+    view = {"task_id": task["id"], "override_profile_id": overrides.get("task_manager", {}).get("id"),
             "effective": {"profile_id": profile.id, "model": chosen.model, "runtime": profile.runtime.type,
                           "provider": profile.provider.id, "effort": chosen.effort or None},
             "source": "default" if chosen.profile_source is Layer.BUILTIN else chosen.profile_source.value,
             "choices": choices}
+    # The same typed notice every entry that selects a task Manager profile carries; absent when there is none.
+    if found := task_manager_runtime.notice(profile.runtime.type):
+        view["warnings"] = [found]
+    return view
 
 
 async def set_task_manager_profile(task_id: str, profile_id: str | None, *,
@@ -119,6 +142,11 @@ async def set_task_manager_profile(task_id: str, profile_id: str | None, *,
 
     pool = current_pool()
     async with AsyncExitStack() as stack:
+        # The registry lock a runtime move of the profile takes: the decision below and the write after it are made
+        # under it, on the connection that holds it (a second pool connection could never be had once enough
+        # requests waiting for the lock hold the pool), and it is released with the write's commit, before the idle
+        # resident is stopped. Lock order: admission gate, then registry lock.
+        decided = await stack.enter_async_context(AsyncExitStack())
         try:
             if pool is not None:
                 # Share the admission gate: validation and persistence may yield.
@@ -126,10 +154,16 @@ async def set_task_manager_profile(task_id: str, profile_id: str | None, *,
                 if pool.in_turn(task_id):
                     raise OpError(ErrorCode.TASK_MANAGER_BUSY,
                                   "the task Manager is working in this task: stop its turn first")
-            await validate_task_manager_profile(profile_id)
+            # Clearing reads the role default without the lock (it needs more than one connection); the profile it
+            # names is then decided on under the lock like a chosen one.
+            target = profile_id if profile_id is not None else await role_default_profile_id()
+            locked = await decided.enter_async_context(selection_lock())
+            await validate_task_manager_profile(target, pool=locked)
         except OpError as exc:
+            # The refusal's event needs no lock, and a connection of its own is only free once the lock is let go.
+            await decided.aclose()
             # unavailable is not a conversation reason. The typed refusal is still the answer.
-            if (reason := _rejection_reason(exc.code)) is not None:
+            if (reason := _rejection_reason(exc.code, exc.details)) is not None:
                 body = {"kind": TaskManagerEvent.MODEL_SWITCH_REJECTED.value,
                         "profile_id": profile_id, "reason": reason.value}
                 try:
@@ -145,17 +179,18 @@ async def set_task_manager_profile(task_id: str, profile_id: str | None, *,
                             logger.warning("task %s: could not publish the model switch refusal", task_id,
                                            exc_info=True)
             raise
-        async with get_pool().acquire() as conn, conn.transaction():
-            await conn.fetchval("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", task_id)
-            previous = await _effective_profile(task_id, connection=conn)
-            await db_layers.set_task_layer(task_id, profiles={"task_manager": profile_id}, pool=conn)
-            # Resolve through the same connection so clearing an override uses the effective role default.
-            selected = await _effective_profile(task_id, connection=conn)
-            changed = previous != selected
-            if changed:
-                body = {"kind": TaskManagerEvent.MODEL_SWITCHED.value,
-                        "from_profile_id": previous, "to_profile_id": selected}
-                await _save_event(task_id, body, connection=conn)
+        conn = locked
+        await conn.fetchval("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", task_id)
+        previous = await _effective_profile(task_id, connection=conn)
+        await db_layers.set_task_layer(task_id, profiles={"task_manager": profile_id}, pool=conn)
+        # Resolve through the same connection so clearing an override uses the effective role default.
+        selected = await _effective_profile(task_id, connection=conn)
+        changed = previous != selected
+        if changed:
+            body = {"kind": TaskManagerEvent.MODEL_SWITCHED.value,
+                    "from_profile_id": previous, "to_profile_id": selected}
+            await _save_event(task_id, body, connection=conn)
+        await decided.aclose()
         if changed and pool is not None and (agent := pool.agents.get(task_id)) is not None:
             # Idle only: no driver needs joining, and admission stays excluded until stop finishes.
             await agent.resident.stop(kill=True)

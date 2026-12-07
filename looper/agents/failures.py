@@ -61,6 +61,7 @@ class FailureCause(StrEnum):
     CONNECTION_FAILED = "connection_failed"  # DNS, a connection, a stream that broke off
     PROVIDER_OVERLOADED = "provider_overloaded"  # 5xx, 529, serverOverloaded, a model at capacity
     START_TIMEOUT = "start_timeout"  # Looper's own process host did not come up in time
+    HOST_OVERLOAD = "host_overload"  # host admission gave up waiting for an overloaded machine
     RUNTIME_MISSING = "runtime_missing"  # the executable or the working directory is not there
     LOGIN = "login"  # not logged in, HTTP 401/403
     TLS = "tls"  # a certificate the run cannot verify
@@ -78,6 +79,7 @@ CAUSE_CLASS: Mapping[FailureCause, FailureClass] = {
     FailureCause.CONNECTION_FAILED: FailureClass.TRANSIENT,
     FailureCause.PROVIDER_OVERLOADED: FailureClass.TRANSIENT,
     FailureCause.START_TIMEOUT: FailureClass.TRANSIENT,
+    FailureCause.HOST_OVERLOAD: FailureClass.TRANSIENT,
     FailureCause.RUNTIME_MISSING: FailureClass.ENVIRONMENT,
     FailureCause.LOGIN: FailureClass.ENVIRONMENT,
     FailureCause.TLS: FailureClass.ENVIRONMENT,

@@ -6,8 +6,9 @@ the roles its steps run as (Planner-defined roles RFC).
 when it starts (``issue``), good for its task only, and its MCP entry carries
 it as the Manager's does (``library_with_server``: ``looper mcp-server`` with
 ``LOOPER_AGENT_URL`` and ``LOOPER_AGENT_TOKEN``). The token stops working when
-that Planner stops (``revoke``: its task ended, or a new Planner replaced it)
-and once its task has ended. Tokens start with ``TOKEN_PREFIX``, so the
+that Planner stops (``revoke``: its task ended, or a new Planner replaced it),
+before its task shows as ended (``revoke_task``), and, whatever that order, at
+every request once its task has ended (``works``). Tokens start with ``TOKEN_PREFIX``, so the
 endpoint (``/api/agent/v1/``, ``http_server``) tells a Planner's from the
 Manager's before it checks one; they are kept in memory as hashes and never
 logged.
@@ -245,6 +246,24 @@ class PlannerOps:
         """Whether the header carries a Planner's token that works."""
         return self._grant(header) is not None
 
+    def revoke_task(self, task_id: str) -> None:
+        """Every token of ``task_id``'s Planner stops working: its task is about to end."""
+        self._drop(task_id)
+
+    async def _task_open(self, task_id: str) -> bool:
+        """Whether ``task_id`` has not ended, read now. An ended (or deleted) task's tokens stop working here,
+        whatever order its ending ran in."""
+        task = await db_tasks.get_task(task_id)
+        if task is not None and task["status"] in EDITABLE_STATUSES:
+            return True
+        self._drop(task_id)
+        return False
+
+    async def works(self, header: str | None) -> bool:
+        """Whether the header carries a Planner's token that works and whose task has not ended."""
+        grant = self._grant(header)
+        return grant is not None and await self._task_open(grant.task_id)
+
     # --- The Planner's turns ---
 
     def begin_turn(self, token: str, *, read_only: bool | None = None) -> None:
@@ -317,6 +336,8 @@ class PlannerOps:
             return _error(ErrorCode.FORBIDDEN, "this Planner's token no longer works: its task ended or a new "
                                                "Planner took over")
         task_id = grant.task_id
+        if not await self._task_open(task_id):  # every tool, the room's, the vault's and the explorers' included
+            return _error(ErrorCode.FORBIDDEN, f"task {task_id} has ended: its Planner's tools no longer work")
         if grant.read_only and (risk := self._risk(name)) is not None and risk is not Risk.READ:
             return _error(ErrorCode.FORBIDDEN, "this turn proposes memories for the operator to confirm; it does "
                                                "not write")
@@ -337,10 +358,6 @@ class PlannerOps:
             named = arguments.pop("task_id", None)
             if named is not None and named != task_id:
                 raise OpError(ErrorCode.FORBIDDEN, f"your tools act on your own task ({task_id}) only, not on {named}")
-            task = await db_tasks.get_task(task_id)
-            if task is None or task["status"] not in EDITABLE_STATUSES:
-                self._drop(task_id)
-                raise OpError(ErrorCode.FORBIDDEN, f"task {task_id} has ended: its Planner's tools no longer work")
             if tool.name in _ROLE_TOOL_NAMES and not await _roles_on(task_id):
                 raise OpError(ErrorCode.FORBIDDEN, "this task's project does not let its Planner define roles "
                                                    "(planner_roles is off): its steps run as the built-in Worker "
@@ -387,10 +404,6 @@ class PlannerOps:
         """A call of an explorer tool, as the Planner of its token's task: spawn and cancel change things, so they
         run only in a turn Looper sent; the rest is the Workers' code (``PlannerSubagents``)."""
         task_id = grant.task_id
-        task = await db_tasks.get_task(task_id)
-        if task is None or task["status"] not in EDITABLE_STATUSES:
-            self._drop(task_id)
-            return _error(ErrorCode.FORBIDDEN, f"task {task_id} has ended: its Planner's tools no longer work")
         if name != subagent_ops.WAIT and not grant.in_turn:
             await _activity(task_id, f"Planner's {name} refused ({ErrorCode.NEEDS_USER_TURN.value}): not in Looper's turn")
             return _error(ErrorCode.NEEDS_USER_TURN, "Looper changes things only in a turn it sent you, not in a "

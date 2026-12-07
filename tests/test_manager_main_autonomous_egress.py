@@ -55,7 +55,7 @@ def _check(monkeypatch, tmp_path, routing, audience, *, routed):
             session = replace(manager._session_now(), key=route.text, route=route)
             token = manager._current.set(session)
         try:
-            run = await manager._autonomous_turns([], SystemPrompt("Synthetic test prompt"), Launch())(last)
+            run = await manager._autonomous_turns([], SystemPrompt("Synthetic test prompt"), Launch(use_id="task_manager"))(last)
             result = {"type": "result", "subtype": "success", "is_error": False, "result": "Background complete"}
             await run.event(result)
             await run.end(ResidentTurn(result_event=result))
