@@ -78,9 +78,10 @@ so every release carries one, built from its tag. Users upgrade by running
 
    The command verifies the local and GitHub tags against that SHA, then
    takes over the run lookup, dispatch and follow-up lookup. It waits up to
-   90 seconds for a Release run on the tag. If none appears, it records the
-   attempt in the checkout's Git directory and dispatches once from `main`,
-   passing the tag and expected commit to the workflow. During the next
+   90 seconds for a Release run on the tag. If none appears, it dispatches
+   once from `main`, passing the tag and expected commit to the workflow.
+   When a dispatch fails, the command can be run again; the checkout receipt
+   survives only a dispatch that may have reached GitHub. During the next
    90 seconds it looks for that run and requests its cancellation if a
    viable push-triggered run appears. Record the URL and trigger printed by
    the command. Run this step from one release checkout so repeated calls

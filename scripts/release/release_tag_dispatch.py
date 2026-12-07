@@ -111,18 +111,24 @@ def report_run(run: dict) -> None:
     print(f"Release run {source}: {url}")
 
 
-def claim_dispatch(tag: str) -> None:
+def claim_dispatch(tag: str) -> Path:
     # Claim before the POST so an ambiguous response or interrupted poll
     # cannot result in a second dispatch from this repository's worktrees.
     git_dir = git_output("rev-parse", "--git-common-dir")
     if git_dir is None:
         raise ValueError("cannot locate the common Git directory for the dispatch receipt")
     receipt = Path(git_dir) / f"looper-release-dispatch-{tag}"
+    if not receipt.is_absolute():
+        receipt = Path.cwd() / receipt
     try:
         with receipt.open("x"):
             pass
     except FileExistsError as exc:
-        raise ValueError("dispatch was already attempted in this checkout. Inspect the Actions tab") from exc
+        raise ValueError(
+            f"dispatch was already attempted in this checkout ({receipt}). "
+            "Removing it allows another attempt. Inspect the Actions tab"
+        ) from exc
+    return receipt
 
 
 def ensure_run(
@@ -147,13 +153,18 @@ def ensure_run(
     body = json.dumps({
         "ref": DEFAULT_BRANCH, "inputs": {"tag": tag, "expected_commit": sha},
     }).encode()
-    claim_dispatch(tag)
+    receipt = claim_dispatch(tag)
+    # A request that raises may have reached GitHub, so the receipt stays.
     result = transport.send("POST", f"{WORKFLOW}/dispatches", headers, body)
-    if result.status != 200:
-        raise ValueError(f"dispatch failed (HTTP {result.status}). Check the Actions tab and token permissions")
-    dispatch_id = json.loads(result.body)["workflow_run_id"]
-    if type(dispatch_id) is not int or dispatch_id <= 0:
-        raise ValueError("dispatch returned no valid run ID. Inspect the Actions tab")
+    try:
+        if result.status != 200:
+            raise ValueError(f"dispatch failed (HTTP {result.status}). Check the Actions tab and token permissions")
+        dispatch_id = json.loads(result.body)["workflow_run_id"]
+        if type(dispatch_id) is not int or dispatch_id <= 0:
+            raise ValueError("dispatch returned no valid run ID. Inspect the Actions tab")
+    except (KeyError, TypeError, ValueError):
+        receipt.unlink(missing_ok=True)
+        raise
 
     # Prefer the native push run and cancel only the ID returned by our POST.
     # Keep watching after the dispatch becomes visible so a late push can win.

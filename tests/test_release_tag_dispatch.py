@@ -183,16 +183,19 @@ def test_dispatch_error_is_loud(invoke):
     assert transport.calls == [*POLL, *POLL, DISPATCH]
 
 
-def test_missing_dispatched_run_is_loud_and_receipt_blocks_retry(invoke):
+def test_missing_dispatched_run_is_loud_and_receipt_blocks_retry(invoke, tmp_path):
     entry, _, _ = invoke
+    receipt = tmp_path / f"looper-release-dispatch-{TAG}"
     transport = script(
         listed(), listed(), (200, {"workflow_run_id": 2}), listed(), listed(),
         listed(), listed(),
     )
     code, output = entry(transport)
     assert code != 0 and TAG in output and "Actions" in output
+    assert receipt.is_file()
     code, output = entry(transport)
     assert code != 0 and TAG in output and "already attempted" in output
+    assert str(receipt) in output and "allows another attempt" in output
     assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL, *POLL, *POLL]
 
 
@@ -231,6 +234,79 @@ def test_dispatch_id_is_required_to_track_or_cancel_the_run(invoke):
     code, output = entry(transport)
     assert code != 0 and TAG in output and "run ID" in output
     assert transport.calls == [*POLL, *POLL, DISPATCH]
+
+
+def test_non_200_dispatch_removes_receipt_and_retries(invoke, tmp_path):
+    entry, _, _ = invoke
+    receipt = tmp_path / f"looper-release-dispatch-{TAG}"
+    dispatched = run(2, event="workflow_dispatch")
+    transport = script(
+        listed(), listed(), (403, {}),
+        listed(), listed(), (200, {"workflow_run_id": 2}),
+        listed(dispatched), listed(dispatched),
+    )
+    code, output = entry(transport)
+    assert code != 0 and TAG in output and "HTTP 403" in output
+    assert "dispatch failed" in output and not receipt.exists()
+    code, output = entry(transport)
+    assert code == 0 and "/runs/2" in output and "dispatched" in output
+    assert receipt.is_file()
+    assert transport.calls == [
+        *POLL, *POLL, DISPATCH, *POLL, *POLL, DISPATCH, *POLL, *POLL,
+    ]
+
+
+def test_dispatch_without_run_id_removes_receipt_and_retries(invoke, tmp_path):
+    entry, _, _ = invoke
+    receipt = tmp_path / f"looper-release-dispatch-{TAG}"
+    dispatched = run(2, event="workflow_dispatch")
+    transport = script(
+        listed(), listed(), (200, {}),
+        listed(), listed(), (200, {"workflow_run_id": 2}),
+        listed(dispatched), listed(dispatched),
+    )
+    code, output = entry(transport)
+    assert code != 0 and TAG in output and "workflow_run_id" in output
+    assert not receipt.exists()
+    code, output = entry(transport)
+    assert code == 0 and "/runs/2" in output and "dispatched" in output
+    assert receipt.is_file()
+    assert transport.calls == [
+        *POLL, *POLL, DISPATCH, *POLL, *POLL, DISPATCH, *POLL, *POLL,
+    ]
+
+
+def test_request_error_keeps_receipt_and_names_it(invoke, tmp_path):
+    entry, _, _ = invoke
+    receipt = tmp_path / f"looper-release-dispatch-{TAG}"
+    transport = script(listed(), listed(), listed(), listed())
+    original = transport.send
+
+    def send(method, url, headers, body=None):
+        if method == "POST":
+            transport.calls.append((method, url, json.loads(body) if body else None))
+            raise OSError("connection reset")
+        return original(method, url, headers, body)
+
+    transport.send = send
+    code, output = entry(transport)
+    assert code != 0 and TAG in output and "connection reset" in output
+    assert receipt.is_file()
+    code, output = entry(transport)
+    assert code != 0 and str(receipt) in output and "already attempted" in output
+    assert "allows another attempt" in output
+    assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL]
+
+
+def test_release_title_without_commit_matches_this_release(invoke):
+    """A main-branch dispatch titled exactly 'Release <tag>' is this release."""
+    entry, _, _ = invoke
+    manual = run(4, event="workflow_dispatch")
+    manual["display_title"] = f"Release {TAG}"
+    transport = script(listed(manual))
+    code, output = entry(transport)
+    assert code == 0 and "/runs/4" in output and "dispatched" in output
+    assert transport.calls == POLL
 
 
 @pytest.mark.parametrize("job", ["release", "prepare"])
