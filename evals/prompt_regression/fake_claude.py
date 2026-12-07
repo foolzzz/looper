@@ -14,7 +14,10 @@ agent system started it in:
   review a completed step that needs one, else a scripted replan, else
   recheck while ``decision_rechecks`` still has a use and recheck is offered,
   else retry a failed one, else fail),
-  with a progress note, and an accept with the task's final summary;
+  with a progress note, and an accept with the task's final summary; a
+  checkpoint turn (only advise is allowed, or the decision after that
+  checkpoint's answer) is the JSON fence alone, because that reply is kept
+  only when nothing else is in it;
   [CHAT] (a change to the task) with the script's ``change_replan`` steps
   when it gives them, else by forwarding the new supplements to the running
   step, if any; [GATE] by closing the gate, every item resolved with the
@@ -188,6 +191,24 @@ PROGRESS = {"done": "the steps accepted so far", "now": "the next step", "next":
 # Kept only on the accept that completes the task.
 FINAL = {"delivered": "the task's files", "how_to_use": "read them", "verification": "each step was checked",
          "open_issues": "none"}
+
+
+# The sentence a checkpoint's follow-up decision carries (planner_advice.answered_message). That turn, and the
+# opening checkpoint where advise is the only allowed decision, are parsed only as the JSON fence.
+_CHECKPOINT_ANSWERED = "proceed starts the step's Worker as planned; replan changes the plan first."
+
+
+def _checkpoint_decision(message: str) -> bool:
+    """True when ``parse_checkpoint`` reads this turn, so the reply cannot carry a lead-in."""
+    if not message.startswith("[DECISION]"):
+        return False
+    if _CHECKPOINT_ANSWERED in message:
+        return True
+    allowed_line = re.search(r"^Allowed decisions now: (.*)\.$", message, re.MULTILINE)
+    if allowed_line is None:
+        return False
+    allowed = {item.split(" ")[0] for item in allowed_line.group(1).split(", ")}
+    return allowed == {"advise"}
 
 
 def _decide(script: dict[str, Any], message: str, retried: dict[str, int],
@@ -457,7 +478,10 @@ def _planner(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
         else:
             reply = {"reviews": [], "progress": PROGRESS}
         cost += PLANNER_TURN_COST
-        _answer("fake-planner", "Done.\n\n" + _fenced(reply), cost, writes=writes)
+        # A lead-in is not a checkpoint reply: the step would start with no advisor. Other turns still use one;
+        # their parser takes the fence that ends the reply.
+        text = _fenced(reply) if _checkpoint_decision(message) else "Done.\n\n" + _fenced(reply)
+        _answer("fake-planner", text, cost, writes=writes)
 
 
 def _write(work_dir: str, files: dict[str, str]) -> None:

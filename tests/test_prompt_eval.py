@@ -35,8 +35,17 @@ from evals.prompt_regression.tasks import TASKS, EvalTask
 from looper.agents import agent_settings, profile_registry
 from looper.agents.runtimes import ApiProtocol, AuthKind
 from looper.agents.runtimes.pi import PiRuntime, PiStream
-from looper.agents.tiers.planner import PlannerAgent, PlannerTurnError
-from looper.agents.tiers.planner_protocol import TurnKind, WaitPolicy, parse_plan, parse_vault
+from looper.agents.tiers.planner import PlannerAgent, PlannerTurnError, parse_checkpoint
+from looper.agents.tiers.planner_protocol import (
+    Decision,
+    DecisionContext,
+    PlanView,
+    ResultKind,
+    TurnKind,
+    WaitPolicy,
+    parse_plan,
+    parse_vault,
+)
 from looper.agents.tiers.worker import WorkerConfig, WorkerPool, judge_result
 from looper.agents.waits import WaitLimits
 from tests.db_support import DSN
@@ -893,6 +902,37 @@ def test_fake_planner_memory_reply_binds_the_journal_label(monkeypatch: pytest.M
     messages = iter([json.dumps({"message": {"content": message}}), None])
     fake_claude._planner(script, [], SimpleNamespace(readline=lambda: next(messages)))
     assert '"evidence": ["J2", "J2"]' in replies[0]
+
+
+def test_fake_planner_checkpoint_turns_are_only_the_json_fence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A checkpoint reply is the fence alone. An ordinary decision still starts with the lead-in."""
+    replies: list[str] = []
+    monkeypatch.setattr(fake_claude, "_answer", lambda _session, text, _cost, **_: replies.append(text))
+    script = {"advice_request": {"kind": "plan_review"}}
+    turns = [
+        "[DECISION] Step s1 is critical.\nAllowed decisions now: advise.",
+        "\n".join([
+            "[DECISION] Step s1: the advisor answered your request.",
+            "proceed starts the step's Worker as planned; replan changes the plan first.",
+            "Allowed decisions now: proceed, replan, fail.",
+        ]),
+        "[DECISION] Step s1\nAllowed decisions now: retry (2 left), advise, replan, fail.",
+        "[DECISION] Step s1\nAllowed decisions now: accept.",
+    ]
+    messages = iter([json.dumps({"message": {"content": text}}) for text in turns] + [None])
+    fake_claude._planner(script, [], SimpleNamespace(readline=lambda: next(messages)))
+    view = PlanView(started={}, pending={"s1": ()}, advisor=True)
+    opening = DecisionContext(
+        step="s1", result=ResultKind.WORK, succeeded=False, review_required=False, retries=0, checkpoint=True,
+    )
+    parsed = parse_checkpoint(replies[0], opening, view)
+    assert parsed.decision is Decision.ADVISE and parsed.advice_request == {"kind": "plan_review"}
+    assert not replies[0].startswith("Done.")
+    followed = parse_checkpoint(replies[1], dataclasses.replace(opening, answered=True), view)
+    assert followed.decision is Decision.PROCEED
+    assert not replies[1].startswith("Done.")
+    assert replies[2].startswith("Done.\n\n```json\n") and '"decision": "retry"' in replies[2]
+    assert replies[3].startswith("Done.\n\n```json\n") and '"decision": "accept"' in replies[3]
 
 
 def test_fake_worker_carries_the_test_quirk_in_its_learnings(
