@@ -30,11 +30,14 @@ row of ``morning_briefs`` per local date and direct chat makes a restart and a s
 once; a send that stopped in the middle is ``uncertain`` and is not sent again.
 
 With ``morning_brief.task_sections`` on (separate switch, off by default) a bot DM brief gains two code-written
-sections after the existing ones: "异常" (tasks that failed in the previous local day, unhealthy message
+sections after the existing ones: "异常" (tasks that failed in the task window, unhealthy message
 sources, completion-turn fallbacks; a sub-read that fails is one anomaly line, never an empty section) and
 "昨天结束的任务" (completed tasks not created by a schedule, each with the first sentence of its summary).
-The two sections share a cap of 15 lines; Monday's brief covers Saturday and Sunday. While the switch is off
-those rows are neither read nor rendered, so the brief stays byte-identical.
+The two sections share a cap of 15 lines. The window is the previous local day; Monday starts at Friday 00:00
+local and runs through Sunday, because Friday's brief ends at Friday 00:00 and the weekend sends nothing.
+A weekday holiday still sends and does not widen the window. There is no holiday calendar and no extra setting.
+A brief skipped for any other reason does not widen the next day. While the switch is off those rows are neither
+read nor rendered, so the brief stays byte-identical.
 """
 
 from __future__ import annotations
@@ -84,9 +87,19 @@ _HEALTH_LABELS = {"stale": "停滞", "degraded": "降级"}
 
 
 def task_window_dates(day: date) -> tuple[date, ...]:
-    """The local days the task sections cover: yesterday; Monday's brief also takes Saturday and Sunday."""
+    """Local days whose task events belong in this brief.
+
+    A non-Monday brief covers the previous local day, ``[yesterday 00:00, day 00:00)``. Monday covers Friday,
+    Saturday and Sunday, ``[Friday 00:00, Monday 00:00)``. Friday's own brief ends at Friday 00:00, and Saturday
+    and Sunday never send, so a Friday event would otherwise never appear. ``read_task_sections`` takes those
+    edges as the zone's local midnights, not a fixed multiple of 24 hours, so a DST change does not slide them.
+
+    There is no holiday calendar and no extra setting. A weekday holiday still sends (``is_due``) and still
+    covers only the previous local day. A brief that does not send for any other reason (the switch is off,
+    quiet hours, the cutoff, or a refusal) does not widen the next day's window.
+    """
     if day.weekday() == 0:
-        return (day - timedelta(days=2), day - timedelta(days=1))
+        return (day - timedelta(days=3), day - timedelta(days=2), day - timedelta(days=1))
     return (day - timedelta(days=1),)
 
 
@@ -340,6 +353,7 @@ async def read_task_sections(*, conn: Any, day: date, tz: ZoneInfo, now: datetim
     from . import source_service
 
     window = task_window_dates(day)
+    # Local midnights, not ``end - timedelta(days=N)``: a DST change keeps each edge at 00:00.
     start = datetime.combine(min(window), time.min, tzinfo=tz)
     end = datetime.combine(day, time.min, tzinfo=tz)
     anomalies: list[str] = []
@@ -365,6 +379,9 @@ async def read_task_sections(*, conn: Any, day: date, tz: ZoneInfo, now: datetim
         for source in await message_stream.list_sources(db=conn):
             if source["ingest_mode"] == "collect":
                 source = await message_collection.collector_source(source["id"], db=conn)
+                # Deleted between the list and this read. Skip it; do not fail the whole section.
+                if source is None:
+                    continue
             runs = await message_stream.list_runs(source["id"], limit=1, db=conn)
             state = source_service.health(source, runs[0]["status"] if runs else None, now)
             if state in ("stale", "degraded"):

@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import replace
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -228,6 +228,47 @@ def test_the_conclusion_is_the_first_sentence_and_at_most_120_characters() -> No
     assert morning_brief._first_sentence(multiline) == "结论在首行"
 
 
-def test_monday_task_window_covers_the_weekend_other_days_only_yesterday() -> None:
-    assert morning_brief.task_window_dates(MONDAY) == (date(2026, 11, 21), date(2026, 11, 22))
+def _task_bounds(day: date) -> tuple[datetime, datetime]:
+    """The same local-midnight edges ``read_task_sections`` applies to ``task_window_dates``."""
+    window = morning_brief.task_window_dates(day)
+    return (datetime.combine(min(window), time.min, tzinfo=ZONE),
+            datetime.combine(day, time.min, tzinfo=ZONE))
+
+
+def test_monday_task_window_starts_at_friday_midnight_other_days_only_yesterday() -> None:
+    """Monday covers Friday 00:00 through Monday 00:00. Friday's brief already ended at Friday 00:00, and
+    Saturday and Sunday never send, so Friday's events would otherwise be dropped.
+
+    There is no holiday calendar and no extra setting. A weekday holiday still sends (``is_due``) and still
+    covers only the previous local day. A brief that does not send because the switch is off, quiet hours,
+    the cutoff, or a refusal does not widen the next day's window.
+    """
+    assert morning_brief.task_window_dates(MONDAY) == (
+        date(2026, 11, 20), date(2026, 11, 21), date(2026, 11, 22))
     assert morning_brief.task_window_dates(FRIDAY) == (date(2026, 11, 19),)
+    tuesday = date(2026, 11, 24)
+    assert morning_brief.task_window_dates(tuesday) == (MONDAY,)
+    assert not is_due(datetime(2026, 11, 21, 9, 15, tzinfo=ZONE), time(9, 15))  # Saturday sends nothing
+
+    # Spring-forward Sunday 2026-03-08: Friday 00:00 local is not Monday 00:00 minus 72 hours.
+    spring = date(2026, 3, 9)
+    start, end = _task_bounds(spring)
+    assert (start, end) == (
+        datetime.combine(date(2026, 3, 6), time.min, tzinfo=ZONE),
+        datetime.combine(spring, time.min, tzinfo=ZONE))
+    assert start.utcoffset() != end.utcoffset()
+    # Same tzinfo ignores the offset on subtraction; compare the UTC instants.
+    assert (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)) != timedelta(days=3)
+    assert not (start <= datetime(2026, 3, 5, 23, 30, tzinfo=ZONE) < end)
+    assert start <= datetime(2026, 3, 6, 0, 30, tzinfo=ZONE) < end
+
+    # Fall-back Sunday 2026-11-01: Friday 00:30 local stays inside, Thursday 23:30 stays out.
+    fall = date(2026, 11, 2)
+    start, end = _task_bounds(fall)
+    assert (start, end) == (
+        datetime.combine(date(2026, 10, 30), time.min, tzinfo=ZONE),
+        datetime.combine(fall, time.min, tzinfo=ZONE))
+    assert start.utcoffset() != end.utcoffset()
+    assert (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)) != timedelta(days=3)
+    assert not (start <= datetime(2026, 10, 29, 23, 30, tzinfo=ZONE) < end)
+    assert start <= datetime(2026, 10, 30, 0, 30, tzinfo=ZONE) < end
