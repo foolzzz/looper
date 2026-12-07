@@ -2696,7 +2696,8 @@ class ClaudeRunRecorder:
             if self._model_reported:
                 metadata = {"model_reported": self._model_reported, **(metadata or {})}
             if self._models_reported:
-                metadata = {**(metadata or {}), "models_reported": self._models_reported}
+                # Copy so a later reader cannot append to the recorder's own list.
+                metadata = {**(metadata or {}), "models_reported": list(self._models_reported)}
             if self._model_display:
                 metadata = {"model_display": self._model_display, **(metadata or {})}
             launch_model = self._launch.model if self._launch is not None else None
