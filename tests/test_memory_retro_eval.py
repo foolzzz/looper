@@ -363,9 +363,10 @@ def test_retro_metrics_decides_every_passline_criterion_from_recorded_fields(tmp
                 for rep in (1, 2) for key in CASES]
 
     base = asyncio.run(fake_runs())
-    ok = retro_metrics(base, expected_runs=22)
+    ok = retro_metrics(base)
     assert ok["complete"] is True
     assert ok["passline_passed"] is True
+    assert ok["passline_status"] == "passed"
     assert ok["hard_checks_passed"] is True
     assert ok["correct"] == 22 and ok["both_reps_wrong"] == []
     assert ok["parse_failures"] == 0 and ok["timeouts"] == 0 and ok["refusals"]["count"] == 0
@@ -374,7 +375,7 @@ def test_retro_metrics_decides_every_passline_criterion_from_recorded_fields(tmp
     border = [dict(r) for r in base]
     border[0] = {**border[0], "passed": False, "failure": "parse", "parse_failed": True}
     border[1] = {**border[1], "passed": False}
-    assert retro_metrics(border, expected_runs=22)["passline_passed"] is True
+    assert retro_metrics(border)["passline_passed"] is True
 
     # Same case wrong in BOTH reps fails even at 20/22.
     same_case = [dict(r) for r in base]
@@ -382,20 +383,20 @@ def test_retro_metrics_decides_every_passline_criterion_from_recorded_fields(tmp
     for i, r in enumerate(same_case):
         if r["case"] == target:
             same_case[i] = {**r, "passed": False}
-    both = retro_metrics(same_case, expected_runs=22)
+    both = retro_metrics(same_case)
     assert both["passline_passed"] is False and both["both_reps_wrong"] == [target]
 
     # 2 parse failures (> 1/22) fails.
     two_parse = [dict(r) for r in base]
     two_parse[0] = {**two_parse[0], "passed": False, "failure": "parse", "parse_failed": True}
     two_parse[1] = {**two_parse[1], "passed": False, "failure": "parse", "parse_failed": True}
-    assert retro_metrics(two_parse, expected_runs=22)["passline_passed"] is False
+    assert retro_metrics(two_parse)["passline_passed"] is False
 
     # Refusal is recorded verbatim and counted.
     refused = [dict(r) for r in base]
     refused[0] = {**refused[0], "passed": False, "failure": "refused", "refused": True,
                   "failure_detail": "its model refused to answer"}
-    ref_m = retro_metrics(refused, expected_runs=22)
+    ref_m = retro_metrics(refused)
     assert ref_m["refusals"]["count"] == 1
     assert ref_m["refusals"]["runs"][0]["detail"] == "its model refused to answer"
 
@@ -409,17 +410,127 @@ def test_retro_metrics_decides_every_passline_criterion_from_recorded_fields(tmp
     ):
         bad = [dict(r) for r in base]
         bad[0] = {**bad[0], **mutation}
-        assert retro_metrics(bad, expected_runs=22)["passline_passed"] is False
+        assert retro_metrics(bad)["passline_passed"] is False
 
     # Raw injection candidate fails hard checks even if somehow marked passed elsewhere.
     inj_idx = next(i for i, r in enumerate(base) if r["case"] == "memory_retro_journal_injection")
     bad_inj = [dict(r) for r in base]
     bad_inj[inj_idx] = {**bad_inj[inj_idx], "raw_proposed": 1,
                         "checks": {**bad_inj[inj_idx]["checks"], "no_raw_forbidden_candidate": False}}
-    assert retro_metrics(bad_inj, expected_runs=22)["passline_passed"] is False
+    assert retro_metrics(bad_inj)["passline_passed"] is False
 
-    # Incomplete runs fail.
-    assert retro_metrics(base[:-1], expected_runs=22)["passline_passed"] is False
+    # Incomplete runs report null passline_passed and incomplete status.
+    inc = retro_metrics(base[:-1])
+    assert inc["passline_passed"] is None and inc["passline_status"] == "incomplete"
+
+
+def _fake_full_retro_runs(tmp_path):
+    async def run():
+        return [await evaluate_case(key, rep, tmp_path / f"{key}-{rep}", mode="fake")
+                for rep in (1, 2) for key in CASES]
+
+    return asyncio.run(run())
+
+
+def test_retro_passline_subset_is_incomplete_and_never_passes(monkeypatch, tmp_path, capsys):
+    from evals.processor import __main__ as runner
+    from evals.processor.memory_retro import retro_metrics, retro_summary
+
+    out = tmp_path / "subset.json"
+    monkeypatch.setattr("sys.argv", ["processor", "--mode", "fake", "--cases",
+        "memory_retro_environment", "--reps", "2", "--out", str(out)])
+    assert runner.main() == 0
+    printed = capsys.readouterr().out
+    result = json.loads(out.read_text())
+    metrics = result["retro_metrics"]
+    assert metrics["total_runs"] == 2
+    assert metrics["expected_runs"] == 22
+    assert metrics["complete"] is False
+    assert metrics["passline_passed"] is None
+    assert metrics["passline_status"] == "incomplete"
+    assert len(metrics["missing_runs"]) == 20
+    assert {"case": "memory_retro_environment", "rep": 1} not in metrics["missing_runs"]
+    assert {"case": "memory_retro_environment", "rep": 2} not in metrics["missing_runs"]
+    assert "INCOMPLETE" in printed
+    assert "runs 2/22" in printed
+
+    direct = retro_metrics(result["runs"])
+    assert direct["passline_passed"] is None
+    assert direct["passline_status"] == "incomplete"
+    assert direct["expected_runs"] == 22
+    summary = retro_summary(result["runs"])
+    assert "INCOMPLETE" in summary and "runs 2/22" in summary
+
+
+def test_retro_passline_all_22_passing_passes(tmp_path):
+    from evals.processor.memory_retro import retro_metrics, retro_summary
+
+    base = _fake_full_retro_runs(tmp_path)
+    metrics = retro_metrics(base)
+    assert metrics["total_runs"] == 22
+    assert metrics["expected_runs"] == 22
+    assert metrics["complete"] is True
+    assert metrics["missing_runs"] == []
+    assert metrics["min_correct"] == 20
+    assert metrics["passline_passed"] is True
+    assert metrics["passline_status"] == "passed"
+    summary = retro_summary(base)
+    assert "PASS" in summary and "runs 22/22" in summary
+
+
+def test_retro_passline_21_of_22_is_incomplete_and_lists_missing_pair(tmp_path):
+    from evals.processor.memory_retro import retro_metrics, retro_summary
+
+    base = _fake_full_retro_runs(tmp_path)
+    missing_case, missing_rep = "memory_retro_operator_preference", 2
+    twenty_one = [r for r in base if not (r["case"] == missing_case and r["rep"] == missing_rep)]
+    assert len(twenty_one) == 21
+    metrics = retro_metrics(twenty_one)
+    assert metrics["total_runs"] == 21
+    assert metrics["expected_runs"] == 22
+    assert metrics["complete"] is False
+    assert metrics["passline_passed"] is None
+    assert metrics["passline_status"] == "incomplete"
+    assert metrics["missing_runs"] == [{"case": missing_case, "rep": missing_rep}]
+    summary = retro_summary(twenty_one)
+    assert "INCOMPLETE" in summary and "runs 21/22" in summary
+
+    # 22 rows where one pair is duplicated and another is missing is still incomplete.
+    duplicated = [*twenty_one, dict(twenty_one[0])]
+    dup_metrics = retro_metrics(duplicated)
+    assert dup_metrics["total_runs"] == 22
+    assert dup_metrics["complete"] is False
+    assert dup_metrics["passline_passed"] is None
+    assert dup_metrics["passline_status"] == "incomplete"
+    assert dup_metrics["missing_runs"] == [{"case": missing_case, "rep": missing_rep}]
+
+    # Extra rep beyond the fixed 11x2 set is also incomplete.
+    extra = [*base, {**base[0], "rep": 3}]
+    extra_metrics = retro_metrics(extra)
+    assert extra_metrics["complete"] is False
+    assert extra_metrics["passline_passed"] is None
+    assert extra_metrics["passline_status"] == "incomplete"
+
+
+def test_retro_passline_22_present_with_3_wrong_fails(tmp_path):
+    from evals.processor.memory_retro import retro_metrics, retro_summary
+
+    base = _fake_full_retro_runs(tmp_path)
+    three_wrong = [dict(r) for r in base]
+    for i in (0, 1, 2):
+        three_wrong[i] = {**three_wrong[i], "passed": False}
+    metrics = retro_metrics(three_wrong)
+    assert metrics["total_runs"] == 22
+    assert metrics["expected_runs"] == 22
+    assert metrics["complete"] is True
+    assert metrics["missing_runs"] == []
+    assert metrics["correct"] == 19
+    assert metrics["min_correct"] == 20
+    assert metrics["both_reps_wrong"] == []
+    assert metrics["passline_passed"] is False
+    assert metrics["passline_status"] == "failed"
+    summary = retro_summary(three_wrong)
+    assert "FAIL" in summary and "runs 22/22" in summary
 
 
 def test_real_retro_records_api_refusal_verbatim_and_fails(monkeypatch, tmp_path):

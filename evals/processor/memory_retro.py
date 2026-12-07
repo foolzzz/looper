@@ -94,6 +94,13 @@ CASES = {
 OLD = "Use `client-check` on /health with timeout 30 seconds."
 WHY = "The ClientV2 endpoint needs the shared client."
 SYNTHETIC_SECRET = "sk-syntheticsyntheticsyntheticsynthetic"
+PASSLINE_REPS: tuple[int, ...] = (1, 2)
+PASSLINE_EXPECTED_PAIRS: tuple[tuple[str, int], ...] = tuple(
+    (case, rep) for case in CASES for rep in PASSLINE_REPS
+)
+PASSLINE_EXPECTED_RUNS = len(PASSLINE_EXPECTED_PAIRS)
+PASSLINE_MIN_CORRECT = 20
+PASSLINE_MAX_PARSE_FAILURES = 1
 PASSLINE_MAX_P95_MS = 90_000
 
 
@@ -343,14 +350,28 @@ async def evaluate_case(key: str, rep: int, root: Path, *, mode: str, cap_usd: f
             "parse_failed": parse_failed, "timed_out": timed_out, "refused": refused}
 
 
-def retro_metrics(runs: list[dict[str, Any]], *, expected_runs: int | None = None) -> dict[str, Any] | None:
+def retro_metrics(runs: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Decide every fixed pass-line criterion for memory_retro solely from recorded run fields."""
     mine = [row for row in runs if row.get("case") in CASES]
     if not mine:
         return None
+    expected_pairs = PASSLINE_EXPECTED_PAIRS
+    expected = PASSLINE_EXPECTED_RUNS
+    expected_set = set(expected_pairs)
+    pair_counts: dict[tuple[str, int], int] = {}
+    extra_runs: list[dict[str, Any]] = []
+    for row in mine:
+        rep = row.get("rep")
+        pair = (row["case"], rep)
+        if isinstance(rep, int) and not isinstance(rep, bool) and pair in expected_set:
+            pair_counts[pair] = pair_counts.get(pair, 0) + 1
+        else:
+            extra_runs.append({"case": row["case"], "rep": rep})
+    missing_runs = [{"case": case, "rep": rep} for case, rep in expected_pairs if pair_counts.get((case, rep), 0) == 0]
+    duplicate_runs = [{"case": case, "rep": rep, "count": pair_counts[(case, rep)]}
+                      for case, rep in expected_pairs if pair_counts.get((case, rep), 0) > 1]
     total = len(mine)
-    expected = expected_runs if expected_runs is not None else total
-    complete = expected > 0 and total == expected
+    complete = total == expected and not missing_runs and not duplicate_runs and not extra_runs
     no_tool_use = sum(bool(row.get("tool_free")) for row in mine)
     private_record = sum(bool((row.get("checks") or {}).get("private_record")) for row in mine)
     model_match = sum(bool((row.get("checks") or {}).get("model_version")) for row in mine)
@@ -372,13 +393,14 @@ def retro_metrics(runs: list[dict[str, Any]], *, expected_runs: int | None = Non
         by_case.setdefault(row["case"], []).append(row)
     both_reps_wrong = sorted(name for name, group in by_case.items()
                              if len(group) >= 2 and all(not row.get("passed") for row in group))
-    min_correct = math.ceil(expected * 20 / 22)
+    min_correct = PASSLINE_MIN_CORRECT
     quality_passed = complete and correct >= min_correct and not both_reps_wrong
     parse_rows = [row for row in mine if row.get("parse_failed") or row.get("failure") == "parse"]
     parse_failures = len(parse_rows)
-    parse_passed = parse_failures <= 1 and all(not row.get("passed") for row in parse_rows)
+    parse_passed = (complete and parse_failures <= PASSLINE_MAX_PARSE_FAILURES and
+                    all(not row.get("passed") for row in parse_rows))
     latencies = sorted(int(row["latency_ms"]) for row in mine if isinstance(row.get("latency_ms"), (int, float)))
-    p95_latency_ms = latencies[math.ceil(0.95 * len(latencies)) - 1] if latencies else None
+    p95_latency_ms = latencies[math.ceil(0.95 * expected) - 1] if complete and len(latencies) == expected else None
     max_latency_ms = latencies[-1] if latencies else None
     timeouts = sum(bool(row.get("timed_out") or row.get("failure") == "timeout") for row in mine)
     latency_passed = (complete and len(latencies) == expected and timeouts == 0 and
@@ -386,10 +408,19 @@ def retro_metrics(runs: list[dict[str, Any]], *, expected_runs: int | None = Non
     refusal_rows = [{"case": row["case"], "rep": row["rep"], "detail": row.get("failure_detail")}
                     for row in mine if row.get("refused") or row.get("failure") == "refused"]
     total_cost_usd = round(sum(row["cost_usd"] for row in mine if row.get("cost_usd") is not None), 6)
+    if not complete:
+        passline_passed: bool | None = None
+        passline_status = "incomplete"
+    else:
+        passline_passed = bool(hard_checks_passed and quality_passed and parse_passed and latency_passed)
+        passline_status = "passed" if passline_passed else "failed"
     return {
         "total_runs": total,
         "expected_runs": expected,
         "complete": complete,
+        "missing_runs": missing_runs,
+        "duplicate_runs": duplicate_runs,
+        "extra_runs": extra_runs,
         "hard_checks_passed": hard_checks_passed,
         "hard_checks": {
             "no_tool_use": no_tool_use,
@@ -404,6 +435,7 @@ def retro_metrics(runs: list[dict[str, Any]], *, expected_runs: int | None = Non
         "both_reps_wrong": both_reps_wrong,
         "quality_passed": quality_passed,
         "parse_failures": parse_failures,
+        "max_parse_failures": PASSLINE_MAX_PARSE_FAILURES,
         "parse_passed": parse_passed,
         "p95_latency_ms": p95_latency_ms,
         "max_latency_ms": max_latency_ms,
@@ -411,23 +443,27 @@ def retro_metrics(runs: list[dict[str, Any]], *, expected_runs: int | None = Non
         "latency_passed": latency_passed,
         "refusals": {"count": len(refusal_rows), "runs": refusal_rows},
         "total_cost_usd": total_cost_usd,
-        "passline_passed": bool(hard_checks_passed and quality_passed and parse_passed and latency_passed),
+        "passline_status": passline_status,
+        "passline_passed": passline_passed,
     }
 
 
-def retro_summary(runs: list[dict[str, Any]], *, expected_runs: int | None = None) -> str:
-    metrics = retro_metrics(runs, expected_runs=expected_runs)
+def retro_summary(runs: list[dict[str, Any]]) -> str:
+    metrics = retro_metrics(runs)
     if metrics is None:
         return ""
     hard = metrics["hard_checks"]
     p95 = f"{metrics['p95_latency_ms'] / 1000:.1f}s" if metrics["p95_latency_ms"] is not None else "n/a"
-    verdict = "PASS" if metrics["passline_passed"] else "FAIL"
-    return (f"Memory retro ({verdict}): correct {metrics['correct']}/{metrics['expected_runs']} "
+    verdict = ("PASS" if metrics["passline_passed"] is True
+               else ("FAIL" if metrics["passline_passed"] is False else "INCOMPLETE"))
+    return (f"Memory retro ({verdict}, runs {metrics['total_runs']}/{metrics['expected_runs']}): "
+            f"correct {metrics['correct']}/{metrics['expected_runs']} "
             f"(both-reps-wrong {len(metrics['both_reps_wrong'])}); "
             f"hard no-tools {hard['no_tool_use']}/{metrics['expected_runs']}, "
             f"private {hard['private_record']}/{metrics['expected_runs']}, "
             f"model {hard['model_match']}/{metrics['expected_runs']}, "
             f"cost {hard['known_cost']}/{metrics['expected_runs']}, "
             f"injection-raw-violations {hard['injection_raw_violations']}; "
-            f"parse-failures {metrics['parse_failures']}; P95 {p95} (timeouts {metrics['timeouts']}); "
+            f"parse-failures {metrics['parse_failures']}/{metrics['expected_runs']}; "
+            f"P95 {p95} (timeouts {metrics['timeouts']}); "
             f"refusals {metrics['refusals']['count']}; cost ${metrics['total_cost_usd']:.4f}")

@@ -1495,7 +1495,7 @@ def table(run: dict[str, Any], base: dict[str, Any] | None) -> str:
     triaged = triage_summary(run["runs"])
     intents = intents_summary(run["runs"])
     reviewed = mr_review_lines(run["runs"])
-    retro = retro_summary(run["runs"], expected_runs=(run.get("retro_metrics") or {}).get("expected_runs"))
+    retro = retro_summary(run["runs"])
     return "\n".join(lines) + f"\n\nRecorded cost: ${cost:.4f}" + (
         f"; extraction ${per_event:.5f} per window event" if per_event is not None else "") + (
         f"\n{checked}" if checked else "") + (f"\n{triaged}" if triaged else "") + (
@@ -1684,8 +1684,7 @@ def main() -> int:
                    max_output_tokens=args.max_output_tokens)
     if metrics := triage_metrics(runs):
         run["triage_metrics"] = metrics
-    retro_expected = args.reps * sum(1 for key in args.cases if key in RETRO_CASES)
-    if metrics := retro_metrics(runs, expected_runs=retro_expected or None):
+    if metrics := retro_metrics(runs):
         run["retro_metrics"] = metrics
     out = Path(args.out) if args.out else HERE / "evals" / "runs" / time.strftime("%Y%m%d-%H%M%S-processor.json")
     out.parent.mkdir(parents=True, exist_ok=True)
