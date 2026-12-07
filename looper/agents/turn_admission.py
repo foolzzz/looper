@@ -12,6 +12,7 @@ from functools import wraps
 from types import TracebackType
 from typing import Any
 
+from ..db import activity as db_activity
 from . import admission, lanes, turn_context
 from .agent_settings import AgentType
 from .failures import FailureClass
@@ -215,10 +216,15 @@ def admitted_planner_exchange(method):
             return await method(agent, text, process, limit, maintenance=maintenance, **kwargs)
         from . import failure_handling, failures
 
+        async def on_wait(message):
+            # A usage hold's typed fields go next to the text (``admission.wait_metadata``).
+            await agent._activity("phase", message, category=db_activity.ActivityCategory.PROGRESS,
+                                  metadata=admission.wait_metadata(agent.agent_id))
+
         service = failure_handling.get_service()
         if service is None or service.known_mode() is not failures.FailureTyping.ACT:
             async with admission.slot(process.launch.profile.provider.id, lane, owner=agent.agent_id,
-                                      on_wait=lambda message: agent._activity("phase", message)):
+                                      on_wait=on_wait, task_id=agent._task_id):
                 agent._admission_recovered = False
                 return await method(agent, text, process, limit, maintenance=maintenance, **kwargs)
         frozen = asyncio.Event()
@@ -240,7 +246,7 @@ def admitted_planner_exchange(method):
         async with AsyncExitStack() as stack:
             acquire = asyncio.create_task(stack.enter_async_context(admission.slot(
                 process.launch.profile.provider.id, lane, owner=agent.agent_id,
-                on_wait=lambda message: agent._activity("phase", message), on_frozen=on_frozen)))
+                on_wait=on_wait, on_frozen=on_frozen, task_id=agent._task_id)))
             wake = asyncio.create_task(waiting())
             try:
                 done, _ = await asyncio.wait((acquire, wake), return_when=asyncio.FIRST_COMPLETED)

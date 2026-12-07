@@ -1001,21 +1001,42 @@ async def first_run_at(conn: Db, schedule_id: str) -> datetime | None:
     return await conn.fetchval("SELECT min(scheduled_for) FROM schedule_runs WHERE schedule_id = $1", schedule_id)
 
 
+# The one definition of a failing schedule, used by the Schedules page and by the work list's total.
+# A schedule the operator turned off is not failing, even with counters or alerts still set: enabled is
+# false and pause_reason is empty (the dashboard writes no reason) or 'operator' (PauseReason.OPERATOR).
+# The pause Looper writes itself stays failing: 'unanswered' (PauseReason.UNANSWERED, written by
+# unanswered_pushes.claim_pause). 'budget' and 'quota' are not an operator turn-off, so a counter on them
+# still counts; no writer sets those two reasons on a schedule.
+_NOT_OPERATOR_OFF = "(s.enabled OR (s.pause_reason IS NOT NULL AND s.pause_reason <> 'operator'))"
+FAILING_PREDICATE = (
+    f"({_NOT_OPERATOR_OFF} AND ("
+    "s.consecutive_failures > 0 OR s.failures_alert_at IS NOT NULL OR s.stale_alert_at IS NOT NULL "
+    "OR s.deadline_alert_at IS NOT NULL OR s.overlap_alert_at IS NOT NULL "
+    "OR (NOT s.enabled AND s.pause_reason = 'unanswered')))")
+
+
+async def failing_count(*, project_id: str | None = None, db: Db | None = None) -> int:
+    """How many schedules ``failing`` lists, optionally of one project."""
+    db = db or get_pool()
+    return await db.fetchval(
+        f"SELECT count(*) FROM schedules s WHERE {FAILING_PREDICATE} AND ($1::text IS NULL OR s.project_id = $1)",
+        project_id)
+
+
 async def failing(*, db: Db | None = None) -> list[dict[str, Any]]:
-    """The failing schedules (failures in a row, or an alert active), those with an alert first, each with its
-    project and the status of its last finished run."""
+    """The failing schedules (failures in a row, an alert active, or paused as unanswered), those with an alert
+    first, each with its project and the status of its last finished run. A schedule the operator turned off is
+    not included."""
     db = db or get_pool()
     rows = await db.fetch(
-        """
+        f"""
         SELECT s.id, s.name, s.project_id, p.name AS project_name, s.timezone, s.consecutive_failures,
                s.failures_alert_at, s.stale_alert_at, s.deadline_alert_at, s.overlap_alert_at, s.last_success_at, s.last_ok_at,
                s.pause_reason, s.paused_at,
                (SELECT r.status FROM schedule_runs r WHERE r.schedule_id = s.id AND NOT (r.status = ANY($1::text[]))
                 ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS last_status
         FROM schedules s JOIN projects p ON p.id = s.project_id
-        WHERE s.consecutive_failures > 0 OR s.failures_alert_at IS NOT NULL OR s.stale_alert_at IS NOT NULL
-              OR s.deadline_alert_at IS NOT NULL OR s.overlap_alert_at IS NOT NULL
-              OR (NOT s.enabled AND s.pause_reason = 'unanswered')
+        WHERE {FAILING_PREDICATE}
         ORDER BY (s.failures_alert_at IS NULL AND s.stale_alert_at IS NULL
                   AND s.deadline_alert_at IS NULL AND s.overlap_alert_at IS NULL),
                  s.consecutive_failures DESC, lower(s.name)

@@ -2,9 +2,11 @@
 
 ``looper doctor`` prints these checks and exits 1 when one failed. ``looper
 serve`` checks PostgreSQL first, then runs advisory checks after HTTP listens.
-An unreachable PostgreSQL stops it; a missing Claude Code CLI or login is
-logged as a warning, the dashboard still
-starts, and ``POST /api/v1/system/status`` reports every result under ``checks``. The
+An unreachable PostgreSQL no longer stops the process: serve stays up in a
+typed degraded state (``looper.agents.degraded``) and retries the database
+with backoff; a missing Claude Code CLI or login is logged as a warning, the
+dashboard still starts, and ``POST /api/v1/system/status`` reports every
+result under ``checks``. The
 ``pg_dump`` check matters only when the schema is about to change: serve then
 backs the database up first and does not start without a way to
 (``db_backup``); doctor reports it as a warning otherwise.
@@ -32,12 +34,13 @@ import logging
 import re
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -47,7 +50,7 @@ from . import db_backup, git_confinement
 from .log_redaction import redact_diagnostic
 
 if TYPE_CHECKING:
-    from .runtimes import coco_login, cursor_login, grok_login
+    from .runtimes import agy_login, coco_login, cursor_login, grok_login
     from .runtimes.codex_login import LoginStatus
 
 logger = logging.getLogger(__name__)
@@ -72,6 +75,8 @@ DATABASE_FIX = (
 LARK_CLI_FIX = "install lark-cli and sign in, or turn the Lark channel off on the Settings page"
 CODEX_LOGIN_FIX = "run `codex login` and sign in with ChatGPT, or give the Agent Profiles an API key provider"
 CURSOR_LOGIN_FIX = "run `cursor-agent login` on this machine"
+AGY_LOGIN_FIX = "agy 登录失效，请在终端运行 agy 重新登录"  # the notice of ``agy_login.SIGNED_OUT_NOTICE``
+CURSOR_MCP_FIX = "remove the servers from ~/.cursor/mcp.json, or give the Agent Profiles another runtime"
 GROK_LOGIN_FIX = "run `grok login` on this machine, or give the Agent Profiles another runtime"
 GIT_FIX = "install git 2.40 or later: https://git-scm.com/downloads"
 STEP_WORKTREES_FIX = ("put the project's default directory on a branch of a git checkout with nothing in progress, "
@@ -88,6 +93,9 @@ class Check:
     status: CheckStatus
     detail: str
     fix: str = ""
+    # The exception behind a failed database probe, for the start-up failure classification. It is not part of
+    # the serialized self-check (see ``to_dict``): never let an exception object reach the status API.
+    error: BaseException | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         # Sanitize before either direct display or serialization (including refreshed checks).
@@ -96,7 +104,8 @@ class Check:
             object.__setattr__(self, "fix", redact_diagnostic(self.fix))
 
     def to_dict(self) -> dict[str, str]:
-        return asdict(self)
+        return {"id": self.id, "label": self.label, "status": self.status,
+                "detail": self.detail, "fix": self.fix}
 
 
 def mask_dsn(dsn: str) -> str:
@@ -122,18 +131,107 @@ def _without_password(text: str, dsn: str) -> str:
     return text.replace(password, "***") if password else text
 
 
-async def check_database(dsn: str) -> Check:
-    """Can Looper open a connection to ``dsn``?"""
+class DatabaseStartError(RuntimeError):
+    """Typed base for the two ways a start-up database probe can fail.
+
+    The distinction decides whether ``looper serve`` stays up in the degraded retry state or exits as it always
+    did: an unreachable server may answer again, while a wrong DSN, credential or database name cannot fix
+    itself by retrying.
+    """
+
+
+class DatabaseUnreachable(DatabaseStartError):
+    """The server cannot be reached right now (connection refused, timeout, DNS failure, starting up)."""
+
+
+class DatabaseMisconfigured(DatabaseStartError):
+    """The DSN, credentials or target database are wrong (bad DSN, authentication failure, unknown database)."""
+
+
+# Transport-level failures that mean the server itself is not reachable. Every one is an ``OSError``; the plain
+# ``OSError`` fallback stays a configuration error so an unknown failure keeps the old exit instead of degrading.
+_UNREACHABLE_OS_ERRORS: tuple[type[OSError], ...] = (
+    ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.gaierror,
+)
+
+
+def classify_database_error(exc: BaseException) -> type[DatabaseStartError]:
+    """Which typed start-up failure ``exc`` is, by exception class only — never by matching message text.
+
+    Unreachable: transport/DNS/timeout errors, the PostgreSQL connection-exception family (SQLSTATE 08xxx), and
+    the transient operator-intervention states (server shutting down, crashed or still starting up). Everything
+    else — authentication and catalog errors, invalid DSNs and any unknown exception — is a configuration error.
+    """
     import asyncpg
 
-    shown = mask_dsn(dsn)
+    if isinstance(exc, _UNREACHABLE_OS_ERRORS):
+        return DatabaseUnreachable
+    if isinstance(exc, (asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError,
+                        asyncpg.AdminShutdownError, asyncpg.CrashShutdownError)):
+        return DatabaseUnreachable
+    return DatabaseMisconfigured
+
+
+def is_unreachable_database_error(exc: BaseException | None) -> bool:
+    """Whether ``exc`` is a typed unreachable failure that justifies the degraded state."""
+    return exc is not None and classify_database_error(exc) is DatabaseUnreachable
+
+
+# Fixed, type-derived phrases: the degraded log never echoes ``str(exc)``, which can carry a host, port or DSN.
+def redacted_database_cause(exc: BaseException) -> str:
+    """The exception class with a connection-detail-free phrase; no password, host, port or URL can appear."""
+    import asyncpg
+
+    if isinstance(exc, asyncpg.CannotConnectNowError):
+        phrase = "the database server is starting up"
+    elif isinstance(exc, (asyncpg.AdminShutdownError, asyncpg.CrashShutdownError)):
+        phrase = "the database server is shutting down"
+    elif isinstance(exc, asyncpg.PostgresConnectionError):
+        sqlstate = getattr(exc, "sqlstate", None)
+        phrase = f"server connection failure (SQLSTATE {sqlstate})" if sqlstate else "server connection failure"
+    elif isinstance(exc, TimeoutError):
+        phrase = "connection timed out"
+    elif isinstance(exc, ConnectionRefusedError):
+        phrase = "connection refused"
+    elif isinstance(exc, ConnectionResetError):
+        phrase = "connection reset by peer"
+    elif isinstance(exc, ConnectionAbortedError):
+        phrase = "connection aborted"
+    elif isinstance(exc, socket.gaierror):
+        phrase = "host name resolution failed"
+    elif isinstance(exc, OSError):
+        phrase = "network connection failed"
+    else:
+        phrase = "connection failed"
+    return f"{type(exc).__name__}: {phrase}"
+
+
+def database_failure_check(dsn: str, exc: BaseException) -> Check:
+    """The FAIL check for a probe exception, carrying the exception so callers can classify it. The detail is the
+    same redacted text a cold failed start prints, so a configuration error exits with the identical message."""
+    reason = _without_password(f"{type(exc).__name__}: {exc}".strip(), dsn)
+    return Check("database", "PostgreSQL", FAIL,
+                 f"cannot connect to {mask_dsn(dsn)} ({reason})", DATABASE_FIX, error=exc)
+
+
+async def database_connection_error(dsn: str) -> BaseException | None:
+    """The exception from opening a connection to ``dsn``, or None when it answers."""
+    import asyncpg
+
     try:
         conn = await asyncpg.connect(dsn, timeout=_DATABASE_TIMEOUT_SECONDS)
-    except Exception as exc:  # any failure to connect is this check's answer
-        reason = _without_password(f"{type(exc).__name__}: {exc}".strip(), dsn)
-        return Check("database", "PostgreSQL", FAIL, f"cannot connect to {shown} ({reason})", DATABASE_FIX)
+    except Exception as exc:  # any failure to connect is the caller's answer
+        return exc
     await conn.close()
-    return Check("database", "PostgreSQL", OK, shown)
+    return None
+
+
+async def check_database(dsn: str) -> Check:
+    """Can Looper open a connection to ``dsn``? A FAIL check carries the typed exception in ``error``."""
+    exc = await database_connection_error(dsn)
+    if exc is not None:
+        return database_failure_check(dsn, exc)
+    return Check("database", "PostgreSQL", OK, mask_dsn(dsn))
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess[str] | None:
@@ -339,8 +437,10 @@ async def grok_login_check() -> Check:
     return await asyncio.to_thread(check_grok_login, profiles, problem, grok_login.cached_probe)
 
 
-def check_cursor_login(profiles: int | None, probe: Callable[[], cursor_login.LoginStatus | None]) -> Check:
-    """Check Cursor's existing login only when an Agent Profile uses it."""
+def check_cursor_login(profiles: int | None, probe: Callable[[], cursor_login.LoginStatus | None],
+                       refusal: str | None = None) -> Check:
+    """Check Cursor's existing login only when an Agent Profile uses it. ``refusal``: why Cursor Agent cannot start
+    on this system whatever the login (``cursor_login.user_mcp_refusal``)."""
     from .runtimes.cursor_login import LoginState
 
     if profiles is None:
@@ -348,6 +448,8 @@ def check_cursor_login(profiles: int | None, probe: Callable[[], cursor_login.Lo
                      "not checked: the Agent Profiles are stored in PostgreSQL, which is unreachable")
     if not profiles:
         return Check("cursor_login", "Cursor login", SKIP, "not checked: no Agent Profile uses the Cursor login")
+    if refusal is not None:
+        return Check("cursor_login", "Cursor login", FAIL, f"Cursor Agent unavailable: {refusal}", CURSOR_MCP_FIX)
     status = probe()
     if status is None:
         return Check("cursor_login", "Cursor login", PENDING, "checking")
@@ -369,7 +471,39 @@ async def cursor_login_check() -> Check:
     except Exception:
         logger.warning("cannot read whether an Agent Profile uses the Cursor login", exc_info=True)
         profiles = None
-    return check_cursor_login(profiles, cursor_login.cached_status)
+    return check_cursor_login(profiles, cursor_login.cached_status, cursor_login.user_mcp_refusal())
+
+
+def check_agy_login(profiles: int | None, status: agy_login.LoginStatus | None) -> Check:
+    """Show login evidence from an Agy run when a profile uses that login."""
+    from .runtimes.agy_login import LoginState, UNCHECKED_DETAIL
+
+    if profiles is None:
+        return Check("agy_login", "Agy login", SKIP,
+                     "not checked: the Agent Profiles are stored in PostgreSQL, which is unreachable")
+    if not profiles:
+        return Check("agy_login", "Agy login", SKIP, "not checked: no Agent Profile uses the agy login")
+    if status is None:
+        return Check("agy_login", "Agy login", SKIP, UNCHECKED_DETAIL)
+    if status.state is LoginState.LOGGED_IN:
+        return Check("agy_login", "Agy login", OK, status.detail)
+    return Check("agy_login", "Agy login", FAIL, status.detail, AGY_LOGIN_FIX)
+
+
+async def agy_login_check() -> Check:
+    """``check_agy_login`` with the server's pool and the default agy, read now."""
+    from ..db import profile_registry
+    from .runtimes import agy_login
+    from .runtimes.agy import DEFAULT_EXECUTABLE
+
+    if shutil.which(DEFAULT_EXECUTABLE) is None:
+        return Check("agy_login", "Agy login", SKIP, "not checked: Agy is not installed")
+    try:
+        profiles = await profile_registry.login_profile_count("agy")
+    except Exception:
+        logger.warning("cannot read whether an Agent Profile uses the agy login", exc_info=True)
+        profiles = None
+    return check_agy_login(profiles, agy_login.observed_status())
 
 
 async def _ttadk_runtime_rows(*, pool: Any = None) -> list[dict[str, Any]]:
@@ -478,7 +612,11 @@ async def llmrec_check(*, runtime_root: Path | None = None, database_url: str = 
             if enabled and runtime_root is not None:
                 from .llmrec.control import ProxyControl
 
-                proxy = (await ProxyControl(runtime_root, "", enabled=True).status(cached=cached))["proxy"]
+                temporary = ProxyControl(runtime_root, "", enabled=True)
+                try:
+                    proxy = (await temporary.status(cached=cached))["proxy"]
+                finally:
+                    temporary.release_state_file()
         else:
             status = await control.status(cached=cached)
             enabled, proxy = status["enabled"], status["proxy"]
@@ -537,10 +675,15 @@ async def gateway_check(*, runtime_root: Path | None = None, database_url: str =
                    for row in rows):
             return Check("gateway", "Local gateway", SKIP, "no Agent Profile requires translation")
         control = controller()
+        temporary = None
         if control is None and runtime_root is not None:
-            control = ProxyControl(runtime_root, "", enabled=False)
-        status = proxy_status if proxy_status is not None else (
-            await control.status(cached=cached) if control is not None else {})
+            control = temporary = ProxyControl(runtime_root, "", enabled=False)
+        try:
+            status = proxy_status if proxy_status is not None else (
+                await control.status(cached=cached) if control is not None else {})
+        finally:
+            if temporary is not None:
+                temporary.release_state_file()
         proxy = status.get("proxy", {})
         if proxy.get("state") is None:
             return Check("gateway", "Local gateway", WARN, "gateway status unavailable")
@@ -569,8 +712,7 @@ async def gateway_check(*, runtime_root: Path | None = None, database_url: str =
 # The checks of the runtimes' own logins, by id: what reads each now (``/api/v1/system/status`` reads them on every poll).
 LOGIN_CHECKS = {"codex_login": codex_login_check, "grok_login": grok_login_check,
                 "cursor_login": cursor_login_check, "coco_login": coco_login_check, "ttadk": ttadk_check,
-                "llmrec": llmrec_check, "gateway": gateway_check}
-
+                "llmrec": llmrec_check, "gateway": gateway_check, "agy_login": agy_login_check}
 
 async def provider_limit_checks_for_database(database_url: str) -> list[Check]:
     import asyncpg
@@ -628,21 +770,41 @@ async def failure_handling_checks(*, pool=None) -> list[Check]:
 
 
 async def provider_limit_checks(*, pool=None) -> list[Check]:
-    """One advisory line per enabled account, only while signal collection is enabled. Never calls a model."""
+    """One advisory line per enabled account whose runtime can emit a quota signal.
+
+    Only while collection is enabled. Other account types are omitted. A signal
+    account with no run in the last seven days is ok and is not logged. Never calls a model.
+    """
     from datetime import datetime, timedelta, timezone
-    from ..db import provider_limits, system_settings
+    from ..db import provider_limits
     from ..db.connection import get_pool
+    from . import limit_signals
 
     pool = pool or get_pool()
-    setting = await system_settings.get_settings(["engine.limit_signals.enabled"], pool=pool)
-    if setting.get("engine.limit_signals.enabled") != "true":
+    if not await limit_signals.enabled(pool=pool):
         return []
     rows = await provider_limits.windows(pool=pool)
-    accounts = await pool.fetch("SELECT id,name FROM llm_providers WHERE enabled ORDER BY id")
+    accounts = await pool.fetch(
+        "SELECT id, name, vendor_type FROM llm_providers WHERE enabled ORDER BY id")
     now = datetime.now(timezone.utc)
+    # Seek idx_llm_records_provider_day: the provider expression is the index's first column.
+    signal = [account for account in accounts if account["vendor_type"] in limit_signals.SIGNAL_VENDORS]
+    missing = [account["id"] for account in signal
+               if not any(row["provider_id"] == account["id"] for row in rows)]
+    ran: set[str] = set()
+    if missing:
+        found = await pool.fetch(
+            "SELECT DISTINCT metadata->'profile'->'provider'->>'id' AS provider_id FROM llm_records "
+            "WHERE created_at >= $1 AND metadata->'profile'->'provider'->>'id' = ANY($2::text[])",
+            now - timedelta(days=7), missing)
+        ran = {row["provider_id"] for row in found if row["provider_id"]}
     result = []
-    for account in accounts:
+    for account in signal:
         windows = [row for row in rows if row["provider_id"] == account["id"]]
+        if not windows and account["id"] not in ran:
+            result.append(Check("provider_limits:" + account["id"], account["name"] + " quota",
+                                OK, "No runs yet; quota is read from the first run"))
+            continue
         detail, warning = [], not windows
         for row in windows:
             value = row["utilization"]
@@ -877,6 +1039,53 @@ async def _database_facts(dsn: str, command: OpsConfig | None = None) -> _Databa
         await conn.close()
 
 
+async def check_process_confinement(database_ok: bool, database_url: str = "") -> Check:
+    """The global process-confinement switch. Off is the default and does not probe the host sandbox.
+
+    A failed host is reported and does not stop ``looper serve``. The fix text names ``looper doctor``.
+    """
+    label = "Process confinement"
+    if not database_ok:
+        return Check("process_confinement", label, SKIP, "not checked: database unavailable")
+    from ..db import system_settings
+    from ..db.connection import PoolNotInitializedError, get_pool
+    from .process_confinement import DEFAULT_MODE, MODE_KEY, ConfinementMode, host_status
+
+    try:
+        try:
+            pool = get_pool()
+        except PoolNotInitializedError:
+            pool = None
+        if pool is not None:
+            stored = await system_settings.get_settings([MODE_KEY], pool=pool)
+        elif database_url:
+            import asyncpg
+
+            conn = await asyncpg.connect(database_url, timeout=_DATABASE_TIMEOUT_SECONDS)
+            try:
+                stored = await system_settings.get_settings([MODE_KEY], pool=conn)
+            finally:
+                await conn.close()
+        else:
+            return Check("process_confinement", label, SKIP, "not checked: database unavailable")
+    except Exception:
+        return Check("process_confinement", label, SKIP, "not checked: database unavailable")
+    raw = stored.get(MODE_KEY)
+    invalid = raw is not None and raw not in ("enforced", "off")
+    mode = DEFAULT_MODE if raw is None or invalid else ConfinementMode(raw)
+    if mode is not ConfinementMode.ENFORCED:
+        detail = "the stored mode is invalid; the switch is off" if invalid else "the switch is off"
+        return Check("process_confinement", label, OK, detail)
+    status = host_status(enforced=True)
+    detail = status["detail"]
+    if status["self_check"] != "ok":
+        logger.error("SELF-CHECK FAIL %s: %s", label, detail)
+        return Check("process_confinement", label, FAIL, detail, "run looper doctor")
+    if status["mechanism"] == "linux-bwrap-fs":
+        return Check("process_confinement", label, WARN, detail)
+    return Check("process_confinement", label, OK, detail)
+
+
 async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: bool = False) -> list[Check]:
     """Every check with the ops settings ``ops``, reading only what it can: the channel settings and the schema state
     need the database. ``command``: the checks run for ``looper doctor``, not inside ``looper serve``."""
@@ -892,7 +1101,8 @@ async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: boo
     codex = await asyncio.to_thread(check_codex_login, facts.codex_login_profiles, facts.codex_login_problem,
                                     probe_login)
     grok = check_grok_login(facts.grok_login_profiles, facts.grok_login_problem, grok_login.probe_login)
-    cursor = await asyncio.to_thread(check_cursor_login, facts.cursor_login_profiles, cursor_login.probe_login)
+    cursor = await asyncio.to_thread(check_cursor_login, facts.cursor_login_profiles, cursor_login.probe_login,
+                                    cursor_login.user_mcp_refusal())
     coco = await asyncio.to_thread(check_coco_login, facts.coco_login_profiles, facts.coco_login_problem,
                                    coco_login.probe_login)
     pg_dump, _ = await asyncio.to_thread(check_pg_dump, facts.server_version_num, facts.schema_change_pending, ops)
@@ -903,7 +1113,8 @@ async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: boo
             check_lark_cli(facts.lark_enabled),
             pg_dump, git, check_projects_root(ops.projects_root),
             await check_step_worktrees(facts.worktree_projects),
-            *(await provider_limit_checks_for_database(ops.database_url) if database.status == OK else [])]
+            *(await provider_limit_checks_for_database(ops.database_url) if database.status == OK else []),
+            await check_process_confinement(database.status == OK, ops.database_url)]
 
 
 def format_checks(checks: list[Check]) -> str:

@@ -60,7 +60,7 @@ async def answered(request: Awaitable[T]) -> T:
     except profile_registry.RegistryError as exc:
         raise OpError(ErrorCode.INVALID, str(exc), field=exc.field) from None
     except (catalog.CatalogError, SettingsError) as exc:
-        raise OpError(ErrorCode.INVALID, str(exc)) from None
+        raise OpError(ErrorCode.INVALID, str(exc), details=getattr(exc, "details", None)) from None
 
 
 async def project_named(raw: Any, *, manager_id: str | None = None,
@@ -360,6 +360,21 @@ def _type_listed(view: Mapping[str, Any]) -> dict[str, Any]:
             "capabilities": [c for c in view["capabilities"] if c != Capability.NO_TOOLS.value]}
 
 
+UNREADABLE_MARKER = "the stored engine options cannot be read"
+
+
+def _engine_options_listed(view: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``engine_options`` key of a listed profile: present only when the profile loads plugins or its stored
+    value is unreadable (a fixed marker, never the stored text), so a profile without plugins lists exactly as
+    before."""
+    options = view.get("engine_options") or {}
+    if options.get("dsh_plugins"):
+        return {"engine_options": {"dsh_plugins": options["dsh_plugins"]}}
+    if options.get("unreadable"):
+        return {"engine_options": {"dsh_plugins": [], "unreadable": UNREADABLE_MARKER}}
+    return {}
+
+
 def _profile_listed(view: Mapping[str, Any], profiles: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     from ..runtimes import TOOL_ROLES
 
@@ -375,7 +390,7 @@ def _profile_listed(view: Mapping[str, Any], profiles: Iterable[Mapping[str, Any
             "fallback_profile_id": fallback_id,
             "fallback_profile_name": next((p["name"] for p in profiles if p["profile_id"] == fallback_id), None),
             "roles": _tool_roles(view["roles"]), "builtin": view["builtin"],
-            "used_by": used or None}
+            "used_by": used or None, **_engine_options_listed(view)}
 
 
 def _provider_listed(view: Mapping[str, Any]) -> dict[str, Any]:
@@ -456,13 +471,20 @@ async def _profiles(call: Call) -> dict[str, Any]:
                   **await _profile_parts(registry, arguments)}
         manager_id = call.manager_id if call.scoped else None
         if action == "create":
-            return _profile_answer(await task_provenance.write_prompt(
+            saved = await task_provenance.write_prompt(
                 call.provenance, ((fields.get("custom_prompt"), None),),
-                lambda: answered(profile_registry.create_profile(fields, manager_id=manager_id))), registry)
-        return _profile_answer(await task_provenance.write_prompt(
-            call.provenance, ((fields.get("custom_prompt"), profile.get("custom_prompt")),),
-            lambda: answered(profile_registry.update_profile(profile["profile_id"], fields, manager_id=manager_id))),
-            registry)
+                lambda: answered(profile_registry.create_profile(fields, manager_id=manager_id)))
+        else:
+            saved = await task_provenance.write_prompt(
+                call.provenance, ((fields.get("custom_prompt"), profile.get("custom_prompt")),),
+                lambda: answered(profile_registry.update_profile(
+                    profile["profile_id"], fields, manager_id=manager_id)))
+        answer = _profile_answer(saved, registry)
+        from ..fallback_policy import save_notices
+
+        if notices := await save_notices(saved["profile"]["profile_id"]):
+            answer["fallback_notices"] = notices
+        return answer
     await _unshared(call, profile_registry.delete_profile(profile["profile_id"]), profile)
     return {"deleted": profile["name"]}
 
@@ -888,7 +910,7 @@ async def _config_export(call: Call) -> dict[str, Any]:
 # --- The tools ---
 
 _PROJECT = {"type": "string", "minLength": 1, "description": "The project's name."}
-_ROLES = {"type": "array", "description": "Of manager (global only), planner, worker, reviewer; default all."}
+_ROLES = {"type": "array", "items": {"type": "string"}, "description": "Of manager (global only), planner, worker, reviewer; default all."}
 
 _PROTOCOL = {"type": "string", "enum": [p.value for p in ApiProtocol]}
 _PROVIDER_ENDPOINT = {
@@ -978,7 +1000,7 @@ TOOLS: tuple[Tool, ...] = (
                 "action": {"type": "string", "enum": ["list", "register", "update"]},
                 "provider": {"type": "string", "minLength": 1, "description": "Account id or name (update)."},
                 "name": {"type": "string", "minLength": 1},
-                "vendor_type": {"type": "string", "enum": [v.value for v in VendorType if v.value != "acp-command"]},
+                "vendor_type": {"type": "string", "enum": [v.value for v in VendorType if v not in (VendorType.ACP_COMMAND, VendorType.AGY_LOGIN)]},
                 # Structured arrays are checked by the shared HTTP registry, beyond check_arguments' subset.
                 "endpoints": {"oneOf": [{"type": "array", "items": _PROVIDER_ENDPOINT}]},
                 "env": {"oneOf": [{"type": "array", "items": {

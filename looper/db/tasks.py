@@ -151,11 +151,13 @@ def planner_agent_id(task_id: str) -> str:
 
 
 class FailKind(str, Enum):
-    """Why a failed task failed, when code can tell (``tasks.fail_kind``)."""
+    """Why a failed task failed, when code can tell (``tasks.fail_kind``); also why the Planner stopped one."""
 
     TASK_BUDGET = "task_budget"  # it reached its project's task spend cap (task_budget_usd)
     QUOTA_EXHAUSTED = "quota_exhausted"
     ENVIRONMENT = "environment"
+    # Not a failure: its plan stopped at the Planner's model-request limit (``stopped``); a restart resumes planning.
+    PLANNER_REQUEST_CAP = "planner_request_cap"
 
 
 def _config_json(config: Mapping[str, Any] | None) -> str:
@@ -240,7 +242,7 @@ async def create_task(
     workflow: Mapping[str, Any] | None = None,
     origin_session: str | None = None,
     origin_thread: str | None = None,
-    origin_reply_route: Mapping[str, str] | None = None,
+    origin_reply_route: Mapping[str, Any] | None = None,
     client_id: str | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any]:

@@ -202,10 +202,11 @@ def serve(root, url):
             except Exception:
                 return False
         until(ready, 'isolated server startup', timeout=45)
-        import urllib.request
+        from tests.dashboard_sign_in import signed_in_opener
         assert urlsplit(api.base_url).port != 8767
         if (dashboard / 'index.html').is_file():
-            with urllib.request.urlopen(api.base_url + '/', timeout=10) as homepage:
+            opener = signed_in_opener(api.base_url, api.token)
+            with opener.open(api.base_url + '/', timeout=10) as homepage:
                 assert b'<html' in homepage.read().lower()
         yield api, runtime, state, env
     except BaseException:

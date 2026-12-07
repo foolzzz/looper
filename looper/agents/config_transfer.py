@@ -23,10 +23,11 @@
 - ``catalog``: every item outside projects with its files, or an MCP
   server's configuration.
 
-**Secrets** are an MCP server's environment and header values, a provider's
-API key and a channel config's keys other than its known public ones
+**Secrets** are an MCP server's environment and header values, the environment
+values of a provider, of every settings layer (system, role, project) and of a
+command schedule, a provider's API key and a channel config's keys other than its known public ones
 (``_CHANNEL_PUBLIC_KEYS``). Unless the export includes them, each is
-``PLACEHOLDER``. Channel credentials in ``channel_secrets`` never travel,
+``PLACEHOLDER``; an environment keeps its variable names. Channel credentials in ``channel_secrets`` never travel,
 even with secrets included. Local chat bindings and policy never travel.
 **Machine paths** stay out: a project's directory is not
 exported, an item's source or a runtime's executable that is a local path is
@@ -41,8 +42,8 @@ added, changed (with the fields), unchanged or skipped (with the reason),
 plus the secrets still to fill in. Applying writes the same plan in one
 transaction: an entry with the same key is updated in place (an item keeps
 its id and installs), nothing missing from the file is removed, and a
-placeholder never replaces a stored secret (without one, the value is left
-empty). Importing the same file again changes nothing.
+placeholder never replaces a stored secret (without one, an MCP value is left
+empty and an environment variable is left out). Importing the same file again changes nothing.
 
 **Schedules** carry their settings, their Agent Profiles by name and their
 task limits, not whether they are enabled, their runs or counters, nor their
@@ -67,13 +68,15 @@ import re
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from ..db.channel_configs import BUILTIN_CHANNEL_IDS
+from . import dsh_plugins
+from .engine_options import EngineOptions, PluginRefusal
 from .message import builtin_channel_id
 
 FORMAT = "looper-config/v4"
@@ -127,7 +130,7 @@ class Action(str, Enum):
     SKIPPED = "skipped"
 
 
-SECTIONS = ("runtimes", "providers", "models", "profiles", "gateway.aliases", "settings.layers", "settings.roles", "settings.scheduler", "settings.chat", "settings.system", "settings.cost_guard", "settings.manager_lanes", "channels",
+SECTIONS = ("runtimes", "providers", "models", "profiles", "model_use_overrides", "gateway.aliases", "settings.layers", "settings.roles", "settings.scheduler", "settings.chat", "settings.system", "settings.cost_guard", "settings.manager_lanes", "channels",
             "catalog", "installs", "workflows",
             "projects", "project.layers", "project.items", "project.knowledge", "project.role_templates",
             "project.schedules", "project.installs", "managers", "manager.templates", "manager.installs")
@@ -153,6 +156,7 @@ class Change:
     fields: tuple[str, ...] = ()
     reason: str = ""
     code: str = ""
+    reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -199,7 +203,8 @@ class Plan:
             "changes": [{"section": c.section, "key": c.key, "action": c.action.value,
                          **({"fields": list(c.fields)} if c.fields else {}),
                          **({"reason": c.reason} if c.reason else {}),
-                         **({"code": c.code} if c.code else {})}
+                         **({"code": c.code} if c.code else {}),
+                         **({"reasons": list(c.reasons)} if c.reasons else {})}
                         for c in self.changes if c.action is not Action.UNCHANGED],
             "need_secret": [{"section": n.section, "key": n.key, "names": list(n.names),
                              **({"target": {"kind": n.target[0], "id": n.target[1]}}
@@ -245,8 +250,8 @@ def provider_entry(row: Mapping[str, Any], include_secrets: bool) -> dict[str, A
                                **({"use_runtime_default": True} if endpoint["use_runtime_default"] else {})}
         for endpoint in row["endpoints"]
     }
-    return {**{name: row[name] for name in ("name", "vendor_type", "auth", "oauth_runtime_type", "env",
-                                          "max_concurrency")},
+    return {**{name: row[name] for name in ("name", "vendor_type", "auth", "oauth_runtime_type", "max_concurrency")},
+            "env": _env_entries(row["env"], include_secrets),
             **({"enabled": False} if row.get("enabled") is False else {}), "endpoints": endpoints,
             "api_key": None if row["api_key"] is None else _secret(row["api_key"], include_secrets)}
 
@@ -262,7 +267,11 @@ def profile_entry(row: Mapping[str, Any]) -> dict[str, Any]:
     return {**{name: row[name] for name in ("name", "runtime", "effort", "agent_teams")},
             "model": {"provider": row["provider"], "name": row["model"], "protocol": row["protocol"]},
             "custom_prompt": row.get("custom_prompt", ""), "fallback": row.get("fallback"),
-            "web_search": row.get("web_search", True)}
+            "web_search": row.get("web_search", True),
+            # Only a profile that loads plugins carries the field, so every other profile exports as before. The
+            # plugin configuration is masked; its hash lets an import of the same file recognise it.
+            **({"engine_options": options.export()}
+               if (options := EngineOptions.stored(row.get("engine_options"))).dsh_plugins else {})}
 
 
 def _portable_layer_environment(raw: Any) -> Any:
@@ -274,12 +283,12 @@ def _portable_layer_environment(raw: Any) -> Any:
     return [entry for entry in raw if not isinstance(entry, Mapping) or entry.get("key") != AGENT_TEAMS]
 
 
-def layer_entry(row: Mapping[str, Any]) -> dict[str, Any]:
+def layer_entry(row: Mapping[str, Any], *, include_secrets: bool) -> dict[str, Any]:
     entry = {"scope": row["scope"]}
     if row.get("role"):
         entry["role"] = row["role"]
     entry = {**entry, **{name: row.get(name) for name in _LAYER_FIELDS},
-             "env": _portable_layer_environment(list(row.get("env") or []))}
+             "env": _env_entries(_portable_layer_environment(list(row.get("env") or [])), include_secrets)}
     # Only the shared defaults may hold boundaries, and only the Workers' and the Reviewers' role layers a
     # concurrency limit, and only role layers a system prompt mode; a file without one has none.
     for name in ("boundaries", "max_concurrency", "system_prompt_mode"):
@@ -297,6 +306,20 @@ def role_entry(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _secret(value: Any, include_secrets: bool) -> Any:
     return value if include_secrets else dict(PLACEHOLDER)
+
+
+def _env_entries(env: Any, include_secrets: bool) -> Any:
+    """An environment list (``[{"key", "value"}]``) as the file holds it: without secrets each variable keeps its
+    name and its string value becomes the placeholder (a null value, which unsets the variable, holds no secret)."""
+    if include_secrets or not isinstance(env, list):
+        return env
+    return [{**entry, "value": dict(PLACEHOLDER)} if isinstance(entry, Mapping) and isinstance(entry.get("value"), str)
+            else entry for entry in env]
+
+
+def _env_secret_count(env: Any) -> int:
+    return sum(1 for entry in env or () if isinstance(entry, Mapping) and (
+        isinstance(entry.get("value"), str) or is_placeholder(entry.get("value"))))
 
 
 def channel_entry(row: Mapping[str, Any], include_secrets: bool) -> dict[str, Any]:
@@ -451,7 +474,8 @@ async def stored_cost_guard_settings(conn: Any) -> dict[str, Any]:
     return await portable(conn)
 
 
-def schedule_entry(row: Mapping[str, Any], profile_names: Mapping[str, str]) -> dict[str, Any]:
+def schedule_entry(row: Mapping[str, Any], profile_names: Mapping[str, str],
+                   *, include_secrets: bool) -> dict[str, Any]:
     """A schedule as the file holds it: no enabled flag, runs or counters, and no directory (``repoint`` when it had
     one of its own)."""
     entry = {name: row[name] for name in _SCHEDULE_FIELDS}
@@ -463,6 +487,7 @@ def schedule_entry(row: Mapping[str, Any], profile_names: Mapping[str, str]) -> 
     if row.get("kind", "agent") == "command":
         entry["kind"] = "command"
         entry.update({name: row[name] for name in _COMMAND_FIELDS})
+        entry["env"] = {name: _secret(value, include_secrets) for name, value in sorted(dict(row["env"] or {}).items())}
         for name in (*_AGENT_SCHEDULE_FIELDS, "profiles", "task_limits"):
             entry.pop(name)
     entry.update({name: row[name] for name in _ALERT_FIELDS if row.get(name) is not None})
@@ -491,7 +516,7 @@ class ExportSummary:
 def _secret_count(entry: Mapping[str, Any]) -> int:
     """How many secret values a channel, MCP or provider entry holds, or stands in for."""
     if "api_key" in entry:
-        return int(entry["api_key"] is not None)
+        return int(entry["api_key"] is not None) + _env_secret_count(entry.get("env"))
     if "server" in entry:
         return len(entry["server"]["env"]) + len(entry["server"]["headers"])
     public = _CHANNEL_PUBLIC_KEYS.get(entry["channel_type"], frozenset())
@@ -525,6 +550,7 @@ async def export_chunks(
     manager_installs = await db.read_manager_installs(conn)
     channels = [channel_entry(row, include_secrets) for row in channel_rows]
     summary.format = FORMAT
+    profiles = await db.read_profiles(conn)
     providers = [provider_entry(r, include_secrets) for r in await db.read_providers(conn) if not r["builtin"]]
     head = {
         "format": summary.format,
@@ -534,15 +560,22 @@ async def export_chunks(
         "runtimes": [runtime_entry(r) for r in await db.read_runtimes(conn) if not r["builtin"]],
         "providers": providers,
         "models": [model_entry(r) for r in await db.read_models(conn) if not r["builtin"]],
-        "profiles": [profile_entry(r) for r in await db.read_profiles(conn) if not r["builtin"]],
-        "settings": {"layers": [layer_entry(r) for r in layers if r["project_id"] is None],
+        "profiles": [profile_entry(r) for r in profiles if not r["builtin"]],
+        "settings": {"layers": [layer_entry(r, include_secrets=include_secrets) for r in layers if r["project_id"] is None],
                      "roles": [role_entry(r) for r in await db.read_roles(conn)]},
         "channels": channels,
         "installs": [install_entry(r) for r in installs if r["scope"] == "global"],
     }
     workflows = await db_workflows.list_workflows(pool=conn)
+    from ..db import model_use_profiles
+
+    if (await conn.fetchval("SELECT to_regclass('model_use_profile_overrides') IS NOT NULL")
+            and (pins := await model_use_profiles.selections(conn=conn))):
+        names = {row["id"]: row["name"] for row in profiles}
+        head["model_use_overrides"] = {use_id: names[pid] for use_id, pid in pins.items()}
+        summary.counts["model_use_overrides"] = len(pins)
     if workflows:
-        profile_names = {row["id"]: row["name"] for row in await db.read_profiles(conn)}
+        profile_names = {row["id"]: row["name"] for row in profiles}
         head["workflows"] = [workflow_entry(row, profile_names) for row in workflows]
         summary.counts["workflows"] = len(workflows)
     from ..db import gateway as db_gateway
@@ -570,15 +603,20 @@ async def export_chunks(
     if scheduler := await stored_scheduler_settings(conn):  # only a stored setting is carried
         head["settings"]["scheduler"] = scheduler
     from ..db import system_settings as db_settings
-    from . import card_actions, persona
+    from . import card_actions, persona, process_confinement
 
     system_settings = {}
     if system := await persona.export_value(conn):  # unset or unreadable: the key stays absent
         system_settings[persona.PERSONA_KEY] = system
     if await conn.fetchval("SELECT to_regclass('system_settings') IS NOT NULL"):
-        stored = await db_settings.get_settings([card_actions.ENABLED_KEY], pool=conn)
+        stored = await db_settings.get_settings(
+            [card_actions.ENABLED_KEY, process_confinement.MODE_KEY], pool=conn)
         if stored.get(card_actions.ENABLED_KEY) in ("true", "false"):
             system_settings[card_actions.ENABLED_KEY] = stored[card_actions.ENABLED_KEY] == "true"
+        # An unstored mode is the built-in default. Leaving it out keeps a round trip importable.
+        mode = stored.get(process_confinement.MODE_KEY)
+        if mode in ("enforced", "off"):
+            system_settings[process_confinement.MODE_KEY] = mode
     if system_settings:
         head["settings"]["system"] = system_settings
         summary.counts["settings.system"] = len(system_settings)
@@ -601,6 +639,7 @@ async def export_chunks(
                            "channels": len(channels),
                            "installs": len(head["installs"])})
     summary.secrets += sum(_secret_count(entry) for entry in [*channels, *providers])
+    summary.secrets += sum(_env_secret_count(layer["env"]) for layer in head["settings"]["layers"])
     yield "{" + ",\n".join(f"{_dump(k)}:{_dump(v)}" for k, v in head.items())
 
     if include_projects:
@@ -630,9 +669,18 @@ async def export_chunks(
                 "default_workflow": project["default_workflow"],
                 "execution": omit_unset_subagents({column: project[column] for column in EXECUTION_COLUMNS}) | (
                     {"acceptance_checks": project["acceptance_checks"]} if project.get("acceptance_checks") else {}) | (
-                    {"memory_closeout": "on"} if project.get("memory_closeout") == "on" else {}),
+                    {"memory_closeout": "on"} if project.get("memory_closeout") == "on" else {}) | (
+                    {"ladder": "on"}
+                    | ({"ladder_strong_profile": project["ladder_strong_profile"]}
+                       if project.get("ladder_strong_profile") else {})
+                    | ({"ladder_repeat": project["ladder_repeat"]}
+                       if project.get("ladder_repeat") is not None else {})
+                    if project.get("ladder") == "on" else {}) | (
+                    {"sandbox_exemption": project["sandbox_exemption"],
+                     "sandbox_exemption_reason": project["sandbox_exemption_reason"]}
+                    if project.get("sandbox_exemption") == "exempt" else {}),
                 **({"skill_proposals": project["skill_proposals"]} if project.get("skill_proposals") else {}),
-                "layers": [layer_entry(r) for r in layers if r["project_id"] == project["id"]],
+                "layers": [layer_entry(r, include_secrets=include_secrets) for r in layers if r["project_id"] == project["id"]],
                 "knowledge": [document_entry(r) for r in documents[project["id"]]],
                 "items": owned,
                 "installs": [install_entry(r) for r in installs if r["project_id"] == project["id"]],
@@ -642,7 +690,10 @@ async def export_chunks(
                 by_id = {row["id"]: row for row in items}
                 entry["role_templates"] = [role_template_entry(r, by_id) for r in templates[project["id"]]]
             if schedules[project["id"]]:  # likewise its schedules
-                entry["schedules"] = [schedule_entry(r, profile_names) for r in schedules[project["id"]]]
+                entry["schedules"] = [schedule_entry(r, profile_names, include_secrets=include_secrets)
+                                  for r in schedules[project["id"]]]
+            summary.secrets += sum(_env_secret_count(layer["env"]) for layer in entry["layers"])
+            summary.secrets += sum(len(s["env"]) for s in entry.get("schedules", ()) if s.get("kind") == "command")
             summary.repoint += sum(1 for d in entry["knowledge"] if d.get("repoint"))
             yield ("\n" if index == 0 else ",\n") + _dump(entry)
         yield "]"
@@ -732,12 +783,13 @@ def validate_format(data: Any, *, label: str = "configuration") -> None:
 def validate_document(data: Any, *, label: str = "configuration") -> None:
     validate_format(data, label=label)
     unknown = set(data) - {"format", "looper_version", "exported_at", "secrets", "runtimes", "providers",
-                           "models", "profiles", "gateway", "settings", "channels", "catalog", "installs", "projects", "managers", "workflows"}
+                           "models", "profiles", "gateway", "settings", "channels", "catalog", "installs", "projects",
+                           "managers", "workflows", "model_use_overrides"}
     if unknown:
         raise ConfigFileError(f"unknown configuration field {sorted(unknown)[0]!r}")
     for section, kind in (("settings", dict), ("channels", list), ("installs", list), ("catalog", list),
                           ("projects", list), ("runtimes", list), ("providers", list), ("profiles", list),
-                          ("models", list), ("managers", list), ("workflows", list)):
+                          ("models", list), ("managers", list), ("workflows", list), ("model_use_overrides", dict)):
         if section in data and not isinstance(data[section], kind):
             raise ConfigFileError(f"{section} must be a JSON {'object' if kind is dict else 'list'}")
     for section in ("layers", "roles"):
@@ -927,6 +979,25 @@ def _fill_placeholders(given: Mapping[str, Any], stored: Mapping[str, Any], *, s
         elif strings and not isinstance(value, str):
             raise _Skip(f"{strings} {name}: the value must be a string or the secret placeholder")
         resolved[str(name)] = value
+    return resolved, missing
+
+
+def _fill_env_entries(given: Any, stored: Any) -> tuple[Any, list[str]]:
+    """An environment list of the file with each placeholder value replaced by the value stored under the same name,
+    and the names that had none: such a variable is left out, so a placeholder is never stored and never clears a
+    value. Anything that is not a list of entries is returned as it is, for the ordinary validation to refuse."""
+    if not isinstance(given, list):
+        return given, []
+    values = {e.get("key"): e.get("value") for e in stored or () if isinstance(e, Mapping)}
+    resolved, missing = [], []
+    for entry in given:
+        if isinstance(entry, Mapping) and is_placeholder(entry.get("value")):
+            if isinstance(values.get(entry.get("key")), str):
+                entry = {**entry, "value": values[entry["key"]]}
+            else:
+                missing.append(str(entry.get("key")))
+                continue
+        resolved.append(entry)
     return resolved, missing
 
 
@@ -1145,6 +1216,17 @@ class _FileLayer:
 
 
 
+def _carries_mask(value: Any) -> bool:
+    """Whether a config holds a masked value (``***``): an export's config, not one a person entered."""
+    if isinstance(value, str):
+        return "***" in value
+    if isinstance(value, Mapping):
+        return any(_carries_mask(inner) for inner in value.values())
+    if isinstance(value, list):
+        return any(_carries_mask(inner) for inner in value)
+    return False
+
+
 class _Importer:
     def __init__(self, conn: Any, target: _Target, apply: bool,
                  created_directories: list[Path] | None = None, client: bool = False) -> None:
@@ -1207,7 +1289,8 @@ class _Importer:
             key = (row["provider"], row["model"], row["protocol"])
             self.profiles[name] = (row["id"], self._profile_spec(
                 row["id"], name, row["runtime"], key, row["effort"], row["agent_teams"], row.get("custom_prompt", ""),
-                web_search=row.get("web_search", True)))
+                web_search=row.get("web_search", True),
+                engine_options=EngineOptions.stored(row.get("engine_options"))))
         self.profile_fallbacks = {name: row.get("fallback") for name, row in target.profiles.items()}
         self.imported_profiles: set[str] = set()
         self.blocked_runtimes: set[str] = set()
@@ -1247,12 +1330,14 @@ class _Importer:
             raise _Skip(f"ACP Reviewer pilot Profile {name!r} and its fallback selections cannot be imported")
 
     def _profile_spec(self, profile_id: str, name: str, runtime: str, model_key: tuple[str, str, str],
-                      effort: str | None, agent_teams: bool, custom_prompt: str = "", *, web_search: bool = True) -> Any:
+                      effort: str | None, agent_teams: bool, custom_prompt: str = "", *, web_search: bool = True,
+                      engine_options: EngineOptions = EngineOptions()) -> Any:
         from .profile_registry import ResolvedAgentProfile
 
         resolved = self.models[model_key]
         return ResolvedAgentProfile(profile_id, name, self.runtimes[runtime][1], resolved.model.id, effort,
-                                    agent_teams, custom_prompt, web_search=web_search, resolved_model=resolved)
+                                    agent_teams, custom_prompt, web_search=web_search,
+                                    engine_options=engine_options, resolved_model=resolved)
 
     def _unique(self, section: str, key: Any) -> None:
         if key in self.seen_registry[section]:
@@ -1284,8 +1369,8 @@ class _Importer:
         return [entry for entry in entries if key(entry) not in duplicates]
 
     def record(self, section: str, key: str, action: Action, fields: Sequence[str] = (), reason: str = "",
-               code: str = "") -> None:
-        self.plan.changes.append(Change(section, key, action, tuple(fields), reason, code))
+               code: str = "", reasons: Sequence[str] = ()) -> None:
+        self.plan.changes.append(Change(section, key, action, tuple(fields), reason, code, tuple(reasons)))
 
     def outcome(self, section: str, key: str, current: Any, changed: Sequence[str]) -> Action:
         action = Action.ADDED if current is None else Action.CHANGED if changed else Action.UNCHANGED
@@ -1367,9 +1452,12 @@ class _Importer:
             provider_id = row["id"] if row else f"new:{label}"
             key = entry.get("api_key")
             missing = is_placeholder(key) and not (row or {}).get("api_key")
+            missing_env: list[str] = []
             if is_placeholder(key):
                 key = (row or {}).get("api_key")
             fields = {k: v for k, v in entry.items() if k not in ("endpoints", "api_key")}
+            if "env" in fields:
+                fields["env"], missing_env = _fill_env_entries(fields["env"], (row or {}).get("env"))
             fields["enabled"] = entry.get("enabled", (row or {}).get("enabled", True))
             spec = ProviderSpec.from_entry({**fields, "id": provider_id, "api_key": key})
             label = spec.name
@@ -1427,8 +1515,10 @@ class _Importer:
             for model_key, resolved in list(self.models.items()):
                 if model_key[0] == label:
                     self.models[model_key] = ResolvedModel(resolved.model, spec, self.endpoints[(label, model_key[2])])
-            if missing:
-                self.plan.need_secret.append(NeededSecret("providers", label, ("api_key",), _stored("provider", provider_id)))
+            if missing or missing_env:
+                self.plan.need_secret.append(NeededSecret(
+                    "providers", label, (*(("api_key",) if missing else ()), *(f"env {n}" for n in missing_env)),
+                    _stored("provider", provider_id)))
         except (RegistryError, _Skip) as exc:
             self.blocked_providers.add(label)
             self.record("providers", label, Action.SKIPPED, reason=str(exc))
@@ -1504,13 +1594,15 @@ class _Importer:
             self.record("gateway.aliases", label, Action.SKIPPED, reason=str(exc))
 
     async def profile(self, entry: Any) -> None:
-        from .profile_registry import RegistryError, check_profile_model, entry_name, default_agent_teams
+        from . import env_guard
+        from .profile_registry import (RegistryError, _selected_roles, check_engine_options, check_profile_model,
+                                       check_roles, entry_name, default_agent_teams)
 
         label = str(entry.get("name")) if isinstance(entry, Mapping) else "None"
         try:
             entry = _mapping(entry, "an Agent Profile")
             unknown = set(entry) - {"name", "runtime", "model", "effort", "agent_teams", "custom_prompt",
-                                    "fallback", "web_search"}
+                                    "fallback", "web_search", "engine_options"}
             if unknown:
                 raise _Skip(f"unknown field {sorted(unknown)[0]!r}")
             name = label = entry_name(entry.get("name"), "Agent Profile")
@@ -1529,15 +1621,40 @@ class _Importer:
             row = self.target.profiles.get(name)
             if row and row["builtin"] or name in self.profiles and row is None:
                 raise _Skip("a built-in Agent Profile has this name here")
+            options = await self._engine_options(entry.get("engine_options"), row)
+            if options.dsh_plugins and options.dsh_plugins != EngineOptions.stored(
+                    (row or {}).get("engine_options")).dsh_plugins:
+                from . import dsh_plugin_switch
+
+                if not await dsh_plugin_switch.enabled():
+                    raise _Skip("DSH plugins on an Agent Profile are experimental and off: an operator turns them on "
+                                "with the dsh_plugins switch first")
             spec = self._profile_spec(row["id"] if row else f"new:{name}", name, runtime, key,
                                       entry.get("effort"), entry.get("agent_teams", default_agent_teams(self.runtimes[runtime][1])),
-                                      entry.get("custom_prompt", ""), web_search=entry.get("web_search", True))
+                                      entry.get("custom_prompt", ""), web_search=entry.get("web_search", True),
+                                      engine_options=options)
             check_profile_model(spec.resolved_model, self.profiles[name][1].model_id if row else None)
             spec.resolved_model.check_runtime(spec.runtime, spec.effort)
+            check_engine_options(spec)
+            if row and options.dsh_plugins:
+                # Plugins on a profile that is already selected for a role other than the Worker are refused here,
+                # as a save refuses them, not left to fail at launch.
+                check_roles(spec, await _selected_roles(row["id"], self.conn, role_definitions=True))
+            if row and row["runtime"] != runtime and "task_manager" in await _selected_roles(row["id"], self.conn):
+                # As a profile edit (``profile_registry.update_profile``): only the operator moves a profile the task
+                # Manager uses onto a runtime without a shell sandbox, and not while one is required.
+                from . import task_manager_runtime
+
+                if found := task_manager_runtime.edit_refusal(name, spec.runtime.type, operator=not self.client):
+                    raise _Skip(f"{found[1]} ({found[0]})")
             values = {"runtime": spec.runtime.name, "provider": key[0], "model": key[1], "protocol": key[2],
                       "effort": spec.effort, "agent_teams": spec.agent_teams, "custom_prompt": spec.custom_prompt,
-                      "web_search": spec.web_search, "fallback": fallback}
+                      "web_search": spec.web_search, "fallback": fallback,
+                      "engine_options": options.to_dict()}
             current = {k: row.get(k, True if k == "web_search" else None) for k in values} if row else None
+            if current is not None:
+                current["engine_options"] = EngineOptions.stored(row.get("engine_options")).to_dict()
+            env_guard.imported_profile(self.client, current, values)
             action = self.outcome("profiles", name, current, _differs(values, current, values))
             profile_id = spec.id
             if self.apply and action in (Action.ADDED, Action.CHANGED):
@@ -1548,6 +1665,69 @@ class _Importer:
         except (RegistryError, _Skip) as exc:
             self.blocked_profiles.add(label)
             self.record("profiles", label, Action.SKIPPED, reason=str(exc))
+
+    async def model_use_overrides(self, pins: Mapping[str, Any]) -> None:
+        from ..db import model_use_profiles
+        from .model_uses import REGISTRY, selection_incompatibilities
+
+        by_id = {use.id: use for use in REGISTRY}
+        for use_id, name in pins.items():
+            section = "model_use_overrides"
+            use = by_id.get(use_id)
+            if use is None or not use.independent:
+                self.record(section, use_id, Action.SKIPPED, reason="the use has no independent profile setting")
+                continue
+            if self.client:
+                self.record(section, use_id, Action.SKIPPED, reason=f"{use_id} settings require operator identity",
+                            code="operator_only")
+                continue
+            if not isinstance(name, str) or name in self.blocked_profiles or name not in self.profiles:
+                self.record(section, use_id, Action.SKIPPED, reason="no valid Agent Profile here or in the file")
+                continue
+            profile_id, spec = self.profiles[name]
+            provider = self.providers[spec.provider.name][1]
+            spec = replace(spec, resolved_model=replace(spec.resolved_model, provider=provider))
+            # An export may omit secrets; launch checks their presence on the destination.
+            if reasons := selection_incompatibilities(use, spec):
+                codes = tuple(reason.value for reason in reasons)
+                self.record(section, use_id, Action.SKIPPED, reason=", ".join(codes),
+                            code="incompatible_profile", reasons=codes)
+                continue
+            current = None
+            if await self.conn.fetchval("SELECT to_regclass('model_use_profile_overrides') IS NOT NULL"):
+                current = await model_use_profiles.selected(use_id, conn=self.conn)
+            action = self.outcome(section, use_id, current, ("profile",) if current != profile_id else ())
+            if self.apply and action in (Action.ADDED, Action.CHANGED):
+                await model_use_profiles.set_profile(use_id, profile_id, conn=self.conn)
+
+    async def _engine_options(self, raw: Any, row: Mapping[str, Any] | None) -> EngineOptions:
+        """The engine options of a profile entry. An export carries each plugin's config masked, with its hash: the
+        stored config is kept when the hash matches it, and a masked config that matches nothing is refused (the
+        file cannot restore a config it does not carry)."""
+        if raw is None:
+            return EngineOptions()
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("dsh_plugins", []), list):
+            raise _Skip("engine_options must be an object with a dsh_plugins list")
+        stored = {ref.name: ref for ref in EngineOptions.stored((row or {}).get("engine_options")).dsh_plugins}
+        entries = []
+        for item in raw.get("dsh_plugins", []):
+            if not isinstance(item, Mapping):
+                raise _Skip("each DSH plugin must be an object")
+            item = dict(item)
+            digest = item.pop("config_sha256", None)
+            if digest is not None:
+                known = stored.get(item.get("name"))
+                if known is not None and known.config_sha256 == digest:
+                    item["config"] = dict(known.config)
+                elif (not isinstance(item.get("config"), Mapping) or dsh_plugins.config_digest(item["config"]) != digest
+                      or _carries_mask(item["config"])):
+                    raise _Skip(f"the export carries the config of DSH plugin {str(item.get('name'))[:60]!r} masked: "
+                                "enter the plugin's config again")
+            entries.append(item)
+        try:
+            return EngineOptions.parse({**raw, "dsh_plugins": entries})
+        except PluginRefusal as exc:
+            raise _Skip(str(exc)) from None
 
     async def settle_profile_fallbacks(self) -> None:
         """Resolve names only after all profiles exist, validating the complete resulting graph."""
@@ -1592,7 +1772,7 @@ class _Importer:
         return await db.write_profile(self.conn, profile_id, {
             "name": name, "runtime_id": spec.runtime.id, "model_id": spec.model_id,
             "effort": spec.effort, "agent_teams": spec.agent_teams, "custom_prompt": spec.custom_prompt,
-            "web_search": spec.web_search})
+            "web_search": spec.web_search, "engine_options": spec.engine_options.to_dict()})
 
     async def _layer_profile(self, name: str | None, scope: str, role: str | None) -> str | None:
         """Resolve only a valid named profile; an omitted or invalid model never selects a default."""
@@ -1632,13 +1812,17 @@ class _Importer:
                 raise _Skip(f"role {role!r} is not one of {', '.join(roles)}")
             if scope in ("system", "project") and role is not None:
                 raise _Skip(f"a {scope} layer has no role")
-            env = _portable_layer_environment(raw.get("env"))
+            portable_env = _portable_layer_environment(raw.get("env"))
+            env, missing_env = _fill_env_entries(
+                portable_env, (self.target.layers.get((scope, role, project_id)) or {}).get("env"))
             values = _layer_values({**raw, "env": env}, scope, role)
             profile_id = await self._layer_profile(values["profile"], scope, role)
         except _Skip as exc:
             self.record(section, label, Action.SKIPPED, reason=str(exc))
             return
-        if env != raw.get("env"):
+        if missing_env:
+            self.plan.need_secret.append(NeededSecret(section, label, tuple(f"env {n}" for n in missing_env)))
+        if portable_env != raw.get("env"):
             from .runtimes.claude_code import AGENT_TEAMS
 
             self.plan.notes.append(f"{label}: dropped {AGENT_TEAMS} from the layer environment; "
@@ -1762,7 +1946,30 @@ class _Importer:
                         else:
                             await self.conn.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2) "
                                 "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", key, new)
-        for name in sorted(set(entry) - {"manager.persona", key}):
+        from .process_confinement import MODE_KEY, import_refusal
+
+        if MODE_KEY in entry:
+            value = entry[MODE_KEY]
+            reason = import_refusal("mode", value)
+            # The refusal is its own statement so removing it stores a weakening mode.
+            if reason is not None:
+                self.record("settings.system", MODE_KEY, Action.SKIPPED, reason=reason)
+            if reason is None and (value in ("enforced", "off") or value is None):
+                current = (await self.conn.fetchval("SELECT value FROM system_settings WHERE key=$1", MODE_KEY)
+                           if await self.conn.fetchval("SELECT to_regclass('system_settings') IS NOT NULL") else None)
+                new = None if value is None else value
+                if current is not None or new is not None:
+                    action = self.outcome("settings.system", MODE_KEY, current, () if current == new else (MODE_KEY,))
+                    if self.apply and action in (Action.ADDED, Action.CHANGED):
+                        if new is None:
+                            await self.conn.execute("DELETE FROM system_settings WHERE key=$1", MODE_KEY)
+                        else:
+                            await self.conn.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2) "
+                                "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()", MODE_KEY, new)
+            if reason is None and value not in ("enforced", "off") and value is not None:
+                self.record("settings.system", MODE_KEY, Action.SKIPPED,
+                            reason="process confinement mode must be enforced, off, or null")
+        for name in sorted(set(entry) - {"manager.persona", key, MODE_KEY}):
             self.record("settings.system", name, Action.SKIPPED, reason="unknown system setting")
 
     async def chat(self, entry: Any) -> None:
@@ -2078,12 +2285,17 @@ class _Importer:
     async def project(self, entry: Mapping[str, Any]) -> str | None:
         """Add or update a project's own fields; its id (``new:...`` in a preview), or None when skipped."""
         from ..db.projects import EXECUTION_COLUMNS
-        from .project_execution import execution_fields, acceptance_checks_mode, AcceptanceChecksMode
+        from .project_execution import (execution_fields, acceptance_checks_mode, AcceptanceChecksMode,
+                                        ladder_mode, ladder_repeat, ladder_strong_profile)
         from .projects import RequestError, _create_project_row, project_background, project_name, project_work_dir
 
         raw_name = entry.get("name") if isinstance(entry, Mapping) else None
         closeout_set = False
         closeout: str | None = None
+        ladder_settings: dict[str, Any] = {}
+        sandbox_action: str | None = None
+        sandbox_reason: str | None = None
+        sandbox_skip = ""
         try:
             entry = _mapping(entry, "a project")
             try:
@@ -2102,6 +2314,33 @@ class _Importer:
                     else:
                         raise ValueError("memory_closeout must be off or on")
                     closeout_set = True
+                # Operator-only ladder settings: an omitted section preserves the target, like the switches above.
+                if "ladder" in execution_raw:
+                    ladder_settings["ladder"] = None if ladder_mode(execution_raw["ladder"]).value == "off" else "on"
+                if "ladder_strong_profile" in execution_raw:
+                    ladder_settings["ladder_strong_profile"] = ladder_strong_profile(
+                        execution_raw["ladder_strong_profile"])
+                if "ladder_repeat" in execution_raw:
+                    ladder_settings["ladder_repeat"] = ladder_repeat(execution_raw["ladder_repeat"])
+                if "sandbox_exemption" in execution_raw:
+                    from .process_confinement import import_refusal
+
+                    raw_exemption = execution_raw.get("sandbox_exemption")
+                    refusal = import_refusal("exemption", raw_exemption)
+                    # The refusal is its own statement so removing it stores the exemption.
+                    if refusal is not None:
+                        sandbox_skip = refusal
+                    if refusal is None and raw_exemption is None:
+                        sandbox_action = "clear"
+                    if refusal is None and raw_exemption == "exempt":
+                        raw_reason = execution_raw.get("sandbox_exemption_reason")
+                        if (not isinstance(raw_reason, str) or not raw_reason.strip()
+                                or len(raw_reason.strip()) > 200):
+                            raise ValueError("sandbox exemption reason must be 1 to 200 characters")
+                        sandbox_action = "exempt"
+                        sandbox_reason = raw_reason.strip()
+                    if refusal is None and raw_exemption not in (None, "exempt"):
+                        raise ValueError("sandbox_exemption must be exempt or null")
             except ValueError as exc:
                 raise _Skip(str(exc)) from None
             if name.lower() in self.seen_projects:
@@ -2117,11 +2356,21 @@ class _Importer:
         except _Skip as exc:
             self.record("projects", str(raw_name), Action.SKIPPED, reason=str(exc))
             return None
+        if sandbox_skip:
+            self.record("projects", f"{name} sandbox_exemption", Action.SKIPPED, reason=sandbox_skip)
+        if sandbox_action == "clear":
+            values["sandbox_exemption"] = None
+            values["sandbox_exemption_reason"] = None
+        elif sandbox_action == "exempt":
+            values["sandbox_exemption"] = "exempt"
+            values["sandbox_exemption_reason"] = sandbox_reason
         row = self.target.projects.get(name.lower())
         if "acceptance_checks" in entry.get("execution", {}):
             values["acceptance_checks"] = acceptance
         if closeout_set:
             values["memory_closeout"] = closeout
+        # Join before the outcome check so an import whose only change is a ladder setting is not seen as a no-op.
+        values.update(ladder_settings)
         if row is None:
             try:
                 values["work_dir"] = project_work_dir(entry.get("work_dir", ""))
@@ -2151,6 +2400,17 @@ class _Importer:
         if self.apply and action in (Action.ADDED, Action.CHANGED) and "memory_closeout" in values:
             await self.conn.execute(
                 "UPDATE projects SET memory_closeout = $2 WHERE id = $1", project_id, values["memory_closeout"])
+        if self.apply and action in (Action.ADDED, Action.CHANGED) and ladder_settings:
+            assignments = ", ".join(f"{column} = ${index}"
+                                    for index, column in enumerate(ladder_settings, start=2))
+            await self.conn.execute(
+                f"UPDATE projects SET {assignments} WHERE id = $1", project_id, *ladder_settings.values())
+        if self.apply and action in (Action.ADDED, Action.CHANGED) and sandbox_action is not None:
+            await self.conn.execute(
+                "UPDATE projects SET sandbox_exemption = $2, sandbox_exemption_reason = $3, "
+                "sandbox_exemption_updated_at = now() WHERE id = $1",
+                project_id, "exempt" if sandbox_action == "exempt" else None,
+                sandbox_reason if sandbox_action == "exempt" else None)
         self.project_ids[name.lower()] = project_id
         self.project_values[project_id] = {**(row or {}), "id": project_id, "name": name, **values}
         from .project_execution import ProjectExecution
@@ -2582,7 +2842,7 @@ class _Importer:
             return False
 
     def _schedule_values(self, entry: Any, label: str, managers: Mapping[str, Mapping[str, Any]],
-                         ) -> tuple[dict[str, Any], dict[str, tuple[str, str]], dict[str, int]]:
+                         stored: Mapping[str, Mapping[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, tuple[str, str]], dict[str, int]]:
         """A schedule of the file, checked as the API checks one: its settings (``schedules.FIELDS`` but its
         directory), its Agent Profiles as role -> (name, id; ``new:...`` in a preview) and its task limits.
         ``_Skip`` otherwise; a notify target this machine's allowlists and bindings do not offer is dropped, with a note."""
@@ -2599,6 +2859,16 @@ class _Importer:
         kind = entry.get("kind", "agent")
         if kind not in ("agent", "command"):
             raise _Skip("kind must be one of agent, command")
+        if isinstance(entry.get("env"), Mapping):  # a placeholder keeps the stored value; with none it is left out
+            name = entry.get("name")
+            current = (stored or {}).get(name.lower()) if isinstance(name, str) else None
+            given, kept = dict(entry["env"]), dict((current or {}).get("env") or {})
+            missing = [str(k) for k, v in given.items() if is_placeholder(v) and not isinstance(kept.get(k), str)]
+            entry = {**entry, "env": {k: kept[k] if is_placeholder(v) else v
+                                      for k, v in given.items() if k not in missing}}
+            if missing:
+                self.plan.need_secret.append(NeededSecret("project.schedules", f"{label}{name}",
+                                                          tuple(f"env {n}" for n in missing)))
         owner = entry.get("manager", "manager")
         if not isinstance(owner, str) or owner not in managers:
             raise _Skip(f"Manager owner conflict: no nondeleted Manager {owner!r} here or in the file")
@@ -2693,7 +2963,7 @@ class _Importer:
         for entry in entries:
             raw_name = entry.get("name") if isinstance(entry, Mapping) else None
             try:
-                values, profiles, limits = self._schedule_values(entry, label, managers)
+                values, profiles, limits = self._schedule_values(entry, label, managers, stored)
                 if values["name"].lower() in seen:
                     raise _Skip("the file gives this schedule twice")
                 seen.add(values["name"].lower())
@@ -2867,6 +3137,8 @@ async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
     for entry in data.get("profiles", []):
         await importer.profile(entry)
     await importer.settle_profile_fallbacks()
+    if pins := data.get("model_use_overrides"):
+        await importer.model_use_overrides(pins)
     for entry in data.get("workflows", []):
         await importer.workflow(entry)
     for entry in data.get("gateway", {}).get("aliases", []):

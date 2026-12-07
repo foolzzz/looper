@@ -23,6 +23,12 @@ from tests.test_projects_api import _call, _server
 pytestmark = pytest.mark.usefixtures("current_turn")
 
 
+@pytest.fixture(autouse=True)
+def _no_obs_srv_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests have no database: a conversation's vault change reads the stored obs-srv connection, here none."""
+    monkeypatch.setattr(vault, "stored_connection", AsyncMock(return_value=None))
+
+
 @pytest.fixture
 def stored_vault(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     """The settings table in memory; all validation, serialization and readback are the real vault's."""

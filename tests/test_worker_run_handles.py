@@ -156,7 +156,7 @@ def test_frozen_account_waiter_does_not_block_drain(tmp_path, monkeypatch, agent
         drain = DrainState()
         run = ScriptedRun(_events(), hold=True)
         async with _pool(tmp_path, monkeypatch, run, drain=drain) as (pool, _, results):
-            async def activity(*args):
+            async def activity(*args, **kwargs):
                 if c.waiters:
                     waiting.set()
 
@@ -196,11 +196,129 @@ def test_hosted_run_completes_without_a_process(tmp_path: Path, monkeypatch: pyt
             await _finish(pool, tmp_path)
             assert results[0].payload["status"] == "completed"
             assert agent_db.start_record.await_args.kwargs["metadata"]["command"] == run.command
+            assert "process_confinement" not in agent_db.start_record.await_args.kwargs["metadata"]
+            assert all("process_confinement" not in call.args[1] for call in agent_db.add_metadata.await_args_list)
             assert agent_db.finish_record.await_args.kwargs["status"] == "completed"
             assert calls[0]["tools"] is None
             assert run.launch_calls == run.wait_calls == 1 and run.end_calls == 0
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+@pytest.mark.parametrize(("setting_error", "reason"), [
+    (None, "sandbox_unavailable"),
+    (RuntimeError("policy lookup failed"), "policy_unreadable"),
+])
+def test_confinement_refuses_hosted_run_before_factory(tmp_path, monkeypatch, agent_db, setting_error, reason):
+    from looper.agents import process_confinement
+
+    monkeypatch.setattr(worker.worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}, side_effect=setting_error))
+    fallback = AsyncMock()
+    monkeypatch.setattr(WorkerPool, "_fallback_profile", fallback)
+    run = ScriptedRun(_events())
+
+    async def scenario():
+        async with _pool(tmp_path, monkeypatch, run) as (pool, calls, results):
+            await _finish(pool, tmp_path)
+            assert results[0].payload["status"] == "failed"
+            assert results[0].payload["process_confinement"]["reason"] == reason
+            assert not calls
+            assert run.launch_calls == 0
+            fallback.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_exempt_hosted_project_can_run(tmp_path, monkeypatch, agent_db):
+    from looper.agents import process_confinement
+
+    monkeypatch.setattr(worker.worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}))
+    monkeypatch.setattr(WorkerPool, "_task_project", AsyncMock(return_value={
+        "id": "project", "name": "Project", "work_dir": str(tmp_path)}))
+    lookup = AsyncMock(return_value={"sandbox_exemption": "exempt", "sandbox_exemption_reason": "External runner"})
+    monkeypatch.setattr(worker.worker_confinement.projects, "get_project", lookup)
+    run = ScriptedRun(_events())
+    launch_run = run.launch
+    decision = {"mode": "exempt", "reason": "exempt", "detail": "External runner"}
+
+    async def launch():
+        agent_db.add_metadata.assert_any_await(1, {"process_confinement": decision})
+        await launch_run()
+
+    monkeypatch.setattr(run, "launch", launch)
+
+    async def scenario():
+        async with _pool(tmp_path, monkeypatch, run) as (pool, calls, results):
+            await _finish(pool, tmp_path)
+            assert results[0].payload["status"] == "completed"
+            lookup.assert_awaited_once_with("project")
+            assert len(calls) == run.launch_calls == 1
+            assert any(call.kwargs["metadata"].get("process_confinement", {}).get("mode") == "exempt"
+                       for call in agent_db.insert_activity.await_args_list if call.kwargs.get("metadata"))
+
+    asyncio.run(scenario())
+
+
+def test_hosted_exemption_is_scoped_to_the_task_project(tmp_path, monkeypatch, agent_db):
+    from looper.agents import process_confinement
+
+    monkeypatch.setattr(worker.worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}))
+    projects = {
+        "project-a": {"id": "project-a", "name": "Exempt", "work_dir": str(tmp_path),
+                      "sandbox_exemption": "exempt", "sandbox_exemption_reason": "External runner"},
+        "project-b": {"id": "project-b", "name": "Enforced", "work_dir": str(tmp_path),
+                      "sandbox_exemption": None, "sandbox_exemption_reason": None},
+    }
+    monkeypatch.setattr(worker.worker_confinement.projects, "get_project", AsyncMock(side_effect=projects.get))
+    monkeypatch.setattr(WorkerPool, "_task_project", AsyncMock(
+        side_effect=lambda task_id, worker_id: projects[task_id]))
+    run = ScriptedRun(_events())
+
+    async def scenario():
+        async with _pool(tmp_path, monkeypatch, run, ScriptedRun(_events())) as (pool, calls, _):
+            exempt = _item(tmp_path)
+            exempt.payload["parent_task_id"] = "project-a"
+            enforced = _item(tmp_path, "w2")
+            enforced.payload["parent_task_id"] = "project-b"
+            assert (await pool._execute(exempt))["status"] == "completed"
+            result = await pool._execute(enforced)
+            assert result["status"] == "failed"
+            assert result["process_confinement"]["reason"] == "sandbox_unavailable"
+            assert len(calls) == run.launch_calls == 1
+
+    asyncio.run(scenario())
+
+
+def test_enforced_confinement_refuses_pi_runner(tmp_path, monkeypatch, agent_db):
+    from looper.agents import process_confinement
+    from looper.agents.agent_settings import AgentSettings
+    from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
+    from looper.agents.runtimes import ApiProtocol, AuthKind
+    from looper.agents.runtimes.pi_runner import PiRunnerRuntime
+    from tests.runtime_model_helpers import resolved_profile
+
+    runtime = PiRunnerRuntime(None, pi=None)
+    monkeypatch.setitem(ADAPTERS, "pi", runtime)
+    factory = Mock(side_effect=AssertionError("required confinement must prevent a hosted Pi launch"))
+    monkeypatch.setattr(runtime, "hosted_run", factory)
+    provider = LegacyProviderSpec("prov-test", "Test endpoint", AuthKind.API_KEY,
+                                  frozenset({ApiProtocol.OPENAI_RESPONSES}), api_key="synthetic")
+    spec = RuntimeSpec("rt-pi", "Pi runner", "pi", "", runtime.capabilities)
+    profile = resolved_profile("profile-pi", "Pi runner", spec, provider, "synthetic-model")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=AgentSettings(profile=profile)))
+    monkeypatch.setattr(worker, "_load_settings", AsyncMock(return_value=worker.WorkerSettings(0, 0, "work")))
+    monkeypatch.setattr(worker.worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}))
+    pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+
+    result = asyncio.run(pool._execute(_item(tmp_path)))
+
+    assert result["status"] == "failed"
+    assert result["process_confinement"]["reason"] == "sandbox_unavailable"
+    factory.assert_not_called()
 
 
 @pytest.mark.parametrize("review", [False, True])

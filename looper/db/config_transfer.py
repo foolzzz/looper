@@ -73,7 +73,7 @@ async def read_profiles(conn: asyncpg.Connection) -> list[dict[str, Any]]:
     """Every Agent Profile, its runtime by name and its model's complete natural key."""
     rows = await conn.fetch(
         "SELECT a.id, a.name, r.name AS runtime, p.name AS provider, m.name AS model, m.protocol, a.effort, a.agent_teams, a.web_search, "
-        "a.custom_prompt, a.builtin, fallback.name AS fallback "
+        "a.engine_options, a.custom_prompt, a.builtin, fallback.name AS fallback "
         "FROM agent_profiles a JOIN agent_runtimes r ON r.id = a.runtime_id "
         "JOIN llm_models m ON m.id = a.model_id JOIN llm_providers p ON p.id = m.provider_id "
         "LEFT JOIN agent_profiles fallback ON fallback.id = a.fallback_profile_id "
@@ -155,7 +155,9 @@ async def read_projects(conn: asyncpg.Connection) -> list[dict[str, Any]]:
     from .projects import EXECUTION_COLUMNS
 
     rows = await conn.fetch(
-        f"SELECT id, name, description, background, default_workflow, skill_proposals, acceptance_checks, memory_closeout, {', '.join(EXECUTION_COLUMNS)} FROM projects "
+        f"SELECT id, name, description, background, default_workflow, skill_proposals, acceptance_checks, memory_closeout, "
+        f"ladder, ladder_strong_profile, ladder_repeat, sandbox_exemption, sandbox_exemption_reason, "
+        f"{', '.join(EXECUTION_COLUMNS)} FROM projects "
         "ORDER BY lower(name)"
     )
     return [dict(row) for row in rows]

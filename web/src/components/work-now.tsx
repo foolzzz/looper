@@ -180,7 +180,7 @@ export function WorkNow({ task, messages, onGateChanged }: {
           {open ? "收起" : "展开"}
         </Button>
       </div>
-      <p data-now-state className={cn("text-sm [overflow-wrap:anywhere]", !open && "max-[800px]:line-clamp-1")}>{copy.state}</p>
+      <p data-now-state title={copy.state} className={cn("text-sm [overflow-wrap:anywhere]", !open && "max-[800px]:line-clamp-1")}>{copy.state}</p>
       {copy.errorDetail && (
         <details data-now-error className="text-sm">
           <summary className="min-h-11 cursor-pointer py-2 text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring">详情</summary>

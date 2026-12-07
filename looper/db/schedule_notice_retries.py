@@ -23,6 +23,50 @@ from . import schedules as db_schedules
 Db = asyncpg.Pool | asyncpg.Connection
 
 _TERMINAL = ("sent", "uncertain", "gave_up", "superseded", "dashboard")
+# An unknown send queued again after a delivery outage. The mark is not a new state (the check constraint
+# stays), and it is not a channel error: flip and the recovery claim treat this pending row differently from a
+# refusal, which is still superseded when the schedule recovers. A later failure keeps this mark, so closing
+# the episode does not supersede the row.
+RESEND_MARK = "retry-unknown:"
+# A marked resend that will not be tried again. Not a channel error: the recovery's supplement reads it.
+FAILED_RESEND_MARK = "resend-failed:"
+
+
+def resend_pending(error: str | None) -> bool:
+    """Whether ``error`` is an unknown send that is waiting to go out again."""
+    return bool(error) and error.startswith(RESEND_MARK)
+
+
+def marked_error(error: str | None) -> str:
+    body = error or ""
+    return body if body.startswith(RESEND_MARK) else RESEND_MARK + body
+
+
+def unmarked_error(error: str | None) -> str | None:
+    if error and error.startswith(RESEND_MARK):
+        return error[len(RESEND_MARK):] or None
+    return error
+
+
+def failed_resend(error: str | None) -> bool:
+    """Whether ``error`` is a queued resend that ended without delivery."""
+    return bool(error) and error.startswith(FAILED_RESEND_MARK)
+
+
+def failed_resend_error(error: str | None) -> str:
+    body = unmarked_error(error) or ""
+    if body.startswith(FAILED_RESEND_MARK):
+        return body
+    return FAILED_RESEND_MARK + body
+
+
+def _episode_shift(counter: Any | None, row: Any) -> tuple[bool, bool]:
+    """``(a later episode replaced this row, this alert's own episode has closed)``."""
+    if counter is None:
+        return False, False
+    newer = counter["episode"] > row["episode"]
+    closed = row["role"] == "alert" and not counter["is_open"] and not newer
+    return newer, closed
 
 
 @asynccontextmanager
@@ -61,7 +105,8 @@ async def flip(db: Db, schedule_id: str, kind: str, *, opened: bool, now: dateti
                              "a new failure period started", now)
         else:
             await _supersede(conn, "schedule_id = $1 AND kind = $2 AND episode = $3 AND role = 'alert'",
-                             (schedule_id, kind, episode), "the schedule recovered before this alert was sent", now)
+                             (schedule_id, kind, episode), "the schedule recovered before this alert was sent", now,
+                             keep_resend=True)
         await conn.execute(
             "INSERT INTO schedule_notice_retries (schedule_id, kind, episode, role, state, retries, failures, text, "
             "created_at, updated_at) VALUES ($1, $2, $3, $4, 'pending', 0, $5, '', "
@@ -76,14 +121,18 @@ def outbox_kind(row: Any) -> str:
 
 
 async def _supersede(conn: asyncpg.Connection, where: str, args: tuple[Any, ...], reason: str,
-                     now: datetime | None) -> None:
+                     now: datetime | None, *, keep_resend: bool = False) -> None:
     """Supersede the ``pending`` rows matching ``where``, under the caller's episode lock.
 
     A written row (it has a due time) that no send had tried (no error) would otherwise leave no trace: record it.
     A tried one has its ``failed`` records, and ``fill``'s caller records one written after this.
+    ``keep_resend`` leaves an unknown send that is already queued to go out again (the schedule recovered while
+    that retry was still waiting). A new failure period still supersedes it.
     """
+    waiting = f" AND COALESCE(error, '') NOT LIKE '{RESEND_MARK}%'" if keep_resend else ""
     rows = await conn.fetch(
-        f"SELECT * FROM schedule_notice_retries WHERE {where} AND state = 'pending' ORDER BY episode, role FOR UPDATE",
+        f"SELECT * FROM schedule_notice_retries WHERE {where} AND state = 'pending'{waiting} "
+        "ORDER BY episode, role FOR UPDATE",
         *args)
     for row in rows:
         await conn.execute(
@@ -145,8 +194,9 @@ async def claim_for_send(db: Db, retry_id: int, now: datetime, *, channel: str,
     was written for, so a send that gives no result is recorded under them.
 
     The first claim does not count a retry. A later one does, once a previous attempt has failed. A recovery whose
-    alert has not settled (``pending`` or ``sending``) stays ``pending`` and is not counted: the next pass tries
-    again. The returned alert row, when there is one, is read under the same lock, so the supplement matches it.
+    alert has not settled stays ``pending`` and is not counted: the next pass tries again. An alert that is
+    ``pending`` only because an unknown send is queued to go out again does not block that recovery. ``sending``
+    still does. The returned alert row, when there is one, is read under the same lock, so the supplement matches it.
     """
     async with _transaction(db) as conn:
         row = await conn.fetchrow("SELECT * FROM schedule_notice_retries WHERE id = $1", retry_id)
@@ -162,7 +212,8 @@ async def claim_for_send(db: Db, retry_id: int, now: datetime, *, channel: str,
                 "SELECT * FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 AND episode = $3 "
                 "AND role = 'alert' FOR UPDATE", row["schedule_id"], row["kind"], row["episode"])
             if alert is not None and alert["state"] not in _TERMINAL:
-                return None
+                if not (alert["state"] == "pending" and resend_pending(alert["error"])):
+                    return None
         retries = row["retries"] + (1 if row["retries"] or row["error"] is not None else 0)
         claimed = await conn.fetchrow(
             "UPDATE schedule_notice_retries SET state = 'sending', retries = $2, next_attempt_at = NULL, "
@@ -178,9 +229,12 @@ async def finish_send(db: Db, retry_id: int, *, outcome: str, error: str | None,
                       rejected_state: str, rejected_at: datetime | None) -> str:
     """Settle a ``sending`` row. A missing row was deleted with its schedule and is ``superseded``.
 
-    ``sent`` and ``unknown`` land as ``sent`` and ``uncertain``. A refusal is ``rejected_state`` unless a later
-    episode of this kind has opened, or the row is an alert whose episode has closed: then it is ``superseded``
-    and is not queued again.
+    ``sent`` lands as ``sent``. ``unknown`` lands as ``uncertain``, unless the caller asked for the refusal backoff
+    (``rejected_state`` ``pending`` or ``gave_up``): then it follows a refusal, and a ``pending`` one keeps
+    ``RESEND_MARK`` on its error so a recovery can tell it is still going out. A later episode supersedes that
+    retry. An alert whose own episode has closed is superseded too, except a row already marked for resend:
+    that one stays ``pending`` on the backoff, and when the caller is no longer asking for another try it lands
+    ``gave_up`` (not delivered), not ``superseded``. A plain unknown stays ``uncertain``.
     """
     async with _transaction(db) as conn:
         row = await conn.fetchrow("SELECT * FROM schedule_notice_retries WHERE id = $1", retry_id)
@@ -192,17 +246,26 @@ async def finish_send(db: Db, retry_id: int, *, outcome: str, error: str | None,
             return "superseded"
         if row["state"] != "sending":
             return row["state"]
+        newer, closed = _episode_shift(counter, row)
+        marked = resend_pending(row["error"])
         if outcome == "sent":
             state, nxt, err = "sent", None, None
-        elif outcome == "unknown":
-            state, nxt, err = "uncertain", None, error
-        else:
-            over = counter is not None and (
-                counter["episode"] > row["episode"] or (row["role"] == "alert" and not counter["is_open"]))
-            if over:
-                state, nxt, err = "superseded", None, error
+        elif marked and not newer:
+            # Closing the episode does not drop a resend the recovery already described as going out.
+            if rejected_state == "pending":
+                state, nxt, err = "pending", rejected_at, marked_error(error)
+            elif closed:
+                state, nxt, err = "gave_up", None, failed_resend_error(error)
             else:
                 state, nxt, err = rejected_state, rejected_at, error
+        elif outcome == "unknown" and rejected_state == "uncertain":
+            state, nxt, err = "uncertain", None, error
+        elif newer or closed:
+            state, nxt, err = "superseded", None, error
+        elif outcome == "unknown" and rejected_state == "pending":
+            state, nxt, err = "pending", rejected_at, marked_error(error)
+        else:
+            state, nxt, err = rejected_state, rejected_at, error
         await conn.execute(
             "UPDATE schedule_notice_retries SET state = $2, error = $3, next_attempt_at = $4, updated_at = $5 "
             "WHERE id = $1", retry_id, state, err, nxt, now)

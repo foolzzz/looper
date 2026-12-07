@@ -446,9 +446,56 @@ def _read_token() -> str:
 
 def _login_arguments(parser: Parser) -> None:
     parser.add_argument("--url", default=DEFAULT_URL, help="the address of the dashboard (default: %(default)s)")
+    parser.add_argument("--local", action="store_true",
+                        help="make this machine's own API client token from the server's runtime root, "
+                             "instead of reading one")
+    parser.add_argument("--runtime-root", default=None, metavar="PATH",
+                        help="with --local: the server's state directory (default ~/.looper)")
+    parser.add_argument("--force", action="store_true", help="with --local: replace an existing client file")
+
+
+def login_local(runtime_root: Path, client_path: Path, *, force: bool = False) -> str:
+    """Make an API client for this machine on the server that holds ``runtime_root`` and save its token (0600) to
+    ``client_path``. The operator token is only sent, over loopback, to the server whose address that root names, and
+    is never written to the client file. An existing client file is kept unless ``force``."""
+    from looper.agents import operator_auth, server_address
+
+    if client_path.exists() and not force:
+        return f"{client_path} exists; kept (loopercli login --local --force replaces it)"
+    try:
+        host, port = server_address.read(runtime_root)
+        operator = operator_auth.load_token(runtime_root)
+    except (OSError, ValueError, operator_auth.OperatorTokenError) as exc:
+        raise ClientError(f"cannot read the server's address or token in {runtime_root}: {exc}") from None
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    url = check_url(f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}")
+    api = Api(url, operator)
+    name = "loopercli local"
+    for _ in range(2):
+        status, answer = api.call("POST", f"{API_PREFIX}/clients/create", {"name": name})
+        if status != 409:
+            break
+        name = f"loopercli local {secrets.token_hex(3)}"
+    result = answer.get("result") if isinstance(answer.get("result"), dict) else {}
+    token = result.get("token")
+    if status != 200 or answer.get("status") != "ok" or not isinstance(token, str):
+        error = answer.get("error") if isinstance(answer.get("error"), dict) else {}
+        raise Unreachable(f"Looper at {url} did not make a client: {error.get('message') or f'HTTP {status}'}")
+    # The token is checked before it is saved, as `loopercli login` does.
+    status, answer = Api(url, token).call("GET", f"{API_PREFIX}/whoami")
+    if status != 200 or (answer.get("result") or {}).get("principal") != "client":
+        raise Unreachable(f"Looper at {url} did not accept the new client's token")
+    write_client(client_path, url, token)
+    return f'signed in as API client "{name}"; wrote {client_path}'
 
 
 def _login(args: argparse.Namespace, ctx: Context) -> int:
+    if args.local:
+        from looper.ops_config import runtime_root
+
+        root, _ = runtime_root(args.runtime_root)
+        print(login_local(root, ctx.client_file, force=args.force))
+        return EXIT_OK
     try:
         url = check_url(args.url)
     except ClientError as exc:
@@ -556,10 +603,12 @@ def _clients(args: argparse.Namespace, ctx: Context) -> int:
 
 
 def _doctor_arguments(parser: Parser) -> None:
-    pass
+    _operator_arguments(parser)  # the self checks read the server's settings: an API client may not run them
 
 
 def _doctor(args: argparse.Namespace, ctx: Context) -> int:
+    if not ctx.operator:
+        _use_operator(args, ctx)
     op = _online_operation(ctx, "system.check")
     status, answer = ctx.api().call(op.method, op.path, {})
     code = finish(status, answer, ctx.as_json, ctx.session)
@@ -567,6 +616,67 @@ def _doctor(args: argparse.Namespace, ctx: Context) -> int:
                                for check in answer.get("result", {}).get("checks", [])):
         return EXIT_ERROR
     return code
+
+
+def _system_arguments(parser: Parser) -> Any:
+    commands = parser.add_subparsers(dest="system_command", required=True)
+    health = commands.add_parser("health",
+        help="Read the server's liveness; a degraded start prints the database outage and the recovery hint")
+    health.add_argument("--url", default=DEFAULT_URL, help="the running service's loopback address (default: %(default)s)")
+    # OpenAPI may add subcommands (overview, status, drain, ...) while health keeps its hand-written parser.
+    return commands
+
+
+def _system(args: argparse.Namespace, ctx: Context) -> int:
+    # The degraded liveness route answers without a credential; when a client file exists, send its token so the
+    # same command also reads the full liveness projection of a healthy server.
+    from looper.agents.degraded import HEALTH_PATH, describe_degraded_health, is_degraded_health
+
+    url = check_url(args.url)
+    token = ""
+    try:
+        _, token = read_client(ctx.client_file)
+    except CliError:
+        pass
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url + HEALTH_PATH, data=b"{}", headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
+            status_code, payload = response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        status_code = exc.code
+        try:
+            payload = json.loads(exc.read())
+        except ValueError:
+            payload = None
+    except (OSError, http.client.HTTPException) as exc:
+        raise Unreachable(f"Looper at {url} did not answer: {exc}") from None
+    if not isinstance(payload, dict):
+        raise Unreachable(f"Looper at {url} answered HTTP {status_code} without a JSON object; is that a Looper?")
+    if ctx.as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    if is_degraded_health(payload):
+        if not ctx.as_json:
+            lines = describe_degraded_health(payload)
+            print("state      " + lines[0])
+            for line in lines[1:]:
+                print("           " + line)
+        # The process answers but the service is not healthy: a non-zero exit lets scripts and monitors notice.
+        return EXIT_ERROR
+    if payload.get("status") == "ok":
+        if not ctx.as_json:
+            result = payload.get("result", payload)
+            scheduler = result.get("scheduler") or {}
+            print(f"state      running; scheduler running={scheduler.get('running')}; version={result.get('version', '?')}")
+        return EXIT_OK
+    if not ctx.as_json:
+        raise Unreachable(
+            f"Looper at {url} answered HTTP {status_code}: run this on the server's machine or sign in to the "
+            "dashboard for the full liveness projection")
+    return EXIT_ERROR
 
 
 def _config_arguments(parser: Parser) -> Any:
@@ -588,6 +698,9 @@ def _config_arguments(parser: Parser) -> Any:
 
 
 def _config(args: argparse.Namespace, ctx: Context) -> int:
+    # Export and import carry the whole configuration (secrets included): the operator's, not an API client's.
+    if not ctx.operator:
+        _use_operator(args, ctx)
     if args.config_command == "export":
         name = "config.export"
         body = {"include_projects": args.include_projects, "include_secrets": args.include_secrets}
@@ -1664,6 +1777,7 @@ HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("auth", "Manage the password and browser sessions using a transient operator token", _auth_arguments, _auth),
     HandCommand("clients", "Manage API clients using a transient operator token", _clients_arguments, _clients),
     HandCommand("doctor", "Run the service's self checks, including pg_dump", _doctor_arguments, _doctor),
+    HandCommand("system", "Read the server's liveness, including the degraded start state", _system_arguments, _system),
     HandCommand("config", "Export or preview and apply configuration through the running service",
                 _config_arguments, _config),
     HandCommand("llm-requests", "Read and export recorded model requests using an operator token",
@@ -1759,7 +1873,8 @@ def _add_property(parser: Parser, name: str, schema: Mapping[str, Any]) -> None:
         parser.add_argument(flag, type=_json_value, metavar="JSON", **common)
 
 
-def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[str, str] | None = None) -> None:
+def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[str, str] | None = None,
+                   omit: tuple[str, ...] = ()) -> None:
     parser.set_defaults(_generated=operation)
     if operation.operator_only:
         if "url" in operation.properties:
@@ -1774,7 +1889,7 @@ def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[
     parser.add_argument("--body", metavar="PATH", default=argparse.SUPPRESS,
                         help="a JSON object (file, or '-' for stdin) used as the base; options override its keys")
     for name, schema in operation.properties.items():
-        if name not in ("body", "help"):
+        if name not in ("body", "help", *omit):
             if operation.path == API_PREFIX + "/llmrec_settings/update" and name == "enabled":
                 # Accept the documented explicit value while keeping the existing switch forms.
                 parser.add_argument("--enabled", type=_boolean_value, nargs="?", const=True,
@@ -1921,7 +2036,7 @@ def _create_title(requirement: str) -> str:
 def _run_create(args: argparse.Namespace, ctx: Context) -> int:
     operation: Generated = args._generated
     start: Generated | None = args._start_operation
-    if args.start and start is None:
+    if args.start_after and start is None:
         raise UsageError("this Looper version has no task_control.start operation; upgrade the service")
     body = request_body(args, operation)
     if not isinstance(body.get("project"), str) or not body["project"].strip():
@@ -1936,12 +2051,12 @@ def _run_create(args: argparse.Namespace, ctx: Context) -> int:
         raise CliError("the create response has no task id; cannot identify the new task")
     if answer.get("status") == "ok" and not ctx.as_json:
         print(task_id, flush=True)
-        if not args.start:
+        if not args.start_after:
             print(f"ready; start it with: loopercli start {task_id}")
             return EXIT_OK
-    if not args.start or answer.get("status") != "ok":
+    if not args.start_after or answer.get("status") != "ok":
         code = finish(status, answer, ctx.as_json, ctx.session)
-        if args.start and answer.get("status") == "needs_confirmation":
+        if args.start_after and answer.get("status") == "needs_confirmation":
             print("--start applies after loopercli confirm; then run loopercli start TASK with the new task id.",
                   file=sys.stderr if ctx.as_json else sys.stdout)
         return code
@@ -2017,8 +2132,9 @@ def _add_aliases(commands: Any, found: Mapping[tuple[str, str], Generated], take
                               "Omit for the project's default.",
             "base": "Branch, tag or commit for a worktree task (default: the directory's checked-out revision).",
             "profiles": "Agent Profile ids or names for the task's roles (JSON object).",
-        })
-        sub.add_argument("--start", action="store_true", help="start the new task after successful creation")
+        }, omit=("start",))  # --start below creates, then starts with task_control.start
+        sub.add_argument("--start", dest="start_after", action="store_true",
+                         help="start the new task after successful creation")
         sub.set_defaults(_run=_run_create, _start_operation=found.get(("task-control", "start")),
                          _usage=sub.format_usage())
     if (sub := alias("list", ("tasks", "list"), "List tasks (the options of tasks list)")) is not None:

@@ -7,11 +7,25 @@ from ...db import role_configs
 from .. import agent_settings, api_v1, env_guard
 from ..acp_guards import refuse_client_selection
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _OBJ, _NULL_OBJ
+from ..model_uses import Incompatibility
+from ..turn_request_cap import MAX_TURNS_LIMIT
+from ..task_manager_runtime import NO_SANDBOX_NOTICE_REASON
 from ..ops import ErrorCode, OpError
 from ..ops.config import answered
 from ..ops.settings import _Place, _checked, _layers, _raises_a_cap, _shown_value, LIMIT_NOTE
 
-ROLE = {"type": "string", "enum": [role.value for role in agent_settings.GLOBAL_ROLES]}
+_SETTING_WARNING = _object({
+    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
+                                          NO_SANDBOX_NOTICE_REASON]},
+    "message": _STR, "fixes": _array(_STR),
+}, closed=True)
+
+# The shared role list: role configurations (prompt, turns, timeout, Enabled), profiles and the registry.
+ROLE = {"type": "string", "enum": [role.value for role in agent_settings.GLOBAL_ROLES
+                                   if role is not agent_settings.AgentType.TASK_MANAGER]}
+# The roles with a global settings layer. The task Manager is here only: it has no role configuration row that
+# its launch reads, so ``roles.*`` does not take it.
+GLOBAL_ROLE = {"type": "string", "enum": [role.value for role in agent_settings.GLOBAL_ROLES]}
 SETTING_LAYER = {"type": "string", "enum": ["builtin", "system", "role", "project", "role_project"]}
 SETTING_SOURCE = {"type": "string", "enum": [*SETTING_LAYER["enum"], "session", "profile", "task",
                                            "planner_task", "planner_step"]}
@@ -50,26 +64,40 @@ SETTING_LIMITS = _object({
     "budget_max_usd": {"type": "number"}, "concurrency_max": _INT,
 }, closed=True)
 LAYER_STATE = _object({"values": LAYER_VALUES, "effective": EFFECTIVE_SETTINGS}, closed=True)
+# What a save of the processor's profile adds when a subscription's next run goes to another provider.
+PROVIDER_NOTICES = {
+    "notices": _array(_object({
+        "kind": {"const": "processor_provider_change"}, "provider_id": _STR, "provider": _STR,
+        "previous_provider": _NULL_STR, "schedule_id": _STR, "schedule_name": _STR, "project_id": _STR,
+        "max_events": _INT, "max_age_minutes": _INT}, closed=True)),
+    "notices_omitted": _INT,
+}
 AGENT_SETTINGS = _object({
     "limits": SETTING_LIMITS,
     "system": _object({**LAYER_STATE["properties"], "boundaries": _object({
         "value": _STR, "source": {"enum": ["builtin", "system"]}}, closed=True)}, closed=True),
-    "roles": _object({role: LAYER_STATE for role in ROLE["enum"]}, closed=True),
-}, closed=True)
+    "roles": _object({role: LAYER_STATE for role in GLOBAL_ROLE["enum"]}, closed=True),
+    **PROVIDER_NOTICES,
+    "warnings": _array(_SETTING_WARNING),
+}, ["limits", "system", "roles"], closed=True)
 PROJECT_AGENT_SETTINGS = _object({
     "project_id": _STR, "limits": SETTING_LIMITS,
     "project": _object({"values": LAYER_VALUES}, closed=True),
     "roles": _object({role.value: LAYER_STATE for role in agent_settings.PROJECT_ROLES}, closed=True),
-}, closed=True)
+    **PROVIDER_NOTICES,
+}, ["project_id", "limits", "project", "roles"], closed=True)
 ROLE_CONFIG_PATCH = _object({
-    "display_name": _STR, "enabled": _BOOL, "system_prompt": _STR, "max_turns": _INT,
+    "display_name": _STR, "enabled": _BOOL, "system_prompt": _STR,
+    "max_turns": {"type": "integer", "minimum": 0, "maximum": MAX_TURNS_LIMIT},
     "timeout_seconds": _INT, "extra_args": _NULL_OBJ, "metadata": _NULL_OBJ,
 }, [], closed=True)
 ROLE_CONFIG_PATCH["description"] = (
+    "max_turns is a whole number from 0 to 100000: the Claude Code CLI's turn limit (0: none) and, on the DSH, Pi "
+    "and API runtimes, the model requests one turn or one-shot run may make (0: the default, 10000). "
     "Only role config fields are writable. role/default_prompt/created_at/updated_at are read-only; "
     "runtime/llm_profile_id were removed. For harness_prompt/model/max_concurrency use "
     "agent_settings.update_role (POST /api/v1/agent_settings/update_role); select model via profile_id.")
-ROLE_CONFIG = _object({"role": ROLE, **ROLE_CONFIG_PATCH["properties"], "default_prompt": _STR,
+ROLE_CONFIG = _object({"role": ROLE, **{**ROLE_CONFIG_PATCH["properties"], "max_turns": _INT}, "default_prompt": _STR,
                        "created_at": _STR, "updated_at": _STR}, closed=True)
 
 RESULTS = {"settings.set": _object({
@@ -80,6 +108,7 @@ RESULTS = {"settings.set": _object({
     "manager_session": _object({"selected": {"anyOf": [
         _object({"profile_id": _STR, "name": _STR}, closed=True), {"type": "null"}]}}, closed=True),
     "note": _STR,
+    **PROVIDER_NOTICES,
 }, ["layer", "changes", "effective"], closed=True)}
 
 
@@ -101,7 +130,7 @@ OPERATIONS = (
     _operation("agent_settings.update_system", "Update the shared defaults every role inherits.",
                _object({"values": LAYER_UPDATE}, closed=True), AGENT_SETTINGS, "high", True),
     _operation("agent_settings.update_role", "Update a global role's inherited settings.",
-               _object({"role": ROLE, "values": LAYER_UPDATE}, closed=True), AGENT_SETTINGS, "write", True),
+               _object({"role": GLOBAL_ROLE, "values": LAYER_UPDATE}, closed=True), AGENT_SETTINGS, "write", True),
 )
 
 
@@ -186,7 +215,7 @@ async def run(server, operation, arguments, principal, headers):
         return await answered(agent_settings.settings_view())
     if name == "agent_settings.update_system":
         return await answered(agent_settings.update_system(data))
-    result = await answered(agent_settings.update_role(arguments["role"], data))
+    result = await answered(agent_settings.update_role(arguments["role"], data, operator=principal.kind == "operator"))
     if "max_concurrency" in values:
         await server._recheck_concurrency()
     return result

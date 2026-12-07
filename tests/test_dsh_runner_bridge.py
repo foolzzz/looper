@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from dsh_installed_stand_in import MessagesServer, Reply
-from dsh_runner_support import guard_env, raw_runner, require_dsh
+from dsh_runner_support import bare, guard_env, raw_runner, require_dsh
 from looper.agents.runtimes.runner import protocol as p
 from looper.agents.runtimes.runner.bridge import RunnerBridge
 from looper.agents.runtimes.runner.turn import RunnerTurn
@@ -74,7 +74,7 @@ def test_old_authorization_reply_cannot_interrupt_resumed_turn(tmp_path, monkeyp
                     else:
                         # Forced cancellation already released the SDK session;
                         # retain the host entry and reload its durable id.
-                        assert await bridge.request("session/load", {**params, "session_id": sid}) == {
+                        assert bare(await bridge.request("session/load", {**params, "session_id": sid})) == {
                             "session_id": sid, "resumed": True}
 
                     new_events = []

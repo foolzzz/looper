@@ -16,6 +16,7 @@ from typing import Any
 
 from ..db import profile_blocks as blocks
 from ..db import system_settings as db_settings
+from .ops import OpError
 
 ENABLED_KEY = "manager.profile.enabled"
 logger = logging.getLogger(__name__)
@@ -405,7 +406,11 @@ def _kind_pieces(lines: list[tuple[int, str]], rel: str, skipped: list[dict[str,
 
 def _about_pieces(root: Path, path: Path, skipped: list[dict[str, str]]) -> list[Piece]:
     rel = _rel(root, path)
-    _, lines = _note_lines(_read(root, path), rel)
+    return _about_text_pieces(_read(root, path), rel, skipped)
+
+
+def _about_text_pieces(text: str, rel: str, skipped: list[dict[str, str]]) -> list[Piece]:
+    _, lines = _note_lines(text, rel)
     pieces: list[Piece] = []
     seen: set[str] = set()
     for heading, line_no, chunk in _sections(lines, 2):
@@ -487,6 +492,18 @@ def compile_profile(root: Path, *, source: str | None = None, cap: int = CAP,
     pieces = _about_pieces(root, about, skipped) if about is not None else []
     for note in notes:
         pieces.extend(_rule_pieces(root, note, skipped))
+    return _finish(pieces, skipped, cap, shared_only)
+
+
+def compile_note(text: str, rel: str, *, cap: int = CAP, shared_only: bool = False) -> Compiled:
+    """The profile of one note whose text the caller already read (the obs-srv backend has no local folder)."""
+    if cap < 1:
+        raise ProfileError("cap must be positive")
+    skipped: list[dict[str, str]] = []
+    return _finish(_about_text_pieces(text, rel, skipped), skipped, cap, shared_only)
+
+
+def _finish(pieces: list[Piece], skipped: list[dict[str, str]], cap: int, shared_only: bool) -> Compiled:
     _reject_duplicates(pieces)
     if shared_only:
         pieces = [piece for piece in pieces if piece.shared]
@@ -510,11 +527,14 @@ async def compiled_profile(*, shared_only: bool = False) -> Compiled | None:
     from . import vault
 
     try:
-        config, problem = await vault.load()
+        config, problem = await vault.load_any()
         if problem:
             raise ProfileError(problem)
         if config is None:
             return None
+        if config.backend == vault.OBS_SRV:
+            return compile_note(await vault.read_text(config, config.profile_source), config.profile_source,
+                                shared_only=shared_only)
         return compile_profile(config.path, source=config.profile_source, shared_only=shared_only)
     except Exception:
         logger.warning("operator profile is unavailable; omitting it", exc_info=True)
@@ -545,7 +565,7 @@ async def profile_view() -> dict[str, Any]:
 async def source_view() -> dict[str, Any]:
     from . import vault
 
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if problem:
         raise ProfileError(problem)
     return {"source": config.profile_source if config else None}
@@ -554,13 +574,21 @@ async def source_view() -> dict[str, Any]:
 async def bound_source(value: str | None) -> str:
     from . import vault
 
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if config is None:
         raise ProfileError(problem or "knowledge vault is not configured", reason="vault_unconfigured")
     source = vault.DEFAULT_PROFILE_SOURCE if value is None else value
     try:
-        if value is not None:
+        if value is not None and config.backend == vault.OBS_SRV:
+            if problem := vault._path_problem(source):
+                raise ValueError(f"profile_source {problem}")
+            if Path(source).suffix.lower() != ".md":
+                raise ValueError("profile_source must name one Markdown (.md) file")
+            await vault.read_text(config, source)
+        elif value is not None:
             vault.profile_path(config.path, source)
+    except OpError as exc:
+        raise ProfileError(f"profile_source cannot be read: {exc}") from exc
     except (ValueError, OSError, RuntimeError) as exc:
         raise ProfileError(str(exc)) from exc
     return source
@@ -572,10 +600,19 @@ async def update_source(value: str | None) -> dict[str, Any]:
     from .projects import RequestError
 
     source = await bound_source(value)
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if config is None:
         raise ProfileError(problem or "knowledge vault is not configured", reason="vault_unconfigured")
     try:
+        if config.backend == vault.OBS_SRV:
+            await vault.update_settings({
+                "backend": vault.OBS_SRV, "obs_srv_url": config.obs_url, "writable": list(config.writable),
+                "rules_file": config.rules_file, "manager_read": config.manager_read,
+                "obs_srv_vault": config.vault_name, "obs_srv_root": config.root,
+                **({"obs_srv_scope": vault.WHOLE_VAULT} if config.whole_vault else {}),
+                # No token named: the stored one stays.
+                **({"profile_source": source} if value is not None else {})})
+            return {"source": source}
         await vault.update_settings({
             "path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
             "manager_read": config.manager_read, **({"profile_source": source} if value is not None else {})})
@@ -595,12 +632,110 @@ async def enabled() -> bool:
     return (await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY) == "true"
 
 
-async def settings_view() -> dict[str, bool]:
-    return {"enabled": await enabled()}
+async def settings_view() -> dict[str, Any]:
+    from . import session_routing
+    from .channels.operator_ids import missing
+    from .managers_api import DEFAULT_MANAGER_ID
+
+    is_on = await enabled()
+    reason = session_routing.isolation_reason(DEFAULT_MANAGER_ID)
+    view: dict[str, Any] = {"enabled": is_on, "group_turns_isolated": reason is not None,
+                            "group_isolation_reason": None if reason is None else reason.value}
+    if is_on:
+        # Only while the stored switch is on: the dashboard notice names bots whose group turns cannot tell the
+        # operator apart. With the switch off the view stays byte-identical to the old contract.
+        view["missing_operator_ids"] = [
+            {"channel_id": bot.channel_id, "channel_type": bot.channel_type, "name": bot.name}
+            for bot in await missing()]
+    return view
 
 
-async def update_enabled(value: bool | None) -> dict[str, bool]:
+async def update_enabled(value: bool | None) -> dict[str, Any]:
+    """Store the switch, then apply it in memory (a failed write leaves the setting and the memory as they were).
+    Turning it on also records, in the same write, that main's current session holds the profile (the rule is: once
+    the profile has been on, group turns stay out of main until main starts a new session). Turning it off does not
+    end the group isolation while that flag stands. When memory says main holds the profile but the row is missing
+    (a failed startup backfill), turning it off stores the row in the same write, so a restart cannot lose the flag;
+    if that write cannot be made the switch stays as it was and the change is refused."""
     if value is not None and not isinstance(value, bool):
         raise ProfileError("enabled must be true, false or null")
-    await db_settings.put_settings({ENABLED_KEY: None if value is None else str(value).lower()})
-    return await settings_view()
+    from . import session_routing
+
+    values: dict[str, str | None] = {ENABLED_KEY: None if value is None else str(value).lower()}
+    if value is True:
+        values[session_routing.PROFILE_HELD_KEY] = "true"
+    if value is not True and session_routing.main_holds_profile():
+        key = session_routing.PROFILE_HELD_KEY
+        try:
+            if (await db_settings.get_settings([key])).get(key) != "true":
+                values[key] = "true"
+            await db_settings.put_settings(values)
+        except Exception as exc:
+            logger.warning("could not turn the operator profile off together with its held flag", exc_info=True)
+            raise ProfileError("the operator profile could not be turned off: the flag that keeps group turns out "
+                               "of main could not be stored; try again") from exc
+    else:
+        await db_settings.put_settings(values)
+    session_routing.set_profile_isolation(value is True)
+    if value is True:
+        session_routing.set_main_holds_profile(True)
+    view = await settings_view()
+    if value is True:
+        # Advisory only: the switch is already stored. A runtime without the platform-tools mode would refuse
+        # the isolated group sessions this switch creates, so name the fixes next to the confirmation.
+        from .model_uses import manager_restricted_session_warning
+
+        if warning := await manager_restricted_session_warning():
+            view["warnings"] = [warning]
+    return view
+
+
+async def backfill_held(stored: Mapping[str, str]) -> None:
+    """At startup, with the switch stored on and no flag row (an instance upgraded with the profile on: it has been
+    in main's input since it shipped), record that main holds it. A failed write still holds the flag in memory:
+    the safe direction is to keep group turns out of main."""
+    from . import session_routing
+
+    if stored.get(ENABLED_KEY) != "true" or stored.get(session_routing.PROFILE_HELD_KEY) == "true":
+        return
+    session_routing.set_main_holds_profile(True)
+    try:
+        await db_settings.put_settings({session_routing.PROFILE_HELD_KEY: "true"})
+    except Exception:
+        logger.warning("could not store that main holds the operator profile; kept in memory", exc_info=True)
+
+
+_persist_failure_logged = False
+
+
+async def mark_main_holds() -> None:
+    """Record, before profile content first enters main's input, that main's current session holds it. The write
+    comes first and may raise: the caller then injects nothing. It survives a restart. When memory already says held
+    (a failed startup backfill), the missing row is stored now; that write may fail without stopping the turn (turning the profile off stores it
+    too). The write only happens while the profile is being injected: the next main turn that injects it."""
+    global _persist_failure_logged
+    from . import session_routing
+
+    if session_routing.main_holds_profile():
+        key = session_routing.PROFILE_HELD_KEY
+        try:
+            if (await db_settings.get_settings([key])).get(key) != "true":
+                await db_settings.put_settings({key: "true"})
+            _persist_failure_logged = False
+        except Exception:
+            if not _persist_failure_logged:
+                _persist_failure_logged = True
+                logger.warning("could not store that main holds the operator profile; kept in memory", exc_info=True)
+        return
+    await db_settings.put_settings({session_routing.PROFILE_HELD_KEY: "true"})
+    session_routing.set_main_holds_profile(True)
+
+
+async def clear_main_holds() -> None:
+    """Main started a new session (``/new``): it holds no profile now. Stored first; a failed write keeps the flag."""
+    from . import session_routing
+
+    if not session_routing.main_holds_profile():
+        return
+    await db_settings.put_settings({session_routing.PROFILE_HELD_KEY: None})
+    session_routing.set_main_holds_profile(False)

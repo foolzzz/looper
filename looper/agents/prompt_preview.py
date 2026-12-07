@@ -8,6 +8,7 @@ from ..db import agent_setting_layers, project_documents as db_documents
 from .agent_settings import (
     SPAWN_ROLES, AgentType, Launch, index_layers, profile_problem, resolve, system_prompt_mode_choice,
 )
+from .engine_options import NONE as NO_ENGINE_OPTIONS
 from .knowledge import AgentKnowledge, SourceKind, StoredSet, _entry, clipped_index
 from .project_execution import ProjectExecution
 from .profile_registry import AgentProfile, ResolvedAgentProfile, RegistryError, RegistryNotFound
@@ -83,7 +84,7 @@ async def preview(profile_id: str, role: str, project_id: str | None = None) -> 
         notes.append("Injected project instruction files require the task's working directory at launch.")
     else:
         notes.append("Injected project instruction files use the project directory; a task may use another directory.")
-    launch = Launch(settings, knowledge=knowledge, role=agent)
+    launch = Launch(settings, knowledge=knowledge, role=agent, use_id="prompt_preview")
     if agent is AgentType.MANAGER:
         from .tiers.manager import root_adjusted, tools_contract
 
@@ -153,4 +154,6 @@ async def preview(profile_id: str, role: str, project_id: str | None = None) -> 
         "looper_prompt_sha256": system_prompt.sha256, "prompt_layers": system_prompt.layers,
         "blocks": [asdict(block) for block in launch.runtime.prompt_blocks(launch, system_prompt.text, cwd=cwd)],
         "notes": notes,
+        # Read-only: the plugins this profile pins (names, versions, short fingerprints; never the configuration).
+        "engine_options": getattr(profile, "engine_options", NO_ENGINE_OPTIONS).view(),
     }

@@ -26,7 +26,7 @@ def test_existing_profiles_upgrade_with_web_search_enabled_and_preserve_saved_va
             assert await connection.schema_change_pending(old)
             await connection.ensure_schema(old)
             assert [dict(row) for row in await old.fetch("SELECT * FROM agent_profiles ORDER BY id")] == [
-                {**row, "web_search": True} for row in before]
+                {**row, "web_search": True, "engine_options": "{}"} for row in before]
             await connection.ensure_schema(fresh)
             assert await structure(old) == await structure(fresh)
             await old.execute("UPDATE agent_profiles SET web_search = false")

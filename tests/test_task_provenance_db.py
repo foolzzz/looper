@@ -615,6 +615,8 @@ _DIRECT = {(path, writer) for path, writers in {
                                       "agents.profile_registry.update_profile"),
     "agents/v1_domains/global_settings.py": ("agents.agent_settings.update_system",
                                              "agents.agent_settings.update_role"),
+    # the operator's model-use page: it writes the role layer itself, no model asks
+    "agents/model_use_settings.py": ("agents.agent_settings.update_role",),
     "agents/v1_domains/project_settings.py": ("agents.agent_settings.update_project",),
     # the operator's configuration import
     "agents/config_transfer.py": ("agents.projects._create_project_row", "db.config_transfer.write_layer",

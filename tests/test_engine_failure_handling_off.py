@@ -318,6 +318,10 @@ def test_off_matches_each_frozen_item(monkeypatch, agent_db, tmp_path):
     assert actual.keys() == expected["items"].keys()
     for item, fields in expected["items"].items():
         assert actual[item].keys() == fields.keys(), item
+        # These runs omit an init model and now settle with the built-in launch model.
+        for close in fields.get("records", {}).get("finish_record", ()):
+            assert close["fields"]["model"] is None, item
+            close["fields"]["model"] = "opus"
         for field, value in fields.items():
             assert json.loads(json.dumps(actual[item][field], default=str)) == value, (item, field)
     forbidden.assert_not_called()

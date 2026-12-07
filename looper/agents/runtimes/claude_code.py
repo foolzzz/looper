@@ -178,6 +178,8 @@ class ClaudeCodeRuntime(RuntimeAdapter):
     # A PreToolUse hook in --settings, verified against 2.1.329 (the outbound-review RFC, section 17.1): it runs for
     # the built-in tools, MCP tools and subagents' calls, and a JSON deny stops the call, its reason shown to the model.
     tool_hook = True
+    shell_sandbox = True
+    task_manager_launch = True
     # Verified against Claude Code 2.1.285 (claude_cli), no_tools against 2.1.328 (claude_cli.NO_TOOLS_ARGS); its
     # replies follow Looper's contracts by prompt, so no structured_output. Headless /compact on resume
     # was verified with 2.1.329: a manual compact_boundary and a later turn recalling the summary.
@@ -203,6 +205,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
                                     *BACKGROUND_MODEL_VARS})
     # A read-only run refuses what would change files and reports each refusal (claude_cli.read_only_args).
     read_only = ReadOnly.PERMISSIONS
+    can_fork_consult = True
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         if event.get("type") == "system" and event.get("subtype") == "init":
@@ -266,8 +269,10 @@ class ClaudeCodeRuntime(RuntimeAdapter):
                 env[BASE_URL] = launch.llmrec.url
                 env[AUTH_TOKEN] = launch.llmrec.local_token
         hook = launch.tool_hook if launch is not None else None
+        box = launch.shell_sandbox if launch is not None else None
         return claude_cli.isolation_args(cwd, env=env, settings_dir=settings_dir, sealed=sealed,
-                                         hooks=hook.settings() if hook is not None else None)
+                                         hooks=hook.settings() if hook is not None else None,
+                                         sandbox=box.settings() if box is not None else None)
 
     def check_pairing(self, provider: ProviderSpec, model: str, effort: str | None = None, *,
                       executable: str | None = None, launcher: Launcher = Launcher.NATIVE) -> None:
@@ -338,6 +343,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
             NO_TOOLS_ARGS, READ_ONLY_MODE, budget_args, consult_args, knowledge_args, library_args, peer_args,
             permission_args, read_only_args,
         )
+        from ..task_manager_sandbox import SHELL_PERMISSION_ARGS
 
         provider = launch.profile.provider
         budget = budget_args(launch.max_budget_usd) if self.cost_source(provider) is CostSource.RUNTIME else []
@@ -355,7 +361,8 @@ class ClaudeCodeRuntime(RuntimeAdapter):
               consult_args() if launch.consult else
               read_only_args(launch.library, cwd=cwd if cwd is not None else Path.cwd(),
                              add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs))
-              if launch.read_only else permission_args()),
+              if launch.read_only else
+              SHELL_PERMISSION_ARGS if launch.shell_sandbox is not None else permission_args()),
             *peer_args(launch.agent_teams),
             "--model", launch.model,
             *(["--effort", launch.effort] if launch.effort else []),

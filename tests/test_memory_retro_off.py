@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from looper.db.activity import ActivityCategory
+from tests.launch_test_support import launch_use_id
 REVISION = "ad62143e7fc02afa840cd6771a730836d72fed89"
 FOUNDATION_REVISION = "5f03d2929d14d21c6cc69ec053e0230370829f44"
 FIXTURE = Path(__file__).parent / "fixtures" / "memory_retro_off.json"
@@ -92,7 +94,7 @@ async def surfaces(project_mode=None):
             RuntimeSpec("synthetic-runtime", runtime_name, runtime_name, runtime.default_executable, runtime.capabilities),
             model.id, "low", resolved_model=resolved)
         for role in (AgentType.PLANNER, AgentType.WORKER, AgentType.REVIEWER):
-            launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), role)
+            launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), role, use_id=launch_use_id(role))
             values[f"argv:{runtime_name}:{role.value}"] = runtime.launch_args(
                 launch, **({"cwd": Path("/synthetic/project")} if runtime_name == "claude-code" else {}))
             values[f"permission:{runtime_name}:{role.value}"] = {
@@ -168,6 +170,7 @@ def test_disabled_retro_keeps_independent_vault_closeout(monkeypatch, tmp_path):
         call = agent._ask.await_args
         assert call.args[0] is TurnKind.VAULT
         assert _hash(call.args[1]) == json.loads(FIXTURE.read_text())["planner:VAULT"]["sha256"]
-        agent._activity.assert_awaited_once_with("phase", "Vault closeout: Nothing lasting.")
+        agent._activity.assert_awaited_once_with("phase", "Vault closeout: Nothing lasting.",
+                                                 category=ActivityCategory.PROGRESS)
         forbidden.assert_not_awaited()
     asyncio.run(check())

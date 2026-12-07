@@ -137,6 +137,27 @@ def test_send_without_the_profile_passes_nothing_new(tmp_path: Path, monkeypatch
     assert "new_session_profile_id" not in handle.await_args.kwargs
 
 
+_TYPED = {"source": "input", "pasted": False, "parts": [{"kind": "typed", "text": "hello"}]}
+
+
+def test_send_copies_a_typed_composition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    status, _, handle = _send(tmp_path, {"text": "hello", "composition": _TYPED}, monkeypatch)
+    assert status == 200
+    assert handle.await_args.kwargs["composition"] == _TYPED
+
+
+def test_send_without_composition_passes_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, handle = _send(tmp_path, {"text": "hello"}, monkeypatch)
+    assert "composition" not in handle.await_args.kwargs
+
+
+def test_send_refuses_a_composition_that_is_not_the_input_box(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    status, _, handle = _send(tmp_path, {"text": "hello", "composition": {"source": "clipboard", "pasted": True}},
+                              monkeypatch)
+    assert status == 400
+    handle.assert_not_awaited()
+
+
 def test_send_profile_with_other_text_is_400(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     status, payload, handle = _send(tmp_path, {"text": "hello", "new_session_profile_id": "agent-a"}, monkeypatch)
     assert status == 400 and payload["error"]["message"] == "new_session_profile_id goes only with /new to the Manager"

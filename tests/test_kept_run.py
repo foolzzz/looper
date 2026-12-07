@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -19,12 +21,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from looper.agents import keeper, proc_tree
+from looper.agents import keeper, proc_tree, thread_spawn
 from looper.agents.kept_run import DetachKind, KeeperLost, KeptRun, KeptRunState, KeptStdin, KeptStream
 from looper.agents.keeper.client import KeeperClient, KeeperGone
 from looper.agents.keeper.protocol import ErrorCode, KeeperError
 from looper.agents.runtimes import CLAUDE_CODE
-from looper.agents.runtimes.channel import RunStartError
+from looper.agents.runtimes.channel import RunStartError, RunStartTimeout
 from looper.agents.tiers.worker import ProcessRun
 from tests.fake_claude import fake_claude
 from tests.runtime_model_helpers import builtin_launch
@@ -1169,7 +1171,7 @@ def test_a_spawn_fence_refuses_to_launch_a_keeper(tmp_path, monkeypatch):
                          runtime_root=tmp_path, epoch=1, on_stale=lambda reason: None)
         monkeypatch.setattr(proc_tree, '_spawns_fenced', True)
         spawn = AsyncMock(side_effect=AssertionError('fenced keeper started'))
-        monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+        monkeypatch.setattr(thread_spawn, 'start', spawn)
         with pytest.raises(RunStartError, match='fenced'):
             await handle.launch()
         spawn.assert_not_awaited()
@@ -1185,7 +1187,7 @@ def test_fencing_during_connection_sends_no_later_requests(tmp_path, monkeypatch
                          session_dir=None, label='connection fence', run_dir=tmp_path / 'run',
                          runtime_root=tmp_path, epoch=1, on_stale=lambda reason: None)
         process = SimpleNamespace(returncode=None)
-        monkeypatch.setattr(asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
+        monkeypatch.setattr(thread_spawn, 'start', AsyncMock(return_value=process))
 
         async def fenced(*args, **kwargs):
             handle.fence()
@@ -1264,3 +1266,118 @@ def test_detach_waits_for_stdin_without_cancelling_the_write(tmp_path):
                 await asyncio.gather(consumer, return_exceptions=True)
 
     exercise(run())
+
+
+def _starting_run(tmp_path: Path, name: str) -> KeptRun:
+    return KeptRun(CLAUDE_CODE, ['unused'], launch=builtin_launch(), cwd=tmp_path,
+                   session_dir=None, label=f'worker {name}', run_dir=tmp_path / 'runs' / name,
+                   runtime_root=tmp_path / 'runtime', epoch=1, on_stale=lambda reason: None)
+
+
+def test_a_keeper_that_exits_before_its_socket_fails_at_once(tmp_path, monkeypatch):
+    async def run():
+        from looper.agents.kept_run import KEEPER_START_TIMEOUT_S
+
+        assert KEEPER_START_TIMEOUT_S == 30
+        handle = _starting_run(tmp_path, 'w-exit')
+        script = "import sys; sys.stderr.write('early-exit\\n'); sys.stderr.flush(); raise SystemExit(7)\n"
+        monkeypatch.setattr(keeper, 'boot_argv', lambda *_args: [sys.executable, '-I', '-c', script])
+        started = time.monotonic()
+        with pytest.raises(RunStartError) as caught:
+            await handle.launch()
+        elapsed = time.monotonic() - started
+        assert type(caught.value) is RunStartError
+        assert 'exit status 7' in str(caught.value)
+        assert elapsed < 2
+
+    exercise(run())
+
+
+def test_a_keeper_that_never_opens_its_socket_times_out_with_its_log(tmp_path, monkeypatch, caplog):
+    async def run():
+        from looper.agents import kept_run as kept_run_module
+
+        handle = _starting_run(tmp_path, 'w-hang')
+        monkeypatch.setattr(kept_run_module, 'KEEPER_START_TIMEOUT_S', 0.4)
+        directory = handle.run_dir
+        script = (
+            "import json, pathlib, sys, time\n"
+            f"d = pathlib.Path({str(directory)!r})\n"
+            "(d / 'keeper.json').write_text(json.dumps({'state': 'starting', 'marker': 'state-marker'}),"
+            " encoding='utf-8')\n"
+            "sys.stderr.write('log-marker-timeout\\n')\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(30)\n"
+        )
+        monkeypatch.setattr(keeper, 'boot_argv', lambda *_args: [sys.executable, '-I', '-c', script])
+        started = time.monotonic()
+        with caplog.at_level(logging.INFO, logger='looper.agents.kept_run'):
+            with pytest.raises(RunStartTimeout) as caught:
+                await handle.launch()
+        elapsed = time.monotonic() - started
+        message = str(caught.value)
+        assert f"within {kept_run_module.KEEPER_START_TIMEOUT_S} s" in message
+        assert 'log-marker-timeout' in message
+        assert 'state-marker' in message
+        assert 'worker w-hang' in message
+        assert not directory.exists()
+        errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+        assert len(errors) == 1
+        logged = errors[0].getMessage()
+        assert 'log-marker-timeout' in logged
+        assert 'state-marker' in logged
+        assert 'worker w-hang' in logged
+        assert 0.25 <= elapsed < 2
+
+    exercise(run())
+
+
+def test_a_successful_keeper_start_logs_the_socket_delay(tmp_path, caplog):
+    async def run():
+        executable = fake_claude(tmp_path / 'claude', ECHO)
+        directory = tmp_path / 'runs' / 'w1'
+        handle = KeptRun(CLAUDE_CODE, [executable], launch=builtin_launch(), cwd=tmp_path,
+                         session_dir=None, label='worker w1', run_dir=directory,
+                         runtime_root=tmp_path / 'runtime', epoch=1, on_stale=lambda reason: None)
+        try:
+            with caplog.at_level(logging.INFO, logger='looper.agents.kept_run'):
+                await handle.launch()
+            infos = [record for record in caplog.records
+                     if record.levelno == logging.INFO and 'control socket' in record.getMessage()]
+            assert len(infos) == 1
+            message = infos[0].getMessage()
+            assert 'worker w1' in message
+            assert directory.name in message
+            matched = re.search(r'(\d+) ms', message)
+            assert matched is not None
+            assert int(matched.group(1)) < 5000
+        finally:
+            await handle.end()
+            await clean_directory(directory)
+
+    exercise(run())
+
+
+@pytest.mark.parametrize("contents, starts", [(b'{"WORKER_TEST_VALUE":"child"}', True), (b"null", False)])
+def test_keeper_child_environment_is_received_only_on_the_child_descriptor(tmp_path_factory, monkeypatch, contents,
+                                                                          starts):
+    from looper.agents.keeper import __main__ as keeper_main
+
+    tmp_path = tmp_path_factory.mktemp("keeper-env")
+    instances = []
+    monkeypatch.delenv("WORKER_TEST_VALUE", raising=False)
+
+    def keeper_shell(*args, child_environment):
+        instances.append(child_environment)
+        assert "WORKER_TEST_VALUE" not in os.environ
+        return SimpleNamespace(run=AsyncMock(return_value=0))
+
+    monkeypatch.setattr(keeper_main, "Keeper", keeper_shell)
+    with tempfile.TemporaryFile(dir=tmp_path) as environment:
+        environment.write(contents)
+        environment.seek(0)
+        descriptor = os.dup(environment.fileno())
+        code = keeper_main.main(["--dir", str(tmp_path), "--runtime-root", str(tmp_path),
+                                 "--cwd", str(tmp_path), "--child-env-fd", str(descriptor), "--", "agent"])
+    assert code == (0 if starts else 2)
+    assert instances == ([{"WORKER_TEST_VALUE": "child"}] if starts else [])

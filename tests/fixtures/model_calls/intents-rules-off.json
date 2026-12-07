@@ -218,6 +218,10 @@
                   "minLength": 1,
                   "type": "string"
                 },
+                "start": {
+                  "description": "true only when the user asked to start the task too: ask once (\"创建并启动 …？\") instead of the create question, and after their yes it is created and started in this call, with no start question. Leave it out otherwise.",
+                  "type": "boolean"
+                },
                 "title": {
                   "description": "A few words naming the task, in the user's language.",
                   "minLength": 1,
@@ -901,7 +905,10 @@
                 },
                 "roles": {
                   "description": "Of manager (global only), planner, worker, reviewer; default all.",
-                  "type": "array"
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               },
               "required": [
@@ -980,7 +987,10 @@
                 },
                 "add": {
                   "description": "allowed_profiles: profile ids or names.",
-                  "type": "array"
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 "gateway": {
                   "additionalProperties": false,
@@ -1048,7 +1058,10 @@
                 },
                 "remove": {
                   "description": "allowed_profiles: as add.",
-                  "type": "array"
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 "role": {
                   "enum": [
@@ -2554,6 +2567,10 @@
                   "minLength": 1,
                   "type": "string"
                 },
+                "start": {
+                  "description": "true only when the user asked to start the task too: ask once (\"创建并启动 …？\") instead of the create question, and after their yes it is created and started in this call, with no start question. Leave it out otherwise.",
+                  "type": "boolean"
+                },
                 "title": {
                   "description": "A few words naming the task, in the user's language.",
                   "minLength": 1,
@@ -3237,7 +3254,10 @@
                 },
                 "roles": {
                   "description": "Of manager (global only), planner, worker, reviewer; default all.",
-                  "type": "array"
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               },
               "required": [
@@ -3316,7 +3336,10 @@
                 },
                 "add": {
                   "description": "allowed_profiles: profile ids or names.",
-                  "type": "array"
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 "gateway": {
                   "additionalProperties": false,
@@ -3384,7 +3407,10 @@
                 },
                 "remove": {
                   "description": "allowed_profiles: as add.",
-                  "type": "array"
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 "role": {
                   "enum": [

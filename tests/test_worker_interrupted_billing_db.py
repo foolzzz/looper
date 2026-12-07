@@ -32,7 +32,7 @@ def test_interrupted_codex_bills_two_completed_turns(monkeypatch):
     from tests.test_codex_runtime import _launch
 
     async def body(pool):
-        launch = replace(_launch(), role=AgentType.WORKER)
+        launch = replace(_launch(), role=AgentType.WORKER, use_id="worker")
         recorder = _recorder(launch)
         stream = CodexStream(model=launch.model)
         await recorder.start()
@@ -358,7 +358,7 @@ def test_cursor_checkpoint_does_not_add_cumulative_result_snapshots(monkeypatch)
     from tests.test_cursor_agent import _launch
 
     async def body(pool):
-        launch = replace(_launch(model_name="gpt-6.1-sol"), role=AgentType.WORKER)
+        launch = replace(_launch(model_name="gpt-6.1-sol"), role=AgentType.WORKER, use_id="worker")
         recorder = _recorder(launch)
         stream = CursorStream(model=launch.model)
         await recorder.start()

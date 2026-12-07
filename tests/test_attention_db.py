@@ -124,8 +124,8 @@ def test_gates_lists_the_gates_that_wait_for_the_user(monkeypatch):
 def test_schedules_lists_failures_in_a_row_and_active_alerts(monkeypatch):
     async def check(pool):
         await sup.seed(pool)
-        await schedule(pool, "nightly", consecutive_failures=2)
-        await schedule(pool, "weekly", stale_alert_at=NOW - timedelta(hours=3))
+        await schedule(pool, "nightly", enabled=True, consecutive_failures=2)
+        await schedule(pool, "weekly", enabled=True, stale_alert_at=NOW - timedelta(hours=3))
         await schedule(pool, "healthy")
         summary = await attention.collect()
         found = {item["title"]: item for item in section(summary, "schedules")["items"]}
@@ -142,7 +142,8 @@ def test_intents_lists_the_pending_ones_while_intents_are_on(monkeypatch):
         event = await stream.add(pool, "Synthetic request", sent_at=NOW)
         await leads.intent(pool, [event], title="Fix the login page")
         await leads.intent(pool, [event], title="Already a task", state="tasked")
-        assert section(await attention.collect(), "intents") is None  # off: no section
+        await setting(pool, "intents.enabled", "false")
+        assert section(await attention.collect(), "intents") is None  # explicit off: no section
         await setting(pool, "intents.enabled")
         summary = await attention.collect()
         assert titles(summary, "intents") == ["Fix the login page"]

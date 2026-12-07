@@ -19,9 +19,9 @@ def _vault(tmp_path: Path, monkeypatch, text: str) -> None:
     (tmp_path / "记忆" / "画像.md").write_text(text, encoding="utf-8")
 
     async def load():
-        return SimpleNamespace(path=tmp_path, profile_source="记忆/画像.md"), None
+        return SimpleNamespace(path=tmp_path, profile_source="记忆/画像.md", backend=vault.FILES), None
 
-    monkeypatch.setattr(vault, "load", load)
+    monkeypatch.setattr(vault, "load_any", load)
 
 
 def test_session_text_is_the_marked_subset_and_resident_text_is_unchanged(tmp_path, monkeypatch):

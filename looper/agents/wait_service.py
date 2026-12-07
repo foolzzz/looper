@@ -32,7 +32,8 @@ from typing import Any
 
 from .. import child_env
 from ..db import activity as db_activity, projects as db_projects, tasks as db_tasks, waits as db_waits
-from . import proc_tree, waits
+from . import host_admission, proc_tree, thread_spawn, waits
+from .lanes import Lane
 from .supervisor import RECANCEL_SEC, cancel_tasks
 from .bus import MessageBus
 from .drain import DrainState
@@ -121,7 +122,7 @@ async def _user_move(task_id: str, label: str, *, cancel: bool, has_planner: boo
         outcome=None if cancel else "resumed", resolution=f"{verb.capitalize()} by the user from the dashboard.")
     if moved is None:
         raise RequestError("409 Conflict", f"wait {label} changed before this action: refresh and try again")
-    await db_activity.insert_activity(task_id=task_id, worker="planner", kind="phase",
+    await db_activity.insert_activity(task_id=task_id, worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                       summary=f"Wait {label} {verb} by the user")
     if has_planner:
         await bus.publish(MessageEnvelope.create(
@@ -342,7 +343,7 @@ async def run_github_pr(check: GithubPrCheck, baseline: Mapping[str, Any] | None
                         work_dir: str | None = None) -> Outcome:
     """View ``check`` with ``gh`` and say whether it is ready. ``baseline`` is the previous ``{head, comments}``."""
     try:
-        process = await asyncio.create_subprocess_exec(
+        process = await thread_spawn.start(
             gh, "pr", "view", str(check.number), "--repo", check.repo, "--json", _JSON_FIELDS,
             cwd=work_dir, env=child_env.inherited(), stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
@@ -470,6 +471,30 @@ class WaitService:
             finally:
                 self._active_checks -= 1
 
+    async def _run_wait_check(self, task_id: str, check, row: Mapping[str, Any]) -> Outcome:
+        if isinstance(check, GithubPrCheck):
+            return await run_github_pr(check, row["baseline"], gh=self._gh, work_dir=row["work_dir"])
+        return await run_command(check, row["work_dir"],
+                                 project_allows=await _commands_allowed(task_id))
+
+    async def _run_under_host_gate(self, task_id: str, step_id: str, check, row: Mapping[str, Any]):
+        """Run one wait check through host admission. Observe mode never delays it; an expired background wait is
+        recorded as an error this tick and retried later, so a wait never advances while the host is overloaded."""
+        # Default off is byte-identical to a server without the gate: no task lookup and no slot, the check runs at
+        # once (a wait check may run in a process without an initialised database pool).
+        if not host_admission.enabled():
+            return await self._run_wait_check(task_id, check, row)
+        task = await db_tasks.get_task(task_id)
+        lane = Lane.BACKGROUND if (task or {}).get("schedule_id") else Lane.USER_TASK
+        owner = f"wait:{task_id}:{step_id}"
+        try:
+            async with host_admission.slot(owner, lane, draining=lambda: self._drain is not None and self._drain.draining,
+                                           context={"task_id": task_id, "step_id": step_id}):
+                return await self._run_wait_check(task_id, check, row)
+        except host_admission.HostAdmissionExpired as exc:
+            return _done(CheckResult.ERROR, "",
+                         f"the host stayed overloaded ({exc.reason.value}); the check retries later", _extra())
+
     async def _run_wait(self, row: Mapping[str, Any], clock: Callable[[], datetime]) -> int:
         now = clock()
         step_id, task_id = row["step_id"], row["task_id"]
@@ -477,12 +502,7 @@ class WaitService:
         check = spec.check
         moved = None
         if check is not None and row["next_check_at"] is not None and row["next_check_at"] <= now:
-            if isinstance(check, GithubPrCheck):
-                result, output, error, extra = await run_github_pr(
-                    check, row["baseline"], gh=self._gh, work_dir=row["work_dir"])
-            else:
-                result, output, error, extra = await run_command(
-                    check, row["work_dir"], project_allows=await _commands_allowed(task_id))
+            result, output, error, extra = await self._run_under_host_gate(task_id, step_id, check, row)
             now = clock()
             # Keep the first view as the baseline: a change before due_at must still count afterwards.
             baseline = None
@@ -498,7 +518,7 @@ class WaitService:
             if not recorded:
                 return 0
             if result is CheckResult.ERROR and row["last_result"] != CheckResult.ERROR.value:
-                await db_activity.insert_activity(task_id=task_id, worker="planner", kind="phase",
+                await db_activity.insert_activity(task_id=task_id, worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                                   summary=f"Wait {row['step_key']} check failed: {error[:200]}")
             if result is CheckResult.READY and row["due_at"] <= now:
                 moved = await db_waits.move(step_id, to="ready", expect=("waiting",), outcome="ready",
@@ -518,7 +538,7 @@ class WaitService:
                                         resolution=f"Timed out after {duration}.")
             if moved is not None:
                 await db_activity.insert_activity(
-                    task_id=task_id, worker="planner", kind="phase",
+                    task_id=task_id, worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                     summary=f"Wait {row['step_key']} timed out after {duration}: {row['topic']}; the Planner decides next")
                 await self._notify_timeout(row, seconds)
         if moved is None:

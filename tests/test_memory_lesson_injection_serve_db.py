@@ -201,6 +201,9 @@ def test_serve_delivers_cites_holds_and_revokes(monkeypatch, tmp_path):
             model = next(row for row in models if row['provider_id'] == 'prov-codex-login')
             profile = api.post('/api/v1/profiles/create', {'name': 'Synthetic protocol profile',
                 'runtime_id': codex['runtime_id'], 'model_id': model['model_id']})['result']['profile']
+            # The shared default serves the processor too and a Codex profile cannot run it: it keeps its own.
+            api.post('/api/v1/agent_settings/update_role', {
+                'role': 'processor', 'values': {'profile_id': 'agent-claude-code-sonnet-5-5'}})
             api.post('/api/v1/agent_settings/update_system', {'values': {'profile_id': profile['profile_id']}})
             api.post('/api/v1/memory_lessons/settings_put', {'enabled': True})
             for project in ('project-lessons', 'project-empty'):

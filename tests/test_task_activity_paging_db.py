@@ -28,7 +28,7 @@ async def _get(path: str, query: dict[str, str] | None = None) -> tuple[int, Any
 
 
 async def _fill(pool: Any, task_id: str, count: int, *, kind: str = "tool") -> list[int]:
-    return [await activity.insert_activity(task_id=task_id, kind=kind, summary=f"row {i}", pool=pool)
+    return [await activity.insert_activity(task_id=task_id, kind=kind, category=activity.ActivityCategory.PROGRESS, summary=f"row {i}", pool=pool)
             for i in range(count)]
 
 
@@ -123,9 +123,9 @@ def test_the_conversation_is_windowed_like_the_activity(monkeypatch: pytest.Monk
         await _task(pool, "task-a", "running", await _project(pool))
         talk: list[int] = []
         for i in range(12):
-            await activity.insert_activity(task_id="task-a", kind="tool", summary="noise", pool=pool)
+            await activity.insert_activity(task_id="task-a", kind="tool", category=activity.ActivityCategory.PROGRESS, summary="noise", pool=pool)
             talk.append(await activity.insert_activity(
-                task_id="task-a", kind=("text", "phase", "error", "user_message")[i % 4], summary=f"t{i}", pool=pool))
+                task_id="task-a", kind=("text", "phase", "error", "user_message")[i % 4], category=activity.ActivityCategory.PROGRESS, summary=f"t{i}", pool=pool))
 
         status, body = await _get("/api/tasks/task-a/conversation", {"limit": "5"})
         assert status == 200
@@ -161,7 +161,7 @@ def test_detail_matches_task_and_sequence(monkeypatch: pytest.MonkeyPatch) -> No
         project = await _project(pool)
         await _task(pool, "task-a", "running", project)
         await _task(pool, "task-b", "running", project)
-        seq = await activity.insert_activity(task_id="task-a", kind="text", detail="Public example", metadata={"public": True}, pool=pool)
+        seq = await activity.insert_activity(task_id="task-a", kind="text", category=activity.ActivityCategory.PROGRESS, detail="Public example", metadata={"public": True}, pool=pool)
         status, body = await _get("/api/tasks/task-a/activity_detail", {"seq": str(seq)})
         assert status == 200 and body["detail"] == "Public example" and body["task_id"] == "task-a"
         assert body["metadata"] == {"public": True}

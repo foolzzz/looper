@@ -126,7 +126,7 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
                     # database has them.
                     added = ("agent-claude-code-fable-5-2", "agent-claude-code-sonnet-5-5", "agent-claude-code-haiku-5-5")
                     assert [r for r in after[table] if r["id"] not in added] == [
-                        {**r, "fallback_profile_id": None, "web_search": True} for r in before[table]]
+                        {**r, "fallback_profile_id": None, "web_search": True, "engine_options": "{}"} for r in before[table]]
                     assert [{**r, "created_at": None, "updated_at": None} for r in after[table] if r["id"] in added] == [
                         {**r, "created_at": None, "updated_at": None} for r in fresh_rows[table] if r["id"] in added]
                 elif table == "task_user_gates":
@@ -146,7 +146,7 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
                 elif table in ("llm_providers", "llm_provider_endpoints", "llm_models"):
                     # New builtins and additive defaults must leave every historical field intact.
                     key = "id" if table == "llm_providers" else "provider_id"
-                    new_providers = {"prov-cursor-login": 5, "prov-coco-login": 0}
+                    new_providers = {"prov-cursor-login": 5, "prov-coco-login": 0, "prov-agy-login": 0}
                     for provider_id, model_count in new_providers.items():
                         added_rows = [r for r in after[table] if r[key] == provider_id]
                         expected = [r for r in fresh_rows[table] if r[key] == provider_id]

@@ -1,4 +1,5 @@
-"""Who may change what every later run gets: a settings layer's ``env``, and a provider's endpoints and ``env``.
+"""Who may change what every later run gets: a settings layer's ``env``, a provider's endpoints and ``env``, and an
+Agent Profile's engine options (the DSH plugins it loads: code that runs in the agent's process).
 
 Only the operator (the dashboard or the operator credential) and, in the Manager's chat, the paths that ask the
 operator first. An API client is a local program acting for the operator, not the operator: its change is refused,
@@ -16,12 +17,14 @@ from typing import Any
 
 from ..db import agent_setting_layers as db_layers
 from . import profile_registry
+from .engine_options import EngineOptions, PluginRefusal
 from .agent_settings import EMPTY_LAYER, AgentType, Layer, index_layers, layer_update
 from .ops import ErrorCode, OpError
 
 LAYER_REFUSAL = "env changes need the operator: use the dashboard or the operator credential"
 PROVIDER_REFUSAL = "endpoint and env changes need the operator: use the dashboard or the operator credential"
 PROVIDER_GUARDED = ("endpoints", "env")
+PROFILE_REFUSAL = "engine option changes need the operator: use the dashboard or the operator credential"
 
 
 def _refused(message: str) -> OpError:
@@ -82,3 +85,38 @@ def imported_provider(client: bool, current: Mapping[str, Any] | None, values: M
     if client and (current is None or any(
             read(current[name]) != read(values[name]) for name, read in _COMPARED.items())):
         raise _refused(PROVIDER_REFUSAL)
+
+
+def _options(raw: Any) -> EngineOptions | None:
+    try:
+        return EngineOptions.stored(raw) if not isinstance(raw, Mapping) else EngineOptions.parse(raw)
+    except PluginRefusal:
+        return None  # not a valid value: it is not what is stored, so a client's change is refused
+
+
+async def profile_data(client: bool, data: Mapping[str, Any], profile_id: str | None) -> dict[str, Any]:
+    """A profile create (``profile_id`` None) or patch as this caller may write it. Raises ``OpError`` for a client
+    that gives engine options a new profile, or changes a stored profile's: engine options load code into the agent's
+    process, so only the operator writes them. A client may send the stored value back unchanged (a read-modify-write
+    body); it is then left out of what is written."""
+    if not client or "engine_options" not in data:
+        return dict(data)
+    wanted = _options(data["engine_options"])
+    if profile_id is None:
+        stored: EngineOptions | None = EngineOptions()
+    else:
+        row = await profile_registry.profile_row(profile_id)
+        stored = EngineOptions.stored(row.get("engine_options"))
+    if wanted is None or wanted.to_dict() != stored.to_dict() or stored.unreadable is not None:
+        raise _refused(PROFILE_REFUSAL)
+    return {name: value for name, value in data.items() if name != "engine_options"}
+
+
+def imported_profile(client: bool, current: Mapping[str, Any] | None, values: Mapping[str, Any]) -> None:
+    """Refuse a client's configuration import that would change a profile's engine options."""
+    if not client:
+        return
+    before = EngineOptions.stored((current or {}).get("engine_options"))
+    after = _options(values.get("engine_options") or {})
+    if after is None or before.unreadable is not None or after.to_dict() != before.to_dict():
+        raise _refused(PROFILE_REFUSAL)

@@ -11,11 +11,13 @@ describe("ChatComposer", () => {
   let root: Root;
   let onSend: ReturnType<typeof vi.fn>;
   let onStop: ReturnType<typeof vi.fn>;
+  let onSteer: ReturnType<typeof vi.fn>;
+  let onSteerUnavailable: ReturnType<typeof vi.fn>;
   let seen: { draft: string; staged: string[] };
   let setOuterDraft: (d: string) => void;
 
   function mount(init: { draft?: string; staged?: string[]; history?: string[]; replying?: boolean; canStop?: boolean;
-    stopRefusal?: string }) {
+    stopRefusal?: string; canSteer?: boolean; withSteer?: boolean; notice?: string }) {
     function Harness() {
       const [draft, setDraft] = useState(init.draft ?? "");
       const [staged, setStaged] = useState(init.staged ?? []);
@@ -31,6 +33,10 @@ describe("ChatComposer", () => {
           replying={init.replying ?? false}
           canStop={init.canStop ?? false}
           stopRefusal={init.stopRefusal}
+          canSteer={init.canSteer}
+          onSteer={init.withSteer ? (onSteer as (t: string, r: { staged: string[]; draft: string }) => void) : undefined}
+          onSteerUnavailable={init.withSteer ? (onSteerUnavailable as () => void) : undefined}
+          notice={init.notice}
           onSend={onSend as (t: string) => void}
           onStop={onStop as () => void}
         />
@@ -53,6 +59,8 @@ describe("ChatComposer", () => {
     root = createRoot(container);
     onSend = vi.fn();
     onStop = vi.fn();
+    onSteer = vi.fn();
+    onSteerUnavailable = vi.fn();
   });
   afterEach(() => {
     act(() => root.unmount());
@@ -149,5 +157,68 @@ describe("ChatComposer", () => {
     mount({ draft: "  hi  " });
     key("Enter");
     expect(onSend).toHaveBeenCalledWith("hi");
+  });
+
+  it("shows steer hint and >=44px mouse button only when replying and canSteer, and joins staged + draft in order", () => {
+    mount({ draft: "c", staged: ["a", "b"], replying: true, canStop: true, withSteer: true, canSteer: true });
+    expect(input().placeholder).toMatch(/Enter queues · (Ctrl|⌘)\+Enter merges now, Esc stops/);
+    const steerBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Merge now") as HTMLButtonElement;
+    expect(steerBtn).toBeTruthy();
+    expect(steerBtn.className).toContain("h-11");
+    expect(steerBtn.className).toContain("min-w-11");
+    expect(steerBtn.getAttribute("aria-label")).toMatch(/^Merge now \((Ctrl|⌘)\+Enter\)$/);
+    expect(steerBtn.disabled).toBe(false);
+
+    act(() => steerBtn.click());
+    expect(onSteer).toHaveBeenCalledWith("a\n\nb\n\nc", { staged: ["a", "b"], draft: "c" });
+    expect(seen).toEqual({ draft: "", staged: [] });
+  });
+
+  it("enables the mouse steer button when only staged items exist", () => {
+    mount({ draft: "", staged: ["queued-only"], replying: true, withSteer: true, canSteer: true });
+    const steerBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Merge now") as HTMLButtonElement;
+    expect(steerBtn.disabled).toBe(false);
+    act(() => steerBtn.click());
+    expect(onSteer).toHaveBeenCalledWith("queued-only", { staged: ["queued-only"], draft: "" });
+  });
+
+  it("hides steer hint and button when canSteer is false, and Ctrl/Cmd+Enter keeps draft and notifies", () => {
+    mount({ draft: "keep me", staged: ["q"], replying: true, withSteer: true, canSteer: false });
+    expect(input().placeholder).toBe("Replying… Enter queues");
+    expect([...container.querySelectorAll("button")].find((b) => b.textContent === "Merge now")).toBeUndefined();
+
+    const ev = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => { input().dispatchEvent(ev); });
+    expect(ev.defaultPrevented).toBe(true);
+    expect(onSteer).not.toHaveBeenCalled();
+    expect(onSteerUnavailable).toHaveBeenCalledTimes(1);
+    expect(seen).toEqual({ draft: "keep me", staged: ["q"] });
+  });
+
+  it("shows ⌘+Enter on macOS and Ctrl+Enter elsewhere in placeholder and mouse button aria-label", () => {
+    const spy = vi.spyOn(window.navigator, "platform", "get");
+    try {
+      spy.mockReturnValue("MacIntel");
+      mount({ draft: "x", replying: true, canStop: true, withSteer: true, canSteer: true });
+      expect(input().placeholder).toBe("Replying… Enter queues · ⌘+Enter merges now, Esc stops");
+      expect(button("Merge now (⌘+Enter)")).toBeTruthy();
+
+      spy.mockReturnValue("Win32");
+      mount({ draft: "x", replying: true, canStop: false, withSteer: true, canSteer: true });
+      expect(input().placeholder).toBe("Replying… Enter queues · Ctrl+Enter merges now");
+      expect(button("Merge now (Ctrl+Enter)")).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("idle Ctrl+Enter with steer entry sends normally; repeat and composition do nothing", () => {
+    mount({ draft: "hello", replying: false, withSteer: true, canSteer: false });
+    key("Enter", { ctrlKey: true, repeat: true });
+    expect(onSend).not.toHaveBeenCalled();
+    key("Enter", { ctrlKey: true, isComposing: true });
+    expect(onSend).not.toHaveBeenCalled();
+    key("Enter", { ctrlKey: true });
+    expect(onSend).toHaveBeenCalledWith("hello");
   });
 });

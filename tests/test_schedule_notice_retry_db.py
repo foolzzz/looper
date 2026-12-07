@@ -1,6 +1,7 @@
 """A schedule notice whose send failed: kept in ``schedule_notice_retries``, tried again a bounded number of times
-when the channel says it did not send it, never again when it may have, and named by the recovery that follows an
-alert the chat did not get.
+when the channel says it did not send it, and named by the recovery that follows an alert the chat did not get.
+A send that may have gone is not tried again, unless delivery was already failing and the notice is still inside
+the hour Lark keeps one message per key: then it is sent again with that same key.
 
 Runs only when LOOPER_TEST_DATABASE_URL points at a disposable database; it uses ``schedule_support``. The channels
 are a stand-in: nothing is sent anywhere.
@@ -10,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,12 +36,14 @@ class Channel(Sender):
         self.script: list[str] = []
         self.attempts: list[str] = []
         self.got: list[str] = []
+        self.keys: list[str | None] = []
 
     async def __call__(self, channel: str, chat: str, text: str, *, proactive: Any = None,
-                       group: bool = False) -> tuple[bool, str | None]:
+                       group: bool = False, idempotency_key: str | None = None) -> tuple[bool, str | None]:
         from looper.agents.channels.base import NotifyAnswer, PostOutcome
 
         self.attempts.append(text)
+        self.keys.append(idempotency_key)
         step = self.script.pop(0) if self.script else self.default
         if step == "sent":
             self.got.append(text)
@@ -262,7 +265,7 @@ class _OutcomeSender(Sender):
         self.calls = 0
 
     async def __call__(self, channel: str, chat: str, text: str, *, proactive: Any = None,
-                       group: bool = False) -> Any:
+                       group: bool = False, idempotency_key: str | None = None) -> Any:
         from looper.agents.channels.base import NotifyAnswer
 
         self.calls += 1
@@ -610,12 +613,12 @@ def test_alert_in_flight_when_the_recovery_is_written(monkeypatch: pytest.Monkey
         entered, release = asyncio.Event(), asyncio.Event()
         plain = env.scheduler._notifier._sender
 
-        async def slow(chan: str, chat: str, text: str) -> Any:
+        async def slow(chan: str, chat: str, text: str, *, idempotency_key: str | None = None) -> Any:
             if text.startswith("告警") and not release.is_set():
                 entered.set()
                 await release.wait()
                 channel.script = ["rejected"]
-            return await plain(chan, chat, text)
+            return await plain(chan, chat, text, idempotency_key=idempotency_key)
 
         env.scheduler._notifier._sender = slow
         env.clock.now += timedelta(minutes=1)
@@ -674,5 +677,284 @@ def test_retries_do_not_hold_the_scheduler_loop(monkeypatch: pytest.MonkeyPatch,
         loop.cancel()
         await asyncio.gather(loop, return_exceptions=True)
         assert len(ticks) > 1
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+async def _failed_streak(env: ScheduleEnv, since: datetime) -> None:
+    from looper.agents.channels.down_alerts import STATE_KEY, Outage
+    from looper.agents.message import builtin_channel_id
+    from looper.db import system_settings
+
+    await system_settings.put_settings(
+        {STATE_KEY + builtin_channel_id("telegram"): Outage(failed_since=since).dump()}, pool=env.pool)
+
+
+def _alert_sends(channel: Channel) -> list[tuple[str, str | None]]:
+    return [(text, key) for text, key in zip(channel.attempts, channel.keys, strict=True)
+            if text.startswith("告警") or text.startswith("补发")]
+
+
+def test_an_unknown_during_a_delivery_outage_is_sent_again_with_the_same_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        channel.script = ["unknown"]
+        await _failed_streak(env, env.clock.now - timedelta(minutes=2))
+        await _fire(env, sid)
+        [row] = await _retries(env)
+        assert (row["state"], row["retries"]) == ("pending", 0)
+        assert row["next_attempt_at"] == env.clock.now + timedelta(minutes=1)
+        assert row["error"].startswith("retry-unknown:")
+        [(first, key)] = _alert_sends(channel)
+        assert first.startswith("告警") and key == f"looper-notice-{row['id']}"
+
+        # The next fire aligns the clock to a later boundary, past the one-minute backoff. Hold the resend so the
+        # recovery is claimed while this alert is still waiting.
+        await env.pool.execute(
+            "UPDATE schedule_notice_retries SET next_attempt_at = $2 WHERE id = $1",
+            row["id"], env.clock.now + timedelta(hours=2))
+        await _recover(env, sid)
+        [recovery] = [text for text in channel.got if text.startswith("恢复")]
+        assert "正在补发" in recovery and "可能没有送达" not in recovery
+        [waiting] = await _retries(env)
+        assert waiting["state"] == "pending"
+
+        await env.pool.execute(
+            "UPDATE schedule_notice_retries SET next_attempt_at = $2 WHERE id = $1",
+            row["id"], env.clock.now)
+        await _pass(env, sid, 0)
+        [(again_text, again_key), (resent_text, resent_key)] = _alert_sends(channel)
+        assert again_key == resent_key == key
+        from looper.agents.schedule_notify import _local
+
+        expected = f"补发：原定 {_local(row['created_at'], 'America/Los_Angeles')} 发出"
+        assert resent_text.splitlines()[0] == expected
+        assert resent_text.splitlines()[1].startswith("告警")
+        [sent] = await _retries(env)
+        assert sent["state"] == "sent"
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_an_unknown_outside_the_idempotency_hour_is_not_sent_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        channel.script = ["unknown"]
+        await _failed_streak(env, env.clock.now - timedelta(minutes=2))
+        await _fire(env, sid)
+        [row] = await _retries(env)
+        due = env.clock.now + timedelta(minutes=1)
+        await env.pool.execute(
+            "UPDATE schedule_notice_retries SET created_at = $2, next_attempt_at = $3 WHERE id = $1",
+            row["id"], due - timedelta(hours=1), due)
+        await _pass(env, sid, 1)
+        [aged] = await _retries(env)
+        assert (aged["state"], aged["next_attempt_at"], len(_alert_sends(channel))) == ("uncertain", None, 1)
+        await _recover(env, sid)
+        assert "可能没有送达" in channel.got[-1] and "正在补发" not in channel.got[-1]
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_an_unknown_is_not_sent_again_when_the_streak_starts_after_the_claim(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        channel.script = ["unknown"]
+        # A fire aligns the clock several minutes ahead. The streak has to start after that claim, not merely
+        # after the clock at the moment this is written.
+        await _failed_streak(env, env.clock.now + timedelta(days=1))
+        await _fire(env, sid)
+        [row] = await _retries(env)
+        assert (row["state"], row["next_attempt_at"]) == ("uncertain", None)
+        await _pass(env, sid, 600)
+        assert len(_alert_sends(channel)) == 1
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_refused_notice_is_retried_with_the_same_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        channel.script = ["rejected"]
+        await _fire(env, sid)
+        await _pass(env, sid, 1)
+        sends = _alert_sends(channel)
+        assert len(sends) == 2
+        assert sends[0][1] == sends[1][1] == f"looper-notice-{(await _retries(env))[0]['id']}"
+        assert all(text.startswith("告警") for text, _key in sends)
+        assert (await _retries(env))[0]["state"] == "sent"
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+async def _queue_resend(env: ScheduleEnv, sid: str, channel: Channel) -> tuple[dict[str, Any], str]:
+    """One unknown during an outage, then hold the queued resend so a recovery can be claimed first."""
+    channel.script = ["unknown"]
+    await _failed_streak(env, env.clock.now - timedelta(minutes=2))
+    await _fire(env, sid)
+    [row] = await _retries(env)
+    await env.pool.execute(
+        "UPDATE schedule_notice_retries SET next_attempt_at = $2 WHERE id = $1",
+        row["id"], env.clock.now + timedelta(hours=2))
+    return row, f"looper-notice-{row['id']}"
+
+
+def _body_sends(channel: Channel) -> list[tuple[str, str | None]]:
+    """Alert attempts, not the one-line notice that a resend ended without delivery."""
+    return [(text, key) for text, key in zip(channel.attempts, channel.keys, strict=True)
+            if text.startswith("告警") or text.startswith("补发：")]
+
+
+def _undelivered_lines(channel: Channel) -> list[str]:
+    """The standalone line. A recovery that quotes it does not start with it."""
+    return [text for text in channel.attempts if text.startswith("补发失败，未送达")]
+
+
+@pytest.mark.parametrize("again", ["rejected", "unknown"])
+def test_a_resend_that_fails_once_after_recovery_is_retried_with_the_same_key(
+    again: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        row, key = await _queue_resend(env, sid, channel)
+        await _recover(env, sid)
+        [recovery] = [text for text in channel.got if text.startswith("恢复")]
+        assert "正在补发" in recovery and "补发失败" not in recovery
+
+        channel.script = [again]
+        await env.pool.execute(
+            "UPDATE schedule_notice_retries SET next_attempt_at = $2 WHERE id = $1",
+            row["id"], env.clock.now)
+        await _pass(env, sid, 0)
+        [failed] = await _retries(env)
+        assert failed["state"] == "pending"
+        assert failed["error"].startswith("retry-unknown:")
+        assert failed["next_attempt_at"] is not None
+        bodies = _body_sends(channel)
+        assert [item[1] for item in bodies] == [key, key]
+        assert bodies[-1][0].startswith("补发：")
+
+        await _pass(env, sid, 5)
+        [sent] = await _retries(env)
+        assert sent["state"] == "sent"
+        bodies = _body_sends(channel)
+        assert [item[1] for item in bodies] == [key, key, key]
+        assert [text for text in channel.got if text.startswith("补发：")][-1] == bodies[-1][0]
+        assert _undelivered_lines(channel) == []
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_resend_that_misses_the_window_after_recovery_says_it_was_not_delivered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        from looper.agents.schedule_notify import _summary_line
+
+        sid, channel = await _setup(env)
+        row, key = await _queue_resend(env, sid, channel)
+        await _recover(env, sid)
+        assert "正在补发" in channel.got[-1]
+
+        channel.script = ["rejected"]
+        await env.pool.execute(
+            "UPDATE schedule_notice_retries SET next_attempt_at = $2 WHERE id = $1",
+            row["id"], env.clock.now)
+        await _pass(env, sid, 0)
+        [waiting] = await _retries(env)
+        assert waiting["state"] == "pending"
+        assert [item[1] for item in _body_sends(channel)] == [key, key]
+
+        env.clock.now += timedelta(hours=1)
+        await env.pool.execute(
+            "UPDATE schedule_notice_retries SET next_attempt_at = $2 WHERE id = $1",
+            waiting["id"], env.clock.now)
+        await _pass(env, sid, 0)
+        [aged] = await _retries(env)
+        assert aged["state"] == "gave_up"
+        assert [item[1] for item in _body_sends(channel)] == [key, key]
+        [line] = _undelivered_lines(channel)
+        assert line == _summary_line(aged, "America/Los_Angeles")
+        assert line.startswith("补发失败，未送达：原定 ") and line.endswith(" 发出")
+        assert [text for text, notice_key in zip(channel.attempts, channel.keys, strict=True) if text == line] == [line]
+        assert channel.keys[channel.attempts.index(line)] == f"{key}-undelivered"
+        await _pass(env, sid, 30)
+        assert _undelivered_lines(channel) == [line]
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_resend_that_uses_up_its_retries_after_recovery_says_it_was_not_delivered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        row, key = await _queue_resend(env, sid, channel)
+        await _recover(env, sid)
+        channel.script = ["rejected", "rejected", "rejected"]
+        await env.pool.execute(
+            "UPDATE schedule_notice_retries SET next_attempt_at = $2 WHERE id = $1",
+            row["id"], env.clock.now)
+        await _pass(env, sid, 0)
+        [waiting] = await _retries(env)
+        assert (waiting["state"], waiting["retries"]) == ("pending", 1)
+        await _pass(env, sid, 5)
+        [waiting] = await _retries(env)
+        assert waiting["state"] == "pending"
+        await _pass(env, sid, 15)
+        [done] = await _retries(env)
+        assert done["state"] == "gave_up"
+        assert [item[1] for item in _body_sends(channel)] == [key, key, key, key]
+        assert len(_undelivered_lines(channel)) == 1
+        await _pass(env, sid, 30)
+        assert len(_undelivered_lines(channel)) == 1
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_recovery_still_waiting_when_the_resend_window_ends_says_it_was_not_delivered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        from looper.agents.schedule_notify import _summary_line
+
+        sid, channel = await _setup(env)
+        row, key = await _queue_resend(env, sid, channel)
+        notifier = env.scheduler._notifier
+        send_due = notifier.retry_due
+
+        async def skip_due(now: datetime, paused: Any = None) -> None:
+            return None
+
+        notifier.retry_due = skip_due
+        try:
+            await _recover(env, sid)
+        finally:
+            notifier.retry_due = send_due
+        assert channel.got == [] or not any(text.startswith("恢复") for text in channel.got)
+        assert [text for text in channel.attempts if text.startswith("恢复")] == []
+
+        env.clock.now += timedelta(hours=1)
+        await env.pool.execute(
+            "UPDATE schedule_notice_retries SET next_attempt_at = $2 WHERE id = $1 AND role = 'alert'",
+            row["id"], env.clock.now)
+        await _pass(env, sid, 0)
+        [alert] = await _retries(env)
+        [recovery] = await _retries(env, "failures_recovered")
+        assert (alert["state"], recovery["state"]) == ("gave_up", "sent")
+        assert [item[1] for item in _body_sends(channel)] == [key]
+        [text] = [text for text in channel.got if text.startswith("恢复")]
+        assert "正在补发" not in text
+        [line] = [line for line in text.splitlines() if line.startswith("补发失败，未送达")]
+        assert line == _summary_line(alert, "America/Los_Angeles")
+        assert _undelivered_lines(channel) == []
+        await _pass(env, sid, 30)
+        assert [text for text in channel.got if text.startswith("恢复")] == [text]
 
     run_scheduled(test, monkeypatch, tmp_path)

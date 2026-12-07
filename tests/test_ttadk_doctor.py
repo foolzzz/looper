@@ -101,7 +101,8 @@ def test_system_status_refreshes_the_ttadk_startup_check(monkeypatch):
     monkeypatch.setitem(self_check.LOGIN_CHECKS, "ttadk", current)
     startup = self_check.Check("ttadk", "TTADK", self_check.FAIL, "signed out earlier").to_dict()
     other = self_check.Check("database", "PostgreSQL", self_check.OK, "ready").to_dict()
-    server = SimpleNamespace(_self_checks=[other, startup], _worker_pool=None)
+    server = SimpleNamespace(_self_checks=[other, startup], _worker_pool=None,
+                             _login_limiter=SimpleNamespace(recent_failures=lambda: 0))
     result = asyncio.run(AgentHTTPServer._checks_now(server))
     assert result == [other, asyncio.run(current()).to_dict()]
 
@@ -115,7 +116,8 @@ def test_system_status_skips_startup_login_placeholders(monkeypatch):
     current = AsyncMock(side_effect=AssertionError("startup still owns the check"))
     for name in self_check.LOGIN_CHECKS:
         monkeypatch.setitem(self_check.LOGIN_CHECKS, name, current)
-    server = SimpleNamespace(_self_checks=startup, _worker_pool=None)
+    server = SimpleNamespace(_self_checks=startup, _worker_pool=None,
+                             _login_limiter=SimpleNamespace(recent_failures=lambda: 0))
     assert asyncio.run(AgentHTTPServer._checks_now(server)) == startup
     current.assert_not_awaited()
 
@@ -147,7 +149,8 @@ def test_system_status_refreshes_pending_cold_ttadk_startup_probe(problem, statu
         try:
             startup = await self_check.ttadk_check()
             assert startup.status == self_check.PENDING
-            server = SimpleNamespace(_self_checks=[startup.to_dict()], _worker_pool=None)
+            server = SimpleNamespace(_self_checks=[startup.to_dict()], _worker_pool=None,
+                             _login_limiter=SimpleNamespace(recent_failures=lambda: 0))
             assert await asyncio.to_thread(entered.wait, 1)
             for _ in range(2):
                 assert await asyncio.wait_for(AgentHTTPServer._checks_now(server), 1) == [startup.to_dict()]
@@ -191,7 +194,8 @@ def test_system_status_does_not_wait_for_ttadk_and_launch_shares_refresh(previou
     monkeypatch.setattr(profile_registry, "launcher_profile_count", count)
     monkeypatch.setattr(profile_registry, "list_runtimes", runtimes)
     server = SimpleNamespace(_self_checks=[self_check.Check("ttadk", "TTADK", self_check.OK, "old").to_dict()],
-                             _worker_pool=None)
+                             _worker_pool=None,
+                             _login_limiter=SimpleNamespace(recent_failures=lambda: 0))
 
     async def check():
         try:

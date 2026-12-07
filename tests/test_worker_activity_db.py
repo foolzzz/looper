@@ -14,10 +14,10 @@ def test_worker_activity_returns_the_newest_rows_without_detail():
         await pool.execute("INSERT INTO activity (task_id, worker, kind, summary) "
                            "SELECT 'task', 'a', 'tool', 'old ' || n FROM generate_series(1, 450) n")
         seqs = [await activity.insert_activity(
-            task_id="task", worker="b", kind="tool", summary=f"tool {i}", detail="full output",
+            task_id="task", worker="b", kind="tool", category=activity.ActivityCategory.PROGRESS, summary=f"tool {i}", detail="full output",
             metadata={"tool": "Read"}, input_tokens=2, output_tokens=3, pool=pool,
         ) for i in range(10)]
-        await activity.insert_activity(task_id="other", worker="b", kind="tool", summary="other task", pool=pool)
+        await activity.insert_activity(task_id="other", worker="b", kind="tool", category=activity.ActivityCategory.PROGRESS, summary="other task", pool=pool)
 
         rows = await activity.list_worker_activity("task", "b", limit=6, pool=pool)
 

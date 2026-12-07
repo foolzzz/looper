@@ -32,7 +32,11 @@ def _tool_digest(tool: dict[str, Any]) -> str:
 def test_main_and_routing_off_keep_each_input_and_tool_unchanged(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, routing: bool, kind: str,
 ) -> None:
-    baseline = json.loads(FIXTURE.read_text(encoding="utf-8"))["cases"][f"{str(routing).lower()}:{kind}"]
+    cases = json.loads(FIXTURE.read_text(encoding="utf-8"))["cases"]
+    baseline = cases[f"{str(routing).lower()}:{kind}"]
+    # The operator's direct turn gets the profile (it is on in the seed), so main then holds it and group turns are
+    # isolated: the session search is in effect, with the tools of the routing-on case. Nothing else changes.
+    tools = cases["true:operator"] if kind == "operator" else baseline
 
     async def test(pool: Any) -> None:
         await _seed(pool, tmp_path)
@@ -80,8 +84,8 @@ def test_main_and_routing_off_keep_each_input_and_tool_unchanged(
                 assert value == baseline[field][index], (field, index)
         for field in ("turn", "actual_input"):
             assert actual[field] == baseline[field], field
-        assert [tool["name"] for tool in actual["tools"]] == baseline["tool_order"]
+        assert [tool["name"] for tool in actual["tools"]] == tools["tool_order"]
         for tool in actual["tools"]:
-            assert _tool_digest(tool) == baseline["tools"][tool["name"]], tool["name"]
+            assert _tool_digest(tool) == tools["tools"][tool["name"]], tool["name"]
 
     run_db(test, monkeypatch, timeout=90)

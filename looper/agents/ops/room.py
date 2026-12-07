@@ -60,7 +60,7 @@ async def _never(call: Any) -> dict[str, Any]:
     raise AssertionError("room tools run through run_tool")
 
 
-_NAMES = {"type": "array", "description": 'Seats (backend_rd@s2), roles (fe_rd) or "planner"; ["all"] is everyone.'}
+_NAMES = {"type": "array", "items": {"type": "string"}, "description": 'Seats (backend_rd@s2), roles (fe_rd) or "planner"; ["all"] is everyone.'}
 TOOLS: tuple[Tool, ...] = (
     Tool(
         name=ROSTER,
@@ -80,8 +80,8 @@ TOOLS: tuple[Tool, ...] = (
             "kind": {"type": "string", "enum": [k.value for k in POSTABLE]},
             "body": {"type": "string", "minLength": 1},
             "reply_to": {"type": "integer", "minimum": 1, "description": "The id of the message this replies to."},
-            "files": {"type": "array", "description": "Paths, relative to your working directory."},
-            "commits": {"type": "array", "description": "Commit ids (others read them with git show)."},
+            "files": {"type": "array", "items": {"type": "string"}, "description": "Paths, relative to your working directory."},
+            "commits": {"type": "array", "items": {"type": "string"}, "description": "Commit ids (others read them with git show)."},
         }},
         risk=Risk.WRITE, run=_never,
     ),
@@ -501,7 +501,7 @@ async def _note_refusal(task_id: str, seat: Seat, name: str, exc: OpError) -> No
     from ...db import activity as db_activity
 
     try:
-        await db_activity.insert_activity(task_id=task_id, worker=seat.run or seat.key, kind="phase",
+        await db_activity.insert_activity(task_id=task_id, worker=seat.run or seat.key, kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                           summary=f"Room: {seat.key}'s {name} refused ({exc.code.value}): {exc}"[:500])
     except Exception:
         logger.warning("task %s: could not note a refused room call", task_id, exc_info=True)

@@ -425,11 +425,23 @@ def test_real_application_closes_http_clients_after_partial_start(
 
 
 def test_invalid_bot_token_releases_inbox_and_transports(tmp_path, monkeypatch):
+    import socket
+
     from telegram.error import InvalidToken
     from telegram.request import HTTPXRequest
 
     closed = AsyncMock()
     monkeypatch.setattr(HTTPXRequest, "shutdown", closed)
+
+    def refuse_connect(sock, address):
+        raise AssertionError("token check opened a socket")
+
+    # 401 is the status the library turns into InvalidToken. The stub stops before any socket.
+    async def reject_token_offline(request, url, **kwargs):
+        return 401, b'{"ok":false,"error_code":401,"description":"Unauthorized"}'
+
+    monkeypatch.setattr(socket.socket, "connect", refuse_connect)
+    monkeypatch.setattr(HTTPXRequest, "do_request", reject_token_offline)
     adapter = TelegramChannelAdapter(bot_token="invalid", allowlist=SenderAllowlist(
         "channel-telegram", frozenset({"7"})))
 

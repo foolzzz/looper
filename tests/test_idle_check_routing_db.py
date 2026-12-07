@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -38,7 +39,7 @@ def test_user_voids_all_queued_checks_only_when_entering_main(monkeypatch, tmp_p
         main = agent._sessions["main"]
         group = agent._router.session(SessionKey(SessionKind.GROUP, "channel-lark", "oc_idle_group"))
         settled, handled = [], []
-        agent._bus = SimpleNamespace(settle_handled=lambda e: settled.append(e.message_id))
+        agent._bus = SimpleNamespace(settle_handled=AsyncMock(side_effect=lambda e: settled.append(e.message_id)))
         entered, release = asyncio.Event(), asyncio.Event()
         async def handle(envelope):
             handled.append(envelope)
@@ -85,9 +86,9 @@ def test_failed_void_write_keeps_wake_unacknowledged_and_dispatches_user(monkeyp
         async with _manager(pool, tmp_path, monkeypatch, [first, second]) as chat:
             settled = []
             original = chat.bus.settle_handled
-            def acknowledge(envelope):
+            async def acknowledge(envelope):
                 settled.append(envelope.message_id)
-                original(envelope)
+                await original(envelope)
             monkeypatch.setattr(chat.bus, "settle_handled", acknowledge)
             await chat.bus.start()
             await chat.manager.start(chat.bus)
@@ -144,8 +145,8 @@ def test_group_arrivals_do_not_reset_main_and_busy_group_does_not_block_its_chec
             await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'true')", key)
         await pool.execute("INSERT INTO projects (id, name) VALUES ('idle-project', 'Synthetic project')")
         await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, "
-                           "consecutive_failures) VALUES ('idle-schedule', 'idle-project', 'Synthetic schedule', "
-                           "'0 9 * * *', 'UTC', 'Check it', 2)")
+                           "enabled, consecutive_failures) VALUES ('idle-schedule', 'idle-project', 'Synthetic schedule', "
+                           "'0 9 * * *', 'UTC', 'Check it', true, 2)")
         scripts = [ResponseScript(events=text_events(reply, usage=USAGE)) for reply in ("hello", "NO_REPLY")]
         async with _manager(pool, tmp_path, monkeypatch, scripts) as chat:
             clock = [100.0]

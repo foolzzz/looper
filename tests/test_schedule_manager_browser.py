@@ -497,6 +497,8 @@ def test_command_form_create_edit_and_agent_regression(tmp_path, staged_dashboar
         try:
             page = context.new_page()
             page.set_default_timeout(10000)
+            from tests.dashboard_sign_in import sign_in_playwright
+            sign_in_playwright(page, server.api.base_url, server.api.token)
 
             def snapshot(name):
                 form = page.locator("form").filter(has=page.get_by_label("Name *", exact=True))

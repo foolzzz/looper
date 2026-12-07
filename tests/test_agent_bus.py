@@ -429,7 +429,7 @@ def test_a_message_handed_on_unsettled_replays_until_it_is_settled(tmp_path: Pat
         reader = bus.subscribe("manager", settle=False)
         assert [await anext(reader), await anext(reader)] == [first, second]
         assert bus.journal.undelivered() == [first, second]
-        bus.settle_handled(second)
+        await bus.settle_handled(second)
         await bus.shutdown()
         restarted = MessageBus(tmp_path)
         await restarted.start()

@@ -14,7 +14,7 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 from ...db import agent_sessions, connection
-from .. import scheduler_settings, session_budget as policy, session_switch
+from .. import manager_shell_sandbox, scheduler_settings, session_budget as policy, session_switch
 from ..claude_cli import ClaudeRunRecorder
 from ..run_usage import compaction
 from ..runtimes import Capability, CostSource
@@ -115,7 +115,8 @@ async def reopen(manager: ManagerAgent, prepared: Prepared, token: TurnToken) ->
     """A stopped bound session must resume once to write its handoff; failure still permits a new session."""
     session = prepared.session
     process = session.process
-    if prepared.switch.reason is not SwitchReason.SESSION_BOUND or session.claude.started or process is None:
+    if prepared.switch.reason is not SwitchReason.SESSION_BOUND or session.claude.started or process is None \
+            or manager_shell_sandbox.stale_process(manager, process.launch, session):
         return
     try:
         command = await asyncio.to_thread(manager._claude_command,
@@ -124,7 +125,8 @@ async def reopen(manager: ManagerAgent, prepared: Prepared, token: TurnToken) ->
             await token.step("resident_admission", manager._router.admit(session, prepared.envelope))
             await token.keep("bound_handoff_start", session.claude.start(
                 command, cwd=str(manager._session_work_dir()), signature=process.signature,
-                env=manager._session_environment(process.launch), totals=session.session_totals, price=process.launch.price),
+                env=manager._session_environment(process.launch), totals=session.session_totals, price=process.launch.price,
+                **manager_shell_sandbox.start_options(process.launch)),
                 30, undo=lambda: session.claude.stop(kill=True))
         finally:
             await manager._router.release(session)

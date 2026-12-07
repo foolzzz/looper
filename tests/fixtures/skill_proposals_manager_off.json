@@ -125,6 +125,10 @@
                 "type": "string"
               }
             }
+          },
+          "start": {
+            "type": "boolean",
+            "description": "true only when the user asked to start the task too: ask once (\"创建并启动 …？\") instead of the create question, and after their yes it is created and started in this call, with no start question. Leave it out otherwise."
           }
         }
       }
@@ -787,7 +791,10 @@
           },
           "roles": {
             "type": "array",
-            "description": "Of manager (global only), planner, worker, reviewer; default all."
+            "description": "Of manager (global only), planner, worker, reviewer; default all.",
+            "items": {
+              "type": "string"
+            }
           },
           "enabled": {
             "type": "boolean"
@@ -987,11 +994,17 @@
           },
           "add": {
             "type": "array",
-            "description": "allowed_profiles: profile ids or names."
+            "description": "allowed_profiles: profile ids or names.",
+            "items": {
+              "type": "string"
+            }
           },
           "remove": {
             "type": "array",
-            "description": "allowed_profiles: as add."
+            "description": "allowed_profiles: as add.",
+            "items": {
+              "type": "string"
+            }
           }
         }
       }

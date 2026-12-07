@@ -26,14 +26,20 @@ describe("Knowledge vault settings", () => {
   let settings: VaultSettings;
   let put: (body: unknown) => Promise<Response>;
   let fetchMock: ReturnType<typeof vi.fn>;
+  let profileWarning: Record<string, unknown> | null;
 
   beforeEach(() => {
     settings = { ...EMPTY };
     put = async () => Response.json({ status: "ok", result: CONFIGURED });
+    profileWarning = null;
     fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method !== "POST") throw new Error(`Unexpected method: ${init?.method}`);
       if (String(input) === "/api/v1/profile_settings/get") return Response.json({ status: "ok", result: { enabled: false } });
-      if (String(input) === "/api/v1/profile_settings/update") return Response.json({ status: "ok", result: JSON.parse(String(init.body)) });
+      if (String(input) === "/api/v1/profile_settings/update") {
+        const body = JSON.parse(String(init.body));
+        return Response.json({ status: "ok", result: { ...body,
+          ...(body.enabled && profileWarning ? { warnings: [profileWarning] } : {}) } });
+      }
       if (String(input) === "/api/v1/knowledge_vault/update") return put(JSON.parse(String(init.body)));
       if (String(input) === "/api/v1/knowledge_vault/get") return Response.json({ status: "ok", result: settings });
       throw new Error(`Unexpected request: ${input}`);
@@ -132,6 +138,77 @@ describe("Knowledge vault settings", () => {
     expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("knowledge_vault"))).toHaveLength(2);
   });
 
+  const OBS: VaultSettings = {
+    configured: true, backend: "obs-srv", obs_srv_url: "http://obs.local:9000", token_configured: true,
+    obs_srv_token_file: null, obs_srv_vault: "work", obs_srv_root: "codex-mem", obs_srv_scope: "root", path: null, writable: ["codex-mem"], rules_file: null,
+    profile_source: "关于我.md", git: false, problem: null,
+  };
+
+  it("selects obs-srv, sends the typed token once and never shows it back", async () => {
+    await render();
+    await act(async () => {
+      const select = container.querySelector("select")!;
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select, "obs-srv");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await edit("obs-srv URL", " http://obs.local:9000 ");
+    await edit("obs-srv token", "tok-123");
+    await edit("obs-srv vault", "work");
+    await edit("obs-srv root folder", " codex-mem/ ");
+    expect((field("obs-srv token") as HTMLInputElement).type).toBe("password");
+    put = async () => Response.json({ status: "ok", result: OBS });
+    await submit();
+    expect(JSON.parse(String(sent().body))).toEqual({
+      backend: "obs-srv", obs_srv_url: "http://obs.local:9000", obs_srv_vault: "work", obs_srv_token: "tok-123",
+      obs_srv_root: "codex-mem/", writable: [], rules_file: null });
+    expect(field("obs-srv token").value).toBe("");
+    expect(container.innerHTML).not.toContain("tok-123");
+    expect(container.textContent).toContain("A token is configured.");
+  });
+
+  it("keeps the stored token when the form is saved without a new one", async () => {
+    settings = { ...OBS };
+    await render();
+    expect(field("obs-srv URL").value).toBe("http://obs.local:9000");
+    expect(field("obs-srv vault").value).toBe("work");
+    await edit("obs-srv vault", "");
+    put = async () => Response.json({ status: "ok", result: { ...OBS, obs_srv_vault: null } });
+    await submit();
+    expect(JSON.parse(String(sent().body))).toEqual({
+      backend: "obs-srv", obs_srv_url: "http://obs.local:9000", obs_srv_vault: null, obs_srv_root: "codex-mem",
+      writable: ["codex-mem"], rules_file: null });
+    expect(container.textContent).toContain("Scope: the folder codex-mem only.");
+  });
+
+  it("makes the whole-vault choice explicit and warns about personal areas", async () => {
+    settings = { ...OBS, obs_srv_root: null, obs_srv_scope: null, problem: "scope is not configured" };
+    await render();
+    expect(container.textContent).toContain("Scope: not configured.");
+    await act(async () => {
+      const select = field("obs-srv scope") as unknown as HTMLSelectElement;
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select, "whole_vault");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("Looper will be able to read the whole vault, including personal areas.");
+    await submit();
+    expect(JSON.parse(String(sent().body))).toMatchObject({ obs_srv_root: null, obs_srv_scope: "whole_vault" });
+  });
+
+  it("does not send the admin address, so the server keeps the stored one", async () => {
+    settings = { ...OBS, obs_srv_admin_url: "http://127.0.0.1:19090" };
+    await render();
+    await submit();
+    expect(JSON.parse(String(sent().body))).not.toHaveProperty("obs_srv_admin_url");
+  });
+
+  it("sends the token file when that is what is filled in", async () => {
+    settings = { ...OBS, obs_srv_token_file: "/etc/obs/token" };
+    await render();
+    await submit();
+    expect(JSON.parse(String(sent().body))).toMatchObject({ obs_srv_token_file: "/etc/obs/token" });
+    expect(JSON.parse(String(sent().body))).not.toHaveProperty("obs_srv_token");
+  });
+
   it("saves parsed folders and empty rules, then uses the returned form values", async () => {
     await render();
     await edit("Vault folder", " /srv/notes/ ");
@@ -200,6 +277,91 @@ describe("Knowledge vault settings", () => {
     const request = fetchMock.mock.calls.find(([input]) => String(input).endsWith("profile_settings/update"))![1];
     expect(JSON.parse(String(request?.body))).toEqual({ enabled: true });
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("knowledge_vault/update"))).toBe(false);
+  });
+
+  const MISSING_BOTS = [{ channel_id: "channel-lark", channel_type: "lark", name: "Example Lark" }];
+  const stubProfile = (profile: Record<string, unknown>) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/profile_settings/get" || url === "/api/v1/profile_settings/update") {
+        return Response.json({ status: "ok", result: profile });
+      }
+      if (url === "/api/v1/knowledge_vault/get") return Response.json({ status: "ok", result: settings });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+  };
+  const missingNotice = () => [...container.querySelectorAll('[role="alert"]')]
+    .find((node) => node.textContent?.includes("My ID"));
+
+  it("shows the missing-operator notice with a channel link while the profile is on", async () => {
+    stubProfile({ enabled: true, group_turns_isolated: true, group_isolation_reason: "profile_on",
+      missing_operator_ids: MISSING_BOTS });
+    await render();
+    const notice = missingNotice()!;
+    expect(notice.textContent).toContain("Example Lark");
+    expect(notice.textContent).toContain("受限共享会话");
+    expect(notice.querySelector('a[href="#settings/channels"]')).not.toBeNull();
+  });
+
+  it("shows no missing-operator notice when the profile is off or every bot has an id", async () => {
+    stubProfile({ enabled: false, group_turns_isolated: false, group_isolation_reason: null,
+      missing_operator_ids: MISSING_BOTS });
+    await render();
+    expect(missingNotice()).toBeUndefined();
+
+    stubProfile({ enabled: true, group_turns_isolated: true, group_isolation_reason: "profile_on",
+      missing_operator_ids: [] });
+    await render();
+    expect(missingNotice()).toBeUndefined();
+  });
+
+  it("renders the bots returned by the enable call until the switch goes off", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/profile_settings/get") {
+        return Response.json({ status: "ok", result: { enabled: false } });
+      }
+      if (url === "/api/v1/profile_settings/update") {
+        const body = JSON.parse(String(init?.body));
+        return Response.json({ status: "ok", result: body.enabled
+          ? { enabled: true, group_turns_isolated: true, group_isolation_reason: "profile_on",
+              missing_operator_ids: MISSING_BOTS }
+          : { enabled: false, group_turns_isolated: true, group_isolation_reason: "main_holds_profile" } });
+      }
+      if (url === "/api/v1/knowledge_vault/get") return Response.json({ status: "ok", result: settings });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    await render();
+    expect(missingNotice()).toBeUndefined();
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"][aria-label="管家常驻画像"]')!;
+    await act(async () => toggle.click());
+    expect(missingNotice()!.textContent).toContain("Example Lark");
+    await act(async () => toggle.click());
+    expect(missingNotice()).toBeUndefined();
+  });
+
+  it("shows the restricted-session warning on the resident profile switch and clears it when turned off", async () => {
+    profileWarning = {
+      reason: "restricted_sessions_unsupported",
+      message: "Restricted sessions can occur now, but this runtime does not declare the platform-tools launch mode.",
+      fixes: ["Set the bot's operator id in Settings → Channels (My ID).",
+              "Choose an Agent Profile whose runtime declares the platform-tools launch mode."],
+    };
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    await render();
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"][aria-label="管家常驻画像"]')!;
+    expect(container.querySelector("[data-setting-warnings]")).toBeNull();
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    const warning = container.querySelector("[data-setting-warnings]") as HTMLElement;
+    expect(warning).not.toBeNull();
+    expect(warning.textContent).toContain("运行时不支持受限会话（仅平台工具）");
+    expect(warning.querySelectorAll("li")).toHaveLength(2);
+    // Switching it off clears the warning; the off response carries none.
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(container.querySelector("[data-setting-warnings]")).toBeNull();
   });
 
   it("turns off the vault with only path=null and clears the form", async () => {

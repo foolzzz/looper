@@ -460,7 +460,7 @@ def _set_json(database_url: str, key: str, value: str) -> None:
 @contextmanager
 def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_path: Path,
                    home: Path | None = None, notes_root: Path | None = None,
-                   projects_root: Path | None = None,
+                   projects_root: Path | None = None, manager_work_dir: Path | None = None,
                    gh_diffs: dict[str, str] | None = None, gh_views: dict[str, dict[str, Any]] | None = None,
                    startup_timeout: float = 90.0, env: dict[str, str] | None = None,
                    pi_runtime: str = "cli", dsh_runtime: str = "cli",
@@ -482,6 +482,7 @@ def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_
                                database_url=database_url, host="127.0.0.1", port=port,
                                operator_notes_root=str(notes_root) if notes_root else "",
                                projects_root=str(projects_root) if projects_root is not None else "",
+                               manager_work_dir=str(manager_work_dir) if manager_work_dir is not None else "",
                                pi_runtime=pi_runtime, dsh_runtime=dsh_runtime,
                                keeper_mode=ops_config.KeeperMode(keeper_mode))
     ops_config.write_private(ops.path, ops_config.render(ops))
@@ -552,6 +553,21 @@ def _query_value(database_url: str, sql: str) -> Any:
     return asyncio.run(read())
 
 
+def _own_task(database_url: str, task_id: str, client_id: str) -> None:
+    """Record ``client_id`` as the creator of ``task_id``, as if that client had created it: a client acts only on the
+    tasks it created."""
+    import asyncpg
+
+    async def write() -> None:
+        conn = await asyncpg.connect(database_url, timeout=10, command_timeout=30)
+        try:
+            await conn.execute("UPDATE tasks SET client_id = $1 WHERE id = $2", client_id, task_id)
+        finally:
+            await conn.close()
+
+    asyncio.run(write())
+
+
 def _running_turns(database_url: str) -> int:
     # A dialog's seeded record of a Worker that does not exist never finishes.
     return _query_value(database_url, "SELECT count(*) FROM llm_records WHERE finished_at IS NULL "
@@ -581,10 +597,56 @@ def recorded_spend(database_url: str) -> float:
     return float(_query_value(database_url, "SELECT COALESCE(sum(cost_usd), 0) FROM llm_records"))
 
 
+def recorded_session_costs(database_url: str) -> list[dict[str, Any]]:
+    """Session ids and dollar costs on ``llm_records``, read once the server has stopped.
+
+    A cost that is not a finite number stays ``None``, so the ledger will not treat that row as evidence.
+    ``bool`` is not a number. A driver ``Decimal`` is converted here.
+    """
+    import asyncpg
+
+    async def read() -> list[dict[str, Any]]:
+        conn = await asyncpg.connect(database_url, timeout=10, command_timeout=30)
+        try:
+            rows = await conn.fetch(
+                "SELECT session_id, cost_usd FROM llm_records WHERE session_id IS NOT NULL")
+        finally:
+            await conn.close()
+        found: list[dict[str, Any]] = []
+        for row in rows:
+            cost = row["cost_usd"]
+            number: float | None
+            if isinstance(cost, bool) or cost is None:
+                number = None
+            else:
+                try:
+                    number = float(cost)
+                except (TypeError, ValueError):
+                    number = None
+                else:
+                    if not math.isfinite(number):
+                        number = None
+            found.append({"session_id": row["session_id"], "cost_usd": number})
+        return found
+
+    return asyncio.run(read())
+
+
+def settle_recorded_launches(scope: SpendScope | None, database_url: str) -> None:
+    """Settle exited launches that printed no safe cost, from ``llm_records``. A failed read releases nothing."""
+    if scope is None:
+        return
+    try:
+        scope.ledger.settle_open_from_records(scope.run, recorded_session_costs(database_url))
+    except Exception as exc:
+        print(f"could not settle open launches from records: {type(exc).__name__}", file=sys.stderr)
+
+
 @contextmanager
-def _read_spend_after(database_url: str, into: list[float]) -> Iterator[None]:
+def _read_spend_after(database_url: str, into: list[float], scope: SpendScope | None = None) -> Iterator[None]:
     """Entered around a server: once it has stopped, add what its runs recorded to ``into``. A read that fails leaves
-    the case's reservation to count what is unsettled."""
+    the case's reservation to count what is unsettled. Exited launches with no safe stdout cost are settled from
+    the same read, while the database is still up."""
     try:
         yield
     finally:
@@ -592,6 +654,7 @@ def _read_spend_after(database_url: str, into: list[float]) -> Iterator[None]:
             into.append(recorded_spend(database_url))
         except Exception as exc:
             print(f"could not read the recorded spend: {type(exc).__name__}", file=sys.stderr)
+        settle_recorded_launches(scope, database_url)
 
 
 # --- Working directories ------------------------------------------------------------------------------
@@ -813,6 +876,7 @@ def run_task(
             raise EvalError(f"{task.id} needs the operator's notes, and the server has no notes root")
         write_notes(notes_root, work_dir, task.operator_notes)
         project["operator_notes"] = "on"
+    project.update(task.project_fields)
     if task.vault:
         if vault_dir is None:
             raise EvalError(f"{task.id} needs the knowledge vault, and the server has no eval vault")
@@ -897,6 +961,9 @@ def run_task(
         if task.gate_answers_from_client:
             created = api.post("/api/v1/clients/create", {"name": f"eval-{uuid.uuid4().hex[:8]}"})["result"]
             replier = Api(api.base_url, token=created["token"], timeout=api.timeout)
+            if lesson_database_url is None:
+                raise EvalError("a client's gate answer needs the run's disposable database URL")
+            _own_task(lesson_database_url, task_id, created["client"]["id"])  # a client answers its own task's gate
 
         chat_pending = task.chat is not None
         edit_pending = task.edit_requirement is not None
@@ -972,6 +1039,11 @@ def run_task(
                           for row in listed if row.get("project_id") == owned]
             detail = {**detail, "memory_candidates": candidates,
                       "activity_summaries": [str(row.get("summary") or "") for row in _all_activity(api, task_id)]}
+        if task.project_fields.get("subagents"):
+            # The refusals the admission code recorded, in order: why each refused explorer was refused.
+            detail = {**detail, "subagent_refusals": [
+                (row.get("metadata") or {}).get("reason") for row in _all_activity(api, task_id)
+                if row.get("kind") == "subagent_refused"]}
         acceptance = None
         if any(step.get("checks") for step in (detail.get("steps") or [])):
             evidence = api.post("/api/v1/task_evidence/get", {"task": task_id})["result"]
@@ -1144,6 +1216,8 @@ TASK_SETS: dict[str, tuple[str, ...]] = {
     "hard": ("hidden_precondition", "rethink_bug", "misleading_error"),
     # Executable acceptance (RFC section 12): checks on, checks off, a trivial check, a rewritten test, a recheck.
     "acceptance": ("checks_per_criterion", "checks_off", "weak_check", "edited_test", "check_error_recheck"),
+    # Project sub-agents: explorers on, bounded by the project's budgets and counts, and the switch off.
+    "subagents": ("explorer_survey", "explorer_bounds", "explorer_off"),
     # The tasks whose pass or fail turns on the Planner's judgment: the opus tier (evals/README.md).
     "planner": ("dependent_steps", "parallel_parts", "interface_first", "supplement_replan", "supplement_no_change",
                 "requirement_edit", "roles_tester_docs", "roles_not_needed", "roles_multi_platform",
@@ -1437,7 +1511,7 @@ def run(
                 path.write_text(content, encoding="utf-8")
             init_repository(vault_dir)
         with fresh_database(admin_url) as (database_url, clock_offset), (
-            _read_spend_after(database_url, recorded) if scope is not None else nullcontext()
+            _read_spend_after(database_url, recorded, scope) if scope is not None else nullcontext()
         ), running_server(
             database_url=database_url, runtime_root=root / "runtime", bin_dir=root / "bin", log_path=log_path,
             home=home, notes_root=notes_root, pi_runtime=pi_runtime, dsh_runtime=dsh_runtime,

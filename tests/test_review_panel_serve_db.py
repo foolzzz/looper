@@ -97,6 +97,8 @@ def _pipeline_screenshot(api, task_id):
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 1000})
             page.set_default_timeout(10000)
+            from tests.dashboard_sign_in import sign_in_playwright
+            sign_in_playwright(page, api.base_url, api.token)
             page.goto(f"{api.base_url}/#tasks/{task_id}?tab=pipeline", timeout=15000)
             graph = page.locator('.react-flow')
             expect(graph).to_be_visible()

@@ -25,7 +25,7 @@ import asyncio
 import hashlib
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -34,7 +34,7 @@ from typing import Any
 from . import operator_mcp, task_manager_sandbox
 from .claude_cli import CONTROL_STARTUP_SEC, CONTROL_TIMEOUT_SEC, ControlUnavailable, ResidentClaude
 from .task_manager_safety import Reason
-from .task_manager_sandbox import Check, Pin
+from .task_manager_sandbox import Check, Pin, ShellSandbox
 
 # Control requests of every readback, in order. ``initialize`` comes first at a launch or resume only.
 INITIALIZE = {"subtype": "initialize"}
@@ -194,6 +194,13 @@ def _rows(body: Mapping[str, Any], subtype: str, *path: str, fields: Mapping[str
 
 def _validate(readback: Readback) -> None:
     """Every field ``compare`` reads exists with its type; else ``ReadbackUnavailable`` names it."""
+    _validate_boundary(readback)
+    _rows(readback.mcp, "mcp_status", "mcpServers", fields={"name": str, "status": str, "config": dict})
+    _rows(readback.context, "get_context_usage", "agents", fields={"agentType": str, "source": str})
+
+
+def _validate_boundary(readback: Readback | ShellReadback) -> None:
+    """The settings, sandbox, hook and permission rule bodies: what both readbacks have."""
     if readback.permission_mode is not None and not isinstance(readback.permission_mode, str):
         raise ReadbackUnavailable("initialize.current_permission_mode", "mistyped")
     _need(readback.settings, "get_settings", "effective", kind=dict)
@@ -218,16 +225,11 @@ def _validate(readback: Readback) -> None:
     if "writes_allowed" not in ids:
         raise ReadbackUnavailable("get_sandbox_dialog.lists.rows.writes_allowed", "missing")
     _rows(readback.hooks, "get_hooks_listing", "hooks", fields={"source": str})
-    _rows(readback.mcp, "mcp_status", "mcpServers", fields={"name": str, "status": str, "config": dict})
     _rows(readback.rules, "list_permission_rules", "state", "rules", fields={"behavior": str, "source": str, "rule": str})
-    _rows(readback.context, "get_context_usage", "agents", fields={"agentType": str, "source": str})
 
 
-async def read(resident: ResidentClaude, phase: str) -> Readback:
-    """Ask the running Claude Code for everything ``compare`` needs. ``phase`` is ``launch``, ``resume`` or ``turn``;
-    ``initialize`` and the longer startup wait belong to the first two. ``ReadbackUnavailable`` for any request that
-    fails and any field that is missing or mistyped."""
-    startup = phase != "turn"
+def _asker(resident: ResidentClaude, startup: bool) -> Callable[[Mapping[str, Any]], Awaitable[dict[str, Any]]]:
+    """Send control requests to ``resident``, with the longer wait for the first one of a launch or resume."""
     first = True
 
     async def ask(request: Mapping[str, Any]) -> dict[str, Any]:
@@ -239,6 +241,15 @@ async def read(resident: ResidentClaude, phase: str) -> Readback:
         except ControlUnavailable as exc:
             raise ReadbackUnavailable(exc.subtype, exc.detail) from exc
 
+    return ask
+
+
+async def read(resident: ResidentClaude, phase: str) -> Readback:
+    """Ask the running Claude Code for everything ``compare`` needs. ``phase`` is ``launch``, ``resume`` or ``turn``;
+    ``initialize`` and the longer startup wait belong to the first two. ``ReadbackUnavailable`` for any request that
+    fails and any field that is missing or mistyped."""
+    startup = phase != "turn"
+    ask = _asker(resident, startup)
     mode: str | None = None
     if startup:
         mode = _need(await ask(INITIALIZE), "initialize", "current_permission_mode", kind=str)
@@ -300,7 +311,7 @@ def _satisfied(pin: Pin, value: Any) -> bool:
     return _members(pin.value) <= _members(value)  # CONTAINS
 
 
-def _blame(pin: Pin, readback: Readback) -> Source:
+def _blame(pin: Pin, readback: Readback | ShellReadback) -> Source:
     """The first non-flag settings layer whose own value for the key does not satisfy the pin."""
     for layer in readback.settings["sources"]:
         source = source_of(layer["source"])
@@ -341,6 +352,29 @@ def _unknown_sandbox_keys(effective: Mapping[str, Any]) -> list[str]:
     return found
 
 
+def _compare_runs(sandbox: Mapping[str, Any]) -> list[Mismatch]:
+    found: list[Mismatch] = []
+    if sandbox["supported"] is not True:
+        found.append(Mismatch(Reason.SANDBOX_UNAVAILABLE, "supported", True, sandbox["supported"], Source.UNKNOWN))
+    if sandbox["dependencies"]["errors"]:
+        found.append(Mismatch(Reason.SANDBOX_UNAVAILABLE, "dependencies", [],
+                              [str(error)[:100] for error in sandbox["dependencies"]["errors"]], Source.UNKNOWN))
+    return found
+
+
+def _compare_pins(readback: Readback | ShellReadback, pins: Sequence[Pin]) -> list[Mismatch]:
+    found: list[Mismatch] = []
+    effective = readback.settings["effective"]
+    for pin in pins:
+        value = _get(effective, pin.key)
+        if not _satisfied(pin, value):
+            found.append(Mismatch(Reason.LAUNCH_SETTING_MISMATCH, pin.item, pin.value,
+                                  None if value is _MISSING else value, _blame(pin, readback), key=".".join(pin.key)))
+    for path in _unknown_sandbox_keys(effective):
+        found.append(Mismatch(Reason.LAUNCH_SETTING_MISMATCH, "unknown_key", None, path, Source.UNKNOWN, key=path))
+    return found
+
+
 def compare(readback: Readback, expected: Expected) -> list[Mismatch]:
     """Every difference between what the CLI reports and what the launch injected, in a fixed order."""
     found: list[Mismatch] = []
@@ -349,24 +383,13 @@ def compare(readback: Readback, expected: Expected) -> list[Mismatch]:
     sandbox = readback.sandbox
 
     # 1. the sandbox runs at all
-    if sandbox["supported"] is not True:
-        found.append(Mismatch(Reason.SANDBOX_UNAVAILABLE, "supported", True, sandbox["supported"], Source.UNKNOWN))
-    if sandbox["dependencies"]["errors"]:
-        found.append(Mismatch(Reason.SANDBOX_UNAVAILABLE, "dependencies", [],
-                              [str(error)[:100] for error in sandbox["dependencies"]["errors"]], Source.UNKNOWN))
+    found.extend(_compare_runs(sandbox))
     # 2. only the layers Looper trusts
     layers = [source_of(layer["source"]) for layer in readback.settings["sources"]]
     if bad := sorted({layer.value for layer in layers if layer not in _TRUSTED}):
         found.append(Mismatch(wider, "sources", sorted(s.value for s in _TRUSTED), bad, Source.UNKNOWN))
-    # 3. every pin
-    for pin in expected.pins:
-        value = _get(effective, pin.key)
-        if not _satisfied(pin, value):
-            found.append(Mismatch(wider, pin.item, pin.value, None if value is _MISSING else value,
-                                  _blame(pin, readback), key=".".join(pin.key)))
-    # 4. a sandbox key the verified readback does not know
-    for path in _unknown_sandbox_keys(effective):
-        found.append(Mismatch(wider, "unknown_key", None, path, Source.UNKNOWN, key=path))
+    # 3. every pin; 4. a sandbox key the verified readback does not know
+    found.extend(_compare_pins(readback, expected.pins))
     # 5. F3: no extra writable path (the effective set is Claude Code's own entries)
     write_pin = next((pin for pin in expected.pins if pin.item == "F3"), None)
     blamed = _blame(write_pin, readback) if write_pin is not None else Source.UNKNOWN
@@ -559,3 +582,95 @@ def notice(mismatches: Sequence[Mismatch], version: str) -> str:
         else:
             lines.append(head)
     return "\n".join(lines)
+
+
+# --- The default Manager's optional shell sandbox (``task_manager_sandbox.ShellSandbox``) ---
+
+SHELL_REQUESTS: tuple[str, ...] = ("get_settings", "get_sandbox_dialog", "get_hooks_listing", "list_permission_rules")
+
+
+@dataclass(frozen=True)
+class ShellReadback:
+    permission_mode: str | None  # as in ``Readback``
+    settings: Mapping[str, Any]
+    sandbox: Mapping[str, Any]
+    hooks: Mapping[str, Any]
+    rules: Mapping[str, Any]
+
+
+async def read_shell(resident: ResidentClaude, phase: str) -> ShellReadback:
+    """``read`` for the Manager's sandbox: the boundary only. Its tools, MCP servers and agents are the Manager's own
+    and are not compared, so a slow MCP server does not hold up a turn."""
+    startup = phase != "turn"
+    ask = _asker(resident, startup)
+    mode: str | None = None
+    if startup:
+        mode = _need(await ask(INITIALIZE), "initialize", "current_permission_mode", kind=str)
+    bodies = [await ask(request) for request in REQUESTS if request["subtype"] in SHELL_REQUESTS]
+    readback = ShellReadback(mode, *bodies)
+    _validate_boundary(readback)
+    return readback
+
+
+def compare_shell(readback: ShellReadback, box: ShellSandbox, writes: frozenset[str]) -> list[Mismatch]:
+    """Every way what the CLI reports is wider than the launch's ``box``, in a fixed order. ``writes``: the sandbox's
+    own write set (``writes_allowed``), which the effective one may not exceed."""
+    wider = Reason.LAUNCH_SETTING_MISMATCH
+    sandbox = readback.sandbox
+    pins = box.pins()
+    found = _compare_runs(sandbox)
+    # No settings file loads: only the launch's own layer and an administrator's policy.
+    layers = {source_of(layer["source"]) for layer in readback.settings["sources"]}
+    if bad := sorted(layer.value for layer in layers - {Source.FLAG, Source.POLICY}):
+        found.append(Mismatch(wider, "sources", [Source.FLAG.value, Source.POLICY.value], bad, Source.UNKNOWN))
+    found.extend(_compare_pins(readback, pins))
+    # What the sandbox itself enforces, not what the merged settings say.
+    runtime = {row["id"]: set(map(str, row["entries"])) for row in sandbox["lists"]["rows"]}
+
+    def wrong(item: str, want: Any, got: Any) -> None:
+        found.append(Mismatch(wider, f"dialog.{item}", want, got, Source.UNKNOWN))
+
+    for identifier, required in (("reads_denied", box.read_deny), ("writes_denied", box.write_deny),
+                                 ("hosts_denied", box.enforced_domains())):
+        if missing := sorted(set(required) - runtime.get(identifier, set())):
+            wrong(identifier, missing, sorted(runtime.get(identifier, set())))
+    if runtime.get("hosts_allowed", set()) != set(box.allowed_domains):
+        wrong("hosts_allowed", sorted(box.allowed_domains), sorted(runtime.get("hosts_allowed", set())))
+    for identifier in _MUST_BE_EMPTY:
+        if runtime.get(identifier):
+            wrong(identifier, [], sorted(runtime[identifier]))
+    if extra := sorted(runtime["writes_allowed"] - writes):
+        wrong("writes_allowed", sorted(writes), extra)
+    if sandbox["restrictions"]["fs_allow_write"]:
+        wrong("fs_allow_write", [], sorted(map(str, sandbox["restrictions"]["fs_allow_write"])))
+    if sandbox["excluded_commands"]:
+        wrong("excluded_commands", [], sandbox["excluded_commands"])
+    if sandbox["enabled"] is not True:
+        wrong("enabled", True, sandbox["enabled"])
+    if sandbox["unsandboxed_fallback"] is not False:
+        wrong("unsandboxed_fallback", False, sandbox["unsandboxed_fallback"])
+    for field, want in (("files_confined", True), ("all_unix_sockets", False)):
+        if sandbox["lists"][field] is not want:
+            wrong(field, want, sandbox["lists"][field])
+    # Permission rules: nothing allows more than the launch does, and every deny rule is in force.
+    rules = readback.rules["state"]["rules"]
+    if added := sorted({rule["rule"] for rule in rules if rule["behavior"] == "allow"
+                        and source_of(rule["source"]) is not Source.POLICY} - set(box.allow_rules)):
+        found.append(Mismatch(wider, "rules.allow", sorted(box.allow_rules), added, Source.UNKNOWN))
+    denied = {rule["rule"] for rule in rules if rule["behavior"] == "deny"}
+    if missing := sorted(set(box.deny_rules) - denied):
+        found.append(Mismatch(wider, "rules.deny", missing, None, Source.UNKNOWN))
+    # A project's or local hook runs outside the sandbox: none may be loaded.
+    if hooks := sorted({source_of(hook["source"]).value for hook in readback.hooks["hooks"]
+                        if source_of(hook["source"]) in (Source.USER, Source.PROJECT, Source.LOCAL)}):
+        found.append(Mismatch(wider, "hooks", [], hooks, Source.UNKNOWN))
+    mode = task_manager_sandbox.SHELL_PERMISSION_MODE
+    if readback.permission_mode is not None and readback.permission_mode != mode:
+        found.append(Mismatch(wider, "permissions.defaultMode", mode, readback.permission_mode, Source.UNKNOWN))
+    return found
+
+
+def shell_notice(mismatches: Sequence[Mismatch]) -> str:
+    """The log's account of a refusal, one line per mismatch: item, expected, found and the layer that set it."""
+    return "\n".join(f"{m.item}: expected {_short(m.expected)}, found {_short(m.actual)} ({m.source.value})."
+                     for m in mismatches)

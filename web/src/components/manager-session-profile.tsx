@@ -71,38 +71,47 @@ export function ManagerSessionProfileView({
   );
 }
 
-export function ManagerSessionProfile({ refreshKey = 0, managerId = "manager", active = true }: { refreshKey?: number; managerId?: string; active?: boolean }) {
+export function ManagerSessionProfile({ refreshKey = 0, managerId = "manager", active = true, sessionId }: {
+  refreshKey?: number;
+  managerId?: string;
+  active?: boolean;
+  /** An operator session's thread id; absent reads and writes the main session. */
+  sessionId?: string;
+}) {
   const [view, setView] = useState<SessionView | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // The Manager the view was asked for; a late answer for another one is dropped.
+  // The Manager and session the view was asked for; a late answer for another one is dropped.
   const managerRef = useRef(managerId);
   managerRef.current = managerId;
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
 
   const pending = useRef(new Map<string, number>());
   const lastRead = useRef(new Map<string, number>());
   const load = useCallback(async () => {
     const requested = managerId;
+    const requestedSession = sessionId;
     pending.current.set(requested, (pending.current.get(requested) ?? 0) + 1);
     lastRead.current.set(requested, Date.now());
     try {
-      const next = await fetchManagerSession(requested);
-      if (managerRef.current !== requested) return;
+      const next = await fetchManagerSession(requested, undefined, requestedSession);
+      if (managerRef.current !== requested || sessionRef.current !== requestedSession) return;
       setView(next);
       setError(null);
     } catch (e) {
-      if (managerRef.current !== requested) return;
+      if (managerRef.current !== requested || sessionRef.current !== requestedSession) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       pending.current.set(requested, (pending.current.get(requested) ?? 1) - 1);
     }
-  }, [managerId]);
+  }, [managerId, sessionId]);
 
   useEffect(() => {
     setView(null);
     setError(null);
-  }, [managerId]);
+  }, [managerId, sessionId]);
 
   useEffect(() => {
     if (active && document.visibilityState !== "hidden") void load();
@@ -129,7 +138,7 @@ export function ManagerSessionProfile({ refreshKey = 0, managerId = "manager", a
     if (text !== null && !confirm(text)) return;
     setBusy(true);
     try {
-      await setManagerSessionProfile(profileId, managerId);
+      await setManagerSessionProfile(profileId, managerId, sessionId);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));

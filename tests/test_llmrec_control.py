@@ -28,7 +28,7 @@ def launch():
                                   base_url='https://model.example.invalid', api_key='test-key')
     profile = resolved_profile('test-agent', 'Test agent', RuntimeSpec('test-runtime', 'Claude Code', 'claude-code'),
                                provider, 'haiku')
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), use_id="task_manager")
 
 
 @pytest.mark.parametrize('enabled', [None, 'false', 'true'])
@@ -169,7 +169,7 @@ def test_proxy_bypass_warns_once_and_adds_task_activity(tmp_path, monkeypatch, c
     assert 'worker-test' in warnings[0].message and 'proxy_unavailable' in warnings[0].message
     assert 'sensitive error' not in caplog.text
     insert.assert_awaited_once_with(task_id='task-test', worker='worker-test', kind='error',
-        summary='Model requests of this run are not recorded: the recording proxy was unavailable.')
+        category=activity.ActivityCategory.PROGRESS, summary='Model requests of this run are not recorded: the recording proxy was unavailable.')
 
 
 @pytest.mark.parametrize('task_id', [None, 'task-test'])
@@ -376,7 +376,7 @@ def test_translation_failure_is_fail_closed_and_never_recording_bypass(tmp_path,
     with pytest.raises(RuntimeUnsupported, match='gateway could not start'):
         attached.environment()
     insert.assert_awaited_once_with(task_id='task-test', worker='worker-test', kind='error',
-        summary='This run cannot start: the local gateway is unavailable.')
+        category=activity.ActivityCategory.PROGRESS, summary='This run cannot start: the local gateway is unavailable.')
 
 
 def test_translated_launch_waits_for_cold_proxy_startup(tmp_path, monkeypatch, translated_launch):  # noqa: F811

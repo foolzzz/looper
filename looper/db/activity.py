@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from enum import StrEnum
 from typing import Any
 
 import asyncpg
@@ -10,11 +11,45 @@ import asyncpg
 from .connection import get_pool
 
 
+# Written by Looper for the operator about containers it paused or stopped; no model-facing view includes them.
+CONTAINERS_KIND = "containers"
+# Written for the operator when a launch falls back to the built-in default or another profile (planner fallbacks,
+# unreadable settings); same string as fallback_policy.EVENT_KIND (a test pins that). Not brief material.
+PROFILE_FALLBACK_KIND = "profile_fallback"
+# The kinds written for the operator only: no model-facing view (the task Manager's brief and ``task_status`` tool,
+# the Planner's per-worker view) reads them. The dashboard and API list them.
+OPERATOR_ONLY_KINDS = (CONTAINERS_KIND, PROFILE_FALLBACK_KIND)
+# The kinds the task Manager's brief leaves out: the operator-only ones and the sandbox denials.
+BRIEF_EXCLUDED_KINDS = ("sandbox_denial", *OPERATOR_ONLY_KINDS)
+
+
+class ActivityCategory(StrEnum):
+    """What an activity row means to the operator, set by the code that writes it, never read back from ``kind``.
+
+    The work list marks a task unseen only for the first four. A row written before the column existed has no
+    category (NULL) and counts as ``PROGRESS``.
+    """
+
+    MESSAGE = "message"  # a reply or text the operator may want to read
+    GATE_OPENED = "gate_opened"  # a user gate opened: the task waits for the operator
+    STEP_FINISHED = "step_finished"  # a step's decision accepted its result, or the task completed
+    STEP_FAILED = "step_failed"  # a step's attempt or the task failed
+    PROGRESS = "progress"  # everything else: status reports, notes, warnings, tool calls
+
+
+# The categories that make a task unseen in the work list; ``PROGRESS`` and no category do not.
+NOTIFYING_CATEGORIES = tuple(c.value for c in ActivityCategory if c is not ActivityCategory.PROGRESS)
+# The same set as SQL text. The work list's unread probe and the partial index of migration 2260 use this exact
+# predicate, which is what lets the planner use the index.
+NOTIFYING_PREDICATE = "category IN (" + ", ".join(f"'{c}'" for c in NOTIFYING_CATEGORIES) + ")"
+
+
 async def insert_activity(
     *,
     task_id: str,
     worker: str = "",
     kind: str,
+    category: ActivityCategory,
     summary: str | None = None,
     detail: str | None = None,
     metadata: dict[str, Any] | None = None,
@@ -30,13 +65,13 @@ async def insert_activity(
     seq: int = await pool.fetchval(
         """
         INSERT INTO activity (task_id, worker, kind, summary, detail,
-                              metadata, input_tokens, output_tokens, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
+                              metadata, input_tokens, output_tokens, created_at, category)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
         RETURNING seq
         """,
         task_id, worker, kind, summary, detail,
         meta_json, input_tokens, output_tokens,
-        datetime.now(timezone.utc),
+        datetime.now(timezone.utc), ActivityCategory(category).value,
     )
     return seq
 
@@ -79,11 +114,11 @@ async def list_worker_activity(
         SELECT seq, task_id, worker, kind, summary, metadata,
                input_tokens, output_tokens, created_at
         FROM activity
-        WHERE task_id = $1 AND worker = $2
+        WHERE task_id = $1 AND worker = $2 AND kind <> ALL($4::text[])
         ORDER BY seq DESC
         LIMIT $3
         """,
-        task_id, worker, limit,
+        task_id, worker, limit, list(OPERATOR_ONLY_KINDS),
     )
     return [dict(r) for r in reversed(rows)]
 
@@ -91,7 +126,10 @@ async def list_worker_activity(
 async def get_activity_detail(seq: int, *, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
     """Get a single activity row including the detail field."""
     pool = pool or get_pool()
-    row = await pool.fetchrow("SELECT * FROM activity WHERE seq = $1", seq)
+    # Named columns: the category is for the work list, not part of an activity's public shape.
+    row = await pool.fetchrow(
+        "SELECT seq, task_id, worker, kind, summary, detail, metadata, input_tokens, output_tokens, created_at "
+        "FROM activity WHERE seq = $1", seq)
     if row is None:
         return None
     return dict(row)

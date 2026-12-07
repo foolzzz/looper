@@ -444,7 +444,7 @@ describe("Work attention on the manager column", () => {
     const manager = column?.children[0];
     const title = host.querySelector("header");
     const conversation = host.querySelector('section[aria-label="对话"]');
-    const back = [...host.querySelectorAll("button")].find((button) => button.textContent === "返回列表");
+    const list = host.querySelector('aside[aria-label="任务列表"]');
     const names = (node: Element | null | undefined) => (node?.className ?? "").split(/\s+/);
     // Below xl the conversation and list share the height. Both must shrink and scroll
     // so the live conversation cannot push the summary outside the viewport.
@@ -464,7 +464,8 @@ describe("Work attention on the manager column", () => {
     expect(host.querySelectorAll('section[aria-label="对话"]')).toHaveLength(1);
     expect(host.querySelectorAll('textarea[aria-label="消息"]')).toHaveLength(1);
     expect(host.querySelector('a[href="#chat"]')).toBeNull();
-    expect(names(back?.parentElement)).toContain("shrink-0");
+    expect(list?.hasAttribute("hidden")).toBe(false);
+    expect([...host.querySelectorAll("button")].some((button) => button.textContent === "返回列表")).toBe(false);
   });
 });
 
@@ -509,7 +510,7 @@ describe("Work attention narrow column", () => {
     };
   }
 
-  it("aborts the read and stops polling when returning to the list", async () => {
+  it("keeps the manager summary mounted while the list drawer opens and closes", async () => {
     columnWidth(false);
     stubFetch();
     let signal: AbortSignal | undefined;
@@ -519,17 +520,22 @@ describe("Work attention narrow column", () => {
     });
     await render(<WorkPage sub="manager" onNavigate={() => {}} />);
     expect(host.querySelector('aside[aria-label="需要你处理"]')).not.toBeNull();
-    const back = [...host.querySelectorAll("button")].find((button) => button.textContent === "返回列表");
-    await act(async () => { back?.click(); });
-    expect(signal?.aborted).toBe(true);
-    expect(host.querySelector('aside[aria-label="需要你处理"]')).toBeNull();
+    const opener = [...host.querySelectorAll("button")].find((button) => button.textContent === "任务列表");
+    await act(async () => { opener?.click(); });
+    expect(signal?.aborted).toBe(false);
+    expect(host.querySelector('aside[aria-label="需要你处理"]')).not.toBeNull();
+    expect(host.querySelector('aside[aria-label="任务列表"]')?.getAttribute("role")).toBe("dialog");
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(host.querySelector('aside[aria-label="任务列表"]')?.hasAttribute("hidden")).toBe(true);
+    expect(host.querySelector('aside[aria-label="任务列表"]')?.getAttribute("role")).toBeNull();
+    expect(signal?.aborted).toBe(false);
     const calls = vi.mocked(fetchAttention).mock.calls.length;
     vi.useFakeTimers();
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(fetchAttention).toHaveBeenCalledTimes(calls);
   });
 
-  it("remounts the summary when the detail column crosses the breakpoint", async () => {
+  it("keeps the manager summary mounted when the list crosses into and out of the drawer", async () => {
     const media = columnWidth(false);
     stubFetch();
     const signals: AbortSignal[] = [];
@@ -539,28 +545,26 @@ describe("Work attention narrow column", () => {
         section({ kind: "gates", state: "ok", count: 1, items: [item({ key: "g1", title: "Pick a database" })] }),
       ]));
     });
-    await render(<WorkPage sub="" onNavigate={() => {}} />);
-    expect(host.querySelector('aside[aria-label="需要你处理"]')).toBeNull();
-    expect(fetchAttention).not.toHaveBeenCalled();
-
-    await act(async () => { media.set(true); });
+    await render(<WorkPage sub="manager" onNavigate={() => {}} />);
     expect(host.querySelector('aside[aria-label="需要你处理"]')).not.toBeNull();
+    expect(host.querySelector('aside[aria-label="任务列表"]')?.hasAttribute("hidden")).toBe(true);
     expect(fetchAttention).toHaveBeenCalledTimes(1);
     expect(host.textContent).toContain("Pick a database");
 
+    await act(async () => { media.set(true); });
+    expect(host.querySelector('aside[aria-label="需要你处理"]')).not.toBeNull();
+    expect(host.querySelector('aside[aria-label="任务列表"]')?.hasAttribute("hidden")).toBe(false);
+    expect(signals[0]?.aborted).toBe(false);
+    expect(fetchAttention).toHaveBeenCalledTimes(1);
+
     await act(async () => { media.set(false); });
-    expect(host.querySelector('aside[aria-label="需要你处理"]')).toBeNull();
-    expect(signals[0]?.aborted).toBe(true);
+    expect(host.querySelector('aside[aria-label="需要你处理"]')).not.toBeNull();
+    expect(host.querySelector('aside[aria-label="任务列表"]')?.hasAttribute("hidden")).toBe(true);
+    expect(signals[0]?.aborted).toBe(false);
     const calls = vi.mocked(fetchAttention).mock.calls.length;
     vi.useFakeTimers();
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(fetchAttention).toHaveBeenCalledTimes(calls);
-
-    vi.useRealTimers();
-    await act(async () => { media.set(true); });
-    expect(fetchAttention).toHaveBeenCalledTimes(calls + 1);
-    expect(host.textContent).toContain("Pick a database");
-    expect(signals.at(-1)?.aborted).toBe(false);
   });
 });
 

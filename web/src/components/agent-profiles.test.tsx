@@ -78,6 +78,7 @@ describe("Agent Profiles", () => {
         return Response.json({ status: "ok", result: { checks: [] } });
       }
       if (url === "/api/v1/registry/view") return Response.json({ status: "ok", result: registry });
+      if (url === "/api/v1/dsh_plugins/list") return Response.json({ status: "ok", result: { plugins: [], builtin_allowlist: [] } });
       if (init?.body) requests.push({ url, body: (JSON.parse(String(init.body)).fields ?? JSON.parse(String(init.body))) });
       const answer = { profile: PROFILE, warnings: [] };
       return new Response(JSON.stringify({ status: "ok", result: answer }), { status: 200 });
@@ -707,6 +708,32 @@ describe("Agent Profiles", () => {
     await submit();
     expect(requests[0].body).toEqual({ name: "New profile", runtime_id: "rt-claude-code", model_id: "model-messages",
       effort: "high", agent_teams: true, web_search: true, custom_prompt: "", fallback_profile_id: null });
+  });
+
+  it("creates an Agy profile with a manually registered model", async () => {
+    const roles = ["worker", "reviewer"] as const;
+    registry.runtime_types.push({
+      ...registry.runtime_types[0], type: "agy", label: "Agy", runtime_id: "rt-agy",
+      protocols: ["openai-responses"], auth_kinds: ["oauth"], roles: [...roles], effort_levels: [],
+    });
+    registry.runtimes.push({
+      ...registry.runtimes[0], type: "agy", type_label: "Agy", runtime_id: "rt-agy",
+      protocols: ["openai-responses"], auth_kinds: ["oauth"], roles: [...roles],
+    });
+    registry.providers.push(provider("agy-login", { auth: "oauth", oauth_runtime_type: "agy", suggested_models: [],
+      login: { state: "unknown", detail: "Checked during an Agy run" } }));
+    registry.models = registeredModels(["operator-selected-model"], "agy-login", "openai-responses");
+    await show(null);
+    await input("Name *", "Agy Worker");
+    await input("Model *", "operator-selected-model");
+    await choose("Protocol *", "openai-responses");
+    await choose("Provider *", "agy-login");
+    expect(container.textContent).toContain("Checked during an Agy run");
+    expect(container.textContent).not.toContain("on the server's machine");
+    await submit();
+    expect(requests[0].body).toMatchObject({
+      runtime_id: "rt-agy", model_id: "agy-login-operator-selected-model",
+    });
   });
 
   it("switches an incompatible runtime with the reason and applies its effort and teams defaults", async () => {

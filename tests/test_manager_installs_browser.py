@@ -367,6 +367,8 @@ def test_real_serve_browser_install_is_read_back_on_next_supported_runtime_turn(
                 try:
                     page = context.new_page()
                     page.set_default_timeout(10000)
+                    from tests.dashboard_sign_in import sign_in_playwright
+                    sign_in_playwright(page, api.base_url, api.token)
                     page.goto(f"{api.base_url}/#settings/managers")
                     alpha = _add(page, "Alpha", item["item_id"])
                     expect(alpha.get_by_role("listitem")).to_contain_text("example-greeting")

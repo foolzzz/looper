@@ -223,7 +223,7 @@ def test_only_completed_and_failed_end_a_task(status: str | None, ends: bool) ->
     assert ends_task(status) is ends
 
 
-def test_the_notify_channels_are_the_adapters_that_implement_notify(tmp_path: Path) -> None:
+def test_only_bot_notice_channels_implement_notify(tmp_path: Path) -> None:
     from looper.agents.channels.lark import LarkChannelAdapter
     from looper.agents.channels.telegram import TelegramChannelAdapter
     from looper.agents.channels.web import WebChannelAdapter
@@ -235,6 +235,12 @@ def test_the_notify_channels_are_the_adapters_that_implement_notify(tmp_path: Pa
                                    allowlist=SenderAllowlist("channel-lark_bot", frozenset()))]
     implementing = {adapter.channel_type for adapter in adapters if type(adapter).notify is not ChannelAdapter.notify}
     assert implementing == {channel.value for channel in NotifyChannel}
+
+
+def test_web_threads_are_not_bot_notice_targets() -> None:
+    assert Notice.from_payload({
+        "channel": "web", "channel_id": "channel-web", "chat": "session-main", "kind": "chat", "text": "Done",
+    }) is None
 
 
 # --- The Manager: the notice instead of the final summary, on the progress' path ---

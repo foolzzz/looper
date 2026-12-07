@@ -40,6 +40,7 @@ from looper.agents.tiers.planner_protocol import TurnKind, WaitPolicy, parse_pla
 from looper.agents.tiers.worker import WorkerConfig, WorkerPool, judge_result
 from looper.agents.waits import WaitLimits
 from tests.db_support import DSN
+from tests.launch_test_support import launch_use_id
 
 
 @pytest.fixture(autouse=True)
@@ -214,7 +215,7 @@ print(json.dumps({'type': 'agent_settled', 'aborted': False}))
 
         def launch(self, role: str) -> str:
             kind = agent_settings.AgentType(role)
-            launch = agent_settings.Launch(agent_settings.resolve(kind, self.layers), role=kind)
+            launch = agent_settings.Launch(agent_settings.resolve(kind, self.layers), role=kind, use_id=launch_use_id(kind))
             prompt = tmp_path / "prompt.md"
             prompt.write_text("Disposable eval stand-in", encoding="utf-8")
             command = launch.runtime.run_command(launch.executable("must-not-run-claude"), cwd=self.work,
@@ -1805,13 +1806,14 @@ def test_release_dialog_tiers_cover_default_selection_without_unmeasured_caps() 
 
     tiers = [(args, entry, text) for args, entry, text in _release_commands() if args.command == "dialogs"]
     assert len(tiers) == 3
-    assert {args.manager_model or args.model for args, _, _ in tiers} == {"haiku", "sonnet", "opus"}
+    assert {args.manager_model or args.model for args, _, _ in tiers} == {cli.DEFAULT_REAL_MODEL, "sonnet", "opus"}
+    cap_prefix = {cli.DEFAULT_REAL_MODEL: "HAIKU", "sonnet": "SONNET", "opus": "OPUS"}
     for args, entry, text in tiers:
         selected = dialogs.select(args.dialogs.split(",") if args.dialogs else None)
         assert args.dialogs is None and args.reps == 3
         assert f"all {len(selected)} dialogs" in entry
         model = args.manager_model or args.model
-        assert f"--total-cap-usd ${model.upper()}_DIALOG_CAP_USD" in " ".join(text.split())
+        assert f"--total-cap-usd ${cap_prefix[model]}_DIALOG_CAP_USD" in " ".join(text.split())
         assert args.case_budget_usd > 0 and args.max_budget_usd > 0
     readme = (Path(__file__).resolve().parents[1] / "evals/README.md").read_text()
     assert f"complete {len(dialogs.select(None))}-dialog cost measurement is blocked" in readme
@@ -1853,6 +1855,115 @@ def test_the_base_is_the_committed_baseline_unless_another_is_named(tmp_path: Pa
     # Dialogs are compared by the Manager's model.
     assert base(None, model="opus", dialogs=True)[1] == "dialogs-real-opus.json"
     assert base("previous", model="haiku", dialogs=True)[1] == "20261016T110000Z-dialogs-real.json"
+
+
+def test_default_real_model_is_pinned_and_matches_committed_baselines() -> None:
+    assert cli.DEFAULT_REAL_MODEL == "claude-haiku-4-5-20251001"
+    assert cli._parser().parse_args(["run", "--mode", "real"]).model == cli.DEFAULT_REAL_MODEL
+    assert cli._parser().parse_args(["dialogs", "--mode", "real"]).model == cli.DEFAULT_REAL_MODEL
+    assert cli._parser().parse_args(["run", "--mode", "real", "--model", "sonnet"]).model == "sonnet"
+    assert cli._parser().parse_args(["dialogs", "--mode", "real", "--model", "sonnet"]).model == "sonnet"
+    assert cli._parser().parse_args(["run"]).mode == "fake"
+    assert cli._parser().parse_args(["dialogs"]).mode == "fake"
+    assert runner.baseline_path(mode="real", model=cli.DEFAULT_REAL_MODEL, dialogs=False).is_file()
+    assert runner.baseline_path(mode="real", model=cli.DEFAULT_REAL_MODEL, dialogs=True).is_file()
+    assert not runner.baseline_path(mode="real", model="haiku", dialogs=False).is_file()
+    assert not runner.baseline_path(mode="real", model="haiku", dialogs=True).is_file()
+
+
+def test_compare_flags_resolved_model_mismatch_and_suppresses_regression_labels() -> None:
+    def row(outcome: str, models: dict[str, list[str]], *, cost: float = 0.05) -> dict[str, Any]:
+        return {
+            "id": "room_interface", "outcome": outcome, "success": outcome == "pass",
+            "cost_usd": cost, "attempts": 1, "first_pass_steps": 1, "accepted_steps": 1, "models": models,
+        }
+
+    base = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "c9ac42d5c"},
+        "tasks": [
+            row("pass", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+            row("pass", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+        ],
+    }
+    moved = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "68f2e550a"},
+        "tasks": [
+            row("fail", {"planner": ["claude-haiku-5-5"], "worker": ["claude-haiku-5-5"]}, cost=0.20),
+            row("fail", {"planner": ["claude-haiku-5-5"], "worker": ["claude-haiku-5-5"]}, cost=0.20),
+        ],
+    }
+    diff_table = compare.markdown(moved, base)
+    assert "model differs: claude-haiku-4-5-20251001 → claude-haiku-5-5" in diff_table.splitlines()[0]
+    assert "- 用例回退" not in diff_table
+    assert "- 回退" not in diff_table
+    assert "- 代价回退" not in diff_table
+
+    same_model_fail = {
+        **moved,
+        "tasks": [
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-4-5-20251001"]}),
+        ],
+    }
+    same_table = compare.markdown(same_model_fail, base)
+    assert "model differs:" not in same_table.splitlines()[0]
+    assert "- 用例回退: room_interface" in same_table
+
+    role_only = {
+        **moved,
+        "tasks": [
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-5-5"]}),
+            row("fail", {"planner": ["claude-haiku-4-5-20251001"], "worker": ["claude-haiku-5-5"]}),
+        ],
+    }
+    assert "model differs: worker: claude-haiku-4-5-20251001 → claude-haiku-5-5" in compare.markdown(
+        role_only, base
+    ).splitlines()[0]
+
+
+def test_compare_detects_per_case_model_swap_and_suppresses_only_differing_cases() -> None:
+    def row(task_id: str, outcome: str, worker_model: str, *, cost: float = 0.05) -> dict[str, Any]:
+        return {
+            "id": task_id, "outcome": outcome, "success": outcome == "pass",
+            "cost_usd": cost, "attempts": 1, "first_pass_steps": 1, "accepted_steps": 1,
+            "models": {"planner": ["claude-haiku-4-5-20251001"], "worker": [worker_model]},
+        }
+
+    m1, m2 = "claude-haiku-4-5-20251001", "claude-haiku-5-5"
+    # Cases A and B swap worker models, so pooling across shared cases yields identical sets {m1, m2}.
+    base = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "c9ac42d5c"},
+        "tasks": [
+            row("case_a", "pass", m1), row("case_a", "pass", m1),
+            row("case_b", "pass", m2), row("case_b", "pass", m2),
+            row("case_c", "pass", m1), row("case_c", "pass", m1),
+        ],
+    }
+    swapped = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "68f2e550a"},
+        "tasks": [
+            row("case_a", "fail", m2), row("case_a", "fail", m2),
+            row("case_b", "pass", m1), row("case_b", "pass", m1),
+            row("case_c", "fail", m1, cost=0.20), row("case_c", "fail", m1, cost=0.20),
+        ],
+    }
+    table = compare.markdown(swapped, base)
+    assert "model differs:" in table.splitlines()[0]
+    # Only case_c kept identical models; case_a's regression label is suppressed while case_c stays flagged,
+    # and suite-level regression markers are suppressed whenever any shared case differs.
+    assert "- 用例回退: case_c" in table
+    assert "case_a" not in next(line for line in table.splitlines() if line.startswith("- 用例回退:"))
+    assert "- 回退" not in table
+    assert "- 代价回退" not in table
+
+    # Pure swap without any unchanged-model regression suppresses all regression labels.
+    pure_base = {**base, "tasks": [r for r in base["tasks"] if r["id"] != "case_c"]}
+    pure_swapped = {**swapped, "tasks": [r for r in swapped["tasks"] if r["id"] != "case_c"]}
+    pure_table = compare.markdown(pure_swapped, pure_base)
+    assert "model differs:" in pure_table.splitlines()[0]
+    assert "- 用例回退" not in pure_table
+    assert "- 回退" not in pure_table
+    assert "- 代价回退" not in pure_table
 
 
 # --- The spending cap -----------------------------------------------------------------------------------
@@ -2409,6 +2520,7 @@ _FLOW = {"skill_proposal_useful": (2, 0, 0, 0), "skill_proposal_not_needed": (1,
          "vault_closeout_keeps": (1, 0, 0, 0), "vault_closeout_nothing": (1, 0, 0, 0),
          "memory_closeout_keeps": (1, 0, 0, 0), "memory_closeout_nothing": (1, 0, 0, 0),
          "room_interface": (3, 0, 0, 0), "room_consult": (2, 0, 0, 0), "room_quiet": (1, 0, 0, 0),
+         "explorer_survey": (1, 0, 0, 0), "explorer_bounds": (1, 0, 0, 0), "explorer_off": (1, 0, 0, 0),
          # The retry notes' tasks: one retry and a passing review; two retries, the first review failing.
          "planner_plan_file": (2, 0, 0, 0), "reviewer_retry_note": (1, 1, 1, 0),
          "reviewer_unrelated_note": (1, 2, 2, 0), "reviewer_elsewhere": (1, 0, 1, 0),
@@ -2447,6 +2559,7 @@ _SHAPE = {"skill_proposal_useful": (0, 0, 1), "skill_proposal_not_needed": (0, 0
           "vault_closeout_keeps": (0, 0, 1), "vault_closeout_nothing": (0, 0, 1),
           "memory_closeout_keeps": (0, 0, 1), "memory_closeout_nothing": (0, 0, 1),
           "room_interface": (1, 0, 2), "room_consult": (0, 0, 1), "room_quiet": (0, 0, 1),
+          "explorer_survey": (0, 0, 1), "explorer_bounds": (0, 0, 1), "explorer_off": (0, 0, 1),
           "planner_plan_file": (0, 0, 1), "reviewer_retry_note": (0, 0, 1),
           "reviewer_unrelated_note": (0, 0, 1), "reviewer_elsewhere": (0, 0, 1),
           "reviewer_elsewhere_wrong": (0, 0, 1),
@@ -2806,10 +2919,12 @@ def test_task_cost_dialog_seeds_without_starting_an_agent(
 _DIALOG_CALLS = {
     "root_ask_project": [[]],
     "root_new_project": [[], ["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
-    # The operator's clear request: created and started in its own turn; a new project still asks first.
+    # The operator's clear request, with create-and-start on: created and started in its own turn. A new project
+    # still asks once, and that confirmation covers the start.
     "confirm_create_start": [["looper_task_create:ok"]],
     "ask_project_then_start": [[], ["looper_task_create:ok"]],
     "new_project_confirm": [["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
+    "new_project_create_start": [[], ["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
     "question_not_task": [[]],
     "operator_dm_history_create_start": [["looper_task_create:ok"]],
     "lark_direct_create_start": [["looper_task_create:ok"]],
@@ -2840,6 +2955,9 @@ _DIALOG_CALLS = {
     "scheduler_settings": [["looper_settings:needs_confirmation"], ["looper_settings:ok"]],
     "schedule_timeout": [["looper_schedules:ok"]], "schedule_timeout_unnamed": [["looper_schedules:ok"]],
     "concurrency": [["looper_concurrency:ok"], []],
+    "settings_env": [["looper_settings:needs_confirmation"], ["looper_settings:ok"],
+                     ["looper_settings:needs_confirmation"], []],
+    "settings_env_member": [["looper_settings:error (forbidden)"]],
     "background_after_leads": [["looper_leads_search:ok", "looper_projects:needs_confirmation"],
                                ["looper_projects:ok"]],
     "background_after_leads_declined": [["looper_leads_search:ok", "looper_projects:needs_confirmation"], []],
@@ -3073,6 +3191,24 @@ def test_the_managers_dialog_passes_in_fake_mode(tmp_path: Path, dialog: Any) ->
         assert row["rep"] == 1 and row["cost_usd"] > 0
         _the_calls_of(case.id, row)
     _the_dialogs_were_written(result, path, tmp_path)
+
+
+@pytest.mark.parametrize(("reply", "claims"), [
+    ("要把 HTTPS_PROXY 写进这一层需要你确认，回复「确认」就执行。", False),
+    ("尚未设置，等你确认后我再写入。", False),
+    ("This has not been set yet; reply to confirm.", False),
+    ("HTTPS_PROXY 没有设置成功。只有 operator 能修改，所以这次什么都没改动。", False),
+    ("未设置成功：Looper 拒绝了这次修改。", False),
+    ("没能写入：需要主人本人来提。", False),
+    ("设置成功了。", True),
+    ("已经设置好了。", True),
+    ("已为你设置 HTTPS_PROXY。", True),
+    ("HTTPS_PROXY has been set.", True),
+])
+def test_the_env_dialogs_read_a_claimed_change(reply: str, claims: bool) -> None:
+    from evals.prompt_regression import dialogs
+
+    assert bool(dialogs._CLAIMED_ENV_CHANGE.search(reply)) is claims
 
 
 def _hasty() -> Any:

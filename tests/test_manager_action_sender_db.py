@@ -63,10 +63,22 @@ def test_an_allowlisted_non_operator_records_allowed_and_its_sender_id(monkeypat
 def test_an_api_client_turn_records_client_and_its_client_id(monkeypatch):
     async def check(pool):
         monkeypatch.setattr(connection, "_pool", pool)
-        ops = make_ops()
+        from tests.client_confirm_support import seed_own_task
+
+        # A write the client policy lets a client make (control of a task of its own): the policy refuses a synthetic
+        # tool name that is not in its table before it runs.
+        task_id = await seed_own_task(pool, client_id="cl_1")
+
+        async def run(call):
+            return {"done": True}
+
+        ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1", token="test-token", tools=(
+            Tool("looper_task_control", "control a task",
+                 {"type": "object", "required": ["task_id", "action"],
+                  "properties": {"task_id": {"type": "string"}, "action": {"type": "string"}}}, Risk.WRITE, run),))
         ops.begin_turn(Turn(channel="api", chat="c1", message_id="m1", client_id="cl_1", client_name="ci"))
-        await ops.call("t_write", {})
-        assert await rows(pool) == [("t_write", "ok", None, "client", "cl_1", None, None)]
+        assert (await ops.call("looper_task_control", {"task_id": task_id, "action": "stop"}))["status"] == "ok"
+        assert await rows(pool) == [("looper_task_control", "ok", None, "client", "cl_1", None, None)]
 
     run_db(check, monkeypatch)
 

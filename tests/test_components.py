@@ -296,6 +296,51 @@ def test_seat_tool_schema_changes_are_detected_from_target_sources(component_tre
     assert decide(target, running, [], True).kind is UpgradeKind.FULL
 
 
+@pytest.mark.parametrize(("before", "after"), [
+    ('"files": {"type": "array", "description":',
+     '"files": {"type": "array", "items": {"type": "string"}, "description":'),
+    ('            "peek": {"type": "boolean", "description": "Read without marking them read."},\n', ""),
+], ids=["room-array-items-added", "seat-parameter-removed"])
+def test_seat_tool_declaration_changes_plan_full_upgrade(component_tree: Path, before: str, after: str):
+    relative = "looper/agents/ops/room.py"
+    source = component_tree / relative
+    current = source.read_text()
+    if after:
+        # Reconstruct the room array parameter's declaration before it gained an item type.
+        assert current.count(after) == 1
+        source.write_text(current.replace(after, before, 1))
+        _git(component_tree, "add", relative)
+        _git(component_tree, "commit", "-q", "-m", "room array without item types")
+
+    running = manifest_from_git(component_tree, "HEAD")
+    original = source.read_text()
+    assert original.count(before) == 1
+    source.write_text(original.replace(before, after, 1))
+    _git(component_tree, "add", relative)
+    _git(component_tree, "commit", "-q", "-m", "change a seat tool declaration")
+    target = manifest_from_git(component_tree, "HEAD")
+
+    keepers = [Keeper(tuple(running.adoption["keeper_protocols"]))]
+    assert decide(target, running, keepers, keeper_mode=True).kind is UpgradeKind.FULL
+    assert target.adoption != running.adoption
+    for role in ("worker", "reviewer"):
+        assert target.adoption["seat_tools"][role] != running.adoption["seat_tools"][role]
+
+
+def test_non_tool_control_plane_change_preserves_seat_fingerprints(component_tree: Path):
+    running = manifest_from_git(component_tree, "HEAD")
+    relative = "looper/agents/tiers/planner.py"
+    source = component_tree / relative
+    source.write_text(source.read_text() + "\n# Non-tool control-plane change.\n")
+    _git(component_tree, "add", relative)
+    _git(component_tree, "commit", "-q", "-m", "change a non-tool source file")
+    target = manifest_from_git(component_tree, "HEAD")
+
+    assert target.adoption["seat_tools"] == running.adoption["seat_tools"]
+    keepers = [Keeper(tuple(running.adoption["keeper_protocols"]))]
+    assert decide(target, running, keepers, keeper_mode=True).kind is UpgradeKind.CONTROL_PLANE
+
+
 @pytest.mark.parametrize("relative, expected", [
     ("docs/guide.md", UpgradeKind.NOOP),
     ("web/src/App.tsx", UpgradeKind.WEB_ONLY),
@@ -380,6 +425,22 @@ def test_unclassified_top_level_directory_fails_with_its_name():
     check_coverage(["docs/guide.md", "looper/agents/tiers/planner.py", "web/src/App.tsx"])
     with pytest.raises(ValueError, match="unclassified_component"):
         check_coverage(["unclassified_component/runtime.py"])
+
+
+def test_changelog_fragment_directory_is_ignored_documentation_without_a_component():
+    # Changelog fragments are release-note inputs like docs/: ignored for coverage,
+    # so they belong to no test-shard component and never trip the tracked-file check.
+    import tomllib
+
+    from looper.components import CONFIG, _matches
+
+    config = tomllib.loads(CONFIG.read_text())
+    fragment = "changes/changelog-fragments.md"
+    assert _matches(fragment, config["ignore"]["paths"])
+    assert not any(_matches(fragment, spec["include"])
+                   and not _matches(fragment, spec.get("exclude", ()))
+                   for spec in config["components"].values())
+    check_coverage(["changes/README.md", fragment, "changes/none-readme-typo.md"])
 
 
 def test_adoption_seat_fingerprints_match_the_runtime_tool_listings():

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChatComposer, type ComposerCopy } from "@/components/chat-composer";
 import { WorkActivityFeed, WorkMessageRow, WorkSinceAway, type WorkFeedRecord } from "@/components/work-activity-feed";
 import { Button } from "@/components/ui/button";
@@ -11,8 +11,9 @@ import {
   type TaskDetail,
   type UserGate,
 } from "@/lib/api";
-import { historyFrom, joinStaged, pullBack } from "@/lib/composer";
+import { historyFrom, joinStaged, pullBack, type SteerState } from "@/lib/composer";
 import { randomId } from "@/lib/ids";
+import type { SteerRollback } from "@/lib/steer";
 import { useReplyStream } from "@/lib/use-reply-stream";
 import { useWorkManagerConversation } from "@/lib/use-work-manager-conversation";
 import { useWorkTaskConversation, type TaskConversationInput } from "@/lib/work-task-conversation";
@@ -32,6 +33,7 @@ export interface WorkPaneMessage {
   created_at?: string;
   streaming?: boolean;
   outcome?: string;
+  steerState?: SteerState;
 }
 
 /** The task row the page already loaded. Availability does not read `group`. */
@@ -69,6 +71,9 @@ export interface WorkConversationProps {
   notice?: string;
   canStop?: boolean;
   stopRefusal?: string;
+  canSteer?: boolean;
+  onSteer?: (text: string, rollback: SteerRollback) => void;
+  onSteerUnavailable?: () => void;
   /** Task thread only. Omitted, the pane keeps the Planner "recent messages" line and no earlier page. */
   earlier?: "hidden" | "ready" | "loading" | "error";
   earlierError?: string;
@@ -83,6 +88,10 @@ export const WORK_COMPOSER_COPY: ComposerCopy = {
   stoppable: "正在回复… 按 Enter 加入队列，Esc 停止", full: "队列已满",
   queued: "已排队 · 回复结束后发送", edit: "编辑", remove: "移除排队消息", message: "消息",
   stop: "停止回复（Esc）", stopReason: "停止回复", queue: "加入队列", queueButton: "加入队列", send: "发送",
+  replyingSteer: (shortcut) => `正在回复… Enter 排队，${shortcut} 立即并入`,
+  stoppableSteer: (shortcut) => `正在回复… Enter 排队，${shortcut} 立即并入，Esc 停止`,
+  steer: (shortcut) => `立即并入（${shortcut}）`,
+  steerButton: "立即并入",
 };
 
 const RECENT = "仅显示最近的对话";
@@ -117,12 +126,12 @@ export type TaskConversationHintState =
 /** Work renders Chinese. English is the same answerer's other language. */
 const TASK_CONVERSATION_HINTS: Record<TaskConversationHintState, Record<"zh" | "en", (name: string) => string>> = {
   ready: {
-    zh: (name) => `发送消息与这个任务的${name}对话。`,
-    en: (name) => `Send a message to this task's ${name}.`,
+    zh: (name) => `发给这个任务正在运行的${name}。它处理完手头这一轮才会看，没有固定回复时间。`,
+    en: (name) => `This goes to the ${name} running this task. It looks at the message after it finishes its current turn, and there is no fixed reply time.`,
   },
   unavailable: {
-    zh: (name) => `这个任务的${name}当前不可用，暂时无法接收消息。`,
-    en: (name) => `This task's ${name} is unavailable and cannot take messages right now.`,
+    zh: (name) => `${name}现在没在运行。消息发不出去，也不会把它唤醒。`,
+    en: (name) => `The ${name} is not running. The message cannot be sent, and it will not wake the ${name}.`,
   },
   ended: {
     zh: (name) => `任务已结束，这个任务的${name}不再接收消息。`,
@@ -203,6 +212,54 @@ function sendFailure(error: unknown): string {
   return error.message;
 }
 
+const NEAR_BOTTOM = 48;
+
+/** Shows "跳到最新" after new rows arrive while the reader is away from the bottom. */
+function useJumpToLatest(viewport: { current: HTMLDivElement | null }) {
+  const [show, setShow] = useState(false);
+  const away = useRef(false);
+  const height = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element || element.clientHeight <= 0) return;
+    const gap = element.scrollHeight - element.scrollTop - element.clientHeight;
+    const atBottom = gap <= NEAR_BOTTOM;
+    const previous = height.current;
+    height.current = element.scrollHeight;
+    if (previous === null) {
+      away.current = !atBottom;
+      return;
+    }
+    const grew = element.scrollHeight > previous + 1;
+    if (atBottom) {
+      away.current = false;
+      setShow(false);
+    } else if (grew && away.current) setShow(true);
+  });
+  useEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    const onScroll = () => {
+      if (element.clientHeight <= 0) return;
+      const gap = element.scrollHeight - element.scrollTop - element.clientHeight;
+      away.current = gap > NEAR_BOTTOM;
+      if (!away.current) setShow(false);
+    };
+    element.addEventListener("scroll", onScroll);
+    return () => element.removeEventListener("scroll", onScroll);
+  }, [viewport]);
+  const jump = () => {
+    const element = viewport.current;
+    if (!element) return;
+    element.scrollTop = element.scrollHeight;
+    away.current = false;
+    height.current = element.scrollHeight;
+    setShow(false);
+    element.dispatchEvent(new Event("scroll"));
+  };
+  return { show, jump };
+}
+
 /**
  * The Work centre pane. An adapter supplies identity, whether sending is allowed,
  * the shared task, stream events and the send/stop callbacks.
@@ -211,9 +268,11 @@ export function WorkConversation(props: WorkConversationProps) {
   const {
     identity, missing, canSend, refusal, detail, messages, events, history, historyError, loadingText, onRetry,
     phase, replying, draft, onDraft, staged, onStaged, inputHistory, onSend, onStop, notice, canStop, stopRefusal,
+    canSteer, onSteer, onSteerUnavailable,
   } = props;
   const ownerKey = identity.kind === "manager" ? `manager:${identity.sessionId ?? ""}` : `${identity.kind}:${identity.taskId}`;
   const position = useWorkConversationViewport(identity, history === "ready" || history === "empty" || messages.length > 0);
+  const jump = useJumpToLatest(position.viewport);
   if (missing) return <p role="status" data-identity={ownerKey}>{NOT_FOUND}</p>;
 
   const folded = foldStream(messages, events ?? []);
@@ -229,6 +288,7 @@ export function WorkConversation(props: WorkConversationProps) {
       data-turn-state={props.turnState}
       className="flex h-full min-h-0 flex-1 flex-col"
     >
+      <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={position.viewport} aria-label="对话历史" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 [overflow-anchor:none]">
         {history === "loading" && shown.length === 0 && <p role="status">{loadingText ?? LOADING}</p>}
         {history === "error" && (
@@ -256,6 +316,8 @@ export function WorkConversation(props: WorkConversationProps) {
             <WorkMessageRow message={message} />
           </div>)}
       </div>
+      {jump.show && <Button type="button" variant="outline" className="absolute bottom-3 right-3 z-10" onClick={jump.jump}>跳到最新</Button>}
+      </div>
       <div className="shrink-0 space-y-2 border-t border-border p-4">
         {refusal && <p role="status" className="text-xs text-muted-foreground">{refusal}</p>}
         {shownPhase && <p role="status" data-phase={shownPhase}>{shownPhase}</p>}
@@ -269,6 +331,11 @@ export function WorkConversation(props: WorkConversationProps) {
           replying={replying ?? false}
           canStop={canStop ?? false}
           stopRefusal={stopRefusal}
+          {...(identity.kind === "manager" ? {
+            canSteer,
+            onSteer: onSteer ? (text, rollback) => { onSteer(text, rollback); position.afterSend(); } : undefined,
+            onSteerUnavailable,
+          } : {})}
           onSend={text => { onSend(text); position.afterSend(); }}
           onStop={onStop ?? (() => {})}
           notice={notice}
@@ -393,9 +460,11 @@ export function PlannerWorkConversation({
       const address = taskConversationAddress(taskId);
       const party = targets.find((target) => target.kind === address.target.kind && target.task_id === taskId);
       const status = taskStatus ?? party?.status ?? "";
+      // can_send is whether this task's planner process is running, not the reported task status.
+      // A waiting task still accepts a message when its planner is running; a stopped planner is not woken.
       setAvailability({
         canSend: party?.can_send ?? false,
-        reason: party?.can_send ? taskConversationHint("zh") : taskConversationRefusal(status),
+        reason: party?.can_send ? taskConversationHint("zh", "ready") : taskConversationRefusal(status),
       });
     }).catch((error: unknown) => {
       if (ctrl.signal.aborted || turn !== gen.current || (error instanceof Error && error.name === "AbortError")) return;

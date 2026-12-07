@@ -121,13 +121,16 @@ from typing import Any, TypeVar
 
 from . import planner_budget
 from ..acceptance_checks import Check, parse_checks
+from ..turn_request_cap import load_request_cap
 from .. import turn_admission
 from .. import acceptance_decisions, acceptance_result
 from ..project_execution import AcceptanceChecksMode
 from ..bus import MessageBus
 from ..supervisor import cancel_and_wait
 from ..kept_run import AdoptOutcome, AdoptResult, RunHold
+from .. import fallback_policy
 from ..agent_settings import AgentSettings, AgentType, Harness, Launch, fallback_settings, load_agent_settings
+from ..model_use_override import OverrideUnavailable, load_override_settings
 from ..claude_cli import (
     AUTONOMOUS_INPUT,
     AutonomousHandler,
@@ -280,6 +283,9 @@ DEFAULT_TURN_TIMEOUT_SEC = 1200
 DEFAULT_SUPERVISE_INTERVAL_SEC = 300
 # A plan whose task still runs.
 _LIVE = ("executing", "verifying")
+# What a Planner decision on a step means to the operator: an accepted step finished, a failed one failed.
+_DECISION_CATEGORY = {Decision.ACCEPT: db_activity.ActivityCategory.STEP_FINISHED,
+                      Decision.FAIL: db_activity.ActivityCategory.STEP_FAILED}
 # A step in flight: its Worker runs, a decision on its result is due, or it is in review.
 _IN_FLIGHT = ("dispatched", "deciding", "completed", "consulting")
 # How long a task that only waits (a gate or an open wait, and no step is in flight) keeps its Planner's resident
@@ -406,15 +412,26 @@ async def load_settings() -> PlannerSettings:
     )
 
 
+# How many turns follow one that stopped at its model-request limit before the request fails (a plan's stops instead).
+REQUEST_LIMIT_CONTINUATIONS = 3
+# What the [PLAN] turn of a task started again after planning stopped at the model-request limit adds.
+CONTINUE_PLANNING = ("Your planning stopped at its model-request limit before you replied, and the task was started "
+                     "again to continue it. What you did is kept in this conversation; continue from there and reply "
+                     "with the plan.")
+
+
 class PlannerTurnError(Exception):
     """A Planner turn produced no valid reply, retaining its runtime's typed cause."""
 
     def __init__(self, message: str, *, failure: failures.Failure | None = None,
-                 fail_kind: FailKind | None = None, network_unavailable: bool = False) -> None:
+                 fail_kind: FailKind | None = None, network_unavailable: bool = False,
+                 request_limit: bool = False) -> None:
         super().__init__(message)
         self.failure = failure
         self.fail_kind = fail_kind
         self.network_unavailable = network_unavailable
+        # The turn stopped at its model-request limit (``turn_request_cap``): its work so far is kept in the session.
+        self.request_limit = request_limit
 
 
 @dataclass
@@ -992,6 +1009,12 @@ class _NoWorkspace(Exception):
     """A step that needs a worktree could not get one; the message says why."""
 
 
+def _fallback_changes(result: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The profile fallbacks a worker or reviewer result reports, and its refused one (typed code) if any."""
+    refused = result.get("fallback_refused")
+    return [*(result.get("fallback") or []), *([{"refused": refused}] if refused else [])]
+
+
 class PlannerAgent:
     """Per-task Planner: one instance and one resident Claude per task."""
 
@@ -1021,6 +1044,7 @@ class PlannerAgent:
         self._plan_shown: PlanShown | None = None
         self._plan_staged: PlanShown | None = None
         self._plan_compacted = False
+        self._gate_side_run_notes: list[str] = []
         # What the task's template said when the task was created (None for a task from none); it never changes.
         self._template: Mapping[str, Any] | None = None
         self._workflow: Mapping[str, Any] | None = None
@@ -1132,8 +1156,7 @@ class PlannerAgent:
     async def stop(self) -> None:
         """Stop handling messages and end the Planner's Claude."""
         self._running = False
-        if self._ops is not None and self._token is not None:
-            self._ops.revoke(self._token)
+        self._retire_token()
         # The files that carry the token go with it, before this stop waits for anything: a stop the server's
         # shutdown cuts off would leave them behind.
         self._remove_token_files()
@@ -1193,6 +1216,11 @@ class PlannerAgent:
             if hurried:
                 raise asyncio.CancelledError
             cleaning.result()
+
+    def _retire_token(self) -> None:
+        """The Planner's token stops working (idempotent); ``stop`` does the same, later."""
+        if self._ops is not None and self._token is not None:
+            self._ops.revoke(self._token)
 
     def _remove_token_files(self) -> None:
         """Delete the MCP configuration files that carry this Planner's token, which no longer works."""
@@ -1310,7 +1338,7 @@ class PlannerAgent:
         await self._clear_network_pause('restarted')
         payload = envelope.payload
         await update_task_phase(self._task_id, "planning")
-        await self._activity("phase", "Planner started: analyzing requirement")
+        await self._activity("phase", "Planner started: analyzing requirement", category=db_activity.ActivityCategory.PROGRESS)
 
         plan = TaskPlan(
             plan_id=f"plan-{uuid.uuid4().hex[:12]}",
@@ -1351,13 +1379,64 @@ class PlannerAgent:
             reply = await self._ask(TurnKind.PLAN, self._plan_message(plan, [*await self._template_lines(plan), *offer]),
                                     await self._asking(plan, None, self._plan_parser(advise=spend is not None)))
         except PlannerTurnError as exc:
-            if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
-                return
-            await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+            await self._planning_failed(plan, exc)
             return
         if reply.advice_request is not None:
             await self._start_consult(plan, None, reply.advice_request, reply.advice_bindings,
                                       _Consult(changes=changes, envelope=envelope))
+            return
+        await self._planned(plan, reply, changes, envelope)
+
+    async def _planning_failed(self, plan: TaskPlan, exc: PlannerTurnError) -> None:
+        """A [PLAN] turn failed: the task fails, unless its turns stopped at the model-request limit after their
+        continuations (``_continuing``): planning then stops there, not failed (``_stop_at_request_cap``)."""
+        if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
+            return
+        if exc.request_limit:
+            await self._stop_at_request_cap(plan, exc)
+            return
+        await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+
+    async def _stop_at_request_cap(self, plan: TaskPlan, exc: PlannerTurnError) -> None:
+        """Planning stopped at the Planner's model-request limit (its ``max_turns``) after its continuations: the
+        task is stopped, not failed (``FailKind.PLANNER_REQUEST_CAP``), and the operator is told once, in its
+        progress. The plan and the Planner's session stay; a restart continues planning in that session with new
+        continuations (``_continue_planning``)."""
+        assert self._bus is not None
+        reason = (f"Planning paused at the Planner's model-request limit: its turns stopped there "
+                  f"{REQUEST_LIMIT_CONTINUATIONS + 1} times in a row ({_clip(str(exc), 200)}). Start the task again "
+                  "to continue planning where it stopped, or raise the Planner's max_turns first.")
+        plan.fail_reason = reason
+        await self._save(plan, plan_row=True)
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address, target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
+            payload={"task_id": self._task_id, "goal_id": plan.goal_id, "plan_id": plan.plan_id,
+                     "status": plan.status, "progress": plan.progress_summary(), "summary": reason},
+            correlation_id=plan.correlation_id, metadata={"origin_channel_id": plan.origin_channel_id}))
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_STOP,
+            payload={"task_id": self._task_id, "stop_note": reason,
+                     "fail_kind": FailKind.PLANNER_REQUEST_CAP.value},
+            correlation_id=plan.correlation_id))
+
+    async def _continue_planning(self, plan: TaskPlan, envelope: MessageEnvelope) -> None:
+        """A task stopped at the Planner's model-request limit (``_stop_at_request_cap``) started again: one [PLAN]
+        turn in the Planner's kept session continues the planning, with its continuations counted afresh; it ends
+        as a first plan's turn does."""
+        await self._refresh_project(plan)
+        plan.status, plan.fail_reason = "planning", ""
+        await self._save(plan, plan_row=True)
+        await update_task_phase(self._task_id, "planning")
+        await self._activity("phase", "Planner continues planning where the model-request limit stopped it",
+                             category=db_activity.ActivityCategory.PROGRESS)
+        changes = await self._pending_changes()
+        await self._read_changes(plan, changes)
+        try:
+            reply = await self._ask(TurnKind.PLAN, self._plan_message(
+                plan, [*await self._template_lines(plan), "", CONTINUE_PLANNING]),
+                await self._asking(plan, None, self._plan_parser()))
+        except PlannerTurnError as exc:
+            await self._planning_failed(plan, exc)
             return
         await self._planned(plan, reply, changes, envelope)
 
@@ -1375,11 +1454,21 @@ class PlannerAgent:
         """Start executing the plan of a PLAN reply."""
         assert self._bus is not None
         steps = self._add_steps(plan, reply.steps)
+        executing = replace(plan, status="executing")
+        # Retry briefly for a transient write failure, using the same step IDs on every attempt.
+        for delay in (0, 0.1, 0.2):
+            if delay:
+                await asyncio.sleep(delay)
+            if await self._save(executing, *steps, plan_row=True):
+                break
+        else:
+            plan.steps.clear()
+            await self._planning_failed(plan, PlannerTurnError("could not save the plan"))
+            return
         plan.status = "executing"
-        await self._save(plan, *steps, plan_row=True)
         await self._mark_delivered(changes)
         await update_task_phase(self._task_id, "executing")
-        await self._activity("phase", f"Plan created: {len(steps)} step(s): {self._describe(plan, steps)}")
+        await self._activity("phase", f"Plan created: {len(steps)} step(s): {self._describe(plan, steps)}", category=db_activity.ActivityCategory.PROGRESS)
 
         # Notify TaskRouter + Manager: task accepted
         await self._bus.publish(MessageEnvelope.create(
@@ -1612,7 +1701,7 @@ class PlannerAgent:
         spend = await self._advice_offer(plan, step)
         if spend is None:
             await self._activity("phase", f"Step {step.label} is critical, but the advisor cannot be asked now: it "
-                                          "starts without a review of its plan")
+                                          "starts without a review of its plan", category=db_activity.ActivityCategory.PROGRESS)
             return
         context = DecisionContext(step=step.label, result=ResultKind.WORK, succeeded=False, review_required=False,
                                   retries=step.retries, max_retries=self._execution.step_retries, checkpoint=True)
@@ -1627,7 +1716,7 @@ class PlannerAgent:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
             await self._activity("error", f"The checkpoint of step {step.label} failed ({exc}); it starts as planned"
-                                 [:500])
+                                 [:500], category=db_activity.ActivityCategory.PROGRESS)
             return
         await self._start_consult(plan, step, reply.advice_request, reply.advice_bindings,
                                   _Consult.about(step, context, [], checkpoint=True, material=local))
@@ -1656,7 +1745,7 @@ class PlannerAgent:
             await self._save(plan, step)
         what = "the plan" if step is None else f"Step {step.label}"
         await self._activity("phase", f"{what}: asking the advisor ({source.value}"
-                                      + (f", {kind}" if kind else "") + ")")
+                                      + (f", {kind}" if kind else "") + ")", category=db_activity.ActivityCategory.PROGRESS)
         self._resend(plan, consult, request, bindings)
 
     def _resend(self, plan: TaskPlan, consult: _Consult, request: Any, bindings: Any) -> None:
@@ -1757,7 +1846,7 @@ class PlannerAgent:
         row = await agent_spawns.get(consult.spawn_id)
         what = "the plan" if step is None else f"Step {step.label}"
         await self._activity("phase", f"{what}: the advisor's request went back to be fixed "
-                                      f"({outcome.returns_left} more return(s) allowed)")
+                                      f"({outcome.returns_left} more return(s) allowed)", category=db_activity.ActivityCategory.PROGRESS)
         try:
             if (row or {}).get("rounds"):  # the answers to the advisor's questions came back
                 needs = ((row or {}).get("result") or {}).get("needs_info", [])
@@ -1845,7 +1934,7 @@ class PlannerAgent:
         answered = outcome.state is SpawnState.ANSWERED
         what = "the plan" if step is None else f"Step {step.label}"
         await self._activity("phase", f"{what}: the advisor's consult ended {outcome.state.value}"
-                                      + (f" ({outcome.failure})" if outcome.failure else ""))
+                                      + (f" ({outcome.failure})" if outcome.failure else ""), category=db_activity.ActivityCategory.PROGRESS)
         await advisor_alerts.consult_ended(self._task_id)
         advice = dict(outcome.response.fields) if answered and outcome.response is not None else {}
         if step is None:
@@ -1854,9 +1943,7 @@ class PlannerAgent:
                 reply = await self._ask(TurnKind.PLAN, self._plan_message(
                     plan, [*await self._template_lines(plan), "", *lines]), self._plan_parser(answered=answered))
             except PlannerTurnError as exc:
-                if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
-                    return
-                await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+                await self._planning_failed(plan, exc)
                 return
             if answered:
                 await self._adopted(consult, reply.adoption, what)
@@ -1875,7 +1962,7 @@ class PlannerAgent:
                     if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                         return
                     await self._activity("error", f"The decision after step {step.label}'s checkpoint failed ({exc})"
-                                         [:500])
+                                         [:500], category=db_activity.ActivityCategory.PROGRESS)
             await self._checkpoint_decided(plan, step, consult, reply)
             return
         context = self._open_now(plan, step, context)  # other steps may have ended while it ran
@@ -1913,14 +2000,14 @@ class PlannerAgent:
         step.status = "pending"
         if reply is None:
             await self._activity("phase", f"Step {step.label}: its checkpoint consult did not finish; it starts as "
-                                          "planned")
+                                          "planned", category=db_activity.ActivityCategory.PROGRESS)
             await self._save(plan, step)
             await self._dispatch_ready(plan)
             return
         await self._adopted(consult, reply.adoption, f"Step {step.label}")
         await self._activity("phase", f"Planner decision on step {step.index + 1} ({step.label}) after the "
                                       f"checkpoint: {reply.decision.value}" + (f": {reply.reason}" if reply.reason else "")
-                             [:500])
+                             [:500], category=db_activity.ActivityCategory.PROGRESS)
         if reply.progress is not None:
             await self._record_progress(plan, reply.progress)
         if reply.decision is Decision.PROCEED:
@@ -1947,7 +2034,7 @@ class PlannerAgent:
 
         await advisor_advice.adopt(consult.spawn_id, adoption)
         await self._activity("phase", f"{what}: the Planner {adoption['adoption']} the advice "
-                                      f"({len(adoption['items'])} point(s))")
+                                      f"({len(adoption['items'])} point(s))", category=db_activity.ActivityCategory.PROGRESS)
 
     def _advice_parser(self, row: Mapping[str, Any] | None,
                        needs: Sequence[Mapping[str, Any]] = ()) -> Callable[[str], Any]:
@@ -2052,7 +2139,8 @@ class PlannerAgent:
             kind=JournalKind.GATE_OPENED)
         await self._save(plan, step, entries=[entry],
                          gate_messages=[self._looper_message(step, MessageKind.OPENED, f"Gate opened: {gate.topic}")])
-        await self._activity("phase", f"Gate {step.label} opened: {gate.topic}"[:500])
+        await self._activity("phase", f"Gate {step.label} opened: {gate.topic}"[:500],
+                             category=db_activity.ActivityCategory.GATE_OPENED)
         await self._report_progress(plan, gate_opened={
             "step_id": step.step_id, "step_key": step.label, "topic": gate.topic,
             "question": _clip("; ".join(item.question for item in gate.agenda), 500),
@@ -2077,7 +2165,7 @@ class PlannerAgent:
             f"wait opened: {wait.topic} ({text})", journal.SUMMARY_MAX_CHARS),
             kind=JournalKind.WAIT_OPENED)
         await self._save(plan, step, entries=[entry])
-        await self._activity("phase", f"Wait {step.label} opened: {wait.topic} ({text})"[:500])
+        await self._activity("phase", f"Wait {step.label} opened: {wait.topic} ({text})"[:500], category=db_activity.ActivityCategory.PROGRESS)
 
     @staticmethod
     def _looper_message(step: PlanStep, kind: MessageKind, text: str) -> dict[str, Any]:
@@ -2135,25 +2223,72 @@ class PlannerAgent:
         context = GateContext(step.label, gate.agenda, forced=forced, last_open=not others)
         view = self._checked(plan.view())
         newest = max(int(m["id"]) for m in messages)
+        side_run_profile: str | None = None
+        side_run_record_id: int | None = None
         try:
-            reply = await self._ask(TurnKind.GATE, self._gate_message(plan, step, messages, context,
-                                                                      fence=await untrusted.enabled()),
-                                    lambda text: parse_gate(text, context, view))
+            try:
+                override = await load_override_settings(
+                    "gate", AgentType.PLANNER, project_id=plan.project_id or None, task_id=self._task_id,
+                )
+                if override is not None:
+                    from . import gate_side_run
+
+                    snapshot = gate_side_run.capture_snapshot(self, plan, step, newest)
+                    reply, _raw_reply, side_run_profile, side_run_record_id = await gate_side_run.ask_gate(
+                        self, plan, step, messages, context, view, override_settings=override,
+                    )
+                    stale = await gate_side_run.verify_snapshot(self, plan, step, snapshot)
+                    if stale is not None:
+                        raise PlannerTurnError(f"stale gate side-run result ({stale})")
+                else:
+                    reply = await self._ask(TurnKind.GATE, self._gate_message(plan, step, messages, context,
+                                                                              fence=await untrusted.enabled()),
+                                            lambda text: parse_gate(text, context, view))
+            except OverrideUnavailable as exc:
+                raise PlannerTurnError(
+                    f"gate override unavailable ({exc.reason}): {exc}",
+                    failure=failures.Failure(failures.FailureCause.PROFILE),
+                ) from None
         except PlannerTurnError as exc:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
-            # The same messages again (an automatic retry) count on; a newer one starts the count again.
-            gate.failures = gate.failures + 1 if newest <= gate.failed_through else 1
-            gate.failed_through, gate.failed_at = newest, datetime.now(timezone.utc)
-            if gate.failures <= len(GATE_RETRY_WAIT_SEC):
-                again = (f"it tries again in {max(1, round(GATE_RETRY_WAIT_SEC[gate.failures - 1] / 60))} min, "
-                         "and your next message sends it again too.")
-            else:
-                again = "your message is kept, and your next message sends it again."
+            # Atomically compute the failure count and monotonic cursors/timestamps against the persisted
+            # gate row without overwriting agenda, delivery cursor, round count or step row, and build the
+            # error notice from the state the update actually committed. A gate already closed gets neither
+            # an update nor a thread notice.
+            failed_at = datetime.now(timezone.utc)
+
+            def build_error_message(updated_row: Mapping[str, Any]) -> dict[str, Any]:
+                count = int(updated_row.get("failures") or 1)
+                if count <= len(GATE_RETRY_WAIT_SEC):
+                    again = (f"it tries again in {max(1, round(GATE_RETRY_WAIT_SEC[count - 1] / 60))} min, "
+                             "and your next message sends it again too.")
+                else:
+                    again = "your message is kept, and your next message sends it again."
+                return self._looper_message(step, MessageKind.ERROR, f"The Planner could not take this ({exc}); {again}")
+
+            try:
+                updated = await db_user_gates.record_failure(
+                    step.step_id, self._task_id,
+                    failed_through=newest, failed_at=failed_at,
+                    build_message=build_error_message,
+                )
+            except Exception:
+                logger.exception("failed to record gate failure for task %s gate %s", self._task_id, step.label)
+                return
+            if updated is None:
+                try:
+                    rows = await db_user_gates.list_for_task(self._task_id)
+                except Exception:
+                    return
+                persisted = next((row for row in rows if row.get("step_id") == step.step_id), None)
+                if persisted is not None:
+                    step.gate = Gate.from_row(persisted)
+                return
+            step.gate = Gate.from_row(updated)
             await self._activity("error", f"Planner could not take the messages in gate {step.label} "
-                                          f"(failure {gate.failures}): {exc}"[:500])
-            await self._save(plan, step, gate_messages=[self._looper_message(
-                step, MessageKind.ERROR, f"The Planner could not take this ({exc}); {again}")])
+                                          f"(failure {step.gate.failures}): {exc}"[:500],
+                                 category=db_activity.ActivityCategory.PROGRESS)
             return
         gate.agenda = reply.agenda
         gate.turns += 1
@@ -2164,12 +2299,24 @@ class PlannerAgent:
         if reply.verdict is GateVerdict.CONTINUE:
             await self._save(plan, step, gate_messages=[answer])
             await self._activity("phase", f"Planner answered in gate {step.label} ({reply.chat.action.value}): "
-                                          f"{reply.chat.reply}"[:300])
+                                          f"{reply.chat.reply}"[:300], category=db_activity.ActivityCategory.MESSAGE)
             if reply.chat.action is not ChatAction.NONE:
                 await self._apply_chat(plan, reply.chat, None, at=f"gate {step.label}")
+            if side_run_profile is not None:
+                from . import gate_side_run
+
+                gate_side_run.record_gate_summary(
+                    self, step, reply, profile_name=side_run_profile, record_id=side_run_record_id,
+                )
             await self._report_progress(plan)
             return
         await self._close_gate(plan, step, reply, forced=forced, answer=answer)
+        if side_run_profile is not None:
+            from . import gate_side_run
+
+            gate_side_run.record_gate_summary(
+                self, step, reply, profile_name=side_run_profile, record_id=side_run_record_id,
+            )
 
     async def _close_gate(self, plan: TaskPlan, step: PlanStep, reply: GateReply, *, forced: bool,
                           answer: dict[str, Any]) -> None:
@@ -2204,9 +2351,9 @@ class PlannerAgent:
         await self._save(plan, step, *added, entries=entries, gate_messages=[
             answer, self._looper_message(step, MessageKind.CLOSED, conclusion)])
         await self._activity("phase", f"Gate {step.label} passed ({how}): {len(summary.decisions)} decision(s), "
-                                      f"{len(summary.assumptions)} assumption(s); plan: {change or 'unchanged'}"[:500])
+                                      f"{len(summary.assumptions)} assumption(s); plan: {change or 'unchanged'}"[:500], category=db_activity.ActivityCategory.PROGRESS)
         if added:
-            await self._activity("phase", f"Steps added at {at}: {self._describe(plan, added)}")
+            await self._activity("phase", f"Steps added at {at}: {self._describe(plan, added)}", category=db_activity.ActivityCategory.PROGRESS)
         elif reply.chat.action is not ChatAction.NONE:
             # A replan stops Workers and drops their worktrees before it saves, which no transaction holds.
             await self._apply_chat(plan, reply.chat, None, at=at)
@@ -2267,7 +2414,7 @@ class PlannerAgent:
                     messages.append(self._looper_message(step, MessageKind.UPDATED, change.note))
                 activity = f"Gate {step.label} updated ({', '.join(what)}){note}"
             await self._save(plan, step, entries=[entry], gate_messages=messages)
-            await self._activity("phase", activity[:500])
+            await self._activity("phase", activity[:500], category=db_activity.ActivityCategory.PROGRESS)
         return cancelled
 
     async def _apply_wait_changes(self, plan: TaskPlan, changes: tuple[WaitChange, ...]) -> bool:
@@ -2292,7 +2439,7 @@ class PlannerAgent:
                 f"wait done (cancelled): {change.resolution}", journal.SUMMARY_MAX_CHARS),
                 kind=JournalKind.WAIT_CLOSED)
             await self._save(plan, step, entries=[entry], expect={step.step_id: expect})
-            await self._activity("phase", f"Wait {step.label} cancelled: {change.resolution}"[:500])
+            await self._activity("phase", f"Wait {step.label} cancelled: {change.resolution}"[:500], category=db_activity.ActivityCategory.PROGRESS)
         return cancelled
 
     async def _deliver_waits(self, plan: TaskPlan) -> None:
@@ -2352,7 +2499,7 @@ class PlannerAgent:
             note = f"Wait {step.label} resumed by the user"
         else:
             note = f"Wait {step.label} ready: {_clip(resolution, 300)}"
-        await self._activity("phase", note)
+        await self._activity("phase", note, category=db_activity.ActivityCategory.PROGRESS)
         await self._settle_plan(plan)
 
     @staticmethod
@@ -2396,7 +2543,7 @@ class PlannerAgent:
             wait.failures += 1
             wait.failed_at = datetime.now(timezone.utc)
             await self._activity("error", f"Planner could not decide on wait {step.label} "
-                                          f"(failure {wait.failures}): {exc}"[:500])
+                                          f"(failure {wait.failures}): {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             await self._save(plan, step, expect={step.step_id: [trigger.value]})
             return
         await self._close_wait(plan, step, reply, trigger)
@@ -2458,12 +2605,12 @@ class PlannerAgent:
             entries.append(self._added_entry(plan, added, reply.chat, f"wait {step.label}"))
         await self._save(plan, step, *added, entries=entries, expect={step.step_id: [trigger.value]})
         await self._activity("phase", f"Planner on wait {step.label} ({action.value}): "
-                                      f"{_clip(reply.chat.reply, 300)}")
+                                      f"{_clip(reply.chat.reply, 300)}", category=db_activity.ActivityCategory.PROGRESS)
         if action is WaitAction.EXTEND:
             dur = waits._duration(int(reply.max_wait_seconds or 0))
-            await self._activity("phase", f"Wait {step.label} extended by {dur}")
+            await self._activity("phase", f"Wait {step.label} extended by {dur}", category=db_activity.ActivityCategory.PROGRESS)
         if added:
-            await self._activity("phase", f"Steps added at wait {step.label}: {self._describe(plan, added)}")
+            await self._activity("phase", f"Steps added at wait {step.label}: {self._describe(plan, added)}", category=db_activity.ActivityCategory.PROGRESS)
         if action is WaitAction.FAIL:
             # The task cannot go on. Fail it before a replan or a forward, which would start work first.
             await self._settle_plan(plan)
@@ -2662,7 +2809,7 @@ class PlannerAgent:
             note = "Planner Claude Code stopped while the task only waits; the next turn resumes its session"
         else:
             note = "Planner Claude Code stopped while the task waits for the user; the next turn resumes its session"
-        await self._activity("phase", note)
+        await self._activity("phase", note, category=db_activity.ActivityCategory.PROGRESS)
 
     async def _dispatch_step(self, plan: TaskPlan, step: PlanStep, *, base: _RoundBase | None = None,
                              same_attempt: bool = False) -> None:
@@ -2712,7 +2859,7 @@ class PlannerAgent:
         if step.consult is not None:
             await attempts.link_advice(step.attempt_id, step.consult)
         await self._activity("phase", f"Worker dispatched{f' as {task_role.label}' if task_role else ''}: "
-                                      f"{step.instruction[:80]}", worker=worker_id)
+                                      f"{step.instruction[:80]}", worker=worker_id, category=db_activity.ActivityCategory.PROGRESS)
         if self._is_verification(step):
             await self._report_progress(plan, phase=Phase.VERIFICATION_STARTED,
                                         data={"step": step.label, "attempt": step.retries + 1})
@@ -2787,7 +2934,7 @@ class PlannerAgent:
         if record is not None:
             record.round(in_flight, isolated, repo, decided)
         if decided.note and decided.note != self._round_note:
-            await self._activity("phase", decided.note[:500])
+            await self._activity("phase", decided.note[:500], category=db_activity.ActivityCategory.PROGRESS)
         self._round_note = decided.note
         ready = ready[: decided.start]
         if not decided.isolate or not ready or not isinstance(repo, Repo):
@@ -2805,7 +2952,7 @@ class PlannerAgent:
             await self._save(plan, plan_row=True)
             await self._activity("phase", f"Step workspaces: the task starts with {workspaces.short_branch(repo.branch)} "
                                           f"at {repo.head[:12]}; `git reset {repo.head[:12]}` in the task directory "
-                                          "undoes the commits the task adds")
+                                          "undoes the commits the task adds", category=db_activity.ActivityCategory.PROGRESS)
         return repo
 
     async def _round_base(self, repo: Repo) -> _RoundBase:
@@ -2818,7 +2965,7 @@ class PlannerAgent:
         if files:
             await self._activity("phase", f"Checkpoint {commit[:12]} on {workspaces.short_branch(repo.branch)}: "
                                           f"{files} pending file(s) of the task directory committed for the steps "
-                                          "that start now")
+                                          "that start now", category=db_activity.ActivityCategory.PROGRESS)
         return _RoundBase(repo=repo, commit=commit, checkpoint=bool(files))
 
     async def _open_workspace(self, plan: TaskPlan, step: PlanStep, base: _RoundBase | None) -> None:
@@ -2868,10 +3015,10 @@ class PlannerAgent:
         linked = f"; linked to the task directory's: {', '.join(workspace.links)}" if workspace.links else ""
         await self._activity("phase", f"Step {step.label} works in a worktree of its own: branch {workspace.branch}, "
                                       f"from {workspace.target} at {workspace.base_commit[:12]}{linked}"[:500],
-                             worker=step.worker_id)
+                             worker=step.worker_id, category=db_activity.ActivityCategory.PROGRESS)
         if skipped:
             await self._activity("phase", f"Step {step.label}'s worktree did not link {'; '.join(skipped)}"[:500],
-                                 worker=step.worker_id)
+                                 worker=step.worker_id, category=db_activity.ActivityCategory.PROGRESS)
 
     async def _workspace_failed(self, plan: TaskPlan, step: PlanStep, problem: str) -> None:
         """A step that needed a worktree got none: the attempt failed, and the Planner decides what follows."""
@@ -2881,7 +3028,7 @@ class PlannerAgent:
         """A step's attempt could not start (``error`` says why): it failed, and the Planner decides what follows."""
         result = {"status": "failed", "error": error}
         step.result = result
-        await self._activity("error", result["error"][:500], worker=step.worker_id)
+        await self._activity("error", result["error"][:500], worker=step.worker_id, category=db_activity.ActivityCategory.STEP_FAILED)
         context = DecisionContext(step=step.label, result=ResultKind.WORK, succeeded=False,
                                   review_required=self._needs_review(step), retries=step.retries,
                                   max_retries=self._execution.step_retries)
@@ -2901,11 +3048,11 @@ class PlannerAgent:
         merged = step.workspace = outcome.workspace
         if outcome.leftovers:
             await self._activity("phase", f"Step {step.label} left changes uncommitted: committed on its branch as "
-                                          f"{outcome.leftovers[:12]}")
+                                          f"{outcome.leftovers[:12]}", category=db_activity.ActivityCategory.PROGRESS)
         if outcome.replaced_links:
             replaced = ", ".join(outcome.replaced_links)
             await self._activity("phase", f"Step {step.label} replaced links to the task directory with files of its "
-                                          f"own, which are part of its result: {replaced}"[:500])
+                                          f"own, which are part of its result: {replaced}"[:500], category=db_activity.ActivityCategory.PROGRESS)
         if merged.state is not StepWorkspaceState.MERGED:
             await self._merge_failed(plan, step, outcome, decide=decide)
             return False
@@ -2916,7 +3063,7 @@ class PlannerAgent:
             note = f"Step {step.label} merged into {merged.target} as {merged.merge_commit[:12]}"
         else:
             note = f"Step {step.label} changed nothing to merge into {merged.target}"
-        await self._activity("phase", note)
+        await self._activity("phase", note, category=db_activity.ActivityCategory.PROGRESS)
         if not any(s.reviews == step.step_id and s.status not in ("verified", "skipped") for s in plan.steps):
             step.workspace = await self._remove_workspace(merged)  # no reviewer still uses it
         return True
@@ -2929,7 +3076,7 @@ class PlannerAgent:
         step.result = {**(step.result or {}), "status": "unmerged", "error": error,
                        "merge_error": failed.merge_error.value, "merge_files": list(outcome.files[:50]),
                        "branch": failed.branch}
-        await self._activity("error", error[:500], worker=step.worker_id)
+        await self._activity("error", error[:500], worker=step.worker_id, category=db_activity.ActivityCategory.STEP_FAILED)
         if not decide:
             return
         context = DecisionContext(step=step.label, result=ResultKind.WORK, succeeded=False,
@@ -2986,10 +3133,10 @@ class PlannerAgent:
             removed = await workspaces.remove_task(self._task_id)
         except Exception as exc:
             logger.warning("planner %s cannot remove its step worktrees", self.agent_id, exc_info=True)
-            await self._activity("error", f"Warning: the task's step worktrees were not all removed: {exc}"[:500])
+            await self._activity("error", f"Warning: the task's step worktrees were not all removed: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             return
         if removed:
-            await self._activity("phase", f"Removed the task's {removed} step worktree(s) and their branches")
+            await self._activity("phase", f"Removed the task's {removed} step worktree(s) and their branches", category=db_activity.ActivityCategory.PROGRESS)
 
     async def _save_workspace(self, workspace: StepWorkspace) -> None:
         """Write a workspace's row; a failed write is logged, and only a restart would miss it."""
@@ -3073,7 +3220,7 @@ class PlannerAgent:
                 unit.status = "pending"
                 await self._save(plan, unit)
                 await self._activity("phase", f"Step {scope.label} waits: {failure.cls.value} ({failure.cause.value})",
-                                     worker=envelope.source.agent_id)
+                                     worker=envelope.source.agent_id, category=db_activity.ActivityCategory.PROGRESS)
                 await self._report_progress(plan)
                 await self._dispatch_ready(plan)
                 return True
@@ -3100,9 +3247,9 @@ class PlannerAgent:
             logger.exception("failure routing unavailable for task %s step %s run %s; using the decision path",
                              self._task_id, scope.step_id, envelope.source.agent_id)
             if handling is not None and handling.hold is not None:
-                await self._activity("error", "Failure hold is saved; recovery notification is unavailable")
+                await self._activity("error", "Failure hold is saved; recovery notification is unavailable", category=db_activity.ActivityCategory.PROGRESS)
                 return True
-            await self._activity("error", "Failure recovery is unavailable; the Planner will handle the result")
+            await self._activity("error", "Failure recovery is unavailable; the Planner will handle the result", category=db_activity.ActivityCategory.PROGRESS)
             return False
 
     async def _read_failure_journal(self, plan: TaskPlan) -> None:
@@ -3246,7 +3393,7 @@ class PlannerAgent:
         if "engine_run" in result and await self._handle_engine_result(plan, step, envelope, review=False):
             return
 
-        await self._record_profile_fallbacks(plan, step.role or "worker", result.get("fallback") or [], step)
+        await self._record_profile_fallbacks(plan, step.role or "worker", _fallback_changes(result), step)
         if step.checks and (self._execution.acceptance_checks is not AcceptanceChecksMode.OFF
                             or (step.result or {}).get("acceptance")):
             from ..acceptance_context import worker_result
@@ -3267,7 +3414,7 @@ class PlannerAgent:
             "text" if succeeded else "error",
             summary[:200] if succeeded else _clip_ends(summary, 200),
             worker=step.worker_id,
-        )
+        category=db_activity.ActivityCategory.PROGRESS)
         context = DecisionContext(
             step=step.label, result=ResultKind.WORK, succeeded=succeeded,
             review_required=self._needs_review(step), retries=step.retries,
@@ -3302,7 +3449,7 @@ class PlannerAgent:
         step.reviewer_id = reviewer_id
         await self._save(plan, step)
         await self._activity("phase", f"Reviewer dispatched for step {step.index + 1} ({step.label})"
-                                      + (f" as {task_role.label}" if task_role else ""), worker=reviewer_id)
+                                      + (f" as {task_role.label}" if task_role else ""), worker=reviewer_id, category=db_activity.ActivityCategory.PROGRESS)
         context: dict[str, Any] = {"work_dir": plan.work_dir}
         if step.isolated and step.workspace is not None:
             # It reviews the step's own result, in the step's worktree.
@@ -3397,7 +3544,7 @@ class PlannerAgent:
         step.status = "dispatched"
         step.started_at = step.started_at or datetime.now(timezone.utc)
         await self._save(plan, step)
-        await self._activity("phase", f"Review {step.label} dispatched", worker=step.reviewer_id)
+        await self._activity("phase", f"Review {step.label} dispatched", worker=step.reviewer_id, category=db_activity.ActivityCategory.PROGRESS)
         if step.role and role is None:
             await self._review_done(plan, step, {"passed": False, "findings": [
                 {"severity": "blocking", "where": "", "text": f"Cannot read role {step.role}"}]}, ran=False)
@@ -3420,7 +3567,7 @@ class PlannerAgent:
     async def _review_done(self, plan: TaskPlan, seat: PlanStep, result: dict[str, Any], *, ran: bool = True) -> None:
         from .review_panel import blocking, merged
         self._adopted_runs.discard(seat.reviewer_id)
-        await self._record_profile_fallbacks(plan, seat.role or "reviewer", result.get("fallback") or [], seat)
+        await self._record_profile_fallbacks(plan, seat.role or "reviewer", _fallback_changes(result), seat)
         seat.result, seat.status = result, "verified"
         if blocked := result.get("prompt_blocked"):
             await self._save(plan, seat)
@@ -3537,7 +3684,7 @@ class PlannerAgent:
             "text" if passed else "error",
             f"Verify {'passed' if passed else 'failed'}: {summary[:150] if passed else _clip_ends(summary, 200)}",
             worker=step.reviewer_id,
-        )
+        category=db_activity.ActivityCategory.PROGRESS)
         if passed and step.review_roles:
             # The built-in Reviewer passed it: its review roles review it too, in order, before any decision.
             step.review_stage, step.review_position = ReviewStage.ROLE, 0
@@ -3581,7 +3728,7 @@ class PlannerAgent:
             f"Review by role {item.role}" + (f" v{item.version}" if item.version else "")
             + f"{'' if item.required else ' (advisory)'} {'passed' if passed else 'failed'}: "
             f"{summary[:150] if passed else _clip_ends(summary, 200)}", worker=step.reviewer_id,
-        )
+        category=db_activity.ActivityCategory.PROGRESS)
         position = step.review_position or 0
         if (passed or not item.required) and position + 1 < len(step.review_roles):
             step.review_position = position + 1
@@ -3733,7 +3880,7 @@ class PlannerAgent:
                 "error",
                 f"Warning: the Planner could not decide on step {step.index + 1} ({step.label}): {exc}. "
                 "This step requires review: it goes to a Reviewer.",
-            )
+            category=db_activity.ActivityCategory.PROGRESS)
             await self._send_to_review(plan, step)
             return
         whose = "Reviewer's" if context.result is ResultKind.REVIEW else "Worker's own"
@@ -3749,7 +3896,7 @@ class PlannerAgent:
             "error",
             f"Warning: the Planner could not decide on step {step.index + 1} ({step.label}): {exc}. "
             f"The {whose} verdict decides: {step.status}.",
-        )
+        category=db_activity.ActivityCategory.PROGRESS)
         await self._step_settled(plan, step, note=f"The Planner could not decide on it; the {whose} verdict "
                                                   "failed it.")
 
@@ -3799,7 +3946,8 @@ class PlannerAgent:
         note = f": {reply.reason}" if reply.reason else ""
         if decision is Decision.RETRY:
             note = f": {reply.feedback}"
-        await self._activity("phase", f"Planner decision on step {step.index + 1} ({step.label}): {decision.value}{note}"[:500])
+        await self._activity("phase", f"Planner decision on step {step.index + 1} ({step.label}): {decision.value}{note}"[:500],
+                             category=_DECISION_CATEGORY.get(decision, db_activity.ActivityCategory.PROGRESS))
         if reply.progress is not None:
             await self._record_progress(plan, reply.progress)
         if step.accept_when is not None and context.result is ResultKind.REVIEW and reply.summary:
@@ -3914,7 +4062,7 @@ class PlannerAgent:
         plan.steps.append(gate)
         step.result = {**(step.result or {}), "review_workspace_gate": gate.step_id}
         await self._save(plan, step, gate)
-        await self._activity("error", f"Review of {step.label} waits for the operator: {problem}"[:500])
+        await self._activity("error", f"Review of {step.label} waits for the operator: {problem}"[:500], category=db_activity.ActivityCategory.PROGRESS)
         await self._open_gate(plan, gate)
         await self._report_progress(plan)
 
@@ -4007,7 +4155,7 @@ class PlannerAgent:
         if escalate:
             await self._report_progress(plan, phase=Phase.ESCALATION,
                                         data={"step": decided.label, "reason": reason})
-        await self._activity("phase", summary)
+        await self._activity("phase", summary, category=db_activity.ActivityCategory.PROGRESS)
 
     async def _step_settled(self, plan: TaskPlan, step: PlanStep, *, note: str = "") -> None:
         """Save ``step``'s outcome, then finish the task or start the steps now ready.
@@ -4101,7 +4249,7 @@ class PlannerAgent:
             except PlannerTurnError as exc:
                 if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                     return
-                await self._activity("error", f"Planner could not resolve condition for {blocked.label}: {exc}"[:500])
+                await self._activity("error", f"Planner could not resolve condition for {blocked.label}: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
                 if not any(s.status in _IN_FLIGHT for s in plan.steps):
                     await self._fail_plan(plan, reason=f"Planner could not resolve condition for {blocked.label}: {exc}",
                                           model_closeout=False)
@@ -4199,10 +4347,10 @@ class PlannerAgent:
         except Exception as exc:
             logger.warning("planner %s cannot save project learnings as a draft", self.agent_id, exc_info=True)
             await self._activity("error", f"Warning: the project learnings of step {step.index + 1} ({step.label}) "
-                                          f"were not saved as a draft: {exc}"[:500])
+                                          f"were not saved as a draft: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             return
         await self._activity("phase", f"{len(items)} project learning(s) from the {who} of step {step.index + 1} "
-                                      f"({step.label}) saved as a draft to review in project knowledge")
+                                      f"({step.label}) saved as a draft to review in project knowledge", category=db_activity.ActivityCategory.PROGRESS)
 
     # --- Resuming after a server restart ---
 
@@ -4217,6 +4365,7 @@ class PlannerAgent:
         assert self._bus is not None
         plan = self._plan
         if plan is None:
+            self._retire_token()  # before the task shows as failed, as every ending does
             await self._bus.publish(MessageEnvelope.create(
                 source=self.agent_address,
                 target=TASK_ROUTER_ADDRESS,
@@ -4246,7 +4395,7 @@ class PlannerAgent:
         if plan.status not in _LIVE:
             await self._fail_plan(plan, reason=f"Cannot resume after a server restart: the plan was {plan.status}")
             return
-        await self._activity("phase", f"Planner resumed after a server restart ({plan.progress_summary()})")
+        await self._activity("phase", f"Planner resumed after a server restart ({plan.progress_summary()})", category=db_activity.ActivityCategory.PROGRESS)
         from .. import failure_handling, failures
         service = failure_handling.get_service()
         if await failures.typing_mode() is failures.FailureTyping.ACT or service is not None and service.recovering:
@@ -4276,18 +4425,18 @@ class PlannerAgent:
                     self._ending_runs.add(run_id)
                     await self._activity("phase", f"{role.value.title()} {run_id} could not carry on across the "
                                          "restart; waiting for its keeper to end before running the step again",
-                                         worker=run_id)
+                                         worker=run_id, category=db_activity.ActivityCategory.PROGRESS)
                     continue
                 self._ending_runs.discard(run_id)
                 if result.outcome is AdoptOutcome.ADOPTED:
                     self._adopted_runs.add(run_id)
                     adopted += 1
                     await self._activity("phase", f"{role.value.title()} {run_id} carried on across the restart",
-                                         worker=run_id)
+                                         worker=run_id, category=db_activity.ActivityCategory.PROGRESS)
                     continue
                 if result.outcome is AdoptOutcome.FAILED:
                     await self._activity("phase", f"{role.value.title()} {run_id} could not carry on across the "
-                                         f"restart ({result.failure}); running the step again", worker=run_id)
+                                         f"restart ({result.failure}); running the step again", worker=run_id, category=db_activity.ActivityCategory.PROGRESS)
             repeat.append((step, status))
         redispatched = decisions = 0
         try:
@@ -4378,7 +4527,7 @@ class PlannerAgent:
         from .planner_advice import ended_lines
 
         await self._activity("phase", "Planner resumed after a server restart: the plan's consult of the advisor "
-                                      "was interrupted; planning without it")
+                                      "was interrupted; planning without it", category=db_activity.ActivityCategory.PROGRESS)
         changes = await self._pending_changes()
         await self._read_changes(plan, changes)
         try:
@@ -4386,9 +4535,7 @@ class PlannerAgent:
                 plan, [*await self._template_lines(plan), "", *ended_lines("interrupted", "a server restart")]),
                 self._plan_parser())
         except PlannerTurnError as exc:
-            if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
-                return
-            await self._fail_plan(plan, reason=f"Planning failed: {exc}", fail_kind=exc.fail_kind)
+            await self._planning_failed(plan, exc)
             return
         await self._planned(plan, reply, changes, envelope)
 
@@ -4435,8 +4582,12 @@ class PlannerAgent:
         self._plan = None
         await self._load_plan(db_plans.STATUSES)
         plan = self._plan
+        if plan is not None and not plan.steps and \
+                envelope.payload.get("fail_kind") == FailKind.PLANNER_REQUEST_CAP.value:
+            await self._continue_planning(plan, envelope)
+            return
         if plan is None or not plan.steps:
-            await self._activity("phase", "Restarted without a saved plan to continue from: planning anew")
+            await self._activity("phase", "Restarted without a saved plan to continue from: planning anew", category=db_activity.ActivityCategory.PROGRESS)
             await self._plan_and_dispatch(envelope)
             return
         await self._refresh_project(plan)
@@ -4487,7 +4638,7 @@ class PlannerAgent:
         kept = sum(1 for s in plan.steps if s.status == "verified")
         await self._activity("phase", f"Task restarted from its plan: {kept} accepted step(s) kept"
                                       + (f"; back to not started: {', '.join(s.label for s in unfinished)}"
-                                         if unfinished else ""))
+                                         if unfinished else ""), category=db_activity.ActivityCategory.PROGRESS)
         if plan.is_complete:
             await self._complete_plan(plan)
             return
@@ -4503,7 +4654,7 @@ class PlannerAgent:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
             await self._activity("error", f"Warning: the Planner could not take the restart: {exc}. The steps not "
-                                          "started run as they are."[:500])
+                                          "started run as they are."[:500], category=db_activity.ActivityCategory.PROGRESS)
             reply = None
         if reply is None:
             cancelled = False
@@ -4519,7 +4670,8 @@ class PlannerAgent:
         else:
             await self._apply_chat(plan, reply, None, at="the restart")
         if reply is not None:
-            await self._activity("phase", f"Planner answered the restart ({reply.action.value}): {reply.reply}"[:300])
+            await self._activity("phase", f"Planner answered the restart ({reply.action.value}): {reply.reply}"[:300],
+                                 category=db_activity.ActivityCategory.MESSAGE)
             # Before the task may end below, which first gives the Planner what came meanwhile.
             await self._mark_delivered(changes)
         if cancelled:
@@ -4647,7 +4799,7 @@ class PlannerAgent:
         except PlannerTurnError as exc:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
-            await self._activity("error", f"Planner could not take a change to the task: {exc}"[:500])
+            await self._activity("error", f"Planner could not take a change to the task: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             return f"Planner 出错，没能处理这次变更（会在下一轮重试）：{exc}"
         gates_cancelled = await self._apply_gate_changes(plan, reply.gates, "a change to the task")
         waits_cancelled = await self._apply_wait_changes(plan, reply.waits)
@@ -4657,7 +4809,7 @@ class PlannerAgent:
         text = await self._apply_chat(plan, reply, envelope)
         # The answer to a change made on the task page has no chat to go to: the activity keeps it.
         await self._activity("phase", f"Planner answered a change to the task ({reply.action.value}): "
-                                      f"{reply.reply}"[:300])
+                                      f"{reply.reply}"[:300], category=db_activity.ActivityCategory.MESSAGE)
         # Before the task may end below, which first gives the Planner what came meanwhile.
         await self._mark_delivered(changes)
         for supplement in changes.supplements:
@@ -4704,7 +4856,7 @@ class PlannerAgent:
                 return
             self._room_failed = (newest, time.monotonic())
             room.wake_planner_after(self._task_id, ROOM_RETRY_SEC)
-            await self._activity("error", f"Planner could not take its room messages: {exc}"[:500])
+            await self._activity("error", f"Planner could not take its room messages: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             return
         try:
             posted = await room.planner_reply(self._task_id, reply.reply, shown)
@@ -4712,7 +4864,7 @@ class PlannerAgent:
             logger.warning("planner %s could not post its room reply", self.agent_id, exc_info=True)
             self._room_failed = (newest, time.monotonic())
             room.wake_planner_after(self._task_id, ROOM_RETRY_SEC)
-            await self._activity("error", f"Planner could not post its room reply: {exc}"[:500])
+            await self._activity("error", f"Planner could not post its room reply: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             return
         self._room_failed = (0, 0.0)
         gates_cancelled = await self._apply_gate_changes(plan, reply.gates, "the room")
@@ -4721,7 +4873,8 @@ class PlannerAgent:
         if reply.final is not None:
             plan.final_summary = await skill_proposal_sources.final_summary(self, plan, reply)
         await self._activity("phase", f"Planner answered in the room ({reply.action.value}"
-                                      f"{'' if posted else ', nothing posted'}): {reply.reply}"[:300])
+                                      f"{'' if posted else ', nothing posted'}): {reply.reply}"[:300],
+                             category=db_activity.ActivityCategory.MESSAGE)
         if reply.action is not ChatAction.NONE:
             await self._apply_chat(plan, reply, None, at="the room")
         try:
@@ -4798,18 +4951,18 @@ class PlannerAgent:
             if result is DeliveryResult.ACCEPTED:
                 return reply.reply
             if result is DeliveryResult.UNKNOWN:
-                await self._activity("phase", f"User message acceptance unknown for {step.worker_id}; not replaying")
+                await self._activity("phase", f"User message acceptance unknown for {step.worker_id}; not replaying", category=db_activity.ActivityCategory.PROGRESS)
                 return "消息是否被 Worker 接受尚未确认；它可能已开始处理，因此不会自动重发。"
             # Definite refusal: its result's decision turn gets the text instead.
             step.missed_messages.append(reply.text)
             await self._save(plan, step)
             await self._activity("phase", f"User message for step {step.index + 1} ({step.label}) was rejected before "
-                                          f"{step.worker_id} could accept it; kept for the Planner's decision")
+                                          f"{step.worker_id} could accept it; kept for the Planner's decision", category=db_activity.ActivityCategory.PROGRESS)
             return f"消息未被 {step.worker_id} 接受；处理它的结果时我会考虑这条消息。"
         if reply.action is ChatAction.ADD_STEPS:
             steps = self._add_steps(plan, reply.steps)
             await self._save(plan, *steps, entries=[self._added_entry(plan, steps, reply, at)])
-            await self._activity("phase", f"Steps added at {at}: {self._describe(plan, steps)}")
+            await self._activity("phase", f"Steps added at {at}: {self._describe(plan, steps)}", category=db_activity.ActivityCategory.PROGRESS)
             await self._report_progress(plan)
             await self._dispatch_ready(plan)
             return reply.reply
@@ -4846,7 +4999,7 @@ class PlannerAgent:
         entry = JournalEntry("", "", journal.clip(f"replan at {at}: {reply.reply}. {summary}",
                                                   journal.SUMMARY_MAX_CHARS), kind=JournalKind.DECISION)
         await self._save(plan, *stopped, *dropped, *steps, entries=[entry])
-        await self._activity("phase", summary)
+        await self._activity("phase", summary, category=db_activity.ActivityCategory.PROGRESS)
         await self._report_progress(plan)
         await self._dispatch_ready(plan)
 
@@ -4861,7 +5014,7 @@ class PlannerAgent:
             return result
         await self._activity(
             "phase", f"User message passed to {step.worker_id} (step {step.index + 1}): {text[:80]}",
-        )
+        category=db_activity.ActivityCategory.PROGRESS)
         return result
 
     async def _send_worker_input(self, step: PlanStep, text: str, correlation_id: str) -> DeliveryResult:
@@ -4953,7 +5106,7 @@ class PlannerAgent:
         except PlannerTurnError as exc:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
-            await self._activity("error", f"Planner could not supervise the running steps: {exc}"[:500])
+            await self._activity("error", f"Planner could not supervise the running steps: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             return
         if reply.progress is not None:
             await self._record_progress(plan, reply.progress)
@@ -4980,16 +5133,16 @@ class PlannerAgent:
         if result is DeliveryResult.ACCEPTED:
             await self._activity(
                 "phase", f"Planner steered step {step.index + 1} ({step.label}): {text[:80]}", worker=step.worker_id,
-            )
+            category=db_activity.ActivityCategory.PROGRESS)
         elif result is DeliveryResult.UNKNOWN:
-            await self._activity("phase", f"Planner steer acceptance unknown for {step.worker_id}; not replaying")
+            await self._activity("phase", f"Planner steer acceptance unknown for {step.worker_id}; not replaying", category=db_activity.ActivityCategory.PROGRESS)
         else:
             step.missed_messages.append(text)
             await self._save(plan, step)
             await self._activity(
                 "phase", f"Planner steer for step {step.index + 1} ({step.label}) was rejected by "
                          f"{step.worker_id}; kept for its decision",
-            )
+            category=db_activity.ActivityCategory.PROGRESS)
 
     async def _kill_and_decide(self, plan: TaskPlan, step: PlanStep, reason: str) -> None:
         """Stop a drifting run, then decide what happens to the step.
@@ -5000,7 +5153,7 @@ class PlannerAgent:
         if not await self._kill_worker(step):
             return  # the Worker already finished; its real result will decide
         await self._activity("error", f"Planner stopped step {step.index + 1} ({step.label}): {reason}"[:300],
-                             worker=step.worker_id)
+                             worker=step.worker_id, category=db_activity.ActivityCategory.PROGRESS)
         if step.reviews:
             await self._review_done(plan, step, {"passed": False,
                 "summary": f"The Planner stopped this Reviewer: {reason}", "findings": []})
@@ -5100,7 +5253,7 @@ class PlannerAgent:
     ) -> T:
         self._turn_kind = kind
         await self._read_run_deadline()
-        run = run or self._turn
+        run = self._continuing(kind, run or self._turn)
         async with skill_proposal_sources.plan_message(self, kind, message) as message:
             reply = await run(message)
             await self._read_roles()  # a role the turn defined counts for its reply
@@ -5110,7 +5263,7 @@ class PlannerAgent:
                 return parsed
             except ProtocolError as first:
                 await attempts.count_contract_rejection(self._last_record_id, kind.value)
-                await self._activity("error", f"Planner reply broke the {kind.value} contract ({first}); asking again"[:500])
+                await self._activity("error", f"Planner reply broke the {kind.value} contract ({first}); asking again"[:500], category=db_activity.ActivityCategory.PROGRESS)
                 reply = await run(
                     f"[{kind.value}] Your last reply broke the reply contract: {first}\n"
                     f"Answer the same request again. End with exactly one ```json block in the {kind.value} shape."
@@ -5123,6 +5276,33 @@ class PlannerAgent:
                 except ProtocolError as second:
                     await attempts.count_contract_rejection(self._last_record_id, kind.value)
                     raise PlannerTurnError(f"invalid reply after a repair turn: {second}") from None
+
+    def _continuing(self, kind: TurnKind, run: Callable[[str], Awaitable[str]]) -> Callable[[str], Awaitable[str]]:
+        """``run``, where a turn that stops at its model-request limit is not a failed request: the session keeps
+        what the turn did, so the Planner gets up to ``REQUEST_LIMIT_CONTINUATIONS`` further turns to finish the same
+        request. The turn after the last one fails as before, saying so."""
+
+        async def continuing(text: str) -> str:
+            continued = 0
+            while True:
+                try:
+                    return await run(text)
+                except PlannerTurnError as exc:
+                    if not exc.request_limit:
+                        raise
+                    if continued >= REQUEST_LIMIT_CONTINUATIONS:
+                        raise PlannerTurnError(
+                            f"{exc} (still at the limit after {continued} continuation turns; raise the Planner's "
+                            "max_turns)"[:500], failure=exc.failure, request_limit=True) from None
+                    continued += 1
+                    await self._activity("error", f"The {kind.value} turn reached its model-request limit; the "
+                                                  f"Planner continues it ({continued}/{REQUEST_LIMIT_CONTINUATIONS})"
+                                                  [:500], category=db_activity.ActivityCategory.PROGRESS)
+                    text = (f"[{kind.value}] Your last turn stopped at its model-request limit before you "
+                            "replied. What you did is kept. Continue from there and finish the same request; end "
+                            "with the reply the request asked for.")
+
+        return continuing
 
     @property
     def _lessons_enabled(self) -> bool:
@@ -5142,7 +5322,7 @@ class PlannerAgent:
             if isinstance(result, Mapping):
                 if result.get("invalid") or result.get("conflicts"):
                     await self._activity("error", "Planner lesson reference diagnostics: "
-                                         + json.dumps(result, ensure_ascii=False))
+                                         + json.dumps(result, ensure_ascii=False), category=db_activity.ActivityCategory.PROGRESS)
                 if self._last_record_id is not None:
                     await db_llm_records.add_metadata(self._last_record_id, {"project_lesson_references": result})
         except Exception:
@@ -5359,18 +5539,51 @@ class PlannerAgent:
             library = await self._ops.library_with_server(library, self._runtime_root, self._token)
             self._token_files.add(library.mcp_config)
         agent_settings = await self._load_agent_settings(plan)
+        if agent_settings.error is not None:
+            # The first turn's layers could not be read: it would start the built-in default, not a chosen profile.
+            try:
+                unreadable_event = await fallback_policy.unreadable_settings("planner", agent_settings)
+            except fallback_policy.UnreadableSettingsRefused as exc:
+                logger.warning("planner %s: %s", self.agent_id, exc)
+                await self._activity(fallback_policy.REFUSED_EVENT_KIND, str(exc)[:500], metadata=exc.metadata,
+                                     category=db_activity.ActivityCategory.PROGRESS)
+                raise PlannerTurnError(f"{agent_settings.error} [{exc.code}]",
+                                       failure=failures.Failure(failures.FailureCause.PROFILE)) from None
+            await self._activity(fallback_policy.EVENT_KIND, "Agent settings unreadable; starting the built-in default",
+                                 metadata=unreadable_event, category=db_activity.ActivityCategory.PROGRESS)
         visited = {agent_settings.profile.id}
         changes = []
+        refused: fallback_policy.CrossRuntimeFallbackRefused | None = None
+        fired: list[dict[str, Any]] = []
         while agent_settings.profile_error and len(changes) < 3:
-            following = await fallback_settings(agent_settings, AgentType.PLANNER)
+            try:
+                following = await fallback_settings(agent_settings, AgentType.PLANNER)
+            except fallback_policy.CrossRuntimeFallbackRefused as exc:
+                refused = exc
+                break
             if following is None or following.profile.id in visited:
                 break
             changes.append({"from": agent_settings.profile.id, "to": following.profile.id, "reason": "profile_error"})
+            fired.append(fallback_policy.event("planner", agent_settings.profile, following.profile, "profile_error"))
             visited.add(following.profile.id)
             agent_settings = following
         await self._record_profile_fallbacks(plan, "planner", changes)
+        for event in fired:
+            await self._activity(fallback_policy.EVENT_KIND, f"Agent Profile fallback: {event['from']['name']} → {event['to']['name']} "
+                                          f"({event['reason']})", metadata=event,
+                                 category=db_activity.ActivityCategory.PROGRESS)
+        if refused is not None:
+            logger.warning("planner %s: %s", self.agent_id, refused)
+            await self._record_profile_fallbacks(plan, "planner", [{
+                "from": refused.from_profile["profile_id"], "to": refused.to_profile["profile_id"],
+                "reason": "profile_error", "refused": refused.code}])
+            await self._activity(fallback_policy.REFUSED_EVENT_KIND, str(refused)[:500],
+                                 metadata={"event": fallback_policy.REFUSED_EVENT_KIND, "use": "planner",
+                                           "from": refused.from_profile, "to": refused.to_profile,
+                                           "reason": "profile_error", "code": refused.code},
+                                 category=db_activity.ActivityCategory.PROGRESS)
         if agent_settings.profile_error:
-            raise PlannerTurnError(agent_settings.profile_error,
+            raise PlannerTurnError(agent_settings.profile_error + (f" [{refused.code}]" if refused else ""),
                                    failure=failures.Failure(failures.FailureCause.PROFILE))
         try:
             self._vault = await vault.active() if self._execution.vault_on else None
@@ -5378,6 +5591,7 @@ class PlannerAgent:
             self._vault = None
             logger.warning("planner %s cannot read the knowledge vault setting", self.agent_id, exc_info=True)
         launch = Launch(agent_settings, library, knowledge, role=AgentType.PLANNER,
+                        use_id="gate" if kind is TurnKind.GATE else "planner",
                         read_dirs=tuple(step.workspace.path for step in plan.steps
                                         if step.isolated and step.workspace is not None))  # never with agent teams
         launch = await llmrec.attach(launch, agent_id=self.agent_id, task_id=self._task_id,
@@ -5449,7 +5663,7 @@ class PlannerAgent:
                 self._schedule_session_id = None
                 message = self._plan_message(plan, await self._template_lines(plan))
                 await self._activity("phase", ("Schedule Planner session replaced: the stored session cannot be "
-                                              f"resumed ({switch.describe()}); this run starts fresh")[:500])
+                                              f"resumed ({switch.describe()}); this run starts fresh")[:500], category=db_activity.ActivityCategory.PROGRESS)
             await self._switch_session(plan, switch, settings.timeout_seconds)
         if self._schedule_bound and plan.session_id:
             context = self._schedule_bound.before_tokens
@@ -5525,7 +5739,7 @@ class PlannerAgent:
             if plan.session_id:
                 details.append("resuming the stored session" if self._scheduled else f"resuming session {plan.session_id}")
             suffix = f" ({', '.join(details)})" if details else ""
-            await self._activity("phase", f"Planner {process.launch.runtime.label} started{suffix}")
+            await self._activity("phase", f"Planner {process.launch.runtime.label} started{suffix}", category=db_activity.ActivityCategory.PROGRESS)
 
         if self._schedule_bound and plan.session_id:
             bound = self._schedule_bound
@@ -5548,27 +5762,37 @@ class PlannerAgent:
                        Capability.COMPACTION_EVENTS not in process.launch.runtime.capabilities else None)
         self._fence = await untrusted.enabled()
         text, annotation = self._render_plan_message(plan, message, full_reason=full_reason)
+        gate_notes: list[str] = []
+        if self._gate_side_run_notes:
+            gate_notes, self._gate_side_run_notes = list(self._gate_side_run_notes), []
+            text = "\n\n".join([*gate_notes, text])
         try:
             self._turn_kind = kind
             return await self._exchange(f"{brief}\n\n{text}" if brief else text, process,
                                         settings.timeout_seconds, resuming=None if retried else resuming,
                                         fallbacks=changes, annotation=annotation)
         except _SessionNotResumed as exc:
+            if gate_notes:
+                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
             # Claude never started the saved session: it no longer exists, and resuming it again would fail
             # every turn. The Planner continues in a new session, which the resume brief starts.
             detail = str(exc).replace(f"session {resuming}", "the stored session") if self._scheduled else str(exc)
-            await self._activity("error", f"Warning: Planner {detail}")
+            await self._activity("error", f"Warning: Planner {detail}", category=db_activity.ActivityCategory.PROGRESS)
             if self._schedule_session_id:
                 self._schedule_session_id = None
                 message = self._plan_message(plan, await self._template_lines(plan))
                 await self._activity("phase", ("Schedule Planner session replaced: the stored session could not be "
-                                              f"resumed ({detail}); this run starts fresh")[:500])
+                                              f"resumed ({detail}); this run starts fresh")[:500], category=db_activity.ActivityCategory.PROGRESS)
             await self._claude.stop()
             await self._drop_session(plan, session_switch.session_lost(
                 "the stored session could not be resumed" if self._scheduled else
                 f"its saved session {resuming} could not be resumed", runtime=launch.runtime.type,
                 profile=launch.profile.id))
             return await self._run_turn(message, retried=True)
+        except BaseException:
+            if gate_notes:
+                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
+            raise
 
     def _render_plan_message(self, plan: TaskPlan, message: str, *,
                              full_reason: str | None) -> tuple[str, dict[str, str] | None]:
@@ -5646,11 +5870,11 @@ class PlannerAgent:
         if row is not None:
             await update_task_phase(self._task_id, _reported_status(plan))
             if previous is None or previous['state'] != row['state']:
-                await self._activity('phase', row['reason'])
+                await self._activity('phase', row['reason'], category=db_activity.ActivityCategory.PROGRESS)
         else:
             await update_task_phase(self._task_id, _reported_status(plan))
             if previous is not None:
-                await self._activity('phase', 'Model API connectivity recovered; resuming saved work')
+                await self._activity('phase', 'Model API connectivity recovered; resuming saved work', category=db_activity.ActivityCategory.PROGRESS)
         await self._report_progress(plan)
 
     async def _clear_network_pause(self, reason) -> None:
@@ -5760,7 +5984,7 @@ class PlannerAgent:
                     exc.fail_kind = FailKind.QUOTA_EXHAUSTED
                     raise
                 self._admission_recovered = True
-                await self._activity("phase", f"Planner retry after {found.cls.value}/{found.cause.value}")
+                await self._activity("phase", f"Planner retry after {found.cls.value}/{found.cause.value}", category=db_activity.ActivityCategory.PROGRESS)
                 # A disconnected resident resumes the same session with the already-frozen launch and prompt.
                 if not self._claude.started:
                     plan = self._plan
@@ -5854,7 +6078,7 @@ class PlannerAgent:
                 if event.get("type") == "system" and event.get("subtype") == "compact_boundary":
                     self._plan_compacted = True
                 if event.get("subtype") == "cursor_run_retry":
-                    await self._activity("phase", event["summary"])
+                    await self._activity("phase", event["summary"], category=db_activity.ActivityCategory.PROGRESS)
                 session_id = event.get("session_id")
                 if (event.get("session_started") is not False and isinstance(session_id, str)
                         and session_id and session_id != plan.session_id):
@@ -5872,6 +6096,7 @@ class PlannerAgent:
                 else:
                     self._ops.begin_turn(self._token)  # its tools may change things in this turn only
             try:
+                from ..runtimes.api.session import ApiSession
                 from ..runtimes.runner.session import RunnerSession
                 from ..runtimes.runner.turn import TurnLimits
 
@@ -5879,6 +6104,8 @@ class PlannerAgent:
                     from ..runtimes.api.tools import PlannerTurnTools
 
                     self._claude.set_turn_tools(PlannerTurnTools(self._ops, self._token))
+                if isinstance(self._claude, ApiSession):
+                    self._claude.set_turn_budget(max_requests=await load_request_cap("planner"))
                 if isinstance(self._claude, RunnerSession):
                     async def limits() -> TurnLimits:
                         settings = await load_agent_settings(AgentType.PLANNER, plan.project_id or None, self._task_id,
@@ -5892,7 +6119,8 @@ class PlannerAgent:
 
                     launch = process.launch
                     self._claude.set_turn_budget(provider_id=launch.profile.provider.id, model=launch.model,
-                                                 price=launch.price, limits=limits)
+                                                 price=launch.price, limits=limits,
+                                                 max_requests=await load_request_cap("planner"))
                 turn = await asyncio.wait_for(
                     self._claude.run_turn(text, on_event, stop=lambda: recorder.cap_stop, **turn_kwargs),
                     limit if limit > 0 else None)
@@ -5938,7 +6166,7 @@ class PlannerAgent:
                 ttadk_error = f"{process.launch.runtime.label}{via} ended without a result"
                 if stderr := error_tail(turn.stderr_detail or turn.stderr):
                     ttadk_error += f": {stderr}"
-                await self._activity("error", ttadk_error)
+                await self._activity("error", ttadk_error, category=db_activity.ActivityCategory.PROGRESS)
 
             transient_cursor = (process.launch.runtime.type == "cursor-agent"
                                 and cursor_failure(turn.result_event, turn.stderr) is not None)
@@ -5953,15 +6181,15 @@ class PlannerAgent:
                 self._schedule_session_id = None
                 if plan.session_id != resuming:
                     await self._activity("phase", "Schedule Planner session replaced: the runtime started a "
-                                                  "different session instead of the stored session")
+                                                  "different session instead of the stored session", category=db_activity.ActivityCategory.PROGRESS)
                 else:
                     try:
                         await db_tasks.set_continues_schedule_session(self._task_id, True)
                     except Exception:
                         logger.exception("failed to mark the schedule session continuation of %s", self.agent_id)
                         await self._activity("error", "Warning: could not record that this run continues the "
-                                                     "schedule's Planner session")
-                    await self._activity("phase", "Continuing the schedule's Planner session")
+                                                     "schedule's Planner session", category=db_activity.ActivityCategory.PROGRESS)
+                    await self._activity("phase", "Continuing the schedule's Planner session", category=db_activity.ActivityCategory.PROGRESS)
 
             result_event = turn.result_event
             final_text = str((result_event or {}).get("result") or "")
@@ -6011,7 +6239,10 @@ class PlannerAgent:
                     logger.exception("cannot record schedule Planner usage for %s", self._task_id)
             if error:
                 raise PlannerTurnError(error, failure=recorder.failure_signal() if _delivery is not None else None,
-                                       network_unavailable=await self._exchange_network_unavailable(recorder))
+                                       network_unavailable=await self._exchange_network_unavailable(recorder),
+                                       request_limit=bool(
+                                           result_event is not None and process.launch.runtime.caps_turn_requests
+                                           and result_event.get("subtype") == "error_max_turns"))
             return final_text
 
     # --- The Planner changes no file ---
@@ -6058,12 +6289,12 @@ class PlannerAgent:
             refused = "; ".join(f"{d['tool']}: {redact(d['input'])[:DENIAL_SHOWN_CHARS]}" for d in denials[:5])
             more = f" and {len(denials) - 5} more" if len(denials) > 5 else ""
             await self._activity("phase", f"The Planner runs read-only: Looper refused {len(denials)} of its tool "
-                                          f"calls ({refused}{more})"[:500])
+                                          f"calls ({refused}{more})"[:500], category=db_activity.ActivityCategory.PROGRESS)
         if changed:
             shown = ", ".join(changed[:10]) + (f" and {len(changed) - 10} more" if len(changed) > 10 else "")
             await self._activity("error", f"Warning: files changed in the task directory during a Planner turn, "
                                           f"while no Worker, Reviewer or other task ran there (its runtime cannot "
-                                          f"refuse writes): {shown}. They are left as they are"[:500])
+                                          f"refuse writes): {shown}. They are left as they are"[:500], category=db_activity.ActivityCategory.PROGRESS)
 
     # --- A new session: the handoff before it and the resume brief that starts it ---
 
@@ -6081,7 +6312,7 @@ class PlannerAgent:
                 if exc.fail_kind is FailKind.QUOTA_EXHAUSTED:
                     raise
                 await self._activity("error",
-                                     f"Warning: the Planner's previous session wrote no handoff: {exc}"[:500])
+                                     f"Warning: the Planner's previous session wrote no handoff: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
         await self._claude.stop()
         await self._drop_session(plan, switch, handoff)
 
@@ -6089,6 +6320,7 @@ class PlannerAgent:
         """Forget the saved session, so the next process starts a new one, and journal why (with the handoff
         before it, in one transaction); the new session's first turn gets the resume brief."""
         self._plan_shown = None
+        self._gate_side_run_notes = []
         entries = [JournalEntry("", "", handoff, kind=JournalKind.HANDOFF)] if handoff else []
         entries.append(JournalEntry("", "", journal.clip(switch.describe(), journal.SUMMARY_MAX_CHARS),
                                     kind=JournalKind.SESSION_SWITCH))
@@ -6103,7 +6335,7 @@ class PlannerAgent:
             # clears the adoption in ``_use_own_session_label``; a non-holder never sets it.
             self._schedule_directory_adopted = True
         handed = "; its previous session wrote a handoff" if handoff else ""
-        await self._activity("phase", f"The Planner starts a new session ({switch.describe()}){handed}"[:500])
+        await self._activity("phase", f"The Planner starts a new session ({switch.describe()}){handed}"[:500], category=db_activity.ActivityCategory.PROGRESS)
 
     def _handoff_message(self, plan: TaskPlan, switch: SessionSwitch) -> str:
         return "\n".join([
@@ -6630,13 +6862,20 @@ class PlannerAgent:
         plan.status = "completed"
         await self._clear_failure_holds()
         await self._save(plan, plan_row=True)
-        await update_task_phase(self._task_id, "completed")
-        await self._activity("phase", "All steps verified — task completed")
+        await self._activity("phase", "All steps verified — task completed", category=db_activity.ActivityCategory.STEP_FINISHED)
         await self._remove_workspaces()
         if self._execution.lessons_on and not await self._project_lessons_enabled():
             # Before the final status: the TaskRouter ends the Planner when it gets it.
             await self._distill_lessons(plan)
         await self._vault_closeout(plan, "completed")
+        # The closeout was the last use of the token: it stops working before the task shows as completed.
+        self._retire_token()
+        await self._end_after_revoke(plan, "completed", self._send_completed(plan))
+
+    async def _send_completed(self, plan: TaskPlan) -> None:
+        """The task shows as completed and the router gets its final status, with the summary."""
+        assert self._bus is not None
+        await update_task_phase(self._task_id, "completed")
 
         summary = plan.final_summary
         if not summary:
@@ -6722,36 +6961,37 @@ class PlannerAgent:
             if config is None or not config.writable:
                 return
             if not plan.journal:
-                await self._activity("phase", "No vault closeout: the task journal is empty")
+                await self._activity("phase", "No vault closeout: the task journal is empty", category=db_activity.ActivityCategory.PROGRESS)
                 return
             cap = await self._cap_reached()
             if cap is not None:
                 await self._activity("error", f"Warning: no vault closeout: the task has spent its "
-                                              f"${format_usd(cap)} cap (task_budget_usd)"[:500])
+                                              f"${format_usd(cap)} cap (task_budget_usd)"[:500], category=db_activity.ActivityCategory.PROGRESS)
                 return
             rules, problem = await vault.rules_text(config)
             if problem:
-                await self._activity("error", f"Warning: {problem}"[:500])
+                await self._activity("error", f"Warning: {problem}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             try:
                 self._vault_closed = True
                 self._fence = await untrusted.enabled()
-                line = await self._ask(TurnKind.VAULT, self._vault_message(plan, ended, config, rules), parse_vault)
+                line = await self._ask(TurnKind.VAULT, self._vault_message(plan, ended, config, rules, problem), parse_vault)
             except PlannerTurnError as exc:
                 if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                     return
-                await self._activity("error", f"Warning: the Planner's vault closeout failed: {exc}"[:500])
+                await self._activity("error", f"Warning: the Planner's vault closeout failed: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
                 return
-            await self._activity("phase", f"Vault closeout: {line}"[:500])
+            await self._activity("phase", f"Vault closeout: {line}"[:500], category=db_activity.ActivityCategory.PROGRESS)
         except TurnBlocked:
             raise
         except Exception as exc:
             logger.warning("planner %s cannot close out its task's vault", self.agent_id, exc_info=True)
             try:
-                await self._activity("error", f"Warning: the Planner's vault closeout failed: {exc}"[:500])
+                await self._activity("error", f"Warning: the Planner's vault closeout failed: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             except Exception:
                 logger.warning("planner %s cannot record the vault closeout warning", self.agent_id, exc_info=True)
 
-    def _vault_message(self, plan: TaskPlan, ended: str, config: VaultConfig, rules: str | None) -> str:
+    def _vault_message(self, plan: TaskPlan, ended: str, config: VaultConfig, rules: str | None,
+                       rules_problem: str | None = None) -> str:
         return "\n".join([
             f"[VAULT] The task {ended}. Keep what later work should know in the operator's knowledge vault, "
             "following its rules below: search before you add, read a note before you change it (pass its "
@@ -6760,6 +7000,8 @@ class PlannerAgent:
             "still hold. Do not change any other files.",
             "",
             *([f"The vault's rules ({config.rules_file}):", rules] if config.rules_file and rules is not None else [
+                f"{rules_problem}. Keep notes short, one topic each, and update a note rather than add a "
+                "near-duplicate." if rules_problem else
                 "The vault has no rules file: keep notes short, one topic each, and update a note rather than "
                 "add a near-duplicate."]),
             "",
@@ -6776,18 +7018,18 @@ class PlannerAgent:
         knowledge or, in ``draft`` mode, as a draft the user confirms or discards (``distill_lessons``). Any
         problem is a warning in the task's activity: the task completed."""
         if not plan.journal:
-            await self._activity("phase", "No lessons written: the task journal is empty")
+            await self._activity("phase", "No lessons written: the task journal is empty", category=db_activity.ActivityCategory.PROGRESS)
             return
         cap = await self._cap_reached()
         if cap is not None:
             await self._activity("error", f"Warning: no lessons written: the task has spent its "
-                                          f"${format_usd(cap)} cap (task_budget_usd)")
+                                          f"${format_usd(cap)} cap (task_budget_usd)", category=db_activity.ActivityCategory.PROGRESS)
             return
         try:
             self._fence = await untrusted.enabled()
             lessons = await self._ask(TurnKind.LESSONS, self._lessons_message(plan), parse_lessons)
         except PlannerTurnError as exc:
-            await self._activity("error", f"Warning: the Planner could not write the task's lessons: {exc}"[:500])
+            await self._activity("error", f"Warning: the Planner could not write the task's lessons: {exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             return
         title = f"Lessons: {_clip(plan.requirement, project_knowledge.TITLE_MAX_CHARS - 12)}"
         summary = f"What task {self._task_id} found and learned, written by its Planner when it completed"
@@ -6803,10 +7045,10 @@ class PlannerAgent:
         except Exception as exc:
             logger.warning("planner %s cannot save the task's lessons", self.agent_id, exc_info=True)
             await self._activity("error", f"Warning: the task's lessons were not saved to project knowledge: "
-                                          f"{exc}"[:500])
+                                          f"{exc}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             return
         where = "as a draft to review in project knowledge" if draft else "to project knowledge"
-        await self._activity("phase", f"Lessons saved {where}: {title}"[:300])
+        await self._activity("phase", f"Lessons saved {where}: {title}"[:300], category=db_activity.ActivityCategory.PROGRESS)
 
     def _lessons_message(self, plan: TaskPlan) -> str:
         return "\n".join([
@@ -6830,16 +7072,25 @@ class PlannerAgent:
         await self._clear_failure_holds()
         plan.fail_reason = reason or plan.fail_reason
         await self._save(plan, plan_row=True)
-        await update_task_phase(self._task_id, "failed")
 
-        await self._activity("error", f"Task failed: {plan.fail_reason or 'see step details'}"[:500])
+        await self._activity("error", f"Task failed: {plan.fail_reason or 'see step details'}"[:500],
+                             category=db_activity.ActivityCategory.STEP_FAILED)
         kept = [s.workspace.branch for s in plan.steps if s.isolated and s.workspace is not None]
         if kept:
             await self._activity("phase", f"Kept {len(kept)} step worktree(s) with work not merged, for a restart, "
-                                          f"until the task is started over or deleted: {', '.join(kept)}"[:500])
+                                          f"until the task is started over or deleted: {', '.join(kept)}"[:500], category=db_activity.ActivityCategory.PROGRESS)
         if model_closeout:
             await self._vault_closeout(
                 plan, f"failed: {_clip(plan.fail_reason or 'a step failed and the Planner could not go on', 300)}")
+        self._retire_token()  # before the task shows as failed, as for a completed one
+        outcome = (attempts.TaskFailure.STEPS_FAILED if plan.has_failed else attempts.TaskFailure.PLANNER_FAILED).value
+        await self._end_after_revoke(plan, "failed", self._send_failed(plan, fail_kind, outcome),
+                                     fail_kind=fail_kind.value if fail_kind else None, outcome_failure_kind=outcome)
+
+    async def _send_failed(self, plan: TaskPlan, fail_kind: FailKind | None, outcome: str) -> None:
+        """The task shows as failed and the router gets its final status, with the summary."""
+        assert self._bus is not None
+        await update_task_phase(self._task_id, "failed")
 
         process = await self._process_record(plan)
         summary = closing_note(plan.fail_reason or "A step failed and the Planner could not go on.",
@@ -6863,14 +7114,36 @@ class PlannerAgent:
                 "summary": summary,
                 **({"acceptance": evidence.payload()} if evidence else {}),
                 "fail_kind": fail_kind.value if fail_kind else None,
-                "outcome_failure_kind": (attempts.TaskFailure.STEPS_FAILED if plan.has_failed else
-                                         attempts.TaskFailure.PLANNER_FAILED).value,
+                "outcome_failure_kind": outcome,
                 **({"process_record": process, "delivery_summary": workflows.process_record_summary(process)}
                    if process is not None else {}),
             },
             correlation_id=plan.correlation_id,
             metadata={"origin_channel_id": plan.origin_channel_id},
         ))
+
+    async def _end_after_revoke(self, plan: TaskPlan, status: str, sending: Awaitable[None], **fields: Any) -> None:
+        """Run ``sending``, the rest of an ending whose token is already revoked. Without its token the Planner can
+        do nothing more, so the task must end even when a step of it fails (a phase or summary that cannot be
+        written): the router still gets ``status``, with a short summary that says why, and persists it."""
+        try:
+            await sending
+        except Exception as exc:
+            assert self._bus is not None
+            logger.exception("planner %s: its %s ending broke off; it sends its final status anyway", self.agent_id,
+                             status)
+            why = f"Looper could not finish writing the task's ending ({type(exc).__name__}); see the server's log."
+            if status == "failed" and plan.fail_reason:
+                why = f"{plan.fail_reason}\n\n{why}"
+            await self._bus.publish(MessageEnvelope.create(
+                source=self.agent_address,
+                target=TASK_ROUTER_ADDRESS,
+                message_type=MessageType.GOAL_STATUS,
+                payload={"task_id": self._task_id, "goal_id": plan.goal_id, "plan_id": plan.plan_id,
+                         "status": status, "summary": why, **fields},
+                correlation_id=plan.correlation_id,
+                metadata={"origin_channel_id": plan.origin_channel_id},
+            ))
 
     async def _process_record(self, plan: TaskPlan) -> dict[str, Any] | None:
         if not self._workflow:
@@ -6879,7 +7152,7 @@ class PlannerAgent:
             runs = await db_llm_records.process_record_runs(self._task_id)
         except Exception:
             logger.exception("failed to read workflow runs for task %s", self._task_id)
-            await self._activity("error", "Process record: runtime/model records could not be read")
+            await self._activity("error", "Process record: runtime/model records could not be read", category=db_activity.ActivityCategory.PROGRESS)
             runs = None
         return workflows.process_record(plan, plan.journal, runs, workflow=self._workflow)
 
@@ -6912,10 +7185,13 @@ class PlannerAgent:
 
     # --- Persistence ---
 
-    async def _activity(self, kind: str, summary: str, *, worker: str | None = None) -> None:
+    async def _activity(self, kind: str, summary: str, *, worker: str | None = None,
+                        category: db_activity.ActivityCategory, metadata: dict[str, Any] | None = None) -> None:
+        """Record planner activity; the writer always says which category the row means."""
         try:
             await db_activity.insert_activity(
-                task_id=self._task_id, worker=worker or self.agent_id, kind=kind, summary=summary,
+                task_id=self._task_id, worker=worker or self.agent_id, kind=kind, category=category,
+                summary=summary, **({"metadata": metadata} if metadata is not None else {}),
             )
         except Exception:
             logger.exception("failed to record planner activity for task %s", self._task_id)
@@ -6991,13 +7267,13 @@ class PlannerAgent:
         except Exception as exc:
             logger.warning("planner %s cannot read its task's cost", self.agent_id, exc_info=True)
             await self._activity("error", f"Warning: the task's cost is unavailable ({exc}); its spend cap "
-                                          "is not checked this time"[:500])
+                                          "is not checked this time"[:500], category=db_activity.ActivityCategory.PROGRESS)
             return True
         models = budget.unknown_models
         if models and models != self._unknown_budget_models:
             self._unknown_budget_models = models
             await self._activity("error", f"Warning: the task spend cap cannot be verified: unknown cost for "
-                                         f"models {', '.join(models)}; ${format_usd(spent)} is only the known subtotal"[:500])
+                                         f"models {', '.join(models)}; ${format_usd(spent)} is only the known subtotal"[:500], category=db_activity.ActivityCategory.PROGRESS)
         elif not models:
             self._unknown_budget_models = ()
         if budget.allowed:
@@ -7015,7 +7291,7 @@ class PlannerAgent:
         reason = f"Task spend cap reached: ${format_usd(spent)} spent of the ${format_usd(cap)} cap (task_budget_usd)"
         plan.status = "stopping"  # no result is taken and nothing starts while it winds down
         await self._save(plan, plan_row=True)
-        await self._activity("error", reason)
+        await self._activity("error", reason, category=db_activity.ActivityCategory.PROGRESS)
         await self._kill_running_workers()
         if self._execution.on_task_budget is TaskBudgetAction.WRAP_UP:
             try:
@@ -7076,7 +7352,7 @@ class PlannerAgent:
         cut_short += [f"{len(review)} step(s) go back to review"] if review else []
         await self._activity("phase", f"Task continued from its plan with "
                                       f"{f'a ${format_usd(cap)}' if cap is not None else 'no'} spend cap"
-                                      + (f": {', '.join(cut_short)}" if cut_short else ""))
+                                      + (f": {', '.join(cut_short)}" if cut_short else ""), category=db_activity.ActivityCategory.PROGRESS)
         for step in review:
             await self._send_to_review(plan, step)
         for step in merging:
@@ -7109,24 +7385,24 @@ class PlannerAgent:
         knowledge = await load_knowledge(self._runtime_root, project, plan.work_dir, notes=self._execution.notes_on)
         previous = self._knowledge
         if knowledge.error is not None:
-            await self._activity("error", f"Warning: {knowledge.error}"[:500])
+            await self._activity("error", f"Warning: {knowledge.error}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             if previous is not None:
                 return previous
         self._knowledge = knowledge
         before = previous.sha256 if previous is not None else None
         if knowledge.sha256 != before:
             if knowledge.sha256 is None:
-                await self._activity("phase", "Project knowledge removed")
+                await self._activity("phase", "Project knowledge removed", category=db_activity.ActivityCategory.PROGRESS)
             else:
                 verb = "changed" if before else "applied"
-                await self._activity("phase", f"Project knowledge {verb} ({documents_label(knowledge.documents)})")
+                await self._activity("phase", f"Project knowledge {verb} ({documents_label(knowledge.documents)})", category=db_activity.ActivityCategory.PROGRESS)
         notes_before = previous.notes.sha256 if previous is not None and previous.notes is not None else None
         notes_now = knowledge.notes.sha256 if knowledge.notes is not None else None
         if knowledge.notes is not None and knowledge.notes.error:
-            await self._activity("error", notes_note(knowledge.notes))
+            await self._activity("error", notes_note(knowledge.notes), category=db_activity.ActivityCategory.PROGRESS)
         elif notes_now != notes_before:
             await self._activity("phase", notes_note(knowledge.notes) if knowledge.notes is not None and notes_now
-                                 else "The operator's notes for this directory removed")
+                                 else "The operator's notes for this directory removed", category=db_activity.ActivityCategory.PROGRESS)
         return knowledge
 
     async def _load_agent_settings(self, plan: TaskPlan) -> AgentSettings:
@@ -7134,7 +7410,7 @@ class PlannerAgent:
         read now; the last ones read when they cannot be read (the built-in defaults before any)."""
         agent_settings = await load_agent_settings(AgentType.PLANNER, plan.project_id or None, self._task_id)
         if agent_settings.error is not None:
-            await self._activity("error", f"Warning: {agent_settings.error}"[:500])
+            await self._activity("error", f"Warning: {agent_settings.error}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             if self._agent_settings is not None:
                 return self._agent_settings
             return agent_settings
@@ -7151,17 +7427,17 @@ class PlannerAgent:
         library = await load_installed(self._runtime_root, AgentType.PLANNER.value, plan.project_id or None)
         previous = self._library
         if library.error is not None:
-            await self._activity("error", f"Warning: {library.error}"[:500])
+            await self._activity("error", f"Warning: {library.error}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             if previous is not None:
                 return previous
         self._library = library
         before = previous.sha256 if previous is not None else None
         if library.sha256 != before:
             if library.sha256 is None:
-                await self._activity("phase", "Installed plugins and skills removed")
+                await self._activity("phase", "Installed plugins and skills removed", category=db_activity.ActivityCategory.PROGRESS)
             else:
                 verb = "changed" if before else "applied"
-                await self._activity("phase", f"Installed plugins and skills {verb} ({items_label(library.items)})")
+                await self._activity("phase", f"Installed plugins and skills {verb} ({items_label(library.items)})", category=db_activity.ActivityCategory.PROGRESS)
         return library
 
     async def _note_background(self, background: str) -> None:
@@ -7170,24 +7446,24 @@ class PlannerAgent:
         if background == (previous or ""):
             return
         if not background:
-            await self._activity("phase", "Project background removed")
+            await self._activity("phase", "Project background removed", category=db_activity.ActivityCategory.PROGRESS)
         elif previous:
-            await self._activity("phase", f"Project background changed ({len(background)} chars)")
+            await self._activity("phase", f"Project background changed ({len(background)} chars)", category=db_activity.ActivityCategory.PROGRESS)
         else:
-            await self._activity("phase", f"Project background applied ({len(background)} chars)")
+            await self._activity("phase", f"Project background applied ({len(background)} chars)", category=db_activity.ActivityCategory.PROGRESS)
 
     async def _save(
         self, plan: TaskPlan, *steps: PlanStep, plan_row: bool = False, entries: Sequence[JournalEntry] = (),
         gate_messages: Sequence[Mapping[str, Any]] = (),
         expect: Mapping[str, Sequence[str]] | None = None,
-    ) -> None:
+    ) -> bool:
         """Save ``steps`` (a gate step with its gate, a wait step with its wait), with ``plan_row`` the plan's own
         state, the journal ``entries`` (added to the plan's journal first) and the messages a gate's discussion
         gets, in one transaction.
 
         ``expect``, when given, maps a wait's step id to the states its saved row may still be in. It applies
-        only to this write and does not change the loop's check columns. A failed write is logged and the task
-        goes on from memory; only a restart would miss it.
+        only to this write and does not change the loop's check columns. A failed write is logged and returns
+        false. Only the initial save of executable steps requires success.
         """
         if entries and await self._project_lessons_enabled():
             marked = []
@@ -7213,6 +7489,7 @@ class PlannerAgent:
             if expect is not None and step.step_id in expect:
                 row["expect"] = list(expect[step.step_id])
             wait_rows.append(row)
+        saved = True
         try:
             await db_plans.save(self._task_id, plan=plan.row() if plan_row else None,
                                 steps=[_step_row(step) for step in unique],
@@ -7222,9 +7499,11 @@ class PlannerAgent:
                                 **({"waits": wait_rows} if wait_rows else {}))
         except Exception:
             logger.exception("failed to save the plan of task %s", self._task_id)
+            saved = False
         skipped = [step.label for step in unique if step.status == "skipped" and step.kind == "work"]
         if skipped:
             await attempts.close_attempts(self._task_id, decision=attempts.Decision.SKIP, step_keys=skipped)
+        return saved
 
     async def _claim_schedule_session(self, plan: TaskPlan) -> None:
         """Only a new non-parallel schedule plan borrows the stored conversation."""
@@ -7243,7 +7522,7 @@ class PlannerAgent:
                 note = ("Schedule Planner session left as stored: this run overlaps (parallel) and starts fresh"
                         if claimed["reason"] == "parallel" else
                         f"Schedule Planner session not claimed: {claimed['reason']}; this run starts fresh")
-                await self._activity("phase", note)
+                await self._activity("phase", note, category=db_activity.ActivityCategory.PROGRESS)
                 return
             self._schedule_session_writes = True
             self._own_session_label = False
@@ -7267,7 +7546,7 @@ class PlannerAgent:
                     self._schedule_max_tokens, reports_context=bool(runtime and runtime.reports_request_context))
         except Exception as exc:
             logger.exception("failed to claim the schedule session of %s", self.agent_id)
-            await self._activity("phase", f"Schedule Planner session not claimed: {exc}; this run starts fresh"[:500])
+            await self._activity("phase", f"Schedule Planner session not claimed: {exc}; this run starts fresh"[:500], category=db_activity.ActivityCategory.PROGRESS)
 
     async def _record_schedule_bound(self, bound: SessionBound, action: str, after: int | None) -> None:
         await db_schedules.record_planner_session_bound(
@@ -7276,7 +7555,7 @@ class PlannerAgent:
         logger.info("schedule %s Planner session %s: reason=%s context=%s -> %s",
                     self._schedule_id, action, bound.reason.value, bound.before_tokens, after)
         await self._activity("phase", f"Schedule Planner session {action}: {bound.reason.value}, "
-                                     f"context {bound.before_tokens} -> {after}")
+                                     f"context {bound.before_tokens} -> {after}", category=db_activity.ActivityCategory.PROGRESS)
 
     async def _rotate_schedule_session(self, plan: TaskPlan) -> None:
         bound = self._schedule_bound
@@ -7339,7 +7618,7 @@ class PlannerAgent:
             detail = f"{type(exc).__name__}: {exc}"
             message = (f"Planner could not store its own session label ({detail}); this turn stops and will be "
                        "retried. The schedule's shared session directory is left alone.")[:500]
-            await self._activity("error", message)
+            await self._activity("error", message, category=db_activity.ActivityCategory.PROGRESS)
             raise PlannerTurnError(message) from None
         self._planner_session_label = self.agent_id
         self._own_session_label = True
@@ -7357,7 +7636,7 @@ class PlannerAgent:
             await self._drop_session(plan, session_switch.session_lost(
                 detail, runtime=plan.session_runtime, profile=plan.session_profile))
         else:
-            await self._activity("phase", f"Schedule Planner session not resumed: {detail}"[:500])
+            await self._activity("phase", f"Schedule Planner session not resumed: {detail}"[:500], category=db_activity.ActivityCategory.PROGRESS)
         await self._use_own_session_label()
 
     @staticmethod

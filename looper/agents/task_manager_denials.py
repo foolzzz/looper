@@ -267,7 +267,7 @@ class Observer:
             denials_total[(denial.category.value, self.project)] += 1
             try:
                 await activity.insert_activity(
-                    task_id=self.task_id, kind="sandbox_denial",
+                    task_id=self.task_id, kind="sandbox_denial", category=activity.ActivityCategory.PROGRESS,
                     summary=record_summary(denial, tool_use_id=tool_use_id, command=command),
                     metadata={"message_id": self.message_id, "tool_use_id": tool_use_id})
             except Exception:

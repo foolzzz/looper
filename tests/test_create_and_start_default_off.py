@@ -30,8 +30,10 @@ needs_db = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not s
 BASELINE = {
     "default_prompt": "b4f2964634104ca37222754e2dc99c4bc85f2c496f4b91cfa9dd2821062530ea",
     "scenario_prompt": "10d977013a62c70d98c8e6b512aabff6c83296cbbe10494af0662460690089ee",
-    "default_tools": "9322b9b44bb4563cfd33cb18046a7828f3d7bee37fb6ef7df9979580c5d7d929",
-    "template_tools": "c25f38e1f9e42c99d2c17acacb0c3d7c85beaa601068aa308980e777199063b0",
+    # Tool digests remeasured after merging main. The switch is off: ``start`` is not an argument.
+    # The prompts are the same bytes as the previous pin.
+    "default_tools": "9d71be9af3bcf3b1af930f356a55e3254ff420a6223f7df304a59ff96205a081",
+    "template_tools": "006900d0c47102fdbab7dc4778af94c36ee1d6ddd94f443e5ae60cb2ad1af9dd",
 }
 
 

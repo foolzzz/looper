@@ -106,6 +106,45 @@ def consume_command(profile: str | None = None) -> list[str]:
     return [*_base(profile), "event", "consume", RECEIVE_EVENT, "--as", "bot"]
 
 
+# The event a card's button press arrives as; lark-cli itself acknowledges the callback (no toast, no card in the answer).
+CARD_EVENT = "card.action.trigger"
+
+
+def card_consume_command(profile: str | None = None) -> list[str]:
+    """The lark-cli argv that streams the presses of the buttons of the bot's cards, one JSON object per line."""
+    return [*_base(profile), "event", "consume", CARD_EVENT, "--as", "bot"]
+
+
+def _card_content(card: Mapping[str, Any]) -> str:
+    return json.dumps(card, ensure_ascii=False, separators=(",", ":"))
+
+
+def send_card_command(card: Mapping[str, Any], *, chat_id: str | None = None, user_id: str | None = None,
+                      profile: str | None = None, idempotency_key: str | None = None) -> list[str]:
+    """The lark-cli argv that sends, as the bot, the interactive ``card`` (card JSON) to a chat or a user."""
+    if (chat_id is None) == (user_id is None):
+        raise ValueError("send to exactly one of a chat and a user")
+    target = ["--chat-id", chat_id] if chat_id is not None else ["--user-id", user_id]
+    return [*_base(profile), "im", "+messages-send", "--as", "bot", *target, "--msg-type", "interactive",
+            "--content", _card_content(card), *_key(idempotency_key)]
+
+
+def reply_card_command(message_id: str, card: Mapping[str, Any], *, profile: str | None = None,
+                       idempotency_key: str | None = None, reply_in_thread: bool = False) -> list[str]:
+    """The lark-cli argv that answers, as the bot, a message with the interactive ``card``."""
+    return [*_base(profile), "im", "+messages-reply", "--as", "bot", "--message-id", message_id,
+            "--msg-type", "interactive", "--content", _card_content(card),
+            *(["--reply-in-thread"] if reply_in_thread else []), *_key(idempotency_key)]
+
+
+def update_card_command(message_id: str, card: Mapping[str, Any], *, profile: str | None = None) -> list[str]:
+    """The lark-cli argv that replaces, as the bot, the card of a message it sent (``im.messages.patch``: the app's
+    own card, sent within the last 14 days, at most 30 KB)."""
+    return [*_base(profile), "im", "messages", "patch", "--as", "bot",
+            "--params", json.dumps({"message_id": message_id}),
+            "--data", json.dumps({"content": _card_content(card)}, ensure_ascii=False)]
+
+
 def history_command(chat_id: str, *, start: float, end: float, page_token: str = "",
                     profile: str | None = None) -> list[str]:
     # Raw history keeps parent/root ids that the formatted shortcut discards.
@@ -296,6 +335,31 @@ def failure_code(stderr: bytes | str) -> int | None:
 def _error_type(error: Mapping[str, Any]) -> str | None:
     """lark-cli's error type; ``TIMEOUT`` for the platform's own time-out (``"subtype": "timeout"``)."""
     return TIMEOUT if error.get("subtype") == "timeout" else error.get("type")
+
+
+# lark-cli classifies a failure before the request is written as ``network`` with one of these subtypes
+# (errs/subtypes.go, classifyNetworkSubtype). ``transport`` is the fallback and includes connection refused
+# and a reset after the request may already have been written, so it does not prove the send did not happen.
+_UNSENT_NETWORK = frozenset({"dns", "tls"})
+
+
+def _parsed_error(payload: bytes | str | Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """lark-cli's ``error`` object, or None when the output has none."""
+    if isinstance(payload, Mapping):
+        error = payload.get("error") if "error" in payload else payload
+    else:
+        text = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else (payload or "")
+        try:
+            parsed = json.loads(text)
+        except (ValueError, AttributeError):
+            return None
+        error = parsed.get("error") if isinstance(parsed, Mapping) else None
+    return error if isinstance(error, Mapping) else None
+
+
+def _unsent_network(error: Mapping[str, Any] | None) -> bool:
+    """Whether lark-cli's own type says the call never left this process."""
+    return error is not None and error.get("type") == "network" and error.get("subtype") in _UNSENT_NETWORK
 
 
 def environment() -> dict[str, str]:
@@ -494,12 +558,11 @@ async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Pa
     except asyncio.TimeoutError:
         raise LarkCliError(f"lark-cli did not answer within {timeout:g} s", error_type=TIMEOUT) from None
     if process.returncode != 0:
-        try:
-            error_type = _error_type(json.loads(stderr or b"{}").get("error", {}))
-        except (ValueError, AttributeError):
-            error_type = None
+        parsed = _parsed_error(stderr or b"")
         raise LarkCliError(f"lark-cli exited {process.returncode}: {failure(stderr or b'')}",
-                           code=failure_code(stderr or b""), error_type=error_type)
+                           code=failure_code(stderr or b""),
+                           error_type=_error_type(parsed) if parsed is not None else None,
+                           not_sent=_unsent_network(parsed))
     return stdout
 
 
@@ -513,9 +576,10 @@ async def run_json(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS,
     if not isinstance(data, dict):
         raise LarkCliOutputError("lark-cli printed JSON that is not an object")
     if data.get("ok") is False:
-        error = data.get("error") or {}
+        error = _parsed_error(data) or {}
         raise LarkCliError(failure(out) or "lark-cli answered ok: false",
-                           code=failure_code(out), error_type=_error_type(error))
+                           code=failure_code(out), error_type=_error_type(error),
+                           not_sent=_unsent_network(error))
     return data
 
 

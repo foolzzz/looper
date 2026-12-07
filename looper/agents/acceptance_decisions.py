@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 
-from looper.db import step_check_runs
+from looper.db import activity as db_activity, step_check_runs
 from .acceptance_checks import AcceptanceChecksMode
 from .acceptance_context import AcceptanceBaseline
 from .acceptance_gate import current_evidence, gate, same_version
@@ -100,7 +100,7 @@ async def decision_context(agent, plan, step, context: DecisionContext) -> Decis
                 await _collect(agent, plan, step, state)
             except Exception:
                 logger.warning("Could not collect acceptance evidence for %s", step.step_id, exc_info=True)
-                await agent._activity("error", f"Acceptance evidence unavailable for step {step.label}")
+                await agent._activity("error", f"Acceptance evidence unavailable for step {step.label}", category=db_activity.ActivityCategory.PROGRESS)
         history = await step_check_runs.list_runs(agent._task_id, step.step_id)
         # Evidence from a previous Worker attempt cannot certify this attempt.
         current = current_evidence([row for row in history if row["attempt"] == step.retries + 1])
@@ -119,7 +119,7 @@ async def decision_context(agent, plan, step, context: DecisionContext) -> Decis
             if state.stale_reruns_used < 2:
                 await _invalidate_review(agent, plan, step)
                 context = replace(context, result=ResultKind.WORK, succeeded=(step.result or {}).get("status") == "completed")
-                await agent._activity("acceptance_check", f"Evidence for {step.label} is stale; rerunning")
+                await agent._activity("acceptance_check", f"Evidence for {step.label} is stale; rerunning", category=db_activity.ActivityCategory.PROGRESS)
                 state = await _schedule(agent, plan, step, state, current, Rerun.STALE)
                 await _collect(agent, plan, step, state)
                 state = replace(state, pending=None, after=None)
@@ -132,7 +132,7 @@ async def decision_context(agent, plan, step, context: DecisionContext) -> Decis
             measured = replace(measured, passed=False)
     except Exception:
         logger.warning("Could not read acceptance evidence for %s", step.step_id, exc_info=True)
-        await agent._activity("error", f"Acceptance evidence unavailable for step {step.label}")
+        await agent._activity("error", f"Acceptance evidence unavailable for step {step.label}", category=db_activity.ActivityCategory.PROGRESS)
         measured = replace(gate(step.checks, (), head), passed=False)
     # D22: blocked means a measured required check failed or errored, not merely that nothing was measured.
     state = replace(state, blocked=(not enabled and state.blocked) or measured_failure(measured))
@@ -170,7 +170,7 @@ async def before_decision(agent, plan, step, context, reply):
             await agent._decide_again(plan, step)
             return None
     if reply.decision is Decision.REPLAN and not context.evidence.passed:
-        await agent._activity("acceptance_check", f"Replan replaces blocked checks for step {step.label}")
+        await agent._activity("acceptance_check", f"Replan replaces blocked checks for step {step.label}", category=db_activity.ActivityCategory.PROGRESS)
     return reply
 
 

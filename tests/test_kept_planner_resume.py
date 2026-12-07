@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from looper.db.activity import ActivityCategory
 from looper.agents.agent_settings import AgentType
 from looper.agents.kept_run import AdoptFailure, AdoptOutcome, AdoptResult, RunHold
 from looper.agents.message import MessageEnvelope, MessageType, planner_address, worker_address
@@ -78,7 +79,8 @@ def test_resume_adopts_or_repeats_the_same_attempt(tmp_path, caplog, review, out
         role = 'Reviewer' if review else 'Worker'
         if outcome is AdoptOutcome.ADOPTED:
             dispatch.assert_not_awaited()
-            planner._activity.assert_any_await('phase', f'{role} {run_id} carried on across the restart', worker=run_id)
+            planner._activity.assert_any_await('phase', f'{role} {run_id} carried on across the restart', worker=run_id,
+                                              category=ActivityCategory.PROGRESS)
             # Expiring a different run can send TASK_RESUME again without restarting this one.
             await planner._resume(envelope)
             adopter.assert_awaited_once()
@@ -110,7 +112,8 @@ def test_resume_adopts_or_repeats_the_same_attempt(tmp_path, caplog, review, out
             dispatch.assert_awaited_once_with(planner._plan, step, same_attempt=True)
             if outcome is AdoptOutcome.FAILED:
                 planner._activity.assert_any_await('phase', f'{role} {run_id} could not carry on across the restart '
-                                                  '(log_short); running the step again', worker=run_id)
+                                                  '(log_short); running the step again', worker=run_id,
+                                                  category=ActivityCategory.PROGRESS)
 
     asyncio.run(run())
 

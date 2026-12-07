@@ -11,11 +11,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents.tiers import planner, planner_protocol as protocol
+from looper.db.activity import ActivityCategory
 from looper.agents.tiers.journal import JournalEntry
 
 
 def _agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    agent = planner.PlannerAgent(task_id="task-1", runtime_root=tmp_path, ops=object())
+    agent = planner.PlannerAgent(task_id="task-1", runtime_root=tmp_path, ops=SimpleNamespace(revoke=lambda token: None))
     agent._token = "planner.test"
     agent._read_execution = AsyncMock(return_value=SimpleNamespace(vault_on=True))
     agent._activity = AsyncMock()
@@ -60,12 +61,22 @@ def test_vault_message_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert "The vault has no rules file: keep notes short, one topic each, and update a note rather than add a near-duplicate." in fallback
 
 
+def test_vault_message_names_the_rules_read_error_not_a_missing_rules_file(tmp_path: Path,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    agent, plan, config = _agent(tmp_path, monkeypatch)
+    problem = "the vault's rules file codex-mem/AGENTS.md could not be read: obs-srv unreachable"
+    text = agent._vault_message(plan, "completed", config, None, problem)
+    assert problem in text
+    assert "has no rules file" not in text
+
+
 def test_vault_closeout_asks_once_and_records_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     agent, plan, _ = _agent(tmp_path, monkeypatch)
     asyncio.run(agent._vault_closeout(plan, "completed"))
     agent._ask.assert_awaited_once()
     assert agent._ask.await_args.args[0] is protocol.TurnKind.VAULT
-    agent._activity.assert_awaited_once_with("phase", "Vault closeout: kept the build quirk")
+    agent._activity.assert_awaited_once_with("phase", "Vault closeout: kept the build quirk",
+                                             category=ActivityCategory.PROGRESS)
 
 
 @pytest.mark.usefixtures("agent_db")
@@ -159,7 +170,8 @@ def test_vault_closeout_skips_an_empty_journal(tmp_path: Path, monkeypatch: pyte
     plan.journal.clear()
     asyncio.run(agent._vault_closeout(plan, "completed"))
     agent._ask.assert_not_awaited()
-    agent._activity.assert_awaited_once_with("phase", "No vault closeout: the task journal is empty")
+    agent._activity.assert_awaited_once_with("phase", "No vault closeout: the task journal is empty",
+                                             category=ActivityCategory.PROGRESS)
 
 
 def test_vault_closeout_skips_at_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,7 +180,8 @@ def test_vault_closeout_skips_at_budget(tmp_path: Path, monkeypatch: pytest.Monk
     asyncio.run(agent._vault_closeout(plan, "completed"))
     agent._ask.assert_not_awaited()
     agent._activity.assert_awaited_once_with(
-        "error", "Warning: no vault closeout: the task has spent its $2.5 cap (task_budget_usd)")
+        "error", "Warning: no vault closeout: the task has spent its $2.5 cap (task_budget_usd)",
+        category=ActivityCategory.PROGRESS)
 
 
 def test_vault_closeout_warns_and_uses_fallback_when_rules_are_unreadable(
@@ -177,7 +190,8 @@ def test_vault_closeout_warns_and_uses_fallback_when_rules_are_unreadable(
     agent, plan, _ = _agent(tmp_path, monkeypatch)
     planner.vault.rules_text.return_value = (None, "rules missing")
     asyncio.run(agent._vault_closeout(plan, "completed"))
-    assert "The vault has no rules file:" in agent._ask.await_args.args[1]
+    prompt = agent._ask.await_args.args[1]
+    assert "rules missing. Keep notes short" in prompt and "has no rules file" not in prompt
     assert agent._activity.await_args_list[0].args == ("error", "Warning: rules missing")
 
 

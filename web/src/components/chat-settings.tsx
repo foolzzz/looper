@@ -12,7 +12,9 @@ import {
   fetchTurnContextSettings, updateTurnContextSettings, type TurnContextSettings, type TurnContextSettingsUpdate,
   fetchManagerMetricsSettings, updateManagerMetricsSettings, type ManagerMetricsSettings,
   fetchManagerPersona, updateManagerPersona, type ManagerPersona,
+  type SettingWarning,
 } from "@/lib/api";
+import { SettingWarnings } from "@/components/setting-warnings";
 import { errorText } from "@/lib/use-action";
 
 const SELECT = "mt-1 w-full max-w-sm rounded-md border border-input bg-transparent px-3 py-1.5 text-sm text-foreground "
@@ -44,7 +46,7 @@ const FALLBACK_REASONS: Record<string, string> = {
 };
 
 /** Settings → Chat: whether a reply can be stopped (Esc, the Stop button, /stop; experimental, off by default),
- * whether the Manager tells a direct chat or the dashboard chat that its task ended (off by default), with the last
+ * whether the Manager tells a direct chat or the dashboard chat that its task ended (on by default for direct chats and the console; scheduled runs only when set explicitly), with the last
  * 24 hours of task ends by how they were told, and the default Manager's persona (unset until the operator sets it). */
 export function ChatSettingsSection() {
   const id = useId();
@@ -71,6 +73,7 @@ export function ChatSettingsSection() {
   const [routing, setRouting] = useState<SessionRoutingSettings | null>(null);
   const [routingError, setRoutingError] = useState("");
   const [routingBots, setRoutingBots] = useState<MissingOperatorBot[]>([]);
+  const [routingWarnings, setRoutingWarnings] = useState<SettingWarning[]>([]);
   const [residentDraft, setResidentDraft] = useState<string | null>(null);
   const [residentError, setResidentError] = useState("");
 
@@ -163,6 +166,7 @@ export function ChatSettingsSection() {
       if ("max_resident" in body) setResidentDraft(null);
       if ("session_routing_enabled" in body) {
         setRoutingBots(body.session_routing_enabled && next.missing_operator_ids?.length ? next.missing_operator_ids : []);
+        setRoutingWarnings(body.session_routing_enabled ? (next.warnings ?? []) : []);
       }
     } catch (err) {
       setRoutingError(errorText(err));
@@ -250,17 +254,21 @@ export function ChatSettingsSection() {
             <label htmlFor={`${id}-completion`} className="block text-sm font-medium">
               When a task ends
             </label>
-            <select id={`${id}-completion`} value={settings.completion_turns} disabled={saving}
-                    aria-describedby={`${id}-completion-help`} className={SELECT}
-                    onChange={(event) => void save({ completion_turns: event.target.value as CompletionTurns })}>
+            <select id={`${id}-completion`} value={settings.completion_turns_is_default ? "default" : settings.completion_turns}
+                    disabled={saving} aria-describedby={`${id}-completion-help`} className={SELECT}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      void save({ completion_turns: value === "default" ? null : (value as CompletionTurns) });
+                    }}>
+              <option value="default">Default (direct chats and the console; scheduled runs excluded)</option>
+              <option value="dm_only">Direct chats, the console and scheduled runs</option>
               <option value="off">Send the task notice</option>
-              <option value="dm_only">The Manager tells the chat</option>
             </select>
             <p id={`${id}-completion-help`} className="text-xs text-muted-foreground">
-              Off by default. On, in direct chats and the dashboard chat the Manager writes the message in a read-only
-              turn a minute after the first task ends, for the tasks that end by then, and Looper adds each task's
-              link. Group chats always get the task notice, and so does a chat whose turn fails or takes over 2
-              minutes.
+              In direct chats and the dashboard chat the Manager writes the message in a read-only turn a minute after
+              the first task ends, for the tasks that end by then, and Looper adds each task's link. Each turn is a model
+              call. The default covers tasks a person started; choosing "scheduled runs" adds the runs a schedule starts.
+              Group chats always get the task notice, and so does a chat whose turn fails or takes over 2 minutes.
             </p>
             <CompletionCounts summary={summary} error={summaryError} />
           </div>
@@ -284,10 +292,11 @@ export function ChatSettingsSection() {
               分会话：群和其他人的私聊各用一个会话
             </label>
             <p id={`${id}-routing-help`} className="text-xs text-muted-foreground">
-              默认关闭。只对默认管家生效：打开后每个飞书/Telegram 群和每个其他允许发送者的私聊有自己的会话，与主会话并行运行；关掉后全部回到主会话。
+              默认关闭。只对默认管家生效：打开后每个飞书/Telegram 群和每个其他允许发送者的私聊有自己的会话，与主会话并行运行；关掉后私聊回到主会话；群聊回合是否回到主会话取决于管家画像：画像开着，或主会话还保留着画像时，群聊继续与主会话隔离（见「设置 → 知识库」）。
             </p>
             {routingError && <p role="alert" className="break-words text-sm text-destructive">{routingError}</p>}
             {routingBots.length > 0 && <BotsNotice text={ROUTING_NOTICE} bots={routingBots} />}
+            <SettingWarnings warnings={routingWarnings} />
             {routing?.session_routing_enabled && (
               <div className="space-y-1 pt-1">
                 <label htmlFor={`${id}-resident`} className="block text-sm font-medium">常驻会话数</label>

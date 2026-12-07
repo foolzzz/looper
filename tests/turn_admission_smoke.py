@@ -14,9 +14,9 @@ import shlex
 import sys
 import tempfile
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
 
 from evals.prompt_regression import runner
+from tests.dashboard_sign_in import sign_in_playwright
 from tests.db_support import fresh_database_without_recording
 from tests.test_admission_serve_db import PROVIDER, _CLI, _events, _limits, _query as _database_query, _until
 
@@ -153,11 +153,7 @@ def main():
                         browser = playwright.chromium.launch(headless=True)
                         context = browser.new_context(viewport={"width":1280,"height":900})
                         page = context.new_page()
-                        link = Request(api.base_url + "/api/sign_in_link", data=b"", method="POST",
-                                       headers={"Authorization": f"Bearer {api.token}"})
-                        with urlopen(link, timeout=5) as response:
-                            page.goto(api.base_url + json.load(response)["path"])
-                        page.wait_for_url(api.base_url + "/")
+                        sign_in_playwright(page, api.base_url, api.token)
                         page.goto(api.base_url + "/#chat")
                         ready(page)
                         page.locator("textarea").wait_for()

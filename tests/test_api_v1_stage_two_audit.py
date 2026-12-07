@@ -99,7 +99,8 @@ def test_private_grants_are_valid_only_on_the_agent_transport(tmp_path, monkeypa
     from looper.agents.ops.room import RoomOps
     from looper.agents.room import Seat
 
-    monkeypatch.setattr(planner.db_tasks, "get_task", AsyncMock(return_value=None))
+    # A running task: a Planner's token works only while its task has not ended.
+    monkeypatch.setattr(planner.db_tasks, "get_task", AsyncMock(return_value={"id": "task-example", "status": "running"}))
     async def run():
         async with _serving(tmp_path) as server:
             planners = server._planner_ops = PlannerOps(SimpleNamespace(), url="http://127.0.0.1")

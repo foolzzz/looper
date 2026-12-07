@@ -382,3 +382,156 @@ it("shows the ledger after Tasks only when enabled with its actual waiting count
   expect(host.textContent).toContain("暂无法刷新");
   expect(host.querySelector('[aria-label="3 项待你处理"]')?.textContent).toBe("3");
 });
+
+describe("Sidebar wide-screen collapse", () => {
+  const collapseButton = () => host.querySelector<HTMLButtonElement>("button[data-sidebar-collapse]");
+
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  it("collapses to an icon-only rail, remembers state in localStorage, and expands again", async () => {
+    vi.mocked(taskConversationsGet).mockResolvedValue({ enabled: true });
+    vi.mocked(attentionSettingsGet).mockResolvedValue({ enabled: true });
+    vi.mocked(fetchAttention).mockResolvedValue(attentionSummary(4));
+    vi.mocked(useLedger).mockReturnValue({ enabled: true, count: 12, stale: false, error: null,
+      revision: 0, refresh: vi.fn(), changed: vi.fn() });
+    vi.mocked(fetchProjectsList).mockResolvedValue({
+      projects: [{ project_id: "p1", name: "Alpha", work_dir: "/repo", task_count: 3, active_count: 1 } as never],
+      projects_root: "",
+    });
+    activePage = "gates";
+    await render();
+
+    const aside = host.querySelector("aside")!;
+    expect(aside.getAttribute("data-collapsed")).toBeNull();
+    expect(aside.className).toContain("w-56");
+    expect(aside.className).not.toContain("lg:w-16");
+    expect(collapseButton()?.getAttribute("aria-label")).toBe("Collapse sidebar");
+    expect(collapseButton()?.getAttribute("aria-expanded")).toBe("true");
+    expect(collapseButton()?.className).toContain("hidden");
+    expect(collapseButton()?.className).toContain("lg:flex");
+
+    await act(async () => { collapseButton()!.click(); });
+    expect(window.localStorage.getItem("looper.sidebar.collapsed")).toBe("true");
+    expect(aside.getAttribute("data-collapsed")).toBe("true");
+    expect(aside.className).toContain("lg:w-16");
+    expect(collapseButton()?.getAttribute("aria-label")).toBe("Expand sidebar");
+    expect(collapseButton()?.getAttribute("title")).toBe("Expand sidebar");
+    expect(collapseButton()?.getAttribute("aria-expanded")).toBe("false");
+
+    // Collapsed rail keeps title, aria-label, active indication, keyboard reachability and corner badges.
+    const navButtons = [...host.querySelectorAll("nav")[0].querySelectorAll("button")];
+    expect(navButtons.length).toBeGreaterThanOrEqual(8);
+    for (const button of navButtons) {
+      expect(button.getAttribute("title")).toBeTruthy();
+      expect(button.getAttribute("aria-label")).toBeTruthy();
+      expect(button.disabled).toBe(false);
+      expect(button.tabIndex).toBeGreaterThanOrEqual(0);
+      expect(button.className).toContain("focus-visible:ring-ring");
+      const textSpan = button.querySelector("span");
+      expect(textSpan?.className).toContain("lg:hidden");
+    }
+    const gates = navButtons.find((b) => b.getAttribute("title") === "User Gates")!;
+    expect(gates.getAttribute("aria-current")).toBe("page");
+    expect(gates.className).toContain("text-primary");
+    expect(gates.getAttribute("aria-label")).toContain("User Gates");
+    expect(gates.getAttribute("aria-label")).toContain("2 gates waiting for you");
+    expect(gates.querySelector('[aria-label="2 gates waiting for you"]')?.textContent).toBe("2");
+    expect(gates.querySelector('[aria-label="2 gates waiting for you"]')?.className).toContain("lg:absolute");
+
+    const todo = navButtons.find((b) => b.getAttribute("title") === "Needs you")!;
+    expect(todo.querySelector('[aria-label="4 项待你处理"]')?.textContent).toBe("4");
+    expect(todo.querySelector('[aria-label="4 项待你处理"]')?.className).toContain("lg:absolute");
+
+    const ledger = navButtons.find((b) => b.getAttribute("title") === "Ledger 账本")!;
+    expect(ledger.querySelector('[aria-label="12 项待你处理"]')?.textContent).toBe("12");
+
+    // Projects and Settings icons remain labelled and keyboard reachable when collapsed.
+    const projectButton = host.querySelector<HTMLButtonElement>('section[aria-label="Projects"] button[aria-label="Alpha"]')!;
+    expect(projectButton).not.toBeNull();
+    expect(projectButton.getAttribute("title")).toContain("Alpha");
+    expect(projectButton.className).toContain("focus-visible:ring-ring");
+    const settingsButton = host.querySelector<HTMLButtonElement>('nav[aria-label="Settings"] > button')!;
+    expect(settingsButton.getAttribute("title")).toBe("Settings");
+    expect(settingsButton.getAttribute("aria-label")).toBe("Settings");
+
+    // Remount remembers collapsed state across pages (e.g. dashboard).
+    activePage = "dashboard";
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBe("true");
+    const dashboardBtn = host.querySelector<HTMLButtonElement>('nav button[title="Dashboard"]')!;
+    expect(dashboardBtn.getAttribute("aria-current")).toBe("page");
+    expect(dashboardBtn.className).toContain("text-primary");
+
+    // Clicking again expands and persists false.
+    await act(async () => { collapseButton()!.click(); });
+    expect(window.localStorage.getItem("looper.sidebar.collapsed")).toBe("false");
+    expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBeNull();
+    expect(host.querySelector("aside")?.className).not.toContain("lg:w-16");
+  });
+
+  it("renders expanded and still toggles when reading the collapsed flag throws", async () => {
+    // Spy the storage object the sidebar reads. A prototype spy misses happy-dom's own getItem,
+    // so removing the read try/catch would stay green.
+    const getSpy = vi.spyOn(window.localStorage, "getItem").mockImplementation(() => {
+      throw new Error("SecurityError");
+    });
+    const setSpy = vi.spyOn(window.localStorage, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    try {
+      await render();
+      const aside = host.querySelector("aside");
+      expect(aside?.getAttribute("data-collapsed")).toBeNull();
+      expect(aside?.className).toContain("w-56");
+      expect(aside?.className).not.toContain("lg:w-16");
+      await act(async () => { collapseButton()!.click(); });
+      expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBe("true");
+      await act(async () => { collapseButton()!.click(); });
+      expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBeNull();
+    } finally {
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+    }
+  });
+
+  it("keeps narrow-screen drawer behaviour unchanged even when collapsed is stored", async () => {
+    window.localStorage.setItem("looper.sidebar.collapsed", "true");
+    const onClose = vi.fn();
+    await act(async () => {
+      root.render(
+        <WaitingGatesProvider>
+          <Sidebar activePage="dashboard" activeSettingsPage={null} activeProjectId={null} onNavigate={onNavigate}
+            onOpenProject={vi.fn()} onOpenSettings={vi.fn()} open={false} onClose={onClose} />
+        </WaitingGatesProvider>,
+      );
+    });
+    const closedAside = host.querySelector("aside")!;
+    expect(closedAside.className).toContain("w-56");
+    expect(closedAside.className).toContain("invisible");
+    expect(closedAside.className).toContain("-translate-x-full");
+
+    await act(async () => {
+      root.render(
+        <WaitingGatesProvider>
+          <Sidebar activePage="dashboard" activeSettingsPage={null} activeProjectId={null} onNavigate={onNavigate}
+            onOpenProject={vi.fn()} onOpenSettings={vi.fn()} open={true} onClose={onClose} />
+        </WaitingGatesProvider>,
+      );
+    });
+    const openAside = host.querySelector("aside")!;
+    expect(openAside.className).toContain("w-56");
+    expect(openAside.className).toContain("visible");
+    expect(openAside.className).toContain("translate-x-0");
+    // Close button stays narrow-screen only (lg:hidden) and still closes the drawer; collapse button stays wide-screen only (hidden lg:flex).
+    const closeBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Close navigation"]')!;
+    expect(closeBtn.className).toContain("lg:hidden");
+    act(() => { closeBtn.click(); });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(collapseButton()?.className).toContain("hidden");
+    expect(collapseButton()?.className).toContain("lg:flex");
+  });
+});

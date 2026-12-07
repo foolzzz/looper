@@ -148,13 +148,14 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path) -> dict[str, A
                                                        if args.mode == "fake" else ())):
         (bin_dir / name).write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, *target])} \"$@\"\n")
         (bin_dir / name).chmod(0o755)
+    scope = None
     if args.mode == "fake":
         (root / "manager.py").write_text(_FAKE_MANAGER, encoding="utf-8")
     else:
         ledger = getattr(args, "spend_ledger", None)
+        scope = None if ledger is None else args.spend_scope.open(ledger, "quote", 1, args.model)
         runner.install_claude(bin_dir, mode="real", real_claude=args.claude,
-                              max_budget_usd=None if args.spec else args.max_budget_usd,
-                              spend=None if ledger is None else args.spend_scope.open(ledger, "quote", 1, args.model))
+                              max_budget_usd=None if args.spec else args.max_budget_usd, spend=scope)
     with runner.fresh_database(args.pg_url) as (database_url, _):
         async def seed() -> None:
             pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2)
@@ -205,6 +206,7 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path) -> dict[str, A
                 time.sleep(2)
             time.sleep(3)
         state = asyncio.run(written())
+        runner.settle_recorded_launches(scope, database_url)
     calls = _calls(log)
     answers = _answers(calls)
     reads = [argv[2].rsplit("/", 1)[-1] for argv in calls

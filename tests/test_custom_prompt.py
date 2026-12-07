@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from looper.agents.session_routing import MAIN_KEY
 from looper.agents.agent_settings import HARNESS_MAX_CHARS, Boundaries, Harness, Layer
 from looper.agents.profile_registry import RegistryError, builtin_resolved_profile
 from looper.agents.system_prompt import build_role_prompt, build_system_prompt, compose_system_prompt, sha256_text
@@ -164,7 +165,8 @@ def test_manager_composes_the_selected_profiles_custom_prompt() -> None:
                              profile=replace(builtin_resolved_profile(), custom_prompt="CUSTOM"))
     prompt = ManagerAgent._composed_prompt(
         SimpleNamespace(agent_id="manager", _system_prompt="ROLE", _prompt_recommended=False,
-                        _session_now=lambda: SimpleNamespace(key="main", scope=None)), settings)
+                        _config=SimpleNamespace(source_dir=None),
+                        _session_now=lambda: SimpleNamespace(key="main", route=MAIN_KEY, scope=None)), settings)
     assert prompt.text.startswith("CUSTOM\n\nHARNESS\n\nROLE\n\n")
     assert prompt.layers["custom_prompt"] == {"sha256": sha256_text("CUSTOM")}
 

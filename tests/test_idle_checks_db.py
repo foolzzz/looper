@@ -89,9 +89,9 @@ async def operator(pool, *, enabled: bool = True) -> None:
 
 async def failing_schedule(pool, schedule_id: str = "nightly", **columns) -> None:
     await pool.execute("INSERT INTO projects (id, name) VALUES ('proj', 'web') ON CONFLICT (id) DO NOTHING")
-    names = ["id", "project_id", "name", "cron", "timezone", "requirement", "consecutive_failures", *columns]
+    names = ["id", "project_id", "name", "cron", "timezone", "requirement", "enabled", "consecutive_failures", *columns]
     name = "Nightly report" if schedule_id == "nightly" else schedule_id
-    values = [schedule_id, "proj", name, "0 9 * * *", "UTC", "Check it", 2, *columns.values()]
+    values = [schedule_id, "proj", name, "0 9 * * *", "UTC", "Check it", True, 2, *columns.values()]
     await pool.execute(f"INSERT INTO schedules ({', '.join(names)}) "
                        f"VALUES ({', '.join(f'${n + 1}' for n in range(len(names)))})", *values)
 

@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -77,7 +78,11 @@ def test_off_prompts_tools_commands_and_signatures_match_main(tmp_path, monkeypa
     (tmp_path / "tests/__init__.py").touch()
     script = ("import ast, hashlib, inspect, json, textwrap\nfrom pathlib import Path\n"
               + inspect.getsource(off_snapshot) + '\nprint(off_snapshot()["commands"])\n')
-    baseline = subprocess.check_output([sys.executable, "-c", script], cwd=tmp_path, text=True).strip()
+    # The runtime-root guard imports Looper during interpreter startup. Let it see the
+    # archive first so the historical helper and Launch come from the same checkout.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+        filter(None, (str(tmp_path), os.environ.get("PYTHONPATH"))))}
+    baseline = subprocess.check_output([sys.executable, "-c", script], cwd=tmp_path, env=env, text=True).strip()
     assert snapshot["commands"] == baseline
 
 
@@ -272,11 +277,13 @@ def test_launch_refusals_record_reason_and_never_spawn(monkeypatch, tmp_path, re
                                   frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
     profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
                                ADAPTERS["acp"].capabilities), provider, "review-model")
-    launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot)
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot, use_id="reviewer")
     current = replace(snapshot, enabled=False) if reason == "disabled" else replace(
         snapshot, model="different-model") if reason == "pairing" else snapshot
     monkeypatch.setattr(settings, "read", AsyncMock(return_value=current))
-    monkeypatch.setattr(worker.vault, "load", AsyncMock(return_value=(None, None)))
+    obs_config = (worker.vault.check_config({"backend": "obs-srv", "obs_srv_root": "codex-mem", "obs_srv_url": "http://127.0.0.1:8080",
+                                             "obs_srv_token": "t" * 8}) if reason == "overlap" else None)
+    monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(obs_config, None)))
     if reason == "unavailable":
         monkeypatch.setattr(acp_policy, "_preflight", lambda _: False)
     spawn = AsyncMock(side_effect=AssertionError("a refused agent must not spawn"))
@@ -296,6 +303,8 @@ def test_launch_refusals_record_reason_and_never_spawn(monkeypatch, tmp_path, re
     assert record["reason"] == expected
     if reason == "disabled":
         assert "acp_reviewer.enabled" in record["detail"]
+    # A refused launch under obs-srv still says there was no vault directory to protect.
+    assert ("vault_protection" in record) is (reason == "overlap")
     assert subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"]) == b""
 
 
@@ -312,7 +321,7 @@ def test_launch_record_masks_argv_and_keeps_command_identity():
                                ADAPTERS["acp"].capabilities), provider, "review-model")
     config = AcpReviewerSettings(True, ("/example/bin/grok", "agent", "stdio", "--api-key", "synthetic-secret"),
                                  "review-model", "Review account")
-    record = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=config).record()
+    record = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=config, use_id="reviewer").record()
     assert record["acp_command"] == {"argv": ["grok", "agent", "stdio", "--api-key", "***"],
         "account": "Review account", "model": "review-model", "config_dir_is_scratch": True}
     assert "synthetic-secret" not in json.dumps(record)
@@ -357,14 +366,18 @@ def test_acp_prices_never_borrow_builtin_prices_for_a_matching_model_name():
                                   frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
     profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
                                ADAPTERS["acp"].capabilities), provider, "gpt-6-sol")
-    price = Launch(AgentSettings(profile=profile)).price.model_price(profile.model)
+    price = Launch(AgentSettings(profile=profile), use_id="task_manager").price.model_price(profile.model)
     assert price.input_usd_per_mtok is None and price.output_usd_per_mtok is None
 
 
 @pytest.mark.parametrize("entry", ["profile_create", "profile_update", "profile_retarget", "global_role",
                                    "global_system", "project_role", "project_defaults"])
 def test_dashboard_domains_refuse_client_selection_of_acp(monkeypatch, tmp_path, entry):
+    from looper.agents.ops.client_policy import MESSAGE, Never, never_message
     from tests.db_support import v1_api
+
+    # Choosing a model or a profile for a role is model routing, never an API client's; a prompt waits for the operator.
+    CLIENT_REFUSAL = MESSAGE if entry == "profile_update" else never_message(Never.MODEL_ROUTING)
 
     async def check(pool):
         await _seed(pool)
@@ -386,12 +399,13 @@ def test_dashboard_domains_refuse_client_selection_of_acp(monkeypatch, tmp_path,
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call(operation, body, client=True)
             assert status == 403 and answer["error"]["code"] == "forbidden", answer
-            assert "ACP" in answer["error"]["message"]
-            # A normal Profile still uses this same dashboard operation for a client.
+            assert answer["error"]["message"] == CLIENT_REFUSAL
+            # The policy refuses a client's Profile change whatever it selects, so a regular one is refused too.
             if entry == "profile_create":
                 normal = {"name": "Client regular", "runtime_id": "rt-claude-code", "model_id": builtin_model}
                 status, answer = await call("profiles.create", normal, client=True)
-                assert status == 200, answer
+                assert status == 403 and answer["error"]["message"] == CLIENT_REFUSAL, answer
+                assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE name='Client regular'") == 0
             # An operator can still configure the Reviewer through its dashboard domain.
             if entry == "global_role":
                 status, answer = await call(operation, body)

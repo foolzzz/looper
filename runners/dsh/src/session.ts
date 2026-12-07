@@ -2,11 +2,16 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, stat, realpath, readdir, rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { addSecret, diagnostic, onShutdown, RpcError, scrub } from '../../common/rpc.ts';
+import { addSecretForms, diagnostic, onShutdown, RpcError, scrub } from '../../common/rpc.ts';
+import { stripKeyEnv } from './key-env.ts';
 import { consultDefaults, ctx, dsh, environment } from './sdk.ts';
 import { cancelTurn, onEvent, type Turn } from './turn.ts';
 import { killProcesses, pathGuard, registerBash } from './exec.ts';
 import type { Registration } from './tools.ts';
+
+export function sessionEnvironment(env: Record<string, string>): Record<string, string> {
+  return stripKeyEnv(env);
+}
 
 export type Session = {
   id: string; key: string; role: string; cwd: string; roots: string[]; env: Record<string, string>;
@@ -54,20 +59,24 @@ async function directory(path: unknown, noLink = false): Promise<boolean> {
 async function validate(params: Record<string, any>): Promise<{ roots: string[]; ephemeral: boolean }> {
   const provider = params.provider, prompt = params.system_prompt, tools = params.tools, limits = params.limits;
   // Even a rejected credential must be scrubbed before any SDK work or diagnostic.
-  if (typeof provider?.api_key === 'string') addSecret(provider.api_key);
+  if (typeof provider?.api_key === 'string') addSecretForms(provider.api_key);
   if (!nonempty(params.session_key) || !/^[A-Za-z0-9_-]+$/.test(params.session_key)
-      || !['manager', 'planner', 'worker', 'reviewer'].includes(params.role)
+      || !['manager', 'planner', 'worker', 'reviewer', 'task_manager'].includes(params.role)
+      // Looper's platform tools are the only tools beyond the built-ins: no session loads an MCP server.
+      || 'mcp_servers' in params || 'mcp' in params
       || !await directory(params.cwd) || !await directory(params.home, true) || !await directory(params.state_dir, true)
       || !Array.isArray(params.add_dirs) || !(await Promise.all(params.add_dirs.map((path: unknown) => directory(path)))).every(Boolean)
       || !params.env || typeof params.env !== 'object' || Array.isArray(params.env)
       || !Object.entries(params.env).every(([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === 'string')
       || !provider || provider.protocol !== 'anthropic-messages'
       || !['base_url', 'model', 'api_key', 'account_id'].every(key => nonempty(provider[key]))
-      || ![null, 'low', 'high', 'max'].includes(provider.effort)
+      || ![null, 'off', 'low', 'high', 'max'].includes(provider.effort)
       || !(provider.context_window === null || (Number.isInteger(provider.context_window) && provider.context_window > 0))
       || !prompt || typeof prompt.text !== 'string'
       || !tools || typeof tools.read_only !== 'boolean' || !Array.isArray(tools.platform)
-      || !Array.isArray(tools.builtin) || !tools.builtin.includes('read')
+      || !Array.isArray(tools.builtin)
+      // No built-in tool at all is a routed Manager session: Looper's platform tools only.
+      || !(tools.builtin.includes('read') || (tools.builtin.length === 0 && params.role === 'manager'))
       || !tools.builtin.every((name: unknown) => typeof name === 'string' && builtins.has(name))
       || !limits || !Number.isInteger(limits.tool_timeout_s) || limits.tool_timeout_s <= 0
       || !Number.isInteger(limits.max_requests_per_turn) || limits.max_requests_per_turn < 0) {
@@ -97,7 +106,7 @@ export function getSession(params: Record<string, unknown>): Session {
 }
 export function newSession(params: Record<string, any>): Promise<object> { return compose(params, false); }
 export function loadSession(params: Record<string, any>): Promise<object> { return compose(params, true); }
-async function compose(params: Record<string, any>, resumed: boolean): Promise<object> {
+export async function compose(params: Record<string, any>, resumed: boolean): Promise<object> {
   const validated = await validate(params);
   if (resumed && 'fork_from' in params) throw new RpcError(-32602, 'cannot load a fork');
   if (resumed && !nonempty(params.session_id)) throw new RpcError(-32602, 'invalid session id');
@@ -113,7 +122,7 @@ async function compose(params: Record<string, any>, resumed: boolean): Promise<o
   if (resumed) loading.add(params.session_id);
   const provider = params.provider, wireModel = provider.model.replace(/\[1m\]$/, '');
   const record: Session = { id: resumed ? params.session_id : randomUUID(), key: params.session_key,
-    role: params.role, cwd: params.cwd, ...validated, env: { ...params.env }, home: params.home,
+    role: params.role, cwd: params.cwd, ...validated, env: sessionEnvironment(params.env), home: params.home,
     limits: { ...params.limits }, accountId: provider.account_id, model: provider.model, wireModel,
     route: 'looper-' + params.session_key, routeOwner: undefined, handle: undefined, agent: undefined,
     agentCtx: undefined, builtin: [...params.tools.builtin], readOnly: params.tools.read_only,
@@ -194,7 +203,9 @@ async function compose(params: Record<string, any>, resumed: boolean): Promise<o
     }
     if (!resumed) await ctx!.sessionPersistence.flush();
     sessions.set(record.id, record);
-    return { session_id: record.id, ...(resumed ? { resumed: true } : {}) };
+    // The launch check: what the guard admits and which roots it confines, as the runner holds them.
+    return { session_id: record.id, ...(resumed ? { resumed: true } : {}),
+      report: { tools: [...record.allowed].sort(), roots: [...record.roots] } };
   } catch (error) {
     let disposed = false;
     try { await record.handle?.dispose(); disposed = true; }

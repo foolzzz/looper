@@ -41,6 +41,7 @@ from ..bus import MessageBus
 from ..supervisor import cancel_and_wait
 from ..message import (
     MANAGER_ADDRESS,
+    STOP_RUN_NO,
     TASK_ROUTER_ADDRESS,
     AgentAddress,
     CancelBy,
@@ -50,7 +51,7 @@ from ..message import (
     manager_address,
     planner_address,
 )
-from .. import acceptance_result
+from .. import acceptance_result, task_containers
 from ..task_notice import Notice, NotifyTarget, ends_task, notice_text, notify_channel
 from .planner import PlannerAgent, closing_note
 
@@ -60,6 +61,10 @@ from ...db import activity as db_activity, ledger as db_ledger, plans as db_plan
 
 # Told each task's id and final status when it ends.
 TaskEndListener = Callable[[str, str], Awaitable[None]]
+
+# What a Planner's final status means to the operator; any other reported status is progress.
+_STATUS_CATEGORY = {"completed": db_activity.ActivityCategory.STEP_FINISHED,
+                    "failed": db_activity.ActivityCategory.STEP_FAILED}
 
 
 def resolve_work_dir(raw: str | None) -> str:
@@ -99,7 +104,7 @@ class Task:
     manager_id: str = "manager"
     origin_thread: str = ""
     # The original chat/message for progress, independent of the task's end-notice recipient.
-    origin_reply_route: dict[str, str] | None = None
+    origin_reply_route: dict[str, Any] | None = None
 
     @classmethod
     def from_row(cls, task_id: str, row: dict[str, Any]) -> Task:
@@ -344,6 +349,8 @@ class TaskRouter:
         try:
             async for envelope in self._bus.subscribe("task-router"):
                 if not self._running:
+                    if envelope.message_type is MessageType.TASK_START:
+                        self._bus.finish_task_start(envelope.message_id)
                     break
                 self._handling_message = True
                 try:
@@ -360,7 +367,11 @@ class TaskRouter:
             case MessageType.TASK_REQUEST:
                 await self._handle_task_request(envelope)
             case MessageType.TASK_START:
-                await self._handle_start(envelope)
+                assert self._bus is not None
+                try:
+                    await self._handle_start(envelope)
+                finally:
+                    self._bus.finish_task_start(envelope.message_id)
             case MessageType.GOAL_STATUS:
                 await self._handle_planner_status(envelope)
             case MessageType.TASK_ACCEPTED:
@@ -517,6 +528,7 @@ class TaskRouter:
             try:
                 await db_activity.insert_activity(
                     task_id=task_id, worker="planner", kind="error",
+                    category=db_activity.ActivityCategory.PROGRESS,
                     summary=f"Not started: its prompt texts' marks could not be recorded ({exc})."[:500])
             except Exception:
                 logger.warning("cannot record why task %s did not start", task_id, exc_info=True)
@@ -588,7 +600,7 @@ class TaskRouter:
         project = await db_projects.get_task_project(task.task_id)
 
         async def note(kind: str, text: str) -> None:
-            await db_activity.insert_activity(task_id=task.task_id, worker="planner", kind=kind, summary=text[:500])
+            await db_activity.insert_activity(task_id=task.task_id, worker="planner", kind=kind, category=db_activity.ActivityCategory.PROGRESS, summary=text[:500])
 
         row = {"id": task.task_id, "work_dir": task.work_dir, "workspace_dir": task.workspace_dir,
                "workspace_mode": task.workspace_mode, "workspace_base": task.workspace_base}
@@ -651,6 +663,8 @@ class TaskRouter:
 
         if task.status == "awaiting_budget" and not ends_task(status):
             status = "awaiting_budget"
+        if ends_task(status):
+            self._end_planner_token(task_id)  # before the status below shows the task as ended
         summary = envelope.payload.get("summary") or None
         branch_line = await self._finish_workspace(task) if status == "completed" else None
         fail_kind = envelope.payload.get("fail_kind") if status == "failed" else None
@@ -671,7 +685,7 @@ class TaskRouter:
             await db_activity.insert_activity(
                 task_id=task_id,
                 worker="planner",
-                kind="phase",
+                kind="phase", category=_STATUS_CATEGORY.get(status, db_activity.ActivityCategory.PROGRESS),
                 summary=envelope.payload.get("summary", status),
             )
         except Exception:
@@ -753,7 +767,7 @@ class TaskRouter:
         try:
             worktree = await task_workspaces.finish(task_id, completed=True, pool=pool)
         except task_workspaces.TaskWorkspaceError as exc:
-            await db_activity.insert_activity(task_id=task_id, worker="planner", kind="error",
+            await db_activity.insert_activity(task_id=task_id, worker="planner", kind="error", category=db_activity.ActivityCategory.PROGRESS,
                                               summary=f"Warning: {exc}"[:500], pool=pool)
             return _WorkspaceFinish(warning=str(exc))
         except Exception:
@@ -762,7 +776,7 @@ class TaskRouter:
         if worktree is None or worktree.state is not task_workspaces.WorktreeState.REMOVED:
             return _WorkspaceFinish()
         await db_activity.insert_activity(
-            task_id=task_id, worker="planner", kind="phase",
+            task_id=task_id, worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
             summary=f"The task's work is on branch {worktree.branch} of {worktree.repo_dir}, "
                     f"at {(worktree.result_commit or '')[:12]}; its worktree is removed. Merge the branch "
                     "when you are ready: Looper does not"[:500], pool=pool)
@@ -792,7 +806,7 @@ class TaskRouter:
             finished = await self._finish_task_workspace(task_id, task.get("workspace_mode"), pool=conn)
             await db_tasks.update_task_status(task_id, "completed", pool=conn, notify=False)
             summary = "Completed by the operator in direct mode"
-            await db_activity.insert_activity(task_id=task_id, worker="operator", kind="phase", summary=summary,
+            await db_activity.insert_activity(task_id=task_id, worker="operator", kind="phase", category=db_activity.ActivityCategory.PROGRESS, summary=summary,
                                               pool=conn)
         loaded = self._tasks.get(task_id)
         if loaded is not None:
@@ -811,6 +825,7 @@ class TaskRouter:
         if not task:
             return
 
+        self._end_planner_token(task_id)
         task.status = "cancelled"
         from .. import cost_guard
         await cost_guard.release_queued(task_id)
@@ -834,6 +849,17 @@ class TaskRouter:
     async def _handle_stop(self, envelope: MessageEnvelope) -> None:
         assert self._bus is not None
         task_id = envelope.payload.get("task_id", "")
+        if (run_no := envelope.metadata.get(STOP_RUN_NO)) is not None:
+            # The start may have been refused, or another stop may already have ended this run.
+            row = await db_tasks.get_task(task_id)
+            if row is None or row["status"] not in db_tasks.ACTIVE_STATUSES or row["run_no"] != run_no:
+                return
+        # Its Planner's token stops working before the task can show as stopped: a turn still running gets nothing
+        # done through it from here on.
+        self._end_planner_token(task_id)
+        # Only the task's own Planner stops it at its model-request limit (``PlannerAgent._stop_at_request_cap``).
+        at_request_cap = (envelope.payload.get("fail_kind") == db_tasks.FailKind.PLANNER_REQUEST_CAP.value
+                          and envelope.source == planner_address(task_id))
         # A stop is the user's explicit end state: a failing cleanup step is logged and must not keep ``stopped`` unwritten
         # (the bus has already marked the message delivered, so nothing retries it).
         await self._stop_step("clear_failure_holds", task_id, self._clear_failure_holds(task_id))
@@ -841,7 +867,8 @@ class TaskRouter:
         from .. import cost_guard
         await self._stop_step("release_queued", task_id, cost_guard.release_queued(task_id))
         await attempts.close_attempts(task_id, failure_kind=attempts.FailureKind.STOPPED)
-        await attempts.record_outcome(task_id, attempts.TaskOutcome.STOPPED, attempts.StopCause.USER_STOP)
+        await attempts.record_outcome(task_id, attempts.TaskOutcome.STOPPED, attempts.StopCause.PLANNER_END
+                                      if at_request_cap else attempts.StopCause.USER_STOP)
         if not task:
             try:
                 await db_tasks.update_task_status(task_id, "stopped", result_summary=await self._stop_note(task_id, envelope.payload.get("stop_note")))
@@ -863,7 +890,9 @@ class TaskRouter:
             )))
 
         try:
-            await db_tasks.update_task_status(task_id, "stopped", result_summary=await self._stop_note(task_id, envelope.payload.get("stop_note")))
+            await db_tasks.update_task_status(
+                task_id, "stopped", result_summary=await self._stop_note(task_id, envelope.payload.get("stop_note")),
+                fail_kind=db_tasks.FailKind.PLANNER_REQUEST_CAP if at_request_cap else None)
         except Exception:
             logger.exception("failed to persist stop for task %s", task_id)
 
@@ -957,8 +986,9 @@ class TaskRouter:
                 return None
             if isinstance(claimed, RestartRefusal):
                 return claimed
-            task, ended = claimed
+            task, ended, fail_kind = claimed
             self._tasks[task_id] = task
+            task_containers.on_task_restarted(task_id)  # queued for the container steward; never waits for Docker
 
             # The Planner plans the request, unless it carries on with the plan (``restart``) of a task that ran before
             # and ended as ``ended`` says.
@@ -973,14 +1003,18 @@ class TaskRouter:
                     "work_dir": task.work_dir,
                     "project_id": task.project_id,
                     **({"restart": mode.value, "ended": ended} if carry_on else {}),
+                    # Planning stopped at the Planner's model-request limit: the Planner continues it.
+                    **({"fail_kind": fail_kind} if carry_on and fail_kind == db_tasks.FailKind.PLANNER_REQUEST_CAP.value
+                       else {}),
                 },
                 correlation_id=task.correlation_id,
             )
             await self._start(task, restart_envelope)
             return None
 
-    async def _claim_restart(self, task_id: str, mode: RestartMode) -> tuple[Task, str] | RestartRefusal:
-        """Re-read, clean up and claim ``task_id`` under its row lock. The ended status is the one that was claimed."""
+    async def _claim_restart(self, task_id: str, mode: RestartMode) -> tuple[Task, str, str | None] | RestartRefusal:
+        """Re-read, clean up and claim ``task_id`` under its row lock. The ended status and its ``fail_kind`` are the
+        ones that were claimed."""
         start_over = mode is RestartMode.START_OVER
         try:
             async with _task_transaction() as conn:
@@ -1006,11 +1040,12 @@ class TaskRouter:
                     raise _RestartClaimLost()
                 task = Task.from_row(task_id, row)
                 ended = str(row["status"])
+                fail_kind = row.get("fail_kind")
         except _RestartClaimLost:
             logger.info("task %s changed before its restart claimed it", task_id)
             return RestartRefusal.LOST
         await db_tasks._task_ended(task_id)
-        return task, ended
+        return task, ended, fail_kind
 
     async def _teardown_task(self, task_id: str) -> None:
         planner = self._planners.get(task_id)
@@ -1036,6 +1071,12 @@ class TaskRouter:
         if self._broadcaster:
             self._broadcaster.close_task(task_id)
 
+    def _end_planner_token(self, task_id: str) -> None:
+        """The task's Planner's token stops working (``PlannerOps.revoke_task``); called before anything shows the
+        task as ended, so no request finds it ended with a token that still works."""
+        if self.planner_ops is not None:
+            self.planner_ops.revoke_task(task_id)
+
     async def _stop_step(self, step: str, task_id: str, step_call: Awaitable[Any]) -> None:
         """Run one cleanup step of a stop; a failure is logged and does not stop the rest."""
         try:
@@ -1045,6 +1086,8 @@ class TaskRouter:
 
     async def _task_ended(self, task_id: str, status: str) -> None:
         from .. import cost_guard
+
+        task_containers.on_task_ended(task_id, status)  # queued for the container steward; never waits for Docker
 
         await self._stop_step("release_queued", task_id, cost_guard.release_queued(task_id))
         if self._on_task_end is None:

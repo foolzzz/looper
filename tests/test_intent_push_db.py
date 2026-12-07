@@ -331,7 +331,7 @@ def test_push_target_and_priority_checks(monkeypatch, blocked):
         env = await setup(pool, monkeypatch)
         iid = await env.create()
         if blocked == "off":
-            await pool.execute("DELETE FROM system_settings WHERE key='intents.enabled'")
+            await pool.execute("UPDATE system_settings SET value='false' WHERE key='intents.enabled'")
         elif blocked == "no_schedule":
             await pool.execute("UPDATE intents SET schedule_id=NULL WHERE id=$1", iid)
         elif blocked == "unconfirmed":
@@ -719,7 +719,7 @@ def test_final_notice_retry_rechecks_the_operator_dm_guard(monkeypatch, blocked)
         await pool.execute("UPDATE intents SET expires_at=$1 WHERE id=$2", NOW-timedelta(seconds=1), iid)
         await env.service.expire()
         if blocked == "off":
-            await pool.execute("DELETE FROM system_settings WHERE key='intents.enabled'")
+            await pool.execute("UPDATE system_settings SET value='false' WHERE key='intents.enabled'")
         elif blocked == "unconfirmed":
             await pool.execute("UPDATE subscriptions SET target_confirmed_at=NULL")
         else:

@@ -167,7 +167,7 @@ def test_lark_quote_register_agent_keeps_the_per_run_budget_cap(monkeypatch, tmp
         install_claude=lambda *a, **k: None, fresh_database=database, running_server=server,
         register_agent=lambda api, spec: {"name": "codex-eval"},
         select_agent=lambda api, agent, model: {"profile_id": "p-codex", "runtime_type": "codex"},
-        require_claude=lambda *a: None)
+        require_claude=lambda *a: None, settle_recorded_launches=lambda *a, **k: None)
     args = SimpleNamespace(mode="real", spec=CODEX, agent=None, model="sonnet", manager_model=None, port=0,
                            timeout=0, pg_url="x", claude=None, max_budget_usd=2.5, runner=runner, dialogs=None)
     monkeypatch.setattr(lark_quote.asyncio, "run", lambda coro: coro.close() or {

@@ -115,7 +115,9 @@ def test_released_registry_preserves_custom_cursor_login_name(previous_login_sch
                        "SELECT * FROM agent_profiles WHERE id='saved-profile'"]
             before = [[dict(row) for row in await conn.fetch(query)] for query in queries]
             # The availability migration enables existing accounts without changing saved fields.
-            expected = [[{**row, "enabled": True} for row in before[0]], *before[1:]]
+            # The engine options migration adds the column to the existing profile as an empty object.
+            expected = [[{**row, "enabled": True} for row in before[0]], *before[1:4],
+                        [{**row, "engine_options": "{}"} for row in before[4]]]
             for _ in range(2):  # Upgrade, then restart through the same startup path.
                 await connection.ensure_schema(conn)
                 await _assert_cursor_provider(conn)
