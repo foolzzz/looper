@@ -122,28 +122,51 @@ def _split_entries(lines: list[str]) -> list[str]:
     return entries
 
 
-def parse_fragment(path: Path) -> Block:
-    """Parse one fragment file: its first line is the sub-heading."""
+def _heading_of(line: str) -> str | None:
+    match = HEADING_RE.match(line)
+    if not match:
+        return None
+    heading = match.group(1)
+    if heading not in ALLOWED_HEADINGS:
+        raise AssemblyError(
+            f"unknown sub-heading {heading!r}; expected one of " + ", ".join(ALLOWED_HEADINGS)
+        )
+    return heading
+
+
+def parse_fragment(path: Path) -> tuple[Block, ...]:
+    """Parse one fragment file.
+
+    The first line is a sub-heading. A fragment may contain more than one
+    sub-heading when a pull request has both, for example Added and Changed.
+    Each sub-heading's text is one entry, as before.
+    """
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
     if not lines:
         raise AssemblyError(f"{path}: empty fragment")
-    match = HEADING_RE.match(lines[0])
-    if not match:
+    if _heading_of(lines[0]) is None:
         raise AssemblyError(
             f"{path}: first line must be '### <heading>' with one of "
             + ", ".join(ALLOWED_HEADINGS)
         )
-    heading = match.group(1)
-    if heading not in ALLOWED_HEADINGS:
-        raise AssemblyError(
-            f"{path}: unknown sub-heading {heading!r}; expected one of "
-            + ", ".join(ALLOWED_HEADINGS)
-        )
-    body = "\n".join(line.rstrip() for line in lines[1:]).strip("\n").strip()
-    if not body:
-        raise AssemblyError(f"{path}: fragment has no entry text under its heading")
-    return Block(heading=heading, entries=(body,))
+    sections: list[tuple[str, list[str]]] = []
+    for line in lines:
+        try:
+            heading = _heading_of(line)
+        except AssemblyError as exc:
+            raise AssemblyError(f"{path}: {exc}") from exc
+        if heading is not None:
+            sections.append((heading, []))
+            continue
+        sections[-1][1].append(line.rstrip())
+    blocks: list[Block] = []
+    for heading, body_lines in sections:
+        body = "\n".join(body_lines).strip("\n").strip()
+        if not body:
+            raise AssemblyError(f"{path}: fragment has no entry text under its heading")
+        blocks.append(Block(heading=heading, entries=(body,)))
+    return tuple(blocks)
 
 
 def load_fragments(changes_dir: Path) -> tuple[tuple[Path, Block], ...]:
@@ -153,8 +176,17 @@ def load_fragments(changes_dir: Path) -> tuple[tuple[Path, Block], ...]:
     for path in sorted(changes_dir.glob("*.md"), key=lambda item: item.name):
         if path.name == README_NAME:
             continue
-        fragments.append((path, parse_fragment(path)))
+        for block in parse_fragment(path):
+            fragments.append((path, block))
     return tuple(fragments)
+
+
+def _unique_paths(items: tuple[tuple[Path, Block], ...]) -> tuple[Path, ...]:
+    seen: list[Path] = []
+    for path, _block in items:
+        if path not in seen:
+            seen.append(path)
+    return tuple(seen)
 
 
 def is_none_fragment(block: Block) -> bool:
@@ -209,20 +241,20 @@ def assemble(root: Path, version: str, date: str) -> AssemblyResult:
     if not rendered_fragments and not any(block.entries for block in unreleased):
         # Nothing goes into the release section; none fragments are still consumed.
         if none_fragments:
-            for path, _block in none_fragments:
+            deleted = _unique_paths(none_fragments)
+            for path in deleted:
                 path.unlink()
-            return AssemblyResult(
-                changed=True, deleted_fragments=tuple(path for path, _ in none_fragments)
-            )
+            return AssemblyResult(changed=True, deleted_fragments=deleted)
         return AssemblyResult(changed=False, deleted_fragments=())
 
     blocks = _merge(unreleased, rendered_fragments)
     section = _render_section(version, date, blocks)
     new_text = before + "\n" + section + "\n" + after
     changelog_path.write_text(new_text, encoding="utf-8")
-    for path, _block in fragments:
+    deleted = _unique_paths(fragments)
+    for path in deleted:
         path.unlink()
-    return AssemblyResult(changed=True, deleted_fragments=tuple(path for path, _ in fragments))
+    return AssemblyResult(changed=True, deleted_fragments=deleted)
 
 
 def main(argv: list[str] | None = None) -> int:
