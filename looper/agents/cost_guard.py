@@ -444,13 +444,26 @@ class Guard:
                     self._finish_retry_logged_at = now
                     logger.warning('could not reconcile terminal record %s (%d queued)',
                                    record_id, len(self._unfinished_writes), exc_info=True)
+                else:
+                    logger.debug('could not reconcile terminal record %s (%d queued)',
+                                 record_id, len(self._unfinished_writes), exc_info=True)
                 if isinstance(exc, _FINISH_RETRY_OUTAGES):
                     self._finish_retry_after = now + _FINISH_RETRY_DELAY
                     break
+                # A record-specific failure is not an outage. Leave it queued, behind writes that were
+                # already waiting, and do not touch it again on the next admission until the outage delay.
+                # Otherwise one stuck head is retried forever and the healthy writes behind it never run.
+                waiting = self._unfinished_writes.pop(record_id, None)
+                if waiting is not None:
+                    self._unfinished_writes[record_id] = waiting
+                self._finish_retry_after = now + _FINISH_RETRY_DELAY
             else:
                 self._unfinished_writes.pop(record_id, None)
                 self._finish_rebuild_pending = True
                 logger.info('reconciled terminal record %s', record_id)
+                self._finish_retry_logged_at = float('-inf')
+        if not self._unfinished_writes:
+            self._finish_retry_logged_at = float('-inf')
 
     def _warn_unknown(self, scopes, currency):
         for scope in scopes:
