@@ -18,7 +18,9 @@ import pytest
 from looper.agents import admission
 from looper.agents.agent_settings import AgentSettings
 from looper.agents.claude_cli import ResidentTurn
+from looper.agents.drain import DrainScope, DrainState
 from looper.agents.lanes import Lane
+from looper.agents.managers import ManagerFleet
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
 from looper.agents.ops import TurnOrigin
 from looper.agents.profile_registry import (
@@ -32,8 +34,10 @@ from looper.agents.profile_registry import (
 from looper.agents.run_usage import Usage
 from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind, VendorType
 from looper.agents.tiers import background_side_run, background_turn, gate_side_run
-from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
-from looper.agents.tiers.planner import PlannerAgent
+from looper.agents.tiers.manager import ManagerAgent, ManagerConfig, StopResult
+from looper.agents.tiers.planner import PlannerAgent, PlannerTurnError
+from looper.agents.tiers.planner_protocol import ProtocolError
+from looper.agents.tiers.turn_token import TurnStopped
 
 NOW = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)
 _HOLDS = ("frozen", "lease")
@@ -275,6 +279,8 @@ def test_pinned_background_side_run_waits_for_its_account_and_another_account_do
         _install_sessions(monkeypatch, starts)
         agent = _manager(tmp_path, monkeypatch, "synthetic")
         lease = await _hold(controller, "synthetic", hold)
+        waiting: asyncio.Task[Any] | None = None
+        other: asyncio.Task[Any] | None = None
         try:
             with caplog.at_level(logging.INFO, logger="looper.agents.turn_admission"):
                 waiting = asyncio.create_task(_background(agent, origin, "synthetic"))
@@ -299,6 +305,11 @@ def test_pinned_background_side_run_waits_for_its_account_and_another_account_do
         finally:
             if lease is not None and hold == "lease":
                 await lease.__aexit__(None, None, None)
+            for task in (waiting, other):
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(*(task for task in (waiting, other) if task is not None),
+                                 return_exceptions=True)
             await agent.stop()
             await controller.stop()
 
@@ -320,6 +331,216 @@ def test_pinned_side_runs_launch_without_waiting_when_admission_is_off(
         finally:
             await manager.stop()
         assert len(starts) == 2 and not controller.waiters
+        assert manager._lock_owner is None
         await controller.stop()
+
+    asyncio.run(run())
+
+
+def test_pinned_background_waiter_is_visible_to_drain_and_a_stop_ends_it(
+    controller, tmp_path, monkeypatch,
+) -> None:
+    """A pinned background side run waits without ``turn_lock``. Drain still sees it,
+    and a stop ends it before the side session starts."""
+
+    async def run() -> None:
+        starts: list[str] = []
+        _install_sessions(monkeypatch, starts)
+        agent = _manager(tmp_path, monkeypatch, "synthetic")
+        session = agent._session_now()
+        agent._router._handling[session.key] = _target()
+        await _hold(controller, "synthetic", "frozen")
+        waiting = asyncio.create_task(_background(agent, TurnOrigin.COMPLETION, "synthetic"))
+        try:
+            await _wait_for(controller, 1, waiting)
+            token = agent._turns.live()[0]
+            async with asyncio.timeout(2):
+                while not token.admission_waiting:
+                    await asyncio.sleep(0)
+            assert starts == []
+            assert session.lock_owner is token and not session.turn_lock.locked()
+            fleet = object.__new__(ManagerFleet)
+            fleet.agents = lambda: [agent]
+            assert fleet.drain_waiting() == {"manager_turns": []}
+            drain = DrainState()
+            drain.add_source(fleet.drain_waiting)
+            assert drain.begin(DrainScope.TURNS, 1)["phase"] == "drained"
+            assert not waiting.done() and controller.waiters
+            assert await agent.stop_turn(token.message_id, via="stop") is StopResult.STOPPING
+            with pytest.raises(TurnStopped):
+                await asyncio.wait_for(waiting, 2)
+            assert starts == [] and controller.waiters == []
+            assert session.lock_owner is None and not session.turn_lock.locked()
+        finally:
+            if not waiting.done():
+                waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            await agent.stop()
+            await controller.stop()
+
+    asyncio.run(run())
+
+
+def test_gate_timeout_starts_only_after_the_account_slot_is_acquired(
+    controller, tmp_path, monkeypatch,
+) -> None:
+    async def run() -> None:
+        starts: list[str] = []
+        _install_sessions(monkeypatch, starts)
+        entered: list[float] = []
+        original = _Session.run_turn
+
+        async def slow(self: _Session, text: str, on_event: Any, **kwargs: Any) -> ResidentTurn:
+            entered.append(asyncio.get_running_loop().time())
+            await asyncio.sleep(5)
+            return await original(self, text, on_event, **kwargs)
+
+        monkeypatch.setattr(_Session, "run_turn", slow)
+        from looper.agents.tiers import planner as planner_mod
+
+        agent = _planner(tmp_path, monkeypatch)
+        monkeypatch.setattr(planner_mod, "load_settings", AsyncMock(
+            return_value=SimpleNamespace(timeout_seconds=1)))
+        await _hold(controller, "synthetic", "frozen")
+        waiting = asyncio.create_task(_ask_gate(agent, tmp_path, "synthetic"))
+        try:
+            await _wait_for(controller, 1, waiting)
+            await asyncio.sleep(1.5)
+            assert not waiting.done() and starts == [] and entered == []
+            await _release(controller, "synthetic", "frozen", None)
+            with pytest.raises(PlannerTurnError, match="timeout_seconds"):
+                await asyncio.wait_for(waiting, 4)
+            assert len(starts) == 1 and len(entered) == 1
+            assert asyncio.get_running_loop().time() - entered[0] < 3
+        finally:
+            if not waiting.done():
+                waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            await controller.stop()
+
+    asyncio.run(run())
+
+
+def test_gate_protocol_repair_turn_acquires_the_account_slot_again(
+    controller, tmp_path, monkeypatch,
+) -> None:
+    async def run() -> None:
+        starts: list[str] = []
+        _install_sessions(monkeypatch, starts)
+        agent = _planner(tmp_path, monkeypatch)
+        from looper.agents.tiers import planner as planner_mod
+
+        async def ask(kind, message, parse, run=None):
+            return await PlannerAgent._ask(agent, kind, message, parse, run)
+
+        monkeypatch.setattr(agent, "_ask", ask)
+        monkeypatch.setattr(agent, "_wait_network", AsyncMock())
+        monkeypatch.setattr(agent, "_read_roles", AsyncMock())
+        monkeypatch.setattr(planner_mod.attempts, "count_contract_rejection", AsyncMock())
+        parses = {"n": 0}
+
+        def parse(*args: Any, **kwargs: Any):
+            parses["n"] += 1
+            if parses["n"] == 1:
+                raise ProtocolError("synthetic contract")
+            return SimpleNamespace(verdict="continue")
+
+        monkeypatch.setattr(gate_side_run, "parse_gate", parse)
+        calls: list[str] = []
+        second = asyncio.Event()
+        release_second = asyncio.Event()
+        real_acquire = controller.acquire
+
+        async def acquire(provider_id: str, lane: Lane, owner: str, **kwargs: Any):
+            calls.append(provider_id)
+            if len(calls) == 2:
+                second.set()
+                await release_second.wait()
+            return await real_acquire(provider_id, lane, owner, **kwargs)
+
+        controller.acquire = acquire  # type: ignore[method-assign]
+        waiting = asyncio.create_task(_ask_gate(agent, tmp_path, "synthetic"))
+        try:
+            await asyncio.wait_for(second.wait(), 3)
+            assert calls == ["synthetic", "synthetic"]
+            assert len(starts) == 1 and not waiting.done()
+            assert controller.waiters == [] or all(waiter.provider_id == "synthetic" for waiter in controller.waiters)
+            release_second.set()
+            await asyncio.wait_for(waiting, 3)
+            assert parses["n"] == 2 and len(starts) == 1
+        finally:
+            release_second.set()
+            if not waiting.done():
+                waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            await controller.stop()
+
+    asyncio.run(run())
+
+
+def test_background_caller_deadline_while_waiting_does_not_start_the_side_session(
+    controller, tmp_path, monkeypatch,
+) -> None:
+    async def run() -> None:
+        starts: list[str] = []
+        _install_sessions(monkeypatch, starts)
+        agent = _manager(tmp_path, monkeypatch, "synthetic")
+        reasons: list[str] = []
+
+        async def fallback(reason: str) -> None:
+            reasons.append(reason)
+
+        await _hold(controller, "synthetic", "frozen")
+        waiting = asyncio.create_task(background_turn.run(
+            agent, origin=TurnOrigin.COMPLETION, deadline_seconds=3, fallback=fallback,
+            state={}, message="facts", target=_target(),
+        ))
+        try:
+            await _wait_for(controller, 1, waiting)
+            assert not waiting.done() and starts == []
+            result = await asyncio.wait_for(waiting, 12)
+            assert result.timed_out and reasons == ["turn_timeout"]
+            assert isinstance(result.task.exception(), TurnStopped)
+            assert starts == [] and controller.waiters == []
+        finally:
+            if not waiting.done():
+                waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            await agent.stop()
+            await controller.stop()
+
+    asyncio.run(run())
+
+
+def test_background_lane_freeze_does_not_send_a_user_visible_notice(
+    controller, tmp_path, monkeypatch, caplog,
+) -> None:
+    async def run() -> None:
+        starts: list[str] = []
+        _install_sessions(monkeypatch, starts)
+        agent = _manager(tmp_path, monkeypatch, "synthetic")
+        notices: list[Any] = []
+
+        async def notice(*args: Any, **kwargs: Any) -> None:
+            notices.append(args)
+
+        agent._freeze_notice_once = notice  # type: ignore[method-assign]
+        await _hold(controller, "synthetic", "frozen")
+        waiting = asyncio.create_task(_background(agent, TurnOrigin.COMPLETION, "synthetic"))
+        try:
+            with caplog.at_level(logging.INFO, logger="looper.agents.turn_admission"):
+                await _wait_for(controller, 1, waiting)
+                token = agent._turns.live()[0]
+                async with asyncio.timeout(2):
+                    while not any(token.message_id in record.message for record in caplog.records):
+                        await asyncio.sleep(0)
+            assert token.admission_waiting and controller.waiters[0].lane is Lane.BACKGROUND
+            assert notices == [] and starts == []
+        finally:
+            if not waiting.done():
+                waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            await agent.stop()
+            await controller.stop()
 
     asyncio.run(run())

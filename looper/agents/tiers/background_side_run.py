@@ -389,7 +389,19 @@ async def run_turn(
                     logger.warning("%s: could not stop background side-run session %s", agent._log, side_label,
                                    exc_info=True)
 
-        return await turn_admission.admitted_manager_turn(admitted)(agent, token, prepared)
+        # A main turn takes ``turn_lock`` and only then its account slot.
+        # This side run takes neither lock, so it cannot invert that order.
+        # ``drain_waiting`` already treats ``lock_owner.admission_waiting`` as
+        # not busy. Publish the token the same way, and never release the lock.
+        published = False
+        if turn_admission.admission.enabled() and session.lock_owner is None:
+            session.lock_owner = token
+            published = True
+        try:
+            return await turn_admission.admitted_manager_turn(admitted)(agent, token, prepared)
+        finally:
+            if published and session.lock_owner is token:
+                session.lock_owner = None
     finally:
         if agent._running_token is token:
             agent._running_token = None
