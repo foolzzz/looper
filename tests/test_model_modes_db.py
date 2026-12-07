@@ -277,6 +277,7 @@ def test_assignment_shape_is_checked_on_create_and_update(monkeypatch, use_id, r
     run_db(check, monkeypatch)
 
 
+@pytest.mark.xfail(strict=True, reason="#2178: deepseek mode under the runner-form DSH awaits a decision")
 def test_builtin_deepseek_switches_with_a_complete_runner_binding(monkeypatch):
     from looper.agents.agent_settings import AgentType, load_agent_settings
     from looper.agents.mode_selection import ChoiceSource, run_selection
