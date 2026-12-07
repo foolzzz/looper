@@ -107,7 +107,14 @@ def test_the_tools_are_absent_while_the_switch_or_the_summary_is_off(monkeypatch
             ops = fresh_ops()
             turn = operator_turn()
             listing = await ops.current_listing(turn)
-            assert not {ACK, UNDO, LIST} & {item["name"] for item in listing}, (manager_switch, attention_switch)
+            # The manager-ack switch is on only when stored true. Attention is on when its row is missing.
+            present = manager_switch == "true" and attention_switch != "false"
+            names = {item["name"] for item in listing}
+            if present:
+                assert {ACK, UNDO, LIST} <= names, (manager_switch, attention_switch)
+                assert tool.contract_for(listing) == tool.CONTRACT
+                continue
+            assert not {ACK, UNDO, LIST} & names, (manager_switch, attention_switch)
             assert tool.contract_for(listing) is None
             for name, arguments in ((ACK, {"action": "preview", "keys": ["schedule:x"]}), (LIST, {})):
                 answer = await call(ops, turn, name, arguments)

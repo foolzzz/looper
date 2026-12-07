@@ -83,7 +83,15 @@ def test_wake_without_a_turn_preserves_main_clock(monkeypatch, tmp_path, routing
         await _loop(agent, envelope, settled)
         assert agent._sessions["main"].turn_ended_at == 100.0
         assert agent._sessions["main"].last_activity == 200.0
-        assert claim.await_count == (1 if kind == "unclaimed" else 0)
+        # Delivery is on when its row is missing, so a completion wake also claims triage before task ends.
+        # Completion off still does not claim task ends. Neither claim finds a row, so no turn runs.
+        kinds = [call.kwargs.get("kind", "task_end") for call in claim.await_args_list]
+        if kind == "unclaimed":
+            assert kinds == ["triage", "task_end"]
+        elif kind == "completion_off":
+            assert kinds == ["triage"]
+        else:
+            assert kinds == []
         assert fallback.await_count == (1 if kind == "completion_off" else 0)
     asyncio.run(check())
 

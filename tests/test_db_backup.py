@@ -316,6 +316,11 @@ def test_bridge_with_environment_variations_starts_and_restarts(tmp_path, bridge
             import asyncpg
             conn = await asyncpg.connect(url)
             try:
+                # The brief is on when its row is missing and a second serve writes a skipped row.
+                # This comparison is the bridge restart, so the brief is stored off.
+                await conn.execute(
+                    "INSERT INTO system_settings (key, value) VALUES ('morning_brief.enabled', 'false') "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
                 if environment == "pgcrypto":
                     await conn.execute("CREATE EXTENSION pgcrypto WITH SCHEMA public")
                     assert await conn.fetchval("SELECT length(gen_random_bytes(8))") == 8

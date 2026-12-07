@@ -206,6 +206,12 @@ def test_fifteen_unanswered_direct_pushes_ask_once(monkeypatch):
 
 
 def test_pause_expires_on_a_reply_and_resume_snoozes(monkeypatch):
+    from looper.agents import chat_settings
+
+    # The pause notice is normal urgency. With delivery on, quiet hours defer it, so this clock-fixed
+    # assertion stores delivery off and checks the notice text itself.
+    monkeypatch.setattr(chat_settings, "_delivery_enabled", False)
+
     async def body(pool):
         await pool.execute("INSERT INTO projects(id,name) VALUES ('p-ask','Ask')")
         sent_at = _MOMENT - timedelta(hours=2)

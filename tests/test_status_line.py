@@ -632,9 +632,14 @@ def _tg_message(user_id: int, chat_type: str = "private") -> Any:
 
 
 def test_telegram_reacts_with_eyes_to_an_admitted_direct_message(caplog: pytest.LogCaptureFixture,
-                                                                 tmp_path: Path) -> None:
+                                                                 tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("telegram")
+    from looper.agents import status_card
     from looper.agents.channels.telegram import TelegramChannelAdapter
+
+    # The eyes reaction is what this test measures. With the card stored off, /status is still the progress question.
+    monkeypatch.setattr(status_card, "_enabled", False)
 
     async def main(bot: _Bot) -> list[str]:
         bus = MessageBus(runtime_root=tmp_path)

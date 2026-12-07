@@ -38,6 +38,12 @@ def test_workflow_context_is_absent_without_presets(tmp_path, agent_db):
 def test_workflow_refresh_does_not_restore_a_concurrently_restricted_scope(tmp_path, monkeypatch):
     async def test():
         ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9")
+        # Reminders are on when the row is missing and would be appended to a default Manager scope.
+        # This test is the workflow-refresh race, so it freezes that switch off.
+        async def reminders_off() -> bool:
+            return False
+
+        monkeypatch.setattr("looper.agents.ops.service.reminders_on", reminders_off)
         restricted = replace(ops.scope, tools={})
 
         async def rows():
