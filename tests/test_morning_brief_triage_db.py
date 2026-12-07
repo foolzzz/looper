@@ -325,7 +325,7 @@ def test_only_own_progress_day_sends_nothing_and_carries_notes_to_next_nonempty_
             from looper.db import reminders as reminder_store
             await reminder_store.create(
                 text="Day 2 reminder", due_at=day2_now + timedelta(hours=2), timezone="America/Los_Angeles",
-                channel_id=CHANNEL, chat=DM, created_channel=CHANNEL, created_message_id=None, db=pool)
+                channel_id=CHANNEL, chat=DM, created_channel="lark", created_message_id=None, db=pool)
 
         await morning_brief.MorningBriefService(Channel(), clock=lambda: day2_now).run_once()
         assert len(posts) == 1
