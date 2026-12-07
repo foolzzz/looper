@@ -2134,11 +2134,12 @@ class LarkChannelAdapter(ChannelAdapter):
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
                 with journal_answer(self._bus):
                     receipt = await self.deliver(envelope)
-                self.record_envelope_delivery(envelope, receipt)
-                # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
-                # landing in them must not leave the sent message undelivered, or a restart would send it again.
+                # Register without yielding so a stop cannot drop the mark, then wait for delivered.txt to flush
+                # before post-processing or taking the next envelope.
                 if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
-                    settle_sent(self._bus, envelope)
+                    if (settlement := settle_sent(self._bus, envelope)) is not None:
+                        await settlement
+                self.record_envelope_delivery(envelope, receipt)
                 if envelope.metadata.get("proactive"):
                     resolved = self._resolve_route(envelope)
                     chat = resolved.chat_id if resolved is not None else ""

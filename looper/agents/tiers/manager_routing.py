@@ -542,11 +542,16 @@ class SessionRouter:
                     session.retired = Retirement.SCOPE_CHANGED
                 if session.retired is not None:
                     retired.append(session)
-        for session in retired:
-            if self.idle(session):
-                await self._end_retired(session)
-            elif stop_now and (token := session.running_token) is not None:
-                await self._agent.stop_turn(token.message_id, via="scope_change")
+        from .manager import confirm_stop_marks, defer_stop_marks
+
+        with defer_stop_marks() as deferred:
+            for session in retired:
+                if self.idle(session):
+                    await self._end_retired(session)
+                elif stop_now and (token := session.running_token) is not None:
+                    await self._agent.stop_turn(token.message_id, via="scope_change")
+        if deferred:
+            await confirm_stop_marks(deferred)
 
     async def _end_retired(self, session: ManagerSession, first: MessageEnvelope | _Completion | None = None) -> None:
         if session.key in self._ending or self._agent._sessions.get(session.key) is not session:

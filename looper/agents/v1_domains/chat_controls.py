@@ -232,8 +232,8 @@ def _manager(server, manager_id):
     return agent
 
 
-def _stop_state(agent, message_id):
-    current = agent.turn_for(message_id)
+def _stop_state(agent, message_id, fallback=None):
+    current = agent.turn_for(message_id) or fallback
     phase = current.stop.phase if current is not None and current.stop is not None else None
     phase = phase if phase is not None else (current.phase if current is not None else None)
     method = current.method if current is not None else None
@@ -314,10 +314,14 @@ async def run(server, operation, arguments, principal, headers):
     agent = server._stop_agent(message_id)
     if agent is None:
         raise OpError(ErrorCode.UNAVAILABLE, "the Manager is not running")
+    before = agent.turn_for(message_id)
     result = await agent.stop_turn(message_id, via="web")
-    details = {"state": result.value, **_stop_state(agent, message_id)}
+    details = {"state": result.value, **_stop_state(agent, message_id, fallback=before)}
     if result.value in ("stopping", "already_stopping"):
         return details
+    if result.value == "unconfirmed":
+        raise OpError(ErrorCode.UNAVAILABLE, "Stop requested in this process, but the restart marker was not confirmed.",
+                      details=details)
     errors = {"not_running": "No turn is running.",
               "other_message": "The running turn answers a different message.",
               "cannot_interrupt": "This runtime cannot interrupt a reply."}

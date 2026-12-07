@@ -115,6 +115,30 @@ def test_stop_conflicts(result: StopResult) -> None:
     assert status == 409 and body["error"]["code"] == "conflict" and body["error"]["details"]["state"] == result.value
 
 
+def test_stop_unconfirmed_is_503_and_preserves_phase() -> None:
+    turn = _turn()
+    turn.request_stop("web")
+    status, body = _call(_Manager(StopResult.UNCONFIRMED, turn), "POST", "/api/v1/operator_chat/stop",
+                         b'{"message_id": "m1"}')
+    assert status == 503 and body["error"]["code"] == "unavailable"
+    assert body["error"]["details"] == {"state": "unconfirmed", "phase": "received", "method": None}
+
+
+def test_stop_preserves_phase_and_method_when_turn_ends_during_wait() -> None:
+    class _EndingManager(_Manager):
+        async def stop_turn(self, message_id: str, *, via: str) -> StopResult:
+            result = await super().stop_turn(message_id, via=via)
+            assert self.current_turn is not None
+            self.current_turn.method = StopMethod.CANCEL
+            self.current_turn.settle()
+            self.current_turn = None  # simulates TurnRegistry.drop during marker wait
+            return result
+
+    status, body = _call(_EndingManager(StopResult.STOPPING, _turn()), "POST", "/api/v1/operator_chat/stop",
+                         b'{"message_id": "m1"}')
+    assert (status, body) == (200, {"state": "stopping", "phase": "received", "method": "cancel"})
+
+
 def test_turn_validation() -> None:
     assert _call(_Manager(), "POST", "/api/v1/operator_chat/turn")[0] == 400
     assert _call(None, "POST", "/api/v1/operator_chat/turn", query={"session_id": "s1"})[0] == 503

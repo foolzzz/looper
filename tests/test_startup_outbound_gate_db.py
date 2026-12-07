@@ -728,9 +728,10 @@ async def child(root: Path, boundary: str):
             await original_cost_recovery(**kwargs)
 
     def settle_soon(self, ids):
-        original_settle_soon(self, ids)
+        settlement = original_settle_soon(self, ids)
         if all({"replay0", "replay1"} <= set(messages) for messages in writes.values()):
             replay_settled.set()
+        return settlement
 
     def receive(self, envelope):
         channel = envelope.source.channel
