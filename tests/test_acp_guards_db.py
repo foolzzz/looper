@@ -46,8 +46,9 @@ def off_snapshot():
                 for part in ast.walk(target)) and ast.dump(node, include_attributes=False) != scope_node)
     values = {"prompts": [manager.DEFAULT_SYSTEM_PROMPT, planner_tier.DEFAULT_SYSTEM_PROMPT,
                 worker.DEFAULT_SYSTEM_PROMPT, agent_settings.DEFAULT_HARNESS_PROMPT, system_prompt.REVIEW_CONTRACT],
-        "tools": [(t.name, t.description, t.schema) for t in (*service.MANAGER_TOOLS, *clients.CLIENT_TOOLS,
-                  *planner.TOOLS, *planner.ROLE_TOOLS, *room.TOOLS)],
+        # The model-visible schema: an operator-only property is not part of what a model is shown.
+        "tools": [(t.name, t.description, t.listing()["inputSchema"]) for t in (
+            *service.MANAGER_TOOLS, *clients.CLIENT_TOOLS, *planner.TOOLS, *planner.ROLE_TOOLS, *room.TOOLS)],
         "commands": commands, "signatures": signatures, "bindings": bindings}
     from looper.agents.runtimes.grok import GrokRuntime
     from looper.agents.runtimes.grok_steer import GrokChannel

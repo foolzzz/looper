@@ -52,8 +52,10 @@ def snapshot():
     for audience, tools in (("manager", service.MANAGER_TOOLS), ("client", clients.CLIENT_TOOLS),
                              ("planner", (*planner_ops.TOOLS, *planner_ops.ROLE_TOOLS)), ("room", room.TOOLS)):
         for tool in tools:
+            # The model-visible schema: an operator-only property is not part of what a model is shown.
             values[f"tool/{audience}/{tool.name}"] = {"name": tool.name, "description": tool.description,
-                "inputSchema": tool.schema, "risk": tool.risk.value, "read_actions": sorted(tool.read_actions)}
+                "inputSchema": tool.listing()["inputSchema"], "risk": tool.risk.value,
+                "read_actions": sorted(tool.read_actions)}
     for operation in api_v1.operations():
         if operation.operation_id.startswith("message_stream."):
             values[f"operation/{operation.operation_id}/request"] = operation.request

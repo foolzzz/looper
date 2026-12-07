@@ -14,7 +14,8 @@ BASELINE = json.loads((Path(__file__).parent / "fixtures" / "triage_default_off_
 
 
 def _digest(tool) -> str:
-    value = {"name": tool.name, "description": tool.description, "schema": tool.schema}
+    # The model-visible schema: an operator-only property is not part of what a model is shown.
+    value = {"name": tool.name, "description": tool.description, "schema": tool.listing()["inputSchema"]}
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 

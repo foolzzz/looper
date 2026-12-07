@@ -53,7 +53,9 @@ def test_waiting_card_names_terminal_reminders():
 
 
 def _tools_sha(tools: Any) -> str:
-    payload = [{"name": tool.name, "description": tool.description, "schema": tool.schema} for tool in tools]
+    # The model-visible schema: an operator-only property is not part of what a model is shown.
+    payload = [{"name": tool.name, "description": tool.description, "schema": tool.listing()["inputSchema"]}
+               for tool in tools]
     return _sha(json.dumps(payload, sort_keys=True, ensure_ascii=False))
 
 
