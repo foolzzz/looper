@@ -2049,6 +2049,16 @@ def test_pinned_model_check_allows_matching_id_aliases_and_seeded_dialog_rows(
                      "--pg-url", "unused", "--out-dir", str(tmp_path / "alias")]) == 0
 
     # task_cost dialog carries fixed seeded llm_records rows alongside the real Manager run.
+    seeded_rows = [
+        {"agent_id": "planner-t1", "status": "completed", "model": pinned,
+         "metadata": {runner.EVAL_SEED_METADATA_KEY: True}},
+        {"agent_id": "worker-eval-priced", "status": "completed", "model": "deepseek-flash",
+         "metadata": {runner.EVAL_SEED_METADATA_KEY: True}},
+        {"agent_id": "worker-eval-running", "status": "running", "model": "claude-opus-4-1",
+         "metadata": {runner.EVAL_SEED_METADATA_KEY: True}},
+        {"agent_id": "manager", "status": "completed", "model": "claude-sonnet-4-5",
+         "metadata": {runner.EVAL_SEED_METADATA_KEY: True}},
+    ]
     monkeypatch.setattr(dialogs, "run_dialog", lambda _api, case, **_: {
         "id": case.id, "outcome": "pass", "success": True, "problems": [], "turns": [],
     })
@@ -2057,15 +2067,23 @@ def test_pinned_model_check_allows_matching_id_aliases_and_seeded_dialog_rows(
         "planner": [pinned],
         "worker": ["claude-opus-4-1", "deepseek-flash"],
     }))
+    monkeypatch.setattr(dialogs, "_model_calls", lambda _: runner.extract_model_calls([
+        *seeded_rows,
+        {"agent_id": "manager", "status": "completed", "model": pinned, "metadata": {}},
+    ]))
     assert cli.main(["dialogs", "--mode", "real", "--dialogs", "task_cost",
                      "--pg-url", "unused", "--out-dir", str(tmp_path / "seeded")]) == 0
 
-    # But if task_cost's real Manager run falls back to another model, it still fails naming the pinned ID.
+    # But if task_cost's real Manager run falls back to another model (even a seeded name), it stops naming pinned ID.
     monkeypatch.setattr(dialogs, "_usage", lambda _: (0.01, {
-        "manager": ["claude-haiku-5-5", "claude-sonnet-4-5"],
+        "manager": ["claude-sonnet-4-5"],
         "planner": [pinned],
         "worker": ["claude-opus-4-1", "deepseek-flash"],
     }))
+    monkeypatch.setattr(dialogs, "_model_calls", lambda _: runner.extract_model_calls([
+        *seeded_rows,
+        {"agent_id": "manager", "status": "completed", "model": "claude-sonnet-4-5", "metadata": {}},
+    ]))
     capsys.readouterr()
     assert cli.main(["dialogs", "--mode", "real", "--dialogs", "task_cost",
                      "--pg-url", "unused", "--out-dir", str(tmp_path / "seeded-bad")]) != 0
@@ -2131,6 +2149,332 @@ def test_pinned_model_unavailable_at_agent_selection_exits_nonzero_naming_id(
                      "--pg-url", "unused", "--out-dir", str(tmp_path)])
     assert code != 0
     assert pinned in capsys.readouterr().err
+
+
+def test_compare_detects_per_case_model_swap_and_suppresses_only_differing_cases() -> None:
+    def row(task_id: str, outcome: str, worker_model: str, *, cost: float = 0.05) -> dict[str, Any]:
+        return {
+            "id": task_id, "outcome": outcome, "success": outcome == "pass",
+            "cost_usd": cost, "attempts": 1, "first_pass_steps": 1, "accepted_steps": 1,
+            "models": {"planner": ["claude-haiku-4-5-20251001"], "worker": [worker_model]},
+        }
+
+    m1, m2 = "claude-haiku-4-5-20251001", "claude-haiku-5-5"
+    # Cases A and B swap worker models, so pooling across shared cases yields identical sets {m1, m2}.
+    base = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "c9ac42d5c"},
+        "tasks": [
+            row("case_a", "pass", m1), row("case_a", "pass", m1),
+            row("case_b", "pass", m2), row("case_b", "pass", m2),
+            row("case_c", "pass", m1), row("case_c", "pass", m1),
+        ],
+    }
+    swapped = {
+        "schema": runner.SCHEMA, "mode": "real", "model": "haiku", "git": {"commit": "68f2e550a"},
+        "tasks": [
+            row("case_a", "fail", m2), row("case_a", "fail", m2),
+            row("case_b", "pass", m1), row("case_b", "pass", m1),
+            row("case_c", "fail", m1), row("case_c", "fail", m1),
+        ],
+    }
+    table = compare.markdown(swapped, base)
+    assert "model differs:" in table.splitlines()[0]
+    # Only case_c kept identical models; case_a's regression label must be suppressed while case_c stays flagged.
+    assert "- 用例回退: case_c" in table
+    assert "case_a" not in next(line for line in table.splitlines() if line.startswith("- 用例回退:"))
+
+    # Pure swap without any unchanged-model regression suppresses all regression labels.
+    pure_base = {**base, "tasks": [r for r in base["tasks"] if r["id"] != "case_c"]}
+    pure_swapped = {**swapped, "tasks": [r for r in swapped["tasks"] if r["id"] != "case_c"]}
+    pure_table = compare.markdown(pure_swapped, pure_base)
+    assert "model differs:" in pure_table.splitlines()[0]
+    assert "- 用例回退" not in pure_table
+    assert "- 回退" not in pure_table
+    assert "- 代价回退" not in pure_table
+
+
+@pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+def test_dialog_failed_child_call_record_stops_run_naming_pinned_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from evals.prompt_regression import dialogs
+    from looper.db import llm_records
+    from tests.db_support import fresh_database_without_recording
+    import asyncpg
+
+    pinned = cli.DEFAULT_REAL_MODEL
+
+    def profile(name: str) -> dict[str, Any]:
+        return {
+            "name": f"claude-code/{name}",
+            "model": {"name": name, "protocol": "anthropic-messages", "model_id": f"model-{name}",
+                      "provider_id": "prov-test"},
+        }
+
+    @contextmanager
+    def server(**_: Any) -> Any:
+        yield SimpleNamespace(post=lambda *_: {"status": "ok", "result": {"project": {"project_id": "project-test"}}})
+
+    monkeypatch.setattr(dialogs, "fresh_database", fresh_database_without_recording)
+    monkeypatch.setattr(dialogs, "running_server", server)
+    monkeypatch.setattr(dialogs, "install_claude", lambda *_, **__: None)
+    monkeypatch.setattr(dialogs, "_git", lambda: {})
+    monkeypatch.setattr(dialogs, "select_agent", lambda _api, *, model=None, **__: profile(model or pinned))
+    monkeypatch.setattr(cli, "_ledger", lambda *_: None)
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/claude" if name == "claude"
+                        else real_which(name, *a, **k))
+
+    started: list[str] = []
+
+    def fake_run_dialog(_api: Any, case: Any, *, database_url: str, **_: Any) -> dict[str, Any]:
+        started.append(case.id)
+
+        async def record_failed_child() -> None:
+            pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2)
+            try:
+                rec_id = await llm_records.start_record(
+                    agent_id="planner-task-child",
+                    metadata={
+                        "profile": {"name": f"claude-code/{pinned}", "model": pinned,
+                                    "runtime": {"type": "claude-code"}},
+                        "model_choice": {"model": pinned, "source": "system"},
+                    },
+                    pool=pool,
+                )
+                await llm_records.finish_record(
+                    rec_id, status="failed", model=None,
+                    error=f"404 not_found_error: model {pinned} not found",
+                    pool=pool,
+                )
+            finally:
+                await pool.close()
+
+        asyncio.run(record_failed_child())
+        # Manager never replied: ordinary timeout row with no model error text in row['error'] or row['problems'].
+        return {
+            "id": case.id, "outcome": "error", "success": False, "error_class": "timeout",
+            "error": "no reply to '状态' within 1 s", "problems": [], "turns": [],
+        }
+
+    monkeypatch.setattr(dialogs, "run_dialog", fake_run_dialog)
+    code = cli.main(["dialogs", "--mode", "real", "--dialogs", "status,ask_project",
+                     "--pg-url", str(DSN), "--out-dir", str(tmp_path)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert pinned in captured.err
+    assert len(started) == 1
+    written = json.loads(next(tmp_path.glob("*-real.json")).read_text(encoding="utf-8"))
+    assert written["aborted"] and pinned in written["aborted"]
+
+
+@pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+def test_dialog_seeded_records_excluded_by_source_not_model_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from evals.prompt_regression import dialogs
+    from looper.db import llm_records, projects
+    from tests.db_support import fresh_database_without_recording
+    import asyncpg
+
+    pinned = cli.DEFAULT_REAL_MODEL
+
+    def profile(name: str) -> dict[str, Any]:
+        return {
+            "name": f"claude-code/{name}",
+            "model": {"name": name, "protocol": "anthropic-messages", "model_id": f"model-{name}",
+                      "provider_id": "prov-test"},
+        }
+
+    @contextmanager
+    def server(**_: Any) -> Any:
+        yield SimpleNamespace(post=lambda *_: {"status": "ok", "result": {"project": {"project_id": "project-test"}}})
+
+    monkeypatch.setattr(dialogs, "fresh_database", fresh_database_without_recording)
+    monkeypatch.setattr(dialogs, "running_server", server)
+    monkeypatch.setattr(dialogs, "install_claude", lambda *_, **__: None)
+    monkeypatch.setattr(dialogs, "_git", lambda: {})
+    monkeypatch.setattr(dialogs, "select_agent", lambda _api, *, model=None, **__: profile(model or pinned))
+    monkeypatch.setattr(cli, "_ledger", lambda *_: None)
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/claude" if name == "claude"
+                        else real_which(name, *a, **k))
+
+    def make_dialog_runner(actual_manager_model: str) -> Any:
+        def run_dialog_stub(_api: Any, case: Any, *, database_url: str, **_: Any) -> dict[str, Any]:
+            async def seed_and_run() -> None:
+                pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2)
+                try:
+                    project = await projects.create_project(name="eval-cost", pool=pool)
+                    await dialogs._seed_cost_task(project["id"], pool=pool)
+                    rec_id = await llm_records.start_record(
+                        agent_id="manager",
+                        metadata={
+                            "profile": {"name": f"claude-code/{pinned}", "model": pinned,
+                                        "runtime": {"type": "claude-code"}},
+                            "model_choice": {"model": pinned, "source": "system"},
+                        },
+                        pool=pool,
+                    )
+                    await llm_records.finish_record(
+                        rec_id, status="completed", model=actual_manager_model, cost_usd=0.01, pool=pool,
+                    )
+                finally:
+                    await pool.close()
+
+            asyncio.run(seed_and_run())
+            return {"id": case.id, "outcome": "pass", "success": True, "problems": [], "turns": []}
+
+        return run_dialog_stub
+
+    # Real Manager falling back to a seeded model name (claude-sonnet-4-5) must still stop naming the pinned ID.
+    monkeypatch.setattr(dialogs, "run_dialog", make_dialog_runner("claude-sonnet-4-5"))
+    capsys.readouterr()
+    bad_dir = tmp_path / "fallback-to-seeded"
+    code = cli.main(["dialogs", "--mode", "real", "--dialogs", "task_cost",
+                     "--pg-url", str(DSN), "--out-dir", str(bad_dir)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert pinned in captured.err
+    written = json.loads(next(bad_dir.glob("*-real.json")).read_text(encoding="utf-8"))
+    assert written["aborted"] and pinned in written["aborted"]
+
+    # Seeded rows alone (excluded by source) do not fail when the real Manager runs on the pinned model.
+    monkeypatch.setattr(dialogs, "run_dialog", make_dialog_runner(pinned))
+    ok_dir = tmp_path / "seeded-ok"
+    assert cli.main(["dialogs", "--mode", "real", "--dialogs", "task_cost",
+                     "--pg-url", str(DSN), "--out-dir", str(ok_dir)]) == 0
+
+
+def test_exempt_role_unknown_model_error_does_not_trigger_pinned_model_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    pinned = cli.DEFAULT_REAL_MODEL
+    worker_spec = tmp_path / "worker.json"
+    worker_spec.write_text(json.dumps({
+        "name": "custom/worker",
+        "runtime": {"type": "api"},
+        "model": {"name": "custom-worker-missing", "protocol": "openai-chat"},
+    }), encoding="utf-8")
+
+    def profile(name: str, *, runtime_type: str = "claude-code", profile_id: str = "prof-1") -> dict[str, Any]:
+        return {
+            "profile_id": profile_id, "name": name, "runtime_id": "rt-1", "runtime_type": runtime_type,
+            "model_id": f"model-{name}", "effort": None,
+            "model": {"name": name.split("/", 1)[-1], "protocol": "anthropic-messages",
+                      "model_id": f"model-{name}", "provider_id": "prov-test"},
+        }
+
+    started: list[str] = []
+
+    class StubApi:
+        def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+            if path == "/api/v1/tasks/create":
+                tid = f"task-{len(started) + 1}"
+                started.append(tid)
+                return {"status": "ok", "result": {"task_id": tid, "project_id": "proj-1"}}
+            if path == "/api/v1/tasks/detail":
+                return {"status": "ok", "result": {
+                    "task_id": body["task_id"], "status": "failed",
+                    "error": "404 not_found_error: unknown model custom-worker-missing",
+                    "steps": [], "cost": {"cost_usd": 0.01, "runs": 2},
+                }}
+            if path == "/api/v1/runs/list":
+                return {"status": "ok", "result": {"records": [{"id": 1, "status": "completed"},
+                                                               {"id": 2, "status": "failed"}]}}
+            if path == "/api/v1/runs/get":
+                if body["record_id"] == 1:
+                    return {"status": "ok", "result": {"record": {
+                        "id": 1, "agent_id": "planner-task-1", "status": "completed", "model": pinned,
+                        "error": None, "metadata": {
+                            "profile": {"name": f"claude-code/{pinned}", "model": pinned,
+                                        "runtime": {"type": "claude-code"}},
+                            "model_choice": {"model": pinned, "source": "system"},
+                        },
+                    }}}
+                return {"status": "ok", "result": {"record": {
+                    "id": 2, "agent_id": "worker-task-1-s1", "status": "failed", "model": None,
+                    "error": "404 not_found_error: unknown model custom-worker-missing",
+                    "metadata": {
+                        "profile": {"name": "custom/worker", "model": "custom-worker-missing",
+                                    "runtime": {"type": "api"}},
+                        "model_choice": {"model": "custom-worker-missing", "source": "role"},
+                    },
+                }}}
+            if path == "/api/v1/runs/events":
+                return {"status": "ok", "result": {"events": []}}
+            if path == "/api/v1/tasks/activity":
+                return {"status": "ok", "result": {"activity": []}}
+            return {"status": "ok", "result": {"project": {"project_id": "proj-1"}}}
+
+    @contextmanager
+    def database(*_: Any) -> Any:
+        yield "unused", 0.0
+
+    @contextmanager
+    def server(**_: Any) -> Any:
+        yield StubApi()
+
+    monkeypatch.setattr(runner, "fresh_database", database)
+    monkeypatch.setattr(runner, "running_server", server)
+    monkeypatch.setattr(runner, "install_claude", lambda *_, **__: None)
+    monkeypatch.setattr(runner, "_git", lambda: {})
+    monkeypatch.setattr(runner, "select_agent", lambda _api, *, model=None, **__: profile(f"claude-code/{model or pinned}"))
+    monkeypatch.setattr(runner, "register_agent", lambda _api, spec: profile(spec["name"], runtime_type="api", profile_id="prof-worker"))
+    monkeypatch.setattr(cli, "_ledger", lambda *_: None)
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/claude" if name == "claude"
+                        else real_which(name, *a, **k))
+
+    out_dir = tmp_path / "worker-exempt"
+    code = cli.main(["run", "--mode", "real", "--worker-agent", str(worker_spec),
+                     "--tasks", "single_step,dependent_steps",
+                     "--pg-url", "unused", "--out-dir", str(out_dir)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert len(started) == 2
+    assert pinned not in captured.err
+    written = json.loads(next(out_dir.glob("*-real.json")).read_text(encoding="utf-8"))
+    assert written["aborted"] is None
+
+    # Exempt alias Manager (--manager-model opus) failing with unknown model also does not blame the pinned default.
+    from evals.prompt_regression import dialogs
+
+    monkeypatch.setattr(dialogs, "fresh_database", database)
+    monkeypatch.setattr(dialogs, "running_server", server)
+    monkeypatch.setattr(dialogs, "install_claude", lambda *_, **__: None)
+    monkeypatch.setattr(dialogs, "_git", lambda: {})
+    monkeypatch.setattr(dialogs, "select_agent", lambda _api, *, model=None, **__: profile(f"claude-code/{model or pinned}"))
+    monkeypatch.setattr(dialogs, "_manager_profile", lambda _api, model, effort: profile(f"claude-code/{model}"))
+    dialog_started: list[str] = []
+
+    def fail_alias_manager(_api: Any, case: Any, **_: Any) -> dict[str, Any]:
+        dialog_started.append(case.id)
+        return {
+            "id": case.id, "outcome": "error", "success": False, "error_class": "harness",
+            "error": "EvalError: Manager run 1 failed: unknown model opus",
+            "problems": [], "turns": [],
+        }
+
+    monkeypatch.setattr(dialogs, "run_dialog", fail_alias_manager)
+    monkeypatch.setattr(dialogs, "_usage", lambda _: (0.0, {}))
+    monkeypatch.setattr(dialogs, "_model_calls", lambda _: runner.extract_model_calls([{
+        "agent_id": "manager", "status": "failed", "model": None,
+        "error": "unknown model opus",
+        "metadata": {"profile": {"name": "claude-code/opus", "model": "opus", "runtime": {"type": "claude-code"}},
+                     "model_choice": {"model": "opus", "source": "role"}},
+    }]))
+    capsys.readouterr()
+    alias_mgr_dir = tmp_path / "alias-manager-exempt"
+    code = cli.main(["dialogs", "--mode", "real", "--manager-model", "opus",
+                     "--dialogs", "status,ask_project",
+                     "--pg-url", "unused", "--out-dir", str(alias_mgr_dir)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert len(dialog_started) == 2
+    assert pinned not in captured.err
+    written_dialog = json.loads(next(alias_mgr_dir.glob("*-real.json")).read_text(encoding="utf-8"))
+    assert written_dialog["aborted"] is None
 
 
 # --- The spending cap -----------------------------------------------------------------------------------

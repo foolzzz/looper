@@ -128,11 +128,95 @@ _MODEL_UNAVAILABLE_RE = re.compile(
 )
 
 
+# Metadata marker put on fixture llm_records rows seeded by eval cases, never by real model runs.
+EVAL_SEED_METADATA_KEY = "eval_seed"
+
+
 def is_pinned_model(model: str | None) -> bool:
     """Whether ``model`` is a pinned model ID rather than a moving Claude Code alias."""
     if not model:
         return False
     return parse_model_name(model).base.lower() not in CLAUDE_CODE_ALIASES
+
+
+def is_seeded_record(metadata: Any) -> bool:
+    """Whether an ``llm_records`` row's metadata marks it as seeded eval fixture data rather than a real model call."""
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return False
+    return isinstance(metadata, Mapping) and metadata.get(EVAL_SEED_METADATA_KEY) is True
+
+
+def _record_role(record: Mapping[str, Any]) -> str:
+    """Role name of an ``llm_records`` row: its ``role``/``run_kind``, else derived from ``agent_id``."""
+    for key in ("role", "run_kind"):
+        value = record.get(key)
+        if isinstance(value, str) and value:
+            return value
+    agent_id = str(record.get("agent_id") or "")
+    if agent_id == "manager" or agent_id.startswith("manager-"):
+        return "manager"
+    for name in ("planner", "worker", "reviewer", "consult"):
+        if agent_id.startswith(f"{name}-"):
+            return name
+    for name in ("processor", "leads_check"):
+        if agent_id.startswith(f"{name}:"):
+            return name
+    return agent_id.split("-", 1)[0] if agent_id else "other"
+
+
+def extract_model_calls(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Real (non-seeded) model calls from ``llm_records`` rows, preserving failed calls and profile attribution."""
+    calls: list[dict[str, Any]] = []
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        raw_meta = record.get("metadata")
+        if isinstance(raw_meta, str):
+            try:
+                metadata: Mapping[str, Any] = json.loads(raw_meta)
+            except ValueError:
+                metadata = {}
+        elif isinstance(raw_meta, Mapping):
+            metadata = raw_meta
+        else:
+            metadata = {}
+        if is_seeded_record(metadata):
+            continue
+        status = str(record.get("status") or "")
+        model = str(record["model"]) if record.get("model") else None
+        error = " ".join(str(record["error"]).split()) if record.get("error") else None
+        if model is None and error is None and status != metrics.RECORD_FAILED:
+            continue
+        profile = metadata.get("profile") if isinstance(metadata.get("profile"), Mapping) else {}
+        model_choice = metadata.get("model_choice") if isinstance(metadata.get("model_choice"), Mapping) else {}
+        llm_model = metadata.get("llm_model") if isinstance(metadata.get("llm_model"), Mapping) else {}
+        runtime = profile.get("runtime") if isinstance(profile.get("runtime"), Mapping) else {}
+        provider = profile.get("provider") if isinstance(profile.get("provider"), Mapping) else {}
+        requested = (
+            model_choice.get("model")
+            or (profile.get("model") if isinstance(profile.get("model"), str) else None)
+            or llm_model.get("name")
+        )
+        entry: dict[str, Any] = {"role": _record_role(record)}
+        if status:
+            entry["status"] = status
+        if model is not None:
+            entry["model"] = model
+        if error is not None:
+            entry["error"] = error
+        if isinstance(profile.get("name"), str) and profile["name"]:
+            entry["profile"] = profile["name"]
+        if isinstance(runtime.get("type"), str) and runtime["type"]:
+            entry["runtime"] = runtime["type"]
+        if isinstance(provider.get("id"), str) and provider["id"]:
+            entry["provider"] = provider["id"]
+        if isinstance(requested, str) and requested:
+            entry["requested_model"] = requested
+        calls.append(entry)
+    return calls
 
 
 def _model_unavailable_detail(texts: Iterable[str]) -> str | None:
@@ -157,12 +241,24 @@ def _task_role_overrides(task: EvalTask, *, worker_agent: Any = None) -> dict[st
     return overrides
 
 
+def _is_exempt_unattributed_error(
+    text: str,
+    *,
+    overrides: Mapping[str, str | None],
+    exempt_profiles: set[str],
+) -> bool:
+    """Whether an unattributed row-level error clearly originated from an exempt role or profile."""
+    if "manager" in overrides and overrides["manager"] is None and re.search(r"\bManager run \d+\b", text):
+        return True
+    return any(profile in text for profile in exempt_profiles)
+
+
 def check_pinned_model_row(
     row: Mapping[str, Any],
     *,
     default_model: str | None,
     role_models: Mapping[str, str | None] | None = None,
-    ignored_models: Mapping[str, frozenset[str]] | None = None,
+    exempt_profiles: Iterable[str] = (),
     failed_record_errors: Iterable[str] = (),
 ) -> None:
     """Raise ``PinnedModelUnavailableError`` when a requested pinned model was unavailable or silently replaced."""
@@ -175,36 +271,87 @@ def check_pinned_model_row(
     if not pinned_ids:
         return
     row_id = str(row.get("id") or "?")
+    exempt_profile_set = {str(name) for name in exempt_profiles if name}
 
-    candidates = [str(err) for err in failed_record_errors if err]
-    if isinstance(row.get("error"), str) and row["error"]:
-        candidates.append(row["error"])
-    problems = row.get("problems")
-    if row.get("outcome") != Outcome.PASS.value and isinstance(problems, Iterable) and not isinstance(problems, str):
-        candidates.extend(str(item) for item in problems if item)
-    if (detail := _model_unavailable_detail(candidates)) is not None:
-        named = next((model_id for model_id in pinned_ids if model_id in detail), ", ".join(pinned_ids))
-        raise PinnedModelUnavailableError(f"pinned model {named} is unavailable ({row_id}): {detail}")
-
-    models = row.get("models")
-    if not isinstance(models, Mapping):
-        return
-    ignored_map = ignored_models or {}
-    mismatches: list[tuple[str, str, list[str]]] = []
-    for role, raw in sorted(models.items()):
+    def expected_for_call(call: Mapping[str, Any]) -> str | None:
+        role = str(call.get("role") or "")
         expected = overrides[role] if role in overrides else expected_default
         if expected is None:
-            continue
-        if isinstance(raw, str):
-            items = [raw] if raw else []
-        elif isinstance(raw, Iterable):
-            items = [name for name in raw if isinstance(name, str) and name]
-        else:
-            continue
-        ignored = ignored_map.get(role, frozenset())
-        wrong = [name for name in items if name not in ignored and name != expected]
-        if wrong:
-            mismatches.append((str(role), expected, wrong))
+            return None
+        profile_name = call.get("profile")
+        if isinstance(profile_name, str) and profile_name in exempt_profile_set:
+            return None
+        return expected
+
+    has_calls = "model_calls" in row and isinstance(row.get("model_calls"), list)
+    calls = [call for call in (row.get("model_calls") or ()) if isinstance(call, Mapping)] if has_calls else []
+
+    # 1. Attribute runtime model-unavailable errors to the role and selected profile that produced them.
+    if calls:
+        for call in calls:
+            expected = expected_for_call(call)
+            if expected is None:
+                continue
+            call_error = call.get("error")
+            if isinstance(call_error, str) and call_error:
+                if (detail := _model_unavailable_detail([call_error])) is not None:
+                    role = str(call.get("role") or "?")
+                    raise PinnedModelUnavailableError(
+                        f"pinned model {expected} is unavailable ({row_id}, {role}): {detail}"
+                    )
+        if (detail := _model_unavailable_detail(str(err) for err in failed_record_errors if err)) is not None:
+            named = next((model_id for model_id in pinned_ids if model_id in detail), ", ".join(pinned_ids))
+            raise PinnedModelUnavailableError(f"pinned model {named} is unavailable ({row_id}): {detail}")
+    else:
+        candidates = [str(err) for err in failed_record_errors if err]
+        if isinstance(row.get("error"), str) and row["error"]:
+            if not _is_exempt_unattributed_error(row["error"], overrides=overrides, exempt_profiles=exempt_profile_set):
+                candidates.append(row["error"])
+        problems = row.get("problems")
+        if row.get("outcome") != Outcome.PASS.value and isinstance(problems, Iterable) and not isinstance(problems, str):
+            for item in problems:
+                text = str(item)
+                if text and not _is_exempt_unattributed_error(
+                    text, overrides=overrides, exempt_profiles=exempt_profile_set
+                ):
+                    candidates.append(text)
+        if (detail := _model_unavailable_detail(candidates)) is not None:
+            named = next((model_id for model_id in pinned_ids if model_id in detail), ", ".join(pinned_ids))
+            raise PinnedModelUnavailableError(f"pinned model {named} is unavailable ({row_id}): {detail}")
+
+    # 2. Validate resolved models on every non-seeded real model call of constrained roles.
+    mismatches: list[tuple[str, str, list[str]]] = []
+    if has_calls:
+        wrong_by_role: dict[tuple[str, str], list[str]] = {}
+        for call in calls:
+            expected = expected_for_call(call)
+            if expected is None:
+                continue
+            resolved = call.get("model")
+            if isinstance(resolved, str) and resolved and resolved != expected:
+                role = str(call.get("role") or "?")
+                bucket = wrong_by_role.setdefault((role, expected), [])
+                if resolved not in bucket:
+                    bucket.append(resolved)
+        mismatches = [(role, expected, wrong) for (role, expected), wrong in sorted(wrong_by_role.items())]
+    else:
+        models = row.get("models")
+        if not isinstance(models, Mapping):
+            return
+        for role, raw in sorted(models.items()):
+            expected = overrides[role] if role in overrides else expected_default
+            if expected is None:
+                continue
+            if isinstance(raw, str):
+                items = [raw] if raw else []
+            elif isinstance(raw, Iterable):
+                items = [name for name in raw if isinstance(name, str) and name]
+            else:
+                continue
+            wrong = [name for name in items if name != expected]
+            if wrong:
+                mismatches.append((str(role), expected, wrong))
+
     if mismatches:
         expected_set = {expected for _, expected, _ in mismatches}
         if len(expected_set) == 1:
@@ -226,24 +373,27 @@ def check_run_pinned_models(
     *,
     default_model: str | None,
     role_models: Mapping[str, str | None] | None = None,
-    ignored_by_id: Mapping[str, Mapping[str, frozenset[str]]] | None = None,
+    exempt_profiles: Iterable[str] = (),
     role_models_by_id: Mapping[str, Mapping[str, str | None]] | None = None,
+    exempt_profiles_by_id: Mapping[str, Iterable[str]] | None = None,
 ) -> None:
     """Check every row of a finished run against any requested pinned model ID(s)."""
     rows = result.get("dialogs") if "dialogs" in result else result.get("tasks", ())
     base_roles = dict(role_models or {})
+    base_profiles = tuple(exempt_profiles)
     per_id_roles = role_models_by_id or {}
-    per_id_ignored = ignored_by_id or {}
+    per_id_profiles = exempt_profiles_by_id or {}
     for row in rows or ():
         if not isinstance(row, Mapping):
             continue
         row_id = str(row.get("id") or "")
         merged_roles = {**base_roles, **dict(per_id_roles.get(row_id) or {})}
+        merged_profiles = (*base_profiles, *tuple(per_id_profiles.get(row_id) or ()))
         check_pinned_model_row(
             row,
             default_model=default_model,
             role_models=merged_roles,
-            ignored_models=per_id_ignored.get(row_id),
+            exempt_profiles=merged_profiles,
         )
 
 
@@ -271,6 +421,11 @@ def clip_errors(rows: list[dict[str, Any]]) -> None:
     for row in rows:
         if isinstance(row.get("error"), str):
             row["error"] = row["error"][:ERROR_TEXT_LIMIT]
+        calls = row.get("model_calls")
+        if isinstance(calls, list):
+            for call in calls:
+                if isinstance(call, dict) and isinstance(call.get("error"), str):
+                    call["error"] = call["error"][:ERROR_TEXT_LIMIT]
 
 
 # --- Database ------------------------------------------------------------------------------------------
@@ -1225,6 +1380,7 @@ def run_task(
             result["success"] = bool(result["success"] and not result["problems"])
         if step_workspaces:
             result["looper_commits"] = looper_commits(work_dir, task_id)
+        model_calls = extract_model_calls(records)
         if not result.get("success"):
             failed_errors = [str(r["error"]) for r in records
                              if r.get("status") == metrics.RECORD_FAILED and r.get("error")]
@@ -1237,8 +1393,9 @@ def run_task(
         result["problems"].append("cancelled at the spending cap")
     if timed_out:
         result["problems"].append(f"cancelled after {timeout:g} s")
-    row = {"id": task.id, **result, "duration_s": round(duration, 1), "stopped_by_cap": stopped_by_cap,
-           "timed_out": timed_out, "work_dir": str(work_dir), "wait_resumes": resumed}
+    row = {"id": task.id, **result, "model_calls": model_calls, "duration_s": round(duration, 1),
+           "stopped_by_cap": stopped_by_cap, "timed_out": timed_out, "work_dir": str(work_dir),
+           "wait_resumes": resumed}
     if task.acceptance_checks:
         row["acceptance_checks"] = task.acceptance_checks
     # A task cancelled at the cap or after its timeout is not scored: what it delivered says nothing of the model.
@@ -1697,8 +1854,10 @@ def run(
             if register is not None:
                 api.post("/api/v1/agent_settings/update_system", {"values": {
                     "profile_id": chosen["profile_id"], "run_budget_usd": max_budget_usd}})["result"]
+            worker_profile_name: str | None = None
             if worker_agent is not None:
                 worker = register_agent(api, worker_agent)
+                worker_profile_name = str(worker.get("name") or "") or None
                 require_claude(mode, real_claude, [worker.get("runtime_type")])
                 api.post("/api/v1/agent_settings/update_role", {
                     "role": "worker", "values": {"profile_id": worker["profile_id"],
@@ -1730,7 +1889,10 @@ def run(
                 task = tasks_by_id.get(str(row.get("id") or ""))
                 overrides = (_task_role_overrides(task, worker_agent=worker_agent) if task is not None
                              else ({"worker": None} if worker_agent is not None else {}))
-                check_pinned_model_row(row, default_model=pinned_default, role_models=overrides)
+                exempt = (worker_profile_name,) if worker_profile_name else ()
+                check_pinned_model_row(
+                    row, default_model=pinned_default, role_models=overrides, exempt_profiles=exempt
+                )
 
             _, stopped = run_suite(
                 tasks,

@@ -1378,7 +1378,9 @@ flight: while others run, a case starts only when what is spent plus the
 1 in real mode, since `--max-budget-usd` caps each Claude call and a case makes
 several) of every case in flight and of this one is within the cap (a case
 alone is cut at the cap, as before). On Ctrl-C the cases in flight cancel their
-tasks and end before the run writes its file. More jobs load the machine and the
+tasks and end before the run writes its file. When a pinned-model check stops
+the run, with `--jobs` > 1 cases already started run to completion after the
+stop. More jobs load the machine and the
 model's rate limit, so keep `--task-timeout` generous on a busy host.
 
 Each compares with the committed baseline of its model, or with a run of the

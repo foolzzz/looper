@@ -312,53 +312,82 @@ def _ran(group: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     return [row for row in group if outcome(row) != SKIPPED]
 
 
-def _role_models(groups: Mapping[str, list[Mapping[str, Any]]], task_ids: Iterable[str]) -> dict[str, set[str]]:
-    """Resolved model names recorded per role across non-skipped rows of ``task_ids``."""
+def _case_role_models(group: Iterable[Mapping[str, Any]]) -> dict[str, set[str]]:
+    """Resolved model names recorded per role across non-skipped rows of one case."""
     by_role: dict[str, set[str]] = {}
-    for task_id in task_ids:
-        for row in groups.get(task_id, ()):
-            if outcome(row) == SKIPPED:
+    for row in group:
+        if outcome(row) == SKIPPED:
+            continue
+        models = row.get("models")
+        if not isinstance(models, Mapping):
+            continue
+        for role, names in models.items():
+            if isinstance(names, str):
+                items = [names] if names else []
+            elif isinstance(names, Iterable):
+                items = [name for name in names if isinstance(name, str) and name]
+            else:
                 continue
-            models = row.get("models")
-            if not isinstance(models, Mapping):
-                continue
-            for role, names in models.items():
-                if isinstance(names, str):
-                    items = [names] if names else []
-                elif isinstance(names, Iterable):
-                    items = [name for name in names if isinstance(name, str) and name]
-                else:
-                    continue
-                if items:
-                    by_role.setdefault(str(role), set()).update(items)
+            if items:
+                by_role.setdefault(str(role), set()).update(items)
     return by_role
+
+
+def _case_model_diffs(
+    new_groups: Mapping[str, list[Mapping[str, Any]]],
+    base_groups: Mapping[str, list[Mapping[str, Any]]],
+) -> dict[str, tuple[list[str], dict[str, tuple[str, str]]]]:
+    """Per-shared-case compared roles and differing role model pairs."""
+    per_case: dict[str, tuple[list[str], dict[str, tuple[str, str]]]] = {}
+    for task_id in new_groups:
+        if task_id not in base_groups:
+            continue
+        before, after = _case_role_models(base_groups[task_id]), _case_role_models(new_groups[task_id])
+        compared_roles = sorted(before.keys() & after.keys())
+        diffs: dict[str, tuple[str, str]] = {}
+        for role in compared_roles:
+            old_set, new_set = before[role], after[role]
+            if old_set == new_set:
+                continue
+            removed, added = sorted(old_set - new_set), sorted(new_set - old_set)
+            old_text = ", ".join(removed if removed and added else sorted(old_set))
+            new_text = ", ".join(added if removed and added else sorted(new_set))
+            diffs[role] = (old_text, new_text)
+        if diffs:
+            per_case[task_id] = (compared_roles, diffs)
+    return per_case
 
 
 def _model_diff(new_groups: Mapping[str, list[Mapping[str, Any]]],
                 base_groups: Mapping[str, list[Mapping[str, Any]]]) -> str | None:
-    """When shared cases ran different resolved models for a role, name the difference; else None."""
+    """When any shared case ran different resolved models for a role, name the difference; else None."""
     shared = [task_id for task_id in new_groups if task_id in base_groups]
     if not shared:
         return None
-    before, after = _role_models(base_groups, shared), _role_models(new_groups, shared)
-    compared_roles = sorted(before.keys() & after.keys())
-    diffs: dict[str, tuple[str, str]] = {}
-    for role in compared_roles:
-        old_set, new_set = before[role], after[role]
-        if old_set == new_set:
-            continue
-        removed, added = sorted(old_set - new_set), sorted(new_set - old_set)
-        old_text = ", ".join(removed if removed and added else sorted(old_set))
-        new_text = ", ".join(added if removed and added else sorted(new_set))
-        diffs[role] = (old_text, new_text)
-    if not diffs:
+    per_case = _case_model_diffs(new_groups, base_groups)
+    if not per_case:
         return None
-    pairs = set(diffs.values())
-    if len(pairs) == 1 and len(diffs) == len(compared_roles):
-        old_text, new_text = next(iter(pairs))
-        return f"model differs: {old_text} → {new_text}"
-    parts = ", ".join(f"{role}: {old_text} → {new_text}" for role, (old_text, new_text) in diffs.items())
-    return f"model differs: {parts}"
+    # If every shared case had the exact same role diffs, use the concise suite-level wording.
+    if len(per_case) == len(shared):
+        unique_diffs = {tuple(sorted(diffs.items())) for _, diffs in per_case.values()}
+        if len(unique_diffs) == 1:
+            diffs = next(iter(per_case.values()))[1]
+            pairs = set(diffs.values())
+            if len(pairs) == 1 and all(len(diffs) == len(compared) for compared, _ in per_case.values()):
+                old_text, new_text = next(iter(pairs))
+                return f"model differs: {old_text} → {new_text}"
+            parts = ", ".join(f"{role}: {old_text} → {new_text}" for role, (old_text, new_text) in diffs.items())
+            return f"model differs: {parts}"
+    case_parts = []
+    for task_id, (compared_roles, diffs) in per_case.items():
+        pairs = set(diffs.values())
+        if len(pairs) == 1 and len(diffs) == len(compared_roles):
+            old_text, new_text = next(iter(pairs))
+            case_parts.append(f"{task_id}: {old_text} → {new_text}")
+        else:
+            inner = ", ".join(f"{role}: {old_text} → {new_text}" for role, (old_text, new_text) in diffs.items())
+            case_parts.append(f"{task_id} ({inner})")
+    return "model differs: " + ", ".join(case_parts)
 
 
 def _regression_notes(new: Mapping[str, Any], base: Mapping[str, Any]) -> list[str]:
@@ -366,31 +395,33 @@ def _regression_notes(new: Mapping[str, Any], base: Mapping[str, Any]) -> list[s
     if "dialogs" in new:
         return []
     new_groups, base_groups = _by_id(new), _by_id(base)
-    if _model_diff(new_groups, base_groups) is not None:
-        return []
     shared = [task_id for task_id in new_groups if task_id in base_groups]
+    differing = set(_case_model_diffs(new_groups, base_groups))
+    comparable = [task_id for task_id in shared if task_id not in differing]
     lines = []
-    if shared:
-        before = {task_id: base_groups[task_id] for task_id in shared}
-        after = {task_id: new_groups[task_id] for task_id in shared}
-        old_interval, new_interval = wilson(*_suite_passes(before)), wilson(*_suite_passes(after))
-        if old_interval and new_interval and (old_interval[1] < new_interval[0] or new_interval[1] < old_interval[0]):
-            lines.append("- 回退")
-        regressed = [task_id for task_id in shared
+    if comparable:
+        if not differing:
+            before = {task_id: base_groups[task_id] for task_id in shared}
+            after = {task_id: new_groups[task_id] for task_id in shared}
+            old_interval, new_interval = wilson(*_suite_passes(before)), wilson(*_suite_passes(after))
+            if old_interval and new_interval and (old_interval[1] < new_interval[0] or new_interval[1] < old_interval[0]):
+                lines.append("- 回退")
+        regressed = [task_id for task_id in comparable
                      if len(_ran(base_groups[task_id])) >= 2 and len(_ran(new_groups[task_id])) >= 2
                      and _ran(base_groups[task_id]) and all(outcome(row) == Outcome.PASS for row in _ran(base_groups[task_id]))
                      and any(outcome(row) == Outcome.FAIL for row in new_groups[task_id])]
         if regressed:
             lines.append("- 用例回退: " + ", ".join(regressed))
-        old_cost = _passing_mean([row for task_id in shared for row in base_groups[task_id]], "cost_usd")
-        new_cost = _passing_mean([row for task_id in shared for row in new_groups[task_id]], "cost_usd")
-        old_attempts = _passing_mean([row for task_id in shared for row in base_groups[task_id]], "attempts")
-        new_attempts = _passing_mean([row for task_id in shared for row in new_groups[task_id]], "attempts")
-        cost_up = (old_cost is not None and new_cost is not None
-                   and ((old_cost == 0 and new_cost > 0) or (old_cost > 0 and new_cost + 1e-9 >= old_cost * 1.25)))
-        attempts_up = old_attempts is not None and new_attempts is not None and new_attempts + 1e-9 >= old_attempts + 0.5
-        if cost_up or attempts_up:
-            lines.append("- 代价回退")
+        if not differing:
+            old_cost = _passing_mean([row for task_id in shared for row in base_groups[task_id]], "cost_usd")
+            new_cost = _passing_mean([row for task_id in shared for row in new_groups[task_id]], "cost_usd")
+            old_attempts = _passing_mean([row for task_id in shared for row in base_groups[task_id]], "attempts")
+            new_attempts = _passing_mean([row for task_id in shared for row in new_groups[task_id]], "attempts")
+            cost_up = (old_cost is not None and new_cost is not None
+                       and ((old_cost == 0 and new_cost > 0) or (old_cost > 0 and new_cost + 1e-9 >= old_cost * 1.25)))
+            attempts_up = old_attempts is not None and new_attempts is not None and new_attempts + 1e-9 >= old_attempts + 0.5
+            if cost_up or attempts_up:
+                lines.append("- 代价回退")
     return lines
 
 

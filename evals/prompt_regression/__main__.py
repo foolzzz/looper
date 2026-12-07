@@ -413,8 +413,7 @@ def _dialogs(args: argparse.Namespace) -> int:
                 result,
                 default_model=pinned,
                 role_models=role_models,
-                ignored_by_id=dialogs.SEEDED_DIALOG_MODELS,
-                role_models_by_id={"session_profile_switch": {"manager": None}} if args.switch_agent else {},
+                exempt_profiles_by_id={"session_profile_switch": (dialogs.SWITCH,)} if args.switch_agent else None,
             )
         _report(result, path, args, is_dialogs=True)
     except runner.EvalError as exc:
