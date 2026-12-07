@@ -322,7 +322,13 @@ class DshStream:
         if kind == NO_TOOLS_AUDIT and self.no_tools:
             # The bootstrap's own line, never part of the model's text: it is a top-level record of the stream.
             self._audits.append(raw)
-            return []
+            keys = raw.get("keys")
+            valid_keys = isinstance(keys, list) and all(isinstance(k, str) for k in keys)
+            return [{"type": "system", "subtype": NO_TOOLS_AUDIT, **self._base(),
+                     "seq": _count(raw.get("seq")),
+                     "path": self._bounded(self._redact(raw["path"])) if isinstance(raw.get("path"), str) else None,
+                     "model": self._bounded(self._redact(raw["model"])) if isinstance(raw.get("model"), str) else None,
+                     "keys": [self._bounded(self._redact(k)) for k in keys] if valid_keys else None}]
         if kind == "tool_call" and self.no_tools:
             self._error("DSH reported a tool call in a tool-less run")
         if kind == "tool_call" and isinstance(raw.get("callId"), str) and isinstance(raw.get("tool"), str):

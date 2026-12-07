@@ -170,6 +170,20 @@ def test_g2_a_tool_call_in_a_tool_less_stream_fails_the_run(tmp_path):
     assert _result(worker, called)["is_error"] is False
 
 
+def test_g2_request_audit_persists_as_body_free_system_event_only_when_tool_less(tmp_path):
+    from looper.agents.processor import typed_events
+
+    launch = _tool_less(tmp_path, AgentType.MEMORY_RETRO, Access.ADVISOR)
+    stream = dsh.DshStream(model=launch.model, require_session=True, no_tools=True, root_only=True)
+    emitted = stream.translate(AUDIT)
+    assert emitted == [{"type": "system", "subtype": dsh.NO_TOOLS_AUDIT, "seq": 1, "path": "/v1/messages",
+                        "model": "deepseek-flash", "keys": list(AUDIT["keys"])}]
+    assert typed_events(emitted[0]) == emitted[0]
+    worker = _run_launch(tmp_path)
+    other = dsh.DshStream(model=worker.model, require_session=True, no_tools=False)
+    assert not any(ev.get("subtype") == dsh.NO_TOOLS_AUDIT for ev in other.translate(AUDIT))
+
+
 # G3: the model sees Looper's text and nothing else.
 
 @pytest.mark.parametrize("role, access", ROLES)

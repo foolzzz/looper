@@ -1,0 +1,3 @@
+### Internal
+
+- **Memory retrospective evaluation harness**: made `evals.processor` (`memory_retro_*`) evaluate explicit profiles across both Claude Code and DSH runtimes (deriving the expected model from the bound profile or `--retro-expected-model`, persisting a body-free `looper_request_audit` system event for tool-less DSH runs while keeping `models_verified: false`, inspecting private `llm_records` rows directly for missing records or kept bodies, separating `raw`/`filtered`/`final` stages so forbidden raw candidates fail even when filtered, computing pass-line metrics from recorded fields, and adding `--runtime-root` plus 3 synthetic cases: `memory_retro_secret`, `memory_retro_cross_project`, and `memory_retro_operator_preference`).
