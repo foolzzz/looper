@@ -1,0 +1,264 @@
+{
+  "looper/agents/consult.py": [
+    {
+      "args": [
+        "replace(settings, max_budget_usd=budget)"
+      ],
+      "keywords": {
+        "role": "agent",
+        "access": "Access.CONSULT"
+      },
+      "use_id": "'consult'"
+    }
+  ],
+  "looper/agents/cost_guard.py": [
+    {
+      "args": [
+        "settings"
+      ],
+      "keywords": {
+        "role": "role"
+      },
+      "use_id": "use_id"
+    }
+  ],
+  "looper/agents/model_uses.py": [
+    {
+      "args": [
+        "settings"
+      ],
+      "keywords": {
+        "role": "use.role"
+      },
+      "use_id": "use.id"
+    },
+    {
+      "args": [
+        "settings"
+      ],
+      "keywords": {
+        "role": "use.role"
+      },
+      "use_id": "use.id"
+    }
+  ],
+  "looper/agents/outbound_hook.py": [
+    {
+      "args": [
+        "settings"
+      ],
+      "keywords": {
+        "role": "AgentType.MANAGER"
+      },
+      "use_id": "'manager'"
+    }
+  ],
+  "looper/agents/processor.py": [
+    {
+      "args": [
+        "settings"
+      ],
+      "keywords": {
+        "role": "role",
+        "access": "None if role is AgentType.PROCESSOR else Access.ADVISOR"
+      },
+      "use_id": "use_id"
+    }
+  ],
+  "looper/agents/prompt_preview.py": [
+    {
+      "args": [
+        "settings"
+      ],
+      "keywords": {
+        "knowledge": "knowledge",
+        "role": "agent"
+      },
+      "use_id": "'prompt_preview'"
+    }
+  ],
+  "looper/agents/spawn.py": [
+    {
+      "args": [
+        "replace(settings, max_budget_usd=cap)"
+      ],
+      "keywords": {
+        "role": "child.role",
+        "access": "access"
+      },
+      "use_id": "child.use_id"
+    }
+  ],
+  "looper/agents/subagents.py": [
+    {
+      "args": [
+        "settings"
+      ],
+      "keywords": {
+        "role": "AgentType.EXPLORER",
+        "access": "Access.EXPLORE"
+      },
+      "use_id": "'explorer'"
+    },
+    {
+      "args": [
+        "settings"
+      ],
+      "keywords": {
+        "role": "AgentType.EXPLORER",
+        "access": "Access.EXPLORE"
+      },
+      "use_id": "'explorer'"
+    },
+    {
+      "args": [
+        "replace(settings, max_budget_usd=row['budget_usd'])"
+      ],
+      "keywords": {
+        "role": "AgentType.EXPLORER",
+        "access": "Access.EXPLORE"
+      },
+      "use_id": "'explorer'"
+    }
+  ],
+  "looper/agents/tiers/background_side_run.py": [
+    {
+      "args": [
+        "override_settings",
+        "EMPTY_LIBRARY"
+      ],
+      "keywords": {
+        "role": "AgentType.MANAGER",
+        "access": "Access.READ_ONLY"
+      },
+      "use_id": "'manager.background'"
+    }
+  ],
+  "looper/agents/tiers/gate_side_run.py": [
+    {
+      "args": [
+        "override_settings",
+        "EMPTY_LIBRARY",
+        "knowledge"
+      ],
+      "keywords": {
+        "role": "AgentType.PLANNER",
+        "access": "Access.READ_ONLY",
+        "read_dirs": "tuple((s.workspace.path for s in plan.steps if s.isolated and s.workspace is not None))"
+      },
+      "use_id": "'gate'"
+    }
+  ],
+  "looper/agents/tiers/manager.py": [
+    {
+      "args": [
+        "agent_settings",
+        "library"
+      ],
+      "keywords": {
+        "role": "AgentType.MANAGER",
+        "access": "Access.PLATFORM_TOOLS if restricted else None"
+      },
+      "use_id": "'manager.background' if background else 'manager'"
+    },
+    {
+      "args": [
+        "await self._load_agent_settings()"
+      ],
+      "keywords": {
+        "role": "AgentType.MANAGER"
+      },
+      "use_id": "'manager'"
+    },
+    {
+      "args": [
+        "await self._load_agent_settings(wait=False)"
+      ],
+      "keywords": {
+        "role": "AgentType.MANAGER"
+      },
+      "use_id": "'manager'"
+    }
+  ],
+  "looper/agents/tiers/planner.py": [
+    {
+      "args": [
+        "agent_settings",
+        "library",
+        "knowledge"
+      ],
+      "keywords": {
+        "role": "AgentType.PLANNER",
+        "read_dirs": "tuple((step.workspace.path for step in plan.steps if step.isolated and step.workspace is not None))"
+      },
+      "use_id": "'gate' if kind is TurnKind.GATE else 'planner'"
+    }
+  ],
+  "looper/agents/tiers/planner_budget.py": [
+    {
+      "args": [
+        "config"
+      ],
+      "keywords": {
+        "role": "role"
+      },
+      "use_id": "role.value"
+    }
+  ],
+  "looper/agents/tiers/task_manager.py": [
+    {
+      "args": [],
+      "keywords": {
+        "settings": "settings",
+        "library": "library",
+        "role": "None",
+        "access": "Access.FULL if direct else Access.READ_ONLY",
+        "tool_hook": "hook"
+      },
+      "use_id": "'task_manager'"
+    },
+    {
+      "args": [],
+      "keywords": {
+        "settings": "settings",
+        "library": "EMPTY_LIBRARY",
+        "role": "AgentType.TASK_MANAGER",
+        "access": "Access.FULL if direct else Access.READ_ONLY"
+      },
+      "use_id": "'task_manager'"
+    }
+  ],
+  "looper/agents/tiers/worker.py": [
+    {
+      "args": [
+        "settings"
+      ],
+      "keywords": {
+        "role": "agent"
+      },
+      "use_id": "agent.value"
+    },
+    {
+      "args": [
+        "agent_settings",
+        "library",
+        "knowledge"
+      ],
+      "keywords": {
+        "role": "AgentType.REVIEWER if is_verify else AgentType.WORKER"
+      },
+      "use_id": "'reviewer' if is_verify else 'worker'"
+    },
+    {
+      "args": [
+        "agent_settings",
+        "library",
+        "knowledge"
+      ],
+      "keywords": {
+        "role": "AgentType.REVIEWER if is_verify else AgentType.WORKER"
+      },
+      "use_id": "'reviewer' if is_verify else 'worker'"
+    }
+  ]
+}

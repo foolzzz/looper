@@ -15,13 +15,18 @@ from tests.db_support import DSN, run_db
 FIXTURE = Path(__file__).parent / "fixtures/message_collection_off_bridge.json"
 
 
-# The recorded items stay the fixed revision's (the provenance test below reproduces them from it). The one tool whose
-# schema gained ``start`` and the export tool description now names v5. Their current digests are listed here.
-TOOL_DIGEST_UPDATES = {
+# Keep the historical fixture reproducible and record intentional schema changes separately.
+# The export tool description now names v5.
+UPDATED_TOOL_DIGESTS = {
     "tool/client/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
     "tool/manager/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
     "tool/client/looper_task_create": "278646a1aa9d3040333d93ab096462aa0fd4c7dd51585a8f4b9cbc9620e1b9fe",
     "tool/manager/looper_task_create": "4bd0595f380fccb800d9502db18f359ad4294a9e22c29c19966e59abf051e9a3",
+    "tool/client/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
+    "tool/manager/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
+    "tool/client/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
+    "tool/manager/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
+    "tool/room/looper_room_post": "316c732ca47b3f1f2981058f942078c20e8b26c618e259d0546fdfa2c9f03546",
 }
 
 
@@ -32,9 +37,9 @@ def test_existing_surface_matches_fixed_revision_per_item(mode):
     assert expected["baseline_revision"] == BASELINE
     actual = snapshot()
     assert actual.keys() == expected["items"].keys()
-    assert TOOL_DIGEST_UPDATES.keys() <= actual.keys()
+    assert UPDATED_TOOL_DIGESTS.keys() <= actual.keys()
     for name, digest in actual.items():
-        assert digest == TOOL_DIGEST_UPDATES.get(name, expected["items"][name]), (mode, name)
+        assert digest == UPDATED_TOOL_DIGESTS.get(name, expected["items"][name]), (mode, name)
 
 
 def test_off_bridge_fixture_provenance_is_pinned():

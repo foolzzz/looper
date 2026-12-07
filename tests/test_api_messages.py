@@ -315,7 +315,7 @@ async def _responses_surfaces(root):
         catalog=(CatalogModel('test-model[1m]', context_window=128000),))
     profile = resolved_profile('profile-test', 'Test profile', RuntimeSpec('rt-api', 'API', 'api',
         capabilities=runtime.capabilities), provider, 'test-model[1m]', 'high', custom_prompt='Custom instructions')
-    launch = Launch(AgentSettings(profile=profile), role=AgentType.MANAGER)
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.MANAGER, use_id="manager")
     prompt_file = root / '.local' / 'prompts' / 'source.md'
     prompt_file.parent.mkdir(parents=True, exist_ok=True)
     prompt_file.write_text('Custom instructions\n\nLooper instructions\n')
@@ -336,7 +336,8 @@ async def _responses_surfaces(root):
     # assembly is outside this codec change and remains at the recorded source.
     values['cli_launch_builders'] = {}
     for name, adapter in sorted(runtimes.ADAPTERS.items()):
-        if name == 'api':
+        # Agy was added after the recorded baseline. Its CLI contract is pinned in test_agy_runtime.
+        if name in {'api', 'agy'}:
             continue
         for method in ('launch_args', 'resident_command', 'run_command', 'resume_args', 'environment'):
             fn = getattr(type(adapter), method)
@@ -355,7 +356,7 @@ async def _responses_surfaces(root):
             base_url='' if name == 'grok' else provider.base_url)
         cli_profile = resolved_profile('cli-test', 'CLI profile', RuntimeSpec('rt-cli', name, name,
             capabilities=adapter.capabilities), account, cli_model, 'high')
-        cli_launch = Launch(AgentSettings(profile=cli_profile), role=AgentType.MANAGER)
+        cli_launch = Launch(AgentSettings(profile=cli_profile), role=AgentType.MANAGER, use_id="manager")
         values['cli_launch_args'][name] = [part.replace(repository, '<repository>')
             for part in adapter.launch_args(cli_launch)]
     values['platform_tool_boundaries'] = {name: hashlib.sha256(inspect.getsource(value).encode()).hexdigest()

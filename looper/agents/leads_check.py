@@ -319,6 +319,7 @@ async def check(kind: str, items: list[dict[str, Any]], *, messages: Mapping[int
     shown = sum(1 for ref in refs if ref[:1] == "X")
     ref = {**reference, "items": len(items), "shown": shown}
     called = await call(ProcessorCall(
+        use_id="leads_check",
         owner=owner, instructions=INSTRUCTIONS, input_text=text, input_ref=ref, quiet_word=extraction.QUIET_WORD,
         budget_usd=budget_usd, timeout_s=timeout_s, runtime_root=runtime_root, claude_bin=claude_bin,
         contract=CONTRACT, role=AgentType.LEADS_CHECK,

@@ -1,0 +1,17 @@
+services:
+  looper:
+    entrypoint: ["python", "/opt/looper-acceptance/serve.py"]
+    environment:
+      - ACCEPTANCE_PHASE
+      - ACCEPTANCE_RECEIVER_PORT
+      - ACCEPTANCE_FAULT
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./docker/acceptance:/opt/looper-acceptance:ro
+      - acceptance_project:/home/looper
+    healthcheck:
+      test: ["CMD", "python", "/opt/looper-acceptance/health.py"]
+
+volumes:
+  acceptance_project:

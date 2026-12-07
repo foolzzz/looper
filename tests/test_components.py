@@ -296,6 +296,51 @@ def test_seat_tool_schema_changes_are_detected_from_target_sources(component_tre
     assert decide(target, running, [], True).kind is UpgradeKind.FULL
 
 
+@pytest.mark.parametrize(("before", "after"), [
+    ('"files": {"type": "array", "description":',
+     '"files": {"type": "array", "items": {"type": "string"}, "description":'),
+    ('            "peek": {"type": "boolean", "description": "Read without marking them read."},\n', ""),
+], ids=["room-array-items-added", "seat-parameter-removed"])
+def test_seat_tool_declaration_changes_plan_full_upgrade(component_tree: Path, before: str, after: str):
+    relative = "looper/agents/ops/room.py"
+    source = component_tree / relative
+    current = source.read_text()
+    if after:
+        # Reconstruct the room array parameter's declaration before it gained an item type.
+        assert current.count(after) == 1
+        source.write_text(current.replace(after, before, 1))
+        _git(component_tree, "add", relative)
+        _git(component_tree, "commit", "-q", "-m", "room array without item types")
+
+    running = manifest_from_git(component_tree, "HEAD")
+    original = source.read_text()
+    assert original.count(before) == 1
+    source.write_text(original.replace(before, after, 1))
+    _git(component_tree, "add", relative)
+    _git(component_tree, "commit", "-q", "-m", "change a seat tool declaration")
+    target = manifest_from_git(component_tree, "HEAD")
+
+    keepers = [Keeper(tuple(running.adoption["keeper_protocols"]))]
+    assert decide(target, running, keepers, keeper_mode=True).kind is UpgradeKind.FULL
+    assert target.adoption != running.adoption
+    for role in ("worker", "reviewer"):
+        assert target.adoption["seat_tools"][role] != running.adoption["seat_tools"][role]
+
+
+def test_non_tool_control_plane_change_preserves_seat_fingerprints(component_tree: Path):
+    running = manifest_from_git(component_tree, "HEAD")
+    relative = "looper/agents/tiers/planner.py"
+    source = component_tree / relative
+    source.write_text(source.read_text() + "\n# Non-tool control-plane change.\n")
+    _git(component_tree, "add", relative)
+    _git(component_tree, "commit", "-q", "-m", "change a non-tool source file")
+    target = manifest_from_git(component_tree, "HEAD")
+
+    assert target.adoption["seat_tools"] == running.adoption["seat_tools"]
+    keepers = [Keeper(tuple(running.adoption["keeper_protocols"]))]
+    assert decide(target, running, keepers, keeper_mode=True).kind is UpgradeKind.CONTROL_PLANE
+
+
 @pytest.mark.parametrize("relative, expected", [
     ("docs/guide.md", UpgradeKind.NOOP),
     ("web/src/App.tsx", UpgradeKind.WEB_ONLY),

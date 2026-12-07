@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -215,6 +217,83 @@ def test_worker_cursor_retry_requires_progress_in_failed_attempt(
     assert [event["attempt"] for event in retries] == list(range(1, len(retry_modes) + 1))
     assert result["status"] == ("completed" if mode in ("once", "three") else "failed")
     assert all(not Path(call["tmpdir"]).exists() for call in invocations)
+
+
+def test_worker_cursor_retry_stops_when_confinement_is_refused(tmp_path, monkeypatch, agent_db: Any):
+    from looper.agents.process_confinement import ConfinementError, ConfinementReason
+
+    launch, calls = _stand_in(tmp_path, monkeypatch, "once")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=launch.settings))
+    _worker_row(monkeypatch, {"system_prompt": "ROLE", "timeout_seconds": 15, "max_turns": 0})
+    work = tmp_path / "work"
+    work.mkdir()
+    root = tmp_path / "runtime"
+    scopes = []
+
+    async def prepare(command, *, env, runtime_root, project_id, **kwargs):
+        scopes.append((runtime_root, project_id))
+        if len(scopes) == 2:
+            raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED, "Synthetic preflight rejected")
+        return SimpleNamespace(argv=["/usr/bin/env", *command], environment=env,
+                               record={"mode": "enforced", "reason": "ok"})
+
+    monkeypatch.setattr(worker.worker_confinement, "prepare", prepare)
+
+    async def run():
+        pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=root)
+        monkeypatch.setattr(pool, "_task_project",
+                            AsyncMock(return_value={"id": "project", "name": "Project", "work_dir": str(work)}))
+        async with asyncio.timeout(30):
+            return await pool._execute(_step_envelope(work, verify=False))
+
+    result = asyncio.run(run())
+    assert scopes == [(root, "project"), (root, "project")]
+    assert len(calls.read_text().splitlines()) == 1
+    assert result["process_confinement"]["reason"] == "preflight_failed"
+    assert agent_db.finish_record.await_count == 1
+
+
+@pytest.mark.installed
+@pytest.mark.darwin_kernel
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt required")
+def test_worker_cursor_retry_passes_live_confinement_preflight(tmp_path, monkeypatch, agent_db):
+    from looper.agents import process_confinement, worker_confinement
+
+    probe = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                           capture_output=True, text=True, timeout=5)
+    if probe.returncode and "Operation not permitted" in probe.stderr:
+        pytest.skip("Seatbelt cannot be applied inside the current sandbox")
+    assert probe.returncode == 0, probe.stderr
+    launch, calls = _stand_in(tmp_path, monkeypatch, "once")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=launch.settings))
+    _worker_row(monkeypatch, {"system_prompt": "ROLE", "timeout_seconds": 15, "max_turns": 0})
+    monkeypatch.setattr(worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}))
+    monkeypatch.setattr(worker_confinement.vault, "sandbox_denials",
+                        AsyncMock(return_value=worker_confinement.vault.SandboxDenials()))
+    work = tmp_path / "work"
+    work.mkdir()
+    root = tmp_path / "runtime"
+    host = worker_confinement.Host(root / "ops" / "server.toml", "postgresql://localhost:5432/synthetic", 8000)
+    preflight = process_confinement.preflight
+    results = []
+
+    def check(**kwargs):
+        result = preflight(**kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(process_confinement, "preflight", check)
+
+    async def run():
+        pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=root, confinement_host=host)
+        async with asyncio.timeout(30):
+            return await pool._execute(_step_envelope(work, verify=False))
+
+    assert asyncio.run(run())["status"] == "completed"
+    assert results == [True, True]
+    first, retry = (json.loads(line) for line in calls.read_text().splitlines())
+    assert retry["argv"] == first["argv"] + ["--resume", "chat-retry"]
 
 
 @pytest.mark.parametrize(("mode", "wrapped", "attempts"), [

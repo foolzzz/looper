@@ -349,7 +349,7 @@ def test_outside_mode_run_record(monkeypatch, source):
         chosen = model_modes.CLAUDE["explorer"]
         settings = await load_agent_settings(AgentType.WORKER, profile_id=chosen, static=True)
         async def record(settings):
-            launch = Launch(settings, role=AgentType.WORKER)
+            launch = Launch(settings, role=AgentType.WORKER, use_id="worker")
             recorder = ClaudeRunRecorder(agent_id="worker-fixture", task_id=None, command=[], cwd=".",
                                          input_text="fixture", launch=launch, choice_source=ChoiceSource(source))
             await recorder.start()
@@ -428,11 +428,196 @@ def test_unavailable_mode_audit_keeps_the_run_record(monkeypatch):
         settings = await load_agent_settings(AgentType.WORKER, profile_id=model_modes.CLAUDE["explorer"], static=True)
         monkeypatch.setattr(mode_selection, "assignment_for", AsyncMock(side_effect=asyncpg.InterfaceError("fixture")))
         recorder = ClaudeRunRecorder(agent_id="worker-example", task_id=None, command=[], cwd=".",
-                                     input_text="sample", launch=Launch(settings, role=AgentType.WORKER))
+                                     input_text="sample", launch=Launch(settings, role=AgentType.WORKER, use_id="worker"))
         await recorder.start()
         record = await llm_records.get_record(recorder.record_id, pool=pool)
         assert record["agent_id"] == "worker-example"
         assert "mode_selection" not in record
         await recorder.end_left_open()
+
+    run_db(check, monkeypatch)
+
+
+def test_record_launch_and_selection_for_record_mark_only_inside_the_context(monkeypatch):
+    from looper.agents.agent_settings import AgentType, Launch, load_agent_settings
+    from looper.agents.mode_selection import ChoiceSource, record_launch, selection_for_record
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        settings = await load_agent_settings(
+            AgentType.WORKER, profile_id=model_modes.CLAUDE["explorer"], static=True)
+        launch = Launch(settings, role=AgentType.WORKER, use_id="worker")
+        assert await selection_for_record(pool) is None
+        with record_launch(launch, ChoiceSource.PLANNER):
+            marked = await selection_for_record(pool)
+        assert marked == {
+            "outside_mode": True, "mode_id": "claude", "use_id": "worker",
+            "assigned_profile_id": model_modes.CLAUDE["worker"],
+            "chosen_profile_id": model_modes.CLAUDE["explorer"],
+            "source": "planner", "runtime_differs": False, "provider_differs": False,
+        }
+        assert await selection_for_record(pool) is None
+        with record_launch(None, ChoiceSource.PLANNER):
+            assert await selection_for_record(pool) is None
+
+    run_db(check, monkeypatch)
+
+
+def test_check_manager_choices_refuses_a_role_profile_off_the_api(monkeypatch):
+    from looper.agents.mode_selection import check_manager_choices
+    from looper.agents.ops import API_CHANNEL, OpError, Turn
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+        chosen = model_modes.CLAUDE["explorer"]
+        turn = Turn(channel="lark", chat="oc-mode")
+        with pytest.raises(OpError) as refusal:
+            await check_manager_choices(turn, {"processor": chosen}, task_id="task-mode")
+        assert refusal.value.details["reason"] == "outside_model_mode"
+        assert refusal.value.details["allowed_profile_ids"] == [model_modes.CLAUDE["processor.subscription"]]
+        saved = await pool.fetchrow(
+            "SELECT selection->>'use_id' AS use_id, selection->>'source' AS source "
+            "FROM model_mode_refusals WHERE task_id = 'task-mode'")
+        assert (saved["use_id"], saved["source"]) == ("processor.subscription", "role")
+        await check_manager_choices(Turn(channel=API_CHANNEL, chat="api"), {"processor": chosen})
+        assert await pool.fetchval("SELECT count(*) FROM model_mode_refusals") == 1
+
+    run_db(check, monkeypatch)
+
+
+def test_schedule_override_is_refused_while_the_mode_is_strict(monkeypatch):
+    from types import SimpleNamespace
+
+    from looper.agents.mode_selection import ChoiceSource
+    from looper.agents.ops import API_CHANNEL, Call, OpError, Turn
+    from looper.agents.ops.schedules import _check_model_mode
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        chosen = model_modes.CLAUDE["explorer"]
+        overrides = {"profile_overrides": {"worker": chosen}}
+        chat = Call(arguments={}, turn=Turn(channel="lark", chat="oc-mode"), platform=SimpleNamespace())
+        assert await _check_model_mode(chat, overrides) is ChoiceSource.ROLE
+        assert await pool.fetchval("SELECT count(*) FROM model_mode_refusals") == 0
+        await model_modes.update_mode("claude", strict=True)
+        with pytest.raises(OpError) as refusal:
+            await _check_model_mode(chat, overrides)
+        assert refusal.value.details["reason"] == "outside_model_mode"
+        assert refusal.value.details["allowed_profile_ids"] == [model_modes.CLAUDE["worker"]]
+        assert await pool.fetchval("SELECT selection->>'source' FROM model_mode_refusals") == "role"
+        api = Call(arguments={}, turn=Turn(channel=API_CHANNEL, chat="api"), platform=SimpleNamespace())
+        assert await _check_model_mode(api, overrides) is None
+        assert await _check_model_mode(chat, {"profile_overrides": {"worker": model_modes.CLAUDE["worker"]}}) is ChoiceSource.ROLE
+        assert await pool.fetchval("SELECT count(*) FROM model_mode_refusals") == 1
+        assert await pool.fetchval("SELECT count(*) FROM schedules") == 0
+
+    run_db(check, monkeypatch)
+
+
+def test_settings_role_write_is_refused_while_the_mode_is_strict(monkeypatch):
+    from types import SimpleNamespace
+
+    from looper.agents.ops import API_CHANNEL, Call, OpError, Turn
+    from looper.agents.ops.settings import _set
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+        chosen = model_modes.CLAUDE["explorer"]
+        arguments = {"role": "worker", "values": {"profile": chosen}}
+        before = await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'role' AND role = 'worker'")
+        with pytest.raises(OpError) as refusal:
+            await _set(Call(arguments=arguments, turn=Turn(channel="lark", chat="oc-mode"), platform=SimpleNamespace()))
+        assert refusal.value.details["reason"] == "outside_model_mode"
+        assert refusal.value.details["allowed_profile_ids"] == [model_modes.CLAUDE["worker"]]
+        assert await pool.fetchval("SELECT selection->>'source' FROM model_mode_refusals") == "role"
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope = 'role' AND role = 'worker'") == before
+        try:
+            await _set(Call(arguments=arguments, turn=Turn(channel=API_CHANNEL, chat="api"), platform=SimpleNamespace()))
+        except OpError as exc:
+            assert exc.details.get("reason") != "outside_model_mode"
+        else:
+            assert await pool.fetchval(
+                "SELECT profile_id FROM agent_setting_layers WHERE scope = 'role' AND role = 'worker'") == chosen
+
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize(("profile_source", "refused_source"), [
+    ("planner_task", "planner"),
+    ("task_role", "role"),
+    ("session", None),
+])
+def test_worker_start_refuses_planner_and_role_profiles(monkeypatch, tmp_path, profile_source, refused_source):
+    from dataclasses import replace
+
+    from looper.agents.agent_settings import AgentType, Layer, load_agent_settings
+    from looper.agents.message import MessageEnvelope, MessageType, planner_address, worker_address
+    from looper.agents.tiers.worker import WorkerConfig, WorkerPool
+
+    class Continued(Exception):
+        pass
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+        settings = await load_agent_settings(
+            AgentType.WORKER, profile_id=model_modes.CLAUDE["explorer"], static=True)
+        settings = replace(settings, profile_source=Layer(profile_source))
+        work = tmp_path / "work"
+        work.mkdir()
+        monkeypatch.setattr(
+            "looper.agents.tiers.worker.Launch", lambda *args, **kwargs: (_ for _ in ()).throw(Continued("continued")))
+        pool_agent = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+        envelope = MessageEnvelope.create(
+            source=planner_address("task-mode"), target=worker_address("worker-mode"),
+            message_type=MessageType.WORK_ITEM,
+            payload={"task_id": "step-mode", "parent_task_id": "task-mode", "instruction": "Inspect the evidence.",
+                     "context": {"work_dir": str(work)}})
+        if refused_source is None:
+            with pytest.raises(Continued):
+                await pool_agent._prepare(envelope, agent_settings=settings)
+            assert await pool.fetchval("SELECT count(*) FROM model_mode_refusals") == 0
+            return
+        result = await pool_agent._prepare(envelope, agent_settings=settings)
+        assert result["status"] == "failed"
+        assert result["refused"] == "outside_model_mode"
+        assert model_modes.CLAUDE["worker"] in result["error"]
+        saved = await pool.fetchrow("SELECT selection->>'source' AS source FROM model_mode_refusals")
+        assert saved["source"] == refused_source
+        assert await pool.fetchval("SELECT count(*) FROM llm_records") == 0
+
+    run_db(check, monkeypatch)
+
+
+def test_manager_accounting_runs_leave_mode_selection_empty(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from looper.agents.agent_settings import AgentType, Launch, load_agent_settings
+    from looper.agents.session_profile import Effect
+    from looper.agents.tiers.manager import MAIN_SESSION, ManagerAgent
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        settings = await load_agent_settings(
+            AgentType.MANAGER, profile_id=model_modes.CLAUDE["explorer"], static=True)
+        launch = Launch(settings, role=AgentType.MANAGER, use_id="manager")
+        session = SimpleNamespace(process=SimpleNamespace(launch=launch), session_id="session-mode")
+        manager = SimpleNamespace(
+            agent_id="manager", _log="manager", _process=SimpleNamespace(launch=launch),
+            _load_agent_settings=AsyncMock(return_value=settings), _sessions={MAIN_SESSION: session})
+        await ManagerAgent._record_new_session(
+            manager, SimpleNamespace(payload={"text": "/new"}), {"channel": "web"}, "previous-session",
+            model_modes.CLAUDE["explorer"])
+        await ManagerAgent._record_profile_choice(
+            manager, None, model_modes.CLAUDE["explorer"], Effect.STARTS, {"channel": "web"}, "command",
+            "switched", "/profile explorer")
+        rows = await pool.fetch(
+            "SELECT metadata ? 'session_reset' AS new_session, metadata ? 'session_profile' AS profile_choice, "
+            "mode_selection FROM llm_records ORDER BY id")
+        assert [tuple(row) for row in rows] == [(True, False, None), (False, True, None)]
 
     run_db(check, monkeypatch)

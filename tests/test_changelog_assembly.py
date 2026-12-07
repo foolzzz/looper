@@ -284,6 +284,16 @@ def test_missing_unreleased_header_is_refused(tmp_path: Path) -> None:
         assembler.assemble(root, "2.16.0", "2026-12-06")
 
 
+def test_a_fragment_with_two_headings_keeps_both(tmp_path: Path) -> None:
+    fragment = "### Added\n\n- **Image**: published.\n\n### Changed\n\n- **Updates**: weekly.\n"
+    root = _make_repo(tmp_path, _empty_unreleased(), {"docker-release.md": fragment})
+    assembler.assemble(root, "2.16.0", "2026-12-06")
+    section = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("## [2.15.61]")[0]
+    assert "### Added\n\n- **Image**: published.\n" in section
+    assert "### Changed\n\n- **Updates**: weekly.\n" in section
+    assert not (root / "changes" / "docker-release.md").exists()
+
+
 def test_multi_bullet_fragment_keeps_its_entries_together(tmp_path: Path) -> None:
     fragment = "### Added\n\n- first\n\n- second\n"
     root = _make_repo(tmp_path, _empty_unreleased(), {"aaa.md": fragment})

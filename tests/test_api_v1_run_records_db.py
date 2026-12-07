@@ -263,7 +263,7 @@ def test_mode_selection_round_trips_across_run_read_endpoints(tmp_path, monkeypa
         await set_task_agents("task-mode", {"profiles": {"worker": chosen}})
         settings = await load_agent_settings(AgentType.WORKER, project["id"], "task-mode", static=True)
         recorder = ClaudeRunRecorder(agent_id="worker-mode", task_id="task-mode", command=[], cwd=".",
-                                     input_text="sample", launch=Launch(settings, role=AgentType.WORKER))
+                                     input_text="sample", launch=Launch(settings, role=AgentType.WORKER, use_id="worker"))
         await recorder.start()
         async with _api(tmp_path, pool) as call:
             (listed,) = (await call("list", {"outside_mode": True}))["records"]

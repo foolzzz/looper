@@ -16,6 +16,8 @@ import re
 import uuid as _uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,13 +44,20 @@ from ..ops.leads import for_group
 from .. import chat_settings
 from ..supervisor import RECANCEL_SEC, cancel_and_wait
 from .allowlist import SenderAllowlist
-from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
+from .answer_delivery import (
+    DirectAnswer, answer_journal, answer_uses_outbox, deliver_cards, first_line, journal_answer, outbox_answer,
+)
+from .base import (
+    ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyPartStage, ReplyProgress,
+    current_direct_reply, direct_reply, settle_sent,
+)
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
 from . import lark_cli, lark_content, lark_quote
 from .lark_cli import MESSAGE_GONE_CODES, RECEIVE_EVENT, LarkCliError, LarkCliOutputError, mention
 from .lark_transport import (
+    OutboundDeliveryError,
     _CONSUMER_STOP_GRACE_SEC, DEFAULT_MAX_EVENT_BYTES, OVERSIZED_EVENT, CliTransport, LarkTransport,
     LarkTransportKind, GatedLarkTransport,
 )
@@ -241,6 +250,24 @@ def _fitted(card: card_actions.Card) -> dict[str, Any]:
     return content
 
 
+_THREAD_FROM_ROUTE_LOG = "%s: reply_in_thread from reply_route chat=%s parent=%s"
+_ROUTE_CACHE_MISMATCH_LOG = (
+    "%s: reply_route differs from cache correlation=%s cached_chat=%s cached_parent=%s "
+    "route_chat=%s route_parent=%s; using reply_route"
+)
+
+
+@dataclass(frozen=True)
+class _ResolvedRoute:
+    chat_id: str
+    reply_to: str | None = None
+    reply_in_thread: bool | None = None
+    from_route: bool = False
+
+
+_ACTIVE_STATUS_ROUTE: ContextVar[_ResolvedRoute | None] = ContextVar("lark_active_status_route", default=None)
+
+
 class LarkChannelAdapter(ChannelAdapter):
     """Bridge a Lark transport and the agent message bus."""
 
@@ -420,12 +447,67 @@ class LarkChannelAdapter(ChannelAdapter):
             self._inbox = None
         logger.info("%s adapter stopped", self.channel_id)
 
+    def _resolve_route(self, envelope: MessageEnvelope, *, warn_mismatch: bool = False) -> _ResolvedRoute | None:
+        """Resolve an outbound envelope's Lark destination: its ``reply_route`` is authoritative when present;
+        the in-memory correlation caches are only a fallback for envelopes that carry no route."""
+        corr_id = envelope.correlation_id
+        cached_chat = self._correlation_chat.get(corr_id)
+        cached_parent = self._group_message.get(corr_id)
+        raw_route = envelope.metadata.get("reply_route") if envelope.target == self._address else None
+        route = raw_route if isinstance(raw_route, dict) else None
+        route_chat = route.get("chat_id") if route is not None else None
+        if isinstance(route_chat, str) and route_chat:
+            raw_parent = route.get("reply_to")
+            reply_to = raw_parent if isinstance(raw_parent, str) and raw_parent else None
+            raw_thread = route.get("reply_in_thread")
+            reply_in_thread = raw_thread if isinstance(raw_thread, bool) else None
+            if warn_mismatch:
+                chat_mismatch = cached_chat is not None and cached_chat != route_chat
+                # DM task progress records reply_to on origin_reply_route while _group_message is group-only.
+                parent_mismatch = (
+                    (cached_parent is not None and cached_parent != reply_to)
+                    or (cached_chat is not None and cached_parent is None and reply_to is not None
+                        and envelope.message_type is not MessageType.STATUS_UPDATE)
+                )
+                thread_mismatch = (
+                    reply_in_thread is False
+                    and reply_to is not None
+                    and reply_to in self._thread_messages
+                )
+                if chat_mismatch or parent_mismatch or thread_mismatch:
+                    logger.warning(
+                        _ROUTE_CACHE_MISMATCH_LOG,
+                        self.channel_id, corr_id, cached_chat, cached_parent, route_chat, reply_to,
+                    )
+            return _ResolvedRoute(
+                chat_id=route_chat,
+                reply_to=reply_to,
+                reply_in_thread=reply_in_thread,
+                from_route=True,
+            )
+        if cached_chat is not None:
+            return _ResolvedRoute(chat_id=cached_chat, reply_to=cached_parent, from_route=False)
+        return None
+
+    def _reply_in_thread(self, route: _ResolvedRoute) -> bool:
+        """Whether a reply to ``route.reply_to`` stays in its thread.
+
+        An explicit boolean on the envelope's ``reply_route`` is authoritative; an envelope without the flag
+        (pre-change journal entries or routeless envelopes) falls back to ``_thread_messages``.
+        """
+        if route.reply_to is None:
+            return False
+        if route.reply_in_thread is not None:
+            if route.reply_in_thread and route.reply_to not in self._thread_messages:
+                logger.info(_THREAD_FROM_ROUTE_LOG, self.channel_id, route.chat_id, route.reply_to)
+            return route.reply_in_thread
+        return route.reply_to in self._thread_messages
+
     async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         source = ("notice" if envelope.message_type is MessageType.CHAT_NOTICE else
                   "progress" if envelope.message_type is MessageType.STATUS_UPDATE else "answer")
-        raw_route = envelope.metadata.get("reply_route")
-        route = raw_route if isinstance(raw_route, dict) else {}
-        chat = self._correlation_chat.get(envelope.correlation_id) or route.get("chat_id")
+        resolved = self._resolve_route(envelope)
+        chat = resolved.chat_id if resolved is not None else None
         with self._transport.message_scope(envelope.message_id, source=source, chat=chat):
             with lark_quote.capture_delivery() as items:
                 receipt = await task_notice_delivery.send(envelope, self._deliver)
@@ -433,7 +515,7 @@ class LarkChannelAdapter(ChannelAdapter):
             if (receipt.success and session is not None and session.manager_id == envelope.source.agent_id
                     and envelope.source.agent_type == "manager" and envelope.message_type is MessageType.AGENT_REPLY
                     and not envelope.metadata.get("cards") and len(items) == 1):
-                group = envelope.correlation_id in self._group_message or bool(route.get("reply_to"))
+                group = resolved.reply_to is not None if resolved is not None else False
                 delivery = lark_quote.own_delivery(session, items[0], own=(self._bot_open_id, self._bot_app_id),
                                                    group=group)
                 if delivery is not None and delivery.chat_id == chat:
@@ -458,35 +540,15 @@ class LarkChannelAdapter(ChannelAdapter):
                 return DeliveryReceipt(channel=self.channel_type, success=False, error="a notice without a Lark target")
             text = for_group(notice.text) if notice.target.group else notice.text
             await store_envelope_body(self.channel_id, envelope, text)
-            return await self._send_notice(notice.target, text, **receipt_kwargs)
+            with direct_reply(ReplyProgress(self._bus, envelope)):
+                receipt = await self._send_notice(notice.target, text, **receipt_kwargs)
+            note = getattr(self._bus, "note_send_returned", None)
+            if receipt.success and not receipt.pending and note is not None:
+                note(envelope.message_id)
+            return receipt
         corr_id = envelope.correlation_id
-        chat_id = self._correlation_chat.get(corr_id)
-        if chat_id is None and envelope.target == self._address:
-            # Restore both destinations: a group's answer/status must reply to its original message.
-            route = envelope.metadata.get("reply_route")
-            if isinstance(route, dict) and isinstance(route.get("chat_id"), str) and route["chat_id"]:
-                if (envelope.message_type is MessageType.STATUS_UPDATE
-                        and status_kind(envelope.payload) is StatusKind.PROGRESS
-                        and isinstance(route.get("reply_to"), str) and route["reply_to"]):
-                    # A recovered task report answers its original message without changing live routing.
-                    await store_envelope_body(self.channel_id, envelope, str(envelope.payload["text"]),
-                                              chat=route["chat_id"], group=True)
-                    try:
-                        await self._reply(route["reply_to"], markdown=str(envelope.payload["text"]))
-                    except LarkCliError as exc:
-                        logger.warning("%s: a recovered task progress reply failed: %s", self.channel_id, exc)
-                        if exc.code in MESSAGE_GONE_CODES:
-                            return await self._send_message(route["chat_id"], str(envelope.payload["text"]),
-                                                            **receipt_kwargs)
-                        return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
-                                   outcome=(PostOutcome.REJECTED if exc.refused
-                                            else PostOutcome.UNKNOWN))
-                    return DeliveryReceipt(channel=self.channel_type, success=True)
-                chat_id = route["chat_id"]
-                self._correlation_chat[corr_id] = chat_id
-                if isinstance(route.get("reply_to"), str) and route["reply_to"]:
-                    self._group_message[corr_id] = route["reply_to"]
-        if chat_id is None:
+        resolved = self._resolve_route(envelope, warn_mismatch=True)
+        if resolved is None:
             return DeliveryReceipt(
                 channel=self.channel_type,
                 success=False,
@@ -497,40 +559,192 @@ class LarkChannelAdapter(ChannelAdapter):
         if envelope.message_type is MessageType.STATUS_UPDATE:
             match status_kind(envelope.payload):
                 case StatusKind.PHASE:
-                    await self._status.update(corr_id, corr_id, envelope.payload)
+                    if resolved.from_route and corr_id not in self._correlation_chat:
+                        self._correlation_chat[corr_id] = resolved.chat_id
+                        if resolved.reply_to is not None:
+                            self._group_message[corr_id] = resolved.reply_to
+                    token = _ACTIVE_STATUS_ROUTE.set(resolved)
+                    try:
+                        await self._status.update(corr_id, corr_id, envelope.payload)
+                    finally:
+                        _ACTIVE_STATUS_ROUTE.reset(token)
                 case StatusKind.PROGRESS:
-                    # Task progress leaves the status line alone.
-                    await store_envelope_body(self.channel_id, envelope, str(envelope.payload["text"]),
-                                              chat=chat_id, group=corr_id in self._group_message)
-                    return await self._send_message(chat_id, str(envelope.payload["text"]), **receipt_kwargs)
+                    # Task progress leaves the status line alone and does not populate live routing caches.
+                    # Online non-thread progress keeps main's chat send; only explicit thread progress or
+                    # post-restart recovery (correlation absent from live cache) replies to the parent message.
+                    text = str(envelope.payload["text"])
+                    use_reply = (
+                        resolved.from_route
+                        and resolved.reply_to is not None
+                        and (resolved.reply_in_thread is True or corr_id not in self._correlation_chat)
+                    )
+                    if use_reply:
+                        await store_envelope_body(self.channel_id, envelope, text,
+                                                  chat=resolved.chat_id, group=True)
+                        # Only online progress (corr_id in live cache) requests a proactive message id, matching
+                        # main's online send; post-restart recovery keeps main's plain reply (external_id=None).
+                        reply_receipt = receipt_kwargs if corr_id in self._correlation_chat else {}
+                        try:
+                            in_thread = self._reply_in_thread(resolved)
+                            if reply_receipt:
+                                message_id = await self._metrics_id(
+                                    self._reply(resolved.reply_to, markdown=text, reply_in_thread=in_thread,
+                                                **reply_receipt)
+                                )
+                            else:
+                                await self._reply(resolved.reply_to, markdown=text, reply_in_thread=in_thread)
+                                message_id = None
+                        except LarkCliError as exc:
+                            logger.warning("%s: a recovered task progress reply failed: %s", self.channel_id, exc)
+                            if exc.code in MESSAGE_GONE_CODES:
+                                return await self._send_message(resolved.chat_id, text, **receipt_kwargs)
+                            return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
+                                                   outcome=(PostOutcome.REJECTED if exc.refused
+                                                            else PostOutcome.UNKNOWN))
+                        return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
+                    group = (
+                        False if (resolved.from_route and resolved.reply_to is None)
+                        else corr_id in self._group_message
+                    )
+                    await store_envelope_body(self.channel_id, envelope, text,
+                                              chat=resolved.chat_id, group=group)
+                    return await self._send_message(resolved.chat_id, text, **receipt_kwargs)
             return DeliveryReceipt(channel=self.channel_type, success=True)
+
+        if resolved.from_route and corr_id not in self._correlation_chat:
+            self._correlation_chat[corr_id] = resolved.chat_id
+            if resolved.reply_to is not None:
+                self._group_message[corr_id] = resolved.reply_to
 
         text = self._format_reply(envelope)
         if not text:
             return DeliveryReceipt(channel=self.channel_type, success=True)
 
+        in_cards = "card_index" in envelope.metadata.get("answer_delivery", {})
         cards: list[card_actions.Card] = []
-        if self._cards is not None and envelope.metadata.get("cards"):
+        if (self._cards is not None or in_cards) and envelope.metadata.get("cards"):
             text, cards = card_actions.shown(text, envelope.metadata["cards"])
         if text:
-            await store_envelope_body(self.channel_id, envelope, text, chat=chat_id,
-                                      group=corr_id in self._group_message)
-        receipt = DeliveryReceipt(channel=self.channel_type, success=True)
-        if text and corr_id in self._group_message:
-            receipt = await self._send_reply(corr_id, text, **receipt_kwargs)
-        elif text:
-            receipt = await self._send_message(chat_id, text, **receipt_kwargs)
-        for card in cards:
-            sent = await self._answer_card(corr_id, chat_id, card)
-            if not text:
-                receipt = sent
+            await store_envelope_body(self.channel_id, envelope, text, chat=resolved.chat_id,
+                                      group=resolved.reply_to is not None)
+        # The persisted route, not the live thread cache, decides whether this answer stays in its thread.
+        in_thread = self._reply_in_thread(resolved) if (text or cards) and resolved.reply_to is not None else False
+        journal = answer_journal()
+        # A direct deliver has no answer journal. Completed parts still stay on the bus until shutdown writes them,
+        # so a restart continues at the first part whose send had not returned.
+        progress = None if journal is not None else ReplyProgress(self._bus, envelope)
+        body = DeliveryReceipt(self.channel_type, True)
+        if text and not in_cards:
+            if progress is not None and progress.resumed("text"):
+                self._transport.skip_message_part()
+            else:
+                with progress.accepting("text") if progress is not None else nullcontext():
+                    body = await self._send_answer_body(
+                        envelope, resolved.chat_id, text, reply_to=resolved.reply_to,
+                        reply_in_thread=in_thread, **receipt_kwargs)
+                if progress is not None and body.success:
+                    progress.sent("text")
+        receipt = body
+        if cards and body.success and not body.pending:
+            async def send_card(card: card_actions.Card, _index: int, _use_outbox: bool) -> DeliveryReceipt:
+                return await self._answer_card(
+                    corr_id, resolved.chat_id, card, reply_to=resolved.reply_to,
+                    reply_in_thread=in_thread, from_route=resolved.from_route)
+
+            async def send_text(text: str, index: int) -> DeliveryReceipt:
+                with self._transport.message_scope(
+                        f"card-text:{envelope.message_id}:{index}", chat=resolved.chat_id):
+                    return await self._send_answer_body(
+                        envelope, resolved.chat_id, text, reply_to=resolved.reply_to,
+                        reply_in_thread=in_thread)
+
+            if journal is not None:
+                receipt = await deliver_cards(
+                    journal, envelope, self.channel_type, resolved.chat_id, cards,
+                    send_card, send_text, body=body if text else None,
+                    enabled=chat_settings.outbound_enabled())
+            else:
+                assert progress is not None
+                for index, card in enumerate(cards):
+                    part = f"card:{index}"
+                    fallback_part = f"{part}:text"
+                    if progress.resumed(part) or progress.resumed(fallback_part):
+                        continue
+                    stage = progress.card_stage(part)
+                    if stage is ReplyPartStage.FALLBACK:
+                        sent = DeliveryReceipt(self.channel_type, False, outcome=PostOutcome.REJECTED)
+                    elif stage is ReplyPartStage.UNCERTAIN:
+                        sent = DeliveryReceipt.uncertain(self.channel_type)
+                    else:
+                        with direct_reply(progress, part):
+                            sent = await send_card(card, index, False)
+                    if sent.result is PostOutcome.REJECTED and not sent.pending:
+                        progress.set_stage(part, ReplyPartStage.FALLBACK)
+                        if progress.begin_part(fallback_part):
+                            with progress.accepting(fallback_part):
+                                sent = await send_text(card.text, index)
+                            if not sent.pending:
+                                progress.finish_part(fallback_part, sent.result)
+                        else:
+                            sent = DeliveryReceipt.uncertain(self.channel_type)
+                    elif not sent.pending:
+                        progress.finish_part(part, sent.result)
+                    if sent.success and not sent.pending:
+                        progress.sent(part)
+                    if not text or not sent.success or sent.pending:
+                        receipt = sent
+                    if not sent.success or sent.pending:
+                        break
+        note = getattr(self._bus, "note_send_returned", None)
+        if receipt.success and not receipt.pending and note is not None:
+            note(envelope.message_id)
         if not envelope.payload.get("autonomous"):
             await self._status.finish(corr_id, error=envelope.payload.get("error"),
-                                      stopped=envelope.payload.get("outcome") == "stopped")
+                                      stopped=envelope.payload.get("outcome") == "stopped",
+                                      send_failed=not receipt.success)
         return receipt
 
-    async def _reply(self, message_id: str, **kwargs: Any) -> str | None:
-        if message_id in self._thread_messages:
+    async def _send_answer_body(self, envelope: MessageEnvelope, chat_id: str, text: str, *,
+                                reply_to: str | None = None, reply_in_thread: bool | None = None,
+                                **receipt_kwargs: Any) -> DeliveryReceipt:
+        """Send one answer body. ``reply_to`` is the resolved parent: a route with no parent sends to the chat
+        even when a stale group cache still names one. A failed or pending receipt stays unsettled for retry."""
+        journal = answer_journal()
+        use_outbox = (await answer_uses_outbox(journal, envelope, chat_settings.outbound_enabled())
+                      if journal is not None else None)
+        if journal is not None and use_outbox is False:
+            operation = "reply" if reply_to is not None else "send"
+            await self._transport._wait_for_startup(operation)
+            answer = DirectAnswer(journal, envelope, self.channel_type, chat_id, text)
+
+            async def send_direct(_formatted: bool) -> str | None:
+                if reply_to is not None:
+                    call = self._reply(reply_to, markdown=text, reply_in_thread=reply_in_thread, **receipt_kwargs)
+                    return await self._metrics_id(call) if receipt_kwargs else await call
+                if receipt_kwargs:
+                    call = self._transport.send(chat_id=chat_id, markdown=text, **receipt_kwargs)
+                    return await self._metrics_id(call)
+                await self._send_lark_message(chat_id, text)
+                return None
+
+            with self._transport.answer_body(None, outbox=False):
+                receipt = await answer.send_part(
+                    0, send_direct, checkpoint_success=bool(envelope.metadata.get("cards")))
+            return await answer.complete(receipt)
+
+        async def send():
+            with self._transport.answer_body(first_line(text) if journal is not None else None, outbox=use_outbox):
+                if reply_to is not None:
+                    return await self._send_reply(
+                        envelope.correlation_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread,
+                        **receipt_kwargs)
+                return await self._send_message(chat_id, text, **receipt_kwargs)
+
+        return await outbox_answer(journal, envelope, self.channel_type, send) if journal is not None else await send()
+
+    async def _reply(self, message_id: str, *, reply_in_thread: bool | None = None, **kwargs: Any) -> str | None:
+        in_thread = (message_id in self._thread_messages) if reply_in_thread is None else reply_in_thread
+        if in_thread:
             kwargs["reply_in_thread"] = True
         return await self._transport.reply(message_id, **kwargs)
 
@@ -551,34 +765,48 @@ class LarkChannelAdapter(ChannelAdapter):
             logger.warning("%s: sent a message without a readable receipt", self.channel_id)
             return None
 
-    async def _send_reply(self, correlation_id: str, text: str, *, return_id: bool = False) -> DeliveryReceipt:
+    async def _send_reply(self, correlation_id: str, text: str, *, return_id: bool = False,
+                          reply_to: str | None = None, reply_in_thread: bool | None = None) -> DeliveryReceipt:
         """Answer a group message with a Markdown reply to it."""
         try:
-            send = self._answer(correlation_id, markdown=text, **({"return_id": True} if return_id else {}))
+            if reply_to is not None:
+                send = self._reply(reply_to, markdown=text, reply_in_thread=reply_in_thread,
+                                   **({"return_id": True} if return_id else {}))
+            else:
+                send = self._answer(correlation_id, markdown=text, **({"return_id": True} if return_id else {}))
             message_id = await self._metrics_id(send) if return_id else await send
         except LarkCliError as exc:
             logger.warning("%s: a reply in a group chat failed: %s", self.channel_id, exc)
             return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
-                                   outcome=(PostOutcome.REJECTED if exc.refused
-                                            else PostOutcome.UNKNOWN))
+                                   outcome=(PostOutcome.REJECTED if exc.refused else PostOutcome.UNKNOWN),
+                                   pending=isinstance(exc, OutboundDeliveryError) and exc.receipt.pending)
         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
 
-    async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card) -> DeliveryReceipt:
-        """Send a card a reply carries where the reply went (under the group message it answers); its text alone
-        when the card cannot be sent, so the user can still answer it by typing."""
-        assert self._cards is not None
+    async def _answer_card(self, correlation_id: str, chat_id: str, card: card_actions.Card, *,
+                           reply_to: str | None = None, reply_in_thread: bool | None = None,
+                           from_route: bool = False) -> DeliveryReceipt:
+        """Send a card where its reply went, under the original message for group replies."""
+        if self._cards is None:
+            return DeliveryReceipt(self.channel_type, False, error="card transport unavailable",
+                                   outcome=PostOutcome.REJECTED)
         content = card_actions.lark_card(replace(card, text=files.redact(card.text, self._runtime_root)))
-        message_id = self._group_message.get(correlation_id)
+        message_id = reply_to if from_route else self._group_message.get(correlation_id)
+        in_thread = (
+            (message_id in self._thread_messages) if reply_in_thread is None else reply_in_thread
+        ) if message_id is not None else False
         try:
             if message_id is not None:
-                sent = await self._cards.reply(message_id, content, reply_in_thread=message_id in self._thread_messages)
+                sent = await self._cards.reply(message_id, content, reply_in_thread=in_thread)
             else:
                 sent = await self._cards.send(content, chat_id=chat_id)
         except LarkCliError as exc:
-            logger.warning("%s: a card failed, sending its text: %s", self.channel_id, exc)
-            if message_id is not None:
-                return await self._send_reply(correlation_id, card.text)
-            return await self._send_message(chat_id, card.text)
+            # The caller journals the text fallback. Sending it here would hide a failed card from the retry.
+            logger.warning("%s: a card failed: %s", self.channel_id, exc)
+            return DeliveryReceipt(self.channel_type, False, error=str(exc),
+                                   outcome=PostOutcome.REJECTED if exc.refused else PostOutcome.UNKNOWN)
+        if (tracked := current_direct_reply()) is not None:
+            progress, part = tracked
+            progress.sent(part)
         await card_actions.bind(card, *sent)
         return DeliveryReceipt(channel=self.channel_type, success=True)
 
@@ -713,6 +941,8 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _send_notice(self, target: NotifyTarget, text: str, *, return_id: bool = False) -> DeliveryReceipt:
         """Send a task's end notice as Markdown, like an answer: to a user in a direct message, or to a group chat
         @-mentioning the requester."""
+        tracked = current_direct_reply()
+        progress = tracked[0] if tracked is not None else None
         try:
             # Rich-text posts render Markdown; keep the durable notice unchanged.
             rendered = re.sub(
@@ -722,10 +952,18 @@ class LarkChannelAdapter(ChannelAdapter):
             # A group notice carries the whole summary: several messages in order, the first @-mentioning the
             # requester. A part that fails ends the notice; the parts before it are not sent again.
             parts = split_message(rendered) if target.group else [rendered]
+            message_id = None
             for number, part in enumerate(parts):
+                key = f"notice:{number}"
+                if progress is not None and progress.resumed(key):
+                    self._transport.skip_message_part()
+                    continue
                 send = self._send_target(target if number == 0 else replace(target, mention=None), part,
                                          **({"return_id": True} if return_id else {}))
-                message_id = await self._metrics_id(send) if return_id else await send
+                with progress.accepting(key) if progress is not None else nullcontext():
+                    message_id = await self._metrics_id(send) if return_id else await send
+                if progress is not None:
+                    progress.sent(key)
         except LarkCliError as exc:
             logger.warning("%s: a task's end notice to %s failed%s: %s", self.channel_id, target.id,
                            f" at part {number + 1} of {len(parts)}" if len(parts) > 1 else "", exc)
@@ -782,10 +1020,17 @@ class LarkChannelAdapter(ChannelAdapter):
             logger.warning("%s delivery failed: %s", self.channel_id, exc)
             return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
                                    outcome=(PostOutcome.REJECTED if isinstance(exc, LarkCliError) and exc.refused
-                                            else PostOutcome.UNKNOWN))
+                                            else PostOutcome.UNKNOWN),
+                                   pending=isinstance(exc, OutboundDeliveryError) and exc.receipt.pending)
 
     async def _send_status(self, correlation_id: str, text: str) -> str | None:
+        route = _ACTIVE_STATUS_ROUTE.get()
         with self._transport.message_scope(correlation_id, durable=False):
+            if route is not None:
+                if route.reply_to is not None:
+                    return await self._reply(route.reply_to, text=text, return_id=True,
+                                             reply_in_thread=self._reply_in_thread(route))
+                return await self._transport.send(chat_id=route.chat_id, text=text, return_id=True)
             return await self._answer(correlation_id, text=text, return_id=True)
 
     async def _edit_status(self, chat_id: str, message_id: str, text: str) -> None:
@@ -1641,7 +1886,8 @@ class LarkChannelAdapter(ChannelAdapter):
                 return
 
         message_id = event.get("message_id") or ""
-        if group and message_id and event.get("thread_id"):
+        in_thread = bool(group and message_id and event.get("thread_id"))
+        if in_thread:
             self._thread_messages[message_id] = None
             while len(self._thread_messages) > _THREAD_MESSAGES_KEPT:
                 del self._thread_messages[next(iter(self._thread_messages))]
@@ -1734,6 +1980,12 @@ class LarkChannelAdapter(ChannelAdapter):
         # What it quotes is read by the Manager, as it prepares the turn (``read_quote``); a /stop reads nothing.
         quote_ref = None if stop else QuoteRef.received(
             self.channel_id, event, forward=inbound.kind is lark_content.ContentKind.FORWARD)
+
+        reply_route: dict[str, Any] = {"chat_id": chat_id}
+        if group and message_id:
+            reply_route["reply_to"] = message_id
+            reply_route["reply_in_thread"] = in_thread
+        metadata["reply_route"] = reply_route
 
         envelope = MessageEnvelope.create(
             source=self._address,
@@ -1880,16 +2132,17 @@ class LarkChannelAdapter(ChannelAdapter):
                 if not self._running:
                     break
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
-                receipt = await self.deliver(envelope)
+                with journal_answer(self._bus):
+                    receipt = await self.deliver(envelope)
                 self.record_envelope_delivery(envelope, receipt)
                 # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
                 # landing in them must not leave the sent message undelivered, or a restart would send it again.
-                settle_sent(self._bus, envelope)
+                if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
+                    settle_sent(self._bus, envelope)
                 if envelope.metadata.get("proactive"):
-                    route = envelope.metadata.get("reply_route")
-                    route = route if isinstance(route, dict) else {}
-                    chat = str(route.get("chat_id") or self._correlation_chat.get(envelope.correlation_id) or "")
-                    group = envelope.correlation_id in self._group_message or bool(route.get("reply_to"))
+                    resolved = self._resolve_route(envelope)
+                    chat = resolved.chat_id if resolved is not None else ""
+                    group = resolved.reply_to is not None if resolved is not None else False
                     record_delivery(self.channel_id, envelope, receipt, chat=chat, group=group)
                 await record_reply(self.channel_type, envelope, receipt,
                                    runtime_root=self._runtime_root)

@@ -117,6 +117,7 @@ class ChildRun:
     # only as typed events (``processor.typed_events``), no output and no process output in its errors. A judge's
     # run is private: what it reads may be a request it sends back.
     private: bool = False
+    use_id: str = field(kw_only=True)
 
     @property
     def record_kind(self) -> str:
@@ -239,7 +240,7 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
     if cap < MIN_RUN_USD:
         return ChildResult(None, failure=ChildFailure.BUDGET,
                            detail=f"{cap:.2f} USD is left, less than the {MIN_RUN_USD:.2f} USD a run needs to start")
-    launch = Launch(replace(settings, max_budget_usd=cap), role=child.role, access=access)
+    launch = Launch(replace(settings, max_budget_usd=cap), role=child.role, access=access, use_id=child.use_id)
     if problem := _problem(settings, launch, child.role.value if child.role is not None else run_kind):
         return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail=problem)
     if child.kind is SpawnKind.EXPLORER and cwd is None:

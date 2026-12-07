@@ -696,6 +696,8 @@ _AGENT_DB_READS = (
     ("user_gates", "open_gates", []),
     ("user_gates", "find_reference", None),
     ("role_templates", "list_templates", []),
+    ("model_use_profiles", "selected", None),
+    ("model_use_profiles", "selections", {}),
 )
 
 # Columns the wait loop writes. A Planner save leaves them as they are.
@@ -879,6 +881,28 @@ class _PlanStore:
 
     async def gate_thread(self, step_id: str, **_: object) -> list[dict[str, Any]]:
         return [dict(m) for m in self.gate_messages if m["step_id"] == step_id]
+
+    async def record_gate_failure(
+        self, step_id: str, task_id: str, *, failed_through: int, failed_at: Any,
+        build_message: Any, **_: object,
+    ) -> dict[str, Any] | None:
+        stored = self.gates.get(task_id, {}).get(step_id)
+        if stored is None or stored["state"] not in ("open", "discussing"):
+            return None
+        if stored["state"] == "open":
+            stored["state"] = "discussing"
+        prev_through = int(stored.get("failed_through") or 0)
+        stored["failures"] = int(stored.get("failures") or 0) + 1 if int(failed_through) <= prev_through else 1
+        stored["failed_through"] = max(prev_through, int(failed_through))
+        prev_at = stored.get("failed_at")
+        stored["failed_at"] = failed_at if prev_at is None else max(prev_at, failed_at)
+        updated = self._gate_row(task_id, stored)
+        message = build_message(updated)
+        self.gate_messages.append({
+            "id": next(self._ids), "task_id": task_id, "author": None, "via": "",
+            "agenda_item": None, "option": None, "created_at": None, **dict(message),
+        })
+        return updated
 
     async def waits_for_planner(self, task_id: str, **_: object) -> list[dict[str, Any]]:
         """Ready, timed-out and cancel-requested waits, as ``db.waits.for_planner`` lists them, in plan order."""
@@ -1122,6 +1146,28 @@ def _own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     next test on that worker; deleting a task then forgets a manager session through a database pool that test never
     opened. Each test starts without that leftover."""
     own_task_manager_pool(monkeypatch)
+
+
+def clear_dsh_key_handoff() -> None:
+    """Drop armed DSH key handoffs and cancel their expiry timers (the autouse fixture below, and the test that
+    checks it)."""
+    handoff = sys.modules.get("looper.agents.dsh_key_handoff")
+    if handoff is None:
+        return
+    with handoff._lock:
+        handoff._keys.clear()
+        for token in list(handoff._timers):
+            handoff._cancel_timer(token)
+
+
+@pytest.fixture(autouse=True)
+def _clean_dsh_key_handoff() -> Iterator[None]:
+    """Tool-less DSH ``Launch.environment()`` arms a process-wide handoff token and a 30-second expiry timer. A test
+    that inspects the environment without spawning leaves both behind for later tests in the same worker; clear the
+    registry and cancel any leftover timers around each test."""
+    clear_dsh_key_handoff()
+    yield
+    clear_dsh_key_handoff()
 
 
 @pytest.fixture(autouse=True)
@@ -1456,6 +1502,7 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
         (user_gates, "pending_gate_messages", "pending", store.pending_gate_messages),
         (user_gates, "gate_thread", "thread", store.gate_thread),
         (user_gates, "add_gate_message", "add_user_message", store.add_gate_message),
+        (user_gates, "record_gate_failure", "record_failure", store.record_gate_failure),
     ):
         mock = AsyncMock(side_effect=method)
         monkeypatch.setattr(module, function, mock)

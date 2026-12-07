@@ -295,8 +295,8 @@ def test_markers_are_notes_and_do_not_decide_the_exit_code() -> None:
 
 def test_committed_baselines_keep_their_tables() -> None:
     fixture = Path(__file__).resolve().parent / "fixtures" / "prompt-eval-baseline-markdown"
-    names = ("real-haiku.json", "real-opus.json", "real-sonnet.json",
-             "dialogs-real-haiku.json", "dialogs-real-opus.json")
+    names = ("real-claude-haiku-4-5-20251001.json", "real-opus.json", "real-sonnet.json",
+             "dialogs-real-claude-haiku-4-5-20251001.json", "dialogs-real-opus.json")
     for name in names:
         data = json.loads((runner.BASELINES_DIR / name).read_text(encoding="utf-8"))
         assert runner.validate_report(data)["schema"]

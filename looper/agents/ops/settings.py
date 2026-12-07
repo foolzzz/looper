@@ -958,8 +958,8 @@ TOOLS: tuple[Tool, ...] = (
                                                               "gap), run_timeout_seconds (default), run_retention_days "
                                                               "(days a finished schedule run is kept; each schedule "
                                                               "keeps its newest 100); null: built-in."},
-                "add": {"type": "array", "description": "allowed_profiles: profile ids or names."},
-                "remove": {"type": "array", "description": "allowed_profiles: as add."},
+                "add": {"type": "array", "items": {"type": "string"}, "description": "allowed_profiles: profile ids or names."},
+                "remove": {"type": "array", "items": {"type": "string"}, "description": "allowed_profiles: as add."},
             },
         },
         risk=Risk.WRITE, run=_settings, escalate=_confirming, read_actions=frozenset({"view"}),

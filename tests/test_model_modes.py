@@ -16,6 +16,14 @@ def test_deepseek_mode_has_one_assignment_per_settable_use():
     assert model_modes.DEEPSEEK["worker"] == model_modes.DEEPSEEK["reviewer"]
 
 
+def test_use_for_role_names_the_processor_subscription_use():
+    from looper.agents.mode_selection import use_for_role
+
+    assert use_for_role("processor") == "processor.subscription"
+    assert use_for_role("worker") == "worker"
+    assert use_for_role("explorer") == "explorer"
+
+
 def test_operations_generate_operator_cli_commands_and_stay_out_of_tools():
     from looper import loopercli
     from looper.agents import api_v1
