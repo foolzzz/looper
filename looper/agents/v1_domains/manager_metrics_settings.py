@@ -4,7 +4,7 @@ from .. import chat_settings
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _object, _BOOL
 
-VIEW = _object({"enabled": _BOOL}, closed=True)
+VIEW = _object({"enabled": _BOOL, "enabled_is_default": _BOOL}, closed=True)
 RESULTS = {}
 OPERATIONS = (
     Operation("manager_metrics_settings.get", "POST", "/api/v1/manager_metrics_settings/get",

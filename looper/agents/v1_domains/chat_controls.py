@@ -46,7 +46,9 @@ _MISSING_BOT = _object({"channel_id": _STR, "channel_type": _STR, "name": _STR},
 _MAX_RESIDENT = {"type": "integer", "minimum": chat_settings.session_routing.MAX_RESIDENT_RANGE[0],
                  "maximum": chat_settings.session_routing.MAX_RESIDENT_RANGE[1]}
 CHAT_SETTINGS = _object({"stop_enabled": _BOOL, "completion_turns": COMPLETION_TURNS,
-                         "completion_turns_is_default": _BOOL, "research_order": _BOOL, "ledger_enabled": _BOOL})
+                         "completion_turns_is_default": _BOOL, "research_order": _BOOL,
+                         "research_order_is_default": _BOOL, "ledger_enabled": _BOOL,
+                         "ledger_enabled_is_default": _BOOL})
 SESSION_ROUTING = _object({"session_routing_enabled": _BOOL, "max_resident": _MAX_RESIDENT,
                           "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR})
 SESSION_ROUTING_UPDATED = _object({**SESSION_ROUTING["properties"], "missing_operator_ids": _array(_MISSING_BOT),

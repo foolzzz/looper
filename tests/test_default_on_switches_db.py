@@ -91,9 +91,52 @@ def test_explicit_off_is_byte_identical_to_the_old_default(monkeypatch, tmp_path
     run_db(check, monkeypatch, timeout=60)
 
 
-@pytest.mark.parametrize("name", ["stable_context", "turn_context", "ledger"])
+_IS_DEFAULT = {
+    "stable_context": "enabled_is_default",
+    "turn_context": "turn_context_enabled_is_default",
+    "research_order": "research_order_is_default",
+    "delivery_guard": "enabled_is_default",
+    "ledger": "ledger_enabled_is_default",
+    "metrics": "enabled_is_default",
+}
+
+
+async def readback(name):
+    """The operator readback for one switch, the same object the v1 get operation returns."""
+    if name == "stable_context":
+        operation = api_v1.find("POST", "/api/v1/stable_context_settings/get")
+        return await api_v1.domain_for(operation).run(None, operation, {}, api_v1.OPERATOR, {})
+    if name == "turn_context":
+        return chat_settings.turn_context_view()
+    if name in ("research_order", "ledger"):
+        return await chat_settings.settings_view()
+    if name == "delivery_guard":
+        return chat_settings.delivery_guard_view()
+    return chat_settings.metrics_view()
+
+
+@pytest.mark.parametrize("name", KEYS)
+@pytest.mark.parametrize("stored", [None, "true", "false"])
+def test_readback_says_whether_the_row_is_stored(monkeypatch, shipped_defaults, name, stored):
+    """``<key>_is_default`` is true only when no row is stored, including a stored ``true``."""
+
+    async def check(pool):
+        if stored is not None:
+            await setting(pool, KEYS[name], stored)
+        await chat_settings.load()
+        view = await readback(name)
+        assert view[_IS_DEFAULT[name]] is (stored is None)
+
+    run_db(check, monkeypatch, timeout=40)
+
+
+@pytest.mark.parametrize("name", ["stable_context", "turn_context", "ledger", "research_order"])
 def test_the_shipped_default_changes_what_the_model_sees(monkeypatch, tmp_path, shipped_defaults, name):
-    """Only this key has no row (the other five are stored ``false``): the Manager's input moves off the old bytes."""
+    """Only this key has no row (the other five are stored ``false``): the Manager's input moves off the old bytes.
+
+    Research order is the contract section ``## Looking things up``. ``observe`` checks the system prompt apart from
+    the four digests (it replaces the prompt hash), so those digests stay on the off baseline.
+    """
 
     async def check(pool):
         for other, key in KEYS.items():
@@ -103,6 +146,9 @@ def test_the_shipped_default_changes_what_the_model_sees(monkeypatch, tmp_path, 
         digests, tools, system = await observe(tmp_path, monkeypatch)
         if name == "ledger":
             assert any("ledger" in tool["name"] for tool in tools)
+        elif name == "research_order":
+            assert "## Looking things up" in system
+            assert digests == BASELINE[False]
         else:
             assert digests != BASELINE[False]
 

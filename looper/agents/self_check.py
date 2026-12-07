@@ -81,10 +81,11 @@ GROK_LOGIN_FIX = "run `grok login` on this machine, or give the Agent Profiles a
 GIT_FIX = "install git 2.40 or later: https://git-scm.com/downloads"
 STEP_WORKTREES_FIX = ("put the project's default directory on a branch of a git checkout with nothing in progress, "
                       "or set its parallel steps to share the task directory")
-# Shown with the provider-quota warnings: one paragraph, only when the row is stored false.
+# Shown with the provider-quota warnings: one paragraph, when the row is stored as anything but true.
 TURN_CONTEXT_OFF_DETAIL = (
-    "manager.turn_context.enabled is stored off. It is currently the only gate that asks the operator "
-    "to confirm authorization for risky actions. While it is off, those confirmations are not requested. "
+    "manager.turn_context.enabled is stored off. The model no longer sees the per-turn context "
+    "or the prompt-level authorisation and privacy rules. Code-level speaker identification and "
+    "the refusal of high-risk confirmations from non-operators stay in force. "
     "Turn it on with `loopercli turn-context-settings update --turn-context-enabled true`, "
     "or in Settings → Chat, enable 「每轮上下文」."
 )
@@ -777,9 +778,10 @@ async def failure_handling_checks(*, pool=None) -> list[Check]:
 
 
 async def turn_context_off_checks(*, pool=None) -> list[Check]:
-    """One warning when ``manager.turn_context.enabled`` is stored as ``false``.
+    """One warning when ``manager.turn_context.enabled`` is stored as anything other than ``true``.
 
     A missing row is on and adds nothing. A stored ``true`` adds nothing. A read failure adds nothing.
+    A stored ``false``, ``0``, or any other text is off, the same rule as ``chat_settings._stored_flag``.
     Same list and warning status as a provider quota problem (``provider_limit_checks``).
     """
     from ..db import system_settings
@@ -791,7 +793,8 @@ async def turn_context_off_checks(*, pool=None) -> list[Check]:
     except Exception:
         logger.warning("cannot read manager.turn_context.enabled for the health check", exc_info=True)
         return []
-    if stored.get(TURN_CONTEXT_KEY) != "false":
+    raw = stored.get(TURN_CONTEXT_KEY)
+    if raw is None or raw == "true":
         return []
     return [Check("turn_context_off", "Turn context", WARN, TURN_CONTEXT_OFF_DETAIL,
                   "loopercli turn-context-settings update --turn-context-enabled true")]

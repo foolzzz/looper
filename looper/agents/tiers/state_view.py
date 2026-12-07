@@ -38,12 +38,18 @@ stale.
 """
 
 
-async def enabled(db: Any = None) -> bool:
-    """Whether ``manager.stable_context`` is on: no row takes ``DEFAULT_ENABLED``, a row is on only when ``true``."""
+async def stored_flag(db: Any = None) -> tuple[bool, bool]:
+    """``(effective, is_default)``. ``is_default`` is true when no ``manager.stable_context`` row is stored."""
     from ...db import system_settings
 
     value = (await system_settings.get_settings([STABLE_CONTEXT_KEY], pool=db)).get(STABLE_CONTEXT_KEY)
-    return DEFAULT_ENABLED if value is None else value == "true"
+    return (DEFAULT_ENABLED if value is None else value == "true", value is None)
+
+
+async def enabled(db: Any = None) -> bool:
+    """Whether ``manager.stable_context`` is on: no row takes ``DEFAULT_ENABLED``, a row is on only when ``true``."""
+    on, _is_default = await stored_flag(db)
+    return on
 
 
 class StateView(str, Enum):

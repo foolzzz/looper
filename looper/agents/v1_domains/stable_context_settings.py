@@ -5,7 +5,7 @@ from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _object
 from ..tiers import state_view
 
-VIEW = _object({"enabled": _BOOL}, closed=True)
+VIEW = _object({"enabled": _BOOL, "enabled_is_default": _BOOL}, closed=True)
 RESULTS = {}
 OPERATIONS = (
     Operation("stable_context_settings.get", "POST", "/api/v1/stable_context_settings/get",
@@ -38,4 +38,5 @@ async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "stable_context_settings.update":
         value = arguments["enabled"]
         await system_settings.put_settings({state_view.STABLE_CONTEXT_KEY: None if value is None else str(value).lower()})
-    return {"enabled": await state_view.enabled()}
+    enabled, is_default = await state_view.stored_flag()
+    return {"enabled": enabled, "enabled_is_default": is_default}

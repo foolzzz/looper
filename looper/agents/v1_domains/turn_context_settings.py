@@ -5,7 +5,8 @@ from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _NULL_STR, _STR, _array, _object
 from ..ops import ErrorCode, OpError
 
-VIEW = _object({"turn_context_enabled": _BOOL, "timezone": _NULL_STR, "server_timezone": _STR,
+VIEW = _object({"turn_context_enabled": _BOOL, "turn_context_enabled_is_default": _BOOL,
+                "timezone": _NULL_STR, "server_timezone": _STR,
                 "reply_language": {"type": "string", "enum": ["zh-CN", "en"]}}, closed=True)
 UPDATED = _object({**VIEW["properties"], "missing_operator_ids": _array(_object({
     "channel_id": _STR, "channel_type": _STR, "name": _STR}, closed=True))},

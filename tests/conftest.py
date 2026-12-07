@@ -1194,6 +1194,10 @@ def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(persona, "_current", persona.Persona())
     monkeypatch.setattr(persona, "_warned", None)
     monkeypatch.setattr(chat_settings, "_turn_context_enabled", False)
+    monkeypatch.setattr(chat_settings, "_turn_context_explicit", False)
+    monkeypatch.setattr(chat_settings, "_research_order_explicit", False)
+    monkeypatch.setattr(chat_settings, "_delivery_guard_explicit", False)
+    monkeypatch.setattr(chat_settings, "_metrics_explicit", False)
     monkeypatch.setattr(chat_settings, "_timezone", None)
     monkeypatch.setattr(chat_settings, "_reply_language", "zh-CN")
 

@@ -3,7 +3,7 @@
 from .. import chat_settings
 from ..api_v1 import Operation, _BOOL, _object
 
-VIEW = _object({"enabled": _BOOL}, closed=True)
+VIEW = _object({"enabled": _BOOL, "enabled_is_default": _BOOL}, closed=True)
 RESULTS = {}
 OPERATIONS = (
     Operation("delivery_guard.get", "POST", "/api/v1/delivery_guard/get",

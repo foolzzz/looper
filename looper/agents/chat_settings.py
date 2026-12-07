@@ -20,7 +20,8 @@ Lark is wired first; Telegram follows separately.
 ``manager.shell_sandbox.enabled`` / ``.allowed_domains``: the default Manager's optional shell sandbox, off by
 default; its v1 operations are ``manager_shell_sandbox.get`` and ``manager_shell_sandbox.update``.
 ``manager.delivery_guard.enabled``: operator-only delivery guard configuration, enabled by default (an explicit stored false turns it off).
-The Manager behavior is wired separately; its v1 operations are ``delivery_guard.get`` and ``delivery_guard.update``.
+The Manager reads it: a successful empty reply to a user turn continues the same session, at most twice. Its v1
+operations are ``delivery_guard.get`` and ``delivery_guard.update``.
 
 ``manager.mid_turn_input.enabled``: whether the default Manager merges eligible operator messages into a
 running user turn; disabled by default, configured only through ``mid_turn_input.get/update``.
@@ -49,7 +50,9 @@ Turn context, timezone and reply language have separate operator-only
 
 Stop, completion turns, research order, metrics, delivery guard, outbound writes, turn context, the delivery
 layer, session routing and the morning brief are kept in memory: ``load`` reads them at startup and updates
-refresh them. Until loaded, the switches are off and the brief's time is 09:15.
+refresh them. Until loaded, research order, metrics, the delivery guard and turn context are on; stopping a
+reply, outbound writes, the delivery layer, session routing and the morning brief are off, and the brief's
+time is 09:15. Completion turns are ``dm_only``.
 """
 
 from __future__ import annotations
@@ -114,6 +117,7 @@ TIMEZONE_KEY = "user.timezone"
 REPLY_LANGUAGE_KEY = "user.reply_language"
 DEFAULT_TURN_CONTEXT_ENABLED = True
 _turn_context_enabled = DEFAULT_TURN_CONTEXT_ENABLED
+_turn_context_explicit = False
 _timezone: str | None = None
 _reply_language = "zh-CN"
 
@@ -153,10 +157,13 @@ _completion_turns = DEFAULT_COMPLETION_TURNS
 # Whether the operator stored a value: the built-in default covers runs a person started, not scheduled ones.
 _completion_turns_explicit = False
 _research_order = DEFAULT_RESEARCH_ORDER
+_research_order_explicit = False
 _metrics_enabled = DEFAULT_METRICS_ENABLED
+_metrics_explicit = False
 _outbound_enabled = DEFAULT_OUTBOUND_ENABLED
 _outbound_limits = dict(OUTBOUND_DEFAULTS)
 _delivery_guard_enabled = DEFAULT_DELIVERY_GUARD_ENABLED
+_delivery_guard_explicit = False
 _shell_sandbox_enabled = False
 _task_manager_direct_sandbox = DEFAULT_TASK_MANAGER_DIRECT_SANDBOX
 _shell_sandbox_domains = DEFAULT_SHELL_SANDBOX_DOMAINS
@@ -215,15 +222,18 @@ def set_metrics_enabled(value: bool) -> None:
 
 
 def metrics_view() -> dict[str, bool]:
-    return {"enabled": _metrics_enabled}
+    """``enabled_is_default`` is true when no ``manager.metrics.enabled`` row is stored."""
+    return {"enabled": _metrics_enabled, "enabled_is_default": not _metrics_explicit}
 
 
 async def update_metrics(value: bool | None) -> dict[str, bool]:
-    """Persist the operator-only metrics switch separately from client chat settings."""
+    """Persist the operator-only metrics switch separately from client chat settings. Null clears the row."""
+    global _metrics_explicit
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     await db_settings.put_settings({METRICS_ENABLED_KEY: None if value is None else ("true" if value else "false")})
     set_metrics_enabled(DEFAULT_METRICS_ENABLED if value is None else value)
+    _metrics_explicit = value is not None
     return metrics_view()
 
 
@@ -308,24 +318,27 @@ def delivery_guard_enabled() -> bool:
 
 
 def set_delivery_guard_enabled(value: bool) -> None:
-    """Apply the delivery setting in memory; Manager wiring is a separate change."""
+    """Apply the delivery setting in memory. The Manager reads this on the user turn."""
     global _delivery_guard_enabled
     _delivery_guard_enabled = value
 
 
 def delivery_guard_view() -> dict[str, bool]:
-    return {"enabled": _delivery_guard_enabled}
+    """``enabled_is_default`` is true when no ``manager.delivery_guard.enabled`` row is stored."""
+    return {"enabled": _delivery_guard_enabled, "enabled_is_default": not _delivery_guard_explicit}
 
 
 async def update_delivery_guard(value: bool | None) -> dict[str, bool]:
-    """Persist an operator's choice; null restores the disabled default.
+    """Persist an operator's choice; null restores the built-in default, which is enabled.
 
     Separate from ``update`` so existing chat settings exposed to clients stay unchanged.
     """
+    global _delivery_guard_explicit
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     await db_settings.put_settings({DELIVERY_GUARD_KEY: None if value is None else ("true" if value else "false")})
     set_delivery_guard_enabled(DEFAULT_DELIVERY_GUARD_ENABLED if value is None else value)
+    _delivery_guard_explicit = value is not None
     return delivery_guard_view()
 
 
@@ -551,7 +564,8 @@ async def load() -> bool:
     from . import operator_profile, receipts_settings, status_card
     from .browser import browser_settings
 
-    global _turn_context_enabled, _timezone, _reply_language
+    global _turn_context_enabled, _turn_context_explicit, _timezone, _reply_language
+    global _metrics_explicit, _research_order_explicit, _delivery_guard_explicit
     try:
         stored = await db_settings.get_settings([
             STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY, DELIVERY_GUARD_KEY,
@@ -577,14 +591,18 @@ async def load() -> bool:
     session_routing.apply_stored(stored)
     await operator_profile.backfill_held(stored)
     _turn_context_enabled = _stored_flag(stored, TURN_CONTEXT_KEY, DEFAULT_TURN_CONTEXT_ENABLED)
+    _turn_context_explicit = TURN_CONTEXT_KEY in stored
     _timezone = stored.get(TIMEZONE_KEY)
     _reply_language = stored.get(REPLY_LANGUAGE_KEY, "zh-CN")
     if _reply_language not in ("zh-CN", "en"):
         _reply_language = "zh-CN"
     set_stop_enabled(stored.get(STOP_ENABLED_KEY) == "true")
     set_metrics_enabled(_stored_flag(stored, METRICS_ENABLED_KEY, DEFAULT_METRICS_ENABLED))
+    _metrics_explicit = METRICS_ENABLED_KEY in stored
     set_research_order(_stored_flag(stored, RESEARCH_ORDER_KEY, DEFAULT_RESEARCH_ORDER))
+    _research_order_explicit = RESEARCH_ORDER_KEY in stored
     set_delivery_guard_enabled(_stored_flag(stored, DELIVERY_GUARD_KEY, DEFAULT_DELIVERY_GUARD_ENABLED))
+    _delivery_guard_explicit = DELIVERY_GUARD_KEY in stored
     set_manager_shell_sandbox(stored.get(SHELL_SANDBOX_KEY) == "true",
                               _stored_shell_sandbox_domains(stored.get(SHELL_SANDBOX_DOMAINS_KEY)))
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")
@@ -629,10 +647,16 @@ async def load() -> bool:
 
 
 async def settings_view() -> dict[str, Any]:
-    """The settings in effect. ``ledger_enabled`` is the stored row (``db.ledger.enabled``), not a copy in memory."""
+    """The settings in effect. ``ledger_enabled`` is the stored row, not a copy in memory.
+
+    ``research_order_is_default`` and ``ledger_enabled_is_default`` are true when that key has no row.
+    """
+    raw_ledger = (await db_settings.get_settings([db_ledger.ENABLED_KEY])).get(db_ledger.ENABLED_KEY)
     return {"stop_enabled": _stop_enabled, "completion_turns": _completion_turns.value,
             "completion_turns_is_default": not _completion_turns_explicit,
-            "research_order": _research_order, "ledger_enabled": await db_ledger.enabled()}
+            "research_order": _research_order, "research_order_is_default": not _research_order_explicit,
+            "ledger_enabled": db_ledger.DEFAULT_ENABLED if raw_ledger is None else raw_ledger == "true",
+            "ledger_enabled_is_default": raw_ledger is None}
 
 
 def checked(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -684,7 +708,8 @@ async def update(body: Mapping[str, Any]) -> dict[str, Any]:
     await db_settings.put_settings(stored)
     await load()
     view = await settings_view()
-    if values.get("ledger_enabled") is True:
+    if "ledger_enabled" in values and (
+            db_ledger.DEFAULT_ENABLED if values["ledger_enabled"] is None else values["ledger_enabled"]):
         from .channels.operator_ids import missing
 
         view["missing_operator_ids"] = [
@@ -751,7 +776,8 @@ def turn_context_view() -> dict[str, Any]:
     """Operator-only settings, kept out of the existing client chat view."""
     from .turn_context import server_zone
 
-    return {"turn_context_enabled": _turn_context_enabled, "timezone": _timezone,
+    return {"turn_context_enabled": _turn_context_enabled,
+            "turn_context_enabled_is_default": not _turn_context_explicit, "timezone": _timezone,
             "server_timezone": str(server_zone()), "reply_language": _reply_language}
 
 
@@ -796,11 +822,14 @@ async def update_turn_context(body: Mapping[str, Any]) -> dict[str, Any]:
         if field in values:
             stored[key] = values[field]
     missing_bots = None
-    if values.get("turn_context_enabled") is True:
-        from .channels.operator_ids import missing
+    if "turn_context_enabled" in values:
+        value = values["turn_context_enabled"]
+        enabled = DEFAULT_TURN_CONTEXT_ENABLED if value is None else value
+        if enabled:
+            from .channels.operator_ids import missing
 
-        # A failed lookup must not silently enable the switch.
-        missing_bots = await missing()
+            # A failed lookup must not silently enable the switch.
+            missing_bots = await missing()
     await db_settings.put_settings(stored)
     await load()
     view = turn_context_view()
