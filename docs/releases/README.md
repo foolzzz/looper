@@ -68,7 +68,35 @@ so every release carries one, built from its tag. Users upgrade by running
    git tag -a vX.Y.Z -m "Looper vX.Y.Z" <release head> && git push origin vX.Y.Z
    ```
 
-3. **The workflow** then:
+   After either push, wait up to 90 seconds for a Release run whose ref is
+   that tag. This lists runs of `release.yml` on that ref:
+
+   ```bash
+   gh run list --workflow release.yml --branch vX.Y.Z --json databaseId,event,headBranch,url,createdAt
+   ```
+
+   Keep a run whose `headBranch` is `vX.Y.Z`. Check again until one appears
+   or 90 seconds have passed since the push, whichever comes first. A run
+   found in that window whose `event` is `push` was triggered by the tag
+   push. Record its URL and that it was triggered, then follow the workflow
+   below. Do not dispatch.
+
+   If no run whose ref is that tag has appeared when the 90 seconds end,
+   dispatch the workflow once for that tag:
+
+   ```bash
+   gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
+   ```
+
+   `--ref` is the tag, so the run's ref is that tag. `tag` is the existing
+   `workflow_dispatch` input on `release.yml`. Then wait up to the same 90
+   seconds, with the same list command, for a run on that ref. Record its
+   URL and that it was dispatched rather than triggered (`event` is
+   `workflow_dispatch`). That dispatch happens once. If the dispatched run
+   also does not appear, stop and report the tag. Do not dispatch again,
+   and do not delete, recreate or move the tag.
+
+3. **The workflow**, once that run exists, then:
    1. checks that the tag is `vX.Y.Z`, is on `main`, matches
       `pyproject.toml` and `looper.__version__`, and that both release files
       exist;
@@ -93,8 +121,10 @@ The wheel-only job and the image prepare job both run this check after the
 tag and file checks and before the release-body check. A tag below v2.15.66
 follows this list. Image releases differ from it as described below.
 
-A failed run can be repeated for the same tag from the Actions tab
-(`workflow_dispatch` with the tag). A rerun reuses an image digest that was
+A run that started and then failed can be repeated for the same tag from
+the Actions tab (`workflow_dispatch` with the tag). That repeat is for a
+run that already exists. It is not a second dispatch when the one dispatch
+in the tag step produced no run. A rerun reuses an image digest that was
 already verified and refuses a version tag that would point at a different
 digest. A version tag that already exists without that verified record is
 refused, not reused and not overwritten. The decision is checked again
