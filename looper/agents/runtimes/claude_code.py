@@ -152,8 +152,14 @@ PROJECT_PROMPTS = "with-project-instructions"
 
 
 def _sealed(launch: Launch) -> bool:
-    """Whether the run loads no settings file and no instruction file by design (``claude_cli.isolation_args``)."""
-    return launch.no_tools or launch.explore or launch.platform_tools_only
+    """Whether the run loads no settings file and no instruction file by design (``claude_cli.isolation_args``).
+
+    A research launch is sealed the same way: a checkout's settings, hooks and instruction files stay unread.
+    """
+    from ..agent_settings import Access
+
+    return (launch.no_tools or launch.explore or launch.platform_tools_only
+            or launch.access_level is Access.RESEARCH)
 
 
 def _write_whole(path: Path, text: str) -> None:

@@ -2421,21 +2421,32 @@ through it:
 | Explorers and consults | already `EXPLORE` and `CONSULT` |
 
 `Launch` itself refuses a research launch whose library holds anything but
-Looper's own server, and a runtime that can only check afterwards
-(`ReadOnly.CHECK`) refuses to start one (the run fails with its profile cause).
+Looper's own server, a runtime that can only check afterwards
+(`ReadOnly.CHECK`), and a runtime that cannot leave the checkout's own
+configuration unread (the run fails with its profile cause).
 `Launch.no_web` drives the web switches of each runtime: Claude Code denies
 `WebFetch` and `WebSearch`, Codex and Grok turn web search off, DSH turns fetch
 and search off. On Looper's own server the Planner's and the task Manager's
 tools that are not `read` are omitted and refused (`research.WRITE_REFUSAL`):
 that covers changing a profile, a concurrency limit or a role, posting in the
-room, and rewriting the task requirement. The project's room, vault, advisor, explorers, lessons,
-operator notes, roles, wait commands and acceptance checks are off for the task
-(`ProjectExecution.researched`), the task runs in its directory without a
-worktree, and its result is the Planner's `final`, which Looper writes to
-`<runtime_root>/research/<task id>.md` (mode 0600). The Planner compares the
-work tree when it first starts and when the task completes and records an
-activity warning when it changed (a detection, not the guard: the guard is the
-access above), but only when no other task runs in the directory.
+room, and rewriting the task requirement. A Claude Code research launch loads no project settings and no
+hooks. A Grok research launch does not trust the checkout, so it does not read
+the checkout's `.grok` configuration; the same command without that trust is
+what the resident session starts. The project's room, vault, advisor, explorers,
+lessons, operator notes, roles, wait commands, acceptance checks and step
+workspaces are off for the task (`ProjectExecution.researched`), so steps that
+would otherwise run in worktrees stay in the checkout: Looper does not commit
+a checkpoint there and does not create a step branch. The task stores no skill
+proposal, even when the project accepts them. Its end notice and its gate
+questions are not sent to a group chat; a direct chat still receives them. The
+task runs in its directory without a worktree, and its result is the Planner's
+`final`, which Looper writes to `<runtime_root>/research/<task id>.md` (mode
+0600). A Planner that completes the task after a restart, before any turn,
+still writes that file and does not close out into memory: it reads the stored
+marker. The Planner compares the work tree when it first starts and when the
+task completes and records an activity warning when it changed (a detection,
+not the guard: the guard is the access above), but only when no other task
+runs in the directory and this process recorded the tree at the start.
 
 Because the Manager can now run any command on this machine, Telegram and
 Lark pass on only the senders they list, and a channel without such a list

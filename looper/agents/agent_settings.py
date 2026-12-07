@@ -1141,6 +1141,9 @@ class Launch:
 
         if self.read_only_mode is ReadOnly.CHECK:
             raise RuntimeUnsupported(f"{self.runtime.label} cannot keep a research task read-only")
+        if not self.runtime.research_ignores_project:
+            raise RuntimeUnsupported(
+                f"{self.runtime.label} cannot keep a research task from loading its project configuration")
         extra = [item.name for item in self.library.items if not (item.kind is ItemKind.MCP and item.name == "looper")]
         if extra or self.library.plugin_dirs:
             raise RuntimeUnsupported("a research task runs with Looper's own server only")

@@ -59,6 +59,32 @@ def test_a_research_task_does_not_close_out_into_the_vault_or_memory(tmp_path, m
     planner.memory_closeout.run.assert_not_called()
 
 
+def test_a_recovered_research_task_writes_its_result_and_skips_memory_closeout(tmp_path, monkeypatch):
+    """A restart can complete the plan before any turn. The stored marker still writes the result and skips closeout."""
+    agent = _agent(tmp_path, monkeypatch, is_research=False)
+    monkeypatch.setattr(planner.db_tasks, "get_task", AsyncMock(return_value={"id": "task-r1", "research": {
+        "source": {"kind": "intent", "id": "I-1"}, "budget_usd": 3.0, "created_via": "test"}}))
+    applies = AsyncMock(return_value=True)
+    monkeypatch.setattr(planner.memory_closeout, "applies", applies)
+    monkeypatch.setattr(planner.memory_closeout, "run", AsyncMock())
+    asyncio.run(agent._complete_plan(_plan(tmp_path)))
+    path = research.result_path(tmp_path, "task-r1")
+    assert path.is_file() and path.read_text(encoding="utf-8") == FINAL
+    applies.assert_not_called()
+    planner.memory_closeout.run.assert_not_called()
+
+
+def test_a_recovered_ordinary_task_still_reaches_memory_closeout_and_writes_no_result(tmp_path, monkeypatch):
+    agent = _agent(tmp_path, monkeypatch, is_research=False)
+    monkeypatch.setattr(planner.db_tasks, "get_task", AsyncMock(return_value={"id": "task-r1", "research": None}))
+    applies = AsyncMock(return_value=True)
+    monkeypatch.setattr(planner.memory_closeout, "applies", applies)
+    monkeypatch.setattr(planner.memory_closeout, "run", AsyncMock())
+    asyncio.run(agent._complete_plan(_plan(tmp_path)))
+    assert not research.result_path(tmp_path, "task-r1").exists()
+    applies.assert_awaited()
+
+
 def test_the_positive_control_an_ordinary_task_reaches_the_memory_closeout(tmp_path, monkeypatch):
     agent = _agent(tmp_path, monkeypatch, is_research=False)
     applies = AsyncMock(return_value=True)

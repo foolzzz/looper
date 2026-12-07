@@ -618,6 +618,9 @@ class RuntimeAdapter(ABC):
     first_event_known: ClassVar[bool] = False
     # How it keeps a run that must not change files from changing them (``Launch.read_only``).
     read_only: ClassVar[ReadOnly] = ReadOnly.CHECK
+    # Whether a research launch can be started without the checkout's own configuration (skills, rules, hooks,
+    # instruction files). A runtime that always loads that configuration cannot run a research task.
+    research_ignores_project: ClassVar[bool] = True
     # Whether a run priced by the runtime's own figure (``CostSource.RUNTIME``) stops at its per-run spend cap:
     # Claude Code's does (``--max-budget-usd``); a runtime that reports its cost only when a run ends has no cap.
     runtime_cost_capped: ClassVar[bool] = True
