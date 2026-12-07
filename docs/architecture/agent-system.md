@@ -2422,7 +2422,10 @@ Looper's own server, and a runtime that can only check afterwards
 (`ReadOnly.CHECK`) refuses to start one (the run fails with its profile cause).
 `Launch.no_web` drives the web switches of each runtime: Claude Code denies
 `WebFetch` and `WebSearch`, Codex and Grok turn web search off, DSH turns fetch
-and search off. The project's room, vault, advisor, explorers, lessons,
+and search off. On Looper's own server the Planner's and the task Manager's
+tools that are not `read` are omitted and refused (`research.WRITE_REFUSAL`):
+that covers changing a profile, a concurrency limit or a role, posting in the
+room, and rewriting the task requirement. The project's room, vault, advisor, explorers, lessons,
 operator notes, roles, wait commands and acceptance checks are off for the task
 (`ProjectExecution.researched`), the task runs in its directory without a
 worktree, and its result is the Planner's `final`, which Looper writes to

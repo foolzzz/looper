@@ -191,7 +191,9 @@ def test_each_of_the_three_switches_is_needed(monkeypatch, tmp_path, off):
     async def check(pool):
         e = await env(pool, tmp_path)
         lead_id = await lead(e)
-        await pool.execute("DELETE FROM system_settings WHERE key=$1", off)
+        # Leads and intents are on when the row is absent, so turning one off stores false.
+        # Research is off when the row is absent; false is off for all three.
+        await system_settings.put_settings({off: "false"}, pool=pool)
         result = await e.research(lead_id=lead_id)
         assert (result["outcome"], result["reason"]) == ("refused", "off")
         assert await e.counts() == (0, 0, 0)

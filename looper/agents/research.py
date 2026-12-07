@@ -41,6 +41,12 @@ def is_research(task: Mapping[str, Any] | None) -> bool:
     return bool(task and task.get("research"))
 
 
+# What a research task's own tools answer when asked to change something. The launches already withhold write,
+# shell and web tools; this is the same promise for Looper's platform tools (configuration and messages).
+WRITE_REFUSAL = ("a research task only reads; it does not write the repository, send messages or change "
+                 "configuration")
+
+
 def task_access(task: Mapping[str, Any] | None, role: AgentType | None) -> Access | None:
     """The access every launch of ``role`` for ``task`` must have; None for an ordinary task (the launch keeps its
     own). Every role of a research task is lowered, so a role added later is read-only until it is placed here."""
