@@ -34,6 +34,12 @@ logger = logging.getLogger(__name__)
 BACKOFF = (1, 2, 4, 8, 16)
 JITTER = 0.2
 MAX_RETRIES = 5
+# A notice part that failed before the platform was asked may be opened again this many times.
+# Each open resets attempts and the delivery deadline, and the outbox already spends MAX_RETRIES
+# inside one open. Three further opens is the cap: a part that keeps failing before send is not
+# retried on every start. Answers are never reopened. The count is the outbox column reopen_count,
+# and reopen_transient enforces the cap in the same update that increments it.
+MAX_NOTICE_TRANSIENT_REOPENS = 3
 BREAKER_FAILURES = 5
 BREAKER_WINDOW = 30
 BREAKER_OPEN = 60
@@ -594,10 +600,21 @@ class Outbox:
         return PostReceipt(False, error=detail.get('message', raw_error),
                            parent_gone=detail.get('code') in MESSAGE_GONE_CODES,
                            outcome=PostOutcome.REJECTED if row.get('error_class') == ErrorClass.REJECTED
-                           else PostOutcome.UNKNOWN)
+                           else PostOutcome.UNKNOWN,
+                           provably_unsent=Outbox._provably_unsent(row))
+
+    @staticmethod
+    def _provably_unsent(row) -> bool:
+        """A notice part failed before the platform was asked, and another open is still inside the cap."""
+        if row.get('source') != OutboxSource.NOTICE or row.get('state') != 'failed':
+            return False
+        if row.get('error_class') != ErrorClass.TRANSIENT:
+            return False
+        return int(row.get('reopen_count') or 0) < MAX_NOTICE_TRANSIENT_REOPENS
 
     async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False,
-                   retry_rejected: bool = False, wait_for_terminal: bool = False):
+                   retry_rejected: bool = False, retry_transient: bool = False,
+                   wait_for_terminal: bool = False):
         if WriteKind(kind) not in {WriteKind.SEND, WriteKind.REPLY}:
             raise ValueError('outbox only accepts sends and replies')
         OutboxSource(source)
@@ -656,6 +673,17 @@ class Outbox:
             if row is None:
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery',
                                    pending=wait_for_terminal)
+        # Only a notice asks for this. The row update itself refuses answers and anything
+        # that is not a failed transient part still under the persisted cap.
+        if (retry_transient and source == OutboxSource.NOTICE and row['state'] == 'failed'
+                and row.get('error_class') == ErrorClass.TRANSIENT):
+            transient_id = row['id']
+            row = await self._commit_rejected_update(
+                lambda: self.db.reopen_transient(transient_id, bound=MAX_NOTICE_TRANSIENT_REOPENS),
+                failure_log='outbound transient reopen failed; delivery remains unsent')
+            if row is None:
+                return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot reopen unsent delivery',
+                                   pending=wait_for_terminal, provably_unsent=True)
         if row['state'] in {'sent', 'failed', 'uncertain'}:
             return self._receipt(row)
         # Begin the receipt timeout only once the worker is allowed to attempt delivery.

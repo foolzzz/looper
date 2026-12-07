@@ -203,6 +203,9 @@ class DeliveryReceipt:
     failure: DeliveryFailure | None = None  # when not ``success``: why, if not SEND_FAILED
     outcome: PostOutcome | None = None
     pending: bool = False
+    # A notice part failed before the platform could accept it, and its reopen count is still inside the cap.
+    # The journal keeps the envelope. A platform rejection or an exhausted cap leaves this false.
+    provably_unsent: bool = False
 
     @classmethod
     def uncertain(cls, channel: str) -> DeliveryReceipt:
@@ -291,6 +294,7 @@ class PostReceipt:
     # Set by an adapter that can tell a refusal from a lost answer; a failure that says nothing is ``UNKNOWN``.
     outcome: PostOutcome | None = None
     pending: bool = False
+    provably_unsent: bool = False
 
     @property
     def result(self) -> PostOutcome:

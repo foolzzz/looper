@@ -111,9 +111,24 @@ _UNCERTAIN_DELIVERIES = """
 
 
 def _uncertain_deliveries_sql(rules_on: bool) -> str:
+    from looper.agents.channels.outbound import MAX_NOTICE_TRANSIENT_REOPENS
+
+    # A notice part that used its reopen cap is a settled failure. One still inside the cap is not listed:
+    # the journal will open it again. The operator sees this in the same deliveries section as answer failures.
+    sql = _UNCERTAIN_DELIVERIES + f"""
+            UNION ALL
+            SELECT 'notice_send', id::text, chat,
+                   left(split_part(coalesce(body->>'text', body->>'markdown', ''),
+                                   chr(10), 1), 200),
+                   channel_id, coalesce(terminal_at, created_at), NULL, NULL, 'reopen_bound'
+            FROM channel_outbox
+            WHERE source='notice' AND state='failed' AND error_class='transient'
+              AND reopen_count >= {int(MAX_NOTICE_TRANSIENT_REOPENS)}
+              AND coalesce(terminal_at, created_at) >= $1
+        """
     if not rules_on:
-        return _UNCERTAIN_DELIVERIES
-    return _UNCERTAIN_DELIVERIES + """
+        return sql
+    return sql + """
         UNION ALL
         SELECT 'intent_rule', n.id::text, COALESCE(e.task_id, 'discovery:' || n.discovery_id, 'verification'),
                CASE n.kind WHEN 'created' THEN '规则创建任务通知'
