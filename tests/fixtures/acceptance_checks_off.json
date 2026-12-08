@@ -1,5 +1,5 @@
 {
-  "main_revision": "f6efac038d61a590eddb5c86668f146467e17b5c",
+  "main_revision": "bc0e118d404b464bf7dcf6fbfbb42c2f031864a3",
   "sha256": {
     "planner_plan_turn": "e318c780e153b167d9d8ef47f59cef44ffe7b1d4a22fdd9e981a070fe6a3b6f3",
     "planner_step_row": "14964c7e175c4ec9aaaba1acc59839a43a91ebdee7e414181385a52111c899f7",
@@ -13,7 +13,7 @@
     "reviewer_system_prompt": "ae1cdb32cc420b1391cc485f33974e800d5df0ead4d5e8b3899dc458df8ee5df",
     "public_step_row": "9eb0fb50d0e114728cb5ebf5ab79e6d006f70431f8781aaeb5d6ab3cdeb0f089"
   },
-  "step_insert_sql": "\nINSERT INTO task_steps (id, task_id, step_index, step_key, instruction, target_files, validation_commands,\n                        acceptance_criteria, depends_on, review, status, result, worker_id, reviewer_id,\n                        retries, feedback, missed_messages, role_key, role_version, review_stage, review_roles,\n                        review_position, kind, created_at, updated_at, completed_at, started_at, ready_when, accept_when, reviews,\n                        difficulty, checks)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, $18, $19, $20, $21::jsonb,\n        $22, $23, now(), now(), CASE WHEN $11::text IN ('completed', 'verified', 'failed', 'skipped') THEN now() END, $24, $25::jsonb, $26::jsonb, $27,\n        $28, $29::jsonb)\nON CONFLICT (id) DO UPDATE\nSET step_index = EXCLUDED.step_index, step_key = EXCLUDED.step_key, instruction = EXCLUDED.instruction,\n    target_files = EXCLUDED.target_files, validation_commands = EXCLUDED.validation_commands,\n    acceptance_criteria = EXCLUDED.acceptance_criteria, depends_on = EXCLUDED.depends_on,\n    checks = EXCLUDED.checks, ready_when = EXCLUDED.ready_when, accept_when = EXCLUDED.accept_when, reviews = EXCLUDED.reviews,\n    review = EXCLUDED.review, status = EXCLUDED.status, result = EXCLUDED.result,\n    worker_id = EXCLUDED.worker_id, reviewer_id = EXCLUDED.reviewer_id, retries = EXCLUDED.retries,\n    feedback = EXCLUDED.feedback, missed_messages = EXCLUDED.missed_messages, role_key = EXCLUDED.role_key,\n    role_version = EXCLUDED.role_version, review_stage = EXCLUDED.review_stage, review_roles = EXCLUDED.review_roles,\n    review_position = EXCLUDED.review_position, kind = EXCLUDED.kind, difficulty = EXCLUDED.difficulty, updated_at = now(),\n    completed_at = COALESCE(EXCLUDED.completed_at, task_steps.completed_at),\n    started_at = CASE WHEN EXCLUDED.status = 'pending' THEN NULL\n                      ELSE COALESCE(task_steps.started_at, EXCLUDED.started_at) END\n",
+  "step_insert_sql": "\nINSERT INTO task_steps (id, task_id, step_index, step_key, instruction, target_files, validation_commands,\n                        acceptance_criteria, depends_on, review, status, result, worker_id, reviewer_id,\n                        retries, feedback, missed_messages, role_key, role_version, review_stage, review_roles,\n                        review_position, kind, created_at, updated_at, completed_at, started_at, ready_when, accept_when, reviews,\n                        difficulty)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, $18, $19, $20, $21::jsonb,\n        $22, $23, now(), now(), CASE WHEN $11::text IN ('completed', 'verified', 'failed', 'skipped') THEN now() END, $24, $25::jsonb, $26::jsonb, $27,\n        $28)\nON CONFLICT (id) DO UPDATE\nSET step_index = EXCLUDED.step_index, step_key = EXCLUDED.step_key, instruction = EXCLUDED.instruction,\n    target_files = EXCLUDED.target_files, validation_commands = EXCLUDED.validation_commands,\n    acceptance_criteria = EXCLUDED.acceptance_criteria, depends_on = EXCLUDED.depends_on,\n    ready_when = EXCLUDED.ready_when, accept_when = EXCLUDED.accept_when, reviews = EXCLUDED.reviews,\n    review = EXCLUDED.review, status = EXCLUDED.status, result = EXCLUDED.result,\n    worker_id = EXCLUDED.worker_id, reviewer_id = EXCLUDED.reviewer_id, retries = EXCLUDED.retries,\n    feedback = EXCLUDED.feedback, missed_messages = EXCLUDED.missed_messages, role_key = EXCLUDED.role_key,\n    role_version = EXCLUDED.role_version, review_stage = EXCLUDED.review_stage, review_roles = EXCLUDED.review_roles,\n    review_position = EXCLUDED.review_position, kind = EXCLUDED.kind, difficulty = EXCLUDED.difficulty, updated_at = now(),\n    completed_at = COALESCE(EXCLUDED.completed_at, task_steps.completed_at),\n    started_at = CASE WHEN EXCLUDED.status = 'pending' THEN NULL\n                      ELSE COALESCE(task_steps.started_at, EXCLUDED.started_at) END\n",
   "step_arguments": {
     "pending": [
       "step-off",
@@ -52,8 +52,7 @@
       null,
       null,
       null,
-      null,
-      "[]"
+      null
     ],
     "dispatched": [
       "step-off",
@@ -92,8 +91,7 @@
       null,
       null,
       null,
-      null,
-      "[]"
+      null
     ],
     "completed": [
       "step-off",
@@ -132,8 +130,7 @@
       null,
       null,
       null,
-      null,
-      "[]"
+      null
     ],
     "verified": [
       "step-off",
@@ -172,8 +169,7 @@
       null,
       null,
       null,
-      null,
-      "[]"
+      null
     ]
   }
 }

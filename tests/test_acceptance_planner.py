@@ -179,17 +179,23 @@ def test_switch_off_stored_rows_and_prompts_match_pinned_main_bytes(tmp_path, mo
     assert {name: text for name, text in outputs.items() if name not in _PLANNER_TEXT} == (
         {name: text for name, text in pinned.items() if name not in _PLANNER_TEXT})
     _assert_planner_text(outputs)
-    # Network: a revision that has the checks contract and the current reply contract.
-    # Its Planner text differs from the off text, so the whole outputs are compared byte for byte.
+    # Network: the pinned main source that already has the checks contract. Planner text is
+    # frozen per section. Against this pin it differs by one word in the final-summary guidance.
     execution = ProjectExecution.from_row({"acceptance_checks": "network"})
-    pin = "f6efac038d61a590eddb5c86668f146467e17b5c"
+    pin = "ecc2eedbf2ac4a1b44ff9078e634002c228458c1"
     checked = _main_modules(pin)
     # The baseline modules import the current acceptance_checks, so its protocol text is pinned directly.
     tree = ast.parse(subprocess.check_output(["git", "show", f"{pin}:looper/agents/acceptance_checks.py"], text=True))
     pinned_section, = [ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
                        and any(getattr(target, "id", "") == "PROTOCOL_SECTION" for target in node.targets)]
     assert acceptance_checks.PROTOCOL_SECTION == pinned_section
-    assert _outputs(current, tmp_path, execution) == _outputs(checked, tmp_path, execution)
+    current_network = _outputs(current, tmp_path, execution)
+    pinned_network = _outputs(checked, tmp_path, execution)
+    assert {name: text for name, text in current_network.items() if name not in _PLANNER_TEXT} == (
+        {name: text for name, text in pinned_network.items() if name not in _PLANNER_TEXT})
+    for name in _PLANNER_TEXT:
+        assert pinned_network[name].replace(
+            "what the task delivered", "what the task produced") == current_network[name]
 
     async def check(pool):
         owner = await projects.create_project(name="Default-off compatibility", pool=pool)
