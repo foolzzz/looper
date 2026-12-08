@@ -98,6 +98,40 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+async def _resolved_background(provider, model: str) -> str | None:
+    """The background channel for a translated route: a pin's model, else the catalog value, else unset.
+
+    A missing catalog value stays None. It is not ``model``. ``OverrideUnavailable`` propagates: a pin
+    that cannot launch is not replaced by the catalog or the main model. No database pool means no pin
+    (unit tests that attach a route without one).
+    """
+    from ..agent_settings import AgentType
+    from ..background_model import catalog_background
+    from ..model_use_override import load_override_settings
+    from ...db.connection import PoolNotInitializedError, get_pool
+
+    background = catalog_background(provider.catalog_model(model))
+    try:
+        get_pool()
+    except PoolNotInitializedError:
+        return background
+    pinned = await load_override_settings("background", AgentType.MANAGER)
+    if pinned is None:
+        return background
+    chosen = pinned.profile.model
+    return chosen if isinstance(chosen, str) else str(chosen)
+
+
+def _bind_provider(launch, provider, background: str | None):
+    """Bind the launch, passing the already-resolved background only to Claude Code."""
+    from ..runtimes.claude_code import ClaudeCodeRuntime
+
+    if isinstance(launch.runtime, ClaudeCodeRuntime):
+        return launch.runtime.bind_provider(
+            provider, launch.model, launch.effort, background_model=background)
+    return launch.runtime.bind_provider(provider, launch.model, launch.effort)
+
+
 async def _bypass(launch, *, agent_id, task_id):
     logger.warning("Model request recording bypassed for %s: %s", agent_id, SkipReason.PROXY_UNAVAILABLE.value)
     if task_id:
@@ -602,13 +636,13 @@ class ProxyControl:
         if state is None:
             return await _gateway_unavailable(launch, agent_id=agent_id, task_id=task_id)
         provider = launch.profile.provider
-        binding = launch.runtime.bind_provider(provider, launch.model, launch.effort)
+        background = await _resolved_background(provider, launch.model)
+        binding = _bind_provider(launch, provider, background)
         env = {**child_env.inherited(), **dict(launch.env), **dict(binding.env)}
         proxy_env = {name: value for name, value in env.items() if name in PROXY_ENV}
         tls_env = {name: os.path.realpath(os.path.join(cwd or os.getcwd(), value)) if value else value
                    for name, value in env.items() if name in TLS_ENV}
         dialect = dialect_for(launch)
-        background = provider.catalog_model(launch.model).background_model
         # Claude Code consumes context suffixes itself; upstream API names never carry them.
         models = {}
         for name in (launch.model, background):

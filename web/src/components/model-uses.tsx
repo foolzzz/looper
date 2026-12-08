@@ -43,7 +43,7 @@ const GROUP_ORDER = [
 const GROUP_LABELS: Record<string, { title: string; hint: string }> = {
   conversation: { title: "对话", hint: "与操作者交互的常驻管家会话及其派生回合" },
   task_execution: { title: "任务执行", hint: "任务规划、步骤执行、评审、咨询、探索与任务管家" },
-  message_processing: { title: "消息处理", hint: "消息订阅读取、线索提取、意图分类与回溯（processor 共用同一角色配置）" },
+  message_processing: { title: "消息处理", hint: "消息订阅读取、线索提取、意图分类与回溯（每个用途可单独配置；未配置时沿用 processor 角色）" },
   review_advice: { title: "建议与审查", hint: "运行建议、建议核验与对外动作审查" },
   memory: { title: "记忆", hint: "私密运行中的记忆起草与记忆复盘" },
 };
@@ -52,6 +52,10 @@ const USE_COPY: Record<string, { title: string; purpose: string }> = {
   manager: { title: "管家", purpose: "与操作者对话的常驻会话。" },
   "manager.background": { title: "管家后台巡检", purpose: "会话空闲时自动执行的管家回合。" },
   "manager.handoff": { title: "管家切换交接", purpose: "当前管家会话切换至另一 Profile 前写出的交接回合。" },
+  background: {
+    title: "后台模型",
+    purpose: "运行时的后台与快速通道，可单独选择。目录未声明后台模型时不会改用主模型。",
+  },
   planner: { title: "规划者", purpose: "拆解任务计划并维持任务的常驻会话。" },
   worker: { title: "执行者", purpose: "执行任务的单个步骤。" },
   reviewer: { title: "评审者", purpose: "验收任务的单个步骤。" },
@@ -191,6 +195,13 @@ function groupUses(uses: ModelUseItem[]): { id: string; uses: ModelUseItem[] }[]
   return result;
 }
 
+function canEdit(use: ModelUseItem): boolean {
+  if (use.edit_reason) return false;
+  if (use.setting_scope === "follow") return false;
+  if (use.setting_scope === "role" || use.setting_scope === "use") return true;
+  return use.follows == null;
+}
+
 function SourceLayer({ use, unconfigured }: { use: ModelUseItem; unconfigured: boolean }) {
   if (unconfigured) {
     return <span className="text-warning">无内置默认（未配置）</span>;
@@ -220,6 +231,18 @@ function SourceLayer({ use, unconfigured }: { use: ModelUseItem; unconfigured: b
   }
   if (use.layer === "builtin") {
     return <span className="text-muted-foreground">内置默认 (builtin)</span>;
+  }
+  if (use.override_profile_id) {
+    return <span className="text-foreground">单独配置</span>;
+  }
+  if (use.layer === "task") {
+    return <span className="text-foreground">user-set</span>;
+  }
+  if (use.layer === "planner_task" || use.layer === "planner_step") {
+    return <span className="text-foreground">planner-initialized</span>;
+  }
+  if (use.layer === "project" || use.layer === "role_project") {
+    return <span className="text-foreground">project</span>;
   }
   if (use.follows === "seat") {
     return <span className="text-muted-foreground">{use.profile ? "跟随座位（来源不同）" : "按座位分别解析"}</span>;
@@ -279,7 +302,7 @@ function ModelUseEditor({
 
   const disabled = locked || busy;
   const currentProfileId = use.profile?.profile_id ?? "";
-  const hasRoleChoice = use.layer === "role";
+  const hasRoleChoice = use.layer === "role" || Boolean(use.override_profile_id);
 
   function handleError(reason: unknown) {
     if (reason instanceof V1Error && reason.status === 403) {
@@ -392,7 +415,9 @@ function ModelUseEditor({
           data-processor-shared-note={use.id}
           className="text-[11px] text-muted-foreground"
         >
-          四个 processor 使用点共用同一角色层：在此切换或重置会同时改变全部四行。
+          {use.id === "processor.subscription"
+            ? "此用途可单独设置。未单独配置时沿用 processor 角色 Profile。更改订阅用途在会改变已确认订阅所运行的 Profile 时需要重新确认；不会改变另外三个用途。"
+            : "此用途可单独设置。未单独配置时沿用 processor 角色 Profile。更改这一用途不会改变另外三个，也不会要求重新确认订阅。"}
         </p>
       )}
 
@@ -479,8 +504,8 @@ function ModelUseRow({
           </div>
           <p className="text-xs text-muted-foreground">
             {purpose}
-            {use.id.startsWith("processor.") && <span className="ml-1.5 text-muted-foreground/80">（共用 processor 角色设置）</span>}
-            {use.follows && <span className="ml-1.5 text-muted-foreground/80">（派生使用点，不可单独配置）</span>}
+            {use.id.startsWith("processor.") && <span className="ml-1.5 text-muted-foreground/80">（可单独配置；未配置时沿用 processor 角色）</span>}
+            {use.follows && !canEdit(use) && <span className="ml-1.5 text-muted-foreground/80">（派生使用点，不可单独配置）</span>}
           </p>
         </div>
 
@@ -603,9 +628,13 @@ function ModelUseRow({
         )}
       </div>
 
-      {use.follows === null && (
+      {canEdit(use) ? (
         <ModelUseEditor use={use} locked={locked} onChanged={onChanged} onForbidden={onForbidden} />
-      )}
+      ) : use.edit_reason ? (
+        <p data-edit-reason={use.edit_reason} className="text-xs text-muted-foreground">
+          不能在此修改：交接必须由上一会话写出 ({use.edit_reason})。
+        </p>
+      ) : null}
 
       <SettingWarnings warnings={use.warnings ?? []} />
 

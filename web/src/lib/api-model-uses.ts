@@ -11,6 +11,13 @@ export type ModelUseGroup =
 export type ModelUseFollows = "manager" | "previous_session" | "seat" | "planner";
 
 export type ModelUseGlobalLayer = "builtin" | "system" | "role";
+export type ModelUseLayer =
+  | ModelUseGlobalLayer
+  | "project"
+  | "role_project"
+  | "planner_task"
+  | "planner_step"
+  | "task";
 
 export interface DshPluginView {
   id: string;
@@ -72,10 +79,16 @@ export interface ModelUseItem {
   layers: string[];
   requires: string[];
   follows: ModelUseFollows | null;
+  /** role: shared role layer. use: this row's own pin. follow: not editable here. */
+  setting_scope?: "role" | "use" | "follow";
+  /** Why this row cannot be edited, when setting_scope is follow. */
+  edit_reason?: string | null;
+  /** The pinned profile id when this row has its own setting. */
+  override_profile_id?: string | null;
   side_effects: string[];
   no_default: boolean;
   profile: ModelUseProfile | null;
-  layer: ModelUseGlobalLayer | null;
+  layer: ModelUseLayer | null;
   problem: string | null;
   /** What to know about this use that does not stop it: a small `max_turns` that is also a request limit. */
   notes: string[];

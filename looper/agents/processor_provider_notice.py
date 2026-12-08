@@ -9,8 +9,8 @@ sees what the next run will do.
 ``snapshot`` reads the provider every enabled subscription in the save's reach would run on, before the save;
 ``notices`` reads it again after and returns one typed notice per subscription whose provider changed. Reach: the
 processor's role layer (every subscription), its role layer in a project (that project's), a schedule's own choice
-(that schedule). The notice is a field of the save's answer only when there is one, so an answer is otherwise what it
-was before.
+(that schedule), and the ``processor.subscription`` pin, which the next subscription run uses when it is set. The
+notice is a field of the save's answer only when there is one, so an answer is otherwise what it was before.
 """
 
 from __future__ import annotations
@@ -49,8 +49,20 @@ async def _subscriptions(project_id: str | None, schedule_id: str | None) -> lis
 
 async def _provider(row: Mapping[str, Any]) -> Provider:
     try:
-        settings = await load_agent_settings(AgentType.PROCESSOR, row["project_id"], schedule_id=row["id"],
-                                             wait=False)
+        # The next subscription run uses the subscription pin when one is stored, else the role profile.
+        # ``wait=False`` keeps this a view, as the role-layer snapshot was.
+        from ..db.connection import PoolNotInitializedError, get_pool
+        from .model_use_override import load_override_settings
+
+        try:
+            get_pool()
+        except PoolNotInitializedError:
+            pinned = None
+        else:
+            pinned = await load_override_settings(
+                "processor.subscription", AgentType.PROCESSOR, project_id=row["project_id"])
+        settings = pinned if pinned is not None else await load_agent_settings(
+            AgentType.PROCESSOR, row["project_id"], schedule_id=row["id"], wait=False)
     except Exception:
         logger.warning("cannot read the processor's profile of subscription %s", row["id"], exc_info=True)
         return None

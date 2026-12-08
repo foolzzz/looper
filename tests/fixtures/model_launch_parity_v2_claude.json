@@ -2792,10 +2792,8 @@
         "env": {
           "ANTHROPIC_AUTH_TOKEN": "sk-test-capture",
           "ANTHROPIC_BASE_URL": "https://proxy.example.test/messages/",
-          "ANTHROPIC_DEFAULT_HAIKU_MODEL": "main-model[1m]",
           "ANTHROPIC_DEFAULT_OPUS_MODEL": "main-model[1m]",
           "ANTHROPIC_DEFAULT_SONNET_MODEL": "main-model[1m]",
-          "ANTHROPIC_SMALL_FAST_MODEL": "main-model[1m]",
           "API_TIMEOUT_MS": "3000000",
           "CLAUDE_CODE_SUBAGENT_MODEL": "main-model[1m]"
         },
@@ -2964,10 +2962,8 @@
         "env": {
           "ANTHROPIC_AUTH_TOKEN": "sk-test-capture",
           "ANTHROPIC_BASE_URL": "https://proxy.example.test/messages/",
-          "ANTHROPIC_DEFAULT_HAIKU_MODEL": "main-model[1m]",
           "ANTHROPIC_DEFAULT_OPUS_MODEL": "main-model[1m]",
           "ANTHROPIC_DEFAULT_SONNET_MODEL": "main-model[1m]",
-          "ANTHROPIC_SMALL_FAST_MODEL": "main-model[1m]",
           "API_TIMEOUT_MS": "3000000",
           "CLAUDE_CODE_SUBAGENT_MODEL": "main-model[1m]"
         },
@@ -3145,10 +3141,8 @@
         "env": {
           "ANTHROPIC_AUTH_TOKEN": "sk-test-capture",
           "ANTHROPIC_BASE_URL": "https://proxy.example.test/messages/",
-          "ANTHROPIC_DEFAULT_HAIKU_MODEL": "main-model[1m]",
           "ANTHROPIC_DEFAULT_OPUS_MODEL": "main-model[1m]",
           "ANTHROPIC_DEFAULT_SONNET_MODEL": "main-model[1m]",
-          "ANTHROPIC_SMALL_FAST_MODEL": "main-model[1m]",
           "API_TIMEOUT_MS": "3000000",
           "CLAUDE_CODE_SUBAGENT_MODEL": "main-model[1m]"
         },
@@ -3315,10 +3309,8 @@
         "env": {
           "ANTHROPIC_AUTH_TOKEN": "sk-test-capture",
           "ANTHROPIC_BASE_URL": "https://proxy.example.test/messages/",
-          "ANTHROPIC_DEFAULT_HAIKU_MODEL": "main-model[1m]",
           "ANTHROPIC_DEFAULT_OPUS_MODEL": "main-model[1m]",
           "ANTHROPIC_DEFAULT_SONNET_MODEL": "main-model[1m]",
-          "ANTHROPIC_SMALL_FAST_MODEL": "main-model[1m]",
           "API_TIMEOUT_MS": "3000000",
           "CLAUDE_CODE_SUBAGENT_MODEL": "main-model[1m]"
         },

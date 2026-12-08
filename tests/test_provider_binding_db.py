@@ -177,9 +177,10 @@ def test_a_third_party_provider_gets_its_endpoint_key_and_every_model_alias_and_
         assert argv[argv.index("--model") + 1] == "glm-5.3[1m]"
         assert "--max-budget-usd" not in argv  # Claude's prices would be wrong: Looper keeps the cap
         assert not any(KEY in arg for arg in argv)
-        # Without a background model in the catalog, the agent's model serves the background requests too.
+        # Without a background model in the catalog, the background channel is omitted, not copied from the agent.
         reviewer = await _launch("reviewer", task, tmp_path / "w", tmp_path)
-        assert _env_of(reviewer, *MAPPED) == dict.fromkeys(MAPPED, "glm-4.7")
+        assert _env_of(reviewer, *MAPPED) == {
+            **dict.fromkeys(MAPPED[:3], "glm-4.7"), **dict.fromkeys(MAPPED[3:], None)}
         # The key is in no record.
         assert KEY not in json.dumps([dict(r) for r in await pool.fetch("SELECT * FROM llm_records")], default=str)
 
@@ -657,7 +658,8 @@ def test_current_claude_binding_keeps_auth_model_and_planner_reads(case: str, tm
                                                     None if proxy else "sk-test-capture")
             assert env.get("ANTHROPIC_AUTH_TOKEN") == (parent["ANTHROPIC_AUTH_TOKEN"] if auth == "oauth" else
                                                        "sk-test-capture" if proxy else None)
-            assert env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") == (background or "main-model[1m]" if proxy else "old")
+            # A proxy with no catalog background omits the variable. It is not the main model.
+            assert env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") == (background if proxy and background else "old")
             cwd = tmp_path / "work/project"
             command = runtime.resident_command("claude", cwd=cwd,
                         prompt_file=SystemPrompt("synthetic prompt").write_file(tmp_path), launch=launch)

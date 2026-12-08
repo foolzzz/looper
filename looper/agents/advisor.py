@@ -331,11 +331,51 @@ def _time_left(deadline: float | None) -> float | None:
     return None if deadline is None else deadline - time.monotonic()
 
 
+async def _project_of(task_id: str) -> str | None:
+    """The task's project, or None when the task is gone or this process has no database pool."""
+    from ..db.connection import PoolNotInitializedError, get_pool
+
+    try:
+        pool = get_pool()
+    except PoolNotInitializedError:
+        return None
+    return await pool.fetchval("SELECT project_id FROM tasks WHERE id = $1", task_id)
+
+
+async def initialize_task_profiles(task_id: str) -> None:
+    """Write the Planner's initial advisor and advice_check profiles for ``task_id``.
+
+    The stored id is the profile the role already resolves to, so the model does not change. A user task
+    choice is left alone, and a Planner row that already exists is not replaced. Nothing is written to the
+    journal. A second call does not change the row.
+    """
+    from ..db.connection import get_pool
+
+    pool = get_pool()
+    project_id = await pool.fetchval("SELECT project_id FROM tasks WHERE id = $1", task_id)
+    for role in (AgentType.ADVISOR, AgentType.ADVICE_CHECK):
+        if await pool.fetchval(
+                "SELECT 1 FROM task_profile_overrides WHERE task_id = $1 AND role = $2", task_id, role.value):
+            continue
+        if await pool.fetchval(
+                "SELECT 1 FROM task_planner_profiles WHERE task_id = $1 AND role = $2 AND step_id IS NULL",
+                task_id, role.value):
+            continue
+        settings = await load_agent_settings(
+            role, project_id, task_id, manager_session=False, wait=False, static=True)
+        await pool.execute(
+            "INSERT INTO task_planner_profiles (task_id, role, profile_id) "
+            "SELECT $1, $2, $3 WHERE NOT EXISTS ("
+            " SELECT 1 FROM task_planner_profiles WHERE task_id = $1 AND role = $2 AND step_id IS NULL)",
+            task_id, role.value, settings.profile.id)
+
+
 async def _judge(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *, runtime_root: Path,
                  claude_bin: str, deadline: float | None = None) -> Ended | tuple[Any, float, dict[str, Any]]:
     """The judge's verdict on ``request``, what it cost and its entry in the consult's result; else how the consult
     ended."""
-    settings = await load_agent_settings(AgentType.ADVICE_CHECK, wait=True)
+    settings = await load_agent_settings(
+        AgentType.ADVICE_CHECK, await _project_of(brief.task_id), brief.task_id, wait=True)
     config = await _role(AgentType.ADVICE_CHECK, JUDGE_ROLE_PROMPT)
     if not config.enabled:
         return await _end(row, SpawnState.FAILED, failure="judge",
@@ -375,7 +415,8 @@ def _parent(brief: Brief) -> SpawnParent:
 async def _ask(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *, runtime_root: Path, claude_bin: str,
                timeout_s: float, deadline: float | None = None) -> Ended:
     """One round of the advisor over ``request``, the consult ``asking``."""
-    settings = await load_agent_settings(AgentType.ADVISOR, wait=True)
+    settings = await load_agent_settings(
+        AgentType.ADVISOR, await _project_of(brief.task_id), brief.task_id, wait=True)
     config = await _role(AgentType.ADVISOR, ADVISOR_ROLE_PROMPT)
     if not config.enabled:
         return await _end(row, SpawnState.FAILED, failure="unavailable",

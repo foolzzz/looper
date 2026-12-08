@@ -63,7 +63,9 @@ SPAWN_AND_EXPLORER_IDS = (
     "memory_retro",
     "outbound_check",
 )
-MANAGER_IDS = ("manager", "manager.background", "manager.handoff")
+# ``background`` is Claude Code's side-request channel. The manager resident command
+# binds it in ``bind_provider``; it is not its own process.
+MANAGER_IDS = ("manager", "manager.background", "manager.handoff", "background")
 WORKER_REVIEWER_IDS = ("reviewer", "worker")
 
 COMMAND_METHODS = frozenset({

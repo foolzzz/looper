@@ -113,8 +113,8 @@ class RuntimeSpec:
 @dataclass(frozen=True)
 class CatalogModel:
     """One model of a provider's catalog; every field but the name None when unknown. The background model is
-    the one a runtime's side requests (titles, summaries, quick subagents) use with this model; None: the model
-    itself."""
+    the one a runtime's side requests (titles, summaries, quick subagents) use with this model. None means the
+    background channel is unset, not this model."""
 
     name: str
     context_window: int | None = None

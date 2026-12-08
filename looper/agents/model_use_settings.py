@@ -55,7 +55,7 @@ def require_operator(use_id: str, *, operator: bool) -> None:
 
 
 def _role_uses(use: ModelUse) -> tuple[ModelUse, ...]:
-    """The settable uses that share ``use``'s role layer (a processor's four purposes)."""
+    """The settable uses that share ``use``'s role layer. A pin is not one of them."""
     return tuple(item for item in REGISTRY if item.role is use.role and item.setting_scope is SettingScope.ROLE)
 
 
@@ -128,6 +128,36 @@ async def affected_subscriptions(role: AgentType, new: Any | None) -> int:
     return count
 
 
+async def _affected_by_subscription_pin(new_id: str | None) -> int:
+    """How many confirmed subscriptions a pin of ``processor.subscription`` moves off the profile they run.
+
+    A subscription whose schedule or project picked its own profile is not counted. The same pin again
+    counts as nothing. Clearing counts when the pin was what those subscriptions ran.
+    """
+    from ..db import agent_setting_layers
+    from ..db.connection import get_pool
+
+    current = await model_use_profiles.selected("processor.subscription")
+    if current == new_id:
+        return 0
+    rows = await get_pool().fetch(
+        "SELECT s.schedule_id, sch.project_id FROM subscriptions s JOIN schedules sch ON sch.id = s.schedule_id "
+        "WHERE s.target_confirmed_at IS NOT NULL AND s.target_confirmed_version IS NOT NULL")
+    count = 0
+    for row in rows:
+        project_id = row["project_id"]
+        layers = index_layers(
+            await agent_setting_layers.list_layers(project_id, schedule_id=row["schedule_id"]), project_id)
+        resolved = resolve(AgentType.PROCESSOR, layers, project_id)
+        if resolved.profile_source not in _GLOBAL:
+            continue
+        before_id = current or resolved.profile.id
+        after_id = new_id or resolved.profile.id
+        if before_id != after_id:
+            count += 1
+    return count
+
+
 async def _result(use: ModelUse, status: str, count: int, notices: Mapping[str, Any] | None = None,
                   ) -> dict[str, Any]:
     row = next(item for item in (await list_uses())["uses"] if item["id"] == use.id)
@@ -137,6 +167,13 @@ async def _result(use: ModelUse, status: str, count: int, notices: Mapping[str, 
 async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal: str,
                  operator: bool) -> dict[str, Any]:
     if use.independent:
+        count = 0
+        before_providers = None
+        if SideEffect.INVALIDATES_SUBSCRIPTIONS in use.side_effects:
+            count = await _affected_by_subscription_pin(None if new is None else new.id)
+            if count and not acknowledge:
+                return await _result(use, NEEDS_ACKNOWLEDGEMENT, count)
+            before_providers = await processor_provider_notice.snapshot()
         if new is None:
             await model_use_profiles.clear_profile(use.id)
         else:
@@ -145,8 +182,11 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
             except ForeignKeyViolationError:
                 raise OpError(ErrorCode.NOT_FOUND, f"Agent Profile {new.id!r} no longer exists",
                               details={"reason": "unknown_profile"}) from None
-        logger.info("model use %s: profile pin %s, by %s", use.id, new.id if new is not None else None, principal)
-        return await _result(use, APPLIED, 0)
+        logger.info("model use %s: profile pin %s, %d subscription confirmations invalidated, by %s",
+                    use.id, new.id if new is not None else None, count, principal)
+        notices = (await processor_provider_notice.notices(before_providers)
+                   if before_providers is not None else {})
+        return await _result(use, APPLIED, count, notices)
     count = 0
     if SideEffect.INVALIDATES_SUBSCRIPTIONS in use.side_effects:
         count = await affected_subscriptions(use.role, new)

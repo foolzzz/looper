@@ -112,8 +112,9 @@ class Expectation:
 
 # One row per ``REGISTRY`` id. Add a row here when a use is registered.
 # ``manager.background``, ``consult`` and ``gate`` pin their own profile and, with no pin,
-# read back the profile they follow. ``manager.handoff`` cannot: it runs inside the outgoing
-# session, so set and clear refuse with ``requires_previous_session_author``.
+# read back the profile they follow. ``background`` is its own pin (the runtime side channel).
+# ``manager.handoff`` cannot: it runs inside the outgoing session, so set and clear refuse
+# with ``requires_previous_session_author``. Each processor purpose pins its own profile.
 EXPECTATIONS: dict[str, Expectation] = {
     "manager": Expectation(incompatible_reasons=_RESIDENT),
     "manager.background": Expectation(
@@ -121,6 +122,14 @@ EXPECTATIONS: dict[str, Expectation] = {
     ),
     "manager.handoff": Expectation(
         follows=True, refusal=SetRefusal.REQUIRES_PREVIOUS_SESSION_AUTHOR.value,
+    ),
+    "background": Expectation(
+        independent=True, operator_only=True,
+        incompatible_reasons=(
+            Incompatibility.RUNTIME_LACKS_RESIDENT_SESSION.value,
+            Incompatibility.RUNTIME_LACKS_ROLE_CAPABILITIES.value,
+            Incompatibility.RUNTIME_LACKS_NO_TOOLS.value,
+        ),
     ),
     "planner": Expectation(incompatible_reasons=_RESIDENT),
     "worker": Expectation(incompatible_reasons=_RUN),
@@ -130,10 +139,10 @@ EXPECTATIONS: dict[str, Expectation] = {
     ),
     "explorer": Expectation(incompatible_reasons=_RUN),
     "task_manager": Expectation(incompatible_reasons=_RESIDENT),
-    "processor.subscription": Expectation(incompatible_reasons=_NO_TOOLS),
-    "processor.extraction": Expectation(incompatible_reasons=_NO_TOOLS),
-    "processor.intent_recognition": Expectation(incompatible_reasons=_NO_TOOLS),
-    "processor.leads_backfill": Expectation(incompatible_reasons=_NO_TOOLS),
+    "processor.subscription": Expectation(independent=True, incompatible_reasons=_NO_TOOLS),
+    "processor.extraction": Expectation(independent=True, incompatible_reasons=_NO_TOOLS),
+    "processor.intent_recognition": Expectation(independent=True, incompatible_reasons=_NO_TOOLS),
+    "processor.leads_backfill": Expectation(independent=True, incompatible_reasons=_NO_TOOLS),
     "leads_check": Expectation(incompatible_reasons=_NO_TOOLS),
     "advisor": Expectation(incompatible_reasons=_NO_TOOLS),
     "advice_check": Expectation(incompatible_reasons=_NO_TOOLS),

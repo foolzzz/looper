@@ -33,7 +33,9 @@ Anthropic-format endpoint, with the operator's subscription signed in:
   override an alias. So the binding maps the opus and sonnet aliases and the
   subagent model to the agent's model, and the haiku alias and the small/fast
   model (``ANTHROPIC_SMALL_FAST_MODEL``, its older name) to the background
-  model of the provider's catalog (the agent's model when it names none).
+  model of the provider's catalog. A catalog entry that names none omits those
+  variables and is recorded as ``profile_fallback`` / ``background_model_missing``
+  (``background_model.missing_event``); it is not the agent's model.
 - ``total_cost_usd`` and ``modelUsage[*].costUSD`` price any model, Claude's
   or not, at Claude's prices (``costBasis: "unknown"`` for a model Claude
   Code does not know), so a run on another endpoint is priced by Looper at
@@ -103,6 +105,23 @@ AUTH_TOKEN = "ANTHROPIC_AUTH_TOKEN"  # sent as Authorization: Bearer
 # may ask for, and the subagents' own model.
 MAIN_MODEL_VARS = ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
 BACKGROUND_MODEL_VARS = ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL")
+# bind_provider's background_model default: read the catalog. An explicit None omits the channel.
+_CATALOG_BACKGROUND = object()
+
+
+def _background_name(entry: object, background_model: str | None | object) -> str | None:
+    """The background model to put in the environment, or None to omit the variables.
+
+    The default reads the catalog. A caller that already decided (a pin, or a known miss) passes
+    that string or None and the catalog is not read again. Neither path copies the main model.
+    """
+    from ..background_model import catalog_background
+
+    if background_model is _CATALOG_BACKGROUND:
+        return catalog_background(entry)
+    if isinstance(background_model, str) and background_model.strip():
+        return background_model
+    return None
 # Agent teams (the module's notes): the variable that enables them, and where their teammates run.
 AGENT_TEAMS = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 TEAMMATE_MODE_ARGS = ("--teammate-mode", "in-process")
@@ -279,7 +298,8 @@ class ClaudeCodeRuntime(RuntimeAdapter):
         if provider.protocols == self.translated_protocols and not provider.base_url.strip():
             raise RuntimeUnsupported("Cannot prepare Claude Code: the model's OpenAI endpoint has no base URL")
 
-    def bind_provider(self, provider: ProviderSpec, model: str, effort: str) -> ProviderBinding:
+    def bind_provider(self, provider: ProviderSpec, model: str, effort: str, *,
+                      background_model: str | None | object = _CATALOG_BACKGROUND) -> ProviderBinding:
         """What points a run at ``provider`` (the module's notes), followed by the provider's own variables.
 
         Claude Code's own login (the ``claude-subscription`` provider) needs
@@ -290,7 +310,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
         model alias to the provider's models.
         """
         if provider.protocols == self.translated_protocols:
-            return self._translated_binding(provider, model)
+            return self._translated_binding(provider, model, background_model=background_model)
         if provider.protocols != self.protocols:
             raise RuntimeUnsupported(f"Claude Code speaks anthropic-messages; provider {provider.name!r} "
                                      "must supply that exact protocol")
@@ -310,25 +330,28 @@ class ClaudeCodeRuntime(RuntimeAdapter):
                 env=((API_KEY, provider.api_key), *(((BASE_URL, provider.base_url),) if provider.base_url else ()),
                      *own),
                 unset=(AUTH_TOKEN, *(() if provider.base_url else (BASE_URL,))))
-        background = entry.background_model or model
-        return ProviderBinding(
-            env=((BASE_URL, provider.base_url), (AUTH_TOKEN, provider.api_key),
-                 *((name, model) for name in MAIN_MODEL_VARS), *((name, background) for name in BACKGROUND_MODEL_VARS),
-                 *own),
-            unset=(API_KEY,))
+        background = _background_name(entry, background_model)
+        env = ((BASE_URL, provider.base_url), (AUTH_TOKEN, provider.api_key),
+               *((name, model) for name in MAIN_MODEL_VARS), *own)
+        if background:
+            env = ((BASE_URL, provider.base_url), (AUTH_TOKEN, provider.api_key),
+                   *((name, model) for name in MAIN_MODEL_VARS),
+                   *((name, background) for name in BACKGROUND_MODEL_VARS), *own)
+        return ProviderBinding(env=env, unset=(API_KEY,))
 
-    def _translated_binding(self, provider: ProviderSpec, model: str) -> ProviderBinding:
+    def _translated_binding(self, provider: ProviderSpec, model: str, *,
+                            background_model: str | None | object = _CATALOG_BACKGROUND) -> ProviderBinding:
         self.check_pairing(provider, model)
         if provider.auth is not AuthKind.API_KEY or not provider.api_key:
             raise RuntimeUnsupported("Claude Code translated models require a provider API key")
         if len(provider.catalog) != 1 or provider.catalog[0].name != model:
             raise RuntimeUnsupported("Claude Code requires one resolved model matching the launch model")
-        background = provider.catalog[0].background_model or model
-        return ProviderBinding(
-            env=(("ANTHROPIC_MODEL", model),
-                 *((name, model) for name in MAIN_MODEL_VARS),
-                 *((name, background) for name in BACKGROUND_MODEL_VARS), *provider.env),
-            unset=(API_KEY, BASE_URL))
+        background = _background_name(provider.catalog[0], background_model)
+        env = (("ANTHROPIC_MODEL", model), *((name, model) for name in MAIN_MODEL_VARS), *provider.env)
+        if background:
+            env = (("ANTHROPIC_MODEL", model), *((name, model) for name in MAIN_MODEL_VARS),
+                   *((name, background) for name in BACKGROUND_MODEL_VARS), *provider.env)
+        return ProviderBinding(env=env, unset=(API_KEY, BASE_URL))
 
     def launch_args(self, launch: Launch, *, cwd: str | Path | None = None) -> list[str]:
         """The Claude Code flags every agent starts with: the permissions (read-only for a run that must not

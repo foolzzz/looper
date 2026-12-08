@@ -2,7 +2,7 @@
 """Regenerate the web fixture pinning the model-uses registry.
 
 The dashboard structural test (web/src/components/model-uses.test.tsx) renders one editor per
-follows-free use from the generated snapshot. A registry change fails tests/test_model_uses.py until
+use whose setting_scope is not follow. A registry change fails tests/test_model_uses.py until
 the fixture is regenerated. Usage: ``python scripts/generate_model_uses_web_fixture.py [--check]``.
 """
 

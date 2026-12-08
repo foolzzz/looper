@@ -41,7 +41,7 @@ _SONNET = ("claude-code/sonnet-5-5", "claude-code", "claude-sonnet-5-5", None)
 _FABLE = ("claude-code/fable-5-2", "claude-code", "claude-fable-5-2", "high")
 _HAIKU = ("claude-code/haiku-5-5", "claude-code", "claude-haiku-5-5", None)
 _BUILTIN = {
-    "manager": _OPUS, "manager.background": _OPUS, "manager.handoff": _OPUS,
+    "manager": _OPUS, "manager.background": _OPUS, "manager.handoff": _OPUS, "background": _OPUS,
     "planner": _OPUS, "worker": _OPUS, "reviewer": _OPUS, "consult": _OPUS, "gate": _OPUS,
     "processor.subscription": _OPUS, "processor.extraction": _OPUS,
     "processor.intent_recognition": _OPUS, "processor.leads_backfill": _OPUS,
@@ -54,6 +54,7 @@ _REQUIRES = {
     "manager": frozenset({Requirement.RESIDENT_SESSION}),
     "manager.background": frozenset({Requirement.RESIDENT_SESSION}),
     "manager.handoff": frozenset({Requirement.RESIDENT_SESSION}),
+    "background": frozenset({Requirement.NO_TOOLS}),
     "planner": frozenset({Requirement.RESIDENT_SESSION}),
     "worker": frozenset(), "reviewer": frozenset(),
     "consult": frozenset({Requirement.READ_ONLY_ENFORCED}),
@@ -68,7 +69,7 @@ _REQUIRES = {
 }
 _GROUPS = {
     "manager": Group.CONVERSATION, "manager.background": Group.CONVERSATION,
-    "manager.handoff": Group.CONVERSATION,
+    "manager.handoff": Group.CONVERSATION, "background": Group.CONVERSATION,
     "planner": Group.TASK_EXECUTION, "worker": Group.TASK_EXECUTION, "reviewer": Group.TASK_EXECUTION,
     "consult": Group.TASK_EXECUTION, "explorer": Group.TASK_EXECUTION, "task_manager": Group.TASK_EXECUTION,
     "gate": Group.TASK_EXECUTION,
@@ -86,14 +87,12 @@ _FOLLOWS = {
 }
 _SIDE_EFFECTS = {
     "manager.background": frozenset({SideEffect.OPERATOR_ONLY}),
+    "background": frozenset({SideEffect.OPERATOR_ONLY}),
     "consult": frozenset({SideEffect.OPERATOR_ONLY}),
     "gate": frozenset({SideEffect.OPERATOR_ONLY}),
     "worker": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
     "reviewer": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
     "processor.subscription": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
-    "processor.extraction": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
-    "processor.intent_recognition": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
-    "processor.leads_backfill": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "leads_check": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "outbound_check": frozenset({SideEffect.OPERATOR_ONLY}),
 }
@@ -130,10 +129,10 @@ def _legacy(runtime_type: str, protocols: frozenset | None = None,
 def test_every_agent_type_is_registered_or_listed_as_not_calling_a_model() -> None:
     assert set(DOES_NOT_CALL_MODEL) == set(AgentType) - {use.role for use in REGISTRY}
     assert all(reason.strip() for reason in DOES_NOT_CALL_MODEL.values())
-    assert len({use.id for use in REGISTRY}) == len(REGISTRY) == 20
+    assert len({use.id for use in REGISTRY}) == len(REGISTRY) == 21
     assert {use.id for use in REGISTRY} == set(_BUILTIN)
     assert [use.id for use in REGISTRY] == [
-        "manager", "manager.background", "manager.handoff", "planner", "worker", "reviewer", "consult",
+        "manager", "manager.background", "manager.handoff", "background", "planner", "worker", "reviewer", "consult",
         "explorer", "task_manager", "processor.subscription", "processor.extraction",
         "processor.intent_recognition", "processor.leads_backfill", "leads_check", "advisor",
         "advice_check", "outbound_check", "memory_draft", "memory_retro", "gate"]
@@ -171,7 +170,9 @@ def test_override_layers_are_the_profile_layers_resolve_applies() -> None:
     assert profile_override_layers(AgentType.EXPLORER) == frozenset({Layer.ROLE_PROJECT, Layer.TASK})
     assert profile_override_layers(AgentType.TASK_MANAGER) == frozenset({Layer.TASK})
     assert profile_override_layers(AgentType.MANAGER) == frozenset({Layer.MANAGER, Layer.SESSION})
-    assert profile_override_layers(AgentType.ADVISOR) == frozenset()
+    assert profile_override_layers(AgentType.ADVISOR) == frozenset({
+        Layer.PROJECT, Layer.ROLE_PROJECT, Layer.PLANNER_TASK, Layer.TASK})
+    assert profile_override_layers(AgentType.ADVICE_CHECK) == profile_override_layers(AgentType.ADVISOR)
     assert profile_override_layers(AgentType.WORKER) == frozenset({
         Layer.PROJECT, Layer.ROLE_PROJECT, Layer.PLANNER_TASK, Layer.PLANNER_STEP, Layer.TASK_ROLE, Layer.TASK})
     assert Layer.SCHEDULE in profile_override_layers(AgentType.PROCESSOR)
@@ -208,7 +209,8 @@ def test_override_counts_are_distinct_places_resolve_would_apply() -> None:
         assemble_use(_BY_ID["manager"], _settings(), (), rows)["overrides"])
     assert assemble_use(_BY_ID["gate"], _settings(), (), rows)["overrides"] == (
         assemble_use(_BY_ID["planner"], _settings(), (), rows)["overrides"])
-    assert assemble_use(_BY_ID["advisor"], _settings(), (), rows)["overrides"] == zeros
+    assert assemble_use(_BY_ID["advisor"], _settings(), (), rows)["overrides"] == {**zeros, "project": 1}
+    assert assemble_use(_BY_ID["advice_check"], _settings(), (), rows)["overrides"] == {**zeros, "project": 1}
     # The seat counts the union: t1 (worker) and t2 (reviewer) are two tasks; p1 is one project.
     assert assemble_use(_BY_ID["consult"], _settings(), (), rows)["overrides"] == {
         **zeros, "project": 1, "task": 2}
@@ -717,11 +719,11 @@ def test_manager_restricted_session_warning_loads_the_default_managers_profile(
 
 
 def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every follows-free use is switchable: set writes its role layer, the answer readback carries the refreshed
-    row, and clear removes the choice. Derived uses and unknown ids are refused without a database here; the
-    database round-trips live in test_model_uses_set_db.py. The round trip acts as the operator: the stub store has
-    no connection pool, and only the operator skips the task Manager choice precheck that reads the profile table;
-    the non-operator's typed refusal is pinned separately below."""
+    """Role-scoped uses write the role layer. Independent uses write a pin and do not. The answer readback carries
+    the refreshed row, and clear removes the choice. Derived uses and unknown ids are refused without a database
+    here; the database round-trips live in test_model_uses_set_db.py. The round trip acts as the operator: the stub
+    store has no connection pool, and only the operator skips the task Manager choice precheck that reads the
+    profile table; the non-operator's typed refusal is pinned separately below."""
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -732,6 +734,7 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
     stub_profile = SimpleNamespace(id="stub-profile", runtime=SimpleNamespace(type="claude-code"))
     monkeypatch.setattr(model_use_settings, "_check_compatible", AsyncMock(return_value=stub_profile))
     monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
+    monkeypatch.setattr(model_use_settings, "_affected_by_subscription_pin", AsyncMock(return_value=0))
     monkeypatch.setattr(model_use_settings, "_role_profile_id", AsyncMock(return_value=None))
     monkeypatch.setattr(model_uses, "manager_restricted_session_warning", AsyncMock(return_value=None))
 
@@ -746,13 +749,23 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
     async def fake_list_uses():
         return {"uses": [
             {"id": use.id, "layer": "role", "profile": {"profile_id": "stub-profile"}}
-            for use in REGISTRY if use.follows is None]}
+            for use in REGISTRY]}
 
     monkeypatch.setattr(model_use_settings, "list_uses", AsyncMock(side_effect=fake_list_uses))
+    pins: dict[str, str] = {}
+
+    async def fake_set_profile(use_id, profile_id, **kwargs):
+        pins[use_id] = profile_id
+
+    async def fake_clear_profile(use_id, **kwargs):
+        pins.pop(use_id, None)
+
+    monkeypatch.setattr(model_use_settings.model_use_profiles, "set_profile", fake_set_profile)
+    monkeypatch.setattr(model_use_settings.model_use_profiles, "clear_profile", fake_clear_profile)
 
     async def check() -> None:
-        switchable = [use for use in REGISTRY if use.follows is None]
-        assert len(switchable) == 16
+        switchable = [use for use in REGISTRY if use.follows is None and not use.independent]
+        assert len(switchable) == 12
         for use in switchable:
             saved.clear()
             # The operator path: a non-operator's task Manager choice runs a profile-table precheck this stub store
@@ -765,18 +778,39 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
             assert cleared["status"] == "applied" and cleared["use"]["id"] == use.id
             assert saved[-1] == (use.role.value, {"profile_id": None})
 
-        # A change that invalidates confirmed subscriptions writes nothing until acknowledged. Only the
-        # processor uses and the leads check bind confirmations; a plain role such as worker never asks.
+        independent = [use for use in REGISTRY if use.independent]
+        assert len(independent) == 8
+        for use in independent:
+            saved.clear()
+            chosen = await model_use_settings.set_use(use.id, "stub-profile", operator=True)
+            assert chosen["status"] == "applied" and chosen["affected_subscriptions"] == 0
+            assert saved == []
+            assert pins[use.id] == "stub-profile"
+            cleared = await model_use_settings.clear_use(use.id, operator=True)
+            assert cleared["status"] == "applied" and use.id not in pins
+            assert saved == []
+
+        # A role-layer change that invalidates confirmed subscriptions writes nothing until acknowledged.
+        # The leads check still shares that role write. A plain role such as worker never asks.
         monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=2))
         saved.clear()
-        waiting = await model_use_settings.set_use("processor.subscription", "stub-profile")
+        waiting = await model_use_settings.set_use("leads_check", "stub-profile")
         assert waiting["status"] == "needs_acknowledgement" and waiting["affected_subscriptions"] == 2
         assert saved == []
-        acknowledged = await model_use_settings.set_use(
-            "processor.subscription", "stub-profile", acknowledge=True)
-        assert acknowledged["status"] == "applied" and saved == [
-            ("processor", {"profile_id": "stub-profile"})]
+        acknowledged = await model_use_settings.set_use("leads_check", "stub-profile", acknowledge=True)
+        assert acknowledged["status"] == "applied" and saved == [("leads_check", {"profile_id": "stub-profile"})]
         monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
+        # The subscription purpose asks on its own pin and does not write the processor role layer.
+        monkeypatch.setattr(model_use_settings, "_affected_by_subscription_pin", AsyncMock(return_value=2))
+        saved.clear()
+        waiting = await model_use_settings.set_use("processor.subscription", "stub-profile", operator=True)
+        assert waiting["status"] == "needs_acknowledgement" and waiting["affected_subscriptions"] == 2
+        assert saved == [] and "processor.subscription" not in pins
+        acknowledged = await model_use_settings.set_use(
+            "processor.subscription", "stub-profile", acknowledge=True, operator=True)
+        assert acknowledged["status"] == "applied" and saved == []
+        assert pins["processor.subscription"] == "stub-profile"
+        monkeypatch.setattr(model_use_settings, "_affected_by_subscription_pin", AsyncMock(return_value=0))
 
         derived = [use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW]
         assert {use.id for use in derived} == {"manager.handoff"}
@@ -830,8 +864,10 @@ def test_the_real_registry_partitions_into_switchable_and_derived_uses() -> None
     role = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.ROLE)
     independent = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.USE)
     derived = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW)
-    assert (len(role), len(independent), len(derived)) == (16, 3, 1)
-    assert [use.id for use in independent] == ["manager.background", "consult", "gate"]
+    assert (len(role), len(independent), len(derived)) == (12, 8, 1)
+    assert [use.id for use in independent] == [
+        "manager.background", "background", "consult", "processor.subscription", "processor.extraction",
+        "processor.intent_recognition", "processor.leads_backfill", "gate"]
     assert [use.id for use in derived] == ["manager.handoff"]
     for use in (*role, *independent):
         assert model_use_settings._settable(use.id) is use

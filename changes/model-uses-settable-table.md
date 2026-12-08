@@ -1,0 +1,5 @@
+### Changed
+
+- The background model channel is its own model use (`background`). When a catalog entry names no background model, a non-official API-key launch and a translated Claude Code launch no longer copy the main model into the background environment. The model-uses page shows `profile_fallback: background_model_missing`. Launches that already use Anthropic's own endpoint are unchanged.
+- Each processor purpose can have its own profile. A purpose with no profile of its own still uses the processor role profile an installation already set. Changing extraction, intent recognition, or leads backfill no longer asks to reconfirm subscriptions. Changing the subscription purpose still does when that profile moves, and the save still says which provider the next subscription run will use.
+- Advisor and advice check follow the task profile, then the project profile, then the global role profile. The source is user-set, planner-initialized, project, or global/builtin. A user task choice is not replaced when the Planner starts. An installation that has not set a profile still resolves to today's built-in advisor and advice-check profiles.

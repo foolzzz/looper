@@ -5,9 +5,10 @@ to it; ``chosen_profile`` says beforehand which Agent Profile the run would use,
 
 - **Its Agent Profile** resolves like any role's: the shared defaults, the processor's role, its project, the
   processor in that project, then the profile its schedule chose (``load_agent_settings(PROCESSOR, project,
-  schedule_id=...)``). No code names a runtime or a model: with nothing chosen it is the built-in profile, as for
-  every role. A profile whose runtime lacks ``Capability.NO_TOOLS`` is refused where it is chosen for the processor
-  (``check_roles``) and, when it comes from a layer that serves other roles too, when the processor launches.
+  schedule_id=...)``). A per-purpose pin replaces that profile for that launch only. No code names a runtime or
+  a model: with nothing chosen it is the built-in profile, as for every role. A profile whose runtime lacks
+  ``Capability.NO_TOOLS`` is refused where it is chosen for the processor (``check_roles``) and, when it comes
+  from a layer that serves other roles too, when the processor launches.
 - **No tools.** Claude Code runs with ``claude_cli.NO_TOOLS_ARGS``: no built-in tool, MCP server, plugin, skill,
   command or knowledge directory, nothing installed for it, no agent teams, its session not kept and its messages
   not echoed into its stream; sealed (``claude_cli.isolation_args``): no settings file, no hook, no ``CLAUDE.md``
@@ -392,6 +393,28 @@ class _RetryPrepared:
     recovery: bool = False
 
 
+async def _settings_for_launch(role: AgentType, project_id: str | None, schedule_id: str | None,
+                              use_id: str) -> AgentSettings:
+    """The per-purpose pin when one is stored, else the role's resolved settings.
+
+    ``OverrideUnavailable`` propagates: a pin that cannot launch is not replaced by the role profile.
+    A process with no database pool keeps the role resolution, so a unit test that mocks
+    ``load_agent_settings`` still decides the launch.
+    """
+    from ..db.connection import PoolNotInitializedError, get_pool
+    from .model_use_override import load_override_settings
+
+    try:
+        get_pool()
+    except PoolNotInitializedError:
+        pinned = None
+    else:
+        pinned = await load_override_settings(use_id, role, project_id=project_id)
+    if pinned is not None:
+        return pinned
+    return await load_agent_settings(role, project_id, schedule_id=schedule_id)
+
+
 async def run(*, owner: str, instructions: str, input_text: str, input_ref: Mapping[str, Any], quiet_word: str,
               budget_usd: float, timeout_s: float, runtime_root: Path, claude_bin: str = "claude",
               project_id: str | None = None, schedule_id: str | None = None,
@@ -414,8 +437,13 @@ async def run(*, owner: str, instructions: str, input_text: str, input_ref: Mapp
 
     _check(owner, instructions, quiet_word, budget_usd, timeout_s)
     _check_role(role)
+    from .model_use_override import OverrideUnavailable
+
     started = time.monotonic()
-    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id)
+    try:
+        settings = await _settings_for_launch(role, project_id, schedule_id, use_id)
+    except OverrideUnavailable as exc:
+        return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=str(exc))
     config = await _role(role)
     deadline = started + timeout_s
     prepared = _RetryPrepared(settings, config, await _read_managed_hooks(settings), await untrusted.enabled(), deadline, _QuotaWait())
@@ -483,8 +511,15 @@ async def _run_once(*, use_id: str, owner: str, instructions: str, input_text: s
 
     _check(owner, instructions, quiet_word, budget_usd, timeout_s)
     _check_role(role)
-    settings = (_prepared.settings if _prepared is not None else
-                await load_agent_settings(role, project_id, schedule_id=schedule_id))
+    from .model_use_override import OverrideUnavailable
+
+    if _prepared is not None:
+        settings = _prepared.settings
+    else:
+        try:
+            settings = await _settings_for_launch(role, project_id, schedule_id, use_id)
+        except OverrideUnavailable as exc:
+            return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=str(exc))
     if problem := _problem(settings, role, use_id=use_id):
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=problem,
                             engine_failure=failures.Failure(failures.FailureCause.PROFILE) if _prepared else None)

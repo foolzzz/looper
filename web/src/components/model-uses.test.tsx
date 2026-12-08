@@ -62,6 +62,7 @@ function sampleList(): ModelUsesListResult {
         role: "manager",
         group: "conversation",
         requires: ["RESIDENT_SESSION"],
+        setting_scope: "role",
         layer: "system",
         overrides: { project: 0, task: 0, schedule: 0, manager: 2, conversation: 1 },
       }),
@@ -71,6 +72,7 @@ function sampleList(): ModelUsesListResult {
         group: "conversation",
         requires: ["RESIDENT_SESSION"],
         follows: "manager",
+        setting_scope: "use",
         layer: "system",
       }),
       makeUse({
@@ -79,6 +81,8 @@ function sampleList(): ModelUsesListResult {
         group: "conversation",
         requires: ["RESIDENT_SESSION"],
         follows: "previous_session",
+        setting_scope: "follow",
+        edit_reason: "requires_previous_session_author",
         layer: "system",
       }),
       makeUse({
@@ -86,6 +90,7 @@ function sampleList(): ModelUsesListResult {
         role: "planner",
         group: "task_execution",
         requires: ["RESIDENT_SESSION"],
+        setting_scope: "role",
         layer: "role",
         overrides: { project: 2, task: 3, schedule: 1, manager: 0, conversation: 0 },
       }),
@@ -94,6 +99,7 @@ function sampleList(): ModelUsesListResult {
         role: "worker",
         group: "task_execution",
         side_effects: ["RUNNING_STEPS_KEEP_OLD"],
+        setting_scope: "role",
         layer: "role",
         profile: {
           profile_id: "prof-dsh-worker",
@@ -128,6 +134,7 @@ function sampleList(): ModelUsesListResult {
         group: "task_execution",
         requires: ["READ_ONLY_ENFORCED"],
         follows: "seat",
+        setting_scope: "use",
         profile: null,
         layer: null,
         problem: null,
@@ -138,6 +145,7 @@ function sampleList(): ModelUsesListResult {
         group: "task_execution",
         requires: ["RESIDENT_SESSION"],
         follows: "planner",
+        setting_scope: "use",
         layer: "role",
       }),
       makeUse({
@@ -145,6 +153,7 @@ function sampleList(): ModelUsesListResult {
         role: "processor",
         group: "message_processing",
         requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
+        setting_scope: "use",
         side_effects: ["INVALIDATES_SUBSCRIPTIONS"],
         profile: {
           profile_id: "prof-codex",
@@ -177,6 +186,7 @@ function sampleList(): ModelUsesListResult {
         group: "review_advice",
         requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
         side_effects: ["OPERATOR_ONLY"],
+        setting_scope: "role",
         layer: "builtin",
       }),
       makeUse({
@@ -185,6 +195,7 @@ function sampleList(): ModelUsesListResult {
         group: "memory",
         requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
         no_default: true,
+        setting_scope: "role",
         layer: "builtin",
         problem: "memory_retro requires an explicit profile in Settings → Roles",
       }),
@@ -209,6 +220,8 @@ function registryList(operator = true): ModelUsesListResult {
       role: entry.role,
       group: entry.group,
       follows: entry.follows,
+      setting_scope: entry.setting_scope,
+      edit_reason: entry.setting_scope === "follow" ? "requires_previous_session_author" : null,
     })),
   };
 }
@@ -248,20 +261,25 @@ describe("Settings → 模型使用", () => {
     expect(fetchModelUses).toHaveBeenCalledTimes(1);
     expect(container.querySelector("h1")?.textContent).toBe("模型使用");
 
-    // Every follows-free row in this fixture gets an editor; the registry-wide coverage lives below.
-    const switchable = sampleList().uses.filter((item) => item.follows === null);
-    expect(switchable).toHaveLength(6);
-    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(6);
+    // Editors follow setting_scope, including the independent pins. Handoff stays closed.
+    const switchable = sampleList().uses.filter((item) => item.setting_scope !== "follow");
+    expect(switchable).toHaveLength(9);
+    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(9);
     for (const item of switchable) {
       const row = container.querySelector(`[data-model-use-id="${item.id}"]`)!;
       expect(row.querySelector("[data-profile-select]")).not.toBeNull();
     }
-    // Derived rows link to their target instead of offering any write control.
-    for (const id of ["manager.background", "manager.handoff", "consult", "gate"]) {
+    for (const id of ["manager.background", "consult", "gate"]) {
       const row = container.querySelector(`[data-model-use-id="${id}"]`)!;
-      expect(row.querySelector("[data-profile-select]")).toBeNull();
-      expect(row.querySelector("[data-reset]")).toBeNull();
+      expect(row.querySelector("[data-profile-select]")).not.toBeNull();
     }
+    const handoff = container.querySelector('[data-model-use-id="manager.handoff"]')!;
+    expect(handoff.querySelector("[data-profile-select]")).toBeNull();
+    expect(handoff.querySelector("[data-reset]")).toBeNull();
+    expect(handoff.querySelector("[data-edit-reason]")?.getAttribute("data-edit-reason")).toBe(
+      "requires_previous_session_author",
+    );
+    expect(handoff.textContent).toContain("requires_previous_session_author");
     // The section edits through selects and buttons only; no free-text form or textarea.
     expect(container.querySelectorAll("form, input, textarea")).toHaveLength(0);
     // The operator-only row is marked statically for every viewer.
@@ -272,11 +290,15 @@ describe("Settings → 模型使用", () => {
     vi.mocked(fetchModelUses).mockResolvedValue(registryList());
     const container = await renderComponent(<ModelUsesSection />);
 
-    const switchable = MODEL_USE_REGISTRY.filter((entry) => entry.follows === null);
-    const derived = MODEL_USE_REGISTRY.filter((entry) => entry.follows !== null);
-    expect(MODEL_USE_REGISTRY).toHaveLength(20);
-    expect(switchable).toHaveLength(16);
-    expect(derived).toHaveLength(4);
+    const switchable = MODEL_USE_REGISTRY.filter((entry) => entry.setting_scope !== "follow");
+    const derived = MODEL_USE_REGISTRY.filter((entry) => entry.setting_scope === "follow");
+    const followsFree = MODEL_USE_REGISTRY.filter((entry) => entry.follows === null);
+    const followsSet = MODEL_USE_REGISTRY.filter((entry) => entry.follows !== null);
+    expect(MODEL_USE_REGISTRY).toHaveLength(21);
+    expect(switchable).toHaveLength(20);
+    expect(derived).toHaveLength(1);
+    expect(followsFree).toHaveLength(17);
+    expect(followsSet).toHaveLength(4);
 
     // Every registry row is rendered exactly once.
     expect(container.querySelectorAll("[data-model-use-id]")).toHaveLength(MODEL_USE_REGISTRY.length);
@@ -284,7 +306,7 @@ describe("Settings → 模型使用", () => {
       expect(container.querySelector(`[data-model-use-id="${entry.id}"]`)).not.toBeNull();
     }
 
-    // Every switchable (follows-free) use gets exactly one editor selector.
+    // Every use whose setting_scope is not follow gets exactly one editor selector.
     expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(switchable.length);
     for (const entry of switchable) {
       const row = container.querySelector(`[data-model-use-id="${entry.id}"]`)!;
@@ -325,7 +347,8 @@ describe("Settings → 模型使用", () => {
     expect(processorIds).toHaveLength(4);
     for (const id of processorIds) {
       const note = container.querySelector(`[data-processor-shared-note="${id}"]`);
-      expect(note?.textContent).toContain("同时改变全部四行");
+      expect(note?.textContent).toContain("不会改变另外三个");
+      if (id === "processor.subscription") expect(note?.textContent).toContain("重新确认");
     }
     expect(container.querySelectorAll("[data-processor-shared-note]")).toHaveLength(4);
     // Non-processor editors carry no such note.
