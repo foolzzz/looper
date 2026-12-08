@@ -96,10 +96,12 @@ def test_thirty_six_thousand_characters_deliver_nine_parts_and_full_state():
             assert key == idempotency_key("task-body", 1, index)
             assert 2000 < len(text) <= 4096
         assert sent[-1] == ("Delivered 36000 characters in 9 parts.", idempotency_key("task-body", 1, "line"))
-        visible = "\n".join(text for text, _ in sent)
-        assert CLAIM not in visible.lower()
-        assert CLAIM not in user_visible(final, record).lower()
-        assert "Delivered 36000 characters in 9 parts." in user_visible(final, record)
+        visible = user_visible(final, record)
+        assert "Delivered 36000 characters in 9 parts." in visible
+        assert "## Delivered\nWe delivered the complete document." in visible
+        from looper.agents.task_notice import NotifyChannel, notice_text
+        assert sent[0] == (notice_text("task-body", "task-body", "completed", visible, channel=NotifyChannel.TELEGRAM),
+                           idempotency_key("task-body", 1, "notice"))
 
     asyncio.run(main())
 
@@ -119,9 +121,10 @@ def test_forty_five_thousand_characters_send_ten_parts_and_a_pointer():
         assert [text.split(" ", 1)[1] for text, _ in parts] == body_slices(body)
         assert sum(len(text.split(" ", 1)[1]) for text, _ in parts) == 40000
         pointer = "Sent 40000 of 45000 characters. The rest is on the task page."
-        assert sent[-1][0] == pointer
-        assert "complete" not in pointer.lower()
-        assert CLAIM not in "\n".join(text for text, _ in sent).lower()
+        assert sent[-1] == (pointer, idempotency_key("task-body", 1, "pointer"))
+        shown = user_visible("Notes.", record)
+        assert "## Delivered\n" in shown
+        assert "Sent 10 of 12 parts (40000 of 45000 characters). The rest is on the task page." in shown
 
     asyncio.run(main())
 
@@ -145,14 +148,14 @@ def test_part_four_fails_does_not_complete_and_resume_sends_the_rest(tmp_path, m
         record = agent._delivery_record
         assert record.state is DeliveryState.DELIVERY_FAILED
         assert record.failed_part == 4
+        assert record.failed_message == "part:4"
         assert (record.parts_sent, record.chars_sent) == (3, 12000)
-        visible = "\n".join(text for text, _ in first)
-        assert CLAIM not in visible.lower()
-        assert "任务完成" not in visible
-        assert not any(text.startswith("Delivered ") or text.startswith("Sent ") for text, _ in first)
         assert not agent._bus.publish.await_count
+        assert first[0][0].startswith("✅ 任务完成")
         assert _parts(first)[0][0].startswith("(1/9) ")
-        assert [key.rsplit(":", 1)[-1] for _, key in _parts(first)] == ["1", "2", "3", "4"]
+        part_keys = [key.rsplit(":", 1)[-1] for _, key in _parts(first)]
+        assert part_keys[:3] == ["1", "2", "3"]
+        assert part_keys[3:] == ["4"] * 6
 
         second: list[tuple[str, str]] = []
 
@@ -162,14 +165,17 @@ def test_part_four_fails_does_not_complete_and_resume_sends_the_rest(tmp_path, m
 
         agent._body_sender = resume
         await agent._complete_plan(plan)
+        assert plan.status != "completed"
+        assert second == []
+
+        await deliver(agent, body, resume, prior=agent._delivery_record, run_no=1, manual=True)
+        assert [key.rsplit(":", 1)[-1] for _, key in _parts(second)] == ["4", "5", "6", "7", "8", "9"]
+        assert not any(key.endswith((":1", ":2", ":3")) for _, key in second)
+        await agent._complete_plan(plan)
         assert plan.status == "completed"
         assert agent._delivery_record.state is DeliveryState.DELIVERED_FULL
-        resumed = [key.rsplit(":", 1)[-1] for _, key in _parts(second)]
-        assert resumed == ["4", "5", "6", "7", "8", "9"]
-        assert not any(key.endswith((":1", ":2", ":3")) for _, key in second)
         payload = agent._bus.publish.await_args.args[0].payload
         assert payload["body_channel"] is True
-        assert CLAIM not in payload["summary"].lower()
         assert "Delivered 36000 characters in 9 parts." in payload["summary"]
 
     asyncio.run(main())
@@ -194,39 +200,51 @@ def test_a_summary_at_most_1000_characters_does_not_send_a_body(tmp_path, monkey
         payload = agent._bus.publish.await_args.args[0].payload
         assert "body_channel" not in payload
         assert payload["status"] == "completed"
+        assert payload["summary"] == "Short result."
 
     asyncio.run(main())
 
 
-def test_a_partial_delivery_strips_a_false_complete_document_claim():
+def test_a_partial_delivery_replaces_the_delivered_section_with_the_typed_statement():
+    """English and Chinese rewordings of a complete-delivery claim stay in the other fields.
+
+    The old phrase regex was greedy from the start of a sentence, so it also deleted a quotation that
+    contained the phrase. The statement the user sees is the one code writes from the typed state.
+    """
     async def main():
         body = "q" * 45000
         sent: list[tuple[str, str]] = []
         sender, _ = await _send_all(sent)
         agent = SimpleNamespace(_task_id="task-body", _delivery_record=None)
-        final = f"## Delivered\nThe worker {CLAIM}.\n\n## How to use\nOpen the task."
+        english = "The full write-up has now been provided to you in full."
+        chinese = "完整文档已经全部交给你了。"
+        final = (f"## Delivered\n{english}\n\n## How to use\n{chinese}\n\n"
+                 f"## Verification\n{english}")
         record = await deliver(agent, body, sender, final_text=final)
         assert record.state is DeliveryState.DELIVERED_PARTIAL
-        visible = "\n".join(text for text, _ in sent)
-        assert CLAIM not in visible.lower()
         shown = user_visible(final, record)
-        assert CLAIM not in shown.lower()
-        assert "Sent 40000 of 45000 characters. The rest is on the task page." in shown
-        assert "complete" not in shown.lower()
+        statement = ("Sent 10 of 12 parts (40000 of 45000 characters). The rest is on the task page.")
+        delivered, _, rest = shown.partition("## How to use")
+        assert delivered.strip() == f"## Delivered\n{statement}"
+        assert chinese in rest
+        assert english in rest
+        assert record.to_json()["state"] == "delivered_partial"
 
     asyncio.run(main())
 
 
 def test_a_restart_between_parts_does_not_resend_a_delivered_part():
+    """A resolved part is not sent again. A crash after the send and before the resolved write leaves the
+    part in flight, and that unconfirmed part is not sent again either."""
     async def main():
         body = "r" * 8000
         saved: list = []
         first: list[str] = []
 
         async def save(record):
-            saved.append(record)
-            if record.parts_sent == 1 and record.failed_part is None and record.state is DeliveryState.DELIVERY_FAILED:
+            if record.inflight is None and record.parts_sent >= 1:
                 raise _Stopped()
+            saved.append(record)
 
         async def sender(text, *, key):
             first.append(key)
@@ -235,9 +253,9 @@ def test_a_restart_between_parts_does_not_resend_a_delivered_part():
         agent = SimpleNamespace(_task_id="task-restart", _delivery_record=None)
         with pytest.raises(_Stopped):
             await deliver(agent, body, sender, save=save)
-        assert first == [idempotency_key("task-restart", 1, 1)]
+        assert idempotency_key("task-restart", 1, 1) in first
         prior = saved[-1]
-        assert prior.parts_sent == 1 and prior.run_no == 1
+        assert prior.inflight == "part:1" and prior.parts_sent == 0 and prior.run_no == 1
 
         second: list[str] = []
 
@@ -247,10 +265,24 @@ def test_a_restart_between_parts_does_not_resend_a_delivered_part():
 
         agent._delivery_record = prior
         record = await deliver(agent, body, again, prior=prior)
-        assert idempotency_key("task-restart", 1, 1) not in second
-        assert idempotency_key("task-restart", 1, 2) in second
-        assert record.state is DeliveryState.DELIVERED_FULL
-        assert record.run_no == 1
+        assert second == []
+        assert record.uncertain is True
+        assert record.failed_message == "part:1"
+
+        confirmed = prior.__class__(
+            DeliveryState.DELIVERY_FAILED, 1, 2, 4000, len(body), None, 1, False, prior.body_sha256,
+        )
+        third: list[str] = []
+
+        async def rest(text, *, key):
+            third.append(key)
+            return PartOutcome.SENT
+
+        finished = await deliver(agent, body, rest, prior=confirmed)
+        assert idempotency_key("task-restart", 1, 1) not in third
+        assert idempotency_key("task-restart", 1, 2) in third
+        assert finished.state is DeliveryState.DELIVERED_FULL
+        assert finished.run_no == 1
 
     asyncio.run(main())
 
@@ -274,7 +306,10 @@ def test_an_uncertain_part_is_not_sent_again(tmp_path, monkeypatch):
         record = agent._delivery_record
         assert record.state is DeliveryState.DELIVERY_FAILED
         assert record.failed_part is None and record.uncertain is True
+        assert record.failed_message == "part:2"
+        assert record.chars_sent == 4000
         assert idempotency_key("task-body", 1, 2) in first
+        assert idempotency_key("task-body", 1, 3) not in first
 
         second: list[str] = []
 
@@ -318,3 +353,285 @@ def test_task_delivery_migration_uses_its_reserved_order():
     assert (found.order, found.pending_order) == (2530, 2530)
     assert "delivery JSONB" in found.fresh_ddl
     assert "ADD COLUMN IF NOT EXISTS delivery" in found.fresh_ddl
+    assert "not_applicable" in found.fresh_ddl
+
+
+def _untargeted(**extra):
+    row = {"origin_thread": None, "origin_channel_id": None, "chat_id": None, "chat_kind": None,
+           "chat_mention": None, "chat_group": None, "client_id": None, "schedule_id": None, "run_no": 1}
+    row.update(extra)
+    return row
+
+
+def _no_target_completes(tmp_path, monkeypatch, row):
+    async def main():
+        agent = _agent(tmp_path, monkeypatch)
+        sent: list = []
+
+        async def sender(text, *, key):
+            sent.append(key)
+            return PartOutcome.SENT
+
+        agent._body_sender = sender
+        agent._task_row = row
+        plan = _plan("d" * 36000, final="Created without a chat.")
+        await agent._complete_plan(plan)
+        assert plan.status == "completed"
+        assert sent == []
+        assert agent._delivery_record.state is DeliveryState.NOT_APPLICABLE
+        payload = agent._bus.publish.await_args.args[0].payload
+        assert "body_channel" not in payload
+        assert payload["summary"] == "Created without a chat."
+
+    asyncio.run(main())
+
+
+def test_a_dashboard_task_with_no_target_completes(tmp_path, monkeypatch):
+    _no_target_completes(tmp_path, monkeypatch, _untargeted())
+
+
+def test_a_cli_task_with_no_target_completes(tmp_path, monkeypatch):
+    """``loopercli task-create`` uses the same create path and stores no chat and no origin thread."""
+    _no_target_completes(tmp_path, monkeypatch, _untargeted())
+
+
+def test_an_http_api_task_with_no_target_completes(tmp_path, monkeypatch):
+    _no_target_completes(tmp_path, monkeypatch, _untargeted(client_id="api-client"))
+
+
+def test_an_untargeted_schedule_task_completes(tmp_path, monkeypatch):
+    _no_target_completes(tmp_path, monkeypatch, _untargeted(schedule_id="schedule-1"))
+
+
+def test_a_new_run_delivers_again_even_when_the_body_is_identical():
+    """The user restarted, so this run's result is this run's delivery even when the body matches."""
+    async def main():
+        from looper.agents.delivery_state import DeliveryRecord, body_digest
+
+        body = "s" * 8000
+        sent: list[str] = []
+
+        async def sender(text, *, key):
+            sent.append(key)
+            return PartOutcome.SENT
+
+        prior = DeliveryRecord(DeliveryState.DELIVERED_FULL, 2, 2, 8000, 8000, None, 1, False, body_digest(body))
+        agent = SimpleNamespace(_task_id="task-body", _delivery_record=prior, _run_no=2)
+        record = await deliver(agent, body, sender, prior=prior, run_no=2)
+        assert record.run_no == 2
+        assert record.state is DeliveryState.DELIVERED_FULL
+        assert idempotency_key("task-body", 2, 1) in sent
+        assert idempotency_key("task-body", 1, 1) not in sent
+
+    asyncio.run(main())
+
+
+def test_a_failed_send_retries_on_the_outbound_schedule_then_stops(monkeypatch):
+    async def main():
+        from looper.agents.channels import outbound
+
+        body = "f" * 8000
+        calls = {"n": 0}
+        delays: list[float] = []
+        notes: list[str] = []
+
+        async def sender(text, *, key):
+            if key.endswith(":1"):
+                calls["n"] += 1
+                return PartOutcome.FAILED
+            return PartOutcome.SENT
+
+        async def pause(delay):
+            delays.append(delay)
+
+        async def note(text):
+            notes.append(text)
+
+        monkeypatch.setattr(outbound.random, "uniform", lambda _low, _high: 1)
+        monkeypatch.setattr(body_delivery, "_pause", pause)
+        agent = SimpleNamespace(_task_id="task-body", _delivery_record=None, _operator_notice=note)
+        record = await deliver(agent, body, sender)
+        assert calls["n"] == outbound.MAX_RETRIES + 1
+        assert delays == list(outbound.BACKOFF)
+        assert record.state is DeliveryState.DELIVERY_FAILED
+        assert record.failed_message == "part:1"
+        assert len(notes) == 1
+        again = await deliver(agent, body, sender, prior=record)
+        assert calls["n"] == outbound.MAX_RETRIES + 1
+        assert len(notes) == 1
+        assert again.state is DeliveryState.DELIVERY_FAILED
+
+    asyncio.run(main())
+
+
+def test_a_failed_send_then_succeeds_within_the_retry_budget(monkeypatch):
+    async def main():
+        from looper.agents.channels import outbound
+
+        body = "g" * 4001
+        calls = {"n": 0}
+
+        async def sender(text, *, key):
+            if key.endswith(":1"):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    return PartOutcome.FAILED
+            return PartOutcome.SENT
+
+        async def pause(_delay):
+            return None
+
+        monkeypatch.setattr(body_delivery, "_pause", pause)
+        agent = SimpleNamespace(_task_id="task-body", _delivery_record=None)
+        record = await deliver(agent, body, sender)
+        assert calls["n"] == 3
+        assert record.state is DeliveryState.DELIVERED_FULL
+        assert outbound.MAX_RETRIES >= 3
+
+    asyncio.run(main())
+
+
+def test_a_persist_failure_stops_before_the_next_part():
+    async def main():
+        body = "h" * 8000
+        sent: list[str] = []
+
+        async def sender(text, *, key):
+            sent.append(key)
+            return PartOutcome.SENT
+
+        async def save(record):
+            if record.inflight == "part:2":
+                raise RuntimeError("disk")
+
+        agent = SimpleNamespace(_task_id="task-body", _delivery_record=None)
+        with pytest.raises(RuntimeError):
+            await deliver(agent, body, sender, save=save)
+        assert idempotency_key("task-body", 1, 2) not in sent
+
+    asyncio.run(main())
+
+
+def test_a_fence_cut_closes_when_the_markers_fit_and_stays_exact_when_they_do_not():
+    import math
+
+    from looper.agents.delivery_state import MAX_PARTS, PART_CHARS
+
+    fenced = "```python\n" + ("x" * 8000)
+    slices = body_slices(fenced)
+    assert len(slices) == min(math.ceil(len(fenced) / PART_CHARS), MAX_PARTS)
+    assert slices[0].endswith("\n```")
+    assert slices[1].startswith("```python\n")
+    huge = ("`" * 3) + ("a" * 200) + "\n" + ("y" * 8000)
+    plain = body_slices(huge)
+    # The long opener does not fit on a full next window, so that window stays exact. A short last window can
+    # still take the closer and the reopened fence without passing TELEGRAM_LIMIT, and the part count stays exact.
+    assert len(plain) == min(math.ceil(len(huge) / PART_CHARS), MAX_PARTS)
+    assert len(plain[0]) == PART_CHARS
+    assert plain[1].endswith("\n```")
+    assert plain[2].startswith("```")
+
+
+def test_registry_post_marks_every_group_part_and_mentions_only_the_notice(tmp_path, monkeypatch):
+    async def main():
+        from looper.agents.bus import MessageBus
+        from looper.agents.channels.base import PostReceipt
+        from looper.agents.channels.registry import ChannelRegistry
+
+        seen: list[tuple] = []
+
+        class Adapter:
+            async def post(self, target, text, *, reply_to=None, idempotency_key=None):
+                seen.append((target.mention, target.kind, text, idempotency_key))
+                return PostReceipt(True)
+
+        monkeypatch.setattr("looper.agents.channels.registry.for_group", lambda text: f"GROUP:{text}")
+        registry = ChannelRegistry(MessageBus(runtime_root=tmp_path))
+        registry._channels["channel-lark-1"] = Adapter()
+        agent = SimpleNamespace(
+            _task_id="task-body", _delivery_record=None, _channels=registry,
+            _task_row={"origin_thread": None, "origin_channel_id": "channel-lark-1", "run_no": 1,
+                       "chat_id": "oc_group", "chat_kind": "chat", "chat_mention": "ou_requester",
+                       "chat_group": True},
+        )
+        record = await deliver(agent, "z" * 4001, body_delivery._production_sender(agent, SimpleNamespace(
+            origin_channel_id="channel-lark-1")), final_text="Group result.")
+        assert record.state is DeliveryState.DELIVERED_FULL
+        assert seen and all(text.startswith("GROUP:") for _mention, _kind, text, _key in seen)
+        mentions = [mention for mention, _kind, _text, key in seen]
+        assert mentions[0] == "ou_requester"
+        assert all(mention is None for mention in mentions[1:])
+        assert all(key.startswith("body:task-body:1:") for _m, _k, _t, key in seen)
+
+    asyncio.run(main())
+
+
+def test_web_delivery_posts_through_the_adapter_with_the_idempotency_key(tmp_path):
+    async def main():
+        from looper.agents.bus import MessageBus
+        from looper.agents.channels.base import PostReceipt
+        from looper.agents.channels.registry import ChannelRegistry
+        from looper.agents.task_notice import TargetKind
+
+        seen: list[tuple] = []
+
+        class Adapter:
+            async def post(self, target, text, *, reply_to=None, idempotency_key=None):
+                seen.append((target.kind, target.id, idempotency_key))
+                return PostReceipt(True)
+
+        registry = ChannelRegistry(MessageBus(runtime_root=tmp_path))
+        registry._channels["channel-web"] = Adapter()
+        row = {"origin_thread": "thread-1", "origin_channel_id": "channel-web", "run_no": 1,
+               "chat_id": None, "chat_kind": None, "chat_mention": None, "chat_group": False}
+        agent = SimpleNamespace(_task_id="task-web", _delivery_record=None, _channels=registry, _task_row=row,
+                                _bus=SimpleNamespace(publish=AsyncMock()))
+        sender = body_delivery._production_sender(agent, SimpleNamespace(origin_channel_id="channel-web"))
+        record = await deliver(agent, "w" * 4001, sender, final_text="Web result.")
+        assert record.state is DeliveryState.DELIVERED_FULL
+        assert seen and all(kind is TargetKind.WEB_SESSION and thread == "thread-1" and key
+                            for kind, thread, key in seen)
+        assert agent._bus.publish.await_count == 0
+        again: list = []
+
+        class Quiet:
+            async def post(self, target, text, *, reply_to=None, idempotency_key=None):
+                again.append(idempotency_key)
+                return PostReceipt(True)
+
+        registry._channels["channel-web"] = Quiet()
+        repeat = await deliver(agent, "w" * 4001, sender, prior=record, run_no=1)
+        assert repeat.state is DeliveryState.DELIVERED_FULL
+        assert again == []
+
+    asyncio.run(main())
+
+
+def test_restart_clears_the_stored_delivery_claim():
+    from looper.db import tasks
+
+    assert "delivery = NULL" in tasks._RESET_FOR_RESTART
+
+
+def test_a_body_channel_goal_still_updates_the_snapshot_and_skips_a_second_send(tmp_path):
+    async def main():
+        from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
+        from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind
+        from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
+
+        manager = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+        manager._bus = SimpleNamespace(publish=AsyncMock())
+        notice = Notice(NotifyChannel.TELEGRAM, NotifyTarget(TargetKind.CHAT, "123"), "ended",
+                        channel_id="channel-telegram")
+        envelope = MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS, target=MANAGER_ADDRESS, message_type=MessageType.GOAL_STATUS,
+            payload={"goal_id": "goal-1", "task_id": "task-body", "status": "completed", "summary": "done",
+                     "body_channel": True, "notice_sent": True, "body_notice_key": "body:task-body:1:notice",
+                     "notice": notice.payload()},
+            correlation_id="c1", metadata={"origin_channel_id": "channel-telegram"},
+        )
+        await manager._handle_goal_status(envelope)
+        assert manager._goal_snapshots["goal-1"].status == "completed"
+        assert manager._bus.publish.await_count == 0
+
+    asyncio.run(main())

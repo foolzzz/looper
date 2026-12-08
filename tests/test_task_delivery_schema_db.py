@@ -32,6 +32,11 @@ def test_delivery_column_is_nullable_and_rejects_an_unknown_state():
                     "parts_total": 1, "chars_sent": 1, "chars_total": 1,
                     "failed_part": null, "run_no": 1}'::jsonb
             """)
+            await conn.execute("""
+                UPDATE tasks SET delivery = '{"state": "not_applicable", "parts_sent": 0,
+                    "parts_total": 9, "chars_sent": 0, "chars_total": 36000,
+                    "failed_part": null, "run_no": 1}'::jsonb
+            """)
             with pytest.raises(asyncpg.CheckViolationError):
                 await conn.execute("""UPDATE tasks SET delivery = '{"state": "nope"}'::jsonb""")
 
