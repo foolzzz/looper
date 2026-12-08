@@ -2345,6 +2345,8 @@ _WHEEL_SCRIPTS_BEFORE_BUILD = {
     "scripts/stage-dashboard.sh",
     "examples/release/agent-serve-wheel-smoke.py",
     "scripts/release/check_installed_tests.py",
+    # Loaded with `git show` from the workflow revision, not run from the tag checkout.
+    "scripts/release/release_branch_check.py",
 }
 
 

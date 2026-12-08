@@ -55,17 +55,31 @@ so every release carries one, built from its tag. Users upgrade by running
    git tag -a vX.Y.Z -m "Looper vX.Y.Z" <merge commit> && git push origin vX.Y.Z
    ```
 
-   When `main` received other merges after the freeze, tag the release pull
-   request's own head commit (the freeze plus the version bump and notes)
-   instead, so the shipped code matches the release notes. v2.15.25 was tagged
-   that way. That commit is an ancestor of `main` once the pull request
-   merges, which the release workflow's
-   `git merge-base --is-ancestor "$TAG" origin/main` check accepts. The
-   release notes then name the pull requests merged after the freeze, which
-   ship in the next release.
+   When `main` received other merges after the freeze, cut
+   `release/X.Y.Z` (`refs/remotes/origin/release/X.Y.Z`) at the freeze and
+   tag a commit on that branch. v2.15.25 tagged the release pull request's
+   head while later merges were still landing on `main`; that tag is
+   contained in `main`. A fix lands on `main` first and is brought across
+   with `git cherry-pick -x`. The release gate replays the named commit
+   onto the release commit's first parent and accepts it only when the
+   trees are identical, including object modes and types. A commit that
+   changes only the version assignment in `pyproject.toml` and
+   `looper/__init__.py` is also accepted. A conflict-adjusted cherry-pick
+   no longer passes automatically. A release that needed a conflict
+   resolution must have its approval entry merged on `main` before the tag
+   is pushed, as one `[[entry]]` in
+   `docs/releases/approvals/vX.Y.Z.toml` (`release_commit`, optional
+   `source_commit`, `class` of `merge` or `conflict_adjusted`, and a
+   one-line `reason`). A merge that introduces content present in neither
+   parent needs an entry of class `merge`. A missing file approves nothing.
+   The gate reads that file from the workflow revision, and its verdict
+   records the compared `main` SHA and the manifest blob id in the check
+   run. Changing the release tooling on a release branch has no effect.
+   The release notes then name the pull requests merged after the freeze,
+   which ship in the next release.
 
    ```bash
-   git tag -a vX.Y.Z -m "Looper vX.Y.Z" <release head> && git push origin vX.Y.Z
+   git tag -a vX.Y.Z -m "Looper vX.Y.Z" <release commit> && git push origin vX.Y.Z
    ```
 
    After either push, run the fallback command from the release checkout.
@@ -93,9 +107,13 @@ so every release carries one, built from its tag. Users upgrade by running
    appeared. Follow that run through publication.
 
 3. **The workflow**, once that run exists, then:
-   1. checks that the tag is `vX.Y.Z`, is on `main`, matches
-      `pyproject.toml` and `looper.__version__`, and that both release files
-      exist;
+   1. checks that the tag is `vX.Y.Z`, matches `pyproject.toml` and
+      `looper.__version__`, and that both release files exist, then runs
+      the release-branch gate. Every commit on `release/X.Y.Z`, including
+      commits after the tag, must have been on `main` first or be named by
+      an approval manifest already merged on `main`. The check run records
+      the compared `main` SHA and the manifest blob id. Changing the
+      release tooling on a release branch has no effect;
    2. finds the merged release PR from the tag's commit and requires a
       completed, successful **Installed runtime tests** run at that PR's
       head SHA with a successful `installed` job in that run attempt. The
@@ -150,9 +168,13 @@ when the image gate fails. A wheel-only release does not wait on that gate.
 The image path runs these checks in order and stops before it builds a
 wheel, pushes an image, or publishes the release:
 
-1. checks that the tag is `vX.Y.Z`, is on `main`, matches
-   `pyproject.toml` and `looper.__version__`, and that both release files
-   exist;
+1. checks that the tag is `vX.Y.Z`, matches `pyproject.toml` and
+   `looper.__version__`, and that both release files exist, then runs the
+   release-branch gate. Every commit on `release/X.Y.Z`, including commits
+   after the tag, must have been on `main` first or be named by an approval
+   manifest already merged on `main`. The check run records the compared
+   `main` SHA and the manifest blob id. Changing the release tooling on a
+   release branch has no effect;
 2. finds the merged release PR from the tag's commit and requires a
    completed, successful **Installed runtime tests** run at that PR's
    head SHA with a successful `installed` job in that run attempt. The
