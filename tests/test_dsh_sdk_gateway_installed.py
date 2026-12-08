@@ -459,6 +459,9 @@ def test_probe_counters_accept_malformed_requests_without_raising():
 @pytest.mark.parametrize("field", ["value", "variable", "process", "worker"])
 def test_probe_diagnostics_redact_foreign_values(field, capsys, monkeypatch):
     foreign = "Qz8K2vRn5Tb7Xm4Lp9Hs"
+    if field == "value":
+        foreign += "N"
+        assert len(foreign) == len(KEY)
     key_hash = hashlib.sha256(KEY.encode()).digest()
     environment = {
         "value": sdk.KEY_ENV.encode() + b"=" + foreign.encode(),
