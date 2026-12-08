@@ -522,7 +522,7 @@ class ManagerOps:
         try:
             raw_kind = _envelope_sender_kind(turn)
             kind = chat_scopes.PrincipalKind(raw_kind) if raw_kind in ("person", "bot") else None
-            resolved = chat_scopes.resolve(sender=turn.sender, sender_kind=kind, operator_id=None, config=config)
+            resolved = chat_scopes.resolve_scope(sender=turn.sender, sender_kind=kind, operator_id=None, config=config)
             if resolved.scope_id != chat_scopes.LEGACY:
                 return True
             current = await capability_sets.current([resolved.scope_id])

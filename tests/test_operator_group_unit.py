@@ -31,7 +31,7 @@ def test_group_sender(channel: str | None, sender: str | None, operator: str | N
 def test_scoped_resolution_uses_the_same_comparison() -> None:
     config = chat_scopes.ScopeConfig(False, None, False, {})
     for sender, operator in (("ou_a", "ou_a"), ("ou_a", None), (None, "ou_a"), ("", ""), ("ou_b", "ou_a")):
-        resolved = chat_scopes.resolve(sender=sender, sender_kind=PrincipalKind.PERSON, operator_id=operator, config=config)
+        resolved = chat_scopes.resolve_scope(sender=sender, sender_kind=PrincipalKind.PERSON, operator_id=operator, config=config)
         assert (resolved.audience is ScopeAudience.OPERATOR) is is_operator_sender(sender, operator)
 
 
