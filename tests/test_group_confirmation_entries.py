@@ -13,6 +13,7 @@ function: the card side claims, and the side with no card reads the binding.
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -196,5 +197,38 @@ def test_button_confirmation_executes_while_binding_stays_present(monkeypatch):
         await answer.later
         assert ran == [True]
         assert (await ops_service.db_cards.get(token))["outcome"] == "ok"
+
+    run_db(check, monkeypatch, timeout=40)
+
+
+def test_default_manager_member_gets_no_tools_in_a_chat_only_binding(monkeypatch, caplog):
+    async def check(pool):
+        await seed_channel_configs(pool)
+        await pool.execute(
+            "UPDATE channel_configs SET config = config || jsonb_build_object('operator_sender_id', $2::text) "
+            "WHERE channel_id = $1", "channel-lark", "ou_operator")
+        await chat_routing.bind_chat("channel-lark", "oc_boundgroup1", "manager", pool=pool)
+        ops = ops_service.ManagerOps(ops_service.Platform(bus=None, task_router=None), url="http://127.0.0.1:9")
+        operator = _turn("m-operator")
+        member = replace(operator, sender="ou_member", speaker=turn_context.SpeakerKind.MEMBER)
+        ops.begin_turn(member, binding="member")
+        assert await ops.current_listing() == []
+        scope = await ops.current_scope()
+        refusal = ("only the operator can authorize this: it was not run and nothing waits for confirmation; "
+                   "tell the speaker that the operator has to ask for it themselves")
+        caplog.set_level("INFO", logger=ops_service.__name__)
+        for name in (*scope.tools, ops_service.CONFIRM_TOOL):
+            answer = await ops.call(name, {}, binding="member")
+            assert answer == {"status": "error", "error": {"code": "forbidden", "message": refusal}}, name
+            assert caplog.records[-1].getMessage() == (
+                f"group tool refused: chat=oc_boundgroup1 speaker=member tool={name}")
+        await chat_routing.bind_chat("channel-lark", "oc_boundgroup1", "manager", sender_policy="chat", pool=pool)
+        assert await ops.current_listing() == []
+        await pool.execute("UPDATE manager_chat_bindings SET default_scope='legacy', legacy_allowed=true "
+                           "WHERE channel_id='channel-lark' AND chat_id='oc_boundgroup1'")
+        assert any(tool["name"] == "looper_tasks" for tool in await ops.current_listing())
+        ops.end_turn(member)
+        ops.begin_turn(operator, binding="operator")
+        assert await ops.current_listing()
 
     run_db(check, monkeypatch, timeout=40)

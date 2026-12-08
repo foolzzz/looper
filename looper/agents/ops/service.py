@@ -480,6 +480,8 @@ class ManagerOps:
         listed only in such a turn, never with no turn running."""
         turn = (turn or self._turn) if session_key is None else (
             self._session_turns.get(session_key) or Turn(channel=None, chat=None))
+        if await self._group_chat_only(turn):
+            return []
         key = session_key if session_key is not None else self._session_of(turn)
         policy = session_visibility.for_session(self.route_of(key), manager_id=self._scope.manager_id)
         if policy is not None and policy is not session_visibility.CLIENT_ALLOWLIST:
@@ -498,6 +500,29 @@ class ManagerOps:
         if turn is not None:
             tools = [tool for tool in tools if not _private_group_tool(tool, turn)]
         return [task_directory_tool(project_tool(tool)).listing() for tool in tools]
+
+    async def _group_chat_only(self, turn: Turn | None) -> bool:
+        if turn is None or not turn.group or self._scope.manager_id != DEFAULT_MANAGER_ID:
+            return False
+        if await _operator_turn(turn):
+            return False
+        from ...db import capability_sets, chat_bindings
+
+        if not turn.channel_id or not turn.chat:
+            return True
+        try:
+            config = await chat_bindings.scope_config(turn.channel_id, turn.chat, self._scope.manager_id)
+            raw_kind = _envelope_sender_kind(turn)
+            kind = chat_scopes.PrincipalKind(raw_kind) if raw_kind in ("person", "bot") else None
+            resolved = chat_scopes.resolve(sender=turn.sender, sender_kind=kind, operator_id=None, config=config)
+            if not config.bound or resolved.scope_id != chat_scopes.LEGACY:
+                return True
+            current = await capability_sets.current([resolved.scope_id])
+            _, raw_items = current[resolved.scope_id]
+            items = chat_scopes.parse_items(raw_items, scope=resolved.scope_id)
+            return not any(isinstance(item, chat_scopes.Shell) for item in items)
+        except Exception:
+            return True
 
     def _session_of(self, turn: Turn | None) -> str:
         return next((key for key, active in self._session_turns.items() if active is turn), MAIN_SESSION)
@@ -585,6 +610,15 @@ class ManagerOps:
             return _error(ErrorCode.FORBIDDEN, "this turn belongs to another session; the call did not run")
         key = session_key if session_key is not None else self._binding_sessions.get(
             binding or "", self._session_of(bound or self._turn))
+        enforced = (chat_settings.stop_enabled() or session_routing.routes(self._scope.manager_id)
+                    or bool(self._routed_turns) or session_key not in (None, MAIN_SESSION))
+        active = bound if enforced else self._turn
+        if active is None:
+            active = self._session_turns.get(key)
+        if active is not None and await self._group_chat_only(active):
+            speaker = active.speaker.value if active.speaker is not None else "unknown"
+            logger.info("group tool refused: chat=%s speaker=%s tool=%s", active.chat, speaker, name)
+            return _error(ErrorCode.FORBIDDEN, _OPERATOR_ONLY_MESSAGE)
         route = self.route_of(key)
         policy = session_visibility.for_session(route, manager_id=self._scope.manager_id)
         if policy is session_visibility.CLIENT_ALLOWLIST and name not in policy.tools:
@@ -621,8 +655,6 @@ class ManagerOps:
                                                    f"Manager's tools are: {', '.join(self._scope.tools)}")
             return _error(ErrorCode.INVALID, f"no tool {name!r}; the tools are: {', '.join(self._scope.tools)}")
         # With session routing on, sessions run in parallel: a call belongs only to the turn its binding names.
-        enforced = (chat_settings.stop_enabled() or session_routing.routes(self._scope.manager_id)
-                    or bool(self._routed_turns) or session_key not in (None, MAIN_SESSION))
         bound = self._bindings.get(binding) if binding else None
         self._observe_turn(name, binding, bound, enforced=enforced)
         turn = (bound if enforced else self._turn) or Turn(channel=None, chat=None)
@@ -1748,14 +1780,19 @@ class _NotInitiator(OpError):
                          "it was not run and nothing waits for confirmation; tell the speaker")
 
 
+_OPERATOR_ONLY_MESSAGE = (
+    "only the operator can authorize this: it was not run and nothing waits for confirmation; "
+    "tell the speaker that the operator has to ask for it themselves"
+)
+
+
 class _OperatorOnly(OpError):
     """A speaker refusal with a typed audit reason, without changing other forbidden errors."""
 
     operator_only = True  # no receipt: the model tells the speaker (``receipts.escalate``)
 
     def __init__(self, turn: Turn) -> None:
-        message = ("only the operator can authorize this: it was not run and nothing waits for confirmation; "
-                   "tell the speaker that the operator has to ask for it themselves")
+        message = _OPERATOR_ONLY_MESSAGE
         if turn.operator_id_missing:
             message += " (this bot has no operator id set)"
         super().__init__(ErrorCode.FORBIDDEN, message)

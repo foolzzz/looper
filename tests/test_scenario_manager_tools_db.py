@@ -20,7 +20,9 @@ import pytest
 
 from looper.agents.managers_api import ManagerDefinition, ManagerTools
 from looper.agents.message import MessageType
+from looper.agents.ops import Turn
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform, scope_for
+from looper.agents.turn_context import SpeakerKind
 from tests.db_support import DSN, run_db
 from tests.test_gate_channels_db import _gate, _gate_step
 from tests.test_managers_schema_db import _manager
@@ -89,6 +91,23 @@ def _bump(pool: Any, **sets: str) -> Any:
 
 
 # --- The tool set ---
+
+
+def test_group_member_keeps_scenario_manager_task_scope(monkeypatch, tmp_path):
+    async def check(pool):
+        chat, _ = await _review(pool, tmp_path, tools="tasks", task_scope="own")
+        await _tasks(pool)
+        turn = Turn(channel="lark", channel_id="channel-lark", chat="oc_scenario", group=True,
+                    sender="ou_member", speaker=SpeakerKind.MEMBER)
+        chat.ops.begin_turn(turn, binding="member")
+        assert "looper_tasks" in {tool["name"] for tool in await chat.ops.current_listing()}
+        assert _listed(await chat.ops.call("looper_tasks", {"action": "list"}, binding="member")) == ["task-own"]
+        answer = await chat.ops.call("looper_task_instruct", {"task_id": "task-default", "text": "hello"},
+                                     binding="member")
+        assert _error(answer) == "forbidden"
+        assert "belongs to another Manager" in answer["error"]["message"]
+
+    run_db(check, monkeypatch)
 
 
 def test_a_managers_listing_is_its_scope_and_follows_the_database(monkeypatch: pytest.MonkeyPatch,

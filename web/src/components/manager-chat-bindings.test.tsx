@@ -452,6 +452,7 @@ describe("Manager explicit chats", () => {
       policy.dispatchEvent(new Event("change", { bubbles: true }));
     });
     expect(region().textContent).toContain("Anyone who can post in this chat, including other bots");
+    expect(region().textContent).toContain("Members can chat by default and need an explicit tool grant");
     await click(button("Save", region()));
     expect(b.putChatBinding).toHaveBeenLastCalledWith("bot-one", "42", "manager", [], "chat");
     expect(policy.value).toBe("chat");
