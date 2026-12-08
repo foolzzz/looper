@@ -164,7 +164,10 @@ jobs:
         env:
           JOB_LIMIT_MINUTES: 35
           INTERRUPT_MARGIN_MINUTES: 4
-        run: echo "TEST_INTERRUPT_AT=$(( $(date +%s) + (JOB_LIMIT_MINUTES - INTERRUPT_MARGIN_MINUTES) * 60 ))" >> "$GITHUB_ENV"
+        run: |
+          started=$(date +%s)
+          echo "TEST_BUDGET_STARTED_AT=$started" >> "$GITHUB_ENV"
+          echo "TEST_INTERRUPT_AT=$(( started + (JOB_LIMIT_MINUTES - INTERRUPT_MARGIN_MINUTES) * 60 ))" >> "$GITHUB_ENV"
 
       - name: Increase PostgreSQL lock capacity
         if: needs.changes.outputs.docs_only != 'true'
@@ -283,6 +286,12 @@ jobs:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: echo "PYTEST_WORKERS=$(python scripts/ci/phy_route.py workers)" >> "$GITHUB_ENV"
 
+      - name: Report the remaining test budget
+        if: needs.changes.outputs.docs_only != 'true'
+        env:
+          TEST_BUDGET_FLOOR_SECONDS: 960
+        run: python scripts/ci/test_budget_ci.py before "$TEST_INTERRUPT_AT" "$TEST_BUDGET_STARTED_AT" "$(date +%s)" "$TEST_BUDGET_FLOOR_SECONDS"
+
       - name: Run the tests
         id: tests
         if: needs.changes.outputs.docs_only != 'true'
@@ -303,7 +312,9 @@ jobs:
           trap 'rc=$?; set +e; echo "exit_code=$rc" >> "$GITHUB_OUTPUT"; exit "$rc"' EXIT
           remaining=$(( TEST_INTERRUPT_AT - $(date +%s) ))
           if (( remaining < 60 )); then remaining=60; fi
-          timeout --signal=INT --kill-after=60s "${remaining}s" uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance"
+          started=$SECONDS
+          timeout --signal=INT --kill-after=60s "${remaining}s" uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance" ||
+            python scripts/ci/test_budget_ci.py after "$?" "$remaining" "$(( SECONDS - started ))" "$LOOPER_TEST_SHARD"
 
       - name: Rerun the failed tests once (pool only)
         # Only the tests that failed in the first run, with its selection and workers. The shard passes only when all
@@ -324,7 +335,9 @@ jobs:
           if python scripts/ci/flaky_rerun.py plan --junit agent-shard-junit.xml --session-report agent-shard-session.json --exit-code "$FIRST_EXIT_CODE" --deadline "$TEST_INTERRUPT_AT"; then
             remaining=$(( TEST_INTERRUPT_AT - $(date +%s) ))
             set +e
-            timeout --signal=INT --kill-after=60s "${remaining}s" env -u LOOPER_TEST_SHARD -u LOOPER_TEST_SHARD_BY uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --last-failed --last-failed-no-failures none --junitxml=agent-shard-rerun-junit.xml -o junit_family=xunit1 -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance"
+            started=$SECONDS
+            timeout --signal=INT --kill-after=60s "${remaining}s" env -u LOOPER_TEST_SHARD -u LOOPER_TEST_SHARD_BY uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --last-failed --last-failed-no-failures none --junitxml=agent-shard-rerun-junit.xml -o junit_family=xunit1 -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance" ||
+              python scripts/ci/test_budget_ci.py after "$?" "$remaining" "$(( SECONDS - started ))" "$LOOPER_TEST_SHARD"
             rerun_rc=$?
             set -e
           fi
