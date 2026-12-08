@@ -1901,7 +1901,7 @@ class LarkChannelAdapter(ChannelAdapter):
             manager_id, explicit = decision.manager_id, decision.explicit
             silent = decision.action is RouteAction.SILENT
             if not silent:
-                if explicit:
+                if group and explicit:
                     metadata["explicit_chat_binding"] = True
                 metadata["channel_thread_id"] = channel_thread_id(self.channel_id, chat_id, manager_id, self._manager_id)
                 metadata["channel_manager_id"] = self._manager_id

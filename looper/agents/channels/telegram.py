@@ -1089,7 +1089,7 @@ class TelegramChannelAdapter(ChannelAdapter):
                 if replied is not None:
                     context["reply_to_message_id"] = str(replied.message_id)
         metadata = {"origin_channel_id": self.channel_id}
-        if route.explicit:
+        if chat_id < 0 and route.explicit:
             metadata["explicit_chat_binding"] = True
         if self._resolve_chat is not None:
             metadata["channel_manager_id"] = self._manager_id
