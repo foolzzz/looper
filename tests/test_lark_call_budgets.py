@@ -2,13 +2,14 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from looper.agents.channels import lark_cli, lark_settings
+from looper.agents.channels import down_alerts, lark_cli, lark_settings
 from looper.agents.channels.base import transport_receipt
 from looper.agents.channels.lark_inbox import LarkInbox
 from looper.agents.channels.lark_transport import CliTransport
@@ -176,17 +177,63 @@ def test_sent_thread_cancelled(monkeypatch, tmp_path, stage):
             async with asyncio.timeout(2):
                 await reading.wait()
                 task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
                 if stage == "send":
-                    with pytest.raises(asyncio.CancelledError):
-                        await task
                     assert not accepted
                     assert await inbox.pending_sent_route("om_sent") is None
                 else:
-                    assert await task == "om_sent"
                     assert accepted[0] == "accepted"
-                    assert await inbox.pending_sent_route("om_sent") == ("oc_chat", "")
+                    # Fence the submitted write without closing or flushing the first connection.
+                    await inbox.pending_sent_route("om_sent")
+                    async with opened_inbox(tmp_path / "inbox.sqlite3") as reopened:
+                        assert await reopened.pending_sent_route("om_sent") == ("oc_chat", "")
         finally:
             await inbox.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("resolved", [False, True], ids=["pending-write", "resolved-write"])
+def test_sent_thread_sqlite_write_survives_cancellation(monkeypatch, tmp_path, resolved):
+    async def run():
+        path = tmp_path / "inbox.sqlite3"
+        async with opened_inbox(path) as inbox:
+            transport = CliTransport()
+            transport.thread_inbox = inbox
+            item = {"message_id": "om_sent", "chat_id": "oc_chat"}
+            if resolved:
+                item["thread_id"] = "omt_thread"
+            monkeypatch.setattr(lark_cli, "run_json", AsyncMock(return_value={"data": item}))
+            monkeypatch.setattr(transport, "get_message", AsyncMock(return_value=[item]))
+            method = "finish_sent_thread" if resolved else "defer_sent_thread"
+            store = getattr(inbox, method)
+            entered, release = asyncio.Event(), asyncio.Event()
+            writes = []
+
+            def submit(*args):
+                async def write():
+                    entered.set()
+                    await release.wait()
+                    await store(*args)
+
+                writes.append(asyncio.create_task(write()))
+                return writes[-1]
+
+            monkeypatch.setattr(inbox, method, submit)
+            send = asyncio.create_task(transport.send(chat_id="oc_chat", text="example", return_id=True))
+            try:
+                async with asyncio.timeout(2):
+                    await entered.wait()
+                    send.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await send
+            finally:
+                release.set()
+                await asyncio.gather(*writes, return_exceptions=True)
+            async with opened_inbox(path) as reopened:
+                assert await reopened.pending_sent_route("om_sent") == (None if resolved else ("oc_chat", ""))
+                assert await reopened.recent_threads("oc_chat", time()) == (["omt_thread"] if resolved else [])
 
     asyncio.run(run())
 
@@ -205,21 +252,20 @@ def test_sent_thread_pending_survives_restart(monkeypatch, tmp_path, route):
             sent = (await transport.send(chat_id="oc_chat", text="example", return_id=True) if route == "send"
                     else await transport.reply("om_parent", text="example", return_id=True))
             assert sent == "om_sent"
-        finally:
-            await inbox.close()
+            async with opened_inbox(path) as reopened:
+                expected = ("oc_chat", "") if route == "send" else ("", "om_parent")
+                assert await reopened.pending_sent_route("om_sent") == expected
+                transport = CliTransport()
+                transport.thread_inbox = reopened
+                item = {"message_id": "om_sent", "thread_id": "omt_thread"}
 
-        inbox = await LarkInbox.open(path)
-        try:
-            transport = CliTransport()
-            transport.thread_inbox = inbox
-            item = {"message_id": "om_sent", "thread_id": "omt_thread"}
-            async def read(message_id, *, timeout):
-                return [item] if message_id == "om_sent" else [{"message_id": message_id, "chat_id": "oc_chat"}]
+                async def read(message_id, *, timeout):
+                    return [item] if message_id == "om_sent" else [{"message_id": message_id, "chat_id": "oc_chat"}]
 
-            monkeypatch.setattr(transport, "_read_message", read)
-            assert await transport.get_message("om_sent", timeout=1) == [item]
-            assert await inbox.recent_threads("oc_chat", time()) == ["omt_thread"]
-            assert await inbox.pending_sent_route("om_sent") is None
+                monkeypatch.setattr(transport, "_read_message", read)
+                assert await transport.get_message("om_sent", timeout=1) == [item]
+                assert await reopened.recent_threads("oc_chat", time()) == ["omt_thread"]
+                assert await reopened.pending_sent_route("om_sent") is None
         finally:
             await inbox.close()
 
@@ -244,6 +290,154 @@ def test_sent_thread_pending_reply_uses_destination_chat(monkeypatch, tmp_path):
             assert await inbox.pending_sent_route("om_sent") == ("oc_destination", "om_parent")
         finally:
             await inbox.close()
+
+    asyncio.run(run())
+
+
+def test_down_alert_wait_for_raises_timeout_after_lark_acceptance(monkeypatch, tmp_path, caplog):
+    async def run():
+        async with opened_inbox(tmp_path / "inbox.sqlite3") as inbox:
+            transport = CliTransport()
+            transport.thread_inbox = inbox
+            reading = asyncio.Event()
+
+            async def read(*args, **kwargs):
+                reading.set()
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(lark_cli, "run_json", AsyncMock(return_value={"data": {"message_id": "om_sent"}}))
+            monkeypatch.setattr(transport, "get_message", read)
+            now = datetime.now(timezone.utc)
+            configs = [
+                {"channel_id": "down", "channel_type": "telegram", "enabled": True},
+                {"channel_id": "lark", "channel_type": "lark", "enabled": True,
+                 "config": {"operator_sender_id": "oc_chat"}},
+            ]
+            monkeypatch.setattr(down_alerts.channel_configs, "list_configs", AsyncMock(return_value=configs))
+            outage = down_alerts.Outage(since=now - timedelta(days=1))
+            monkeypatch.setattr(down_alerts.system_settings, "get_settings",
+                                AsyncMock(return_value={down_alerts.STATE_KEY + "down": outage.dump()}))
+            monkeypatch.setattr(down_alerts.system_settings, "put_settings", AsyncMock())
+            monkeypatch.setattr(down_alerts.schedules, "channel_delivery_streak", AsyncMock(return_value={
+                "success_at": None, "failed_since": None, "last_failed_at": None,
+            }))
+
+            async def notify(target, operator, text):
+                sent = await transport.send(chat_id=operator, text=text, return_id=True)
+                return bool(sent), None
+
+            registry = SimpleNamespace(
+                delivery_events=lambda channel: [], acknowledge_deliveries=lambda *args: None,
+                get=lambda channel: SimpleNamespace(healthcheck=lambda: {"healthy": True}) if channel == "lark" else None,
+                start_state=lambda channel: None, notify=notify,
+            )
+            wait_for = asyncio.wait_for
+
+            async def shorten_budget(awaitable, timeout):
+                assert timeout == 20
+                return await wait_for(awaitable, .1)
+
+            monkeypatch.setattr(asyncio, "wait_for", shorten_budget)
+            await down_alerts.Monitor(registry, clock=lambda: now).tick()
+            assert reading.is_set()
+            failures = [record.exc_info for record in caplog.records if record.name == down_alerts.__name__]
+            assert len(failures) == 1 and isinstance(failures[0][1], TimeoutError)
+
+    asyncio.run(run())
+
+
+def test_lark_notice_cancellation_checkpoints_only_the_accepted_part(monkeypatch, tmp_path):
+    from looper.agents.channels import lark
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.base import ReplyProgress, direct_reply
+    from looper.agents.task_notice import NotifyTarget, TargetKind
+
+    async def run():
+        adapter = lark.LarkChannelAdapter(
+            allowlist=SenderAllowlist("channel-lark", frozenset()), runtime_root=tmp_path)
+        command = AsyncMock(return_value={"data": {
+            "message_id": "om_sent", "chat_id": "oc_chat", "thread_id": "omt_thread",
+        }})
+        monkeypatch.setattr(lark_cli, "run_json", command)
+        monkeypatch.setattr(lark, "split_message", lambda text: text.splitlines())
+        adapter._transport.inner.on_thread_activity = AsyncMock(side_effect=asyncio.CancelledError)
+        accepted = []
+        progress = ReplyProgress(SimpleNamespace(note_reply_part=lambda _, part: accepted.append(part)),
+                                 SimpleNamespace(message_id="notice", metadata={}))
+        target = NotifyTarget(TargetKind.CHAT, "oc_chat", group=True)
+        with direct_reply(progress), pytest.raises(asyncio.CancelledError):
+            await adapter._send_notice(target, "first\nsecond")
+        command.assert_awaited_once()
+        assert accepted == ["notice:0"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("receipt", "pending"), [
+    ({"chat_id": "oc_chat", "thread_id": "omt_thread"}, None),
+    ({"chat_id": "oc_chat"}, ("oc_chat", "om_parent")),
+    ({"thread_id": "omt_thread"}, ("", "om_parent")),
+    ({}, ("", "om_parent")),
+], ids=["both", "chat-only", "thread-only", "neither"])
+def test_sent_thread_receipt_shapes(monkeypatch, tmp_path, receipt, pending):
+    """A pending row exists exactly when the thread association is still unresolved."""
+    async def run():
+        path = tmp_path / "inbox.sqlite3"
+        async with opened_inbox(path) as inbox:
+            transport = CliTransport()
+            transport.thread_inbox = inbox
+            item = {"message_id": "om_sent", **receipt}
+            monkeypatch.setattr(lark_cli, "run_json", AsyncMock(return_value={"data": item}))
+            monkeypatch.setattr(transport, "get_message", AsyncMock(return_value=[item]))
+            assert await transport.reply("om_parent", text="example", return_id=True) == "om_sent"
+            async with opened_inbox(path) as reopened:
+                assert await reopened.pending_sent_route("om_sent") == pending
+                assert await reopened.recent_threads("oc_chat", time()) == ([] if pending else ["omt_thread"])
+
+    asyncio.run(run())
+
+
+def test_batch_parent_read_uses_original_deadline(monkeypatch, tmp_path):
+    async def run():
+        async with opened_inbox(tmp_path / "inbox.sqlite3") as inbox:
+            await inbox.defer_sent_thread("om_sent", "", "om_parent")
+            transport = CliTransport()
+            transport.thread_inbox = inbox
+            item = {"message_id": "om_sent", "thread_id": "omt_thread"}
+            parent_started = asyncio.Event()
+            parent_cancelled, release_cleanup, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            loop = asyncio.get_running_loop()
+            budget = .15
+
+            async def command(argv, *, timeout):
+                if argv == lark_cli.batch_message_command("om_sent"):
+                    await asyncio.sleep(.05)
+                    return {"data": {"items": [item]}}
+                if argv == lark_cli.message_command("om_parent"):
+                    assert 0 < timeout < budget
+                    parent_started.set()
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        parent_cancelled.set()
+                        await release_cleanup.wait()
+                        cleaned.set()
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(lark_cli, "run_json", command)
+            started = loop.time()
+            try:
+                async with asyncio.timeout(.5):
+                    assert await transport.get_message("om_sent", timeout=budget) == [item]
+                assert loop.time() - started <= budget + .05
+                assert not cleaned.is_set()
+            finally:
+                release_cleanup.set()
+            assert parent_started.is_set()
+            async with asyncio.timeout(1):
+                await parent_cancelled.wait()
+                await cleaned.wait()
+            assert await inbox.pending_sent_route("om_sent") == ("", "om_parent")
 
     asyncio.run(run())
 
@@ -293,7 +487,7 @@ def test_channels_status_deadline_excludes_cli_cleanup(monkeypatch, limiter):
 
 
 @pytest.mark.parametrize("sent_id", ["om_sent", None], ids=["receipt-id", "no-receipt-id"])
-def test_sent_thread_fast_receipt_needs_no_read(monkeypatch, tmp_path, sent_id):
+def test_sent_thread_receipt_records_activity(monkeypatch, tmp_path, sent_id):
     async def run():
         async with opened_inbox(tmp_path / "inbox.sqlite3") as inbox:
             transport = CliTransport()
@@ -307,7 +501,8 @@ def test_sent_thread_fast_receipt_needs_no_read(monkeypatch, tmp_path, sent_id):
             monkeypatch.setattr(transport, "get_message", read)
             assert await transport.send(chat_id="oc_chat", text="example", return_id=True) == sent_id
             command.assert_awaited_once()
-            read.assert_not_awaited()
+            if sent_id is not None:
+                read.assert_not_awaited()
             assert await inbox.recent_threads("oc_chat", time()) == ["omt_thread"]
 
     asyncio.run(run())

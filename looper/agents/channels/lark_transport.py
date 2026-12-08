@@ -133,6 +133,18 @@ def _message_item(items: list[dict[str, Any]], message_id: str) -> dict[str, Any
     return next((item for item in items if isinstance(item, dict) and item.get("message_id") == message_id), {})
 
 
+def _read_done(task: asyncio.Future) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+def _pending_write_done(write: asyncio.Future) -> None:
+    try:
+        write.result()
+    except Exception:
+        logger.exception("could not persist pending sent Lark thread")
+
+
 class _Child(Protocol):
     stdin: Any
     returncode: int | None
@@ -413,35 +425,42 @@ class CliTransport:
         ``upper_message_id``). The batch read runs beside that read and answers instead when it returns the
         message, not recalled, and it is neither a merged forward (whose children only the single read returns) nor
         a card; otherwise the single read answers (``_read_message``)."""
-        deadline = time.monotonic() + timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         single = asyncio.ensure_future(self._read_message(message_id, timeout=timeout))
         batch = asyncio.ensure_future(lark_cli.run_json(lark_cli.batch_message_command(
             message_id, profile=self._profile), timeout=min(timeout, READ_FIRST_SECONDS)))
-        try:
-            await asyncio.wait((single, batch), return_when=asyncio.FIRST_COMPLETED)
-            items = None if single.done() else _batch_items(batch, message_id)
-            if items is None:
-                items = await single
-        finally:
-            for task in (single, batch):
-                task.cancel()  # lark-cli's process is killed (``lark_cli.run``)
+        async with asyncio.timeout_at(deadline):
+            try:
+                await asyncio.wait((single, batch), return_when=asyncio.FIRST_COMPLETED)
+                items = None if single.done() else _batch_items(batch, message_id)
+                if items is None:
+                    items = await asyncio.shield(single)
+            finally:
+                for task in (single, batch):
+                    task.add_done_callback(_read_done)
+                    task.cancel()  # lark-cli's process is killed (``lark_cli.run``)
             await asyncio.wait((single, batch))
-            for task in (single, batch):
-                if not task.cancelled():
-                    task.exception()  # retrieved: the other read's failure is not the answer
         if (inbox := self.thread_inbox) is not None:
             item = _message_item(items, message_id)
             if thread_id := item.get("thread_id"):
                 try:
-                    if route := await inbox.pending_sent_route(message_id):
-                        known_chat, parent_id = route
-                        chat_id = item.get("chat_id") or known_chat
-                        remaining = deadline - time.monotonic()
-                        if not chat_id and parent_id and remaining > 0:
-                            parent = await self._read_message(parent_id, timeout=remaining)
-                            chat_id = _message_item(parent, parent_id).get("chat_id")
-                        if chat_id:
-                            await inbox.finish_sent_thread(message_id, chat_id, thread_id, time.time())
+                    async with asyncio.timeout_at(deadline):
+                        if route := await inbox.pending_sent_route(message_id):
+                            known_chat, parent_id = route
+                            chat_id = item.get("chat_id") or known_chat
+                            remaining = deadline - loop.time()
+                            if not chat_id and parent_id and remaining > 0:
+                                parent = asyncio.create_task(self._read_message(parent_id, timeout=remaining))
+                                parent.add_done_callback(_read_done)
+                                try:
+                                    parent_items = await asyncio.shield(parent)
+                                finally:
+                                    if not parent.done():
+                                        parent.cancel()
+                                chat_id = _message_item(parent_items, parent_id).get("chat_id")
+                            if chat_id:
+                                await inbox.finish_sent_thread(message_id, chat_id, thread_id, time.time())
                 except Exception:
                     logger.debug("could not resolve pending sent Lark thread", exc_info=True)
         return items
@@ -530,31 +549,35 @@ class CliTransport:
             sent_id = lark_cli.sent_message_id(answer)
             if inbox is not None or on_activity is not None:
                 known_chat = data.get("chat_id") or chat_id
+                thread_id = data.get("thread_id")
                 try:
                     # Some shortcut versions return only the sent id and chat, omitting thread metadata.
-                    if resolve_thread and not (data.get("thread_id") and known_chat) and sent_id:
+                    if resolve_thread and not (thread_id and known_chat) and sent_id:
                         data = await self._sent_thread_item(sent_id)
                     known_chat = data.get("chat_id") or known_chat
-                    thread_id = data.get("thread_id")
+                    thread_id = data.get("thread_id") or thread_id
                     if known_chat and thread_id:
                         if inbox is not None:
-                            # Once queued, this transaction records the thread and clears any pending row together.
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await asyncio.shield(inbox.finish_sent_thread(sent_id, known_chat, thread_id, time.time()))
+                            await asyncio.shield(inbox.finish_sent_thread(sent_id, known_chat, thread_id, time.time()))
                         elif on_activity is not None:
                             await on_activity(known_chat, thread_id)
-                    elif thread_id and resolve_thread:
-                        raise lark_cli.LarkCliError("the sent message read returned no chat")
-                except (Exception, asyncio.CancelledError):
-                    # Acceptance is final. Shield the queued SQLite write from another stop cancellation.
-                    if inbox is not None and sent_id and resolve_thread:
-                        try:
-                            await asyncio.shield(inbox.defer_sent_thread(sent_id, known_chat or "", parent_id))
-                        except asyncio.CancelledError:
-                            pass  # The inbox drains submitted writes on close.
-                        except Exception:
-                            logger.exception("could not persist pending sent Lark thread")
+                except asyncio.CancelledError:
+                    if inbox is not None and sent_id and resolve_thread and not (known_chat and thread_id):
+                        # The inbox submits eagerly and owns the write even after the caller exits.
+                        inbox.defer_sent_thread(sent_id, known_chat or "", parent_id).add_done_callback(_pending_write_done)
+                    raise
+                except Exception:
+                    thread_id = None
                     logger.warning("could not remember sent Lark thread", exc_info=True)
+                if inbox is not None and sent_id and resolve_thread and not (known_chat and thread_id):
+                    write = inbox.defer_sent_thread(sent_id, known_chat or "", parent_id)
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError:
+                        write.add_done_callback(_pending_write_done)
+                        raise
+                    except Exception:
+                        logger.exception("could not persist pending sent Lark thread")
             from .lark_quote import capture_sent
 
             if data.get("message_id") == sent_id:

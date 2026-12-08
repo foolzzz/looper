@@ -16,7 +16,7 @@ import re
 import uuid as _uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -49,7 +49,7 @@ from .answer_delivery import (
 )
 from .base import (
     ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome, PostReceipt, ReplyPartStage, ReplyProgress,
-    current_direct_reply, direct_reply, settle_sent,
+    current_direct_reply, direct_reply, settle_sent, transport_receipt,
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
@@ -524,6 +524,24 @@ class LarkChannelAdapter(ChannelAdapter):
                         del self._quote_deliveries[next(iter(self._quote_deliveries))]
             return receipt
 
+    @staticmethod
+    @contextmanager
+    def _accept_reply_part(progress: ReplyProgress, part: str, *, final: bool):
+        accepted = False
+
+        def record() -> None:
+            nonlocal accepted
+            progress.sent(part)
+            accepted = True
+
+        try:
+            with transport_receipt(record):
+                yield
+        except asyncio.CancelledError:
+            # Settle the envelope only when this cancellation landed after its last part was accepted.
+            if not (accepted and final):
+                raise
+
     async def _deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         """Show a phase on the message's status line, send task progress or a task's end notice as a message of
         its own, or send the answer to the chat the message came from and close its status line."""
@@ -640,10 +658,10 @@ class LarkChannelAdapter(ChannelAdapter):
             if progress is not None and progress.resumed("text"):
                 self._transport.skip_message_part()
             else:
-                with progress.accepting("text") if progress is not None else nullcontext():
+                with self._accept_reply_part(progress, "text", final=not cards) if progress else nullcontext():
                     body = await self._send_answer_body(
                         envelope, resolved.chat_id, text, reply_to=resolved.reply_to,
-                        reply_in_thread=in_thread, **receipt_kwargs)
+                        reply_in_thread=in_thread, final=not cards, **receipt_kwargs)
                 if progress is not None and body.success:
                     progress.sent("text")
         receipt = body
@@ -658,7 +676,7 @@ class LarkChannelAdapter(ChannelAdapter):
                         f"card-text:{envelope.message_id}:{index}", chat=resolved.chat_id):
                     return await self._send_answer_body(
                         envelope, resolved.chat_id, text, reply_to=resolved.reply_to,
-                        reply_in_thread=in_thread)
+                        reply_in_thread=in_thread, final=index == len(cards) - 1)
 
             if journal is not None:
                 receipt = await deliver_cards(
@@ -683,7 +701,8 @@ class LarkChannelAdapter(ChannelAdapter):
                     if sent.result is PostOutcome.REJECTED and not sent.pending:
                         progress.set_stage(part, ReplyPartStage.FALLBACK)
                         if progress.begin_part(fallback_part):
-                            with progress.accepting(fallback_part):
+                            sent = DeliveryReceipt(self.channel_type, True)
+                            with self._accept_reply_part(progress, fallback_part, final=index == len(cards) - 1):
                                 sent = await send_text(card.text, index)
                             if not sent.pending:
                                 progress.finish_part(fallback_part, sent.result)
@@ -707,7 +726,7 @@ class LarkChannelAdapter(ChannelAdapter):
         return receipt
 
     async def _send_answer_body(self, envelope: MessageEnvelope, chat_id: str, text: str, *,
-                                reply_to: str | None = None, reply_in_thread: bool | None = None,
+                                reply_to: str | None = None, reply_in_thread: bool | None = None, final: bool,
                                 **receipt_kwargs: Any) -> DeliveryReceipt:
         """Send one answer body. ``reply_to`` is the resolved parent: a route with no parent sends to the chat
         even when a stale group cache still names one. A failed or pending receipt stays unsettled for retry."""
@@ -731,8 +750,14 @@ class LarkChannelAdapter(ChannelAdapter):
                 return None
 
             with self._transport.answer_body(None, outbox=False):
-                receipt = await answer.send_part(
-                    0, send_direct, checkpoint_success=bool(envelope.metadata.get("cards")))
+                try:
+                    receipt = await answer.send_part(
+                        0, send_direct, checkpoint_success=bool(envelope.metadata.get("cards")))
+                except asyncio.CancelledError:
+                    if not final or answer.state.get("next_part", 0) < 1:
+                        raise
+                    # The receipt checkpoint already advanced this answer past its accepted part.
+                    receipt = DeliveryReceipt(self.channel_type, True)
             return await answer.complete(receipt)
 
         async def send():
@@ -969,7 +994,8 @@ class LarkChannelAdapter(ChannelAdapter):
                     continue
                 send = self._send_target(target if number == 0 else replace(target, mention=None), part,
                                          **({"return_id": True} if return_id else {}))
-                with progress.accepting(key) if progress is not None else nullcontext():
+                message_id = None
+                with self._accept_reply_part(progress, key, final=number == len(parts) - 1) if progress else nullcontext():
                     message_id = await self._metrics_id(send) if return_id else await send
                 if progress is not None:
                     progress.sent(key)
