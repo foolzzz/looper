@@ -175,3 +175,68 @@ def test_rejected_replacement_database_failure_returns_unknown(monkeypatch, capl
         assert (await db.get(item['id']))['state'] == 'failed'
         transport.send.assert_not_awaited()
     run_db(check, monkeypatch, timeout=5)
+
+
+@pytest.mark.parametrize("failure", [None, "write", "read"])
+def test_telegram_body_requires_outbox_with_global_outbound_off(monkeypatch, failure):
+    from types import SimpleNamespace
+
+    from looper.agents import chat_settings
+    from looper.agents.channels import outbound
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.registry import ChannelRegistry
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+    from looper.agents.channels.telegram_request import TelegramOutboxTransport
+    from looper.agents.task_notice import NotifyTarget, TargetKind
+    from looper.db import channel_outbox, tasks
+
+    async def check(pool):
+        await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Project')")
+        await tasks.create_task(task_id="body-task", requirement="Write", project_id="p")
+        monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+        platform = AsyncMock(return_value=SimpleNamespace(message_id=1))
+        adapter = TelegramChannelAdapter(bot_token="0:synthetic",
+                                         allowlist=SenderAllowlist("channel-telegram", frozenset()))
+        adapter._app = SimpleNamespace(bot=SimpleNamespace(send_message=platform))
+        gateway = outbound.Gateway(adapter.channel_id)
+        box = adapter._channel_outbox = outbound.Outbox(
+            adapter.channel_id, TelegramOutboxTransport(lambda: adapter._app.bot), gateway,
+            protocol=outbound.OutboundProtocol.TELEGRAM)
+        registry = ChannelRegistry(AsyncMock())
+        registry._channels[adapter.channel_id] = adapter
+        key = "body:body-task:1:1"
+        if failure == "write":
+            monkeypatch.setattr(channel_outbox, "insert_or_get", AsyncMock(side_effect=OSError("write unavailable")))
+        if failure == "read":
+            monkeypatch.setattr(channel_outbox, "get", AsyncMock(side_effect=OSError("read unavailable")))
+            # This case observes the caller's routing. Leave the durable row pending
+            # so a worker dispatch cannot be mistaken for a direct send.
+            monkeypatch.setattr(box, "_run", AsyncMock())
+
+        async def submit():
+            with outbound.body_post(retry_rejected=False, owner=("body-task", 1)):
+                return await registry.post(adapter.channel_id, NotifyTarget(TargetKind.CHAT, "7"),
+                                           "body", idempotency_key=key)
+
+        try:
+            if failure == "read":
+                with pytest.raises(OSError, match="read unavailable"):
+                    await submit()
+            else:
+                result = await submit()
+                assert result.success is (failure is None)
+            if failure:
+                platform.assert_not_awaited()
+            else:
+                platform.assert_awaited_once()
+            row = await pool.fetchrow(
+                "SELECT task_id, run_no, state FROM channel_outbox WHERE idempotency_key=$1", key)
+            if failure == "write":
+                assert row is None
+            else:
+                assert tuple(row) == ("body-task", 1, "pending" if failure == "read" else "sent")
+        finally:
+            await box.stop()
+            await gateway.stop()
+
+    run_db(check, monkeypatch)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -672,10 +673,16 @@ def test_opening_notice_resumes_at_second_piece(monkeypatch):
         assert calls[0][0] == pieces[0]
         assert calls[1][0] == pieces[1]
 
+        from looper.agents.delivery_state import DeliveryRecord
+
+        recovered_record = DeliveryRecord.from_json(json.loads(json.dumps(failed.to_json())))
+        assert recovered_record is not None
+        changed = "Changed opening\n" + "B" * 4300 + "\nUpdated task link"
+        monkeypatch.setattr(body_delivery, "opening_notice", lambda *args: changed)
         recovered = []
         sender, _ = await _send_all(recovered)
         restarted = SimpleNamespace(_task_id="split")
-        record = await deliver(restarted, "x" * 4001, sender, prior=failed, manual=True, run_no=1)
+        record = await deliver(restarted, "x" * 4001, sender, prior=recovered_record, manual=True, final_text="Changed result", run_no=1)
         assert [text for text, key in recovered if ":notice" in key] == pieces[1:]
         assert record.notice_sent
 
