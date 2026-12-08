@@ -312,11 +312,19 @@ describe("Settings → 模型使用", () => {
       const row = container.querySelector(`[data-model-use-id="${entry.id}"]`)!;
       expect(row.querySelector("[data-profile-select]")).not.toBeNull();
     }
-    // Derived rows offer no write control; they follow another use.
+    // A follow-scope row is derived: the phrase is present and there is no editor.
+    // An independent pin that also names a follow target stays editable and does not use that phrase.
     for (const entry of derived) {
       const row = container.querySelector(`[data-model-use-id="${entry.id}"]`)!;
       expect(row.querySelector("[data-profile-select]")).toBeNull();
       expect(row.querySelector("[data-reset]")).toBeNull();
+      expect(row.textContent).toContain("派生使用点，不可单独配置");
+    }
+    for (const entry of followsSet) {
+      if (entry.setting_scope === "follow") continue;
+      const row = container.querySelector(`[data-model-use-id="${entry.id}"]`)!;
+      expect(row.textContent).not.toContain("派生使用点，不可单独配置");
+      expect(row.querySelector("[data-profile-select]")).not.toBeNull();
     }
   });
 
@@ -413,19 +421,32 @@ describe("Settings → 模型使用", () => {
     vi.mocked(fetchModelUses).mockResolvedValue(sampleList());
     const container = await renderComponent(<ModelUsesSection />);
 
+    // Independent pins keep the follow link and an editor. The derived phrase is only for a row that cannot be edited.
     const bg = container.querySelector('[data-model-use-id="manager.background"]')!;
     expect(bg.textContent).toContain("跟随 管家");
-    expect(bg.textContent).toContain("派生使用点");
+    expect(bg.textContent).not.toContain("派生使用点，不可单独配置");
+    expect(bg.querySelector("[data-profile-select]")).not.toBeNull();
+    expect(bg.querySelector("[data-edit-reason]")).toBeNull();
 
     const handoff = container.querySelector('[data-model-use-id="manager.handoff"]')!;
     expect(handoff.textContent).toContain("跟随 旧会话");
+    expect(handoff.textContent).toContain("派生使用点，不可单独配置");
+    expect(handoff.querySelector("[data-profile-select]")).toBeNull();
+    expect(handoff.querySelector("[data-reset]")).toBeNull();
+    expect(handoff.querySelector("[data-edit-reason]")?.getAttribute("data-edit-reason")).toBe(
+      "requires_previous_session_author",
+    );
 
     const consult = container.querySelector('[data-model-use-id="consult"]')!;
     expect(consult.textContent).toContain("跟随 执行者 / 评审者座位");
     expect(consult.textContent).toContain("两者当前配置不同");
+    expect(consult.textContent).not.toContain("派生使用点，不可单独配置");
+    expect(consult.querySelector("[data-profile-select]")).not.toBeNull();
 
     const gate = container.querySelector('[data-model-use-id="gate"]')!;
     expect(gate.textContent).toContain("跟随 规划者");
+    expect(gate.textContent).not.toContain("派生使用点，不可单独配置");
+    expect(gate.querySelector("[data-profile-select]")).not.toBeNull();
   });
 
   it("shows DSH engine_options.dsh_plugins names/versions, unreadable marker, and reasoning off effort", async () => {
