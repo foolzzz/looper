@@ -178,13 +178,24 @@ def test_released_v2_15_68_outbox_queries_read_migrated_terminal_rows(monkeypatc
     from pathlib import Path
     from uuid import uuid4
 
-    from looper.db import channel_outbox as db, tasks
+    from looper.db import channel_outbox as db, connection, tasks
+    from looper.db.migrations import channel_outbox_task_run
 
     queries = json.loads((Path(__file__).parent / "fixtures/channel_outbox_v2_15_68_queries.json").read_text())
 
     async def check(pool):
         await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Project')")
         await tasks.create_task(task_id="t", requirement="Write", project_id="p", status="failed")
+        await pool.execute("""
+            ALTER TABLE channel_outbox DROP COLUMN task_id, DROP COLUMN run_no;
+            ALTER TABLE channel_outbox DROP CONSTRAINT channel_outbox_state_check;
+            ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_state_check
+                CHECK (state IN ('pending', 'sending', 'sent', 'failed', 'uncertain'));
+            """)
+        async with pool.acquire() as conn:
+            assert await channel_outbox_task_run.pending(conn)
+            await connection.ensure_schema(conn)
+            assert not await channel_outbox_task_run.pending(conn)
         sent = await db.insert_or_get(row("sent", task_id="t", run_no=1))
         token = uuid4()
         assert await db.mark_sending(sent["id"], claim_token=token)

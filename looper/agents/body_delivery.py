@@ -113,19 +113,15 @@ async def _pause(delay: float) -> None:
     await asyncio.sleep(delay)
 
 
-async def _prior(agent) -> DeliveryRecord | None:
-    from ..db import task_delivery
-
-    try:
-        raw = await task_delivery.read_delivery(agent._task_id)
-    except PoolNotInitializedError:
-        if _bus is not None:
-            raise
-        return getattr(agent, "_delivery_record", None)
+def _read_record(raw) -> DeliveryRecord | None:
     record = DeliveryRecord.from_json(raw)
     if raw is not None and record is None:
         raise ValueError("cannot interpret the stored delivery state")
     return record
+
+
+class DeliverySuperseded(ValueError):
+    """The task restarted after this request selected its run."""
 
 
 class _ClaimLost(Exception):
@@ -222,6 +218,11 @@ async def deliver(agent, body: str, sender: Send, *, final_text: str = "", prior
     try:
         return await _deliver(agent, body, sender, final_text, prior, save, run_no, manual)
     except _ClaimLost:
+        if manual:
+            from ..db.task_delivery import is_current_run
+
+            if not await is_current_run(agent._task_id, run_no):
+                raise DeliverySuperseded("the task restarted before its body could be delivered") from None
         return _record(body, run_no=run_no, uncertain=True)
 
 
@@ -363,9 +364,9 @@ async def prepare(agent, plan) -> Prepared:
     body = row["summary"] or ""
     if not opens_body(body):
         return Prepared(None, False)
-    raw = row["delivery"]
-    prior = DeliveryRecord.from_json(raw)
-    if raw is not None and prior is None:
+    try:
+        prior = _read_record(row["delivery"])
+    except ValueError:
         return Prepared(_record(body, run_no=run_no, uncertain=True), True)
     agent._task_row = row
     agent._delivery_plan = plan
@@ -416,19 +417,19 @@ async def resend_missing(task_id: str) -> DeliveryRecord:
     from ..db import task_delivery
     from ..db import tasks as db_tasks
 
-    row = await db_tasks.get_task(task_id)
-    if not row:
+    target = await db_tasks.get_task(task_id)
+    if target is None:
         raise LookupError(task_id)
-    body = await task_delivery.load_step_summary(task_id) or ""
-    agent = SimpleNamespace(_task_id=task_id, _task_row=dict(row),
-                            _run_no=int(row.get("run_no") or 1), _channels=channels)
-    prior = await _prior(agent)
-    if not has_target(row):
-        record = _record(body, run_no=agent._run_no, state=DeliveryState.NOT_APPLICABLE)
-        await _persist(agent, record, None, prior)
-        return record
-    if not opens_body(body):
-        raise ValueError("task has no long body to re-send")
+    run_no = target["run_no"]
+    row = await task_delivery.load_delivery_inputs(task_id)
+    if row is None or row["run_no"] != run_no:
+        raise DeliverySuperseded("the task restarted before its body could be loaded")
+    body = row["summary"] or ""
+    prior = _read_record(row["delivery"])
+    if (not has_target(row) or not opens_body(body) or not _binds(prior, body, run_no)
+            or prior.state is DeliveryState.NOT_APPLICABLE):
+        raise ValueError("the current run has no body registered for re-send")
+    agent = SimpleNamespace(_task_id=task_id, _task_row=row, _run_no=run_no, _channels=channels)
     plan = SimpleNamespace(origin_channel_id=row.get("origin_channel_id"), correlation_id=None, final_summary="")
     sender = _production_sender(agent, plan)
     record = await deliver(agent, body, sender, prior=prior, run_no=agent._run_no, manual=True)

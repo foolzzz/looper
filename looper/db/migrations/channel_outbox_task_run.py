@@ -18,8 +18,18 @@ ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_state_check CHECK (
 
 
 async def pending(conn):
-    return not await conn.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)", name)
+    if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)", name):
+        return False
+    return not await conn.fetchval("""
+        SELECT (SELECT count(*) = 2 FROM pg_attribute
+                WHERE attrelid = to_regclass('channel_outbox')
+                  AND attname IN ('task_id', 'run_no') AND NOT attisdropped AND NOT attnotnull)
+           AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('channel_outbox')
+                       AND conname = 'channel_outbox_task_run_check' AND convalidated)
+           AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('channel_outbox')
+                       AND conname = 'channel_outbox_state_check' AND convalidated
+                       AND position('superseded' IN pg_get_constraintdef(oid)) > 0)
+        """)
 
 
 async def apply(conn, *, sql, state) -> bool:

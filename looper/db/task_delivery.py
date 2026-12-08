@@ -7,24 +7,6 @@ from typing import Any
 
 from .connection import get_pool
 
-_SUMMARY = """
-SELECT result->>'summary'
-FROM task_steps
-WHERE task_id = $1 AND status = 'verified' AND coalesce(result->>'summary', '') <> ''
-ORDER BY step_index DESC
-LIMIT 1
-"""
-
-
-async def load_step_summary(task_id: str) -> str | None:
-    """The last verified step summary that is non-empty. The body does not pass through the Planner."""
-    row = await get_pool().fetchrow(_SUMMARY, task_id)
-    if row is None:
-        return None
-    text = row[0]
-    return text if isinstance(text, str) and text else None
-
-
 async def load_delivery_inputs(task_id: str) -> dict[str, Any] | None:
     """Read delivery, routing and the last verified step from one statement snapshot."""
     row = await get_pool().fetchrow(

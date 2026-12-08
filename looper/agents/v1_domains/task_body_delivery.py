@@ -38,6 +38,8 @@ async def run(server, operation, arguments, principal, headers):
         record = await body_delivery.resend_missing(task_id)
     except LookupError:
         raise OpError(ErrorCode.NOT_FOUND, "task not found") from None
+    except body_delivery.DeliverySuperseded as exc:
+        raise OpError(ErrorCode.CONFLICT, str(exc)) from None
     except ValueError as exc:
         raise OpError(ErrorCode.INVALID, str(exc)) from None
     return {"task_id": task_id, "state": record.state.value, "parts_sent": record.parts_sent,

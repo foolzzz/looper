@@ -457,3 +457,105 @@ def test_manager_discards_delayed_completion_after_restart(tmp_path, monkeypatch
         assert "goal" not in manager._goal_snapshots
 
     run_db(check, monkeypatch, setup=seed)
+
+
+@pytest.mark.parametrize("keep_steps", [True, False])
+def test_operator_resend_after_restart_requires_current_run_body(tmp_path, monkeypatch, keep_steps):
+    from uuid import uuid4
+
+    from looper.agents.channels.base import PostReceipt
+    from looper.agents.ops import ErrorCode, OpError
+    from looper.agents.v1_domains import task_body_delivery
+    from looper.db import channel_outbox
+
+    async def check(pool):
+        old = await channel_outbox.insert_or_get({
+            "channel_id": "channel-telegram", "idempotency_key": f"body:{TASK}:1:1", "kind": "send",
+            "chat": "7", "body": {"text": "stale"}, "source": "post", "task_id": TASK, "run_no": 1,
+        })
+        token = uuid4()
+        assert await channel_outbox.mark_sending(old["id"], claim_token=token)
+        await channel_outbox.mark_failed(old["id"], "rejected", "denied", claim_token=token)
+        await restart(pool, keep_steps=keep_steps, expected_status="failed")
+        registry = AsyncMock()
+        registry.post.return_value = PostReceipt(True)
+        monkeypatch.setattr(body_delivery, "channels", registry)
+        args = {"task_id": TASK}
+        with pytest.raises(OpError) as refused:
+            await task_body_delivery.run(None, None, args, None, {})
+        assert refused.value.code == ErrorCode.INVALID
+        registry.post.assert_not_awaited()
+        assert (await channel_outbox.get(old["id"]))["state"] == "failed"
+        if keep_steps:
+            record = body_delivery._record(BODY, run_no=2, parts_sent=1, chars_sent=4000,
+                                           failed_part=2, failed_message="part:2", notice_sent=True)
+            assert await task_delivery.write_delivery(TASK, record.to_json())
+            result = await task_body_delivery.run(None, None, args, None, {})
+            assert result["state"] == "delivered_full"
+            assert registry.post.await_args_list[0].kwargs["idempotency_key"] == f"body:{TASK}:2:2"
+            assert all(f":{TASK}:2:" in call.kwargs["idempotency_key"] for call in registry.post.await_args_list)
+
+    run_db(check, monkeypatch, setup=seed)
+
+
+@pytest.mark.parametrize("keep_steps", [True, False])
+@pytest.mark.parametrize("when", ["before_snapshot", "before_claim"])
+def test_restart_between_operator_resend_reads_rejects_stale_request(monkeypatch, keep_steps, when):
+    from looper.agents.ops import ErrorCode, OpError
+    from looper.agents.v1_domains import task_body_delivery
+
+    async def check(pool):
+        failed = body_delivery._record(BODY, run_no=1, failed_part=1, failed_message="part:1", notice_sent=True)
+        assert await task_delivery.write_delivery(TASK, failed.to_json())
+        registry = AsyncMock()
+        monkeypatch.setattr(body_delivery, "channels", registry)
+        arrived, release = asyncio.Event(), asyncio.Event()
+        method = "load_delivery_inputs" if when == "before_snapshot" else "write_delivery"
+        original = getattr(task_delivery, method)
+
+        async def paused(*args, **kwargs):
+            arrived.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(task_delivery, method, paused)
+        pending = asyncio.create_task(task_body_delivery.run(None, None, {"task_id": TASK}, None, {}))
+        try:
+            async with asyncio.timeout(5):
+                await arrived.wait()
+                async with pool.acquire() as other:
+                    await restart(other, keep_steps=keep_steps, expected_status="failed")
+                release.set()
+                with pytest.raises(OpError) as stale:
+                    await pending
+                assert stale.value.code == ErrorCode.CONFLICT
+        finally:
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+        registry.post.assert_not_awaited()
+        assert await task_delivery.read_delivery(TASK) is None
+
+    run_db(check, monkeypatch, setup=seed)
+
+
+@pytest.mark.parametrize("unavailable", ["not_applicable", "wrong_hash", "short", "untargeted"])
+def test_operator_resend_requires_an_applicable_delivery_snapshot(monkeypatch, unavailable):
+    from looper.agents.delivery_state import DeliveryState
+
+    async def check(pool):
+        body = "x" * 1000 if unavailable == "short" else BODY
+        if unavailable == "short":
+            await pool.execute("UPDATE task_steps SET result=jsonb_build_object('summary', $1::text)", body)
+        if unavailable == "untargeted":
+            await pool.execute("UPDATE tasks SET chat_id=NULL, chat_kind=NULL WHERE id=$1", TASK)
+        stored = "different body" if unavailable == "wrong_hash" else body
+        state = DeliveryState.NOT_APPLICABLE if unavailable == "not_applicable" else DeliveryState.DELIVERY_FAILED
+        assert await task_delivery.write_delivery(TASK, body_delivery._record(stored, run_no=1, state=state).to_json())
+        monkeypatch.setattr(body_delivery, "_pause", AsyncMock())
+        registry = AsyncMock()
+        monkeypatch.setattr(body_delivery, "channels", registry)
+        with pytest.raises(ValueError, match="no body registered"):
+            await body_delivery.resend_missing(TASK)
+        registry.post.assert_not_awaited()
+
+    run_db(check, monkeypatch, setup=seed)

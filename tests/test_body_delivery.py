@@ -843,8 +843,6 @@ def test_unreadable_delivery_stops_automatic_and_operator_sends(tmp_path, monkey
                            "origin_channel_id": "channel-telegram"}
         agent._body_sender = AsyncMock(return_value=PartOutcome.SENT)
         monkeypatch.setattr(tasks, "get_task", AsyncMock(return_value=agent._task_row))
-        monkeypatch.setattr(task_delivery, "load_step_summary", AsyncMock(return_value="x" * 4001))
-        monkeypatch.setattr(task_delivery, "read_delivery", AsyncMock(side_effect=OSError("unavailable")))
         monkeypatch.setattr(task_delivery, "load_delivery_inputs", AsyncMock(side_effect=OSError("unavailable")))
         production_sender = AsyncMock(return_value=PartOutcome.SENT)
         monkeypatch.setattr(body_delivery, "_production_sender", lambda agent, plan: production_sender)
