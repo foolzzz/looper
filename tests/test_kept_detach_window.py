@@ -58,6 +58,69 @@ def _track(pool, handle, *, keepable):
     return process
 
 
+def test_cancel_during_detach_clears_pins_and_finished_before_next_drain(tmp_path):
+    from looper.agents.kept_run import DetachOutcome
+    from looper.agents.tiers.worker import kept_handover_path
+
+    async def run():
+        drain = DrainState()
+        pool, _ = _pool(tmp_path, drain)
+        finished = _track(pool, _handle(tmp_path, 'old-finished'), keepable=True)
+        active = _handle(tmp_path, 'old-active')
+        _track(pool, active, keepable=True)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def detach(**_kwargs):
+            entered.set()
+            await release.wait()
+            return DetachOutcome(DetachKind.DETACHED)
+
+        active.detach = detach
+        pool._recorders['old-active'] = Mock()
+        held = asyncio.create_task(asyncio.Event().wait())
+        pool._tasks['old-active'] = held
+        drain.begin(DrainScope.TURNS)
+        finished.result = {'status': 'completed'}
+        pool._remember_finished(finished)
+        detaching = asyncio.create_task(pool.detach_kept(epoch=1))
+        try:
+            async with asyncio.timeout(5):
+                await entered.wait()
+                drain.cancel()
+                assert pool._handover_pins == set()
+                assert pool._finished_during_handover == {}
+                pool._active.clear()
+                drain.begin(DrainScope.TURNS)
+                assert pool._handover_pins == set()
+                assert pool._finished_during_handover == {}
+                _track(pool, _handle(tmp_path, 'new-run'), keepable=True)
+                drain.snapshot()
+                release.set()
+                await detaching
+                assert not kept_handover_path(tmp_path).exists()
+                assert not pool._snapshot_done.is_set()
+                assert pool._handover_census([]) == ([], [{'worker_id': 'new-run', 'outcome': 'no_result'}])
+        finally:
+            release.set()
+            held.cancel()
+            await asyncio.gather(detaching, held, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_unpinned_old_outcome_does_not_count_in_kept_before(tmp_path):
+    from looper.agents.tiers.worker import HandoverOutcome
+
+    drain = DrainState()
+    pool, _ = _pool(tmp_path, drain)
+    _track(pool, _handle(tmp_path, 'new-run'), keepable=True)
+    drain.begin(DrainScope.TURNS)
+    pool._unresolved_during_handover['old-run'] = HandoverOutcome.NO_RESULT
+    pool._write_kept_handover(['new-run'])
+    census = json.loads((tmp_path / '.local' / 'kept-handover.json').read_text())
+    assert len(census['detached']) + len(census['unresolved']) == 1
+
+
 def test_a_run_that_ends_after_the_drain_snapshot_is_recorded_before_release(tmp_path):
     """The result is stored before release deletes the directory. Events, not a sleep, close the gap."""
 

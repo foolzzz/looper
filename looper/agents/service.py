@@ -2478,7 +2478,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             report["running_code_fingerprint_error"] = "the service is not serving"
             if not isinstance(exc, _InstallFailed):
                 report["restart_hint"] = "looper service restart"
-        if (control_plane and stop_attempted and report.get("adopted") is None
+        if (control_plane and stop_attempted and stopped and report.get("adopted") is None
                 and report.get("kept_before")):
             report.setdefault("alerts", []).append(
                 {"level": "P1", "message": "adoption was not observed"})

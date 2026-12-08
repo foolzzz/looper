@@ -14,6 +14,52 @@ from looper.agents.message import MessageEnvelope, MessageType, planner_address,
 from looper.agents.tiers.planner import PlanStep, PlannerAgent, ReviewStage, StepReviewRole, TaskPlan
 
 
+def test_restart_after_finished_delivery_before_handover_removal(tmp_path, monkeypatch):
+    from looper.agents.tiers import planner as planner_module
+    from looper.agents.tiers.worker import WorkerConfig, WorkerPool, adopt_finished, kept_handover_path, write_kept_handover
+
+    record = {'worker_id': 'worker-original', 'outcome': 'finished', 'role': 'worker',
+              'task_id': 'step-resume', 'plan_id': 'plan-1', 'parent_task_id': 'task-resume',
+              'message_type': 'work_result', 'result': {'status': 'completed', 'summary': 'done'}}
+    write_kept_handover(tmp_path, 7, [], [record])
+    destination = AsyncMock()
+
+    class ProcessDied(Exception):
+        pass
+
+    def die_before_removal(*args):
+        raise ProcessDied
+
+    async def start():
+        pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+        pool.load_kept_handover()
+
+        async def adopt(run_id, hold):
+            return adopt_finished(pool, run_id, hold)
+
+        planner = PlannerAgent(task_id='task-resume', runtime_root=tmp_path, adopter=adopt)
+        planner._bus = SimpleNamespace()
+        planner._activity = AsyncMock()
+        planner._handle_work_result = destination
+        planner._dispatch_ready = AsyncMock()
+        planner._report_progress = AsyncMock()
+        step = PlanStep(step_id='step-resume', index=0, instruction='finish held work', status='dispatched',
+                        worker_id='worker-original')
+        planner._plan = TaskPlan('plan-1', 'goal-resume', 'resume work', str(tmp_path),
+                                 steps=[step], status='executing')
+        await planner._resume(MessageEnvelope.create(source=planner_address('old'), target=planner.agent_address,
+                                                     message_type=MessageType.TASK_RESUME, payload={}))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(planner_module, 'acknowledge_kept_result', die_before_removal)
+        with pytest.raises(ProcessDied):
+            asyncio.run(start())
+    assert kept_handover_path(tmp_path).exists()
+    asyncio.run(start())
+    assert destination.await_count == 1
+    assert not kept_handover_path(tmp_path).exists()
+
+
 def test_a_run_that_finished_before_detach_delivers_its_result(tmp_path, caplog):
     caplog.set_level(logging.INFO, logger='looper.agents.tiers.planner')
 

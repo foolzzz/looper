@@ -83,6 +83,8 @@ class DrainState:
         self._poll_timeout = poll_timeout_seconds
         self._serving.clear()
         self._status = DrainStatus(DrainPhase.DRAINING, scope, now, deadline)
+        for wake in self._wakers:
+            wake()
         logger.info("drain phase=draining scope=%s deadline=%s", scope.value, deadline.isoformat())
         return self.poll()
 

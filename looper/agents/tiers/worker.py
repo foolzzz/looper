@@ -1342,6 +1342,19 @@ def _unlink_kept_handover(path: Path) -> None:
         logger.warning("could not remove kept-run handover %s", path, exc_info=True)
 
 
+def mark_kept_result_delivered(runtime_root: Path, handover: Mapping[str, Any]) -> None:
+    """Persist the receipt on the matching task, step and run before removing its handover."""
+    record = read_kept_handover(kept_handover_path(runtime_root))
+    if record is None:
+        return
+    for item in record["finished"]:
+        if all(item[key] == handover.get(key) for key in ("parent_task_id", "task_id", "worker_id", "plan_id")):
+            item["delivered"] = True
+            write_kept_handover(runtime_root, record["pid"], record["detached"], record["finished"],
+                                record["unresolved"])
+            return
+
+
 def acknowledge_kept_result(runtime_root: Path, worker_id: str) -> None:
     """Drop one delivered result from ``kept-handover.json``. The file stays until every finished result is delivered."""
     path = kept_handover_path(runtime_root)
@@ -1615,18 +1628,22 @@ class WorkerPool:
         or a restart out of a long degraded state): records are written only under ``KeptRun.detach``'s guard, and
         launches still starting are not waited for (the exit's own deadline bounds the whole step)."""
         self._detaching_kept = True
+        snapshot_done = self._snapshot_done
+        detach_waiting = self._detach_waiting
+        parked_releases = self._parked_releases
         try:
             return await self._detach_kept(epoch=epoch, timeout=timeout, guarded=guarded)
         finally:
             # Parked finishes wait on this event. Set it even when detach fails, so they cannot stay parked.
-            self._snapshot_done.set()
-            self._detach_waiting.clear()
+            snapshot_done.set()
+            detach_waiting.clear()
             # The same 8s budget that bounds detach. Past it, cancel so each parked task's finally releases
             # the directory; a release still running after that is logged and left for the next start,
             # which counts a directory without detach.json as no_detach.
-            await self._await_parked_releases()
+            await self._await_parked_releases(parked_releases)
 
     async def _detach_kept(self, *, epoch: int, timeout: float, guarded: bool) -> dict[DetachKind, list[str]]:
+        pins = self._handover_pins
         starting = []
         for wid, wp in list(self._active.items()):
             if not isinstance(wp.handle, KeptRun) or wid not in self._tasks:
@@ -1711,12 +1728,13 @@ class WorkerPool:
             _, pending = await asyncio.wait(cleanup, timeout=min(timeout, remaining()))
             if pending:
                 logger.warning("detach cleanup still pending runs=%d", len(pending))
-        for wid, outcome in classified.items():
-            if wid not in self._handover_pins or wid in self._finished_during_handover:
-                continue
-            self._note_unresolved(wid, outcome)
-        if not guarded:
-            self._write_kept_handover(grouped.get(DetachKind.DETACHED, []))
+        # A cancelled or replaced drain cannot publish its late detach outcomes into the next round.
+        if pins is self._handover_pins:
+            for wid, outcome in classified.items():
+                if wid in pins:
+                    self._note_unresolved(wid, outcome)
+            if not guarded:
+                self._write_kept_handover(grouped.get(DetachKind.DETACHED, []))
         logger.info("detach outcomes=%s", {kind.value: runs for kind, runs in grouped.items()})
         return grouped
 
@@ -2309,19 +2327,24 @@ class WorkerPool:
 
     def _on_drain_changed(self) -> None:
         self._wake_slot_waiters()
-        if self._drain is not None and not self._drain.draining and not self._detaching_kept:
-            self._handover_pins.clear()
-            self._finished_during_handover.clear()
-            self._snapshot_done.set()
+        self._handover_pins = set()
+        self._finished_during_handover.clear()
+        self._unresolved_during_handover.clear()
+        self._snapshot_done.set()
+        if self._drain is not None and self._drain.draining:
+            self._snapshot_done = asyncio.Event()
+            self._handover_parked = asyncio.Event()
+            self._parked_releases = set()
+            self._detach_waiting = set()
 
     def _detach_remaining(self) -> float:
         if self._detach_deadline is None:
             return 0
         return max(0, self._detach_deadline - asyncio.get_running_loop().time())
 
-    async def _await_parked_releases(self) -> None:
+    async def _await_parked_releases(self, releases: set[asyncio.Task[Any]]) -> None:
         """Wait for finishes parked on the census to release their directories, inside the detach budget."""
-        pending = {task for task in self._parked_releases if not task.done()}
+        pending = {task for task in releases if not task.done()}
         if not pending:
             return
         try:
@@ -2340,7 +2363,7 @@ class WorkerPool:
                            "without detach.json is ended as no_detach on the next start",
                            KEPT_DETACH_BUDGET_SEC, len(pending))
 
-    async def _release_kept_directory(self, handle: KeptRun) -> None:
+    async def _release_kept_directory(self, handle: KeptRun, releases: set[asyncio.Task[Any]]) -> None:
         """Release a kept directory. A cancel of the snapshot wait must not skip this."""
         if handle.state is KeptRunState.DETACHED:
             return
@@ -2362,7 +2385,7 @@ class WorkerPool:
             raise
         finally:
             if current is not None:
-                self._parked_releases.discard(current)
+                releases.discard(current)
 
     def _pin_keepable_runs(self) -> None:
         if self._snapshot_done.is_set() and not self._detaching_kept:
@@ -2408,7 +2431,7 @@ class WorkerPool:
         unresolved: list[dict[str, str]] = []
         seen: set[str] = set()
         for worker_id, outcome in self._unresolved_during_handover.items():
-            if worker_id in detached_ids or worker_id in finished_ids:
+            if worker_id not in self._handover_pins or worker_id in detached_ids or worker_id in finished_ids:
                 continue
             unresolved.append({"worker_id": worker_id, "outcome": outcome.value})
             seen.add(worker_id)
@@ -2639,6 +2662,7 @@ class WorkerPool:
             # Record the pinned outcome before the snapshot wait. Release in the inner finally so
             # cancelling that wait cannot skip the directory, and so a run with no result is still counted.
             release_kept = isinstance(wp.handle, KeptRun) and wp.handle.state is not KeptRunState.DETACHED
+            parked_releases = self._parked_releases
             try:
                 if release_kept:
                     in_window = worker_id in self._handover_pins and not self._snapshot_done.is_set()
@@ -2654,11 +2678,11 @@ class WorkerPool:
                         self._handover_parked.set()
                         current = asyncio.current_task()
                         if current is not None:
-                            self._parked_releases.add(current)
+                            parked_releases.add(current)
                         await self._snapshot_done.wait()
             finally:
                 if release_kept and isinstance(wp.handle, KeptRun) and wp.handle.state is not KeptRunState.DETACHED:
-                    await self._release_kept_directory(wp.handle)
+                    await self._release_kept_directory(wp.handle, parked_releases)
 
     @contextlib.asynccontextmanager
     async def _record_run(self, worker_id: str, recorder: ClaudeRunRecorder) -> AsyncIterator[None]:

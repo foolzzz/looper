@@ -251,7 +251,7 @@ from .planner_protocol import (
     reply_contract,
 )
 
-from .worker import WORKER_INPUT_DELIVERY_TIMEOUT, acknowledge_kept_result
+from .worker import WORKER_INPUT_DELIVERY_TIMEOUT, acknowledge_kept_result, mark_kept_result_delivered
 from ..runtimes.channel import DeliveryResult
 
 logger = logging.getLogger(__name__)
@@ -4354,6 +4354,8 @@ class PlannerAgent:
 
     async def _deliver_finished_handover(self, run_id: str, record: Mapping[str, Any]) -> bool:
         """Deliver a result recorded because the run finished before detach. False: the step must run again."""
+        if record.get("delivered") is True:
+            return True
         logger.info("planner %s run %s finished before detach; delivering its result", self._task_id, run_id)
         label = "Reviewer" if record.get("role") == AgentType.REVIEWER.value else "Worker"
         await self._activity("phase", f"{label} {run_id} finished before detach; delivering its result",
@@ -4378,6 +4380,7 @@ class PlannerAgent:
             source=worker_address(run_id), target=self.agent_address, message_type=kind,
             payload={"task_id": task_id, "plan_id": plan_id, **body})
         await handler(envelope)
+        mark_kept_result_delivered(self._runtime_root, record)
         return True
 
     # --- Resuming after a server restart ---
