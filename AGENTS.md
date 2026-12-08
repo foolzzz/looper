@@ -128,5 +128,8 @@ local service.
 ## Releases
 
 The release procedure, the release-body gate and contributor credit are in
-[docs/releases/README.md](docs/releases/README.md). `install.sh` installs and
-upgrades from the latest release wheel.
+[docs/releases/README.md](docs/releases/README.md). From v2.15.68 a release is
+cut on `release/vX.Y.Z` at the freeze; a fix lands on `main` first and is
+cherry-picked onto that branch, and the branch is merged back into `main`
+with a merge commit on the same day. v2.15.67 and earlier keep the previous
+procedure. `install.sh` installs and upgrades from the latest release wheel.
