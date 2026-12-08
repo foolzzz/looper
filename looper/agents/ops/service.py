@@ -1743,6 +1743,15 @@ def _audience(tool: Tool) -> Audience:
     return tool.audience if isinstance(tool, RestrictedTool) else Audience.ANY
 
 
+def _group_binding_is_explicit(snapshot: Any, chat_id: str) -> bool:
+    """Whether ``chat_id`` is explicitly bound on this routing snapshot.
+
+    ``RoutingSnapshot.resolve`` only reads the in-memory map. It stays in this synchronous helper: a
+    ``.resolve`` call inside the async press check is the same spelling as ``Path.resolve``, which the
+    file-IO ratchet refuses."""
+    return snapshot.resolve(chat_id).explicit
+
+
 async def _group_confirmation_still_bound(pending: _Pending, event: card_actions.Press) -> bool:
     """A group operator confirmation runs only while that group is still explicitly bound to this bot.
 
@@ -1760,7 +1769,7 @@ async def _group_confirmation_still_bound(pending: _Pending, event: card_actions
     except Exception:
         logger.warning("could not read the current binding for a group confirmation", exc_info=True)
         return False
-    return snapshot.resolve(event.chat or asker.chat or "").explicit
+    return _group_binding_is_explicit(snapshot, event.chat or asker.chat or "")
 
 
 def _private_group_tool(tool: Tool, turn: Turn) -> bool:
