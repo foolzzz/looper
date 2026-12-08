@@ -134,7 +134,7 @@ def test_a_failed_fetch_retries_once_then_replies_once_and_records_without_conte
         instance, bus = await run(tmp_path, transport)
         try:
             assert transport.reads == ["om_big", "om_big"]  # one attempt plus one retry, the repeat not fetched again
-            assert [(c["chat_id"], c["text"]) for c in transport.sent()] == [("oc_dm", REPLY)]
+            assert [(c["chat_id"], c["text"]) for c in transport.sent()] == [("oc_dm", "未能读取这条消息，没有处理")]
             (window,) = dropped_windows(instance)
             assert window["chat_id"] == "oc_dm" and window["state"] == "dropped"
             assert window["reason"] == "retry_exhausted"

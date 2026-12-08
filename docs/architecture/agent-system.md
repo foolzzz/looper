@@ -12741,14 +12741,15 @@ implementation supplies it and is retested.
   are merged, retaining the highest attempt count and the latest recording time.
   Each startup or retry pass logs one INFO
   `lark_catchup` summary: boundary, expired-window flag, chats scanned, messages
-  found, handled, duplicates, too-old skips, per-message failures, ignored (with
+  found, handled, duplicates, too-old skips, per-message failures, interrupted, ignored (with
   sub-buckets `ignored_deleted`, `ignored_after_window`, `ignored_not_mentioned`,
   `ignored_own`, `ignored_not_admitted`, `ignored_silent_or_closed`),
   `unaccounted`, `chat_failures`, `threads_scanned`, `thread_failures`,
   `thread_roots_capped`, `pending` and `dropped`. The per-message identity
-  `messages_found = handled + duplicates + too_old + failures + ignored` is
-  checked in code; any mismatch sets `unaccounted` to the difference and logs a
-  warning. `dropped` is not part of this identity and continues to count the
+  `messages_found = handled + duplicates + too_old + failures + interrupted + ignored`
+  includes messages interrupted by cancellation. Any mismatch sets `unaccounted`
+  to the difference and logs a warning. The accounting warning and counter are
+  log-only diagnostics. `dropped` is not part of this identity and continues to count the
   72-hour dropped window rows plus empty-key unhandled records. The too-old count covers messages
   older than the recovery start in listed containers, including the first old
   reply that stops a thread listing; root discovery does not count messages.

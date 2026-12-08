@@ -82,6 +82,7 @@ _OVERSIZED_FETCH_SECONDS = 20.0
 _OVERSIZED_FETCH_ATTEMPTS = 2
 _OVERSIZED_KEPT = 1_000  # message ids remembered, so one message is fetched or answered once
 _TOO_LARGE_REPLY = "这条消息太大，没有处理"
+_FETCH_FAILED_REPLY = "未能读取这条消息，没有处理"
 # Group messages in a thread, whose answers go in the thread: the latest ones kept.
 _THREAD_MESSAGES_KEPT = 1_000
 _DOWNLOAD_MESSAGE_SECONDS = 60.0
@@ -143,6 +144,7 @@ def _new_catchup_stats(*, include_chats: bool = True) -> dict[str, int]:
         duplicates=0,
         too_old=0,
         failures=0,
+        interrupted=0,
         ignored=0,
         ignored_deleted=0,
         ignored_after_window=0,
@@ -166,7 +168,7 @@ def _record_ignored(stats: dict[str, int], reason: CatchupIgnoreReason) -> None:
 
 
 def _check_catchup_accounting(stats: dict[str, int], *, channel_id: str) -> int:
-    """Enforce ``messages_found == handled + duplicates + too_old + failures + ignored`` in code."""
+    """Enforce ``messages_found == handled + duplicates + too_old + failures + interrupted + ignored``."""
     ignored_parts = sum(stats[f"ignored_{reason.value}"] for reason in CatchupIgnoreReason)
     if stats["ignored"] != ignored_parts:
         logger.warning(
@@ -178,6 +180,7 @@ def _check_catchup_accounting(stats: dict[str, int], *, channel_id: str) -> int:
         + stats["duplicates"]
         + stats["too_old"]
         + stats["failures"]
+        + stats["interrupted"]
         + stats["ignored"]
     )
     unaccounted = stats["messages_found"] - accounted
@@ -1299,6 +1302,9 @@ class LarkChannelAdapter(ChannelAdapter):
                     reason = event.get("_ignore_reason")
                     if isinstance(reason, CatchupIgnoreReason):
                         _record_ignored(stats, reason)
+            except asyncio.CancelledError:
+                stats["interrupted"] += 1
+                raise
             except Exception:
                 stats["failures"] += 1
                 logger.warning("%s: catch-up message failed", self.channel_id, exc_info=True)
@@ -1849,15 +1855,16 @@ class LarkChannelAdapter(ChannelAdapter):
             self._catchup_status = await self._inbox.catchup_status()
         if not answer:
             return
+        text = _TOO_LARGE_REPLY if reason is CatchupDropReason.TOO_LARGE else _FETCH_FAILED_REPLY
         try:
             with self._transport.message_scope(message_id or str(_uuid.uuid4()), chat=chat_id):
                 if group and message_id:
-                    await self._reply(message_id, text=_TOO_LARGE_REPLY)
+                    await self._reply(message_id, text=text)
                 else:
-                    await self._transport.send(chat_id=chat_id, text=_TOO_LARGE_REPLY)
+                    await self._transport.send(chat_id=chat_id, text=text)
         except LarkCliError:
-            logger.warning("%s: could not tell the sender that a message was too large", self.channel_id,
-                           exc_info=True)
+            logger.warning("%s: could not tell the sender about an unhandled message (%s)", self.channel_id,
+                           reason.value, exc_info=True)
 
     async def _remember_thread(self, chat_id: str, thread_id: str) -> None:
         if self._inbox is not None:

@@ -231,6 +231,45 @@ def test_misbucketed_message_sets_unaccounted_and_warns_difference(
     asyncio.run(bounded())
 
 
+def test_stopping_mid_message_accounts_for_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def run() -> None:
+        now = time.time()
+        await seed_boundary(tmp_path, now - 60)
+        transport = HistoryTransport()
+        transport.pages[CHAT_MAIN] = [{
+            "chat_type": "group", "has_more": False,
+            "messages": [history_message("om_interrupted", at=now - 20)],
+        }]
+        instance = adapter(tmp_path, transport)
+        entered = asyncio.Event()
+
+        async def suspend_message(event: dict[str, Any]) -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(instance, "_handle_lark_event", suspend_message)
+        bus = MessageBus(runtime_root=tmp_path)
+        try:
+            async with asyncio.timeout(10):
+                await instance.start(bus)
+                try:
+                    await entered.wait()
+                finally:
+                    await instance.stop()
+            stats = instance._last_catchup_stats
+            assert stats is not None
+            assert stats["unaccounted"] == 0
+            assert stats["messages_found"] == stats["interrupted"] == 1
+            assert all(stats[bucket] == 0 for bucket in ("handled", "duplicates", "too_old", "failures", "ignored"))
+            assert not any("lark_catchup accounting mismatch" in record.message for record in caplog.records)
+        finally:
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
 # --- Test 3: too_old / stale / boundary_expired -> warning carrying reason, not marked a problem ---
 
 

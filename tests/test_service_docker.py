@@ -7,15 +7,18 @@ never the real Docker: one whose ``info`` fails, one that lists containers, and 
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from looper import ops_config
-from looper.agents import service
+from looper.agents import attention, service
+from looper.cli import main
 
 UID = 501
 LABEL = "com.looper.serve.docker.test"
@@ -309,19 +312,38 @@ def _docker_backup_ops_text() -> str:
             'command = ["docker", "exec", "pg", "pg_dump", "{user}", "{dbname}"]\n')
 
 
-@pytest.mark.parametrize("check_status", ["fail", "warn"])
-def test_service_status_prints_the_docker_hint_when_running_but_degraded(tmp_path: Path,
-                                                                         check_status: str) -> None:
+@pytest.mark.parametrize("check_status,acknowledged", [("fail", False), ("warn", False), ("warn", True)],
+                         ids=["failure", "warning", "previously-acknowledged-warning"])
+def test_service_status_grades_checks_by_severity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    check_status: str, acknowledged: bool,
+) -> None:
     bin_dir = tmp_path / "bin"
-    _write_docker(bin_dir, info_rc=1)  # the serving process answers, but its Docker-hosted database is unreachable
-    host = _running_host(tmp_path, bin_dir, _answer({**_DATABASE_CHECK_FAIL, "status": check_status}))
+    _write_docker(bin_dir, info_rc=1)
+    check = {"id": "lark_catchup:channel-lark:record:r1", "label": "Lark catch-up (stale)",
+             "status": check_status, "detail": "A catch-up window expired", "fix": "Review the skipped window"}
+
+    async def active(*, kinds: list[str]) -> list[dict]:
+        return [{"item_key": check["id"], "acked_at": datetime.now(timezone.utc),
+                 "fingerprint": {"detail": check["detail"]}}] if acknowledged else []
+
+    monkeypatch.setattr(attention.db_acks, "active", active)
+    settled = asyncio.run(attention.settle_catchup_checks([check]))
+    host = _running_host(tmp_path, bin_dir, _answer(*settled))
     _install_launchd_unit(host, tmp_path, _docker_backup_ops_text())
+    monkeypatch.setattr(service.Host, "current", lambda: host)
 
-    code, report = service.status(host, label=LABEL)
+    assert main(["service", "status", "--label", LABEL]) == 0
+    fields = dict(line.split(maxsplit=1) for line in capsys.readouterr().out.splitlines())
+    _, *checks = fields["api"].split("; ")
+    sections = dict(section.split(": ", 1) for section in checks)
 
-    assert code == 0  # degraded keeps the existing exit code: the process is still serving
-    assert "check problems: PostgreSQL" in report
-    assert "docker     the database runs in Docker and Docker is not running — start Docker Desktop" in report
+    if check_status == "fail":
+        assert sections == {"check problems": check["label"]}
+        assert "docker" in fields
+    else:
+        assert sections == {"check warnings": check["label"]}
+        assert "docker" not in fields
 
 
 def test_service_status_running_healthy_omits_the_hint(tmp_path: Path) -> None:
