@@ -265,30 +265,37 @@ def test_decision_failure_still_sends_original_notice(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("outcome,length,sent,total", [
     (None, 1000, 0, 0),
-    ("delivered_full", 1201, 1, 1),
+    ("delivered_full", 36000, 9, 9),
     ("delivered_partial", 45000, 10, 12),
     ("delivery_failed", 1201, 0, 1),
     ("not_applicable", 1201, 0, 1),
 ])
 def test_long_result_notice_preserves_rehearsal_j_byte_equality_and_fact_line(
         tmp_path, monkeypatch, outcome, length, sent, total):
+    """Build expected envelopes literally from fixture inputs and compare whole-text UTF-8 bytes.
+
+    For full body delivery, the completion notice already carries the delivery receipt line
+    so the long-result fact insertion must stay outside the compared whole-text bytes; any
+    insertion inside breaks exact equality and leaves zero matches.
+    """
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from looper.agents import body_delivery, completion_events
-    from looper.agents.delivery_state import DeliveryState, PartOutcome
+    from looper.agents.delivery_state import DeliveryState, PartOutcome, user_visible
     from looper.agents.message import TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType, planner_address
     from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
     from looper.agents.tiers.task import Task, TaskRouter
     from looper.db import task_delivery, tasks
 
-    base = "https://dashboard.example.com"
+    notice = "Report"
+    title = " ".join(notice.split())
+    claim = "delivered the complete document"
+    base = "" if outcome == "delivered_full" else "https://dashboard.example.com"
     body = "x" * length
     switched = "failed" if outcome == "delivery_failed" else "completed"
 
-    def literal(link):
-        if outcome == "delivered_full":
-            return f"结果共 {length} 个字符，正文已完整送达。"
+    def literal_fact(link):
         if outcome == "delivered_partial":
             return f"结果共 {length} 个字符，正文已送达第 {sent}/{total} 部分，其余见任务页：{link}"
         if outcome == "delivery_failed":
@@ -306,7 +313,7 @@ def test_long_result_notice_preserves_rehearsal_j_byte_equality_and_fact_line(
         for channel in ("lark", "web"):
             task_id = f"result-{channel}"
             await tasks.create_task(
-                task_id=task_id, requirement="Report", project_id="p", status="running", title="Report",
+                task_id=task_id, requirement=notice, project_id="p", status="running", title=notice,
                 origin_channel_id=f"channel-{channel}", chat_id="oc_results" if channel == "lark" else None,
                 chat_kind="chat" if channel == "lark" else None, origin_thread="thread" if channel == "web" else None)
             await pool.execute("""
@@ -314,45 +321,62 @@ def test_long_result_notice_preserves_rehearsal_j_byte_equality_and_fact_line(
                 VALUES ($1, $2, 1, 'Write the report', 'verified', jsonb_build_object('summary', $3::text))
                 """, f"step-{channel}", task_id, body)
             assert len((await task_delivery.load_delivery_inputs(task_id))["summary"]) == length
+            record = None
             if outcome == "not_applicable":
                 record = body_delivery._record(body, run_no=1, state=DeliveryState.NOT_APPLICABLE)
                 assert await task_delivery.write_delivery(task_id, record.to_json())
             else:
                 send = AsyncMock(return_value=PartOutcome.UNCERTAIN if outcome == "delivery_failed" else PartOutcome.SENT)
                 agent = SimpleNamespace(_task_id=task_id, _run_no=1, _body_sender=send)
-                result = await body_delivery.prepare(agent, SimpleNamespace(final_summary="Summary."))
+                final_in = f"{notice}\n## Delivered\n{claim}" if outcome == "delivered_full" else "Summary."
+                result = await body_delivery.prepare(agent, SimpleNamespace(final_summary=final_in))
+                record = result.record
                 if outcome is None:
                     assert not send.await_count
                 else:
-                    assert result.record.state.value == outcome
-                    assert (result.record.parts_sent, result.record.parts_total) == (sent, total)
+                    assert record.state.value == outcome
+                    assert (record.parts_sent, record.parts_total) == (sent, total)
                     parts = [call.args[0] for call in send.await_args_list if call.args[0].startswith("(")]
                     assert parts == [
                         f"({index + 1}/{sent}) {body[index * 4000:(index + 1) * 4000]}" for index in range(sent)
                     ]
 
+            summary_text = (
+                user_visible(f"{notice}\n## Delivered\n{claim}", record)
+                if outcome == "delivered_full" and record is not None
+                else "Summary."
+            )
             router._tasks[task_id] = Task.from_row(task_id, await tasks.get_task(task_id))
             await router._handle_planner_status(MessageEnvelope.create(
                 source=planner_address(task_id), target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
-                payload={"task_id": task_id, "status": switched, "run_no": 1, "summary": "Summary."},
+                payload={"task_id": task_id, "status": switched, "run_no": 1, "summary": summary_text},
                 metadata={"origin_channel_id": f"channel-{channel}"}))
             event = router._bus.publish.await_args.args[0]
-            url = f"{base}/#tasks/{task_id}"
+            link_url = f"{base}/#tasks/{task_id}"
             if channel == "lark":
-                link = f"[{url}]({url})"
-                line = "" if outcome is None else f"{literal(link)}\n规划者的说明：\n"
-                prefix = "❌ 任务失败" if switched == "failed" else "✅ 任务完成"
-                expected = f"{prefix} · Report\n{line}Summary.\n{link}".encode("utf-8")
+                if outcome == "delivered_full":
+                    receipt = f"Delivered {len(body)} characters in {sent} parts."
+                    expected = f"✅ 任务完成 · {title}\n{notice}\n{receipt}\n[{link_url}]({link_url})".encode("utf-8")
+                else:
+                    md_link = f"[{link_url}]({link_url})"
+                    line = "" if outcome is None else f"{literal_fact(md_link)}\n规划者的说明：\n"
+                    prefix = "❌ 任务失败" if switched == "failed" else "✅ 任务完成"
+                    expected = f"{prefix} · {title}\n{line}Summary.\n{md_link}".encode("utf-8")
                 actual = [call.args[0].payload["notice"]["text"].encode("utf-8")
                           for call in router._bus.publish.await_args_list
                           if call.args[0].payload.get("task_id") == task_id]
             else:
                 await manager._handle_goal_status(event)
-                prefix = "任务「Report」失败：" if switched == "failed" else "任务「Report」已完成："
-                line = "" if outcome is None else f"\n{literal(url)}\n规划者的说明："
-                expected = f"{prefix}Summary.{line}".encode("utf-8")
+                if outcome == "delivered_full":
+                    receipt = f"Delivered {len(body)} characters in {sent} parts."
+                    expected = f"任务「{notice}」已完成：{notice}\n{receipt}\n## Delivered\n{claim}".encode("utf-8")
+                else:
+                    prefix = f"任务「{notice}」失败：" if switched == "failed" else f"任务「{notice}」已完成："
+                    line = "" if outcome is None else f"\n{literal_fact(link_url)}\n规划者的说明："
+                    expected = f"{prefix}Summary.{line}".encode("utf-8")
                 actual = [call.args[2].encode("utf-8") for call in manager._web_thread_reply.await_args_list]
-            assert actual.count(expected) == 1
+            matched = [msg for msg in actual if msg == expected]
+            assert len(matched) == 1
             assert actual == [expected]
 
     run_db(check, monkeypatch)

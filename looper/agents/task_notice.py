@@ -215,6 +215,13 @@ def with_long_result_fact(text: str, stored: str | None, *, link: str | None, ta
     if not isinstance(stored, str) or len(stored) <= TRIGGER_CHARS:
         return text
     lines = text.split("\n")
+    if (
+        record is not None
+        and record.state is DeliveryState.DELIVERED_FULL
+        and (receipt := fact_line(record))
+        and receipt in lines
+    ):
+        return text
     if record is not None and (previous := fact_line(record)):
         lines = [line for line in lines if line != previous]
     inserted = [long_result_fact(len(stored), link=link, task_id=task_id, record=record)]
