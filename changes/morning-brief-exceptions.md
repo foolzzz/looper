@@ -1,4 +1,0 @@
-### Added
-
-- **Optional morning brief task sections** ([#2126](https://github.com/foolzzz/looper/pull/2126)). Enable `morning_brief.task_sections` in dashboard chat settings or with the operator's `morning-brief update` command to include anomalies and recently completed manual tasks in Telegram and Lark operator DMs. Monday's sections run from Friday 00:00 through Monday 00:00 in the brief's timezone, so Friday is not dropped over the weekend. Any other workday covers only the previous local day. A weekday holiday still sends and does not widen that window; there is no holiday calendar. The switch stays off until the operator turns it on.
-- **晨报可选任务摘要**。在仪表盘聊天设置或操作者的 `morning-brief update` 命令中打开 `morning_brief.task_sections`，Telegram 和飞书私聊晨报即可包含异常和最近完成的手动任务。周一的这两节从当地周五 00:00 覆盖到周一 00:00，避免周五的失败和完成在周末被漏掉；其它工作日只覆盖上一个本地日。工作日假日仍会发送，且不会把窗口拉长；没有节假日表。开关在操作者打开之前保持关闭。
