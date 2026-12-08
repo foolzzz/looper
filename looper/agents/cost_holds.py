@@ -257,6 +257,10 @@ async def _continue_limit(conn, row, new_limit):
                            "DO UPDATE SET value=EXCLUDED.value,updated_at=now()", key, repr(float(new_limit)))
 
 
+class GroupHoldUnavailable(ValueError):
+    """The group is not authorized to decide or see the spend hold."""
+
+
 async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, pool=None, bound_chat=None):
     if decision not in ('continue', 'stop') or via not in ('dashboard', 'api', 'lark', 'telegram'):
         raise ValueError('无效的花费决定或来源。')
@@ -275,10 +279,11 @@ async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, p
         # The group path passes its chat. Read the owner here, on this connection, before any update.
         if bound_chat is not None:
             from .cost_hold_routing import hold_chat_owner
-            from .intent_routing import CROSS_CHAT_REPLY
 
             if await hold_chat_owner(conn, row) != bound_chat:
-                raise ValueError(CROSS_CHAT_REPLY)
+                raise GroupHoldUnavailable
+            if row['reason'] != 'unanswered' and decision == 'continue' and new_limit_usd is None:
+                raise ValueError('A group budget continuation requires a new limit.')
         if row['reason'] == 'unanswered':
             if decision == 'continue' and new_limit_usd is not None:
                 raise ValueError('这条提问不需要上限')

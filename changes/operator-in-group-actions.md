@@ -6,4 +6,5 @@
 - **Quoted intent**: a reply that quotes a message from another chat does not act on the intent that message belongs to.
 - **Cross-chat reply**: when a quoted intent or a spend hold is not in this chat, building a task, retrying its start, rejecting the intent, and deciding the spend hold all answer with one fixed sentence that does not name the record.
 - **Spend hold owner**: a group can decide a spend hold only when that hold has exactly one chat and it is this chat. A hold for the whole day or for one role is refused with that same sentence.
+- **Group spend shortcuts**: a bare stop considers only pending holds owned by the current chat. Continuing a budget hold in a group requires a new limit. An unanswered question can still be continued without an amount.
 - **Private Lark sender**: a private Lark chat again records the sender as a person when the sender type is missing or unknown. A group chat still does not treat an unknown sender as a person.

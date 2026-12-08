@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 
 from ..db import cost_holds as store
+from ..db.connection import get_pool
 from . import cost_holds, gate_routing, operator_identity
+from .cost_guard import BudgetScope
 from .intent_routing import CROSS_CHAT_REPLY, RouteResult
 from .message import is_lark
 
@@ -47,7 +49,7 @@ def _one_task(row):
     ids = row.get('task_ids')
     if isinstance(ids, (list, tuple)) and len(ids) == 1 and isinstance(ids[0], str) and ids[0]:
         return ids[0]
-    if row.get('scope') == 'task' and isinstance(row.get('scope_ref'), str) and row['scope_ref']:
+    if row.get('scope') == BudgetScope.TASK and isinstance(row.get('scope_ref'), str) and row['scope_ref']:
         return row['scope_ref']
     return None
 
@@ -58,7 +60,7 @@ async def hold_chat_owner(conn, row):
     A hold with one related task is not thereby owned by that task's chat when its scope is the whole day
     or one role. The deciding transaction uses this, not a snapshot taken earlier.
     """
-    if row.get('scope') in ('global_day', 'role_day'):
+    if row.get('scope') not in (BudgetScope.TASK, BudgetScope.SCHEDULE_DAY):
         return None
     found = _typed_chat(row)
     if found is not None:
@@ -69,24 +71,6 @@ async def hold_chat_owner(conn, row):
     task = await conn.fetchrow(
         'SELECT origin_channel_id, chat_id, chat_kind, chat_mention, chat_group FROM tasks WHERE id=$1', task_id)
     return None if task is None else _typed_chat(task)
-
-
-async def _hold_chat(row):
-    found = _typed_chat(row)
-    if found is not None:
-        return found
-    task_id = _one_task(row)
-    if task_id is None:
-        return None
-    from ..db.connection import get_pool
-
-    task = await get_pool().fetchrow(
-        "SELECT origin_channel_id, chat_id, chat_kind, chat_mention, chat_group FROM tasks WHERE id=$1", task_id)
-    return None if task is None else _typed_chat(task)
-
-
-async def _hold_in_chat(row, envelope) -> bool:
-    return _same_chat(await _hold_chat(row), _current_chat(envelope, True))
 
 
 async def route(envelope, *, platform):
@@ -113,19 +97,20 @@ async def route(envelope, *, platform):
                 client_id=client.get('id'), operator_id=operator)
     if not allowed:
         return None
+    bound_chat = _current_chat(envelope, True) if group else None
     explicit = match.group(1)
     if explicit:
         number = int(explicit)
         if number > 9223372036854775807:
             return RouteResult('没有这条花费等待。')
-        # A bare 「继续 C-<id>」 decides only an unanswered hold. Budget holds keep today's fall-through.
+        # In private chat a bare 「继续 C-<id>」 decides only an unanswered hold.
         row = None
         if group or (continuing and continuing.group(2) is None):
             row = await store.get(number)
-        if continuing and continuing.group(2) is None:
+        if not group and continuing and continuing.group(2) is None:
             if row is None or row.get('state') != 'pending' or row.get('reason') != 'unanswered':
                 return None
-        if group and row is not None and not await _hold_in_chat(row, envelope):
+        if group and row is not None and not _same_chat(await hold_chat_owner(get_pool(), row), bound_chat):
             return RouteResult(CROSS_CHAT_REPLY)
     else:
         pending = await store.list_pending()
@@ -133,9 +118,10 @@ async def route(envelope, *, platform):
             return None
         if group:
             kept = []
-            for row in pending:
-                if await _hold_in_chat(row, envelope):
-                    kept.append(row)
+            async with get_pool().acquire() as conn:
+                for row in pending:
+                    if _same_chat(await hold_chat_owner(conn, row), bound_chat):
+                        kept.append(row)
             pending = kept
             if not pending:
                 return RouteResult(CROSS_CHAT_REPLY)
@@ -144,16 +130,15 @@ async def route(envelope, *, platform):
         number = pending[0]['id']
     amount = float(continuing.group(2)) if continuing and continuing.group(2) else None
     via = 'dashboard' if channel == 'web' else 'lark' if is_lark(channel) else 'telegram'
-    bound_chat = _current_chat(envelope, True) if group else None
 
     async def execute():
         try:
             await cost_holds.decide(number, 'continue' if continuing else 'stop', amount, via=via,
                                     platform=platform, bound_chat=bound_chat)
+        except cost_holds.GroupHoldUnavailable:
+            return CROSS_CHAT_REPLY
         except ValueError as exc:
-            if group:
-                return CROSS_CHAT_REPLY if str(exc) == CROSS_CHAT_REPLY else _GROUP_HOLD
-            return str(exc)
+            return _GROUP_HOLD if group else str(exc)
         return f'C-{number} 已继续。' if continuing else f'C-{number} 已停下。'
 
     return RouteResult(action=execute)

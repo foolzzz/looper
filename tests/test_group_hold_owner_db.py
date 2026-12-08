@@ -57,7 +57,14 @@ def test_group_hold_requires_one_chat_owner_inside_the_decision(monkeypatch):
         monkeypatch.setattr(cost_guard, "_guard", cost_guard.Guard(Config(mode=Mode.ENFORCE)))
         monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
 
-        accepted = await stop(pool, task_hold["id"])
+        result = await cost_hold_routing.route(message(f"继续 C-{task_hold['id']}"), platform=SimpleNamespace(bus=None))
+        assert result is not None and result.action is not None
+        assert await result.action() == cost_hold_routing._GROUP_HOLD
+        assert await pool.fetchval("SELECT state FROM cost_holds WHERE id = $1", task_hold["id"]) == "pending"
+
+        result = await cost_hold_routing.route(message("停"), platform=SimpleNamespace(bus=None))
+        assert result is not None and result.action is not None
+        accepted = await result.action()
         assert accepted == f"C-{task_hold['id']} 已停下。"
         assert await pool.fetchval("SELECT state FROM cost_holds WHERE id = $1", task_hold["id"]) == "stopped"
 
