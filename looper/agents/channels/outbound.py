@@ -960,7 +960,8 @@ class Outbox:
         except asyncio.CancelledError:
             if 'accepted_external_id' in row:
                 await asyncio.shield(self._start_shutdown_write(row, self._persist(
-                    lambda: self.db.mark_sent(row['id'], row['accepted_external_id']), timeout=STATE_WRITE_TIMEOUT)))
+                    lambda: self.db.mark_sent(row['id'], row['accepted_external_id'], **claim),
+                    timeout=STATE_WRITE_TIMEOUT)))
             elif not row.get('transport_entered'):
                 await asyncio.shield(self._start_claim_release(row))
             raise
@@ -978,7 +979,7 @@ class Outbox:
                 seconds=max(0.1, breaker.open_until - self.gateway.clock()))))
         except Exception as exc:
             if 'accepted_external_id' in row:
-                await self._persist(lambda: self.db.mark_sent(row['id'], row['accepted_external_id']))
+                await self._persist(lambda: self.db.mark_sent(row['id'], row['accepted_external_id'], **claim))
                 await self._complete(row)
                 return
             if row.get('settling_on_stop'):
