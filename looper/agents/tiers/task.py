@@ -539,7 +539,26 @@ class TaskRouter:
         if stale:
             logger.info("task %s: dropped %d message(s) its earlier Planner left unread", task.task_id, len(stale))
 
-        await planner.start(self._bus, run_no=task.run_no)
+        # Registered above, before this drain, so a stop or restart during start can find the Planner.
+        # Registering only after a successful start would hide it for the whole drain and start.
+        refused: str | None = None
+        try:
+            await planner.start(self._bus, run_no=task.run_no)
+        except Exception:
+            if type(task.run_no) is not int or task.run_no <= 0:
+                refused = f"task {task.task_id} cannot start because its stored run number is not usable"
+            else:
+                logger.exception("cannot start the planner of task %s", task.task_id)
+                refused = "its planner could not start"
+        if refused is not None:
+            # Still registered while it stops. Drop it before the task is failed, with no yield in between.
+            try:
+                await planner.stop()
+            except Exception:
+                logger.warning("task %s: its Planner did not stop after start was refused", task.task_id)
+            self._planners.pop(task.task_id, None)
+            await self._workspace_failed(task, envelope, refused)
+            return
         task.status = "awaiting_budget" if held_at_budget else "running"
 
         try:

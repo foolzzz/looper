@@ -410,3 +410,41 @@ def test_a_task_whose_workspace_cannot_be_prepared_fails_with_why(agent_db: Any,
     asyncio.run(_run())
     failed = [c for c in agent_db.update_task_status.await_args_list if c.args[1] == "failed"]
     assert failed and "its workspace could not be prepared: disk full" in failed[0].kwargs["error"]
+
+
+@pytest.mark.usefixtures("agent_db")
+def test_a_task_whose_stored_run_number_is_not_usable_fails_with_why(agent_db: Any) -> None:
+    """A stored run number that cannot own the task fails it, and the Planner does not stay registered.
+
+    ``run_no`` is None here on purpose: that value is unusable, and this row is the negative case.
+    """
+    row = {"id": "task-bad", "requirement": "r", "goal_id": "g", "work_dir": "/tmp", "project_id": "proj-a",
+           "status": "stopped", "correlation_id": "c-bad", "origin_channel_id": "", "run_no": None}
+    reason = "The task could not start: task task-bad cannot start because its stored run number is not usable"
+
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bus = MessageBus(runtime_root=Path(tmp))
+            router = TaskRouter(runtime_root=Path(tmp))
+            await router.start(bus)
+            task = Task.from_row(row["id"], row)
+            router._tasks[task.task_id] = task
+            # Teardown also drops a Planner it still finds. The refusal itself must have dropped it first.
+            original = router._teardown_task
+
+            async def teardown(task_id: str, *, status_persisted: bool = False) -> None:
+                assert task_id not in router._planners
+                await original(task_id, status_persisted=status_persisted)
+
+            router._teardown_task = teardown  # type: ignore[method-assign]
+            await router._start(task, _start(task.task_id))
+            assert task.task_id not in router._planners
+            assert task.status == "failed"
+            await router.stop()
+            await bus.shutdown()
+
+    asyncio.run(_run())
+    failed = [c for c in agent_db.update_task_status.await_args_list if c.args[1] == "failed"]
+    error = failed[0].kwargs["error"]
+    assert error == reason
+    assert "Traceback" not in error and "ValueError" not in error and "NoneType" not in error and ".py" not in error

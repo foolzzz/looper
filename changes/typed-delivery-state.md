@@ -7,3 +7,4 @@
 - Long-result notices report the stored length and the delivery outcome of the run that produced the result. Results of up to 1,000 characters keep their existing notice text.
 - Operator alerts can recover an interrupted send claim using its durable outbox receipt, so a lost confirmation write does not repeat a confirmed alert.
 - A Planner refuses to start with a run number that is not a positive integer: the start raises instead of running a task whose stored run cannot own its body. A row written by an older version with a zero run is refused at start rather than blocked later at delivery.
+- A task whose stored run number cannot own its body now ends as failed with a reason, instead of waiting for ever.
