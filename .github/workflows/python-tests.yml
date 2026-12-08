@@ -683,15 +683,10 @@ jobs:
     # otherwise, and when the route job gave no answer.
     runs-on: ${{ (needs.route.outputs.summary_runner == 'phy-looper' && needs.agent-system.result == 'success') && 'phy-looper' || 'ubuntu-24.04' }}
     timeout-minutes: 5
-    env:
-      AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
     steps:
       - uses: actions/checkout@v7
         with:
           sparse-checkout: scripts/ci
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
       - name: Check for macOS kernel tests-started marker
         id: darwin-started-artifact
         if: needs.darwin-kernel.result != 'success' && needs.darwin-kernel.result != 'skipped'

@@ -107,13 +107,14 @@ def test_darwin_kernel_workflow_wiring() -> None:
     # and pre-start non-success fails as DARWIN_KERNEL_NOT_EXECUTED.
     summary = jobs["agent-system-result"]
     assert "darwin-kernel" in summary["needs"]
+    assert not any(
+        str(s.get("uses", "")).startswith("actions/setup-python@")
+        for s in summary["steps"]
+    )
+    assert "AGENT_TOOLSDIRECTORY" not in (summary.get("env") or {})
     checkout_step = next(
         s for s in summary["steps"]
         if str(s.get("uses", "")).startswith("actions/checkout@")
-    )
-    setup_summary_py = next(
-        s for s in summary["steps"]
-        if str(s.get("uses", "")).startswith("actions/setup-python@")
     )
     download_step = next(
         s for s in summary["steps"]
@@ -123,11 +124,12 @@ def test_darwin_kernel_workflow_wiring() -> None:
         s for s in summary["steps"]
         if s.get("name") == "Require shards and any enabled checks to succeed"
     )
-    assert summary["steps"].index(checkout_step) < summary["steps"].index(download_step)
-    assert summary["steps"].index(setup_summary_py) < summary["steps"].index(summary_step)
-    assert summary["steps"].index(download_step) < summary["steps"].index(summary_step)
+    assert (
+        summary["steps"].index(checkout_step)
+        < summary["steps"].index(download_step)
+        < summary["steps"].index(summary_step)
+    )
     assert checkout_step["with"]["sparse-checkout"] == "scripts/ci"
-    assert setup_summary_py["with"]["python-version"] == "3.11"
     assert download_step["if"] == (
         "needs.darwin-kernel.result != 'success' && needs.darwin-kernel.result != 'skipped'"
     )
@@ -136,7 +138,12 @@ def test_darwin_kernel_workflow_wiring() -> None:
     assert download_step["with"]["path"] == "darwin-kernel-started"
     assert summary_step["env"]["DARWIN_KERNEL_RESULT"] == "${{ needs.darwin-kernel.result }}"
     assert summary_step["env"]["DARWIN_KERNEL_TESTS_STARTED"] == "${{ needs.darwin-kernel.outputs.tests_started }}"
-    assert '"$DARWIN_KERNEL_RESULT"' in summary_step["run"]
+    assert (
+        'python3 scripts/ci/darwin_kernel_ci.py gate-result '
+        '--result "$DARWIN_KERNEL_RESULT" '
+        '--tests-started "${DARWIN_KERNEL_TESTS_STARTED:-}" '
+        '--started-marker darwin-kernel-started/darwin-kernel-tests-started.txt'
+    ) in summary_step["run"]
 
 
 def test_workflow_summary_invokes_gate_result_without_inline_case() -> None:
