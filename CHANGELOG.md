@@ -18,6 +18,16 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.68] - 2026-12-08
+
+### Fixed
+
+- The end notice states the length of a long result and where to read it ([#2318](https://github.com/foolzzz/looper/pull/2318)). When the last verified step's own stored summary is longer than 1,000 characters, the notice adds how many characters that result is, that it was not sent with the message, and the task page: an absolute address when the chat can open one, otherwise the Looper task page named with the task id. The line is added after the notice is built, so it does not shorten the planner's text, including when that text has no Delivered heading. The dashboard end text gets the same line, and so does a successful completion turn's reply — in a chat and in the dashboard conversation alike. The read gives up after two seconds, and a miss leaves the notice unchanged. One completion turn's reads share a five-second bound: fact lines already added stay, and a task the bound does not reach is sent as if it had no stored result. That expiry is not a failed turn. At or below 1,000 characters the notice is unchanged. Segmented delivery of a long result comes in a later version.
+
+### Changed
+
+- A GitHub release, its wheel and its image are published only by a `workflow_dispatch` of the Release workflow on `main`. For image releases, a tag push runs verification and shows the publishing jobs as skipped. The installed-runtime gate is read from that workflow revision. [#2314](https://github.com/foolzzz/looper/issues/2314)
+
 ## [2.15.67] - 2026-12-07
 
 ### Changed
