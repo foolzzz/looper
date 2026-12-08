@@ -20,6 +20,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from random import uniform as _reconnect_jitter
 from time import monotonic, time
@@ -81,6 +82,7 @@ _OVERSIZED_FETCH_SECONDS = 20.0
 _OVERSIZED_FETCH_ATTEMPTS = 2
 _OVERSIZED_KEPT = 1_000  # message ids remembered, so one message is fetched or answered once
 _TOO_LARGE_REPLY = "这条消息太大，没有处理"
+_FETCH_FAILED_REPLY = "未能读取这条消息，没有处理"
 # Group messages in a thread, whose answers go in the thread: the latest ones kept.
 _THREAD_MESSAGES_KEPT = 1_000
 _DOWNLOAD_MESSAGE_SECONDS = 60.0
@@ -119,6 +121,76 @@ def unhandled_notice(records: list[dict[str, Any]]) -> str:
         span = when(record["oldest"]) if record["oldest"] == record["newest"] else f"{when(record['oldest'])} – {when(record['newest'])}"
         lines.append(f"- {name}：{count}，{span}（{_UNHANDLED_REASONS.get(record['reason'], record['reason'])}）")
     return "\n".join(lines)
+
+
+class CatchupIgnoreReason(str, Enum):
+    """Why a message counted in ``messages_found`` was intentionally ignored."""
+
+    DELETED = "deleted"
+    AFTER_WINDOW = "after_window"
+    NOT_MENTIONED = "not_mentioned"
+    OWN_MESSAGE = "own"
+    NOT_ADMITTED = "not_admitted"
+    SILENT_OR_CLOSED = "silent_or_closed"
+
+
+def _new_catchup_stats(*, include_chats: bool = True) -> dict[str, int]:
+    stats: dict[str, int] = {}
+    if include_chats:
+        stats["chats_scanned"] = 0
+    stats.update(
+        messages_found=0,
+        handled=0,
+        duplicates=0,
+        too_old=0,
+        failures=0,
+        interrupted=0,
+        ignored=0,
+        ignored_deleted=0,
+        ignored_after_window=0,
+        ignored_not_mentioned=0,
+        ignored_own=0,
+        ignored_not_admitted=0,
+        ignored_silent_or_closed=0,
+        unaccounted=0,
+        chat_failures=0,
+        threads_scanned=0,
+        thread_failures=0,
+        thread_roots_capped=0,
+    )
+    return stats
+
+
+def _record_ignored(stats: dict[str, int], reason: CatchupIgnoreReason) -> None:
+    stats["ignored"] = stats.get("ignored", 0) + 1
+    key = f"ignored_{reason.value}"
+    stats[key] = stats.get(key, 0) + 1
+
+
+def _check_catchup_accounting(stats: dict[str, int], *, channel_id: str) -> int:
+    """Enforce ``messages_found == handled + duplicates + too_old + failures + interrupted + ignored``."""
+    ignored_parts = sum(stats[f"ignored_{reason.value}"] for reason in CatchupIgnoreReason)
+    if stats["ignored"] != ignored_parts:
+        logger.warning(
+            "%s: lark_catchup ignored breakdown mismatch: ignored=%s sub_buckets=%s diff=%+d",
+            channel_id, stats["ignored"], ignored_parts, stats["ignored"] - ignored_parts,
+        )
+    accounted = (
+        stats["handled"]
+        + stats["duplicates"]
+        + stats["too_old"]
+        + stats["failures"]
+        + stats["interrupted"]
+        + stats["ignored"]
+    )
+    unaccounted = stats["messages_found"] - accounted
+    stats["unaccounted"] = unaccounted
+    if unaccounted != 0:
+        logger.warning(
+            "%s: lark_catchup accounting mismatch: messages_found=%s accounted=%s unaccounted=%s diff=%+d",
+            channel_id, stats["messages_found"], accounted, unaccounted, unaccounted,
+        )
+    return unaccounted
 
 
 def _history_messages(messages: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -344,6 +416,7 @@ class LarkChannelAdapter(ChannelAdapter):
         self._catchup_task: asyncio.Task[Any] | None = None
         self._catchup_retry_task: asyncio.Task[Any] | None = None
         self._catchup_status: dict[str, Any] = {"pending": 0, "dropped": 0, "windows": []}
+        self._last_catchup_stats: dict[str, int] | None = None
         self._heartbeat_task: asyncio.Task[Any] | None = None
         self._bot_poll_task: asyncio.Task[Any] | None = None
         self._bot_poll_logged_at: float | None = None
@@ -1234,16 +1307,26 @@ class LarkChannelAdapter(ChannelAdapter):
                         and not message.get("deleted") and created.at <= end):
                     await self._inbox.remember_bot(chat_id, created.at)
                 if created.before(start) or (bots_only and created.before(time() - _CATCHUP_MAX_AGE)):
-                    stats["too_old"] += 1
                     await self._note_unhandled(unhandled, message, chat_id, page["chat_type"], created.at)
+                    stats["too_old"] += 1
                     continue
-                if message.get("deleted") or created.at > end:
+                if message.get("deleted"):
+                    _record_ignored(stats, CatchupIgnoreReason.DELETED)
+                    continue
+                if created.at > end:
+                    _record_ignored(stats, CatchupIgnoreReason.AFTER_WINDOW)
                     continue
                 event = history_event(message, chat_id, page["chat_type"])
-                if bots_only and (event.get("sender_type") not in {"app", "bot"}
-                                  or page["chat_type"] != "group" or not self._bot_mentions(event)
-                                  or self._own_message(event)):
-                    continue
+                if bots_only:
+                    if self._own_message(event):
+                        _record_ignored(stats, CatchupIgnoreReason.OWN_MESSAGE)
+                        continue
+                    if event.get("sender_type") not in {"app", "bot"}:
+                        _record_ignored(stats, CatchupIgnoreReason.NOT_ADMITTED)
+                        continue
+                    if page["chat_type"] != "group" or not self._bot_mentions(event):
+                        _record_ignored(stats, CatchupIgnoreReason.NOT_MENTIONED)
+                        continue
                 event["_catchup_created_at"] = created
                 outcome = await self._handle_lark_event(event)
                 if outcome == "duplicate":
@@ -1254,6 +1337,13 @@ class LarkChannelAdapter(ChannelAdapter):
                     stats["too_old"] += 1
                     if unhandled is not None and event.get("message_id"):
                         unhandled.setdefault(chat_id, {})[event["message_id"]] = created.at
+                elif outcome == "ignored":
+                    reason = event.get("_ignore_reason")
+                    if isinstance(reason, CatchupIgnoreReason):
+                        _record_ignored(stats, reason)
+            except asyncio.CancelledError:
+                stats["interrupted"] += 1
+                raise
             except Exception:
                 stats["failures"] += 1
                 logger.warning("%s: catch-up message failed", self.channel_id, exc_info=True)
@@ -1308,7 +1398,7 @@ class LarkChannelAdapter(ChannelAdapter):
                 if terminal is not None:
                     await self._inbox.drop_window(chat_id, start, end, terminal)
                 else:
-                    stats["failures"] += 1
+                    stats["chat_failures"] = stats.get("chat_failures", 0) + 1
                 logger.warning("%s: catch-up thread discovery failed chat=%s", self.channel_id, chat_id, exc_info=True)
         skipped = len(candidates) - _CATCHUP_MAX_THREADS
         if skipped > 0:
@@ -1385,8 +1475,7 @@ class LarkChannelAdapter(ChannelAdapter):
             retry += 1
 
     async def _catch_up(self, boundary: float | None) -> None:
-        stats = dict(chats_scanned=0, messages_found=0, handled=0, duplicates=0, too_old=0, failures=0,
-                     threads_scanned=0, thread_failures=0, thread_roots_capped=0)
+        stats = _new_catchup_stats(include_chats=True)
         pass_started = await self._inbox.begin_pass() if self._inbox is not None else time()
         expired = boundary is not None and time() - boundary > _CATCHUP_MAX_AGE
         unhandled: dict[str, dict[str, float]] = {}
@@ -1435,7 +1524,7 @@ class LarkChannelAdapter(ChannelAdapter):
             seen_threads: set[str] = set()
             for chat_id, (start, end) in list(windows.items())[:_CATCHUP_MAX_CHATS]:
                 stats["chats_scanned"] += 1
-                failures = stats["failures"]
+                failures = stats["failures"] + stats["chat_failures"]
                 terminal = None
                 try:
                     async for page in self._history_pages(
@@ -1445,19 +1534,19 @@ class LarkChannelAdapter(ChannelAdapter):
                                                      unhandled=unhandled)
                     await self._catchup_threads(chat_id, start=start, end=end, stats=stats, seen=seen_threads,
                                                 unhandled=unhandled)
-                    if failures == stats["failures"]:
+                    if failures == stats["failures"] + stats["chat_failures"]:
                         await self._inbox.complete(chat_id)
                         continue
                 except Exception as exc:
                     terminal = _terminal_history_failure(exc)
-                    stats["failures"] += 1
+                    stats["chat_failures"] += 1
                     logger.warning("%s: catch-up chat failed chat=%s", self.channel_id, chat_id, exc_info=True)
                 await self._inbox.fail_catchup(chat_id, _CATCHUP_MAX_ATTEMPTS, terminal)
             for thread_id, chat_id, start, end in thread_debts:
                 await self._catchup_thread(thread_id, chat_id, start=start, end=end, stats=stats, seen=seen_threads,
                                            unhandled=unhandled)
         except Exception as exc:
-            stats["failures"] += 1
+            stats["chat_failures"] += 1
             logger.warning("%s: catch-up discovery failed", self.channel_id, exc_info=True)
             if self._inbox is not None:
                 if discovering:
@@ -1466,6 +1555,8 @@ class LarkChannelAdapter(ChannelAdapter):
                     for chat_id in await self._inbox.debts():
                         await self._inbox.fail_catchup(chat_id, _CATCHUP_MAX_ATTEMPTS)
         finally:
+            _check_catchup_accounting(stats, channel_id=self.channel_id)
+            self._last_catchup_stats = dict(stats)
             if self._inbox is not None:
                 await self._report_unhandled(pass_started, unhandled, expired)
                 self._catchup_status = await self._inbox.catchup_status()
@@ -1547,8 +1638,7 @@ class LarkChannelAdapter(ChannelAdapter):
             boundary = last_poll.setdefault(chat_id, now - interval)
             start = max(boundary - _CATCHUP_OVERLAP,
                         end - _CATCHUP_MAX_AGE)
-            stats = dict(messages_found=0, handled=0, duplicates=0, too_old=0, failures=0,
-                         threads_scanned=0, thread_failures=0, thread_roots_capped=0)
+            stats = _new_catchup_stats(include_chats=False)
             try:
                 seen: set[str] = set()
                 thread_activity = await self._inbox.has_thread_activity(chat_id, end - _CATCHUP_ROOT_MAX_AGE)
@@ -1564,13 +1654,15 @@ class LarkChannelAdapter(ChannelAdapter):
                                                            stats=stats, seen=seen, bots_only=True)
                 if thread_activity:
                     await self._catchup_threads(chat_id, start=start, end=end, stats=stats, seen=seen, bots_only=True)
-                if not stats["failures"] and not stats["thread_failures"]:
+                if not stats["failures"] and not stats["chat_failures"] and not stats["thread_failures"]:
                     last_poll[chat_id] = end
                 else:
-                    logger.warning("%s: bot poll failed chat=%s failures=%s thread_failures=%s",
-                                   self.channel_id, chat_id, stats["failures"], stats["thread_failures"])
+                    logger.warning("%s: bot poll failed chat=%s failures=%s chat_failures=%s thread_failures=%s",
+                                   self.channel_id, chat_id, stats["failures"], stats["chat_failures"], stats["thread_failures"])
             except Exception:
                 logger.warning("%s: bot poll failed chat=%s", self.channel_id, chat_id, exc_info=True)
+            finally:
+                _check_catchup_accounting(stats, channel_id=self.channel_id)
 
     async def _bot_poll_loop(self) -> None:
         if not hasattr(self._transport, "list_messages"):
@@ -1721,10 +1813,16 @@ class LarkChannelAdapter(ChannelAdapter):
             self._oversized_seen[message_id] = None
             while len(self._oversized_seen) > _OVERSIZED_KEPT:
                 del self._oversized_seen[next(iter(self._oversized_seen))]
-        event = await self._fetch_oversized(message_id, chat_id, marker.get("chat_type") or "")
+        event, drop_reason, fetch_cause = await self._fetch_oversized(
+            message_id, chat_id, marker.get("chat_type") or "")
         if event is not None and len(str(event.get("content") or "").encode()) <= self._max_event_bytes:
             await self._handle_lark_event(event)
             return
+        if event is not None:
+            drop_reason = CatchupDropReason.TOO_LARGE
+            fetch_cause = ""
+        elif drop_reason is None:
+            drop_reason = CatchupDropReason.FETCH_FAILED
         sender = str(event["sender_id"] if event is not None else marker.get("sender_id") or "")
         group = (event["chat_type"] if event is not None else marker.get("chat_type")) == "group"
         # A group message is answered only when it is known to @-mention the bot (the fetched one tells).
@@ -1735,56 +1833,77 @@ class LarkChannelAdapter(ChannelAdapter):
             if not group and decision is not None:
                 decision = replace(decision, sender_policy=SenderPolicy.LISTED)
             answer = self._admits(sender, decision, group=group, log_refusal=False)
-        await self._report_too_large(message_id, chat_id or (event or {}).get("chat_id") or "", size, bool(answer), group)
+        await self._report_too_large(
+            message_id, chat_id or (event or {}).get("chat_id") or "", size, bool(answer), group,
+            reason=drop_reason, cause=fetch_cause)
 
-    async def _fetch_oversized(self, message_id: str, chat_id: str, chat_type: str) -> dict[str, Any] | None:
-        """The message as a normal inbound event, read by id (one retry on a transient failure); None when it
-        cannot be read. The line's own prefix is only trusted for the ids and the chat type."""
+    async def _fetch_oversized(
+        self, message_id: str, chat_id: str, chat_type: str,
+    ) -> tuple[dict[str, Any] | None, CatchupDropReason | None, str]:
+        """The message as a normal inbound event, read by id (one retry on a transient failure); returns
+        ``(None, reason, cause)`` when it cannot be read so callers record the real failure reason instead of
+        ``too_large``. The line's own prefix is only trusted for the ids and the chat type."""
         read = getattr(self._transport, "get_message", None)
-        if not message_id or read is None:
-            return None
+        if not message_id:
+            return None, CatchupDropReason.FETCH_FAILED, "missing_message_id"
+        if read is None:
+            return None, CatchupDropReason.FETCH_FAILED, "no_reader"
         for attempt in range(_OVERSIZED_FETCH_ATTEMPTS):
             try:
                 async with asyncio.timeout(_OVERSIZED_FETCH_SECONDS + 2):
                     items = await read(message_id, timeout=_OVERSIZED_FETCH_SECONDS)
                     item = next((i for i in items if isinstance(i, dict) and i.get("message_id") == message_id), None)
-                    if item is None or item.get("deleted"):
-                        return None
+                    if item is None:
+                        return None, CatchupDropReason.FETCH_FAILED, "not_found"
+                    if item.get("deleted"):
+                        return None, CatchupDropReason.FETCH_FAILED, "deleted"
                     chat_id = chat_id or str(item.get("chat_id") or "")
                     if not chat_id:
-                        return None
+                        return None, CatchupDropReason.FETCH_FAILED, "missing_chat_id"
                     chat_type = chat_type or await self._transport._history_chat_type(chat_id)  # type: ignore[attr-defined]
-                    return history_event(CliTransport._history_message(item), chat_id, chat_type)
+                    return history_event(CliTransport._history_message(item), chat_id, chat_type), None, ""
             except (TimeoutError, LarkCliError) as exc:
-                if _terminal_history_failure(exc) is not None or attempt + 1 == _OVERSIZED_FETCH_ATTEMPTS:
+                terminal = _terminal_history_failure(exc)
+                if terminal is not None:
                     logger.warning("%s: could not fetch the over-cap message %s: %s", self.channel_id, message_id,
                                    exc or type(exc).__name__)
-                    return None
+                    return None, terminal, terminal.value
+                if attempt + 1 == _OVERSIZED_FETCH_ATTEMPTS:
+                    logger.warning("%s: could not fetch the over-cap message %s: %s", self.channel_id, message_id,
+                                   exc or type(exc).__name__)
+                    return None, CatchupDropReason.RETRY_EXHAUSTED, (
+                        "timeout" if isinstance(exc, TimeoutError) else "fetch_error")
             except Exception:
                 logger.warning("%s: could not fetch the over-cap message %s", self.channel_id, message_id,
                                exc_info=True)
-                return None
-        return None
+                return None, CatchupDropReason.FETCH_FAILED, "unexpected_error"
+        return None, CatchupDropReason.RETRY_EXHAUSTED, "fetch_error"
 
-    async def _report_too_large(self, message_id: str, chat_id: str, size: int, answer: bool, group: bool) -> None:
+    async def _report_too_large(
+        self, message_id: str, chat_id: str, size: int, answer: bool, group: bool,
+        *, reason: CatchupDropReason = CatchupDropReason.TOO_LARGE, cause: str = "",
+    ) -> None:
         """Keep a record for the operator (chat, time, size, message id; never the content) and, when allowed, tell
         the sender once."""
         if self._inbox is not None:
             now = time()
-            await self._inbox.drop_window(chat_id, now, now, CatchupDropReason.TOO_LARGE,
-                                          f"message_id={message_id or 'unknown'} size={size}")
+            note = f"message_id={message_id or 'unknown'} size={size}"
+            if cause:
+                note += f" cause={cause}"
+            await self._inbox.drop_window(chat_id, now, now, reason, note)
             self._catchup_status = await self._inbox.catchup_status()
         if not answer:
             return
+        text = _TOO_LARGE_REPLY if reason is CatchupDropReason.TOO_LARGE else _FETCH_FAILED_REPLY
         try:
             with self._transport.message_scope(message_id or str(_uuid.uuid4()), chat=chat_id):
                 if group and message_id:
-                    await self._reply(message_id, chat_id=chat_id, text=_TOO_LARGE_REPLY)
+                    await self._reply(message_id, chat_id=chat_id, text=text)
                 else:
-                    await self._transport.send(chat_id=chat_id, text=_TOO_LARGE_REPLY)
+                    await self._transport.send(chat_id=chat_id, text=text)
         except LarkCliError:
-            logger.warning("%s: could not tell the sender that a message was too large", self.channel_id,
-                           exc_info=True)
+            logger.warning("%s: could not tell the sender about an unhandled message (%s)", self.channel_id,
+                           reason.value, exc_info=True)
 
     async def _handle_lark_event(self, event: dict[str, Any]) -> Literal["handled", "duplicate", "ignored", "too_old"]:
         metrics = None
@@ -1818,6 +1937,7 @@ class LarkChannelAdapter(ChannelAdapter):
                                 "message_id": event.get("message_id"), **metrics}, separators=(",", ":")))
 
     async def _handle_locked_lark_event(self, event: dict[str, Any]) -> Literal["handled", "duplicate", "ignored", "too_old"]:
+        event.pop("_ignore_reason", None)
         message_id = event.get("message_id")
         if self._inbox is not None and message_id and await self._inbox.processed(message_id):
             return "duplicate"
@@ -1827,8 +1947,10 @@ class LarkChannelAdapter(ChannelAdapter):
             await self._inbox.remember_bot(event["chat_id"], time())
         if self._own_message(event):
             event["_bot_outcome"] = "own_message"
+            event["_ignore_reason"] = CatchupIgnoreReason.OWN_MESSAGE
             handled = False
         elif event.get("chat_type") == "group" and not self._bot_mentions(event):
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_MENTIONED
             handled = False
         elif created is not None and created.before(time() - _CATCHUP_MAX_AGE):
             if self._inbox is not None:
@@ -1865,6 +1987,7 @@ class LarkChannelAdapter(ChannelAdapter):
         import uuid as _uuid
 
         if event.get("type", "") != RECEIVE_EVENT:
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
             return
         chat_id = event.get("chat_id", "")
         sender_open_id = event.get("sender_id")
@@ -1872,11 +1995,13 @@ class LarkChannelAdapter(ChannelAdapter):
         if not group and event.get("chat_type") != "p2p":
             logger.info("%s: ignored a message in a %s chat (%s)", self.channel_id, event.get("chat_type") or "unknown",
                         chat_id)
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
             return
         bot_mentions = self._bot_mentions(event)
         if group and not bot_mentions:
             # Not addressed to the bot: nothing at all happens, not even a record of who wrote.
             logger.debug("%s: ignored a group message that does not @-mention the bot (%s)", self.channel_id, chat_id)
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_MENTIONED
             return
 
         # Before anything else: an unlisted sender is logged, recorded (who, where and when) and never answered.
@@ -1907,6 +2032,7 @@ class LarkChannelAdapter(ChannelAdapter):
                     await self._on_rejected(sender_open_id, chat_id if group else None)
                 except Exception:
                     logger.warning("%s: could not record a rejected sender", self.channel_id, exc_info=True)
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
             return
 
         content = event.get("content")
@@ -1916,8 +2042,10 @@ class LarkChannelAdapter(ChannelAdapter):
         text = inbound.text
         if inbound.kind in (lark_content.ContentKind.TEXT, lark_content.ContentKind.RICH):
             if not content.strip():
+                event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
                 return
             if not text.strip() and not (event.get("reply_to") or event.get("root_id")):
+                event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
                 return
 
         message_id = event.get("message_id") or ""
@@ -1942,6 +2070,7 @@ class LarkChannelAdapter(ChannelAdapter):
                 if ingress is not None:
                     ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
                 log_route(logger, self.channel_id, chat_id, decision)
+                event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
                 return
         from ..tiers.manager import is_stop_command
 
@@ -1953,10 +2082,12 @@ class LarkChannelAdapter(ChannelAdapter):
             if len(turns) >= _BOT_TURNS_PER_HOUR:
                 logger.warning("%s: bot turn limit chat=%s count=%s", self.channel_id, chat_id, len(turns) + 1)
                 event["_bot_outcome"] = "limited"
+                event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
                 return
         stop = is_stop_command(text)
         if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
                                   explicit=explicit, stop=stop):
+            event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
             return
         if bot:
             turns.append(now)
