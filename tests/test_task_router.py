@@ -149,7 +149,7 @@ def _ended(task_id: str) -> MessageEnvelope:
     """The task's Planner reporting it completed."""
     return MessageEnvelope.create(
         source=planner_address(task_id), target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
-        payload={"task_id": task_id, "status": "completed", "summary": "done"},
+        payload={"task_id": task_id, "status": "completed", "run_no": 1, "summary": "done"},
     )
 
 
@@ -281,7 +281,7 @@ class TestPlannerOutcome:
                 await router._handle_planner_status(MessageEnvelope.create(
                     source=planner_address("t1"), target=TASK_ROUTER_ADDRESS,
                     message_type=MessageType.GOAL_STATUS,
-                    payload={"task_id": "t1", "status": outcome, "summary": "calc is built"},
+                    payload={"task_id": "t1", "status": outcome, "run_no": 1, "summary": "calc is built"},
                 ))
                 await bus.shutdown()
 

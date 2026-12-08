@@ -2700,6 +2700,19 @@ class ManagerAgent:
         await self._link_turn_task(recorder, ops_turn)
 
     async def _handle_goal_status(self, envelope: MessageEnvelope) -> None:
+        run_no = envelope.payload.get("run_no")
+        if run_no is not None and envelope.payload.get("status") == "completed":
+            task_id = envelope.payload.get("task_id")
+            try:
+                current_run = await db_tasks.get_task_run_no(task_id)
+            except Exception:
+                logger.warning("task %s: discarded completion notice for run %r; cannot check current run",
+                               task_id, run_no)
+                return
+            if current_run != run_no:
+                logger.info("task %s: discarded completion notice for run %r; current run is %r",
+                            task_id, run_no, current_run)
+                return
         goal_id = envelope.payload.get("goal_id", "")
         if goal_id:
             snapshot = self._goal_snapshots.get(goal_id, GoalSnapshot(goal_id=goal_id))

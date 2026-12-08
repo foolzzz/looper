@@ -53,7 +53,8 @@ def _router(tmp_path: Path) -> TaskRouter:
 def _status(task_id: str, status: str, summary: str) -> MessageEnvelope:
     return MessageEnvelope.create(
         source=planner_address(task_id), target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
-        payload={"task_id": task_id, "status": status, "summary": summary},
+        payload={"task_id": task_id, "status": status, "summary": summary,
+                 **({"run_no": 1} if status == "completed" else {})},
     )
 
 
@@ -288,7 +289,9 @@ def test_the_manager_sends_the_notice_instead_of_the_end(tmp_path: Path, origin:
 def _report(kind: MessageType, channel: str, **payload: Any) -> MessageEnvelope:
     """What task-n1's Planner reports to the TaskRouter, as it sends it: with the task's origin channel."""
     return MessageEnvelope.create(source=planner_address("task-n1"), target=TASK_ROUTER_ADDRESS, message_type=kind,
-                                  payload={"task_id": "task-n1", **payload}, correlation_id="c1",
+                                  payload={"task_id": "task-n1", **payload,
+                                           **({"run_no": 1} if payload.get("status") == "completed" else {})},
+                                  correlation_id="c1",
                                   metadata={"origin_channel_id": channel})
 
 

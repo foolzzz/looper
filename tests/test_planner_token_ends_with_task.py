@@ -31,6 +31,7 @@ def _ops() -> PlannerOps:
 
 def _agent(tmp_path: Path, ops: PlannerOps) -> planner.PlannerAgent:
     agent = planner.PlannerAgent(task_id="t1", runtime_root=tmp_path, ops=ops)
+    agent._run_no = 1
     agent._bus = SimpleNamespace(publish=AsyncMock())
     agent._save = AsyncMock()
     agent._activity = AsyncMock()
@@ -69,8 +70,9 @@ def test_the_token_is_dead_when_the_terminal_status_is_written(tmp_path, monkeyp
         assert ops.authorized(header)  # the closeout still runs on the token
     agent._vault_closeout = closeout
 
-    async def phase(task_id, status):
+    async def phase(task_id, status, **kwargs):
         seen.append((status, ops.authorized(header)))
+        return True
     monkeypatch.setattr(planner, "update_task_phase", phase)
     asyncio.run(_end(agent, _plan(ending), ending))
     assert seen == [(ending, False)]
@@ -106,9 +108,10 @@ def test_a_step_that_fails_after_the_revoke_still_ends_the_task(tmp_path, monkey
         sent.append((dict(envelope.payload), ops.authorized(header)))
     agent._bus = SimpleNamespace(publish=publish)
 
-    async def phase(task_id, status):
+    async def phase(task_id, status, **kwargs):
         if broken == "phase":
             raise ConnectionError("the database is down")
+        return True
     monkeypatch.setattr(planner, "update_task_phase", phase)
     if broken == "summary":
         agent._advisor_summary = AsyncMock(side_effect=RuntimeError("cannot read the consults"))
@@ -145,6 +148,7 @@ def _recording(agent_db: Any, ops: PlannerOps, header: str, *, fail: bool = Fals
         written.append((status, ops.authorized(header)))
         if fail:
             raise ConnectionError("the database is down")
+        return True
     agent_db.update_task_status.side_effect = update
     return written
 
@@ -191,14 +195,15 @@ def test_a_cancel_revokes_before_the_task_shows_as_cancelled(tmp_path, agent_db)
 
 
 @pytest.mark.parametrize("ending", ENDINGS)
-def test_a_final_status_revokes_before_the_router_writes_it(tmp_path, agent_db, ending) -> None:
+def test_the_router_revokes_the_token_after_accepting_completion(tmp_path, agent_db, ending) -> None:
     """Whoever sent it (the Planner, a resume that cannot read its plan, the router itself)."""
     router, ops, header = _router(tmp_path)
     written = _recording(agent_db, ops, header)
     asyncio.run(router._handle_planner_status(MessageEnvelope.create(
         source=planner_address("t1"), target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
-        payload={"task_id": "t1", "status": ending, "summary": "done"})))
-    assert written[0] == (ending, False)
+        payload={"task_id": "t1", "run_no": 1, "status": ending, "summary": "done"})))
+    assert written[0] == (ending, ending == "completed")
+    assert not ops.authorized(header)
 
 
 def test_a_progress_status_leaves_the_token_working(tmp_path, agent_db) -> None:

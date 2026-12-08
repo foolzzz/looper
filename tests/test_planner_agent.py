@@ -294,7 +294,7 @@ class Harness:
         return True
 
     async def start(self, requirement: str = "build the calc package") -> None:
-        await self.planner.start(self.bus)
+        await self.planner.start(self.bus, run_no=1)
         await self.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS,
             target=self.planner.agent_address,
@@ -649,7 +649,7 @@ class TestPlanning:
             agent_db.save_plan.side_effect = agent_db.store.save
             h.statuses.clear()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             await h.bus.publish(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
                 payload={"restart": RestartMode.CONTINUE, "requirement": "build the calc package",
@@ -1152,7 +1152,7 @@ class TestResidentClaude:
             agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
             await h.planner.stop()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             assert await h.say("are you there?") == "still here"
 
         h = drive(claude, hold_first(), scenario)
@@ -1457,7 +1457,7 @@ class TestResume:
             resumed = True
             agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             await h.bus.publish(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_RESUME,
                 payload={"task_id": "t1"}, correlation_id="corr-1",

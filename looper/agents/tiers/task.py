@@ -631,12 +631,23 @@ class TaskRouter:
         if not task or ends_task(task.status) or task.status in ("stopped", "cancelled"):
             return  # an ended task's notice is its last message (``task_notice``); a stop is final too
 
+        completed = status == "completed"
+        run_no = envelope.payload.get("run_no")
+        if completed:
+            try:
+                current_run_no = await db_tasks.get_task_run_no(task_id)
+            except Exception:
+                logger.warning("task %s: discarded completion for run %r; cannot check current run", task_id, run_no)
+                return
+            if type(run_no) is not int or run_no != current_run_no:
+                logger.info("task %s: discarded completion for run %r; current run is %r",
+                            task_id, run_no, current_run_no)
+                return
         if task.status == "awaiting_budget" and not ends_task(status):
             status = "awaiting_budget"
-        if ends_task(status):
-            self._end_planner_token(task_id)  # before the status below shows the task as ended
+        if ends_task(status) and not completed:
+            self._end_planner_token(task_id)
         summary = envelope.payload.get("summary") or None
-        branch_line = await self._finish_workspace(task) if status == "completed" else None
         fail_kind = envelope.payload.get("fail_kind") if status == "failed" else None
         try:
             # The Planner's final summary is the task's result, or its error.
@@ -647,11 +658,29 @@ class TaskRouter:
                 error=summary if status == "failed" else None,
                 fail_kind=db_tasks.FailKind(fail_kind) if fail_kind else None,
                 keep_ended=True,
+                **({"expected_run_no": run_no, "notify": False} if completed else {}),
             )
+            if completed and applied is not True:
+                logger.info("task %s: discarded completion for run %r; conditional write was not applied",
+                            task_id, run_no)
+                return
             if applied is False:  # the row was stopped or cancelled elsewhere: keep it, and take it as the task's status
                 row = await db_tasks.get_task(task_id)
                 task.status = str(row["status"]) if row else task.status
                 return
+        except Exception:
+            if completed:
+                logger.exception("task %s: discarded completion for run %r; status write failed", task_id, run_no)
+                return
+            logger.exception("failed to persist status for task %s", task_id)
+
+        branch_line = None
+        if completed:
+            self._end_planner_token(task_id)
+            await db_tasks._task_ended(task_id)
+            branch_line = await self._finish_workspace(task)
+
+        try:
             await db_activity.insert_activity(
                 task_id=task_id,
                 worker="planner",
@@ -659,7 +688,7 @@ class TaskRouter:
                 summary=envelope.payload.get("summary", status),
             )
         except Exception:
-            logger.exception("failed to persist status for task %s", task_id)
+            logger.exception("failed to record status activity for task %s", task_id)
 
         if self._broadcaster:
             self._broadcaster.publish(task_id, {
@@ -701,7 +730,7 @@ class TaskRouter:
                 attempts.StopCause.TASK_BUDGET if budget else attempts.StopCause.PLANNER_END,
                 attempts.TaskFailure.TASK_BUDGET if budget else outcome_failure)
             task.status = status  # teardown persists this; it would default to "completed"
-            await self._teardown_task(task_id)
+            await self._teardown_task(task_id, status_persisted=completed)
             await self._clear_network_pause(task_id)
 
     def _notice(self, task: Task, status: str, summary: str | None, branch_line: str | None = None, *,
@@ -1017,7 +1046,7 @@ class TaskRouter:
         await db_tasks._task_ended(task_id)
         return task, ended, fail_kind
 
-    async def _teardown_task(self, task_id: str) -> None:
+    async def _teardown_task(self, task_id: str, *, status_persisted: bool = False) -> None:
         planner = self._planners.get(task_id)
         if planner:
             await planner.stop()
@@ -1032,10 +1061,11 @@ class TaskRouter:
             await attempts.close_attempts(
                 task_id, failure_kind=attempts.FailureKind.STOPPED if task.status in ("stopped", "cancelled") else None)
             await attempts.record_outcome(task_id, attempts.TaskOutcome(task.status), attempts.StopCause.TEARDOWN)
-            try:
-                await db_tasks.update_task_status(task_id, task.status)
-            except Exception:
-                logger.exception("failed to persist teardown for task %s", task_id)
+            if not status_persisted:
+                try:
+                    await db_tasks.update_task_status(task_id, task.status)
+                except Exception:
+                    logger.exception("failed to persist teardown for task %s", task_id)
             await self._task_ended(task_id, task.status)
 
         if self._broadcaster:

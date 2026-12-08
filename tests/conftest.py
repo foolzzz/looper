@@ -679,6 +679,7 @@ _AGENT_DB_READS = (
     ("projects", "get_project", None),
     ("projects", "get_task_project", None),
     ("tasks", "list_tasks", []),
+    ("tasks", "get_task_run_no", 1),
     ("tasks", "active_workspaces", []),
     ("task_worktrees", "get", None),
     ("tasks", "others_active_in", False),
@@ -781,7 +782,7 @@ class _PlanStore:
 
     async def create_task(self, *, task_id: str, status: str = "pending", **row: Any) -> dict[str, Any]:
         if status == "init":
-            self.ready[task_id] = {"id": task_id, **{k: v for k, v in row.items() if k != "pool"}, "status": "pending"}
+            self.ready[task_id] = {"id": task_id, "run_no": 1, **{k: v for k, v in row.items() if k != "pool"}, "status": "pending"}
         return {"task_id": task_id, "created_at": datetime.now(timezone.utc).isoformat()}
 
     async def start_ready_task(self, task_id: str, **_: object) -> dict[str, Any] | None:
@@ -1546,7 +1547,7 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
             mock = AsyncMock(side_effect=_created_project)
         else:
             # Record creation returns an id; recovery returns the number of interrupted events.
-            mock = AsyncMock(return_value={"start_record": 1, "recover": 0}.get(function))
+            mock = AsyncMock(return_value={"start_record": 1, "recover": 0, "update_task_status": True, "update_task_phase": True}.get(function))
         monkeypatch.setattr(importlib.import_module(f"looper.db.{module_name}"), function, mock)
         setattr(db, function, mock)
     for module_name, function, value in _AGENT_DB_READS:

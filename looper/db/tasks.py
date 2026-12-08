@@ -384,6 +384,7 @@ async def update_task_status(
     pool: asyncpg.Pool | None = None,
     notify: bool = True,
     keep_ended: bool = False,
+    expected_run_no: int | None = None,
 ) -> bool:
     """Set the task's status; the fields given (not ``None``) are set too, and kept until a restart.
 
@@ -410,14 +411,17 @@ async def update_task_status(
             fail_kind = COALESCE($8, fail_kind),
             attempt_ended_at = COALESCE($9, attempt_ended_at),
             process_record = COALESCE($10::jsonb, process_record)
-        WHERE id = $1 AND NOT ($11 AND status IN ('stopped', 'cancelled') AND $2 NOT IN ('stopped', 'cancelled'))
+        WHERE id = $1 AND ($12::integer IS NULL OR run_no = $12)
+          AND NOT ($11 AND status IN ('stopped', 'cancelled') AND $2 NOT IN ('stopped', 'cancelled'))
         """,
         task_id, status, planner_id, result_summary, error, now, completed_at,
         FailKind(fail_kind).value if fail_kind else None,
         attempt_ended_at,
         json.dumps(process_record, ensure_ascii=False) if process_record is not None else None,
-        keep_ended,
+        keep_ended, expected_run_no,
     )
+    if expected_run_no is not None and result != "UPDATE 1":
+        return False
     if keep_ended and result == "UPDATE 0" and await get_task(task_id, pool=pool):
         return False
     if notify and status in ("completed", "failed", "cancelled", "stopped"):
@@ -430,12 +434,19 @@ async def update_task_phase(
     phase: str,
     *,
     pool: asyncpg.Pool | None = None,
-) -> None:
+    expected_run_no: int | None = None,
+) -> bool:
     pool = pool or get_pool()
-    await pool.execute(
-        "UPDATE tasks SET phase = $2, updated_at = now() WHERE id = $1",
-        task_id, phase,
+    result = await pool.execute(
+        "UPDATE tasks SET phase = $2, updated_at = now() WHERE id = $1 "
+        "AND ($3::integer IS NULL OR run_no = $3)",
+        task_id, phase, expected_run_no,
     )
+    return result == "UPDATE 1"
+
+
+async def get_task_run_no(task_id: str) -> int | None:
+    return await get_pool().fetchval("SELECT run_no FROM tasks WHERE id = $1", task_id)
 
 
 async def get_task(task_id: str, *, pool: asyncpg.Pool | None = None,

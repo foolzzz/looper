@@ -183,7 +183,7 @@ def test_rebind_keeps_inflight_reply_task_reports_and_history_with_original_owne
                                          (MessageType.GOAL_STATUS, {"status": "running", "summary": "synthetic progress"}),
                                          (MessageType.GOAL_STATUS, {"status": "completed", "summary": "synthetic end"})):
                 event = MessageEnvelope.create(source=d.router.agent_address, target=d.router.agent_address,
-                    message_type=message_type, payload={"task_id": row["id"], **payload},
+                    message_type=message_type, payload={"task_id": row["id"], "run_no": row["run_no"], **payload},
                     correlation_id=row["correlation_id"], metadata={"origin_channel_id": row["origin_channel_id"]})
                 await (d.router._handle_task_accepted(event) if message_type is MessageType.TASK_ACCEPTED
                        else d.router._handle_planner_status(event))

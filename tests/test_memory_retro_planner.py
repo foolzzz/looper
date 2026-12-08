@@ -37,6 +37,7 @@ def test_project_lessons_switch_keeps_journal_and_vault_closeout(
         add_draft = AsyncMock()
         monkeypatch.setattr(planner.project_knowledge, "add_draft", add_draft)
         agent = planner.PlannerAgent(task_id="task-synthetic", runtime_root=tmp_path)
+        agent._run_no = 1
         agent._execution = ProjectExecution.from_row({"distill_lessons": "draft", "memory_lessons": project_mode})
         agent._bus = SimpleNamespace(publish=AsyncMock())
         for name in ("_save", "_activity", "_remove_workspaces", "_distill_lessons", "_vault_closeout"):

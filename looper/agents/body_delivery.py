@@ -437,6 +437,7 @@ async def resend_missing(task_id: str) -> DeliveryRecord:
 
         await _bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=planner_address(task_id), message_type=MessageType.SYSTEM_EVENT,
-            payload={"type": RESUME_EVENT, "run_no": record.run_no, "body_sha256": record.body_sha256},
+            payload={"type": RESUME_EVENT, "task_id": task_id, "run_no": record.run_no,
+                     "body_sha256": record.body_sha256},
         ))
     return record

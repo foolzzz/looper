@@ -1283,6 +1283,18 @@ class PlannerAgent:
             from ..body_delivery import RESUME_EVENT
 
             if envelope.payload.get("type") == RESUME_EVENT:
+                event_run = envelope.payload.get("run_no")
+                try:
+                    current = await db_tasks.get_task_run_no(self._task_id)
+                except Exception:
+                    logger.warning("task %s: discarded body resend for run %r; cannot check current run",
+                                   self._task_id, event_run)
+                    return
+                if (envelope.payload.get("task_id") != self._task_id or type(event_run) is not int
+                        or event_run != self._run_no or event_run != current):
+                    logger.info("task %s: discarded body resend for run %r; current run is %r",
+                                self._task_id, event_run, current)
+                    return
                 plan = self._plan
                 record = getattr(self, "_delivery_record", None)
                 if (plan is not None and plan.status in _LIVE and plan.is_complete and record is not None
@@ -6899,12 +6911,14 @@ class PlannerAgent:
         await self._vault_closeout(plan, "completed")
         # The closeout was the last use of the token: it stops working before the task shows as completed.
         self._retire_token()
-        await self._end_after_revoke(plan, "completed", self._send_completed(plan))
+        await self._end_after_revoke(plan, "completed", self._send_completed(plan), run_no=self._run_no)
 
     async def _send_completed(self, plan: TaskPlan) -> None:
         """The task shows as completed and the router gets its final status, with the summary."""
         assert self._bus is not None
-        await update_task_phase(self._task_id, "completed")
+        if self._run_no is None or not await update_task_phase(
+                self._task_id, "completed", expected_run_no=self._run_no):
+            return
 
         summary = plan.final_summary
         if not summary:
@@ -6940,6 +6954,7 @@ class PlannerAgent:
             message_type=MessageType.GOAL_STATUS,
             payload={
                 "task_id": self._task_id,
+                "run_no": self._run_no,
                 "goal_id": plan.goal_id,
                 "plan_id": plan.plan_id,
                 "status": "completed",

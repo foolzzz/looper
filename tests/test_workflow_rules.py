@@ -313,7 +313,7 @@ def test_verification_repair_requirement_survives_replan_and_restart(planner_cla
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         # Pause the resumed repair so admission is checked against the reloaded, unresolved violation.
         h.outcome = lambda e: None if e.payload["step_key"] == "fix" else outcome(e)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address,
             message_type=MessageType.TASK_RESUME, payload={"task_id": "t1"}, correlation_id="corr-1"))
         await h.until(lambda: len(h.held) == 1)
