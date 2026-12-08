@@ -153,10 +153,11 @@ def _use(
                     no_default, independent)
 
 
-# The initial entries. Processor purposes share one role layer; they are four rows, not four settings.
-# ``consult`` uses the worker's layer sequence (the same sequence a reviewer has) and shows a profile only
-# when the worker and reviewer global profiles are the same. ``manager.handoff`` shows the manager's global
-# profile, which a session starts from, and says that it follows the previous session.
+# The initial entries. Each processor purpose is its own pin; with no pin it keeps the processor role
+# profile. ``consult`` uses the worker's layer sequence (the same sequence a reviewer has) and shows a
+# profile only when the worker and reviewer global profiles are the same. ``manager.handoff`` shows the
+# manager's global profile, which a session starts from, and says that it follows the previous session.
+# ``background`` is the runtime's side-request channel. It is not the manager's main model.
 CONSULT = _use(
     "consult", AgentType.WORKER, Group.TASK_EXECUTION,
     "A read-only question answered as the worker or reviewer seat it follows.",
@@ -174,6 +175,10 @@ REGISTRY: tuple[ModelUse, ...] = (
     _use("manager.handoff", AgentType.MANAGER, Group.CONVERSATION,
          "The turn the current manager session writes before it switches to another profile.",
          Requirement.RESIDENT_SESSION, follows=Follows.PREVIOUS_SESSION),
+    _use("background", AgentType.MANAGER, Group.CONVERSATION,
+         "The runtime's background and fast channel (titles, summaries, quick subagents).",
+         Requirement.NO_TOOLS,
+         side_effects=(SideEffect.OPERATOR_ONLY,), independent=True),
     _use("planner", AgentType.PLANNER, Group.TASK_EXECUTION,
          "Plans a task and keeps its resident session.", Requirement.RESIDENT_SESSION),
     _use("worker", AgentType.WORKER, Group.TASK_EXECUTION,
@@ -189,19 +194,16 @@ REGISTRY: tuple[ModelUse, ...] = (
     _use("processor.subscription", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
          "Reads a subscription's new messages with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
-         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,), independent=True),
     _use("processor.extraction", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
          "Extracts leads from messages with no tools.",
-         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
-         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED, independent=True),
     _use("processor.intent_recognition", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
          "Classifies intent in messages with no tools.",
-         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
-         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED, independent=True),
     _use("processor.leads_backfill", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
          "Backfills leads from older messages with no tools.",
-         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
-         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED, independent=True),
     _use("leads_check", AgentType.LEADS_CHECK, Group.MESSAGE_PROCESSING,
          "Checks what an extraction found, with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
@@ -708,6 +710,27 @@ def _fallback_view(use: ModelUse, settings: Mapping[AgentType, AgentSettings],
     return fallback_policy.describe(settings[use.role].profile, profiles)
 
 
+def _background_effective(use: ModelUse, settings: Mapping[AgentType, AgentSettings], *,
+                         present: frozenset[str] | None) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """The background channel's row: the catalog model, or a typed missing outcome.
+
+    A pin is handled by the caller. Here the role profile's catalog either names a background model,
+    shown in place of the main model, or it does not, and the row has no profile and the typed problem.
+    The main model is never shown as the background model.
+    """
+    from .background_model import catalog_background, missing_problem
+
+    chosen = settings[use.role]
+    model = chosen.profile.model
+    name = model if isinstance(model, str) else str(model)
+    background = catalog_background(chosen.profile.provider.catalog_model(name))
+    if not background:
+        return None, None, missing_problem()
+    view = _profile_view(chosen)
+    view["model"] = background
+    return view, _global_layer(chosen), _stated_problem(use, chosen, present=present)
+
+
 def assemble_use(
     use: ModelUse, settings: Mapping[AgentType, AgentSettings],
     catalog: Sequence[tuple[str, str, AgentProfile | None]], overrides: Sequence[StoredOverride],
@@ -718,7 +741,9 @@ def assemble_use(
 
     ``present`` is the set of provider ids that have a stored key. None skips that check.
     """
-    if override_profile_id is None:
+    if override_profile_id is None and use.id == "background":
+        profile, layer, problem = _background_effective(use, settings, present=present)
+    elif override_profile_id is None:
         profile, layer, problem = _effective(use, settings, present=present)
     else:
         selected = next((profile for pid, _, profile in catalog if pid == override_profile_id), None)

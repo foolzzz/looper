@@ -20,6 +20,7 @@ from tests.db_support import run_db
 
 _SONNET = "agent-claude-code-sonnet-5-5"
 _HAIKU = "agent-claude-code-haiku-5-5"
+_FABLE = "agent-claude-code-fable-5-2"
 _CLIENT = api_v1.Principal("client", "client-1", "synthetic client")
 _OP = {op.operation_id: op for op in api.OPERATIONS}
 _NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -363,7 +364,10 @@ def test_an_incompatible_profile_is_refused_with_typed_reasons_and_nothing_is_wr
         # A compatible profile still goes through for the same uses.
         for use_id in ("processor.extraction", "task_manager"):
             assert (await _call("model_uses.set", {"use_id": use_id, "profile_id": _SONNET}))["status"] == "applied"
-        assert await _role_rows(pool) == [("processor", _SONNET), ("task_manager", _SONNET)]
+        # extraction is its own pin. The task Manager still writes its role layer. Nothing was written on the refusals.
+        assert await _role_rows(pool) == [("task_manager", _SONNET)]
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.extraction'") == _SONNET
 
     run_db(check, monkeypatch)
 
@@ -397,7 +401,7 @@ def test_the_list_answer_reports_whether_the_caller_is_the_operator(monkeypatch)
 
 def test_outbound_check_still_needs_the_operator(monkeypatch) -> None:
     assert {use.id for use in REGISTRY if SideEffect.OPERATOR_ONLY in use.side_effects} == {
-        "outbound_check", "consult", "manager.background", "gate",
+        "outbound_check", "consult", "manager.background", "background", "gate",
     }
 
     async def check(pool) -> None:
@@ -438,23 +442,44 @@ def test_a_change_that_invalidates_confirmed_subscriptions_needs_acknowledgement
         await _confirmed_subscription(pool, "sub-pinned")
         await pool.execute("INSERT INTO schedule_profile_overrides (schedule_id, role, profile_id) "
                            "VALUES ('sub-pinned', 'processor', $1)", _HAIKU)
-        arguments = {"use_id": "processor.extraction", "profile_id": _SONNET}
+        # Extraction is its own pin: it does not ask, and it does not move the role layer or the other purposes.
+        extraction = await _call("model_uses.set", {"use_id": "processor.extraction", "profile_id": _SONNET})
+        assert extraction["status"] == "applied" and extraction["affected_subscriptions"] == 0
+        assert await _role_rows(pool) == []
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.extraction'") == _SONNET
+        arguments = {"use_id": "processor.subscription", "profile_id": _FABLE}
         waiting = await _call("model_uses.set", arguments)
-        # Only the subscription that follows the global profile is counted; nothing is written.
+        # Only the subscription that follows the global profile is counted; nothing is written yet.
         assert waiting["status"] == "needs_acknowledgement" and waiting["affected_subscriptions"] == 1
         assert await _role_rows(pool) == []
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.subscription'") is None
         applied = await _call("model_uses.set", {**arguments, "acknowledge_invalidation": True})
         assert applied["status"] == "applied" and applied["affected_subscriptions"] == 1
-        assert await _role_rows(pool) == [("processor", _SONNET)]
+        assert await _role_rows(pool) == []
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.subscription'") == _FABLE
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.extraction'") == _SONNET
         # The same profile again changes nothing, so nothing is invalidated and no acknowledgement is asked.
         again = await _call("model_uses.set", arguments)
         assert again["status"] == "applied" and again["affected_subscriptions"] == 0
-        # Clearing goes back to the built-in profile: that invalidates the confirmation as well.
-        cleared = await _call("model_uses.clear", {"use_id": "processor.leads_backfill"})
+        # Clearing one purpose does not clear the role layer or the other purpose.
+        cleared = await _call("model_uses.clear", {"use_id": "processor.extraction"})
+        assert cleared["status"] == "applied" and cleared["affected_subscriptions"] == 0
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.subscription'") == _FABLE
+        # Clearing the subscription pin goes back to the built-in profile and invalidates the confirmation.
+        cleared = await _call("model_uses.clear", {"use_id": "processor.subscription"})
         assert cleared["status"] == "needs_acknowledgement" and cleared["affected_subscriptions"] == 1
-        assert await _role_rows(pool) == [("processor", _SONNET)]
-        cleared = await _call("model_uses.clear", {"use_id": "processor.leads_backfill", "acknowledge_invalidation": True})
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.subscription'") == _FABLE
+        cleared = await _call("model_uses.clear",
+                              {"use_id": "processor.subscription", "acknowledge_invalidation": True})
         assert cleared["status"] == "applied" and await _role_rows(pool) == []
+        assert await pool.fetchval(
+            "SELECT count(*) FROM model_use_profile_overrides WHERE use_id = 'processor.subscription'") == 0
 
     run_db(check, monkeypatch)
 
@@ -501,8 +526,16 @@ def test_a_shared_default_is_refused_when_a_use_inheriting_it_cannot_run(monkeyp
         with pytest.raises(OpError) as refused:
             await global_settings.run(None, operation, {"values": {"profile_id": codex}}, api_v1.OPERATOR, {})
         assert refused.value.details["reason"] == "default_cannot_run_uses"
-        # A role layer of its own shadows the default, so the processor is no longer affected.
+        # A pin of one purpose does not shadow the shared default: the four purposes still inherit it.
         await _call("model_uses.set", {"use_id": "processor.extraction", "profile_id": _SONNET})
+        with pytest.raises(SettingsError) as still:
+            await agent_settings.update_system({"profile_id": codex})
+        assert still.value.details["affected_uses"] == [
+            "processor.subscription", "processor.extraction", "processor.intent_recognition",
+            "processor.leads_backfill"]
+        assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers WHERE scope = 'system'") == 0
+        # A role layer of its own shadows the default, so the processor is no longer affected.
+        await agent_settings.update_role("processor", {"profile_id": _SONNET})
         await agent_settings.update_system({"profile_id": codex})
         assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'system'") == codex
 
@@ -525,6 +558,10 @@ def test_with_no_setting_every_use_resolves_as_it_did_before(monkeypatch) -> Non
         for use in REGISTRY:
             row = next(item for item in body["uses"] if item["id"] == use.id)
             settings = await load_agent_settings(use.role, manager_session=False, manager_id="manager", wait=False)
+            if use.id == "background":
+                assert row["profile"] is None and row["layer"] is None
+                assert row["problem"] == "profile_fallback: background_model_missing"
+                continue
             assert row["layer"] == "builtin"
             assert (row["profile"]["name"], row["profile"]["model"]) == (settings.profile.name, settings.profile.model)
         # A set followed by a clear leaves the layers as they were.
@@ -532,6 +569,7 @@ def test_with_no_setting_every_use_resolves_as_it_did_before(monkeypatch) -> Non
             await _call("model_uses.set", {"use_id": use_id, "profile_id": _SONNET, "acknowledge_invalidation": True})
             await _call("model_uses.clear", {"use_id": use_id, "acknowledge_invalidation": True})
         assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers") == 0
+        assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
         assert await agent_setting_layers.list_layers(None) == []
 
     run_db(check, monkeypatch)
@@ -599,6 +637,7 @@ print("1.5.25")
         "manager": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
         "manager.background": ["runtime_lacks_resident_session", "runtime_lacks_resume", "read_only_not_enforced"],
         "manager.handoff": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "background": ["runtime_lacks_resident_session", "runtime_lacks_resume", "runtime_lacks_no_tools"],
         "planner": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
         "gate": ["runtime_lacks_resident_session", "runtime_lacks_resume", "read_only_not_enforced"],
         "consult": ["read_only_not_enforced", "consult_fork_unsupported"],

@@ -224,8 +224,9 @@ def test_direct_environment_is_byte_stable(official, monkeypatch, tmp_path):
     if official:
         expected[API_KEY] = 'synthetic-key'
     else:
+        # A catalog entry with no background model omits the background channel. It is not the main model.
         expected.update({BASE_URL: provider.base_url, AUTH_TOKEN: 'synthetic-key',
-                         **dict.fromkeys((*MAIN_MODEL_VARS, *BACKGROUND_MODEL_VARS), 'haiku')})
+                         **dict.fromkeys(MAIN_MODEL_VARS, 'haiku')})
     assert json.dumps(launch.environment(), sort_keys=True) == json.dumps(expected, sort_keys=True)
     for command in (launch.runtime.run_command, launch.runtime.resident_command):
         args = command('claude', cwd=tmp_path, prompt_file=tmp_path / 'prompt.md', launch=launch)

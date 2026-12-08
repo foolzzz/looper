@@ -19,7 +19,7 @@ _SONNET = ("claude-code/sonnet-5-5", "claude-code", "claude-sonnet-5-5", None)
 _FABLE = ("claude-code/fable-5-2", "claude-code", "claude-fable-5-2", "high")
 _HAIKU = ("claude-code/haiku-5-5", "claude-code", "claude-haiku-5-5", None)
 _PINNED = {
-    "manager": _OPUS, "manager.background": _OPUS, "manager.handoff": _OPUS,
+    "manager": _OPUS, "manager.background": _OPUS, "manager.handoff": _OPUS, "background": _OPUS,
     "planner": _OPUS, "worker": _OPUS, "reviewer": _OPUS, "consult": _OPUS, "gate": _OPUS,
     "processor.subscription": _OPUS, "processor.extraction": _OPUS,
     "processor.intent_recognition": _OPUS, "processor.leads_backfill": _OPUS,
@@ -46,6 +46,13 @@ def test_with_no_setting_rows_each_use_is_todays_builtin_profile(monkeypatch) ->
             row = by_id[use.id]
             settings = await load_agent_settings(
                 use.role, manager_session=False, manager_id="manager", wait=False)
+            if use.id == "background":
+                # The built-in provider catalog names no background model, so the row is the typed miss.
+                assert row["profile"] is None and row["layer"] is None
+                assert row["problem"] == "profile_fallback: background_model_missing"
+                assert row["overrides"] == _ZERO
+                assert row["no_default"] is False
+                continue
             assert row["profile"] is not None
             assert _shown(row["profile"]) == _PINNED[use.id]
             assert _shown(row["profile"]) == (

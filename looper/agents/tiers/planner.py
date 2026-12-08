@@ -1133,6 +1133,11 @@ class PlannerAgent:
         if self._ops is not None:
             self._token = self._ops.issue(self._task_id)  # the task's earlier Planner's stops working
         await self._load_plan()
+        try:
+            from ..advisor import initialize_task_profiles
+            await initialize_task_profiles(self._task_id)
+        except Exception:
+            logger.warning("planner %s cannot initialize advisor profiles", self.agent_id, exc_info=True)
         if self._plan is not None:
             # Only a restored owner can quarantine launches left by its predecessor.
             # This precedes adoption or redispatch and also covers ordinary runs

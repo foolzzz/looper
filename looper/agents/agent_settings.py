@@ -165,11 +165,11 @@ class AgentType(str, Enum):
 # stays on ``TOOL_ROLES`` and does not gain this role.
 GLOBAL_ROLES = tuple(role for role in AgentType if role is not AgentType.TASK_MANAGER) + (AgentType.TASK_MANAGER,)
 TASK_ROLES = (AgentType.PLANNER, AgentType.WORKER, AgentType.REVIEWER)
-# The roles whose runs another run starts, with no tool (``spawn``, the advisor RFC): only their role layer chooses
-# their profile and environment (the shared defaults are for the roles with tools, and a project sets their limits in
-# its execution settings), each has a built-in profile of its own (``profile_registry.BUILTIN_ROLE_PROFILES``), and
-# their system prompt always replaces the runtime's, with no harness. The leads check is one too: an extraction run
-# starts it over what it found (``processor.run`` with its role).
+# The roles whose runs another run starts, with no tool (``spawn``, the advisor RFC). Each has a built-in profile
+# of its own (``profile_registry.BUILTIN_ROLE_PROFILES``), and their system prompt always replaces the runtime's,
+# with no harness. The leads check is one too: an extraction run starts it over what it found (``processor.run``
+# with its role). Advisor and advice_check are still spawned, but their profile chain is task, then project, then
+# the role layer (``_chain``): the shared system default is not one of their layers.
 SPAWN_ROLES = (AgentType.ADVISOR, AgentType.ADVICE_CHECK, AgentType.LEADS_CHECK,
                AgentType.OUTBOUND_CHECK, AgentType.MEMORY_DRAFT, AgentType.MEMORY_RETRO)
 # The roles with no harness and a replaced system prompt: the processor and the spawned roles.
@@ -637,6 +637,15 @@ def _chain(role: AgentType | None, project_id: str | None) -> list[Place]:
     are any, come last; the processor's last is its schedule's choice."""
     if role is None:
         return [(Layer.SYSTEM, None)]
+    # Advisor and advice_check: the role layer, then a project's profile, then the Planner's initial task
+    # profile, then the user's task choice. The user's choice is last, so it wins. The shared system default
+    # is not a layer: adding it would change an installation that set one.
+    if role in (AgentType.ADVISOR, AgentType.ADVICE_CHECK):
+        chain = [(Layer.ROLE, role)]
+        if project_id:
+            chain += [(Layer.PROJECT, None), (Layer.ROLE_PROJECT, role)]
+        chain += [(Layer.PLANNER_TASK, role), (Layer.TASK, role)]
+        return chain
     if role in SPAWN_ROLES:
         return [(Layer.ROLE, role)]
     chain: list[Place] = [(Layer.SYSTEM, None), (Layer.ROLE, role)]
@@ -710,6 +719,21 @@ def resolve(role: AgentType | str | None, layers: Mapping[Place, LayerValues],
         Boundaries(boundaries, Layer.SYSTEM) if boundaries is not None else BUILTIN_BOUNDARIES,
         system_prompt_mode=mode,
     )
+
+
+def profile_source_label(layer: Layer) -> str:
+    """Where a resolved profile came from, in the words the model-use page uses."""
+    if layer is Layer.TASK:
+        return "user-set"
+    if layer in (Layer.PLANNER_TASK, Layer.PLANNER_STEP):
+        return "planner-initialized"
+    if layer in (Layer.PROJECT, Layer.ROLE_PROJECT):
+        return "project"
+    if layer in (Layer.ROLE, Layer.SYSTEM):
+        return "global"
+    if layer is Layer.BUILTIN:
+        return "builtin"
+    return layer.value
 
 
 def system_prompt_mode_choice(role: AgentType | None, layers: Mapping[Place, LayerValues],

@@ -51,8 +51,14 @@ def test_only_the_managers_chain_gains_the_session_layer(role: AgentType) -> Non
     if role is AgentType.MANAGER:
         assert chain == [(Layer.SYSTEM, None), (Layer.ROLE, AgentType.MANAGER),
                          (Layer.MANAGER, AgentType.MANAGER), (Layer.SESSION, AgentType.MANAGER)]
+    elif role in (AgentType.ADVISOR, AgentType.ADVICE_CHECK):
+        # Task, then planner, then project, then the role. The shared system default is not a layer.
+        assert chain == [(Layer.ROLE, role), (Layer.PROJECT, None), (Layer.ROLE_PROJECT, role),
+                         (Layer.PLANNER_TASK, role), (Layer.TASK, role)]
+        assert (Layer.SYSTEM, None) not in chain
+        assert (Layer.SESSION, AgentType.MANAGER) not in chain
     elif role in SPAWN_ROLES:
-        assert chain == [(Layer.ROLE, role)]  # only their role layer chooses for the advisor's roles
+        assert chain == [(Layer.ROLE, role)]
     else:
         assert chain[-1] == ((Layer.SCHEDULE, role) if role is AgentType.PROCESSOR else (Layer.TASK, role))
 
