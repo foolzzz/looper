@@ -459,14 +459,14 @@ def case_result(test_file, case):
     if case == "pytest_timeout":
         nested = directory / "test_sleeper.py"
         nested.write_text(
-            "from pathlib import Path\nimport sys, time\n"
+            "from pathlib import Path\nimport os, time\n"
+            "text = next(Path(__file__).parent.glob('child-output-*')).read_bytes()\n"
+            "os.write(1, text)\n"
+            "os.write(2, text)\n"
             "def test_sleeper():\n"
-            "    text = next(Path(__file__).parent.glob('child-output-*')).read_text()\n"
-            "    print(text, flush=True)\n"
-            "    print(text, file=sys.stderr, flush=True)\n"
             "    time.sleep(15)\n"
         )
-        status, rc, length = check_pytest_failure(nested, "", (), timeout=2, capture="tee-sys")
+        status, rc, length = check_pytest_failure(nested, "", (), timeout=2, capture="no")
         return f"status={status} returncode={rc} stdout_len={length}"
     wrapper = directory / "version_sh"
     wrapper.write_text("#!/bin/sh\nexec " + shlex.join((sys.executable, "-I", "-c", source, str(path))) + ' "$@"\n')
