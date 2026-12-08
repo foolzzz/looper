@@ -1127,7 +1127,7 @@ class PlannerAgent:
     def agent_address(self) -> AgentAddress:
         return planner_address(self._task_id)
 
-    async def start(self, bus: MessageBus, *, run_no: int | None = None) -> None:
+    async def start(self, bus: MessageBus, *, run_no: int) -> None:
         self._bus = bus
         self._replies: dict[int, str] = {}  # a supplement's journal id → the reply of the turn that delivered it
         self._running = True
@@ -6916,8 +6916,14 @@ class PlannerAgent:
     async def _send_completed(self, plan: TaskPlan) -> None:
         """The task shows as completed and the router gets its final status, with the summary."""
         assert self._bus is not None
-        if self._run_no is None or not await update_task_phase(
-                self._task_id, "completed", expected_run_no=self._run_no):
+        # A Planner is started with its task's run. Missing that number is a broken start, not a stale run,
+        # and an assertion would vanish under -O and bring the quiet return back.
+        if self._run_no is None:
+            raise RuntimeError(f"task {self._task_id} cannot complete without a run number")
+        # An old Planner after a restart no longer owns the row: discard this completion.
+        if not await update_task_phase(self._task_id, "completed", expected_run_no=self._run_no):
+            logger.info("task %s: discarded completion for run %r; the run number did not match",
+                        self._task_id, self._run_no)
             return
 
         summary = plan.final_summary
