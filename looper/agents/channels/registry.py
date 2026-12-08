@@ -26,11 +26,39 @@ from ..supervisor import cancel_tasks
 from .base import ChannelAdapter, NotifyAnswer, PostOutcome, PostReceipt, notice_answer
 from .proactive import store_body
 from .chat_routing import RouteDecision, RoutingSnapshot, load_snapshot
+from .lark_inbox import CatchupDropReason, CatchupState, UnhandledReason
 from .lark_quote import QuoteRead, QuoteReader, QuoteRef, QuoteUnavailable
 from .startup import ChannelStartState, transient
 from .startup_gate import OutboundStartupGate
 
 logger = logging.getLogger(__name__)
+
+
+_CATCHUP_WARN_REASON_LABELS: dict[str, str] = {
+    UnhandledReason.TOO_OLD.value: "Lark catch-up skipped (too_old)",
+    CatchupDropReason.STALE.value: "Lark catch-up skipped (stale)",
+    CatchupDropReason.BOUNDARY_EXPIRED.value: "Lark catch-up skipped (boundary_expired)",
+}
+
+
+def _catchup_window_grade(state: str, reason: str | None) -> tuple[str, str, str]:
+    """Return ``(status, label, fix)`` for one catch-up window, graded by its typed reason."""
+    if state != CatchupState.DROPPED.value:
+        return "warn", "Lark catch-up pending retry", "Looper will retry this window automatically."
+    if reason in _CATCHUP_WARN_REASON_LABELS:
+        return "warn", _CATCHUP_WARN_REASON_LABELS[reason], "Check the chat and forward any messages you still need to Looper."
+    if reason == CatchupDropReason.TOO_LARGE.value:
+        return "fail", "Lark catch-up message too large (too_large)", "Ask the sender to send the message in smaller parts."
+    label = f"Lark catch-up dropped ({reason})" if reason else "Lark catch-up dropped"
+    return "fail", label, "Check the chat and forward any missed messages to Looper."
+
+
+def _catchup_record_grade(reason: str, detail: str) -> tuple[str, str, str]:
+    """Return ``(status, label, fix)`` for one unhandled catch-up record, graded by its typed reason."""
+    if reason in _CATCHUP_WARN_REASON_LABELS:
+        return "warn", _CATCHUP_WARN_REASON_LABELS[reason], "Forward any messages you still need to Looper."
+    label = f"Lark catch-up dropped ({detail})" if detail and detail != reason else "Lark catch-up dropped"
+    return "fail", label, "Forward any you still need to Looper, then acknowledge this item in Needs you."
 
 
 class ChannelRegistry:
@@ -81,30 +109,35 @@ class ChannelRegistry:
                 if window.get("record_id"):
                     continue  # reported through its record below
                 state, chat, start = window["state"], window["chat_id"], window["start"]
+                reason = window["reason"]
+                status, label, fix = _catchup_window_grade(state, reason)
                 times = [datetime.fromtimestamp(window[key], timezone.utc).isoformat() for key in ("start", "end")]
+                unknown_chat = (reason in (CatchupDropReason.TOO_LARGE.value, CatchupDropReason.FETCH_FAILED.value)
+                                or str(window.get("note") or "").startswith("message_id="))
                 checks.append({
-                    "id": f"lark_catchup:{channel['channel_id']}:{chat}:{window.get('thread_id', '')}:{start}:{state}:{window['reason']}",
-                    "label": f"Lark catch-up {'dropped' if state == 'dropped' else 'pending retry'}",
-                    "status": "fail" if state == "dropped" else "warn",
-                    "detail": f"{chat or ('Unknown chat' if window['reason'] == 'too_large' else 'Chat discovery')}{'/' + window['thread_id'] if window.get('thread_id') else ''}: {times[0]} – {times[1]}; {state}; "
-                              f"attempts={window['attempts']}; {window['reason'] or ''}"
+                    "id": f"lark_catchup:{channel['channel_id']}:{chat}:{window.get('thread_id', '')}:{start}:{state}:{reason}",
+                    "label": label,
+                    "status": status,
+                    "detail": f"{chat or ('Unknown chat' if unknown_chat else 'Chat discovery')}{'/' + window['thread_id'] if window.get('thread_id') else ''}: {times[0]} – {times[1]}; {state}; "
+                              f"attempts={window['attempts']}; {reason or ''}"
                               + (f"; {window['note']}" if window.get("note") else ""),
-                    "fix": "Ask the sender to send the message in smaller parts."
-                           if window["reason"] == "too_large"
-                           else "Check the chat and forward any missed messages to Looper." if state == "dropped"
-                           else "Looper will retry this window automatically.",
+                    "fix": fix,
                 })
             for record in channel.get("catchup", {}).get("unhandled", []):
                 times = [datetime.fromtimestamp(record[key], timezone.utc).isoformat() for key in ("oldest", "newest")]
                 count = record["message_count"]
+                reason = record["reason"]
+                record_detail = str(record.get("detail") or "")
+                status, label, fix = _catchup_record_grade(reason, record_detail)
+                reason_text = f"{reason} ({record_detail})" if record_detail and record_detail != reason else reason
                 checks.append({
                     "id": f"lark_catchup:{channel['channel_id']}:record:{record['record_id']}",
-                    "label": "Lark catch-up dropped",
-                    "status": "fail",
+                    "label": label,
+                    "status": status,
                     "detail": f"{record['chat_name'] or record['chat_id'] or 'Unknown chat'}: "
                               f"{'an unknown number of' if count is None else count} messages not handled, "
-                              f"{times[0]} – {times[1]}; {record['reason']}",
-                    "fix": "Forward any you still need to Looper, then acknowledge this item in Needs you.",
+                              f"{times[0]} – {times[1]}; {reason_text}",
+                    "fix": fix,
                 })
         return checks
 

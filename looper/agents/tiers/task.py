@@ -51,7 +51,8 @@ from ..message import (
     planner_address,
 )
 from .. import acceptance_result, task_containers
-from ..task_notice import Notice, NotifyTarget, ends_task, notice_text, notify_channel
+from ..task_notice import (Notice, NotifyTarget, annotate_long_result, chat_fact_link, ends_task, notice_text,
+                           notify_channel)
 from .planner import PlannerAgent, closing_note
 
 logger = logging.getLogger(__name__)
@@ -670,6 +671,10 @@ class TaskRouter:
         if ends_task(status) and (notice := self._notice(
                 task, status, summary, branch_line, delivery_summary=payload.get("delivery_summary"),
                 evidence=acceptance_result.ResultEvidence.from_payload(payload.get("acceptance")))) is not None:
+            text = await annotate_long_result(
+                notice.text, task.task_id,
+                link=chat_fact_link(self._dashboard_url, task.task_id, notice.channel, group=notice.target.group))
+            notice = Notice(notice.channel, notice.target, text, channel_id=notice.channel_id)
             payload = {**payload, "notice": notice.payload()}
         if branch_line:  # where a worktree task's work is, for the Manager's completion turn (``completion_events``)
             payload = {**payload, "branch_line": branch_line}

@@ -172,14 +172,14 @@ def test_acknowledged_record_stops_failing_in_the_self_check(tmp_path: Path, mon
     from looper.agents import attention
     from looper.agents.channels.registry import ChannelRegistry
 
-    record = {"record_id": "r1", "chat_id": CHAT, "chat_name": "Synthetic Group", "message_count": 2,
-              "oldest": 100.0, "newest": 200.0, "reason": "too_old"}
+    record = {"record_id": "r1", "chat_id": CHAT, "chat_name": "Synthetic Group", "message_count": None,
+              "oldest": 100.0, "newest": 200.0, "reason": "failure", "detail": "permission"}
     registry = ChannelRegistry(MessageBus(runtime_root=tmp_path))
     monkeypatch.setattr(registry, "list_channels", lambda: [
         {"channel_id": "channel-lark", "catchup": {"windows": [], "unhandled": [record]}}])
     (check,) = registry.catchup_checks()
     assert check["status"] == "fail" and check["id"] == "lark_catchup:channel-lark:record:r1"
-    assert "Synthetic Group" in check["detail"] and "2 messages" in check["detail"]
+    assert "Synthetic Group" in check["detail"] and "permission" in check["label"]
 
     async def settle(acks: list[dict[str, Any]]) -> list[dict[str, str]]:
         async def active(*, kinds: Any = None) -> list[dict[str, Any]]:

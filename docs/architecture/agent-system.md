@@ -12430,9 +12430,11 @@ implementation supplies it and is retested.
   allowlist and attachment handling). When that fails, or the fetched message
   is still over the cap, an allowlisted sender in a direct chat (or in a group,
   when the fetched message @-mentions the bot) gets one short reply per message
-  id, and a `too_large` record (chat, time, message id and size, never the
+  id, and a content-free record (chat, time, message id and size, never the
   content) appears with the catch-up records in system status and the
-  attention list. It
+  attention list: `too_large` only when the fetched message body still exceeds
+  the cap, otherwise the actual fetch failure reason (`permission`,
+  `retry_exhausted`, or `fetch_failed`). It
   handles direct messages (`chat_type` `p2p`) and, in a group chat (`group`),
   only a message that @-mentions the bot: one whose `mentions` hold the bot's
   own open_id (from the bot's info at startup; never a match on names).
@@ -12686,10 +12688,14 @@ implementation supplies it and is retested.
   `system.status.channels.<channel-id>.catchup` reports `pending`, `dropped` and
   `windows` (chat id, start/end epoch seconds, state, attempts, reason and the
   optional thread id and the dropped record's `recorded_at` timestamp); an empty
-  chat id denotes discovery work. Channel health reports the same fields, and
-  system checks show pending windows as warnings and dropped windows as failures.
+  chat id denotes discovery work. Channel health reports the same fields.
+  System checks grade catch-up entries by reason: pending windows and age-skip
+  entries (`too_old`, `stale`, `boundary_expired`) are warnings carrying their
+  reason in the label, while listing/fetch failures (`retry_exhausted`,
+  `permission`, `pagination`, `page_cap`, `fetch_failed`) and confirmed
+  over-size messages (`too_large`) are failures.
   With Needs you enabled, its existing messages section and the operator's `/todo`
-  also list dropped windows so missed messages can be checked and forwarded.
+  list failing catch-up entries (`status: fail`) so missed messages can be checked and forwarded.
   Catch-up items in Attention read only `registry.catchup_checks()`, without
   additional status checks or their PostgreSQL reads. Dropped windows remain visible for
   `DELIVERY_WINDOW` (72 hours) from `recorded_at`; reads filter expired entries
@@ -12735,8 +12741,16 @@ implementation supplies it and is retested.
   are merged, retaining the highest attempt count and the latest recording time.
   Each startup or retry pass logs one INFO
   `lark_catchup` summary: boundary, expired-window flag, chats scanned, messages
-  found, handled, duplicate and too-old skips, failures, `threads_scanned`,
-  `thread_failures`, `thread_roots_capped`, `pending` and `dropped`. The too-old count covers messages
+  found, handled, duplicates, too-old skips, per-message failures, interrupted, ignored (with
+  sub-buckets `ignored_deleted`, `ignored_after_window`, `ignored_not_mentioned`,
+  `ignored_own`, `ignored_not_admitted`, `ignored_silent_or_closed`),
+  `unaccounted`, `chat_failures`, `threads_scanned`, `thread_failures`,
+  `thread_roots_capped`, `pending` and `dropped`. The per-message identity
+  `messages_found = handled + duplicates + too_old + failures + interrupted + ignored`
+  includes messages interrupted by cancellation. Any mismatch sets `unaccounted`
+  to the difference and logs a warning. The accounting warning and counter are
+  log-only diagnostics. `dropped` is not part of this identity and continues to count the
+  72-hour dropped window rows plus empty-key unhandled records. The too-old count covers messages
   older than the recovery start in listed containers, including the first old
   reply that stops a thread listing; root discovery does not count messages.
   Message counts cover

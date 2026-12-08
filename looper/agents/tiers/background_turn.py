@@ -304,6 +304,7 @@ async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *
         if reason is None:
             body = "\n\n".join(part for part in (
                 text, completion_events.link_block(rows, base=self._config.dashboard_url)) if part)
+            body = await _with_long_result_facts(self, rows, body)
             try:
                 outcome, error = await completion_events.send_reply(self._bus, self.agent_address, rows, body,
                                                                     metadata=state.get("chat_record"))
@@ -353,6 +354,64 @@ async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *
                                db_manager_events.FAILING_BATCHES)
         except Exception:
             pass
+
+
+def _completion_fact_link(row: dict[str, Any], base: str) -> str | None:
+    """The address a completion reply's fact line may name: site-relative on the web, absolute only in a chat."""
+    from ..task_notice import Notice, NotifyChannel, chat_fact_link, web_fact_link
+
+    raw = row.get("fallback")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            raw = None
+    item = raw[0] if isinstance(raw, list) and raw and isinstance(raw[0], dict) else {}
+    via = item.get("via")
+    task_id = row.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    if via == "web_thread":
+        return web_fact_link(base, task_id)
+    if via == "notice":
+        notice = Notice.from_payload(item.get("notice"))
+        if notice is None:
+            return None
+        return chat_fact_link(base, task_id, notice.channel, group=notice.target.group)
+    if via == "schedule":
+        parsed = parse_channel_id(row.get("channel_id"))
+        if parsed is None:
+            return None
+        try:
+            channel = NotifyChannel(parsed.channel_type)
+        except ValueError:
+            return None
+        return chat_fact_link(base, task_id, channel, group=row.get("target_kind") == "group")
+    return None
+
+
+async def _with_long_result_facts(agent: Any, rows: list[dict[str, Any]], text: str) -> str:
+    """The completion turn's outgoing text, with one fact line per task whose stored result was not sent.
+
+    No planner lead is inserted. The rest of ``text`` is the manager's reply, not a planner note. The reads share
+    ``LONG_RESULT_TURN_SECONDS``. When that bound expires, fact lines already inserted stay and every task the loop
+    did not finish is left as it would be with no stored result. The expiry is not an error.
+    """
+    from ..task_notice import LONG_RESULT_TURN_SECONDS, annotate_long_result
+
+    base = agent._config.dashboard_url
+    try:
+        async with asyncio.timeout(LONG_RESULT_TURN_SECONDS):
+            # Walk the batch from the end so prepending each fact line preserves old->new order;
+            # when the overall bound expires, the earliest tasks are the ones that lose their fact line.
+            for row in reversed(rows):
+                task_id = row.get("task_id")
+                if not isinstance(task_id, str) or not task_id:
+                    continue
+                text = await annotate_long_result(text, task_id, link=_completion_fact_link(row, base), lead=None)
+    except TimeoutError:
+        return text
+    return text
 
 
 def completion_context(row: dict[str, Any], manager: AgentAddress, batch: uuid.UUID) -> MessageEnvelope:
