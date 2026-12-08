@@ -420,26 +420,47 @@ async def _off_loop(func: Any, /, *args: Any) -> Any:
 
 async def _spawn(program: str, *args: str, env: Mapping[str, str], cwd: Path | None = None,
                  stdin: int = subprocess.DEVNULL, stdout: int = subprocess.PIPE,
-                 stderr: int = subprocess.PIPE) -> subprocess.Popen[bytes]:
+                 stderr: int = subprocess.PIPE, authorize: bool = False) -> subprocess.Popen[bytes]:
     """Start ``program`` off the event-loop thread.
 
     ``asyncio.create_subprocess_exec`` still calls ``Popen`` on the loop thread, and that fork (closing the
     parent's other descriptors) stalls the loop for the whole spawn. A start that does not return within
     ``_SPAWN_SECONDS`` is the same failure as an exec the operating system refused.
+
+    When ``authorize`` is true (outbound sends), ``authorize_send`` runs inside the worker thread
+    immediately before ``subprocess.Popen`` after every wait, so a superseded run never spawns a child.
     """
     box: list[subprocess.Popen[bytes] | BaseException] = []
     started = threading.Event()
+    cancelled = threading.Event()
+    auth_future: list[Any] = []
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
 
     def start() -> None:
         try:
+            if authorize:
+                from .outbound import authorize_send
+
+                fut = asyncio.run_coroutine_threadsafe(ctx.run(authorize_send), loop)
+                auth_future.append(fut)
+                fut.result()
+            if cancelled.is_set():
+                return
             box.append(subprocess.Popen(
                 (program, *args), env=dict(env), cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr))
-        except Exception as exc:
+        except BaseException as exc:
             box.append(exc)
         finally:
             started.set()
 
+    def cancel_auth() -> None:
+        cancelled.set()
+        if auth_future:
+            auth_future[0].cancel()
+
     def reap_if_started() -> None:
+        cancel_auth()
         if not started.wait(_REAP_SECONDS):
             # Still inside the fork. Keep waiting on a daemon so this call can return.
             threading.Thread(target=_reap_when_started, name="lark-cli-reap", daemon=True).start()
@@ -460,14 +481,17 @@ async def _spawn(program: str, *args: str, env: Mapping[str, str], cwd: Path | N
         async with asyncio.timeout(_SPAWN_SECONDS):
             await _off_loop(start)
     except asyncio.TimeoutError:
+        cancel_auth()
         threading.Thread(target=reap_if_started, name="lark-cli-reap", daemon=True).start()
         raise OSError(f"lark-cli did not start within {_SPAWN_SECONDS:g} s") from None
     except asyncio.CancelledError:
+        cancel_auth()
         await _off_loop(reap_if_started)
         raise
     except GeneratorExit:
         # The caller may be an async generator (the event consumer). Awaiting here would make it yield out of
         # GeneratorExit. A daemon thread reaps the child if the fork already happened.
+        cancel_auth()
         threading.Thread(target=reap_if_started, name="lark-cli-reap", daemon=True).start()
         raise
     outcome = box[0]
@@ -555,7 +579,7 @@ async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Pa
         try:
             process = await _spawn(
                 *argv, env=environment(), cwd=cwd, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, authorize=keep_result)
         except OSError as exc:
             raise LarkCliError(f"lark-cli could not start: {exc}", not_sent=True) from None
         try:

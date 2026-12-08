@@ -375,7 +375,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=f"not a Telegram message id: {reply_to!r}", outcome=PostOutcome.REJECTED)
         sent: list[str] = []
         text = self._redact(text)
-        from .outbound import body_post_retry, durable_post
+        from .outbound import SupersededDelivery, body_post_retry, durable_post, superseded_receipt
 
         retry_rejected = True if durable_post.get() else body_post_retry.get()
         if retry_rejected is not None and self._channel_outbox is None:
@@ -390,6 +390,8 @@ class TelegramChannelAdapter(ChannelAdapter):
                          if reply is not None and not sent else {})
                 message = await self._app.bot.send_message(chat_id=chat, text=chunk, **extra)
                 sent.append(str(message.message_id))
+        except SupersededDelivery:
+            return superseded_receipt()
         except Exception as exc:
             error = redact(str(exc))
             logger.warning("telegram: a post to %s failed (%d of its messages sent): %s", target.id, len(sent),

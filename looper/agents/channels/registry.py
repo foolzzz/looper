@@ -310,10 +310,6 @@ class ChannelRegistry:
             text = for_group(text)
         await store_body(proactive, text, channel_id=channel_id, chat=target.id,
                          group=target.group, dedupe_key=record_key or "")
-        from .outbound import current_body_run, superseded_receipt
-
-        if not await current_body_run():
-            return superseded_receipt()
         try:
             receipt = await adapter.post(target, text, reply_to=reply_to, idempotency_key=idempotency_key)
         except Exception:

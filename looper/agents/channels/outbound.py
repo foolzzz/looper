@@ -79,18 +79,35 @@ def superseded_receipt():
     return PostReceipt(False, error="task run was superseded", outcome=PostOutcome.SUPERSEDED)
 
 
-async def current_body_run() -> bool:
-    from ...db.task_delivery import is_current_run
+async def authorize_send(
+    *,
+    owner: tuple[str, int] | None = None,
+    conn: Any = None,
+) -> None:
+    """Authorize a send at its transport's final boundary, raising ``SupersededDelivery`` when stale.
 
-    owner = body_owner.get()
-    return owner is None or await is_current_run(*owner)
-
-
-async def check_platform_run():
+    Every outbound transport calls this single function immediately before leaving the process
+    (or inside the same transaction as the chat INSERT, for Web). A send with no bound task run
+    and no outbox claim check is an ordinary message and is always authorized.
+    """
     check = _platform_check.get()
-    if check is not None:
+    if owner is None and check is not None:
         await check()
-    elif not await current_body_run():
+        return
+    bound = owner if owner is not None else body_owner.get()
+    if bound is None:
+        return
+    task_id, run_no = bound
+    if conn is not None:
+        ok = await conn.fetchval(
+            "SELECT 1 FROM tasks WHERE id = $1 AND run_no = $2 FOR SHARE",
+            task_id, run_no,
+        ) is not None
+    else:
+        from ...db.task_delivery import is_current_run
+
+        ok = await is_current_run(task_id, run_no)
+    if not ok:
         raise SupersededDelivery
 
 
@@ -643,8 +660,8 @@ class Outbox:
         body = dict(row['body'])
         body.pop('answer_preview', None)
         body.update(idempotency_key=row['idempotency_key'], return_id=True)
+        await authorize_send()
         if row.get('task_id') is not None:
-            await check_platform_run()
             row['transport_entered'] = True
         if row['kind'] == 'reply':
             return await self.transport.reply(row['reply_to'], **body)

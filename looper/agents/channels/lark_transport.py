@@ -849,7 +849,7 @@ class GatedLarkTransport:
 
     async def _message(self, kind: str, body: dict[str, Any], reply_to: str | None = None) -> str | None:
         from .base import current_transport_receipt
-        from .outbound import body_post_retry, check_platform_run, derived_key, durable_post
+        from .outbound import body_post_retry, derived_key, durable_post
 
         if body.get("idempotency_key") is not None:
             try:
@@ -858,7 +858,6 @@ class GatedLarkTransport:
                 raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
 
         async def direct():
-            await check_platform_run()
             if reply_to is not None:
                 return await self.inner.reply(reply_to, **body)
             return await self.inner.send(**body)

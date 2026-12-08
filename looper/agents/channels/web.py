@@ -184,12 +184,15 @@ class WebChannelAdapter(ChannelAdapter):
         if isinstance(entry_kind, str):
             saved["entry_kind"] = entry_kind
         receipt = DeliveryReceipt(channel="web", success=True)
-        from .outbound import current_body_run
+        from .outbound import SupersededDelivery, body_owner
 
-        if not await current_body_run():
-            return DeliveryReceipt(channel="web", success=False, outcome=PostOutcome.SUPERSEDED)
+        owner = body_owner.get()
+        if owner is not None:
+            saved["task_run"] = owner
         try:
             await save_message(**saved)
+        except SupersededDelivery:
+            return DeliveryReceipt(channel="web", success=False, outcome=PostOutcome.SUPERSEDED)
         except Exception as exc:
             logger.warning("web: could not add a reply to chat %s", session_id, exc_info=True)
             receipt = DeliveryReceipt(channel="web", success=False, error=f"could not save to chat: {exc}")
