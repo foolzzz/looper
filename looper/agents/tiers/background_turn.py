@@ -402,6 +402,8 @@ async def _with_long_result_facts(agent: Any, rows: list[dict[str, Any]], text: 
     base = agent._config.dashboard_url
     try:
         async with asyncio.timeout(LONG_RESULT_TURN_SECONDS):
+            # Walk the batch from the end so prepending each fact line preserves old->new order;
+            # when the overall bound expires, the earliest tasks are the ones that lose their fact line.
             for row in reversed(rows):
                 task_id = row.get("task_id")
                 if not isinstance(task_id, str) or not task_id:

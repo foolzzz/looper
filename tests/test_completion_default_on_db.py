@@ -5,14 +5,18 @@ earlier behaviour (``skipped``/``off``, the recorded notice sent unchanged)."""
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import logging
+import subprocess
+import sys
 
 import pytest
 
-from looper.agents import chat_settings
-from looper.agents.message import MessageType
-from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind, web_end_text
+from looper.agents import chat_settings, task_notice
+from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
+from looper.agents.task_notice import LONG_RESULT_CHARS, Notice, NotifyChannel, NotifyTarget, TargetKind, web_end_text
+from looper.db import projects, tasks
 from tests.api_manager_support import _manager
 from tests.db_support import DSN, run_db
 from tests.test_completion_turn_db import (REPLY, THREAD, _dm_notice, _drain, _due, _end_and_tell, _events,
@@ -182,5 +186,191 @@ def test_an_expired_long_result_bound_still_sends_the_completion_turn(monkeypatc
             assert calls["n"] >= 2
             assert not any(record.levelno >= logging.ERROR for record in caplog.records)
             assert "the completion turn" not in caplog.text
+
+    run_db(run, monkeypatch, timeout=90)
+
+
+def _origin_main_completion_events():
+    source = subprocess.check_output(
+        ["git", "show", "origin/main:looper/agents/completion_events.py"], text=True)
+    name = "origin_main_completion_events"
+    spec = importlib.util.spec_from_loader(name, loader=None)
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = "looper.agents"
+    sys.modules[name] = module
+    exec(compile(source, "origin/main/looper/agents/completion_events.py", "exec"), module.__dict__)
+    return module
+
+
+def _web_goal_status(task_id: str, title: str, *, thread: str = THREAD) -> MessageEnvelope:
+    return MessageEnvelope.create(
+        source=TASK_ROUTER_ADDRESS, target=MANAGER_ADDRESS, message_type=MessageType.GOAL_STATUS,
+        payload={"task_id": task_id, "goal_id": f"g-{task_id}", "status": "completed",
+                 "summary": "## Done\nadd and sub pass"},
+        correlation_id=f"c-{task_id}",
+        metadata={"task_title": title, "origin_thread": thread, "origin_channel_id": "channel-web"})
+
+
+def test_two_task_completion_batch_attributes_each_length_and_link_in_order(monkeypatch, tmp_path) -> None:
+    """Two tasks with distinct stored lengths (1101 and 2202) each get their own length and link in old->new order."""
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    origin_main_completion = _origin_main_completion_events()
+    task_specs = (("t1", "first", 1101), ("t2", "second", 2202))
+
+    async def run(pool):
+        async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
+            project = await projects.create_project(name="calc", work_dir=str(tmp_path), pool=pool)
+            for task_id, title, length in task_specs:
+                await tasks.create_task(
+                    task_id=task_id, requirement="r", project_id=project["id"], work_dir=str(tmp_path),
+                    status="completed", title=title, pool=pool, manager_id="manager", origin_thread=THREAD)
+                await pool.execute(
+                    "INSERT INTO task_steps (id, task_id, step_index, instruction, status, result) "
+                    "VALUES ($1, $2, 0, 'deliver', 'verified', $3::jsonb)",
+                    f"step-{task_id}", task_id, json.dumps({"summary": "x" * length}))
+                await chat.manager._handle(_web_goal_status(task_id, title))
+            (due,) = await _due(chat.bus)
+            await chat.manager._handle(due)
+            (reply,) = _drain(chat.bus, "channel-web")
+            rows = await _events(pool)
+            main_links = origin_main_completion.link_block(rows, base=chat.manager._config.dashboard_url)
+            main_body = "\n\n".join(part for part in (REPLY.strip(), main_links) if part)
+            first_line, rest_reply = REPLY.split("\n", 1)
+            fact_t1 = "结果共 1101 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t1"
+            fact_t2 = "结果共 2202 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t2"
+            expected_links = "「first」[/#tasks/t1](/#tasks/t1)\n「second」[/#tasks/t2](/#tasks/t2)"
+            assert main_links == expected_links
+            expected = f"{first_line}\n{fact_t1}\n{fact_t2}\n{rest_reply}\n\n{expected_links}"
+            text = reply.payload["text"]
+            assert text == expected
+            assert text.encode() == expected.encode()
+            assert text.index(fact_t1) < text.index(fact_t2) < text.index(rest_reply) < text.index(expected_links)
+            assert text.index("「first」[/#tasks/t1](/#tasks/t1)") < text.index("「second」[/#tasks/t2](/#tasks/t2)")
+            assert "规划者的说明：" not in text
+            stripped = text.replace(f"{fact_t1}\n{fact_t2}\n", "", 1)
+            assert stripped == main_body
+            assert stripped.encode() == main_body.encode()
+
+    run_db(run, monkeypatch, timeout=90)
+
+
+def test_three_task_completion_batch_expiry_drops_earliest_and_reverses_to_main(monkeypatch, tmp_path) -> None:
+    """When the turn bound allows only two reads across three tasks, t3 and t2 keep facts, t1 gets none,
+    and removing the inserted fact lines yields text byte-identical to origin/main's builders."""
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    origin_main_completion = _origin_main_completion_events()
+    task_specs = (("t1", "first", 1101), ("t2", "second", 2202), ("t3", "third", 3303))
+
+    async def run(pool):
+        async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
+            project = await projects.create_project(name="calc", work_dir=str(tmp_path), pool=pool)
+            for task_id, title, length in task_specs:
+                await tasks.create_task(
+                    task_id=task_id, requirement="r", project_id=project["id"], work_dir=str(tmp_path),
+                    status="completed", title=title, pool=pool, manager_id="manager", origin_thread=THREAD)
+                await pool.execute(
+                    "INSERT INTO task_steps (id, task_id, step_index, instruction, status, result) "
+                    "VALUES ($1, $2, 0, 'deliver', 'verified', $3::jsonb)",
+                    f"step-{task_id}", task_id, json.dumps({"summary": "x" * length}))
+                await chat.manager._handle(_web_goal_status(task_id, title))
+            (due,) = await _due(chat.bus)
+
+            real_load = task_notice.load_verified_summary
+            read_order: list[str] = []
+
+            async def bounded_load(task_id: str) -> str | None:
+                read_order.append(task_id)
+                if len(read_order) <= 2:
+                    return await real_load(task_id)
+                await asyncio.sleep(2)
+                return await real_load(task_id)
+
+            monkeypatch.setattr("looper.agents.task_notice.LONG_RESULT_TURN_SECONDS", 0.25)
+            monkeypatch.setattr("looper.agents.task_notice.load_verified_summary", bounded_load)
+            await chat.manager._handle(due)
+
+            (reply,) = _drain(chat.bus, "channel-web")
+            rows = await _events(pool)
+            assert read_order == ["t3", "t2", "t1"]
+            main_links = origin_main_completion.link_block(rows, base=chat.manager._config.dashboard_url)
+            main_body = "\n\n".join(part for part in (REPLY.strip(), main_links) if part)
+            first_line, rest_reply = REPLY.split("\n", 1)
+            fact_t2 = "结果共 2202 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t2"
+            fact_t3 = "结果共 3303 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t3"
+            expected = f"{first_line}\n{fact_t2}\n{fact_t3}\n{rest_reply}\n\n{main_links}"
+            text = reply.payload["text"]
+            assert text == expected
+            assert text.encode() == expected.encode()
+            assert "1101" not in text
+            assert [line for line in text.split("\n") if line.startswith("结果共 ")] == [fact_t2, fact_t3]
+            assert "规划者的说明：" not in text
+            stripped = text.replace(f"{fact_t2}\n{fact_t3}\n", "", 1)
+            assert stripped == main_body
+            assert stripped.encode() == main_body.encode()
+            assert [(row["state"], row["delivery"]) for row in rows] == [("delivered", "sent")] * 3
+
+    run_db(run, monkeypatch, timeout=90)
+
+
+def test_completion_turn_with_short_stored_summary_is_byte_identical_to_origin_main(monkeypatch, tmp_path) -> None:
+    """Baseline contract for _tell_completion: at or below LONG_RESULT_CHARS, the outgoing body is
+    byte-identical to what origin/main builds."""
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    origin_main_completion = _origin_main_completion_events()
+
+    async def run(pool):
+        async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
+            await _task(pool, tmp_path, origin_thread=THREAD)
+            await pool.execute(
+                "INSERT INTO task_steps (id, task_id, step_index, instruction, status, result) "
+                "VALUES ('step-short', 't1', 0, 'deliver', 'verified', $1::jsonb)",
+                json.dumps({"summary": "y" * LONG_RESULT_CHARS}))
+            await _end_and_tell(chat, _goal_status())
+            (reply,) = _drain(chat.bus, "channel-web")
+            rows = await _events(pool)
+            main_links = origin_main_completion.link_block(rows, base=chat.manager._config.dashboard_url)
+            main_body = "\n\n".join(part for part in (REPLY.strip(), main_links) if part)
+            assert main_body == f"{REPLY}\n\n[/#tasks/t1](/#tasks/t1)"
+            assert reply.payload == {"text": main_body, "chat_session_id": THREAD}
+            assert reply.payload["text"].encode() == main_body.encode()
+            assert "结果共" not in reply.payload["text"]
+            assert "规划者的说明：" not in reply.payload["text"]
+
+    run_db(run, monkeypatch, timeout=90)
+
+
+def test_completion_turn_without_chat_notice_target_but_with_web_thread_deliberately_adds_fact_line(
+        monkeypatch, tmp_path) -> None:
+    """Accepted behaviour (not a regression): when a task has no chat notice target (notice=None) but a
+    Web thread is present, _tell_completion deliberately adds the long-result fact line where origin/main did not."""
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    origin_main_completion = _origin_main_completion_events()
+
+    async def run(pool):
+        async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
+            await _task(pool, tmp_path, origin_thread=THREAD, origin_channel_id="channel-web",
+                        chat_id=None, chat_kind=None)
+            await pool.execute(
+                "INSERT INTO task_steps (id, task_id, step_index, instruction, status, result) "
+                "VALUES ('step-long', 't1', 0, 'deliver', 'verified', $1::jsonb)",
+                json.dumps({"summary": "x" * 1500}))
+            envelope = _goal_status(thread=THREAD, notice=None)
+            assert "notice" not in envelope.payload
+            assert envelope.metadata["origin_thread"] == THREAD
+            await _end_and_tell(chat, envelope)
+            (reply,) = _drain(chat.bus, "channel-web")
+            rows = await _events(pool)
+            assert rows[0]["target_kind"] == "web"
+            main_links = origin_main_completion.link_block(rows, base=chat.manager._config.dashboard_url)
+            main_body = "\n\n".join(part for part in (REPLY.strip(), main_links) if part)
+            first_line, rest_reply = REPLY.split("\n", 1)
+            fact = "结果共 1500 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t1"
+            expected = f"{first_line}\n{fact}\n{rest_reply}\n\n[/#tasks/t1](/#tasks/t1)"
+            text = reply.payload["text"]
+            assert reply.payload == {"text": expected, "chat_session_id": THREAD}
+            assert text.encode() == expected.encode()
+            assert text != main_body
+            assert text.replace(f"{fact}\n", "", 1).encode() == main_body.encode()
+            assert "规划者的说明：" not in text
 
     run_db(run, monkeypatch, timeout=90)
