@@ -91,8 +91,8 @@ class FetchMessages:
 class MessagesServer:
     """Bounded scripted SSE replies; unexpected requests are counted and fail visibly."""
 
-    def __init__(self, replies: list[list[str | dict] | Reply]):
-        self.requests: list[dict] = []
+    def __init__(self, replies: list[list[str | dict] | Reply], *, reduce_request=None):
+        self.requests = []
         self.replies = replies
         self.received = threading.Event()
         self._lock = threading.Lock()
@@ -106,9 +106,10 @@ class MessagesServer:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
                 with owner._lock:
                     index = len(owner.requests)
-                    owner.requests.append({"path": self.path, "body": body, "at": time.monotonic_ns(),
-                                           "api_key": self.headers.get("x-api-key"),
-                                           "request_id": self.headers.get("x-looper-request-id")})
+                    record = {"path": self.path, "body": body, "at": time.monotonic_ns(),
+                              "api_key": self.headers.get("x-api-key"),
+                              "request_id": self.headers.get("x-looper-request-id")}
+                    owner.requests.append(record if reduce_request is None else reduce_request(record))
                 owner.received.set()
                 if self.path != "/v1/messages" or index >= len(owner.replies):
                     self.send_error(409, "Unexpected local request")

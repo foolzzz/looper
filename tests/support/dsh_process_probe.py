@@ -21,7 +21,7 @@ VOCABULARY = frozenset({
 })
 
 def _valid(obj) -> bool:
-    return (type(obj) in (bool, int) or (type(obj) is str and obj in VOCABULARY)
+    return (type(obj) is int or (type(obj) is str and obj in VOCABULARY)
             or (type(obj) is dict and all(type(k) is str and k in VOCABULARY and _valid(v) for k, v in obj.items())))
 
 def _match_env(environment: bytes, key_hash: bytes) -> list[bool]:
@@ -73,7 +73,7 @@ def _darwin_environ(libc, pid: int) -> bytes | None:
     return b"\0".join(data.raw[4:size.value].partition(b"\0")[2].lstrip(b"\0").split(b"\0", argc)[argc:])
 
 def _ps(*args: str) -> list[bytes]:
-    return subprocess.check_output(("ps", *args), env={**os.environ, "LC_ALL": "C"}, stderr=subprocess.DEVNULL).split(b"\n")
+    return subprocess.check_output(("/bin/ps", *args), env={"LC_ALL": "C"}, stderr=subprocess.DEVNULL).split(b"\n")
 
 def _darwin_probe(key_hash: bytes, shell_pid: int, gateway: int):
     env_rows = _ps("-E", "-ww", "-x", "-o", "pid=", "-o", "command=")
@@ -110,7 +110,8 @@ def _run(argv: list[str]) -> dict:
         kinship[kind], synthetic["yes"], synthetic["no"] = kinship[kind] + len(matched), synthetic["yes"] + yes, synthetic["no"] + len(matched) - yes
     vis = "unsupported" if counts[3] == UNSUPPORTED else ("read_failed" if counts[3] > 0 else "verified_zero")
     other_u = max(0, unreadable - max(counts[3], 0)) if (has_hits or (plat != "darwin" and counts[3] > 0)) else 0
-    return {"status": "ok", "platform": plat, "has_hits": has_hits, "key_hits": counts[0], "token_hits": counts[1],
+    return {"status": "ok", "platform": plat, "has_hits": "yes" if has_hits else "no",
+            "key_hits": counts[0], "token_hits": counts[1],
             "fd_hits": counts[2], "unreadable_chain": counts[3], "unreadable_other": other_u,
             "chain_visibility": vis, "kinship": kinship, "synthetic": synthetic}
 

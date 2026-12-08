@@ -10,9 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shlex
-import shutil
-import subprocess
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -23,88 +20,37 @@ import pytest
 
 from looper.agents.runtimes import dsh_sdk_composition as sdk
 from looper.agents.runtimes.dsh_sdk import SdkCapability, SessionManager, set_capability
-from tests.dsh_installed_stand_in import MessagesServer, Reply, tool
+from tests.dsh_installed_stand_in import Reply, tool
+from tests.support.dsh_gateway_diagnostics import (
+    KEY,
+    MessagesServer,
+    _PROBE_SCRIPT,
+    _parse_probe_stdout,
+    _probe_command,
+    _probe_report,
+    _run_probe,
+    _run_probe_cmd,
+    _valid_probe_report,
+    _valid_probe_tokens,
+    check_log,
+    check_pytest_failure,
+    decode_request_checks,
+    inspect_target,
+    prompt_session,
+    queue_probe,
+    resolve_installation,
+    run_probe_python,
+    start_session as _start,
+    submit_after_turn,
+    write_failure_case,
+    write_request_failure_case,
+)
 
 _installed_dsh = pytest.mark.skipif(
     os.environ.get("LOOPER_TEST_INSTALLED_DSH") != "1",
     reason="Installed dsh verification requires LOOPER_TEST_INSTALLED_DSH=1",
 )
-KEY = "synthetic-offline-key"
-MODEL = "deepseek-flash"
 _UNSUPPORTED = -1
-_PROBE_SCRIPT = Path(__file__).resolve().parent / "support" / "dsh_process_probe.py"
-_PROBE_VOCABULARY = frozenset({
-    "status", "platform", "has_hits", "key_hits", "token_hits", "fd_hits",
-    "unreadable_chain", "unreadable_other", "chain_visibility", "kinship", "synthetic",
-    "ok", "probe_error", "darwin", "linux", "other", "unsupported", "read_failed", "verified_zero",
-    "gateway", "descendant", "unrelated", "unknown", "yes", "no",
-})
-_REPORT_KEYS = frozenset({
-    "status", "platform", "has_hits", "key_hits", "token_hits", "fd_hits",
-    "unreadable_chain", "unreadable_other", "chain_visibility", "kinship", "synthetic",
-})
-_KINSHIP_KEYS = frozenset({"gateway", "descendant", "unrelated", "unknown"})
-_SYNTHETIC_KEYS = frozenset({"yes", "no"})
-
-
-def _valid_probe_tokens(obj):
-    if type(obj) in (bool, int):
-        return True
-    if type(obj) is str:
-        return obj in _PROBE_VOCABULARY
-    return type(obj) is dict and all(type(k) is str and k in _PROBE_VOCABULARY and _valid_probe_tokens(v) for k, v in obj.items())
-
-
-def _valid_probe_report(report):
-    if type(report) is not dict or set(report) != _REPORT_KEYS:
-        return False
-    if report["status"] != "ok" or report["platform"] not in ("darwin", "linux", "other"):
-        return False
-    if type(report["has_hits"]) is not bool:
-        return False
-    if report["chain_visibility"] not in ("unsupported", "read_failed", "verified_zero"):
-        return False
-    int_keys = ("key_hits", "token_hits", "fd_hits", "unreadable_chain", "unreadable_other")
-    if any(type(report[k]) is not int for k in int_keys):
-        return False
-    kinship, synthetic = report["kinship"], report["synthetic"]
-    if type(kinship) is not dict or set(kinship) != _KINSHIP_KEYS or any(type(v) is not int for v in kinship.values()):
-        return False
-    return type(synthetic) is dict and set(synthetic) == _SYNTHETIC_KEYS and all(type(v) is int for v in synthetic.values())
-
-
-def _parse_probe_stdout(text):
-    lines = text.splitlines()
-    if len(lines) != 1:
-        return "multiline", None
-    try:
-        parsed = json.loads(lines[0])
-    except (ValueError, RecursionError):
-        return "invalid_json", None
-    if type(parsed) is not dict or not _valid_probe_tokens(parsed):
-        return "invalid_vocabulary", None
-    if parsed == {"status": "probe_error"}:
-        return "probe_error", parsed
-    if _valid_probe_report(parsed):
-        return "ok", parsed
-    return "invalid_schema", None
-
-
-def _run_probe_cmd(cmd, *, timeout=15, shell=False):
-    try:
-        proc = subprocess.run(
-            cmd, shell=shell, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as exc:
-        return "timeout", -1, None, len(exc.output) if exc.output is not None else 0
-    status, report = _parse_probe_stdout(proc.stdout)
-    return status, proc.returncode, report, len(proc.stdout)
-
-
-def _run_probe(*args, timeout=15):
-    return _run_probe_cmd([sys.executable, str(_PROBE_SCRIPT), *args], timeout=timeout)
 
 
 def _assert_probe_ok(status, returncode, report, out_len):
@@ -112,89 +58,6 @@ def _assert_probe_ok(status, returncode, report, out_len):
         f"Process probe failed: status={status} returncode={returncode} stdout_len={out_len}"
     )
     return report
-
-
-def _wait_ready(process):
-    line = process.stdout.readline()
-    return ("ready" if line == b"ready\n" else "not_ready"), len(line)
-
-
-def _check_dsh_version(executable, expected, *, timeout=15):
-    try:
-        proc = subprocess.run(
-            [executable, "--version"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as exc:
-        return "timeout", len(exc.output) if exc.output is not None else 0
-    out_len = len(proc.stdout)
-    if proc.returncode != 0:
-        return "nonzero", out_len
-    if proc.stdout.strip().removeprefix("dsh ") != expected:
-        return "mismatch", out_len
-    return "ok", out_len
-
-
-def _check_active(composition):
-    path = composition.layout.root / "stderr.log"
-    try:
-        length = path.stat().st_size
-        composition.require_active(stderr=path.read_text(errors="replace"))
-    except OSError:
-        return "missing", 0
-    except sdk.PluginInactive:
-        return "inactive", length
-    except Exception:
-        return "check_error", length
-    return "active", length
-
-
-def _assert_active(composition):
-    status, length = _check_active(composition)
-    assert status == "active", f"DSH session active check failed: status={status} log_len={length}"
-
-
-def _check_log_absent(path, marker):
-    try:
-        length = path.stat().st_size
-        present = marker.encode() in path.read_bytes()
-    except OSError:
-        return "missing", 0
-    return ("present" if present else "absent"), length
-
-
-def _assert_log_absent(path, marker):
-    status, length = _check_log_absent(path, marker)
-    assert status == "absent", f"Unexpected marker in session log: status={status} log_len={length}"
-
-
-def _check_pytest_failure_redaction(test_file, message, forbidden, *, timeout=30, showlocals=False):
-    repo_root = str(Path(__file__).resolve().parents[1])
-    cmd = [sys.executable, "-m", "pytest", "--noconftest", "--rootdir", str(test_file.parent),
-           "-o", "addopts=", "--tb=long", "--color=no", *(["--showlocals"] if showlocals else []), str(test_file)]
-    try:
-        proc = subprocess.run(
-            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=timeout, env={**os.environ, "PYTHONPATH": repo_root},
-        )
-    except subprocess.TimeoutExpired as exc:
-        return "timeout", -1, len(exc.output) if exc.output is not None else 0
-    out_len = len(proc.stdout)
-    if proc.returncode != pytest.ExitCode.TESTS_FAILED:
-        return "wrong_exit", proc.returncode, out_len
-    if message not in proc.stdout:
-        return "missing_message", proc.returncode, out_len
-    if any(part in proc.stdout for part in forbidden):
-        return "leaked", proc.returncode, out_len
-    return "ok", proc.returncode, out_len
-
-
-def _probe_command(process):
-    return (
-        shlex.join((sys.executable, str(_PROBE_SCRIPT), "--gateway-pid", str(process.pid), "--shell-pid"))
-        + ' "$$" 2>/dev/null'
-    )
 
 
 @pytest.fixture(autouse=True)
@@ -210,15 +73,13 @@ def _one_real_dsh_at_a_time():
 
 @pytest.fixture
 def installation():
-    executable, node = shutil.which("dsh"), shutil.which("node")
-    if not executable or not node:
-        pytest.skip(f"GAP: installed dsh {sdk.SUPPORTED_VERSION} and Node are required; no replacement/download")
-    status, out_len = _check_dsh_version(executable, sdk.SUPPORTED_VERSION)
+    status, out_len, handle = resolve_installation(sdk.SUPPORTED_VERSION)
     if status != "ok":
         pytest.skip(
-            f"GAP: exact dsh {sdk.SUPPORTED_VERSION} unavailable (status={status} stdout_len={out_len}); no substitution"
+            f"GAP: exact dsh {sdk.SUPPORTED_VERSION} and Node required (status={status} stdout_len={out_len}); "
+            "no substitution"
         )
-    return executable, node
+    return handle
 
 
 @pytest.fixture
@@ -228,53 +89,6 @@ def manager(tmp_path):
     yield manager
     manager.close()
     set_capability(previous)
-
-
-def _inherited(installation):
-    return {"PATH": os.pathsep.join((str(Path(installation[1]).parent), os.defpath, "/bin", "/usr/bin")),
-            "LANG": "en_US.UTF-8", "NO_COLOR": "1"}
-
-
-def _start(tmp_path, installation, manager, upstream, *, gateway=True, session="wgw1", **register):
-    workspace = tmp_path / "workspace"
-    workspace.mkdir(exist_ok=True)
-    if gateway:
-        grant = manager.gateway.register(session, upstream=upstream.url, api_key=KEY, model=MODEL,
-                                         tools=sdk.WORKER_TOOLS, turn_open=lambda: manager.turn_open(session),
-                                         **register)
-        composition = sdk.compose(root=manager.session_path(session), role="worker", route="deepseek-official",
-                                  model=MODEL, base_url=grant.base_url, workspace=workspace, gateway=True,
-                                  inherited=_inherited(installation))
-        secret = grant.token.encode()
-    else:  # the launch this change replaced: the key in the process environment (a positive control)
-        grant, secret = None, None
-        composition = sdk.compose(root=manager.session_path(session), role="worker", route="deepseek-official",
-                                  model=MODEL, base_url=upstream.url, workspace=workspace,
-                                  binding={sdk.KEY_ENV: KEY}, inherited=_inherited(installation))
-    process = manager.start(session, cwd=workspace, provider="deepseek-official", model=MODEL, role="worker",
-                            composition=composition, executable=installation[0], secret=secret)
-    return grant, composition, process
-
-
-def _tool_results(requests):
-    # Keep malformed request data out of pytest's traceback arguments.
-    try:
-        found = []
-        for message in requests[-1]["body"]["messages"]:
-            for block in message["content"] if isinstance(message["content"], list) else []:
-                if block.get("type") == "tool_result":
-                    content = block["content"]
-                    found.append(content if type(content) is str else "".join(p.get("text", "") for p in content))
-        return found
-    except (AttributeError, IndexError, KeyError, TypeError):
-        return []
-
-
-def _probe_report(requests):
-    results = _tool_results(requests)
-    if len(results) != 1:
-        return "wrong_result_count", None
-    return _parse_probe_stdout(results[0])
 
 
 def _counts(status, report):
@@ -330,78 +144,44 @@ def _synthetic_report(**overrides):
 ], ids=["no-result", "two-results", "invalid-json", "probe-error"])
 def test_probe_failure_traceback_redacts_request(outputs, message, tmp_path):
     marker = "CoordSyntheticMarker9x7"
-    requests = [{"api_key": marker, "body": {"messages": [{"content": [
+    body = {"messages": [{"content": [
         {"type": "tool_result", "content": output} for output in outputs
-    ]}]}}]
-    test_file = tmp_path / "test_probe_failure.py"
-    test_file.write_text(
-        "from tests.test_dsh_sdk_gateway_installed import _counts, _probe_report\n"
-        f"REQUESTS = {requests!r}\n"
-        "def test_probe_failure():\n"
-        "    requests = REQUESTS\n"
-        "    _counts(*_probe_report(requests))\n"
-    )
+    ]}]}
+    test_file = write_request_failure_case(tmp_path, body, marker)
     forbidden = (
-        "requests = [", marker, hashlib.sha256(marker.encode()).hexdigest(),
+        marker, hashlib.sha256(marker.encode()).hexdigest(),
         *(marker[i:i + 5] for i in range(len(marker) - 4)),
     )
-    status, rc, out_len = _check_pytest_failure_redaction(test_file, f"AssertionError: {message}", forbidden)
+    status, rc, out_len = check_pytest_failure(test_file, f"AssertionError: {message}", forbidden, showlocals=True)
     assert status == "ok", f"Probe redaction check failed: status={status} returncode={rc} stdout_len={out_len}"
 
 
-@pytest.mark.parametrize("case", ["require_active", "stderr_log_marker", "subprocess_timeout"])
-def test_machine_data_paths_redact_on_failure(case, tmp_path):
-    secret = "Qz8K2vRn5Tb7Xm4Lp9Hs"
-    test_file = tmp_path / f"test_{case}_failure.py"
-    if case == "require_active":
-        (tmp_path / "stderr.log").write_text(f"did not activate {secret}\n")
-        test_file.write_text(
-            "from pathlib import Path\n"
-            "from looper.agents.runtimes import dsh_sdk_composition as sdk\n"
-            "from tests.test_dsh_sdk_gateway_installed import _assert_active\n"
-            "def test_fail():\n"
-            f"    comp = sdk.SdkComposition(sdk.SdkLayout(Path({str(tmp_path)!r})), [], {{}}, (), '', '')\n"
-            "    _assert_active(comp)\n"
-        )
-        expected = "status=inactive log_len="
-    elif case == "stderr_log_marker":
-        (tmp_path / "stderr.log").write_text(f"LOOPER_GATEWAY {secret}\n")
-        test_file.write_text(
-            "from pathlib import Path\n"
-            "from tests.test_dsh_sdk_gateway_installed import _assert_log_absent\n"
-            "def test_fail():\n"
-            f"    _assert_log_absent(Path({str(tmp_path / 'stderr.log')!r}), 'LOOPER_GATEWAY')\n"
-        )
-        expected = "status=present log_len="
-    else:
-        slow = tmp_path / "slow.py"
-        slow.write_text(
-            f"import sys, time\nprint({secret!r}, flush=True)\n"
-            f"print({secret!r}, file=sys.stderr, flush=True)\ntime.sleep(5)\n"
-        )
-        test_file.write_text(
-            "import sys\n"
-            "from tests.test_dsh_sdk_gateway_installed import _assert_probe_ok, _run_probe_cmd\n"
-            "def test_fail():\n"
-            f"    _assert_probe_ok(*_run_probe_cmd([sys.executable, {str(slow)!r}], timeout=0.2))\n"
-        )
-        expected = "status=timeout returncode=-1 stdout_len="
-    forbidden = (secret, *(secret[i:i + 5] for i in range(len(secret) - 4)))
-    status, rc, out_len = _check_pytest_failure_redaction(test_file, expected, forbidden, showlocals=True)
-    assert status == "ok", f"Machine-data path {case} leaked or missed message: status={status} rc={rc} stdout_len={out_len}"
+def _assert_active(composition):
+    status, length = check_log(composition, "active")
+    assert status == "active", f"DSH session active check failed: status={status} log_len={length}"
 
 
-def test_dsh_version_timeout_converts_to_status_and_length(tmp_path):
-    secret = "VersionSecretTimeout8k4"
-    script = tmp_path / "slow_dsh.py"
-    script.write_text(
-        f"import sys, time\nprint({secret!r}, flush=True)\nprint({secret!r}, file=sys.stderr, flush=True)\ntime.sleep(5)\n"
-    )
-    wrapper = tmp_path / "slow_dsh"
-    wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"$@\"\n")
-    wrapper.chmod(0o700)
-    status, out_len = _check_dsh_version(str(wrapper), sdk.SUPPORTED_VERSION, timeout=0.2)
-    assert status == "timeout" and out_len >= 0
+def _assert_log_absent(composition):
+    status, length, present = check_log(composition, "old_marker")
+    assert status == "absent" and not present, f"Unexpected marker in session log: status={status} log_len={length}"
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("require_active", "status=inactive log_len="),
+    ("stderr_log_marker", "status=present log_len="),
+    ("subprocess_timeout", "status=timeout returncode=-1 stdout_len="),
+    ("subprocess_nonzero", "status=invalid_json returncode=7 stdout_len="),
+    ("target_not_ready", "status=not_ready stdout_len="),
+    ("version_timeout", "status=timeout stdout_len="),
+    ("version_mismatch", "status=mismatch stdout_len="),
+    ("pytest_timeout", "status=timeout returncode=-1 stdout_len="),
+])
+def test_machine_data_paths_redact_on_failure(case, expected, tmp_path):
+    marker = "Qz8K2vRn5Tb7Xm4Lp9Hs"
+    test_file = write_failure_case(tmp_path, case, marker)
+    forbidden = (marker, *(marker[i:i + 5] for i in range(len(marker) - 4)))
+    status, rc, out_len = check_pytest_failure(test_file, expected, forbidden, showlocals=True)
+    assert status == "ok", f"Machine-data path {case}: status={status} rc={rc} stdout_len={out_len}"
 
 
 def test_probe_report_accepts_malformed_requests_without_raising():
@@ -420,16 +200,9 @@ def test_probe_failure_note_discards_untrusted_payload_fields(field):
 
 
 def test_probe_diagnostics_positive_control():
-    with subprocess.Popen(
-        [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
-        env={sdk.KEY_ENV: KEY}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as process:
-        try:
-            ready_status, ready_len = _wait_ready(process)
-            assert ready_status == "ready", f"Probe target did not start: status={ready_status} len={ready_len}"
-            report = _assert_probe_ok(*_run_probe_cmd(_probe_command(process), shell=True))
-        finally:
-            process.stdin.close()
+    ready_status, ready_len, result = inspect_target("positive")
+    assert ready_status == "ready", f"Probe target did not start: status={ready_status} stdout_len={ready_len}"
+    report = _assert_probe_ok(*result)
     assert report["has_hits"] is True
     assert report["key_hits"] >= 1
     assert report["kinship"]["gateway"] == 1
@@ -439,38 +212,18 @@ def test_probe_diagnostics_positive_control():
 
 
 def test_probe_hostile_environment_emits_only_vocabulary_tokens():
-    hostile_name = 'HostileEnv_Qz8K2vRn5Tb7Xm4Lp9Hs\n"quote"_sdkgw_name'
-    hostile_value = 'HostileVal_A9xB8cD7eF6gH5iJ4kL3=eq\n"quote"_sdkgw_tok123456'
-    with subprocess.Popen(
-        [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
-        env={"PATH": os.environ.get("PATH", ""), hostile_name: hostile_value},
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as process:
-        try:
-            ready_status, ready_len = _wait_ready(process)
-            assert ready_status == "ready", f"Hostile env target did not start: status={ready_status} len={ready_len}"
-            report = _assert_probe_ok(*_run_probe("--gateway-pid", str(process.pid), "--shell-pid", str(os.getpid())))
-        finally:
-            process.stdin.close()
+    ready_status, ready_len, result = inspect_target("hostile_env")
+    assert ready_status == "ready", f"Hostile env target did not start: status={ready_status} stdout_len={ready_len}"
+    report = _assert_probe_ok(*result)
     assert _valid_probe_tokens(report)
     assert report["has_hits"] is True and report["token_hits"] >= 1
     assert report["kinship"]["gateway"] >= 1 and report["synthetic"]["no"] >= 1
 
 
 def test_probe_hostile_process_name_emits_only_vocabulary_tokens(tmp_path):
-    hostile_bin = tmp_path / 'hostile_proc_Qz8K2vRn5Tb7Xm4Lp9Hs=eq\n"quote"_sdkgw_bin'
-    hostile_bin.symlink_to(sys.executable)
-    with subprocess.Popen(
-        [str(hostile_bin), "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
-        env={"PATH": os.environ.get("PATH", ""), sdk.KEY_ENV: KEY},
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as process:
-        try:
-            ready_status, ready_len = _wait_ready(process)
-            assert ready_status == "ready", f"Hostile proc target did not start: status={ready_status} len={ready_len}"
-            report = _assert_probe_ok(*_run_probe("--gateway-pid", str(process.pid), "--shell-pid", str(os.getpid())))
-        finally:
-            process.stdin.close()
+    ready_status, ready_len, result = inspect_target("hostile_name", directory=tmp_path)
+    assert ready_status == "ready", f"Hostile proc target did not start: status={ready_status} stdout_len={ready_len}"
+    report = _assert_probe_ok(*result)
     assert _valid_probe_tokens(report)
     assert report["has_hits"] is True and report["key_hits"] >= 1
     assert report["kinship"]["gateway"] == 1 and report["synthetic"]["yes"] >= 1
@@ -484,7 +237,7 @@ def test_probe_error_path_emits_probe_error_without_traceback():
         "mod._run = lambda argv: (_ for _ in ()).throw(RuntimeError('HostileErrorText_Qz8K2vRn5Tb7')); "
         "raise SystemExit(mod.main(['--gateway-pid', '1', '--shell-pid', '1']))"
     )
-    status, rc, report, out_len = _run_probe_cmd([sys.executable, "-c", runner, str(_PROBE_SCRIPT)])
+    status, rc, report, out_len = run_probe_python(runner)
     assert status == "probe_error" and rc != 0
     assert report == {"status": "probe_error"}
     assert out_len == len('{"status": "probe_error"}\n')
@@ -495,7 +248,7 @@ def test_probe_error_path_emits_probe_error_without_traceback():
         "mod._run = lambda argv: {'status': 'ok', 'leak': 'HostileValue_Qz8K2v'}; "
         "raise SystemExit(mod.main(['--gateway-pid', '1', '--shell-pid', '1']))"
     )
-    leak_status, leak_rc, leak_report, leak_len = _run_probe_cmd([sys.executable, "-c", leak_runner, str(_PROBE_SCRIPT)])
+    leak_status, leak_rc, leak_report, leak_len = run_probe_python(leak_runner)
     assert leak_status == "probe_error" and leak_rc != 0 and leak_report == {"status": "probe_error"}
     assert leak_len == len('{"status": "probe_error"}\n')
     bad_status, bad_rc, bad_report, _ = _run_probe("--unknown-flag", "1")
@@ -518,6 +271,46 @@ def test_linux_probe_diagnostics_follow_parent_pids(tmp_path):
     assert report["unreadable_other"] == 0 and report["chain_visibility"] == "verified_zero"
     assert report["kinship"] == {"gateway": 0, "descendant": 1, "unrelated": 1, "unknown": 0}
     assert report["synthetic"] == {"yes": 1, "no": 1}
+
+
+def test_probe_hostile_procfs_record_preserves_wire_shape(tmp_path):
+    # execve forbids embedded NULs. A synthetic procfs record exercises the
+    # actual byte reader with the NUL separators as well as a 64 KiB value.
+    hostile = b'Qz8K2vRn5Tb7Xm4Lp9Hs"\n::set-output' + b'{"a":0}' * 9363
+    directory = tmp_path / "21"
+    directory.mkdir()
+    (directory / "status").write_bytes(f"Name:\tpython\nPPid:\t0\nUid:\t{os.geteuid()}\n".encode())
+    (directory / "comm").write_bytes(hostile + b"\0\n")
+    (directory / "environ").write_bytes(hostile + b"=" + hostile + b"_sdkgw_fixture\0")
+    report = _assert_probe_ok(*_run_probe("--gateway-pid", "21", "--shell-pid", "21", "--proc-root", str(tmp_path)))
+    assert report["token_hits"] == 1 and report["synthetic"] == {"yes": 0, "no": 1}
+
+
+def test_messages_peer_keeps_only_reduced_request_data():
+    marker = 'Qz8K2vRn5Tb7Xm4Lp9Hs"\n::set-output'
+    body = {"messages": [{"content": [{"type": "tool_result", "content": marker}]}]}
+    with MessagesServer([["done"]]) as upstream:
+        response = httpx.post(upstream.url + "/v1/messages", json=body, headers={"x-api-key": "fixture"}, trust_env=False)
+    assert response.status_code == 200
+    assert _probe_report(upstream.requests) == ("multiline", None)
+    assert marker[:5] not in repr(upstream.requests)
+
+
+@pytest.mark.parametrize(("key_matches", "token_present"), [(True, False), (False, True)])
+def test_messages_peer_preserves_key_and_token_checks(key_matches, token_present):
+    token = "fixture-token-for-receiver"
+    key = KEY if key_matches else "fixture-wrong-key"
+    with MessagesServer([["done"]]) as upstream:
+        upstream.set_token(token)
+        status = httpx.post(
+            upstream.url + "/v1/messages", json={"text": token if token_present else "fixture"},
+            headers={"x-api-key": key}, timeout=10, trust_env=False,
+        ).status_code
+    assert status == 200
+    grant, projection = decode_request_checks(SimpleNamespace(token=token), upstream)
+    assert (projection.requests[0]["api_key"] == KEY) is key_matches
+    assert (grant.token in json.dumps(projection.requests)) is token_present
+    assert token not in repr(upstream.requests)
 
 
 @pytest.mark.parametrize("parent", [19, 21], ids=["missing-parent", "self-cycle"])
@@ -609,17 +402,17 @@ def test_darwin_unreadable_chain_does_not_gate_probe(tmp_path, monkeypatch, gate
 @pytest.mark.installed
 @_installed_dsh
 def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_path, installation, manager):
-    replies = []
-    with MessagesServer([replies, ["done"]]) as upstream:
+    with MessagesServer([[], ["done"]]) as upstream:
         grant, composition, process = _start(tmp_path, installation, manager, upstream)
-        replies.append(tool("bash", {"description": "probe", "command": _probe_command(process)}))
-        manager.prompt("wgw1", "go", timeout=120)
+        queue_probe(upstream, _probe_command, process)
+        prompt_session(manager)
         status, report = _probe_report(upstream.requests)
         key, token, fd, unreadable = _counts(status, report)
         _assert_readable(unreadable)
     try:
         assert (key, token) == (0, 0), "the provider key or the token is readable from the process table"
         assert fd >= 1, "the probe cannot see the dsh process environment, so it proves nothing"
+        grant, upstream = decode_request_checks(grant, upstream)
         assert [r["api_key"] for r in upstream.requests] == [KEY, KEY]
         assert grant.token not in json.dumps(upstream.requests)
     except AssertionError as error:
@@ -633,11 +426,10 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_pat
 @_installed_dsh
 def test_the_probe_finds_a_key_that_is_in_the_environment(tmp_path, installation, manager):
     """Positive control for the test above, and the mutation: put the key back in the environment and it goes red."""
-    replies = []
-    with MessagesServer([replies, ["done"]]) as upstream:
+    with MessagesServer([[], ["done"]]) as upstream:
         _, _, process = _start(tmp_path, installation, manager, upstream, gateway=False)
-        replies.append(tool("bash", {"description": "probe", "command": _probe_command(process)}))
-        manager.prompt("wgw1", "go", timeout=120)
+        queue_probe(upstream, _probe_command, process)
+        prompt_session(manager)
         key, _, fd, unreadable = _counts(*_probe_report(upstream.requests))
     _assert_readable(unreadable)
     assert key >= 1 and fd == 0
@@ -650,13 +442,13 @@ def test_every_request_of_a_real_turn_is_admitted_metered_and_forwarded_with_the
                Reply(["done"], usage={"input": 20, "output": 7})]
     with MessagesServer(replies) as upstream:
         grant, composition, _ = _start(tmp_path, installation, manager, upstream, max_requests=10)
-        manager.prompt("wgw1", "go", timeout=120)
+        prompt_session(manager)
         meter = manager.gateway.usage("wgw1")
-        names = sorted(item["name"] for item in upstream.requests[0]["body"]["tools"])
+        names = list(upstream.requests[0].tool_names)
     assert names == sorted(sdk.WORKER_TOOLS)
     assert (meter["requests"], meter["completed"], meter["input_tokens"], meter["output_tokens"]) == (2, 2, 31, 12)
     assert meter["refused"] == {} and meter["upstream_errors"] == 0
-    _assert_log_absent(composition.layout.root / "stderr.log", "LOOPER_GATEWAY")
+    _assert_log_absent(composition)
 
 
 @pytest.mark.installed
@@ -664,11 +456,10 @@ def test_every_request_of_a_real_turn_is_admitted_metered_and_forwarded_with_the
 def test_a_request_after_the_turn_is_refused_by_the_gateway_with_the_sessions_own_token(tmp_path, installation, manager):
     with MessagesServer([["done"]]) as upstream:
         grant, _, _ = _start(tmp_path, installation, manager, upstream)
-        manager.prompt("wgw1", "go", timeout=120)
+        prompt_session(manager)
         assert len(upstream.requests) == 1
-        response = httpx.post(grant.base_url + "/v1/messages", headers={"x-api-key": grant.token}, timeout=10,
-                              content=json.dumps({"model": MODEL, "messages": []}), trust_env=False)
-    assert response.status_code == 403 and response.json()["error"]["reason"] == "no_turn"
+        status, refused = submit_after_turn(grant)
+    assert status == 403 and refused
     assert len(upstream.requests) == 1
 
 
