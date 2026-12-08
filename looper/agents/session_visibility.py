@@ -107,6 +107,7 @@ OPERATOR_GROUP_DENIED_TOOLS = frozenset({
     "looper_memory_propose", "looper_reminder_list", "looper_reminder_cancel",
     "looper_intents_recognize", "looper_task_hold",
     "looper_attention_ack", "looper_attention_undo", "looper_attention_list",  # the operator's list is theirs, not the group's
+    "looper_skill_propose",  # a proposal reads whether a project skill exists, and which version
     "looper_config_export"})  # the export carries the persona's private fields (address, notes)
 SHARED_SPEAKERS_NOTE = "Several people may speak in this session; each message is labelled with its speaker."
 

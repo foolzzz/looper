@@ -397,12 +397,15 @@ def test_group_intent_receipt_omits_private_names(monkeypatch, outcome):
     ("looper_intents_recognize", {"action": "status", "recognition": 1}),
     ("looper_reminder_cancel", {"id": 1}),
     ("looper_task_hold", {"action": "view", "task_id": "task-synthetic"}),
+    ("looper_skill_propose", {"project": "sample", "action": "create", "name": "n", "description": "d",
+                              "content": "c", "why": "w"}),
 ])
 @pytest.mark.parametrize("entry", ["list", "call", "confirmed"])
 def test_private_tools_refused_in_group_at_each_entry(monkeypatch, tool_name, arguments, entry):
-    from looper.agents.ops import intents_recognize, reminders, task_hold
+    from looper.agents.ops import intents_recognize, reminders, skill_proposals, task_hold
 
-    tools = {tool.name: tool for tool in (intents_recognize.TOOL, *reminders.TOOLS, task_hold.TOOL)}
+    tools = {tool.name: tool for tool in (
+        intents_recognize.TOOL, *reminders.TOOLS, task_hold.TOOL, skill_proposals.TOOL)}
     tool = tools[tool_name]
     run = AsyncMock(return_value={"private": True})
     tool = replace(tool, run=run)
