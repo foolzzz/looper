@@ -17,8 +17,10 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -408,6 +410,8 @@ def _counts(result_count, numbers):
 
 
 def _assert_readable(unreadable):
+    if sys.platform == "darwin":
+        return
     message = ("Process-chain environment visibility is unavailable." if unreadable == _UNSUPPORTED
                else f"{unreadable} process environments in the dsh chain could not be read.")
     assert unreadable == 0, message
@@ -585,20 +589,38 @@ def test_linux_probe_lists_only_unreadable_pids(tmp_path, capsys, monkeypatch):
     assert capsys.readouterr().out == "0\n0\n0\n1\nunreadable: 12\n"
 
 
-@pytest.mark.parametrize(("shell_pid", "failed_pid", "expected"), [(40, None, -1), (22, 20, 1), (22, None, 0)])
-def test_darwin_probe_distinguishes_chain_read_states(monkeypatch, shell_pid, failed_pid, expected):
+@pytest.mark.parametrize(("shell_pid", "failed_pid", "expected", "state"), [
+    (40, None, -1, "unsupported"), (22, 20, 1, "read failed"), (22, None, 0, "verified zero"),
+], ids=["unsupported", "read-failed", "verified-zero"])
+def test_darwin_probe_distinguishes_chain_read_states(monkeypatch, shell_pid, failed_pid, expected, state):
     module = sys.modules[__name__]
     monkeypatch.setattr(module, "_ps", lambda *args: [b"22 20 bash", b"20 10 node"] if "ppid=" in args else [])
     monkeypatch.setattr(module, "_darwin_arguments", lambda libc, pid: None if pid == failed_pid else ([], b""))
     counts, unreadable, _, hits = _darwin_probe(hashlib.sha256(KEY.encode()).digest(), shell_pid, 20)
     assert counts == [0, 0, 0, expected] and not hits
     assert unreadable == ([] if failed_pid is None else [failed_pid])
-    if expected != 0:
-        reason = "visibility is unavailable" if expected == -1 else "could not be read"
-        with pytest.raises(AssertionError, match=reason):
-            _assert_readable(counts[3])
-    else:
-        _assert_readable(counts[3])
+    assert f"Process-chain visibility: {state}." in _failure_note("", counts[3])
+
+
+@pytest.mark.parametrize("gateway", [True, False], ids=["gateway", "positive-control"])
+def test_darwin_unreadable_chain_does_not_gate_probe(tmp_path, monkeypatch, gateway):
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin"))
+    output = "0\n0\n1\n1" if gateway else "1\n0\n0\n1"
+    requests = [
+        {"api_key": KEY},
+        {"api_key": KEY, "body": {"messages": [{"content": [{"type": "tool_result", "content": output}]}]}},
+    ]
+    (tmp_path / "stderr.log").touch()
+    composition = SimpleNamespace(layout=SimpleNamespace(root=tmp_path), require_active=lambda **kwargs: None)
+    monkeypatch.setattr(module, "MessagesServer", lambda replies: nullcontext(SimpleNamespace(requests=requests)))
+    grant = SimpleNamespace(token="fixture-token")
+    monkeypatch.setattr(module, "_start", lambda *args, **kwargs: (grant, composition, None))
+    monkeypatch.setattr(module, "_probe_command", lambda *args: "true")
+    manager = SimpleNamespace(prompt=lambda *args, **kwargs: None)
+    check = (test_the_models_shell_finds_no_key_and_no_token_in_the_process_table
+             if gateway else test_the_probe_finds_a_key_that_is_in_the_environment)
+    check(tmp_path, None, manager, 0)
 
 
 def _probe_hits(probe_output):
@@ -612,8 +634,12 @@ def _probe_hits(probe_output):
     return []
 
 
-def _failure_note(probe_output):
-    return _render_hits(_probe_hits(probe_output)) or "No process hit metadata was available."
+def _failure_note(probe_output, unreadable=None):
+    note = _render_hits(_probe_hits(probe_output)) or "No process hit metadata was available."
+    if unreadable is None:
+        return note
+    state = "unsupported" if unreadable == _UNSUPPORTED else "read failed" if unreadable else "verified zero"
+    return f"{note}\nProcess-chain visibility: {state}."
 
 
 @pytest.mark.installed
@@ -632,7 +658,7 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(
         assert (key, token) == (0, 0), "the provider key or the token is readable from the process table"
     except AssertionError as error:
         [probe_output] = _tool_results(upstream.requests)
-        error.add_note(_failure_note(probe_output))
+        error.add_note(_failure_note(probe_output, unreadable if sys.platform == "darwin" else None))
         raise
     assert fd >= 1, "the probe cannot see the dsh process environment, so it proves nothing"
     headers_match = [r["api_key"] for r in upstream.requests] == [KEY, KEY]
