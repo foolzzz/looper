@@ -1855,3 +1855,16 @@ def test_system_health_is_a_hand_command_without_fetching_the_document(tmp_path,
     finally:
         server.close()
     assert code == 0 and "system health" in out.replace("\n", " ")
+
+
+def test_render_names_a_typed_save_warning_and_its_uses(capsys):
+    answer = {"status": "ok", "result": {
+        "use_id": "processor.extraction", "status": "applied", "affected_subscriptions": 0,
+        "save_warnings": [{"reason": "price_blocks_cap",
+                           "use_ids": ["processor.extraction", "processor.intent_recognition"]}]}}
+    loopercli.render(answer)
+    out = capsys.readouterr().out
+    assert "warning: price_blocks_cap affects processor.extraction, processor.intent_recognition" in out
+    # JSON output keeps the typed envelope untouched for scripts.
+    loopercli.finish(0, answer, as_json=True)
+    assert json.loads(capsys.readouterr().out) == answer

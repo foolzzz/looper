@@ -7,7 +7,7 @@ from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _BOOL, _OBJ
 from ..ops.config import answered, profile_deletion_impact
 from .global_settings import ROLE
 from .task_direct import SETTING_WARNING
-from .registry import AGENT_PROFILE, ENGINE_OPTIONS_VIEW, PROFILE_MODEL, PROFILE_PROVIDER, RUNTIME_TYPE
+from .registry import AGENT_PROFILE, ENGINE_OPTIONS_VIEW, PROFILE_MODEL, PROFILE_PROVIDER, RUNTIME_TYPE, SAVE_WARNINGS
 
 # The plugins a profile loads: written by the operator only (``env_guard.profile_data``).
 PLUGIN_ENTRY = _object({"id": _STR, "name": _STR, "version": _STR, "fingerprint": _STR, "config": _OBJ},
@@ -23,6 +23,7 @@ FALLBACK_NOTICES = _array(_object({
         {"profile_id": _STR, "name": _STR, "runtime": _STR, "provider_id": _STR, "provider": _STR},
         closed=True)), "message": _STR}, closed=True))
 PROFILE_RESULT = _object({"profile": AGENT_PROFILE, "warnings": _array(_STR),
+                          "save_warnings": SAVE_WARNINGS,
                           "task_manager_warnings": _array(SETTING_WARNING),
                           "fallback_notices": FALLBACK_NOTICES}, ["profile", "warnings"], closed=True)
 COMPACT_PROFILE = _object({
@@ -46,7 +47,8 @@ PROMPT_PREVIEW = _object({
 SCHEMAS = {"EngineOptions": ENGINE_OPTIONS, "ProfilePatch": PROFILE_PATCH, "CompactProfile": COMPACT_PROFILE,
            "PromptPreview": PROMPT_PREVIEW, "PromptBlock": PROMPT_BLOCK}
 _COMPACT_RESULT = _object({"profile": COMPACT_PROFILE, "warnings": _array(_STR),
-                         "fallback_notices": FALLBACK_NOTICES}, ["profile", "warnings"], closed=True)
+                           "save_warnings": SAVE_WARNINGS,
+                           "fallback_notices": FALLBACK_NOTICES}, ["profile", "warnings"], closed=True)
 RESULTS = {
     "agent_profiles.list": _object({
         "profiles": _array(COMPACT_PROFILE),

@@ -157,7 +157,8 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
                     historical = [{**r, "enabled": True} for r in before[table]] \
                         if table == "llm_providers" else before[table]
                     if table == "llm_models":
-                        historical = [{**r, "chat_dialect": None} for r in historical]
+                        # Additive defaults on rows the bridge already had. declared_free stays false.
+                        historical = [{**r, "chat_dialect": None, "declared_free": False} for r in historical]
                     if table == "llm_models":
                         # The advisor's, its judge's and the leads check's models join the Claude login's catalog.
                         added_models = [r for r in after[table] if r["builtin"] and r["name"] in (

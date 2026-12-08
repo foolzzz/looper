@@ -349,7 +349,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
                                 "completed": 0, "cancelled": 0, "other": 0, "total": 0, "other_statuses": {}}
     op = api_v1.find("POST", "/api/v1/tasks/create")
     assert _canonical(op.request) == _canonical(frozen["request"])
-    manager = [{"name": t.name, "schema": t.schema, "description": t.description} for t in MANAGER_TOOLS]
+    # The model-visible schema: an operator-only property is not part of what a model is shown.
+    manager = [{"name": t.name, "schema": t.listing()["inputSchema"], "description": t.description}
+               for t in MANAGER_TOOLS]
     assert _canonical(manager) == _canonical(frozen["manager_tools"])
     ids = {item["operationId"] for methods in api_v1.document()["paths"].values() for item in methods.values()}
     old = set(frozen["operation_ids"])

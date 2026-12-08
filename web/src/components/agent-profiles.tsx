@@ -34,7 +34,9 @@ import {
   type Registry,
   type Runtime,
   type SelfCheck,
+  type SaveWarning,
 } from "@/lib/api";
+import { SaveWarningBanner } from "@/components/save-warnings";
 import { DshProfilePluginsChecklist } from "@/components/dsh-plugins";
 import { fetchDshPlugins, hasCustomPluginConfig, pluginEntryId, type DshPlugin } from "@/lib/api-dsh-plugins";
 import { LOGIN_HELP, PLANNED_RUNTIMES, RUNTIME_TYPES, loginUsable, profileCannotRun, roleLabel } from "@/lib/runtime-catalog";
@@ -212,6 +214,7 @@ export function AgentProfileForm({
   const [registeredPlugins, setRegisteredPlugins] = useState<DshPlugin[] | null>(null);
   const [pluginsLoadError, setPluginsLoadError] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [saveWarnings, setSaveWarnings] = useState<SaveWarning[]>([]);
   const [taskManagerWarnings, setTaskManagerWarnings] = useState<SettingWarning[]>([]);
   const [saved, setSaved] = useState<AgentProfile | null>(null);
   const set = (change: Partial<typeof draft>) => {
@@ -365,7 +368,10 @@ export function AgentProfileForm({
     } else if (savedPlugins.length > 0 || Boolean(unreadableEngineOptions)) {
       body.engine_options = { dsh_plugins: [] };
     }
-    let answer: { profile: AgentProfile; warnings: string[]; task_manager_warnings?: SettingWarning[] } | null = null;
+    let answer: { profile: AgentProfile; warnings: string[]; save_warnings?: SaveWarning[]; task_manager_warnings?: SettingWarning[] } | null = null;
+    setWarnings([]);
+    setSaveWarnings([]);
+    setTaskManagerWarnings([]);
     const done = await action.run(async () => {
       try {
         answer = await (profile ? updateAgentProfile(profile.profile_id, body) : createAgentProfile(body));
@@ -375,12 +381,14 @@ export function AgentProfileForm({
         else throw error;
       }
     });
-    const result = answer as { profile: AgentProfile; warnings: string[]; task_manager_warnings?: SettingWarning[] } | null;
+    const result = answer as { profile: AgentProfile; warnings: string[]; save_warnings?: SaveWarning[]; task_manager_warnings?: SettingWarning[] } | null;
     if (!done || !result) return;
+    const typedWarnings = result.save_warnings ?? [];
     // Saved; a warning (a model without a price) keeps the form open until it is read.
     const notices = result.task_manager_warnings ?? [];
-    if (result.warnings.length || notices.length) {
+    if (result.warnings.length || typedWarnings.length || notices.length) {
       setWarnings(result.warnings);
+      setSaveWarnings(typedWarnings);
       setTaskManagerWarnings(notices);
       setSaved(result.profile);
     } else onDone(result.profile);
@@ -566,9 +574,10 @@ export function AgentProfileForm({
       <p className="text-[11px] text-muted-foreground">
         Runs of this profile use this effort; to run a role with another effort, select or create a profile with it.
       </p>
-      {(warnings.length > 0 || taskManagerWarnings.length > 0) && (
+      {(warnings.length > 0 || saveWarnings.length > 0 || taskManagerWarnings.length > 0) && (
         <div role="status" className="space-y-1 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
           <p className="font-medium">Saved, with a warning:</p>
+          <SaveWarningBanner warnings={saveWarnings} />
           {warnings.map((w) => (
             <p key={w}>{w}</p>
           ))}
@@ -576,7 +585,7 @@ export function AgentProfileForm({
           <Button type="button" size="sm" variant="outline" onClick={() => onDone(saved ?? undefined)}>OK</Button>
         </div>
       )}
-      {!warnings.length && !taskManagerWarnings.length && (
+      {!warnings.length && !saveWarnings.length && !taskManagerWarnings.length && (
         <FormFooter
           error={action.error}
           busy={action.busy}

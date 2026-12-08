@@ -209,7 +209,9 @@ def test_rules_off_path_matches_fixed_main_per_item(rule_setting: str | None, gr
             "pushes": channels.posts, "edits": channels.edits, "build": built, "reply": route_reply,
             "repeat": repeated_reply, "starts": [asdict(call.args[0]) for call in bus.publish.await_args_list],
             "manager": {"contract": manager.REPLY_CONTRACT if hasattr(manager, "REPLY_CONTRACT") else manager.DEFAULT_SYSTEM_PROMPT,
-                "tools": [{"name": tool.name, "description": tool.description, "schema": tool.schema} for tool in service.MANAGER_TOOLS],
+                # The model-visible schema: an operator-only property is not part of what a model is shown.
+                "tools": [{"name": tool.name, "description": tool.description,
+                           "schema": tool.listing()["inputSchema"]} for tool in service.MANAGER_TOOLS],
                 "signature": _signature_parts()}}
         # Each parameter computes one scenario. Keep its sibling scenario frozen;
         # the other parameter runs compute and compare that sibling independently.

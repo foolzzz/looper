@@ -116,7 +116,9 @@ def test_released_registry_preserves_custom_cursor_login_name(previous_login_sch
             before = [[dict(row) for row in await conn.fetch(query)] for query in queries]
             # The availability migration enables existing accounts without changing saved fields.
             # The engine options migration adds the column to the existing profile as an empty object.
-            expected = [[{**row, "enabled": True} for row in before[0]], *before[1:4],
+            # The declared-free migration adds the flag to the existing model as false (not declared free).
+            expected = [[{**row, "enabled": True} for row in before[0]], *before[1:3],
+                        [{**row, "declared_free": False} for row in before[3]],
                         [{**row, "engine_options": "{}"} for row in before[4]]]
             for _ in range(2):  # Upgrade, then restart through the same startup path.
                 await connection.ensure_schema(conn)

@@ -61,7 +61,7 @@ const MODEL: Model = {
   provider_id: "prov-ds", provider_name: "DeepSeek", provider_enabled: true,
   chat_dialect: null, effective_chat_dialect: null, context_window: null,
   input_usd_per_mtok: null, output_usd_per_mtok: null, cache_read_usd_per_mtok: null, cache_write_usd_per_mtok: null,
-  efforts: null, background_model: null, catalog_order: 0, builtin: false, profile_count: 1,
+  efforts: null, background_model: null, catalog_order: 0, builtin: false, declared_free: false, profile_count: 1,
   endpoint: { protocol: "anthropic-messages", base_url: "https://example.invalid", use_runtime_default: false },
   prices: {} as Model["prices"], warnings: [], created_at: "", updated_at: "",
 };

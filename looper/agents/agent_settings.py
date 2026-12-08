@@ -947,7 +947,7 @@ async def _check_profile_settings(settings: AgentSettings, role: AgentType, *, w
         selected = settings.resolved_model.model
         try:
             models = await profile_registry.list_models(provider_id=selected.provider_id)
-            catalog = tuple(ModelSpec.from_entry({name: row[name] for name in ModelSpec.__dataclass_fields__})
+            catalog = tuple(ModelSpec.from_entry({name: row[name] for name in ModelSpec.__dataclass_fields__ if name in row})
                             for row in models if row["provider_id"] == selected.provider_id
                             and row["protocol"] == selected.protocol.value)
             settings = replace(settings, pricing_catalog=catalog)
@@ -1615,6 +1615,23 @@ async def _check_system_uses(values: Mapping[str, Any]) -> None:
             details={"reason": "default_cannot_run_uses", "affected_uses": list(affected), "reasons": codes})
 
 
+async def _role_save_warnings(agent: AgentType, profile_id: str | None) -> list[dict[str, Any]]:
+    """The typed save warning for a role layer whose chosen profile runs an unpriced model.
+
+    Only a write that names ``profile_id`` can produce it; the launch's own ``price_blocks_cap`` decides.
+    """
+    if not profile_id:
+        return []
+    from ..db import profile_registry as db
+    from .model_uses import _parse_profile, price_cap_warning, role_price_checked_uses
+
+    row = await db.get_profile(profile_id)
+    profile = _parse_profile(row) if row else None
+    if profile is None:
+        return []
+    return price_cap_warning(profile, role_price_checked_uses(agent))
+
+
 async def update_role(role: str, data: Any, *, expected_env: Mapping[str, str | None] | None = None,
                       operator: bool = False) -> dict[str, Any]:
     """Set a role's global layer. ``operator`` says the operator is writing (it lets the task Manager's selection
@@ -1651,6 +1668,9 @@ async def update_role(role: str, data: Any, *, expected_env: Mapping[str, str | 
 
         if found := await task_manager_runtime.save_notice(values["profile_id"]):
             view["warnings"] = [found]
+    warnings = await _role_save_warnings(agent, values.get("profile_id"))
+    if warnings:
+        view["save_warnings"] = warnings
     return {**view, **await _provider_notices(before)}
 
 

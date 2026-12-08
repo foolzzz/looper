@@ -1760,7 +1760,6 @@ def test_dsh_consult_uses_the_pinned_model_and_its_current_price(monkeypatch, tm
     from looper.agents import profile_registry
     from looper.agents.model_use_settings import set_use
     from looper.agents.model_uses import list_uses
-    from looper.agents.ops import OpError
     from tests.test_dsh_runtime import _kept_dsh_run, _tree_bytes
 
     runtime, _, executable, _, directory, command, sid = _kept_dsh_run(tmp_path, task_id="task-r")
@@ -1796,9 +1795,9 @@ def test_dsh_consult_uses_the_pinned_model_and_its_current_price(monkeypatch, tm
             await pool.execute("UPDATE llm_models SET output_usd_per_mtok = NULL WHERE id = $1", model)
             view = next(use for use in (await list_uses())["uses"] if use["id"] == "consult")
             assert view["problem"] == "price_blocks_cap"
-            with pytest.raises(OpError) as refused:
-                await set_use("consult", "synthetic-pin", operator=True)
-            assert refused.value.details["reasons"] == ["price_blocks_cap"]
+            saved_pin = await set_use("consult", "synthetic-pin", operator=True)
+            assert saved_pin["status"] == "applied"
+            assert saved_pin["save_warnings"] == [{"reason": "price_blocks_cap", "use_ids": ["consult"]}]
         await _ran(pool, tmp_path, session=sid, provider=provider, runtime="dsh")
         await pool.execute("UPDATE llm_records SET metadata = metadata || $1::jsonb",
                            json.dumps({"command": command}))

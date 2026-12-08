@@ -67,13 +67,14 @@ def test_add_many_accepts_optional_model_settings_and_is_operator_only():
 def test_add_many_preserves_service_refusal(monkeypatch):
     from looper.agents.v1_domains import models
 
-    async def add(provider_id, entries):
+    async def add(provider_id, entries, *, operator=False):
         raise profile_registry.RegistryError("protocol needs an endpoint")
     monkeypatch.setattr(profile_registry, "add_models", add)
 
     with pytest.raises(OpError, match="protocol needs an endpoint"):
         asyncio.run(models.run(None, api_v1.find("POST", "/api/v1/models/add_many"),
-            {"provider_id": "prov-example", "models": [{"name": "model", "protocol": "openai-chat"}]}, None, {}))
+            {"provider_id": "prov-example", "models": [{"name": "model", "protocol": "openai-chat"}]},
+            api_v1.OPERATOR, {}))
 
 
 @pytest.mark.parametrize("family,action,flags,body,path", [

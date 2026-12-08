@@ -40,6 +40,32 @@ def test_outbound_setting_load_update_reset_and_validation(monkeypatch):
     asyncio.run(run())
 
 
+def test_outbound_role_refusal_names_what_to_do_and_carries_a_typed_reason():
+    from types import SimpleNamespace
+
+    from looper.agents.ops import ErrorCode
+    from looper.agents.v1_domains import global_settings
+
+    arguments = {"role": "outbound_check", "fields": {"timeout_seconds": 20}}
+    for operation_id in ("roles.update", "roles.reset_prompt", "agent_settings.update_role"):
+        operation = api_v1.find("POST", "/api/v1/" + operation_id.replace(".", "/"))
+        for principal in (api_v1.Principal("client", "client-1", "synthetic client"),
+                          SimpleNamespace(kind="agent")):
+            for callback in (global_settings.impact, global_settings.run):
+                with pytest.raises(Exception) as caught:
+                    asyncio.run(callback(None, operation, arguments, principal, {}))
+                error = caught.value
+                assert error.code is ErrorCode.FORBIDDEN
+                assert error.details == {"reason": "operator_only"}
+                message = str(error)
+                assert "console" in message and "operator token" in message
+                assert "even with a confirmation" in message
+    # The operator principal passes the same guard (nothing is refused on identity grounds here).
+    operation = api_v1.find("POST", "/api/v1/roles/reset_prompt")
+    assert asyncio.run(global_settings.impact(
+        None, operation, {"role": "outbound_check"}, api_v1.OPERATOR, {})) is None
+
+
 def test_outbound_gateway_are_operator_only_and_inside():
     from looper.agents.action_levels import ActionLevel
 

@@ -252,6 +252,9 @@ class Call:
         return self.scope.scoped
 
 
+OPERATOR_ONLY_KEY = "x-operator-only"  # a schema property marked with it is left out of ``OperatorFieldsTool.listing``
+
+
 @dataclass(frozen=True)
 class Tool:
     """One catalog entry: an MCP tool of the Manager.
@@ -280,6 +283,25 @@ class Tool:
     def listing(self) -> dict[str, Any]:
         """The tool as MCP's ``tools/list`` names it."""
         return {"name": self.name, "description": self.description, "inputSchema": dict(self.schema)}
+
+
+@dataclass(frozen=True)
+class OperatorFieldsTool(Tool):
+    """A ``Tool`` whose schema holds properties only the operator console and API may send.
+
+    A subclass rather than a changed ``Tool.listing``: an upgrade reads ``Tool``'s exact declaration from its target
+    (``looper/_component_probe.py``), and a running Looper refuses a target whose ``Tool`` it cannot read.
+    """
+
+    def listing(self) -> dict[str, Any]:
+        """The tool as MCP's ``tools/list`` names it, without the operator-only properties."""
+        shown = super().listing()
+        schema = shown["inputSchema"]
+        properties = schema.get("properties")
+        if properties:
+            schema["properties"] = {key: value for key, value in properties.items()
+                                    if not (isinstance(value, Mapping) and value.get(OPERATOR_ONLY_KEY))}
+        return shown
 
 
 @dataclass(frozen=True)
