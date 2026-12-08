@@ -1291,20 +1291,45 @@ def test_publish_index_explains_registry_refusal(refused, publish_index_command,
     monkeypatch.setattr(image_release, "UrllibTransport", lambda: transport)
     assert image_release.main(command) == 1
     error = capsys.readouterr().err
-    assert image_release.main(["push-failure"]) == 0
-    text = error + capsys.readouterr().out
     if refused == "GET":
-        assert "auth:" in text
-        assert "refused the token request for the push scope" in text
-        assert "authentication-style" in text
-        assert image_release.PACKAGE_SETTINGS_PATH not in text
-        assert image_release.REPOSITORY_LINK_CHECK not in text
+        assert "auth:" in error
+        assert "refused the token request for the push scope" in error
+        assert "authentication-style" in error
+        assert image_release.PACKAGE_SETTINGS_PATH not in error
+        assert image_release.REPOSITORY_LINK_CHECK not in error
         assert [call[0] for call in transport.calls] == ["GET"]
     else:
-        assert "permission:" in text
-        assert image_release.PACKAGE_SETTINGS_PATH in text
-        assert image_release.REPOSITORY_LINK_CHECK in text
+        assert "permission:" in error
+        assert image_release.PACKAGE_SETTINGS_PATH in error
+        assert image_release.REPOSITORY_LINK_CHECK in error
         assert [call[0] for call in transport.calls] == ["GET", "PUT"]
+
+
+def test_push_failure_command_prints_package_settings_and_repository_link(capsys) -> None:
+    assert image_release.main(["push-failure"]) == 0
+    text = capsys.readouterr().out
+    assert image_release.PACKAGE_SETTINGS_PATH in text
+    assert image_release.REPOSITORY_LINK_CHECK in text
+
+
+def test_token_request_refusal_has_authentication_wording_and_no_package_settings(
+    publish_index_command, monkeypatch, capsys
+) -> None:
+    command, _digest = publish_index_command
+
+    def respond(method, url, _headers):
+        assert method == "GET"
+        assert "/token?" in url
+        return _http(403, {})
+
+    transport = ScriptedTransport(respond)
+    monkeypatch.setattr(image_release, "UrllibTransport", lambda: transport)
+    assert image_release.main(command) == 1
+    text = capsys.readouterr().err
+    assert "This is an authentication-style failure during the registry token exchange." in text
+    assert image_release.PACKAGE_SETTINGS_PATH not in text
+    assert image_release.REPOSITORY_LINK_CHECK not in text
+    assert [call[0] for call in transport.calls] == ["GET"]
 
 
 def test_permission_guidance_names_the_package_settings_path() -> None:

@@ -2212,7 +2212,8 @@ def _run(args: argparse.Namespace) -> int:
         print(digest)
         return 0
     if args.command == "push-failure":
-        print(push_failure_text(), end="")
+        # This command explains a failed image push, so it uses the permission kind.
+        print(push_failure_text("permission"), end="")
         return 0
     if args.command == "decide-latest":
         state = _load_state_file(args.state)
