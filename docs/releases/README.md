@@ -13,16 +13,93 @@ PyPI. `install.sh` installs the wheel attached to the latest GitHub release,
 so every release carries one, built from its tag. Users upgrade by running
 `install.sh` again.
 
-1. **Release pull request.** Open it from a branch starting with
-   `codex/release-` (case-insensitive). Before merging, open
-   **Installed runtime tests** from the PR's **Checks** tab and verify
+From v2.15.68 the release is cut on `release/vX.Y.Z` at the freeze commit,
+and `main` keeps taking merges. v2.15.67 and earlier keep the previous
+procedure: the release pull request targets `main`, and the tag is on `main`
+(the merge commit, or the release pull request's own head when `main` moved
+after the freeze, as v2.15.25 was). The steps below are the v2.15.68
+procedure. The workflow check covers both eras: when `origin/release/<tag>`
+exists the tag must be on that branch, and when it does not the tag must be
+on `origin/main`.
+
+Which ref each step uses:
+
+- **Pre-cut check.** `origin/main` must already contain the previous tag.
+- **Release branch.** `release/vX.Y.Z`, created at the freeze commit on `main`.
+- **A fix found during the release.** The pull request targets `main`. The
+  cherry-pick targets `release/vX.Y.Z`.
+- **Changelog fragments, the version bump, the release body and the surfaces.**
+  Committed on `release/vX.Y.Z`. Fragments are consumed on that branch.
+- **Release pull request.** Head `codex/release-*`, base `release/vX.Y.Z`.
+- **Tag.** The release commit on `release/vX.Y.Z`.
+- **Release workflow and release scripts.** Read from `main`. The tag only
+  decides what the job checks out.
+- **Merge-back.** `release/vX.Y.Z` into `main`, as a merge commit. This is the
+  last step, on the same day the release is published.
+
+`release.yml` is read from `main`; the tag only decides what the job checks
+out, so a change to the release workflow or the release scripts must be on
+`main` to take effect in this release — changing it only on the release branch
+does nothing.
+
+Before cutting `release/vX.Y.Z`, the previous tag must already be an ancestor
+of `origin/main`:
+
+```bash
+git fetch origin
+git merge-base --is-ancestor vPREVIOUS origin/main
+```
+
+Do not cut the branch when that fails. It fails when the previous release
+branch was not merged back. The merge-back has to be a merge commit, because
+that is what makes the tag an ancestor of `origin/main`. A squash or a rebase
+drops that ancestry. The next checkout upgrade runs `git merge --ff-only`
+(`looper/agents/service.py:1912`) and cannot fast-forward onto a tag that is
+not an ancestor of the checkout's `origin/main`.
+
+1. **Cut `release/vX.Y.Z` at the freeze.** `main` stays open for other merges.
+
+   ```bash
+   git fetch origin
+   git branch release/vX.Y.Z <freeze sha>
+   git push origin release/vX.Y.Z
+   ```
+
+2. **A fix during the release.** Land it on `main` first. Then cherry-pick it
+   onto the release branch so the source commit is recorded:
+
+   ```bash
+   git checkout release/vX.Y.Z
+   git cherry-pick -x <commit on main>
+   git push origin release/vX.Y.Z
+   ```
+
+   `-x` records `(cherry picked from commit <sha>)`. That source commit must
+   be an ancestor of `origin/main`. When the cherry-pick conflicts and
+   `git patch-id --stable` no longer matches the source, keep that line and
+   add a trailer on its own line:
+
+   ```
+   Conflict-Adjusted-From: <same sha>
+   ```
+
+   The release check lists every such commit for the release pull request. A
+   patch-id difference on its own is neither a pass nor a failure: the trailer
+   is what the check requires, and the list is what a reviewer reads. The
+   release branch accepts only these cherry-picks and the single release pull
+   request below. A commit on the release branch that changes anything other
+   than release metadata, and that has no counterpart on `main`, fails the
+   check.
+
+3. **Release pull request.** Open it from a branch starting with
+   `codex/release-` (case-insensitive) into `release/vX.Y.Z`. Before merging,
+   open **Installed runtime tests** from the PR's **Checks** tab and verify
    that the `installed` job completed successfully at the current PR head
-   SHA. Read the run's summary for any skipped
-   paths. Fix a failing run before release and wait for a successful run
-   at the updated head.
+   SHA. Read the run's summary for any skipped paths. Fix a failing run before
+   release and wait for a successful run at the updated head.
    - Bump `looper.__version__` (`looper/__init__.py`) and `version` in
      `pyproject.toml` together.
-   - Assemble the changelog:
+   - On the release branch, assemble the changelog:
      `uv run python scripts/release/assemble_changelog.py X.Y.Z YYYY-MM-DD`.
      It moves every fragment under `changes/` (one per pull request) and the
      entries still listed under `[Unreleased]` (direct edits remain accepted
@@ -31,7 +108,8 @@ so every release carries one, built from its tag. Users upgrade by running
      consumed fragment files. A `none-` fragment (or a fragment whose only
      text is `none`) is deleted without appearing in the section. With no
      fragments and an empty `[Unreleased]` it changes nothing, so it is safe
-     to run again.
+     to run again. The fragments are consumed on the release branch, not on
+     `main`.
      The release pull request carries the `skip-changelog` label: it bumps
      the version under `looper/` and deletes the consumed fragments, which the
      pull-request fragment check would otherwise reject. Add the label before
@@ -47,28 +125,14 @@ so every release carries one, built from its tag. Users upgrade by running
      uv run --extra test python examples/release/release-readiness-doc-smoke.py --release-notes docs/releases/vX.Y.Z.md "${surfaces[@]}"
      ```
 
-2. **Tag.** After the pull request merges, tag the commit this release ships
-   and push the tag. When nothing merged into `main` between the scope freeze
-   and that merge, tag the merge commit:
+4. **Tag the release commit on the release branch**, not a `main` merge
+   commit:
 
    ```bash
-   git tag -a vX.Y.Z -m "Looper vX.Y.Z" <merge commit> && git push origin vX.Y.Z
+   git tag -a vX.Y.Z -m "Looper vX.Y.Z" <release commit> && git push origin vX.Y.Z
    ```
 
-   When `main` received other merges after the freeze, tag the release pull
-   request's own head commit (the freeze plus the version bump and notes)
-   instead, so the shipped code matches the release notes. v2.15.25 was tagged
-   that way. That commit is an ancestor of `main` once the pull request
-   merges, which the release workflow's
-   `git merge-base --is-ancestor "$TAG" origin/main` check accepts. The
-   release notes then name the pull requests merged after the freeze, which
-   ship in the next release.
-
-   ```bash
-   git tag -a vX.Y.Z -m "Looper vX.Y.Z" <release head> && git push origin vX.Y.Z
-   ```
-
-   After either push, run the fallback command from the release checkout.
+   After the push, run the fallback command from the release checkout.
    Pass the full SHA of the commit you tagged and use a GitHub token with
    Actions write access.
 
@@ -80,7 +144,8 @@ so every release carries one, built from its tag. Users upgrade by running
    takes over the run lookup, dispatch and follow-up lookup. It waits up to
    90 seconds for a Release run on the tag. If none appears, it dispatches
    once from `main`, passing the tag and expected commit to the workflow.
-   When a dispatch fails, the command can be run again; the checkout receipt
+   The workflow file is the one on `main`; the job checks out the tag. When a
+   dispatch fails, the command can be run again; the checkout receipt
    survives only a dispatch that may have reached GitHub. During the next
    90 seconds it looks for that run and requests its cancellation if a
    viable push-triggered run appears. Record the URL and trigger printed by
@@ -92,10 +157,19 @@ so every release carries one, built from its tag. Users upgrade by running
    failed step. Treat the printed run URL as confirmation that a run
    appeared. Follow that run through publication.
 
-3. **The workflow**, once that run exists, then:
-   1. checks that the tag is `vX.Y.Z`, is on `main`, matches
-      `pyproject.toml` and `looper.__version__`, and that both release files
-      exist;
+5. **The workflow**, once that run exists, then:
+   1. checks that the tag is `vX.Y.Z`, runs
+      `scripts/release/release_branch_check.py`, and checks that the tag
+      matches `pyproject.toml` and `looper.__version__` and that both release
+      files exist. The script requires the tag commit to be contained in
+      `origin/release/<tag>` when that branch exists, and in `origin/main`
+      when it does not. When the release branch exists, the tag's tree may
+      differ from that branch only in release metadata: the version bump,
+      `CHANGELOG.md`, `changes/*`, `docs/releases/<tag>.md` and
+      `docs/releases/<tag>.surfaces`. Every commit reachable from the tag but
+      not from `origin/main`, other than a merge or a metadata-only commit,
+      must cherry-pick a commit that is already on `origin/main`, with the
+      conflict-adjusted rule above;
    2. finds the merged release PR from the tag's commit and requires a
       completed, successful **Installed runtime tests** run at that PR's
       head SHA with a successful `installed` job in that run attempt. The
@@ -112,6 +186,23 @@ so every release carries one, built from its tag. Users upgrade by running
    6. builds the wheel and creates the release as a draft with the body and
       the wheel, reads the body back, checks it again and only then publishes
       it as the latest release, so the latest release never lacks its wheel.
+
+6. **Merge `release/vX.Y.Z` back into `main`.** This is the last step of the
+   release checklist, on the same day the release is published. Use a merge
+   commit. Do not squash and do not rebase.
+
+   ```bash
+   git checkout main
+   git pull --ff-only origin main
+   git merge --no-ff origin/release/vX.Y.Z -m "Merge branch 'release/vX.Y.Z'"
+   git push origin main
+   ```
+
+   The merge commit is what makes `vX.Y.Z` an ancestor of `origin/main`. The
+   next release's pre-cut check is
+   `git merge-base --is-ancestor vX.Y.Z origin/main`. A squash or a rebase
+   would not do that, and the `--ff-only` upgrade in
+   `looper/agents/service.py:1912` would fail.
 
 The wheel-only job and the image prepare job both run this check after the
 tag and file checks and before the release-body check. A tag below v2.15.66
@@ -150,9 +241,11 @@ when the image gate fails. A wheel-only release does not wait on that gate.
 The image path runs these checks in order and stops before it builds a
 wheel, pushes an image, or publishes the release:
 
-1. checks that the tag is `vX.Y.Z`, is on `main`, matches
-   `pyproject.toml` and `looper.__version__`, and that both release files
-   exist;
+1. checks that the tag is `vX.Y.Z`, runs
+   `scripts/release/release_branch_check.py` (the tag is contained in
+   `origin/release/<tag>` when that branch exists, otherwise in `origin/main`),
+   matches `pyproject.toml` and `looper.__version__`, and that both release
+   files exist;
 2. finds the merged release PR from the tag's commit and requires a
    completed, successful **Installed runtime tests** run at that PR's
    head SHA with a successful `installed` job in that run attempt. The

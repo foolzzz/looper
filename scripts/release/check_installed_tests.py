@@ -3,15 +3,36 @@
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 
 RELEASE_PREFIX = "codex/release-"
+TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 
 
 def is_release_branch(branch):
     # Match GitHub Actions' case-insensitive startsWith(github.head_ref, ...).
     return branch.lower().startswith(RELEASE_PREFIX)
+
+
+def release_branch_exists(tag):
+    """True when the fetched origin has ``release/<tag>``. Tests substitute this."""
+    if TAG_RE.fullmatch(tag or "") is None:
+        return False
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/release/{tag}"],
+        capture_output=True,
+    )
+    return result.returncode == 0
+
+
+def accepted_base_refs(tag):
+    """Bases that may hold the merged release pull request for this tag."""
+    bases = {"main"}
+    if tag and release_branch_exists(tag):
+        bases.add(f"release/{tag}")
+    return bases
 
 
 def api_pages(endpoint):
@@ -22,15 +43,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository", help="GitHub repository in owner/name form")
     parser.add_argument("tag_commit", help="commit SHA of the release tag")
+    parser.add_argument("tag", nargs="?", default="", help="release tag, for example v2.15.68")
     args = parser.parse_args(argv)
     repo = f"repos/{args.repository}"
+    bases = accepted_base_refs(args.tag)
     try:
         prs = [
             pr
             for page in api_pages(f"{repo}/commits/{args.tag_commit}/pulls")
             for pr in page
             if pr["merged_at"]
-            and pr["base"]["ref"] == "main"
+            and pr["base"]["ref"] in bases
             and is_release_branch(pr["head"]["ref"])
             and args.tag_commit in (pr["head"]["sha"], pr["merge_commit_sha"])
         ]
