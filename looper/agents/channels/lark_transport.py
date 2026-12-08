@@ -129,6 +129,10 @@ def _batch_items(batch: asyncio.Future[dict[str, Any]], message_id: str) -> list
     return items
 
 
+def _message_item(items: list[dict[str, Any]], message_id: str) -> dict[str, Any]:
+    return next((item for item in items if isinstance(item, dict) and item.get("message_id") == message_id), {})
+
+
 class _Child(Protocol):
     stdin: Any
     returncode: int | None
@@ -425,7 +429,7 @@ class CliTransport:
                 if not task.cancelled():
                     task.exception()  # retrieved: the other read's failure is not the answer
         if message_id in self._pending_sent_threads and self.on_thread_activity is not None:
-            item = next((item for item in items if item.get("message_id") == message_id), {})
+            item = _message_item(items, message_id)
             chat_id = item.get("chat_id") or self._pending_sent_threads[message_id]
             if chat_id and (thread_id := item.get("thread_id")):
                 try:
@@ -486,14 +490,21 @@ class CliTransport:
             raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
         return await self._message(argv, return_id=return_id, resolve_thread=True)
 
-    async def _sent_thread_items(self, message_id: str) -> list[dict[str, Any]]:
+    async def _sent_thread_item(self, message_id: str) -> dict[str, Any]:
+        async def read() -> dict[str, Any]:
+            async with asyncio.timeout(SENT_THREAD_READ_SECONDS):
+                items = await self.get_message(message_id, timeout=SENT_THREAD_READ_SECONDS)
+            item = _message_item(items, message_id)
+            # The formatted fallback can return the content without routing metadata.
+            if not (item.get("chat_id") or item.get("thread_id")):
+                raise lark_cli.LarkCliError("the sent message read returned no routing metadata")
+            return item
+
         # Retry the read once, even when the CLI reports a platform failure without a timeout subtype.
         try:
-            async with asyncio.timeout(SENT_THREAD_READ_SECONDS):
-                return await self.get_message(message_id, timeout=SENT_THREAD_READ_SECONDS)
+            return await read()
         except (lark_cli.LarkCliError, TimeoutError):
-            async with asyncio.timeout(SENT_THREAD_READ_SECONDS):
-                return await self.get_message(message_id, timeout=SENT_THREAD_READ_SECONDS)
+            return await read()
 
     async def _message(self, argv: list[str], *, return_id: bool, resolve_thread: bool = False,
                        chat_id: str | None = None) -> str | None:
@@ -512,8 +523,7 @@ class CliTransport:
                     known_chat = data.get("chat_id") or known_chat
                     # Some shortcut versions return only the sent id and chat, omitting thread metadata.
                     if resolve_thread and not (data.get("thread_id") and data.get("chat_id")) and sent_id:
-                        items = await self._sent_thread_items(sent_id)
-                        data = items[0] if items else {}
+                        data = await self._sent_thread_item(sent_id)
                     known_chat = data.get("chat_id") or known_chat
                     if known_chat and data.get("thread_id"):
                         await self.on_thread_activity(known_chat, data["thread_id"])

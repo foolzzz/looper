@@ -71,7 +71,7 @@ def test_channels_status(monkeypatch, caplog, deadline):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("outcome", ["retry", "exhausted", "unexpected"])
+@pytest.mark.parametrize("outcome", ["retry", "exhausted", "unexpected", "incomplete"])
 @pytest.mark.parametrize("route", ["send", "reply"])
 def test_sent_thread_lookup(monkeypatch, caplog, outcome, route):
     async def run():
@@ -93,6 +93,8 @@ def test_sent_thread_lookup(monkeypatch, caplog, outcome, route):
             reads.append(message_id)
             if outcome == "unexpected":
                 raise RuntimeError("synthetic unexpected read error")
+            if outcome == "incomplete":
+                return [{"message_id": message_id, "rendered": "shortcut without routing metadata"}]
             if outcome == "exhausted" or len(reads) == 1:
                 raise lark_cli.LarkCliError("synthetic platform timeout", error_type=lark_cli.TIMEOUT)
             return [item]
@@ -116,7 +118,7 @@ def test_sent_thread_lookup(monkeypatch, caplog, outcome, route):
             transport.on_thread_activity.assert_not_awaited()
             assert len(warnings) == 1
             assert transport._pending_sent_threads == {"om_sent": "oc_chat"}
-            if outcome == "exhausted":
+            if outcome in ("exhausted", "incomplete"):
                 monkeypatch.setattr(transport, "_read_message", AsyncMock(return_value=[item]))
                 assert await transport.get_message("om_sent", timeout=1) == [item]
                 transport.on_thread_activity.assert_awaited_once_with("oc_chat", "omt_thread")
