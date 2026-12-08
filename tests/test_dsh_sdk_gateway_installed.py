@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -34,28 +36,111 @@ MODEL = "deepseek-flash"
 _PS = "ps -E -ww -x -o command="
 _DARWIN_PROBE = (f"{_PS} | grep -c -e 'synthetic-offline-ke[y]'; {_PS} | grep -c -e 'sdkgw[_]'; "
                  f"{_PS} | grep -c -e 'LOOPER_GATEWAY_F[D]=' ; echo 0; true")
+_HIT_METADATA = r"""
+import os
+import re
+import sys
+from pathlib import Path
+
+pid, root, lock_ns = map(int, sys.argv[1:])
+markers = {"key": b"synthetic-offline-ke" + b"y", "token": b"sdkgw" + b"_"}
+
+def safe_label(label):
+    if any(marker in label for marker in markers.values()):
+        return "<redacted>"
+    return re.sub(rb"[^a-zA-Z0-9_.-]", b"?", label).decode("ascii")
+
+def stat(pid):
+    name, fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)
+    fields = fields.split()
+    return name.split(b" (", 1)[1], int(fields[1]), int(fields[19])
+
+name, parent, start = b"<unknown>", None, None
+kinship, reason = "kinship-unknown", "hit-stat-unavailable"
+try:
+    name, parent, start = stat(pid)
+    if pid == root:
+        kinship, reason = "gateway-itself", "-"
+    else:
+        seen = {pid}
+        while parent > 0 and parent not in seen:
+            seen.add(parent)
+            _, next_parent, parent_start = stat(parent)
+            if parent_start > start:
+                reason = "parent-started-after-hit"
+                break
+            if parent == root:
+                kinship, reason = "gateway-descendant", "-"
+                break
+            parent = next_parent
+        else:
+            if parent == 0:
+                kinship, reason = "unrelated", "-"
+            else:
+                reason = "parent-cycle"
+except (OSError, ValueError, IndexError):
+    if parent is not None:
+        reason = "ancestor-stat-unavailable"
+
+age = "unknown"
+offset_ns = "unknown"
+if start is not None:
+    ticks = os.sysconf("SC_CLK_TCK")
+    offset_ns = start * 10**9 // ticks - lock_ns
+    if offset_ns >= 0:
+        age = "after"
+    elif offset_ns + (10**9 + ticks - 1) // ticks <= 0:
+        age = "before"
+    else:
+        age = "same-clock-tick"
+
+for field in sys.stdin.buffer.read().splitlines():
+    variable, separator, value = field.partition(b"=")
+    for kind, marker in markers.items():
+        if marker in field:
+            if not separator or marker in variable:
+                variable, value = b"unnamed", field
+            print(f"probe-hit kind={kind} process={safe_label(name)} pid={pid} "
+                  f"kinship={kinship} reason={reason} variable={safe_label(variable)} "
+                  f"length={len(value)} start_vs_lock={age} offset_ns={offset_ns}")
+"""
 _LINUX_PROBE = (
     'me=$(id -u); k=0; t=0; f=0; u=0; l=""; q=$$; anc=" "; '
     'while [ -n "$q" ] && [ "$q" -gt 0 ]; do anc="$anc$q "; q=$(sed -n "s/^PPid:[[:space:]]*//p" "/proc/$q/status" 2>/dev/null); done; '
+    'read -r uptime rest </proc/uptime; echo "probe-sample uptime_s=$uptime"; '
     'for d in /proc/[0-9]*; do '
     'grep -q "^Uid:[[:space:]]*$me[[:space:]]" "$d/status" 2>/dev/null || continue; '
     "c=$(tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null) || { [ -e \"$d/status\" ] && { l=\"$l ${d#/proc/}:$(cat $d/comm 2>/dev/null)\"; case \"$anc\" in *\" ${d#/proc/} \"*) u=$((u+1));; esac; }; continue; }; "
     'case "$c" in *synthetic-offline-ke""y*) k=$((k+1));; esac; '
     'case "$c" in *sdkgw""_*) t=$((t+1));; esac; '
     'case "$c" in *LOOPER_GATEWAY_F""D=*) f=$((f+1));; esac; '
+    'case "$c" in *synthetic-offline-ke""y*|*sdkgw""_*) '
+    f'LC_ALL=C python3 -c {shlex.quote(_HIT_METADATA)} "${{d#/proc/}}" "$gateway_pid" "$lock_ns" <<< "$c";; esac; '
     'done; echo $k; echo $t; echo $f; echo $u; echo "unreadable:$l"; true')
 PROBE = _DARWIN_PROBE if sys.platform == "darwin" else _LINUX_PROBE
 
 
+def _clock_ns():
+    if sys.platform == "linux":
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    return time.monotonic_ns()
+
+
 @pytest.fixture(autouse=True)
-def _one_real_dsh_at_a_time():
+def _one_real_dsh_at_a_time(record_property):
     """The probes scan the user's whole process table, so two of these tests (or two workers) must not overlap."""
     import fcntl
     import tempfile
 
     with open(Path(tempfile.gettempdir()) / "looper-dsh-gateway-installed.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        lock_ns = _clock_ns()
+        try:
+            yield lock_ns
+        finally:
+            end_ns = _clock_ns()
+            record_property("probe-lock", f"worker={os.environ.get('PYTEST_XDIST_WORKER', 'main')} "
+                            f"acquired_ns={lock_ns} end_ns={end_ns}")
 
 
 @pytest.fixture
@@ -120,10 +205,28 @@ def _counts(requests):
     return [int(n) for n in numbers[:4]]
 
 
-def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_path, installation, manager):
-    with MessagesServer([[tool("bash", {"description": "probe", "command": PROBE})], ["done"]]) as upstream:
-        grant, composition, _ = _start(tmp_path, installation, manager, upstream)
+def _install_probe(upstream, process, lock_ns):
+    command = f"gateway_pid={process.pid}; lock_ns={lock_ns}; {PROBE}"
+    upstream.replies[0].append(tool("bash", {"description": "probe", "command": command}))
+
+
+def _record_probe(requests, record_property):
+    key, token, fd, unreadable = _counts(requests)
+    for result in _tool_results(requests):
+        for line in result.splitlines():
+            if line.startswith(("probe-hit ", "probe-sample ")):
+                record_property("probe-observation", line)
+    record_property("probe-counts", f"key={key} token={token} fd={fd} unreadable={unreadable}")
+
+
+def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(
+    tmp_path, installation, manager, _one_real_dsh_at_a_time, record_property,
+):
+    with MessagesServer([[], ["done"]]) as upstream:
+        grant, composition, process = _start(tmp_path, installation, manager, upstream)
+        _install_probe(upstream, process, _one_real_dsh_at_a_time)
         manager.prompt("wgw1", "go", timeout=120)
+        _record_probe(upstream.requests, record_property)
         key, token, fd, unreadable = _counts(upstream.requests)
         assert unreadable == 0, f"{unreadable} process environments in the dsh chain could not be read, so the probe proves nothing: {_tool_results(upstream.requests)}"
         assert (key, token) == (0, 0), "the provider key or the token is readable from the process table"
@@ -133,11 +236,15 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_pat
         composition.require_active(stderr=(composition.layout.root / "stderr.log").read_text(errors="replace"))
 
 
-def test_the_probe_finds_a_key_that_is_in_the_environment(tmp_path, installation, manager):
+def test_the_probe_finds_a_key_that_is_in_the_environment(
+    tmp_path, installation, manager, _one_real_dsh_at_a_time, record_property,
+):
     """Positive control for the test above, and the mutation: put the key back in the environment and it goes red."""
-    with MessagesServer([[tool("bash", {"description": "probe", "command": PROBE})], ["done"]]) as upstream:
-        _start(tmp_path, installation, manager, upstream, gateway=False)
+    with MessagesServer([[], ["done"]]) as upstream:
+        _, _, process = _start(tmp_path, installation, manager, upstream, gateway=False)
+        _install_probe(upstream, process, _one_real_dsh_at_a_time)
         manager.prompt("wgw1", "go", timeout=120)
+        _record_probe(upstream.requests, record_property)
         key, _, fd, unreadable = _counts(upstream.requests)
     assert unreadable == 0, f"{unreadable} process environments in the dsh chain could not be read: {_tool_results(upstream.requests)}"
     assert key >= 1 and fd == 0
