@@ -135,7 +135,9 @@ def test_registry_without_catchup_support_keeps_status_and_attention_empty(serve
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("reason", ["retry_exhausted", "stale", "boundary_expired", "page_cap", "pagination", "permission"])
+@pytest.mark.parametrize("reason", [
+    "retry_exhausted", "stale", "boundary_expired", "page_cap", "pagination", "permission", "too_large", "fetch_failed",
+])
 def test_status_exposes_pending_and_dropped_lark_catchup_windows(server, reason):
     from looper.agents import api_v1
     from looper.agents.channels.registry import ChannelRegistry
@@ -160,7 +162,9 @@ def test_status_exposes_pending_and_dropped_lark_catchup_windows(server, reason)
         assert result["channels"]["web"]["healthy"]
         assert result["channels"]["channel-lark"]["catchup"]["windows"] == windows
         checks = [check for check in result["checks"] if check["id"].startswith("lark_catchup:")]
-        assert [check["status"] for check in checks] == ["warn", "fail"]
+        expected_status = "warn" if reason in ("stale", "boundary_expired") else "fail"
+        assert [check["status"] for check in checks] == ["warn", expected_status]
+        assert reason in checks[1]["label"]
         assert "chat-dropped" in checks[1]["detail"] and reason in checks[1]["detail"]
         assert "omt_dropped" in checks[1]["detail"]
         assert "1970-01-01T00:03:20" in checks[1]["detail"]
