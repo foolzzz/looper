@@ -305,6 +305,16 @@ def test_turn_context_off_detail_says_code_still_refuses():
     assert "those confirmations are not requested" not in detail
     assert "loopercli turn-context-settings update --turn-context-enabled true" in detail
     assert "Settings → Chat" in detail
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    _, release_heading, release = changelog.partition("\n## [2.15.67] ")
+    assert release_heading, "2.15.67 changelog section is missing"
+    release = release.split("\n## [", 1)[0]
+    assert "no longer sees the per-turn context" in release
+    assert "prompt-level authorisation and privacy rules" in release
+    assert "speaker identification" in release
+    assert "stay in force" in release
+    assert "those confirmations are not requested" not in release
+    assert "不再请求这些确认" not in release
 
 
 def test_a_failed_turn_context_read_adds_no_health_problem():
