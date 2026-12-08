@@ -37,6 +37,8 @@ _PS = "ps -E -ww -x -o command="
 _DARWIN_PROBE = (f"{_PS} | grep -c -e 'synthetic-offline-ke[y]'; {_PS} | grep -c -e 'sdkgw[_]'; "
                  f"{_PS} | grep -c -e 'LOOPER_GATEWAY_F[D]=' ; echo 0; true")
 _HIT_METADATA = r"""
+import hashlib
+import json
 import os
 import re
 import sys
@@ -55,10 +57,54 @@ def stat(pid):
     fields = fields.split()
     return name.split(b" (", 1)[1], int(fields[1]), int(fields[19])
 
+def cmdline(pid):
+    return Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+
+def invokes_pytest(args):
+    return args[1:3] == [b"-m", b"pytest"] or any(
+        arg.rsplit(b"/", 1)[-1] in {b"pytest", b"py.test"} for arg in args[:2]
+    )
+
+def pytest_origin(parent, child_start):
+    worker = source = case = None
+    seen = set()
+    try:
+        while parent > 0 and parent not in seen:
+            seen.add(parent)
+            _, next_parent, start = stat(parent)
+            if start > child_start:
+                break
+            if worker is None:
+                args = cmdline(parent)
+                # Local pytest-xdist workers use execnet's popen bootstrap.
+                if invokes_pytest(args) or (
+                    args[-2:] == [b"-c", b"import sys;exec(eval(sys.stdin.readline()))"]
+                    and invokes_pytest(cmdline(next_parent))
+                ):
+                    worker = parent
+            if worker is not None:
+                try:
+                    entries = Path(f"/proc/{parent}/environ").read_bytes().split(b"\0")
+                except OSError:
+                    entries = ()
+                for entry in entries:
+                    name, _, value = entry.partition(b"=")
+                    if name == b"PYTEST_CURRENT_TEST":
+                        source = parent
+                        case = ("<redacted>" if any(marker in value for marker in markers.values())
+                                else os.fsdecode(value))
+                        return worker, source, case
+            parent, child_start = next_parent, start
+    except (OSError, ValueError, IndexError):
+        pass
+    return worker, source, case
+
 name, parent, start = b"<unknown>", None, None
+first_parent = None
 kinship, reason = "kinship-unknown", "hit-stat-unavailable"
 try:
     name, parent, start = stat(pid)
+    first_parent = parent
     if pid == root:
         kinship, reason = "gateway-itself", "-"
     else:
@@ -94,15 +140,24 @@ if start is not None:
     else:
         age = "same-clock-tick"
 
+worker, source, case = pytest_origin(first_parent, start) if first_parent is not None else (None, None, None)
+synthetic = markers["key"]
+synthetic_sha = hashlib.sha256(synthetic).hexdigest()[:8]
 for field in sys.stdin.buffer.read().splitlines():
     variable, separator, value = field.partition(b"=")
     for kind, marker in markers.items():
         if marker in field:
             if not separator or marker in variable:
                 variable, value = b"unnamed", field
+            value_sha = hashlib.sha256(value).hexdigest()[:8]
+            equal = "yes" if value == synthetic else "no"
             print(f"probe-hit kind={kind} process={safe_label(name)} pid={pid} "
                   f"kinship={kinship} reason={reason} variable={safe_label(variable)} "
-                  f"length={len(value)} start_vs_lock={age} offset_ns={offset_ns}")
+                  f"length={len(value)} start_vs_lock={age} offset_ns={offset_ns} "
+                  f"value_sha256={value_sha} synthetic_sha256={synthetic_sha} equal={equal} "
+                  f"pytest_worker={worker or '-'} pytest_current_test_pid={source or '-'} "
+                  f"parent_chain_resolvable={'yes' if worker is not None else 'no'} "
+                  f"PYTEST_CURRENT_TEST={json.dumps(case)}")
 """
 _LINUX_PROBE = (
     'me=$(id -u); k=0; t=0; f=0; u=0; l=""; q=$$; anc=" "; '
