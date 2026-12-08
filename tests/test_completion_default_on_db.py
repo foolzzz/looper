@@ -4,6 +4,8 @@ earlier behaviour (``skipped``/``off``, the recorded notice sent unchanged)."""
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from looper.agents import chat_settings
@@ -11,8 +13,8 @@ from looper.agents.message import MessageType
 from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind, web_end_text
 from tests.api_manager_support import _manager
 from tests.db_support import DSN, run_db
-from tests.test_completion_turn_db import (REPLY, THREAD, _dm_notice, _drain, _due, _events, _goal_status,
-                                           _operator_is_the_lark_person, _task, _text)
+from tests.test_completion_turn_db import (REPLY, THREAD, _dm_notice, _drain, _due, _end_and_tell, _events,
+                                           _goal_status, _input, _operator_is_the_lark_person, _task, _text)
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -82,3 +84,54 @@ def test_an_explicit_dm_only_is_unchanged(monkeypatch, tmp_path):
             assert row["state"] == "pending"
 
     run_db(run, monkeypatch, timeout=60)
+
+
+def test_a_successful_web_completion_turn_states_a_long_stored_result(monkeypatch, tmp_path):
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+
+    async def run(pool):
+        async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
+            await _task(pool, tmp_path, origin_thread=THREAD)
+            await pool.execute(
+                "INSERT INTO task_steps (id, task_id, step_index, instruction, status, result) "
+                "VALUES ('step-long', 't1', 0, 'deliver', 'verified', $1::jsonb)",
+                json.dumps({"summary": "x" * 36000}))
+            await _end_and_tell(chat, _goal_status())
+            (reply,) = _drain(chat.bus, "channel-web")
+            text = reply.payload["text"]
+            fact = next(line for line in text.split("\n") if line.startswith("结果共 "))
+            assert fact.startswith("结果共 36000 个字符，没有随这条消息发送")
+            assert "/#tasks/t1" in fact
+            assert "规划者的说明：" in text
+            assert text.split("规划者的说明：\n", 1)[1].startswith(REPLY.split("\n", 1)[1])
+            sent = _input(chat.model.requests[0])
+            assert "结果共 36000" not in sent
+            assert "add and sub pass" in sent
+
+    run_db(run, monkeypatch, timeout=90)
+
+
+def test_a_successful_direct_completion_turn_names_the_task_when_the_base_is_empty(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+
+    async def run(pool):
+        async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
+            await _operator_is_the_lark_person(pool)
+            await _task(pool, tmp_path)
+            await pool.execute(
+                "INSERT INTO task_steps (id, task_id, step_index, instruction, status, result) "
+                "VALUES ('step-long', 't1', 0, 'deliver', 'verified', $1::jsonb)",
+                json.dumps({"summary": "x" * 36000}))
+            await _end_and_tell(chat, _goal_status(thread=None, notice=_dm_notice(),
+                                                   reply_route={"chat_id": "oc_dm0001"},
+                                                   origin_channel_id="channel-lark"))
+            (sent,) = _drain(chat.bus, "channel-lark")
+            text = sent.payload["text"]
+            fact = next(line for line in text.split("\n") if line.startswith("结果共 "))
+            assert "36000" in fact and "没有随这条消息发送" in fact and "t1" in fact
+            assert "http" not in fact and "#tasks" not in fact
+            assert text.split("规划者的说明：\n", 1)[1].startswith(REPLY.split("\n", 1)[1])
+            assert "结果共 36000" not in _input(chat.model.requests[0])
+
+    run_db(run, monkeypatch, timeout=90)

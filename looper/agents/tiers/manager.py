@@ -119,7 +119,7 @@ from ..ops import QuotingBlock, Turn, TurnOrigin, intents_recognize as ops_recog
 from ..ops.service import _operator_turn, tools_down_reply
 from ..ops import session_search as ops_sessions
 from ..ops import attention_ack as ops_attention_ack, memory_propose as ops_memory
-from ..task_notice import Notice, ends_task, load_verified_summary, web_end_text
+from ..task_notice import Notice, annotate_long_result, ends_task, web_end_text, web_fact_link
 from ..ops.reminders import TOOL_NAMES as REMINDER_TOOLS
 from .. import task_notice_delivery
 from ..message import (
@@ -2718,10 +2718,11 @@ class ManagerAgent:
             title = envelope.metadata.get("task_title") or ""
             summary = envelope.payload.get("summary") or ""
             delivery_summary = envelope.payload.get("delivery_summary") or ""
+            text = web_end_text(status, title, summary, delivery_summary)
             task_key = str(envelope.payload.get("task_id") or "")
-            stored = await load_verified_summary(task_key) if ends_task(status) and task_key else None
-            text = web_end_text(status, title, summary, delivery_summary, stored_summary=stored,
-                                task_id=task_key, dashboard_url=self._config.dashboard_url)
+            if ends_task(status) and task_key:
+                text = await annotate_long_result(text, task_key,
+                                                  link=web_fact_link(self._config.dashboard_url, task_key))
             recorded = None
             if ends_task(status):
                 recorded = await completion_events.record_web_end(self.agent_id, envelope, thread, text,

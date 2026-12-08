@@ -51,7 +51,8 @@ from ..message import (
     planner_address,
 )
 from .. import acceptance_result, task_containers
-from ..task_notice import Notice, NotifyTarget, ends_task, load_verified_summary, notice_text, notify_channel
+from ..task_notice import (Notice, NotifyTarget, annotate_long_result, chat_fact_link, ends_task, notice_text,
+                           notify_channel)
 from .planner import PlannerAgent, closing_note
 
 logger = logging.getLogger(__name__)
@@ -667,11 +668,13 @@ class TaskRouter:
             })
 
         payload = envelope.payload
-        stored = await load_verified_summary(task_id) if ends_task(status) and task.notify is not None else None
         if ends_task(status) and (notice := self._notice(
                 task, status, summary, branch_line, delivery_summary=payload.get("delivery_summary"),
-                evidence=acceptance_result.ResultEvidence.from_payload(payload.get("acceptance")),
-                stored_summary=stored)) is not None:
+                evidence=acceptance_result.ResultEvidence.from_payload(payload.get("acceptance")))) is not None:
+            text = await annotate_long_result(
+                notice.text, task.task_id,
+                link=chat_fact_link(self._dashboard_url, task.task_id, notice.channel, group=notice.target.group))
+            notice = Notice(notice.channel, notice.target, text, channel_id=notice.channel_id)
             payload = {**payload, "notice": notice.payload()}
         if branch_line:  # where a worktree task's work is, for the Manager's completion turn (``completion_events``)
             payload = {**payload, "branch_line": branch_line}
@@ -705,19 +708,16 @@ class TaskRouter:
             await self._clear_network_pause(task_id)
 
     def _notice(self, task: Task, status: str, summary: str | None, branch_line: str | None = None, *,
-                delivery_summary: str | None = None, evidence: acceptance_result.ResultEvidence | None = None,
-                stored_summary: str | None = None) -> Notice | None:
+                delivery_summary: str | None = None, evidence: acceptance_result.ResultEvidence | None = None) -> Notice | None:
         """The end notice of a Telegram or Lark task that recorded who to tell (``task_notice``); None for any
-        other. The Manager sends it behind the task's progress. ``branch_line``: where a worktree task's work is.
-        ``stored_summary`` is the last verified step summary, read only, used when it is longer than the planner saw."""
+        other. The Manager sends it behind the task's progress. ``branch_line``: where a worktree task's work is."""
         channel = notify_channel(task.origin_channel_id)
         if channel is None or task.notify is None:
             return None
         name = db_tasks.task_name(title=task.title, goal_id=task.goal_id, requirement=task.requirement,
                                   task_id=task.task_id)
         text = notice_text(task.task_id, name, status, summary, channel=channel, dashboard_url=self._dashboard_url,
-                           extra=branch_line, delivery_summary=delivery_summary, group=task.notify.group,
-                           evidence=evidence, stored_summary=stored_summary)
+                           extra=branch_line, delivery_summary=delivery_summary, group=task.notify.group, evidence=evidence)
         return Notice(channel, task.notify, text, channel_id=task.origin_channel_id)
 
     async def _finish_workspace(self, task: Task) -> str | None:
