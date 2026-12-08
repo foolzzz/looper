@@ -8,6 +8,9 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 
+import asyncpg
+import pytest
+
 from looper.agents import card_actions
 from looper.agents.ops import Audience, RestrictedTool, Risk, Turn
 from looper.agents.ops import service as ops_service
@@ -57,7 +60,7 @@ def test_claim_fails_when_unbind_commits_after_the_row_lock(monkeypatch):
         unbind_committed.set()
         async with asyncio.timeout(20):
             claimed = await claim
-        assert claimed is False
+        assert claimed is None
         handled = await pool.fetchval("SELECT handled_at FROM card_actions WHERE token = $1", token)
         assert handled is None
 
@@ -69,7 +72,7 @@ def test_claim_with_binding_required_succeeds_while_the_chat_stays_bound(monkeyp
         await _bound(pool)
         await _card(pool, "tok-bound")
         assert await db_cards.claim("tok-bound", by=SENDER, via="button", choice="confirm", outcome="running",
-                                    require_binding=True) is True
+                                    require_binding=True) is not None
         assert await pool.fetchval("SELECT handled_at FROM card_actions WHERE token = 'tok-bound'") is not None
 
     run_db(check, monkeypatch, timeout=30)
@@ -81,7 +84,7 @@ def test_claim_without_binding_requirement_succeeds_after_unbind(monkeypatch):
         await _card(pool, "tok-direct")
         assert await chat_routing.unbind_chat(CHANNEL, CHAT, pool=pool) is True
         assert await db_cards.claim("tok-direct", by=SENDER, via="button", choice="confirm", outcome="running",
-                                    require_binding=False) is True
+                                    require_binding=False) is not None
         assert await pool.fetchval("SELECT handled_at FROM card_actions WHERE token = 'tok-direct'") is not None
 
     run_db(check, monkeypatch, timeout=30)
@@ -92,10 +95,66 @@ def test_claim_fails_when_the_binding_manager_differs(monkeypatch):
         await _bound(pool)
         await _card(pool, "tok-other-manager", manager_id="manager-other")
         assert await db_cards.claim("tok-other-manager", by=SENDER, via="button", choice="confirm",
-                                    outcome="running", require_binding=True) is False
+                                    outcome="running", require_binding=True) is None
         assert await pool.fetchval("SELECT handled_at FROM card_actions WHERE token = 'tok-other-manager'") is None
 
     run_db(check, monkeypatch, timeout=30)
+
+
+def test_press_cannot_claim_a_card_whose_location_changed_after_authorization(monkeypatch):
+    async def check(pool):
+        await _bound(pool)
+        token = "tok-moved"
+        await _card(pool, token, chat="unrecorded-delivery")
+        await db_cards.bind(token, "message", CHAT, pool=pool)
+        result = await db_cards.claim(token, by=SENDER, via="button", choice="confirm", outcome="running",
+                                      press_location=("unrecorded-delivery", None), require_binding=True)
+        assert result is None
+        assert (await db_cards.get(token))["handled_at"] is None
+
+    run_db(check, monkeypatch, timeout=30)
+
+
+@pytest.mark.parametrize("change", ["unbind", "rebind"])
+def test_binding_cannot_change_between_its_read_and_the_claim_commit(monkeypatch, change):
+    async def check(pool):
+        await _bound(pool)
+        token = "tok-binding-locked"
+        await _card(pool, token)
+        binding_read = asyncio.Event()
+        release_claim = asyncio.Event()
+
+        async def after_binding_read():
+            binding_read.set()
+            async with asyncio.timeout(10):
+                await release_claim.wait()
+
+        claim = asyncio.create_task(db_cards.claim(
+            token, by=SENDER, via="button", choice="confirm", outcome="running",
+            require_binding=True, after_binding_read=after_binding_read))
+        async with asyncio.timeout(10):
+            await binding_read.wait()
+        try:
+            # NOWAIT proves the writer cannot acquire its row lock while the claim is paused.
+            with pytest.raises(asyncpg.LockNotAvailableError):
+                await pool.fetchrow("SELECT 1 FROM manager_chat_bindings WHERE channel_id=$1 AND chat_id=$2 "
+                                    "FOR UPDATE NOWAIT", CHANNEL, CHAT)
+        finally:
+            release_claim.set()
+            async with asyncio.timeout(10):
+                claimed = await claim
+        assert claimed.chat == CHAT
+        if change == "unbind":
+            assert await chat_routing.unbind_chat(CHANNEL, CHAT, pool=pool)
+        else:
+            await pool.execute(
+                "INSERT INTO managers (id, name, system_prompt) VALUES ('manager-other', 'Other', 'Other manager')")
+            await chat_routing.bind_chat(CHANNEL, CHAT, "manager-other", pool=pool)
+        await _card(pool, "tok-next")
+        assert await db_cards.claim("tok-next", by=SENDER, via="button", choice="confirm",
+                                    outcome="running", require_binding=True) is None
+
+    run_db(check, monkeypatch, timeout=30, max_size=4)
 
 
 def _operator_tool():
@@ -120,10 +179,6 @@ def _press(ops, asker, row_chat, choice, seen):
     row = {"token": "tok-press", "chat": row_chat, "digest": ops_service._digest(pending),
            "payload": {"chat_key": list(asker.chat_key), "card": card.to_dict()}}
 
-    async def claim(*_args, **kwargs):
-        seen["require_binding"] = kwargs.get("require_binding", False)
-        return True
-
     async def run_pressed(_pending, turn, settled):
         seen["chat"] = turn.chat
         return settled
@@ -144,10 +199,12 @@ def test_press_runs_in_the_claimed_card_chat(monkeypatch):
 
         async def claim(*_args, **kwargs):
             seen["require_binding"] = kwargs.get("require_binding", False)
-            return True
+            if kwargs["press_location"][0]:
+                return db_cards.ClaimedCard("oc_claimedchat1")
+            return db_cards.ClaimedCard(None)
 
         monkeypatch.setattr(db_cards, "claim", claim)
-        answer = await _press(ops, asker, "oc_claimedchat1", "confirm", seen)
+        answer = await _press(ops, asker, "oc_preclaimchat1", "confirm", seen)
         await answer.later
         assert seen["require_binding"] is True
         assert seen["chat"] == "oc_claimedchat1"
@@ -183,7 +240,7 @@ def test_unhandled_binding_refusal_is_not_the_handled_toast(monkeypatch):
 
         async def claim(*_args, **kwargs):
             assert kwargs.get("require_binding") is True
-            return False
+            return None
 
         async def get(_token):
             return {"handled_at": None, "expired": False}

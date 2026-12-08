@@ -965,7 +965,8 @@ class ManagerOps:
         allowed = await group_confirmation_may_run(
             pending, pending.asker or Turn(channel=key[0], chat=key[2], channel_id=key[1]),
             manager_id=self._scope.manager_id, confirm=confirm, claim_card=True, by=event.presser, via="button",
-            choice=choice, outcome="running" if confirm else "cancelled")
+            choice=choice, outcome="running" if confirm else "cancelled",
+            press_location=(row.get("chat"), row.get("message_id")))
         if not allowed:
             if confirm and _confirmation_requires_binding(pending):
                 current = await db_cards.get(row["token"])
@@ -985,8 +986,7 @@ class ManagerOps:
             self._note_button(key, event.presser, pending.id, "it was cancelled; it did not run")  # type: ignore[arg-type]
             return card_actions.Answer("已取消", card=card.settled("已取消，没有执行。"))
         asker = pending.asker or Turn(channel=key[0], chat=key[2], channel_id=key[1])
-        stored_chat = row.get("chat")
-        chat = stored_chat if isinstance(stored_chat, str) and stored_chat else asker.chat
+        chat = cast(db_cards.ClaimedCard, allowed).chat or asker.chat
         turn = Turn(channel=asker.channel, chat=chat, message_id=pending.asked_in or f"card:{row['token']}",
                     sender=event.presser, group=asker.group, envelope=asker.envelope, channel_id=asker.channel_id,
                     client_id=asker.client_id, client_name=asker.client_name,
@@ -1774,7 +1774,8 @@ def _confirmation_requires_binding(pending: _Pending) -> bool:
 async def group_confirmation_may_run(
     pending: _Pending, turn: Turn, *, manager_id: str, confirm: bool, claim_card: bool,
     by: str | None = None, via: str = "typed", choice: str | None = None, outcome: str = "running",
-) -> bool:
+    press_location: tuple[str | None, str | None] | None = None,
+) -> bool | db_cards.ClaimedCard | None:
     """Whether this confirmation may run in its group.
 
     The button, a typed confirmation that kept a card, and a typed confirmation with no card all ask here.
@@ -1787,7 +1788,7 @@ async def group_confirmation_may_run(
     if claim_card and pending.card is not None:
         return await db_cards.claim(
             pending.card, by=by if by is not None else turn.sender, via=via, choice=choice, outcome=outcome,
-            require_binding=requires)
+            require_binding=requires, press_location=press_location)
     if not requires:
         return True
     asker = pending.asker or turn

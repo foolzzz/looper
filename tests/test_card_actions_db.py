@@ -436,7 +436,7 @@ def test_a_claim_that_waited_for_the_rows_lock_past_the_expiry_does_not_handle_i
             await asyncio.sleep(1.0)  # the claim waits for the lock while the card expires
             assert not claim.done()
             await transaction.rollback()
-            assert await claim is False
+            assert await claim is None
         assert await pool.fetchval("SELECT handled_at FROM card_actions WHERE token = 'tok'") is None
 
     run_db(test, monkeypatch, timeout=30)

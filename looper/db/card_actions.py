@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -17,6 +18,11 @@ from . import chat_bindings
 from .connection import _connection, get_pool
 
 Db = asyncpg.Pool | asyncpg.Connection
+
+
+@dataclass(frozen=True)
+class ClaimedCard:
+    chat: str | None
 
 _COLUMNS = ("token, kind, subject, digest, payload, manager_id, channel_id, chat, message_id, allowed, created_at, "
             "expires_at, handled_at, handled_by, handled_via, choice, outcome")
@@ -51,36 +57,43 @@ async def get(token: str, *, pool: Db | None = None) -> dict[str, Any] | None:
 
 async def claim(token: str, *, by: str | None, via: str, choice: str | None, outcome: str,
                 pool: Db | None = None, require_binding: bool = False,
-                after_row_lock: Callable[[], Awaitable[None]] | None = None) -> bool:
-    """Handle the card ``token`` if nothing did yet and it has not expired; whether this call did. The row is locked
+                press_location: tuple[str | None, str | None] | None = None,
+                after_row_lock: Callable[[], Awaitable[None]] | None = None,
+                after_binding_read: Callable[[], Awaitable[None]] | None = None) -> ClaimedCard | None:
+    """Handle the card ``token`` if nothing did yet and it has not expired, returning its locked chat. The row is locked
     first and its expiry read by the clock after the lock: a claim that waited for another one's lock is not let
     through by the time it started at.
 
     ``require_binding`` (keyword-only) reads the binding for the row's own channel and chat on this connection,
     after the row lock and before the update. The claim fails, and the row stays unhandled, when that chat has no
-    binding or the binding's manager is not the card's. Callers that omit it keep the previous claim.
-    ``after_row_lock`` runs after that lock is held and before the binding is read, so a test can commit an unbind
-    in between. It is not used in production.
+    binding or the binding's manager is not the card's. The binding remains locked through commit.
+    ``press_location`` is the card chat and message previously checked against the button event.
+    The two callbacks expose the lock boundaries to tests.
     """
     pool = pool or get_pool()
     async with _connection(pool) as conn, conn.transaction():
         # Its own statement: a locking SELECT computes its columns before it waits for the lock.
         row = await conn.fetchrow(
-            "SELECT channel_id, chat, manager_id FROM card_actions WHERE token = $1 FOR UPDATE", token)
+            "SELECT channel_id, chat, message_id, manager_id FROM card_actions WHERE token = $1 FOR UPDATE", token)
         if row is None:
-            return False
+            return None
+        if press_location is not None and press_location != (row["chat"], row["message_id"]):
+            return None
         if after_row_lock is not None:
             await after_row_lock()
         if require_binding:
             bound = await chat_bindings.binding_manager(
                 row["channel_id"] if isinstance(row["channel_id"], str) else "",
-                row["chat"] if isinstance(row["chat"], str) else "", conn=conn)
+                row["chat"] if isinstance(row["chat"], str) else "", conn=conn, lock=True)
             if bound is None or bound != row["manager_id"]:
-                return False
-        return await conn.fetchval(
+                return None
+            if after_binding_read is not None:
+                await after_binding_read()
+        handled = await conn.fetchval(
             "UPDATE card_actions SET handled_at = clock_timestamp(), handled_by = $2, handled_via = $3, choice = $4, "
             "outcome = $5 WHERE token = $1 AND handled_at IS NULL AND expires_at > clock_timestamp() RETURNING true",
-            token, by, via, choice, outcome) is True
+            token, by, via, choice, outcome)
+        return ClaimedCard(row["chat"]) if handled else None
 
 
 async def resolve_subject(kind: str, subject: str, *, by: str | None, via: str, choice: str | None, outcome: str,

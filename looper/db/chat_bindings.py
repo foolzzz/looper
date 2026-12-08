@@ -146,7 +146,8 @@ async def list_bindings(channel_id: str | None = None, manager_id: str | None = 
     return [ChatBinding(**dict(row)) for row in rows]
 
 
-async def binding_manager(channel_id: str, chat_id: str, *, conn: asyncpg.Connection) -> str | None:
+async def binding_manager(channel_id: str, chat_id: str, *, conn: asyncpg.Connection,
+                          lock: bool = False) -> str | None:
     """The manager bound to this one chat, or None. Read on ``conn`` inside the caller's transaction.
 
     This is the single-chat form of the binding list ``routing_snapshot`` loads. A claim uses it instead of a
@@ -155,9 +156,10 @@ async def binding_manager(channel_id: str, chat_id: str, *, conn: asyncpg.Connec
     _transaction(conn)
     if not isinstance(channel_id, str) or not channel_id or not isinstance(chat_id, str) or not chat_id:
         return None
-    return await conn.fetchval(
-        "SELECT manager_id FROM manager_chat_bindings WHERE channel_id = $1 AND chat_id = $2",
-        channel_id, chat_id)
+    query = "SELECT manager_id FROM manager_chat_bindings WHERE channel_id = $1 AND chat_id = $2"
+    if lock:
+        query += " FOR SHARE"
+    return await conn.fetchval(query, channel_id, chat_id)
 
 
 async def notification_targets(*, pool: _Reader | None = None) -> list[dict[str, Any]]:
