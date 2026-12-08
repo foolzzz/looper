@@ -646,7 +646,6 @@ _AGENT_DB_WRITES = (
     ("projects", "create_project"),
     ("tasks", "update_task_status"),
     ("tasks", "update_task_phase"),
-    ("tasks", "settle_completion"),
     ("activity", "insert_activity"),
     ("llm_records", "start_record"),
     ("llm_records", "append_events"),
@@ -794,6 +793,13 @@ class _PlanStore:
             return {**copy.deepcopy(self.ready[task_id]), "status": "init"}
         row = self.tasks.get(task_id)
         return copy.deepcopy(row) if row is not None else None
+
+    async def settle_completion(self, task_id: str, *, expected_run_no: int, result_summary: str,
+                                plan: Any = None, **_: object) -> bool:
+        if plan is not None:
+            self.plans[task_id] = json.loads(json.dumps(
+                {**dict(plan), "status": "completed", "run_no": expected_run_no}))
+        return True
 
     async def save(self, task_id: str, *, plan: Any = None, steps: Any = (), journal: Any = (), gates: Any = (),
                    gate_messages: Any = (), waits: Any = (), **_: object) -> None:
@@ -1573,6 +1579,7 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
         (tasks, "create_task", "create_task", store.create_task),
         (tasks, "get_task", "get_task", store.get_task),
         (tasks, "start_ready_task", "start_ready_task", store.start_ready_task),
+        (tasks, "settle_completion", "settle_completion", store.settle_completion),
         (step_workspaces, "next_workspace_id", "next_id", store.next_workspace_id),
         (step_workspaces, "save_workspace", "save", store.save_workspace),
         (step_workspaces, "list_workspaces", "list_for_task", store.list_workspaces),
