@@ -64,6 +64,23 @@ def is_reply(text: str) -> bool:
     return bool(_BUILD.fullmatch(text) or _REJECT.fullmatch(text))
 
 
+def thread_belongs_to_chat(stored_chat: Any, envelope: MessageEnvelope) -> bool:
+    """Whether the intent thread stored under ``stored_chat`` is the chat this reply is in.
+
+    The chat is the one ``gate_routing.references`` already computed. A Lark private push is addressed
+    by the sender open id on that same context; the incoming private chat id is a different namespace.
+    """
+    found = gate_routing.references(envelope)
+    if found is None or not isinstance(stored_chat, str) or not stored_chat:
+        return False
+    channel, _, chat, _, context = found
+    if is_lark(channel) and not gate_routing._group(channel, context):
+        request = str(context.get("sender_id") or context.get("user_id") or "")
+    else:
+        request = chat
+    return stored_chat == request
+
+
 async def route(envelope: MessageEnvelope, *, platform: Any) -> RouteResult | None:
     revoke = _REVOKE.fullmatch(" ".join(str(envelope.payload.get("text") or "").split()))
     if revoke:
@@ -77,6 +94,7 @@ async def route(envelope: MessageEnvelope, *, platform: Any) -> RouteResult | No
         return None
     pool = get_pool()
     explicit = match.group(1)
+    quoted_chat = None
     if explicit:
         # The command grammar also accepts I42; foundation's parser intentionally accepts I-42 only.
         digits = re.sub(r"^[Ii]-?", "", explicit).lstrip("0") or "0"
@@ -89,11 +107,12 @@ async def route(envelope: MessageEnvelope, *, platform: Any) -> RouteResult | No
         if references is None:
             return None
         _, channel_id, _, external_id, _ = references
-        row = await pool.fetchrow("SELECT i.id, i.state, i.merged_into FROM intent_posts p "
+        row = await pool.fetchrow("SELECT i.id, i.state, i.merged_into, p.chat FROM intent_posts p "
             "JOIN intents i ON i.id=p.intent_id WHERE p.channel_id=$1 AND p.external_id=$2",
             channel_id, external_id)
         if row is None:
             return None
+        quoted_chat = row["chat"]
         number = row["merged_into"] if row["state"] == "merged" else row["id"]
         label = leads_model.format_intent_id(number)
     channel = envelope.source.channel or ""
@@ -107,6 +126,10 @@ async def route(envelope: MessageEnvelope, *, platform: Any) -> RouteResult | No
     if not _may_act(channel=channel, group=group, sender=sender, client_id=client_id, operator=operator,
                     kind=context.get("sender_kind"), bound=envelope.explicitly_bound_chat):
         return RouteResult(_FORBIDDEN)
+    # Build and reject both arrive here. A quoted message acts only when that thread is in this chat.
+    # An explicit id does not need a post in this chat.
+    if quoted_chat is not None and not thread_belongs_to_chat(quoted_chat, envelope):
+        return RouteResult(_GROUP_UNAVAILABLE)
     if number is None:
         return RouteResult(_GROUP_UNAVAILABLE if group else f"没有 {label} 这条意图。")
     row = await pool.fetchrow("SELECT * FROM intents WHERE id=$1", number)
