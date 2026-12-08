@@ -3,6 +3,7 @@ build the sender allowlist with, the senders it refused, and the app the allowli
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -15,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 CHANNEL_ID = "channel-lark"
 QUERY_MAX_CHARS = 50
+STATUS_BUDGET_SECONDS = 10.0
+NAME_LOOKUP_SECONDS = 5.0
 _FIELD = SENDER_ID_FORMATS["lark"].field
 
 
@@ -40,17 +43,30 @@ async def status(channel_id: str = CHANNEL_ID) -> dict[str, Any]:
     senders) and ``rejected`` (the latest refused senders not on the allowlist: ``open_id``, ``name``,
     ``count``, ``last_at``, and ``chat_id``, the group chat they last wrote in, null for a direct message; never
     what they wrote)."""
-    row = await _row(channel_id)
-    config = dict(row.get("config") or {})
-    problem, bot = await lark_cli.check(config)
-    allowed = _ids(config)
-    rejected = [r for r in await db_channel_configs.rejected_senders(channel_id) if r["sender_id"] not in allowed]
+    config: dict[str, Any] = {}
+    problem, bot = None, None
+    rejected: list[dict[str, Any]] = []
     names: dict[str, str] = {}
-    if bot is not None:
-        try:
-            names = await lark_cli.names([*allowed, *(r["sender_id"] for r in rejected)], bot.profile or None)
-        except lark_cli.LarkCliError as exc:
-            logger.info("%s: could not look up the senders' names: %s", channel_id, exc)
+    try:
+        async with asyncio.timeout(STATUS_BUDGET_SECONDS):
+            row = await _row(channel_id)
+            config = dict(row.get("config") or {})
+            allowed = _ids(config)
+            problem, bot = await lark_cli.check(config)
+            rejected = [r for r in await db_channel_configs.rejected_senders(channel_id)
+                        if r["sender_id"] not in allowed]
+            if bot is not None:
+                try:
+                    async with asyncio.timeout(NAME_LOOKUP_SECONDS):
+                        names = await lark_cli.names([*allowed, *(r["sender_id"] for r in rejected)],
+                                                     bot.profile or None)
+                except (lark_cli.LarkCliError, TimeoutError) as exc:
+                    logger.info("%s: could not look up the senders' names: %s", channel_id,
+                                str(exc) or "lookup timed out")
+    except TimeoutError:
+        logger.info("%s: Lark status exceeded its time budget", channel_id)
+        if bot is None and problem is None:
+            problem = "Lark status timed out before the bot identity could be checked"
     return {
         "bot": None if bot is None else {"name": bot.bot_name, "app_id": bot.app_id, "open_id": bot.bot_open_id,
                                          "profile": bot.profile},
