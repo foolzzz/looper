@@ -949,12 +949,22 @@ class ManagerOps:
             await db_cards.lapse([row["token"]])
             return card_actions.Answer(card_actions.HANDLED, card=card.settled(card_actions.HANDLED))
         confirm = choice == "confirm"
-        if confirm and not await _group_confirmation_still_bound(pending, event):
+        require_binding = confirm and _confirmation_requires_binding(pending)
+        if require_binding and not await _group_confirmation_still_bound(pending, event):
             refusal = cast(RestrictedTool, pending.tool).refusal
             text = f"❌ 没有执行：{refusal}"
             return card_actions.Answer(text, "error", card=card.settled(text))
         if not await db_cards.claim(row["token"], by=event.presser, via="button", choice=choice,
-                                    outcome="running" if confirm else "cancelled"):
+                                    outcome="running" if confirm else "cancelled",
+                                    require_binding=require_binding):
+            if require_binding:
+                current = await db_cards.get(row["token"])
+                # Still unanswered: the binding check refused the claim. An expired card, or one someone else
+                # handled, keeps the handled reply.
+                if current is not None and current.get("handled_at") is None and not current.get("expired"):
+                    refusal = cast(RestrictedTool, pending.tool).refusal
+                    text = f"❌ 没有执行：{refusal}"
+                    return card_actions.Answer(text, "error", card=card.settled(text))
             return card_actions.Answer(card_actions.HANDLED, card=card.settled(card_actions.HANDLED))
         if self._pending.get(key) is pending:  # type: ignore[arg-type]
             del self._pending[key]  # type: ignore[arg-type]
@@ -965,7 +975,9 @@ class ManagerOps:
             self._note_button(key, event.presser, pending.id, "it was cancelled; it did not run")  # type: ignore[arg-type]
             return card_actions.Answer("已取消", card=card.settled("已取消，没有执行。"))
         asker = pending.asker or Turn(channel=key[0], chat=key[2], channel_id=key[1])
-        turn = Turn(channel=asker.channel, chat=asker.chat, message_id=pending.asked_in or f"card:{row['token']}",
+        stored_chat = row.get("chat")
+        chat = stored_chat if isinstance(stored_chat, str) and stored_chat else asker.chat
+        turn = Turn(channel=asker.channel, chat=chat, message_id=pending.asked_in or f"card:{row['token']}",
                     sender=event.presser, group=asker.group, envelope=asker.envelope, channel_id=asker.channel_id,
                     client_id=asker.client_id, client_name=asker.client_name,
                     # The presser is who the press check let in; their class is the asker's only when they are the asker.
@@ -1741,6 +1753,12 @@ class _OperatorOnly(OpError):
 
 def _audience(tool: Tool) -> Audience:
     return tool.audience if isinstance(tool, RestrictedTool) else Audience.ANY
+
+
+def _confirmation_requires_binding(pending: _Pending) -> bool:
+    """A group operator confirmation is claimed only while its own chat is still bound to the card's manager."""
+    asker = pending.asker
+    return asker is not None and bool(asker.group) and _audience(pending.tool) is Audience.OPERATOR
 
 
 def _group_binding_is_explicit(snapshot: Any, chat_id: str) -> bool:

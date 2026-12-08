@@ -7,12 +7,13 @@ statement, so two presses of a card (or a press and the confirmation typed in th
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
 from typing import Any
 
 import asyncpg
 
+from . import chat_bindings
 from .connection import _connection, get_pool
 
 Db = asyncpg.Pool | asyncpg.Connection
@@ -49,15 +50,33 @@ async def get(token: str, *, pool: Db | None = None) -> dict[str, Any] | None:
 
 
 async def claim(token: str, *, by: str | None, via: str, choice: str | None, outcome: str,
-                pool: Db | None = None) -> bool:
+                pool: Db | None = None, require_binding: bool = False,
+                after_row_lock: Callable[[], Awaitable[None]] | None = None) -> bool:
     """Handle the card ``token`` if nothing did yet and it has not expired; whether this call did. The row is locked
     first and its expiry read by the clock after the lock: a claim that waited for another one's lock is not let
-    through by the time it started at."""
+    through by the time it started at.
+
+    ``require_binding`` (keyword-only) reads the binding for the row's own channel and chat on this connection,
+    after the row lock and before the update. The claim fails, and the row stays unhandled, when that chat has no
+    binding or the binding's manager is not the card's. Callers that omit it keep the previous claim.
+    ``after_row_lock`` runs after that lock is held and before the binding is read, so a test can commit an unbind
+    in between. It is not used in production.
+    """
     pool = pool or get_pool()
     async with _connection(pool) as conn, conn.transaction():
         # Its own statement: a locking SELECT computes its columns before it waits for the lock.
-        if await conn.fetchval("SELECT true FROM card_actions WHERE token = $1 FOR UPDATE", token) is None:
+        row = await conn.fetchrow(
+            "SELECT channel_id, chat, manager_id FROM card_actions WHERE token = $1 FOR UPDATE", token)
+        if row is None:
             return False
+        if after_row_lock is not None:
+            await after_row_lock()
+        if require_binding:
+            bound = await chat_bindings.binding_manager(
+                row["channel_id"] if isinstance(row["channel_id"], str) else "",
+                row["chat"] if isinstance(row["chat"], str) else "", conn=conn)
+            if bound is None or bound != row["manager_id"]:
+                return False
         return await conn.fetchval(
             "UPDATE card_actions SET handled_at = clock_timestamp(), handled_by = $2, handled_via = $3, choice = $4, "
             "outcome = $5 WHERE token = $1 AND handled_at IS NULL AND expires_at > clock_timestamp() RETURNING true",
