@@ -29,14 +29,14 @@ async def route(envelope, *, platform):
     operator = await operator_identity.operator_sender_id(envelope.source.agent_id) if channel != 'web' else None
     sender_text = str(sender) if sender else None
     if group:
-        allowed = operator_identity.is_verified_group_operator(
-            sender=sender_text, operator_id=operator, principal_kind=context.get('sender_kind'))
+        allowed = operator_identity.may_act_in_bound_group(
+            bound=envelope.explicitly_bound_chat, sender=sender_text, operator_id=operator,
+            principal_kind=context.get('sender_kind'))
     else:
         allowed = operator_identity.is_operator(channel=channel, group=group, sender=sender_text,
                 client_id=client.get('id'), operator_id=operator)
     if not allowed:
-        # A direct chat that is not the operator's still falls through. A group match is a refusal.
-        return RouteResult('花费等待只能由你本人处理。') if group else None
+        return None
     explicit = match.group(1)
     if explicit:
         number = int(explicit)
@@ -61,6 +61,8 @@ async def route(envelope, *, platform):
         try:
             await cost_holds.decide(number, 'continue' if continuing else 'stop', amount, via=via, platform=platform)
         except ValueError as exc:
+            if group:
+                return '未能处理花费等待。请在私聊或控制台查看详情。'
             return str(exc)
         return f'C-{number} 已继续。' if continuing else f'C-{number} 已停下。'
 

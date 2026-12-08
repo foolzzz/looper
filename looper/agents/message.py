@@ -156,6 +156,11 @@ class MessageEnvelope:
     reply_to: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def explicitly_bound_chat(self) -> bool:
+        """Binding evidence set by the inbound channel adapter after route resolution."""
+        return self.metadata.get("explicit_chat_binding") is True
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "message_id": self.message_id,

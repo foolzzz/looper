@@ -20,6 +20,7 @@ _BUILD = re.compile(r"建(?:\s*(I-?\d+))?(?:\s+(\d{1,2}))?", re.IGNORECASE)
 _REVOKE = re.compile(r"撤销\s+(task-[a-z0-9]+)", re.IGNORECASE)
 _REJECT = re.compile(r"驳回(?:\s*(I-?\d+))?(?:\s+(.{1,200}))?", re.IGNORECASE)
 _FORBIDDEN = "意图只能由你本人在私聊或意图页处理。"
+_GROUP_UNAVAILABLE = "未能处理意图。请在私聊或意图页查看详情。"
 logger = logging.getLogger(__name__)
 
 
@@ -48,11 +49,11 @@ def _needs_project(label: str, candidates: list[dict[str, Any]]) -> str:
     return f"项目：这个会话没有绑定项目。候选：{names}\n回复「建 {label} <编号>」"
 
 
-def _may_act(*, channel: str, group: bool, sender, client_id, operator, kind) -> bool:
-    """A direct chat uses ``is_operator``. A group uses the verified person operator."""
+def _may_act(*, channel: str, group: bool, sender, client_id, operator, kind, bound: bool) -> bool:
+    """Direct chats use ``is_operator``. Group actions require a binding and the verified operator."""
     if group:
-        return operator_identity.is_verified_group_operator(
-            sender=str(sender) if sender else None, operator_id=operator, principal_kind=kind)
+        return operator_identity.may_act_in_bound_group(
+            bound=bound, sender=str(sender) if sender else None, operator_id=operator, principal_kind=kind)
     return operator_identity.is_operator(channel=channel, group=group, sender=str(sender) if sender else None,
                                         client_id=client_id, operator_id=operator)
 
@@ -104,13 +105,13 @@ async def route(envelope: MessageEnvelope, *, platform: Any) -> RouteResult | No
     client_id = client.get("id") if isinstance(client, dict) else None
     operator = await operator_identity.operator_sender_id(envelope.source.agent_id) if channel != "web" else None
     if not _may_act(channel=channel, group=group, sender=sender, client_id=client_id, operator=operator,
-                    kind=context.get("sender_kind")):
+                    kind=context.get("sender_kind"), bound=envelope.explicitly_bound_chat):
         return RouteResult(_FORBIDDEN)
     if number is None:
-        return RouteResult(f"没有 {label} 这条意图。")
+        return RouteResult(_GROUP_UNAVAILABLE if group else f"没有 {label} 这条意图。")
     row = await pool.fetchrow("SELECT * FROM intents WHERE id=$1", number)
     if row is None:
-        return RouteResult(f"没有 {label} 这条意图。")
+        return RouteResult(_GROUP_UNAVAILABLE if group else f"没有 {label} 这条意图。")
     # Preparation only reads. The Manager runs this action after its final stop check.
     return RouteResult(action=lambda: _execute(envelope, platform=platform, number=number, label=label,
         build=bool(build), argument=match.group(2), channel=channel, context=context, sender=sender, group=group))
@@ -136,37 +137,53 @@ async def _execute(envelope: MessageEnvelope, *, platform: Any, number: int, lab
     try:
         row = await get_pool().fetchrow("SELECT * FROM intents WHERE id=$1", number)
         if row is None:
-            return f"没有 {label} 这条意图。"
+            return _GROUP_UNAVAILABLE if group else f"没有 {label} 这条意图。"
         if build and row["state"] == "tasked" and card_press is None:
             try:
                 await intents.resume_start(dict(row), platform=platform)
             except Exception:
                 logger.exception("intent task start retry failed intent=%s task=%s", number, row["task_id"])
+                if group:
+                    return _GROUP_UNAVAILABLE
                 return f"任务 {row['task_id']} 已建，但启动请求失败，请重试「建 {label}」。"
+            if group:
+                return "任务已建，已重试启动。详情请在意图页查看。"
         state_reply = _state_reply(dict(row))
         if state_reply:
-            return state_reply
+            return _GROUP_UNAVAILABLE if group else state_reply
         if build:
             result = await intents.build(number, via=via, origin=origin,
                 candidate=int(argument) if argument else None, now=datetime.now(timezone.utc),
                 platform=platform, **({"card_press": card_press} if card_press is not None else {}))
+            if group:
+                return "已建任务并开始。详情请在意图页查看。"
             return strip_mentions(f"已建任务 {result['task_id']}：{result['intent']['title']}，已开始。")
         await intents.reject(number, via=via, reason=argument,
                              **({"card_press": card_press} if card_press is not None else {}))
-        return f"{label} 已驳回。"
+        return "已驳回意图。" if group else f"{label} 已驳回。"
     except intents.NeedsProject as exc:
+        if group:
+            return _GROUP_UNAVAILABLE
         return _needs_project(label, exc.candidates)
     except intents.NeedsDirectory as exc:
+        if group:
+            return _GROUP_UNAVAILABLE
         return f"项目 {strip_mentions(exc.project['name'])} 没有默认目录，请到意图页建任务。"
     except intents.CandidateOutOfRange as exc:
+        if group:
+            return _GROUP_UNAVAILABLE
         return f"没有第 {exc.candidate} 个候选项目。"
     except IntentRefused as exc:
+        if group:
+            return _GROUP_UNAVAILABLE
         # Another operator turn can have handled it since our read; the transition's locked row wins.
         if exc.code == "not_found":
             return f"没有 {label} 这条意图。"
         state_reply = _state_reply(exc.row) if exc.row else None
         return state_reply or strip_mentions(str(exc))
     except (RequestError, ValueError) as exc:
+        if group:
+            return _GROUP_UNAVAILABLE
         return f"无法建任务：{strip_mentions(str(exc))}"
 
 
@@ -180,7 +197,7 @@ async def _prepare_revoke(envelope, task_id, *, platform):
     operator = await operator_identity.operator_sender_id(envelope.source.agent_id) if channel != "web" else None
     if not _may_act(channel=channel, group=group, sender=sender,
                     client_id=client.get("id") if isinstance(client, dict) else None, operator=operator,
-                    kind=context.get("sender_kind")):
+                    kind=context.get("sender_kind"), bound=envelope.explicitly_bound_chat):
         return RouteResult(_FORBIDDEN)
     row = await get_pool().fetchrow("SELECT id FROM intent_rule_executions WHERE task_id=$1", task_id)
     if row is None:

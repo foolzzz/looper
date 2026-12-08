@@ -1074,8 +1074,11 @@ class TelegramChannelAdapter(ChannelAdapter):
 
         context: dict[str, Any] = {"chat_id": chat_id}
         if not status:
+            sender_kind = "bot" if getattr(update.effective_user, "is_bot", False) is True else "person"
+            if getattr(update.message, "sender_chat", None) is not None:
+                sender_kind = "chat"
             context.update(user_id=update.effective_user.id, username=update.effective_user.username or "",
-                           sender_kind="bot" if getattr(update.effective_user, "is_bot", False) is True else "person")
+                           sender_kind=sender_kind)
             if update.message is not None:  # None for an edited /new
                 context["message_id"] = str(update.message.message_id)
                 # Keep provenance without copying the original sender's identity or quoted content.
@@ -1086,6 +1089,8 @@ class TelegramChannelAdapter(ChannelAdapter):
                 if replied is not None:
                     context["reply_to_message_id"] = str(replied.message_id)
         metadata = {"origin_channel_id": self.channel_id}
+        if route.explicit:
+            metadata["explicit_chat_binding"] = True
         if self._resolve_chat is not None:
             metadata["channel_manager_id"] = self._manager_id
             metadata["channel_thread_id"] = channel_thread_id(self.channel_id, str(chat_id), route.manager_id,

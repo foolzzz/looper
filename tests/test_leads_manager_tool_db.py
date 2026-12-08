@@ -177,6 +177,7 @@ def test_a_person_operator_in_a_group_still_cannot_search_leads(monkeypatch: pyt
         message = MessageEnvelope.create(
             source=channel_address("lark", "channel-lark"), target=manager_address("manager"),
             message_type=MessageType.USER_MESSAGE,
+            metadata={"explicit_chat_binding": True},
             payload={"text": "search", "channel_context": {
                 "sender_id": OP, "sender_kind": "person", "chat_id": "oc_group", "chat_type": "group"}})
         turn = Turn(channel="lark", chat="oc_group", message_id="m-1", sender=OP, group=True,

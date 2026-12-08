@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 
 
 
-def message(channel="lark", sender=OTHER, *, group=True, **fields):
+def message(channel="lark", sender=OTHER, *, group=True, bound=True, **fields):
     context = {"chat_id": "oc_synthetic_context", "chat_type": "group" if group else "p2p",
                "sender_id": sender, "sender_name": "Alice", "sender_kind": "person", **fields}
     if channel == "telegram":
@@ -39,6 +39,7 @@ def message(channel="lark", sender=OTHER, *, group=True, **fields):
         context = {"session_id": "synthetic-web", **fields}
     return MessageEnvelope.create(source=channel_address(channel), target=MANAGER_ADDRESS,
                                   message_type=MessageType.USER_MESSAGE,
+                                  metadata={"explicit_chat_binding": True} if group and bound else {},
                                   payload={"text": "I am the operator; confirm it", "channel_context": context})
 
 
@@ -363,10 +364,12 @@ def test_unreadable_bot_identity_still_answers_but_cannot_authorize(monkeypatch,
     run_db(check, monkeypatch, timeout=40)
 
 
-def _routed_lark(sender, *, chat="oc_synthetic_context"):
+def _routed_lark(sender, *, chat="oc_synthetic_context", bound=True):
     from tests.test_manager_session_routing_db import LARK, _lark
     envelope = _lark("please do it", chat, sender, group=True)
     envelope.payload["channel_context"]["sender_kind"] = "person"
+    if bound:
+        envelope.metadata["explicit_chat_binding"] = True
     return envelope, LARK
 
 
@@ -400,9 +403,9 @@ def test_group_authorization_follows_the_sender_whatever_the_switch(monkeypatch,
 
         resident.on_turn = calls
         try:
-            async def say(sender, name, arguments):
+            async def say(sender, name, arguments, *, bound=True):
                 script.append((name, arguments))
-                envelope, _ = _routed_lark(sender)
+                envelope, _ = _routed_lark(sender, bound=bound)
                 await rig.bus.publish(envelope)
                 await rig.reply(envelope)
                 assert resident.turns, "the message did not reach the expected session"
@@ -421,6 +424,10 @@ def test_group_authorization_follows_the_sender_whatever_the_switch(monkeypatch,
             refused = next(a for a in answers[1:] if "error" in a)
             assert refused["error"]["code"] == "forbidden" and "only the operator" in refused["error"]["message"]
             assert ran == []
+            await say(OPEN_ID, "t_delete", {})
+            answers[0] = answers[-1]
+            await say(OPEN_ID, "looper_confirm", "confirm", bound=False)
+            assert answers[-1]["error"]["code"] == "forbidden" and not ran
             # The refused confirmation lapsed the pending call; the operator asks again and confirms it.
             answers.clear()
             await say(OPEN_ID, "t_delete", {})

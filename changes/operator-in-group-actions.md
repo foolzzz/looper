@@ -1,3 +1,3 @@
 ### Changed
 
-- **Group actions**: in a bound group chat, the operator's own message — a person whose sender id is that bot's operator — can confirm a gate, handle an intent, release a spend hold, and run the operator's other direct actions. A bot or app sender cannot, even with the same id. Persona, memory, attention, and private reads stay out of the group.
+- **Group actions**: a message from the bot's configured operator as a person in an explicitly bound group can confirm internal operations, submit trusted gate text, handle intents and release spend holds. Group receipts omit private intent and spend details, and private tools remain available in direct chat and the console. Gate buttons still accept authorized answers as outside content. Outbound permissions and ordinary members' command handling are unchanged.

@@ -61,6 +61,13 @@ def is_verified_group_operator(*, sender: str | None, operator_id: str | None, p
     return kind is PrincipalKind.PERSON and is_operator_sender(sender, operator_id)
 
 
+def may_act_in_bound_group(*, bound: bool, sender: str | None, operator_id: str | None,
+                           principal_kind: object) -> bool:
+    """Whether trusted ingress established both an explicit binding and the operator's person identity."""
+    return bound and is_verified_group_operator(
+        sender=sender, operator_id=operator_id, principal_kind=principal_kind)
+
+
 class GroupSender(StrEnum):
     OPERATOR = "operator"
     OTHER = "other"

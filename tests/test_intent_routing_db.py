@@ -15,7 +15,7 @@ from tests.db_support import DSN, run_db
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
 
-def envelope(text, *, channel="lark", sender=stream.DM, group=False, quote=None, client=None, sender_kind=None):
+def envelope(text, *, channel="lark", sender=stream.DM, group=False, quote=None, client=None, sender_kind=None, bound=False):
     chat = "oc_syntheticgroup" if group else "oc_syntheticdm" if channel == "lark" else sender
     context = {"chat_id": chat, "sender_id": sender,
                "chat_type": "group" if group else "p2p", "message_id": "om_command"}
@@ -27,7 +27,8 @@ def envelope(text, *, channel="lark", sender=stream.DM, group=False, quote=None,
         context["client"] = {"id": client, "name": "Test client"}
     return MessageEnvelope.create(source=AgentAddress("channel", f"channel-{channel}", channel),
         target=manager_address("manager"), message_type=MessageType.USER_MESSAGE,
-        payload={"text": text, "channel_context": context})
+        payload={"text": text, "channel_context": context},
+        metadata={"explicit_chat_binding": True} if bound else {})
 
 
 async def route(*args, **kwargs):
@@ -85,19 +86,20 @@ def test_only_the_operator_may_handle_intents(monkeypatch, group, sender, channe
     run_db(check, monkeypatch)
 
 
-def test_a_person_operator_in_a_group_may_reject_an_intent(monkeypatch):
+@pytest.mark.parametrize("bound", [False, True])
+def test_a_person_operator_may_reject_an_intent_only_in_a_bound_group(monkeypatch, bound):
     async def check(pool):
         await seed(pool)
-        result = await route(envelope("驳回 I-1", group=True, sender_kind="person"), platform=object())
-        assert result.reply == "I-0001 已驳回。"
-        assert await pool.fetchval("SELECT state FROM intents") == "rejected"
+        result = await route(envelope("驳回 I-1", group=True, sender_kind="person", bound=bound), platform=object())
+        assert result.reply == ("已驳回意图。" if bound else intent_routing._FORBIDDEN)
+        assert await pool.fetchval("SELECT state FROM intents") == ("rejected" if bound else "pending")
     run_db(check, monkeypatch)
 
 
 def test_a_bot_with_the_operators_id_cannot_reject_in_a_group(monkeypatch):
     async def check(pool):
         await seed(pool)
-        result = await route(envelope("驳回 I-1", group=True, sender_kind="bot"), platform=object())
+        result = await route(envelope("驳回 I-1", group=True, sender_kind="bot", bound=True), platform=object())
         assert result.reply == "意图只能由你本人在私聊或意图页处理。"
         assert await pool.fetchval("SELECT state FROM intents") == "pending"
     run_db(check, monkeypatch)

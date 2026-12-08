@@ -63,7 +63,7 @@ from ...db import card_actions as db_cards
 from ...db import ledger as db_ledger, manager_actions as db_actions, managers as db_managers, tasks as db_tasks, workflows as db_workflows
 from ..managers_api import DEFAULT_MANAGER_ID, ManagerDefinition, ManagerTools, TaskPolicy, TaskScope
 from ..message import BOT_CHANNEL_TYPES, MessageEnvelope, builtin_channel_id
-from ..operator_identity import is_operator, is_verified_group_operator, operator_sender_id
+from ..operator_identity import is_operator, may_act_in_bound_group, operator_sender_id
 from ..chat_scopes import ScopeAudience
 from .. import session_routing, session_visibility, chat_scopes
 from ..reminders import reminders_on
@@ -495,10 +495,8 @@ class ManagerOps:
         if any(_audience(tool) is Audience.OPERATOR for tool in tools) and not (
                 turn is not None and await _operator_turn(turn)):
             tools = [tool for tool in tools if _audience(tool) is Audience.ANY]
-        if turn is not None and turn.group:
-            # Private operator reads stay hidden. Audience.ANY tools stay listed.
-            tools = [tool for tool in tools if not (
-                _audience(tool) is Audience.OPERATOR and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS)]
+        if turn is not None:
+            tools = [tool for tool in tools if not _private_group_tool(tool, turn)]
         return [task_directory_tool(project_tool(tool)).listing() for tool in tools]
 
     def _session_of(self, turn: Turn | None) -> str:
@@ -651,7 +649,7 @@ class ManagerOps:
             if tool.name == memory_tools.TOOL_NAME and turn.autonomous:
                 raise OpError(ErrorCode.NEEDS_USER_TURN, "a memory proposal needs the user's own turn")
             if _audience(tool) is Audience.OPERATOR and (
-                    (turn.group and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS)
+                    _private_group_tool(tool, turn)
                     or not await _operator_turn(turn)):
                 raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, tool).refusal)
             _check_answering(turn)
@@ -847,6 +845,9 @@ class ManagerOps:
             except OpError:
                 raise OpError(ErrorCode.FORBIDDEN, "the operation was not run: this Manager may no longer do "
                                                    "it") from None
+            if _private_group_tool(tool, turn) or (
+                    turn.group and _audience(tool) is Audience.OPERATOR and not await _operator_turn(turn)):
+                raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, tool).refusal)
             answer = await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
                                                      confirmation=pending.confirmation, mark_task=self._mark_task), watch)
             result = _plain(answer)
@@ -1738,12 +1739,19 @@ def _audience(tool: Tool) -> Audience:
     return tool.audience if isinstance(tool, RestrictedTool) else Audience.ANY
 
 
+def _private_group_tool(tool: Tool, turn: Turn) -> bool:
+    return (turn.group and _audience(tool) is Audience.OPERATOR
+            and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS)
+
+
 async def _who(turn: Turn) -> Any:
     """Whose turn it is, as the outbound review reads it (``outbound.Who``): by code, never by what the model says."""
     from ..outbound import Who
 
     if turn.autonomous:
         return Who.AUTONOMOUS
+    if turn.group and turn.principal is None:
+        return Who.GROUP_MEMBER
     if await _operator_turn(turn):
         return Who.OPERATOR
     return Who.GROUP_MEMBER if turn.group else Who.ALLOWLISTED_PERSON
@@ -1774,8 +1782,9 @@ async def _operator_turn(turn: Turn) -> bool:
     if turn.channel in BOT_CHANNEL_TYPES:
         operator_id = await operator_sender_id(turn.channel_id or builtin_channel_id(turn.channel))
     if turn.group:
-        return is_verified_group_operator(sender=turn.sender, operator_id=operator_id,
-                                          principal_kind=_envelope_sender_kind(turn))
+        return may_act_in_bound_group(
+            bound=turn.envelope is not None and turn.envelope.explicitly_bound_chat,
+            sender=turn.sender, operator_id=operator_id, principal_kind=_envelope_sender_kind(turn))
     return is_operator(channel=turn.channel, group=turn.group, sender=turn.sender, client_id=turn.client_id,
                        operator_id=operator_id)
 

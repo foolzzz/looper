@@ -404,15 +404,14 @@ def _message(data: Mapping[str, Any], gate: Mapping[str, Any] | None, *, end: bo
 
 
 async def sender_is_operator(channel_id: str | None, channel: str, *, group: bool, sender: str | None,
-                             principal_kind: object = None) -> bool:
+                             principal_kind: object = None, bound: bool = False) -> bool:
     """Whether a Lark or Telegram user wrote as the operator.
 
-    A direct chat uses ``operator_identity.is_operator``. A group uses ``is_verified_group_operator``: the sender
-    id matches and ``principal_kind`` is a person. A missing kind is not a person, so a group card press (the event
-    has no kind) stays outside content. Not when the operator's id cannot be read: the message counts as outside
-    content, which only fences it."""
+    A group text answer needs an explicit binding and the operator's person identity. A group gate button can
+    submit an answer under the card's own authorization, and its answer is stored as outside content. An
+    unavailable operator id also leaves the answer fenced."""
     from .message import builtin_channel_id
-    from .operator_identity import is_operator, is_verified_group_operator, operator_sender_id
+    from .operator_identity import is_operator, may_act_in_bound_group, operator_sender_id
 
     if not sender:
         return False
@@ -423,7 +422,8 @@ async def sender_is_operator(channel_id: str | None, channel: str, *, group: boo
                        channel_id or channel, exc_info=True)
         return False
     if group:
-        return is_verified_group_operator(sender=sender, operator_id=operator, principal_kind=principal_kind)
+        return may_act_in_bound_group(
+            bound=bound, sender=sender, operator_id=operator, principal_kind=principal_kind)
     return is_operator(channel=channel, group=group, sender=sender, client_id=None, operator_id=operator)
 
 

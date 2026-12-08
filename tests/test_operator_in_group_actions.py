@@ -6,6 +6,7 @@ Identity is the event sender. A bot or app principal is not a person, and a quot
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,7 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents import (
-    attention, cost_hold_routing, cost_manager, gate_routing, gate_service, manager_persona_context,
+    attention, cost_hold_routing, cost_manager, gate_routing, gate_service, intent_routing, manager_persona_context,
     manager_turn_context, memory_routing, operator_identity, persona, turn_context,
 )
 from looper.agents import cost_guard as cg
@@ -26,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from looper.agents.bus import MessageBus
 from looper.agents.channels.allowlist import SenderAllowlist
+from looper.agents.channels.chat_routing import RoutingSnapshot
 from looper.agents.channels.lark import LarkChannelAdapter
 from looper.agents.channels.lark_quote import QuoteKind, QuoteRef
 from lark_cli_stand_in import BOT_MENTION, BOT_OPEN_ID, OPEN_ID, OTHER as LARK_OTHER
@@ -40,14 +42,15 @@ OTHER = "ou_other_synthetic"
 NOW = datetime(2026, 11, 22, 18, tzinfo=timezone.utc)
 
 
-def envelope(text, sender, *, kind="person", quote=None, group=True):
+def envelope(text, sender, *, kind="person", quote=None, group=True, bound=True):
     context = {"sender_id": sender, "sender_kind": kind, "chat_id": "oc_bound_group" if group else OP,
                "chat_type": "group" if group else "p2p", "message_id": "om_this"}
     payload = {"text": text, "channel_context": context}
     if quote is not None:
         payload["quote_ref"] = quote
     return MessageEnvelope.create(source=channel_address("lark", "channel-lark"), target=MANAGER_ADDRESS,
-                                  message_type=MessageType.USER_MESSAGE, payload=payload)
+                                  message_type=MessageType.USER_MESSAGE, payload=payload,
+                                  metadata={"explicit_chat_binding": True} if group and bound else {})
 
 
 def turn_for(message, sender, *, kind="person"):
@@ -73,14 +76,14 @@ def test_same_bound_group_refuses_another_member_and_allows_the_operator(monkeyp
         monkeypatch.setattr(cost_hold_routing.cost_holds, "decide", decide)
 
         assert await gate_service.sender_is_operator(
-            "channel-lark", "lark", group=True, sender=OTHER, principal_kind="person") is False
+            "channel-lark", "lark", group=True, sender=OTHER, principal_kind="person", bound=True) is False
         assert await gate_service.sender_is_operator(
-            "channel-lark", "lark", group=True, sender=OP, principal_kind="person") is True
+            "channel-lark", "lark", group=True, sender=OP, principal_kind="person", bound=True) is True
         assert await gate_service.sender_is_operator(
             "channel-lark", "lark", group=False, sender=OP) is True
 
         refused = await cost_hold_routing.route(envelope("继续", OTHER), platform=SimpleNamespace())
-        assert refused is not None and refused.action is None and refused.reply
+        assert refused is None
         decide.assert_not_awaited()
         cost_hold_routing.store.list_pending.assert_not_awaited()
 
@@ -196,7 +199,7 @@ def test_app_or_bot_with_the_operators_id_is_refused(monkeypatch):
             assert operator_identity.is_verified_group_operator(
                 sender=OP, operator_id=OP, principal_kind=kind) is False
             assert await gate_service.sender_is_operator(
-                "channel-lark", "lark", group=True, sender=OP, principal_kind=kind) is False
+                "channel-lark", "lark", group=True, sender=OP, principal_kind=kind, bound=True) is False
             assert await ops_service._operator_turn(turn_for(message, OP)) is False
             classified = turn_context.classify(
                 message, operator_id=OP, allowlist=frozenset(), now=NOW, zone=timezone.utc, language="zh-CN",
@@ -262,7 +265,11 @@ def test_stand_in_accepts_the_operators_group_action_and_refuses_another_member(
         events = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
         assert [event["message_id"] for event in events] == ["om_operator", "om_member"]
         bus = MessageBus(runtime_root=tmp_path)
+        snapshot = RoutingSnapshot("channel-lark", "manager", False, {"oc_group": "manager"})
+        monkeypatch.setattr("looper.agents.channels.lark.observe_chat", AsyncMock())
         adapter = LarkChannelAdapter(runtime_root=tmp_path, bot_open_id=BOT_OPEN_ID,
+                                     resolve_chat=lambda channel, chat: snapshot.resolve(chat),
+                                     manager_running=lambda _: True,
                                      allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID, LARK_OTHER})))
         adapter._bus = bus
         try:
@@ -277,6 +284,7 @@ def test_stand_in_accepts_the_operators_group_action_and_refuses_another_member(
             delivered.append(queue.get_nowait())
         by_sender = {item.payload["channel_context"]["sender_id"]: item for item in delivered}
         assert set(by_sender) == {OPEN_ID, LARK_OTHER}
+        assert by_sender[OPEN_ID].metadata["explicit_chat_binding"] is True
         assert by_sender[OPEN_ID].payload["channel_context"]["sender_kind"] == "person"
         monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
         monkeypatch.setattr(cost_hold_routing.operator_identity, "operator_sender_id", AsyncMock(return_value=OPEN_ID))
@@ -287,7 +295,7 @@ def test_stand_in_accepts_the_operators_group_action_and_refuses_another_member(
         refused = await cost_hold_routing.route(by_sender[LARK_OTHER], platform=SimpleNamespace())
         assert allowed is not None and allowed.action is not None
         assert "继续" in await allowed.action()
-        assert refused is not None and refused.action is None and refused.reply
+        assert refused is None
         decide.assert_awaited()
         await bus.shutdown()
 
@@ -304,3 +312,257 @@ def _over_cap(monkeypatch):
     monkeypatch.setattr(cost_manager, "operator_sender_id", AsyncMock(return_value=OP))
     launch = SimpleNamespace(profile=SimpleNamespace(provider=SimpleNamespace(auth="api_key")), max_budget_usd=1)
     return guard, launch
+
+
+@pytest.mark.parametrize("text", ["继续", "停"])
+def test_ordinary_group_member_spend_command_falls_through(monkeypatch, text):
+    monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    pending = AsyncMock(return_value=[])
+    monkeypatch.setattr(cost_hold_routing.store, "list_pending", pending)
+    route = _run(cost_hold_routing.route(envelope(text, OTHER), platform=object()))
+    assert route is None
+    pending.assert_not_awaited()
+
+
+def test_unbound_group_operator_cannot_release_hold(monkeypatch):
+    monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[{"id": 4}]))
+    message = envelope("继续", OP, bound=False)
+    route = _run(cost_hold_routing.route(message, platform=object()))
+    assert route is None
+    monkeypatch.setattr(ops_service, "operator_sender_id", AsyncMock(return_value=OP))
+    monkeypatch.setattr(cost_manager, "operator_sender_id", AsyncMock(return_value=OP))
+    turn = turn_for(message, OP)
+    assert not _run(ops_service._operator_turn(turn))
+    assert not _run(cost_manager._operator(turn))
+
+
+def test_group_spend_failure_omits_forecast(monkeypatch):
+    monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[{"id": 4}]))
+    monkeypatch.setattr(cost_hold_routing.cost_holds, "decide", AsyncMock(side_effect=ValueError("Need $42.15")))
+
+    async def check():
+        for group in (True, False):
+            message = envelope("继续", OP, group=group)
+            route = await cost_hold_routing.route(message, platform=object())
+            assert ("$42.15" in await route.action()) is not group
+
+    _run(check())
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_group_gate_text_uses_bound_route_for_trust(monkeypatch, bound):
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    monkeypatch.setattr(gate_routing.db_user_gates, "find_reference", AsyncMock(return_value={
+        "task_id": "task-synthetic", "step_key": "approve", "state": "open"}))
+    post = AsyncMock(return_value={"delivered": "queued"})
+    monkeypatch.setattr(gate_routing, "post_message", post)
+    monkeypatch.setattr(gate_routing, "task_name", AsyncMock(return_value="Synthetic task"))
+    message = envelope("通过", OP, bound=bound)
+    message.payload["channel_context"].update(reply_to="om_gate", explicit_chat_binding=True)
+    result = _run(gate_routing.route(message, has_planner=lambda _: True, bus=object(), source=MANAGER_ADDRESS))
+    assert result.kind is gate_routing.RouteKind.DELIVERED
+    assert post.call_args.kwargs["from_operator"] is bound
+
+
+@pytest.mark.parametrize("outcome", ["created", "needs_directory"])
+def test_group_intent_receipt_omits_private_names(monkeypatch, outcome):
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    monkeypatch.setattr(intent_routing.leads_model, "intents_enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(intent_routing, "get_pool", lambda: SimpleNamespace(
+        fetchrow=AsyncMock(return_value={"id": 1, "state": "pending"})))
+    title, project = "Private intent", "Private project"
+    build = AsyncMock(return_value={"task_id": "task-synthetic", "intent": {"title": title}})
+    if outcome == "needs_directory":
+        build.side_effect = intent_routing.intents.NeedsDirectory({"id": 1, "name": project})
+    monkeypatch.setattr(intent_routing.intents, "build", build)
+
+    async def check():
+        unbound = await intent_routing.route(envelope("建 I-1", OP, bound=False), platform=object())
+        refused = unbound.action is None
+        for group in (True, False):
+            prepared = await intent_routing.route(envelope("建 I-1", OP, group=group), platform=object())
+            receipt = await prepared.action()
+            assert (title in receipt or project in receipt) is not group
+        assert refused
+
+    _run(check())
+
+
+@pytest.mark.parametrize("tool_name,arguments", [
+    ("looper_intents_recognize", {"action": "status", "recognition": 1}),
+    ("looper_reminder_cancel", {"id": 1}),
+    ("looper_task_hold", {"action": "view", "task_id": "task-synthetic"}),
+])
+@pytest.mark.parametrize("entry", ["list", "call", "confirmed"])
+def test_private_tools_refused_in_group_at_each_entry(monkeypatch, tool_name, arguments, entry):
+    from looper.agents.ops import intents_recognize, reminders, task_hold
+
+    tools = {tool.name: tool for tool in (intents_recognize.TOOL, *reminders.TOOLS, task_hold.TOOL)}
+    tool = tools[tool_name]
+    run = AsyncMock(return_value={"private": True})
+    tool = replace(tool, run=run)
+    ops = ops_service.ManagerOps(ops_service.Platform(bus=object(), task_router=object()), url="http://127.0.0.1:9",
+                                 tools=(tool,))
+    monkeypatch.setattr(ops, "current_scope", AsyncMock(return_value=ops.scope))
+    monkeypatch.setattr(ops, "_record", AsyncMock())
+    monkeypatch.setattr(ops_service, "operator_sender_id", AsyncMock(return_value=OP))
+    turn = turn_for(None, OP)
+
+    async def check():
+        if entry == "list":
+            listing = await ops.current_listing(turn)
+            assert tool_name not in {item["name"] for item in listing}
+        elif entry == "call":
+            binding = "group-turn"
+            ops.register(turn, binding)
+            response = await ops.call(tool_name, arguments, binding=binding)
+            assert response["error"]["code"] == "forbidden"
+        else:
+            pending = ops_service._Pending("pending", tool, arguments, "", "om_this", 0, {})
+            with pytest.raises(ops_service._Recorded) as refusal:
+                await ops._run_confirmed(pending, turn)
+            assert refusal.value.code.value == "forbidden"
+        run.assert_not_awaited()
+
+    _run(check())
+
+
+def test_group_operator_is_refused_by_outbound_code(monkeypatch):
+    from looper.agents import outbound, outbound_hook
+    from looper.agents.ops import Risk, levels, review
+
+    ops = ops_service.ManagerOps(ops_service.Platform(bus=object(), task_router=object()), url="http://127.0.0.1:9")
+    action = outbound.Action("synthetic", outbound.ActionLevel.EXTERNAL, "synthetic", "example", "Example")
+    monkeypatch.setattr(ops_service, "operator_sender_id", AsyncMock(return_value=OP))
+    monkeypatch.setattr(outbound_hook, "_known", True)
+    monkeypatch.setattr(levels, "level_of", AsyncMock(return_value=outbound.ActionLevel.EXTERNAL))
+    monkeypatch.setattr(review, "action_of", AsyncMock(return_value=action))
+    classifier = AsyncMock(return_value=(outbound.Decision.ALLOW, "approved", (), None))
+    monkeypatch.setattr(outbound, "_classify", classifier)
+    record = AsyncMock(side_effect=lambda action, origin, decision, reason, signals, failure, run:
+                       SimpleNamespace(allowed=decision is outbound.Decision.ALLOW, reason=reason, review_id=None))
+    monkeypatch.setattr(outbound, "_record", record)
+    monkeypatch.setattr(ops, "_record", AsyncMock())
+    monkeypatch.setattr(ops, "_notify_once", AsyncMock())
+    _run(ops._outbound_check(SimpleNamespace(name="synthetic"), {}, turn_for(None, OP), Risk.WRITE))
+    assert record.call_args.args[-2] is outbound.Failure.NOT_OPERATOR
+    classifier.assert_not_awaited()
+
+
+@pytest.mark.parametrize("sender_type", ["", "unknown"])
+def test_lark_native_event_does_not_assume_person(monkeypatch, tmp_path, sender_type):
+    from looper.agents.channels import lark_stream
+
+    event = lark_stream._flat_event(json.dumps({
+        "header": {"event_type": lark_stream.RECEIVE_EVENT},
+        "event": {
+            "sender": {"sender_id": {"open_id": OPEN_ID}, "sender_type": sender_type},
+            "message": {"chat_id": "oc_group", "chat_type": "group", "message_type": "text",
+                        "message_id": "om_native", "content": json.dumps({"text": "@_user_1 继续"}),
+                        "mentions": [{"key": "@_user_1", "name": "HelperBot", "id": {"open_id": BOT_OPEN_ID}}]},
+        },
+    }).encode())
+    adapter = LarkChannelAdapter(runtime_root=tmp_path, bot_open_id=BOT_OPEN_ID,
+                                 allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
+    publish = AsyncMock()
+    adapter._bus = SimpleNamespace(publish=publish)
+    monkeypatch.setattr(adapter, "_turned_off", AsyncMock(return_value=False))
+    monkeypatch.setattr(adapter, "_sender_name", AsyncMock(return_value="Sender"))
+    monkeypatch.setattr(adapter._reactions, "add", lambda *_: None)
+    _run(adapter._process_lark_event(event))
+    message = publish.call_args.args[0]
+    assert message.payload["channel_context"].get("sender_kind") != "person"
+
+
+def test_telegram_sender_chat_is_not_a_person(monkeypatch):
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+
+    adapter = TelegramChannelAdapter(bot_token="synthetic",
+                                     allowlist=SenderAllowlist("channel-telegram", frozenset({"42"})))
+    snapshot = RoutingSnapshot("channel-telegram", "manager", False, {"-100": "manager"})
+    adapter._resolve_chat = lambda channel, chat: snapshot.resolve(chat)
+    monkeypatch.setattr("looper.agents.channels.telegram.observe_chat", AsyncMock())
+    publish = AsyncMock()
+    adapter._bus = SimpleNamespace(publish=publish)
+    monkeypatch.setattr(adapter, "_turned_off", AsyncMock(return_value=False))
+    monkeypatch.setattr(adapter, "_acknowledge", lambda *_: None)
+    update = SimpleNamespace(update_id=1, effective_user=SimpleNamespace(id=42, username="", is_bot=False),
+                             effective_chat=SimpleNamespace(id=-100),
+                             message=SimpleNamespace(message_id=1, text="继续", sender_chat=SimpleNamespace(id=-100)))
+    _run(adapter._on_message(update, None))
+    message = publish.call_args.args[0]
+    assert message.payload["channel_context"]["sender_kind"] != "person"
+    assert message.metadata["explicit_chat_binding"] is True
+
+
+def test_group_gate_button_accepts_answer_as_outside_content(monkeypatch):
+    from looper.agents import card_actions
+
+    gate = {"state": "open"}
+    card = card_actions.Card("Pick one", (card_actions.Button("One", "token:one"),))
+    row = {"token": "token", "kind": "gate", "channel_id": "channel-lark", "chat": "oc_bound_group",
+           "allowed": [OP], "handled_at": None, "expired": False, "digest": card_actions._gate_digest(gate),
+           "payload": {"card": card.to_dict(), "task_id": "task-synthetic", "label": "approve", "group": True,
+                       "answers": {"one": {"text": "One", "agenda_item": "q1", "option": "One"}}}}
+    post = AsyncMock(return_value={"delivered": "queued"})
+    monkeypatch.setattr(card_actions, "enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(card_actions, "_where_sent", AsyncMock(return_value=True))
+    monkeypatch.setattr(card_actions.db_cards, "get", AsyncMock(return_value=row))
+    monkeypatch.setattr(card_actions.db_cards, "claim", AsyncMock(return_value=True))
+    monkeypatch.setattr(card_actions.db_user_gates, "get", AsyncMock(return_value=gate))
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    monkeypatch.setattr(gate_service, "post_message", post)
+    monkeypatch.setattr(gate_service, "task_name", AsyncMock(return_value="Synthetic task"))
+
+    async def handle(row, event, choice):
+        return await card_actions.press_gate(row, event, choice, bus=object(), has_planner=lambda _: True)
+
+    monkeypatch.setitem(card_actions._handlers, "gate", handle)
+    press = card_actions.Press("channel-lark", OP, "token:one", chat="oc_bound_group", message_id="om_gate")
+    result = _run(card_actions.press(press))
+    assert result.level == "success"
+    assert post.call_args.kwargs["from_operator"] is False
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_group_gate_command_uses_bound_route_for_trust(monkeypatch, bound):
+    from looper.agents import gate_commands
+
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    entry = gate_commands.Entry(1, "task-synthetic", "approve", "step-synthetic", "Synthetic task", "manager")
+    monkeypatch.setitem(gate_commands._snapshots, ("*", "channel-lark", "oc_bound_group", OP),
+                        (gate_commands.time.monotonic(), [entry]))
+    post = AsyncMock(return_value={"delivered": "queued"})
+    monkeypatch.setattr(gate_commands, "post_message", post)
+    message = envelope("/gate 1 通过", OP, bound=bound)
+    _run(gate_commands.handle(message, "/gate 1 通过", has_planner=lambda _: True, bus=object(),
+                              source=MANAGER_ADDRESS))
+    assert post.call_args.kwargs["from_operator"] is bound
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_group_intent_revoke_requires_bound_route(monkeypatch, bound):
+    from looper.agents import intent_rule_engine
+
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    lookup = AsyncMock(return_value={"id": 42})
+    monkeypatch.setattr(intent_routing, "get_pool", lambda: SimpleNamespace(fetchrow=lookup))
+    revoke = AsyncMock(return_value={"state": "stopped"})
+    monkeypatch.setattr(intent_rule_engine, "revoke", revoke)
+
+    async def check():
+        result = await intent_routing.route(envelope("撤销 task-synthetic", OP, bound=bound), platform=object())
+        if bound:
+            assert "已停止" in await result.action()
+            assert revoke.call_args.args[0] == 42
+        else:
+            assert result.action is None
+            lookup.assert_not_awaited()
+            revoke.assert_not_awaited()
+
+    _run(check())

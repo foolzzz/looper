@@ -10,7 +10,7 @@ import logging
 from ..db import system_settings
 from . import cost_guard, cost_guard_settings, session_budget
 from .message import BOT_CHANNEL_TYPES, builtin_channel_id
-from .operator_identity import is_operator, is_verified_group_operator, operator_sender_id
+from .operator_identity import is_operator, may_act_in_bound_group, operator_sender_id
 from .ops import Turn, TurnState
 from .turn_context import SpeakerKind
 from .session_switch import SwitchReason
@@ -55,7 +55,9 @@ async def _operator(turn: Turn | None) -> bool:
         if turn.channel in BOT_CHANNEL_TYPES:
             operator_id = await operator_sender_id(turn.channel_id or builtin_channel_id(turn.channel))
         kind = turn.principal.kind if turn.principal is not None else _sender_kind(turn)
-        return is_verified_group_operator(sender=turn.sender, operator_id=operator_id, principal_kind=kind)
+        return may_act_in_bound_group(
+            bound=turn.envelope is not None and turn.envelope.explicitly_bound_chat,
+            sender=turn.sender, operator_id=operator_id, principal_kind=kind)
     if turn.speaker is not None:
         return turn.speaker is SpeakerKind.OPERATOR
     operator_id = None
