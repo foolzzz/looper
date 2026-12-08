@@ -175,6 +175,7 @@ _GATE_RESULT_CASES = [
     pytest.param("cancelled", "", True, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="cancelled-started-marker-only"),
     pytest.param("cancelled", "true", True, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="cancelled-started-both"),
     pytest.param("cancelled", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="cancelled-not-started"),
+    pytest.param("cancelled", " true ", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="cancelled-whitespace-true-not-started"),
     pytest.param("abandoned", "true", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="abandoned-started"),
     pytest.param("abandoned", "", True, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="abandoned-started-marker-only"),
     pytest.param("abandoned", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="abandoned-not-started"),
@@ -184,6 +185,8 @@ _GATE_RESULT_CASES = [
     pytest.param("queued_timeout_future", "true", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="unknown-started"),
     pytest.param("success_ish", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="prefix-success-not-started"),
     pytest.param("skipped_later", "true", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="prefix-skipped-started"),
+    pytest.param("success\n", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="success-trailing-newline"),
+    pytest.param(" success ", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="success-surrounding-spaces"),
 ]
 
 
@@ -231,8 +234,8 @@ def test_gate_result_cli_outcomes(
 
     outcome_line = lines[0]
     expected_started = "true" if (tests_started_output == "true" or has_started_artifact) else "false"
-    expected_raw = darwin_result if darwin_result else "<empty>"
-    assert expected_marker in outcome_line
+    expected_raw = darwin_result.replace("\r", "\\r").replace("\n", "\\n") if darwin_result else "<empty>"
+    assert outcome_line.startswith(f"{expected_marker}:"), outcome_line
     assert f"outcome={expected_outcome}" in outcome_line
     assert f"result={expected_raw}" in outcome_line
     assert f"tests_started={expected_started}" in outcome_line
@@ -314,16 +317,20 @@ def test_aggregate_check_enforces_darwin_kernel_result(
         timeout=10,
     )
     assert result.returncode == expected_rc, result.stdout + result.stderr
-    assert expected_marker in result.stdout, result.stdout
+    lines = result.stdout.splitlines()
+    assert len(lines) >= 2, result.stdout
+    outcome_line = lines[1]
+    assert outcome_line.startswith(f"{expected_marker}:"), result.stdout
     assert "::warning::" not in result.stdout, result.stdout
     if expected_outcome == "PASSED":
         assert "::error::" not in result.stdout, result.stdout
         assert not summary_file.exists()
     else:
-        assert "::error::" in result.stdout, result.stdout
-        assert expected_marker in summary_file.read_text(encoding="utf-8")
+        assert f"::error::{outcome_line}" in lines, result.stdout
+        summary_lines = summary_file.read_text(encoding="utf-8").splitlines()
+        assert summary_lines and summary_lines[0].startswith(f"{expected_marker}:"), summary_lines
         if expected_outcome == "NOT_EXECUTED":
-            assert "not a pass; rerun the job" in result.stdout
+            assert "not a pass; rerun the job" in outcome_line
 
 
 # --- Synthetic marker-audit unit tests (every guard pattern) ----------------------------------

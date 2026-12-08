@@ -542,7 +542,7 @@ def evaluate_gate_result(
     tests_started: str = "",
     started_marker: Path | None = None,
 ) -> GateDecision:
-    started = tests_started.strip() == "true" or (
+    started = tests_started == "true" or (
         started_marker is not None and started_marker.is_file()
     )
     started_label = "true" if started else "false"
