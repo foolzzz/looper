@@ -140,7 +140,66 @@ def test_release_workflows_test_the_head_before_publication():
     tag_check = next(index for index, step in enumerate(steps) if step.get("name") == "Check the tag")
     gate_step = steps[tag_check + 1]
     assert "if" not in gate_step and "continue-on-error" not in gate_step
-    assert gate_step["run"] == 'python scripts/release/check_installed_tests.py "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"'
+    assert gate_step["run"] == (
+        'python scripts/release/check_installed_tests.py '
+        '"$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" "$TAG"'
+    )
+
+
+def _install_success(monkeypatch, tag_commit, pr):
+    runs = [{
+        "head_sha": HEAD,
+        "status": "completed",
+        "conclusion": "success",
+        "id": 42,
+        "run_attempt": 2,
+        "html_url": RUN_URL,
+        "event": "pull_request",
+        "head_branch": pr["head"]["ref"],
+    }]
+    responses = {
+        f"repos/owner/repo/commits/{tag_commit}/pulls": [[pr]],
+        f"repos/owner/repo/actions/workflows/installed-tests.yml/runs?head_sha={HEAD}": [
+            {"workflow_runs": runs}
+        ],
+        "repos/owner/repo/actions/runs/42/attempts/2/jobs": [
+            {"jobs": [{"name": "installed", "status": "completed", "conclusion": "success"}]}
+        ],
+    }
+    monkeypatch.setattr(gate, "api_pages", responses.__getitem__)
+
+
+def _merged_release_pr(base):
+    return {
+        "number": 17,
+        "merged_at": "2026-01-01T00:00:00Z",
+        "merge_commit_sha": MERGE,
+        "base": {"ref": base},
+        "head": {"ref": "codex/release-1.2.3", "sha": HEAD},
+    }
+
+
+def test_release_branch_base_is_accepted_when_the_branch_exists(monkeypatch, capsys):
+    _install_success(monkeypatch, HEAD, _merged_release_pr("release/v1.2.3"))
+    monkeypatch.setattr(gate, "release_branch_exists", lambda tag: tag == "v1.2.3")
+    assert gate.main(["owner/repo", HEAD, "v1.2.3"]) == 0
+    assert f"PR #17 head {HEAD}" in capsys.readouterr().out
+
+
+def test_main_base_stays_accepted_when_the_release_branch_exists(monkeypatch, capsys):
+    _install_success(monkeypatch, HEAD, _merged_release_pr("main"))
+    monkeypatch.setattr(gate, "release_branch_exists", lambda tag: True)
+    assert gate.main(["owner/repo", HEAD, "v1.2.3"]) == 0
+    assert f"PR #17 head {HEAD}" in capsys.readouterr().out
+
+
+def test_release_branch_base_is_refused_when_the_branch_is_absent(monkeypatch, capsys):
+    monkeypatch.setattr(
+        gate, "api_pages", lambda endpoint: [[_merged_release_pr("release/v1.2.3")]]
+    )
+    monkeypatch.setattr(gate, "release_branch_exists", lambda tag: False)
+    assert gate.main(["owner/repo", HEAD, "v1.2.3"]) == 1
+    assert "one merged release PR" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("branch", ["codex/release-1.2.3", "Codex/Release-1.2.3", "codex/feature"])
@@ -157,7 +216,7 @@ def test_release_branch_matches_installed_workflow(branch):
 _GATE_NAME = "Require installed runtime tests at the release PR head"
 _GATE_RUN = (
     'python scripts/release/check_installed_tests.py '
-    '"$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"'
+    '"$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" "$TAG"'
 )
 _STATUS_CALLS = ("always()", "failure()", "cancelled()")
 _SUCCESS_NEED = re.compile(r"^needs\.([A-Za-z0-9_-]+)\.result == 'success'$")
