@@ -121,6 +121,114 @@ def test_unpinned_old_outcome_does_not_count_in_kept_before(tmp_path):
     assert len(census['detached']) + len(census['unresolved']) == 1
 
 
+@pytest.mark.parametrize('change', ['cancel', 'replace'])
+def test_restart_delivers_finished_result_after_drain_changes(tmp_path, change):
+    from looper.agents.kept_run import AdoptOutcome, AdoptResult
+    from looper.agents.message import MessageEnvelope, MessageType
+    from looper.agents.tiers.planner import PlanStep, PlannerAgent, TaskPlan
+    from looper.agents.tiers.worker import adopt_finished, kept_handover_path, read_kept_handover
+
+    async def run():
+        drain = DrainState()
+        pool, bus = _pool(tmp_path, drain)
+        finished = _track(pool, _handle(tmp_path, 'finished-run'), keepable=True)
+        live = _handle(tmp_path, 'live-run')
+        _track(pool, live, keepable=True)
+        busy = _handle(tmp_path, 'busy-run')
+        busy._ending = True
+        _track(pool, busy, keepable=True)
+        live._process.stdout.idle.set()
+        entered, release, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def close_transport():
+            entered.set()
+            await release.wait()
+
+        live._client.close = close_transport
+        pool._recorders['live-run'] = Mock()
+        held = asyncio.create_task(asyncio.Event().wait())
+        pool._tasks['live-run'] = held
+        busy_task = asyncio.create_task(asyncio.Event().wait())
+        pool._tasks['busy-run'] = busy_task
+        pool._recorders['busy-run'] = Mock()
+
+        async def execute():
+            await finish.wait()
+            return {'status': 'completed', 'summary': 'done'}
+
+        reply = RunReply(planner_address('task-1'), 'window', {})
+        worker = asyncio.create_task(pool._finish_run(finished, None, reply, execute))
+        pool._tasks['finished-run'] = worker
+        detaching = None
+        try:
+            async with asyncio.timeout(5):
+                assert drain.begin(DrainScope.TURNS)['phase'] == 'drained'
+                finish.set()
+                await pool._handover_parked.wait()
+                detaching = asyncio.create_task(pool.detach_kept(epoch=1))
+                await entered.wait()
+                assert (live.run_dir / keeper.DETACH).is_file()
+                pool._slots.pop('busy-run')
+                if change == 'cancel':
+                    drain.cancel()
+                else:
+                    drain.begin(DrainScope.TURNS)
+                release.set()
+                grouped = await detaching
+                assert grouped[DetachKind.DETACHED] == ['live-run']
+                assert grouped[DetachKind.BUSY] == ['busy-run']
+                assert pool._unresolved_during_handover == {}
+                await worker
+                if change == 'replace':
+                    # Publishing the replacement's own census must preserve undelivered results.
+                    await pool.detach_kept(epoch=1)
+                path = kept_handover_path(tmp_path)
+                record = read_kept_handover(path)
+                assert record is not None
+                assert record['unresolved'] == []
+
+                delivered, redispatched = AsyncMock(), AsyncMock()
+
+                async def restart():
+                    new_pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+                    new_pool.load_kept_handover()
+
+                    async def adopt(run_id, hold):
+                        return adopt_finished(new_pool, run_id, hold) or AdoptResult(AdoptOutcome.NOT_CANDIDATE)
+
+                    planner = PlannerAgent(task_id='task-1', runtime_root=tmp_path, adopter=adopt)
+                    planner._bus = bus
+                    planner._activity = AsyncMock()
+                    planner._handle_work_result = delivered
+                    planner._dispatch_step = redispatched
+                    planner._dispatch_ready = AsyncMock()
+                    planner._report_progress = AsyncMock()
+                    step = PlanStep(step_id='step-1', index=0, instruction='finish held work',
+                                    status='dispatched', worker_id='finished-run')
+                    planner._plan = TaskPlan('plan-1', 'goal', 'resume', str(tmp_path),
+                                             steps=[step], status='executing')
+                    await planner._resume(MessageEnvelope.create(
+                        source=planner_address('old'), target=planner.agent_address,
+                        message_type=MessageType.TASK_RESUME, payload={}))
+
+                await restart()
+                delivered.assert_awaited_once()
+                assert delivered.await_args.args[0].payload['summary'] == 'done'
+                redispatched.assert_not_awaited()
+                assert not path.exists()
+        finally:
+            release.set()
+            finish.set()
+            pool._snapshot_done.set()
+            tasks = [held, busy_task, worker] + ([detaching] if detaching is not None else [])
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
 def test_a_run_that_ends_after_the_drain_snapshot_is_recorded_before_release(tmp_path):
     """The result is stored before release deletes the directory. Events, not a sleep, close the gap."""
 

@@ -1644,6 +1644,7 @@ class WorkerPool:
 
     async def _detach_kept(self, *, epoch: int, timeout: float, guarded: bool) -> dict[DetachKind, list[str]]:
         pins = self._handover_pins
+        finished = self._finished_during_handover
         starting = []
         for wid, wp in list(self._active.items()):
             if not isinstance(wp.handle, KeptRun) or wid not in self._tasks:
@@ -1676,7 +1677,7 @@ class WorkerPool:
         # A run already recorded as finished is not detachable; it is waiting for this census before it releases.
         runs = [(wid, wp.handle, self._tasks[wid], self._recorders.get(wid)) for wid, wp in self._active.items()
                 if isinstance(wp.handle, KeptRun) and wp.handle.state is KeptRunState.ATTACHED
-                and wid in self._tasks and wid not in self._finished_during_handover
+                and wid in self._tasks and wid not in finished
                 and wid not in self._unresolved_during_handover]
         # No await between this assignment and the waits below: a finish that reaches release during those waits
         # records its result and does not park on the event this method sets after the census.
@@ -1728,13 +1729,17 @@ class WorkerPool:
             _, pending = await asyncio.wait(cleanup, timeout=min(timeout, remaining()))
             if pending:
                 logger.warning("detach cleanup still pending runs=%d", len(pending))
-        # A cancelled or replaced drain cannot publish its late detach outcomes into the next round.
+        # Unresolved classifications belong to the current census; finished results belong to
+        # recovery once this round has written a durable detach marker.
         if pins is self._handover_pins:
             for wid, outcome in classified.items():
                 if wid in pins:
                     self._note_unresolved(wid, outcome)
             if not guarded:
                 self._write_kept_handover(grouped.get(DetachKind.DETACHED, []))
+        elif not guarded and finished and any(
+                handle.state is KeptRunState.DETACHED for _, handle, _, _ in runs):
+            self._persist_kept_handover(list(finished.values()))
         logger.info("detach outcomes=%s", {kind.value: runs for kind, runs in grouped.items()})
         return grouped
 
@@ -2328,7 +2333,7 @@ class WorkerPool:
     def _on_drain_changed(self) -> None:
         self._wake_slot_waiters()
         self._handover_pins = set()
-        self._finished_during_handover.clear()
+        self._finished_during_handover = {}
         self._unresolved_during_handover.clear()
         self._snapshot_done.set()
         if self._drain is not None and self._drain.draining:
@@ -2443,8 +2448,29 @@ class WorkerPool:
 
     def _write_kept_handover(self, detached: list[str]) -> None:
         finished, unresolved = self._handover_census(detached)
+        self._persist_kept_handover(finished, census=(detached, unresolved))
+
+    def _persist_kept_handover(
+        self, finished: list[dict[str, Any]], *,
+        census: tuple[list[str], list[dict[str, str]]] | None = None,
+    ) -> None:
+        previous = read_kept_handover(kept_handover_path(self._runtime_root))
+        results = {item["worker_id"]: item for item in finished}
+        if previous is not None:
+            # Keep any delivery receipt, including when the next drain sees the same run.
+            results.update((item["worker_id"], item) for item in previous["finished"])
+        if census is None:
+            detached = previous["detached"] if previous is not None else []
+            unresolved = previous["unresolved"] if previous is not None else []
+        else:
+            detached, unresolved = census
         try:
-            write_kept_handover(self._runtime_root, os.getpid(), list(detached), finished, unresolved)
+            write_kept_handover(
+                self._runtime_root, os.getpid(),
+                [worker_id for worker_id in detached if worker_id not in results],
+                list(results.values()),
+                [item for item in unresolved if item["worker_id"] not in results],
+            )
         except (OSError, TypeError, ValueError):
             logger.exception("could not record the kept-run handover")
 

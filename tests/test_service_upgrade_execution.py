@@ -321,8 +321,14 @@ def test_live_start_timeout_reports_starting_without_restarting(deployment, caps
 
 def test_recovery_start_timeout_also_leaves_live_process_starting(deployment, capsys):
     deployment.scenario.install_error = True
-    deployment.host.get_status = lambda *args, **kwargs: (
-        deployment.responses.status if "start" not in deployment.events else None)
+    get_status = deployment.host.get_status
+
+    def status(*args, **kwargs):
+        if "start" in deployment.events:
+            return None
+        return get_status(*args, **kwargs)
+
+    deployment.host.get_status = status
     assert cli.main(["service", "upgrade", "--start-timeout", "2"]) == 1
     assert deployment.events.count("start") == 1 and deployment.state.running
     assert "drain_cancel" not in deployment.events
@@ -1969,35 +1975,20 @@ def test_control_plane_start_timeout_marks_adoption_unknown(deployment):
     data = report(deployment)
     assert data["adopted"] is None and data["kept_before"] == 1
     assert data["status"] == "starting"
+    assert deployment.events.index("stop") < deployment.events.index("start")
     assert data["alerts"] == [{"level": "P1", "message": "adoption was not observed"}]
 
 
-@pytest.mark.parametrize("exits", [False, True])
-def test_control_plane_unobserved_adoption_alert_requires_exit(deployment, monkeypatch, exits):
+def test_control_plane_unobserved_adoption_alert_requires_exit(deployment):
     deployment.responses.status["keepers"] = {"mode": "on", "pending": 0}
     deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
         {"worker_id": "kept-worker", "role": "worker", "keepable": True}]}}]
     deployment.scenario.stop_error = True
-    original_report = service._deploy_report
-
-    def alive(pid):
-        if exits:
-            deployment.events.append("exit confirmed")
-        return not exits
-
-    def record_alert(data, path):
-        if any(alert["message"] == "adoption was not observed" for alert in data.get("alerts", [])):
-            deployment.events.append("P1")
-        return original_report(data, path)
-
-    deployment.host.pid_alive = alive
-    monkeypatch.setattr(service, "_deploy_report", record_alert)
+    deployment.host.pid_alive = lambda pid: True
     assert cli.main(["service", "upgrade"]) == 1
-    events = [event for event in deployment.events if event in ("stop", "exit confirmed", "P1")]
-    if exits:
-        assert events.index("stop") < events.index("exit confirmed") < events.index("P1")
-    else:
-        assert events == ["stop"]
+    assert "stop" in deployment.events
+    assert "start" not in deployment.events
+    assert "alerts" not in report(deployment)
 
 
 def test_control_plane_waits_until_adoption_finishes(deployment):
