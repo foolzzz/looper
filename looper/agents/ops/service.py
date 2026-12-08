@@ -504,18 +504,24 @@ class ManagerOps:
     async def _group_chat_only(self, turn: Turn | None) -> bool:
         if turn is None or not turn.group or self._scope.manager_id != DEFAULT_MANAGER_ID:
             return False
-        if await _operator_turn(turn):
+        was_bound = turn.envelope is not None and turn.envelope.explicitly_bound_chat
+        if turn.speaker is SpeakerKind.OPERATOR or await _operator_turn(turn):
             return False
         from ...db import capability_sets, chat_bindings
 
         if not turn.channel_id or not turn.chat:
-            return True
+            return was_bound
         try:
             config = await chat_bindings.scope_config(turn.channel_id, turn.chat, self._scope.manager_id)
+        except Exception:
+            return was_bound
+        if not config.bound:
+            return was_bound
+        try:
             raw_kind = _envelope_sender_kind(turn)
             kind = chat_scopes.PrincipalKind(raw_kind) if raw_kind in ("person", "bot") else None
             resolved = chat_scopes.resolve(sender=turn.sender, sender_kind=kind, operator_id=None, config=config)
-            if not config.bound or resolved.scope_id != chat_scopes.LEGACY:
+            if resolved.scope_id != chat_scopes.LEGACY:
                 return True
             current = await capability_sets.current([resolved.scope_id])
             _, raw_items = current[resolved.scope_id]
@@ -616,6 +622,10 @@ class ManagerOps:
         if active is None:
             active = self._session_turns.get(key)
         if active is not None and await self._group_chat_only(active):
+            tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+            if tool is not None:
+                await self._record(active, tool, {}, tool.risk, "error", error_code=ErrorCode.FORBIDDEN.value,
+                                   result={"reason": "operator_only" if name == CONFIRM_TOOL else "out_of_scope"})
             speaker = active.speaker.value if active.speaker is not None else "unknown"
             logger.info("group tool refused: chat=%s speaker=%s tool=%s", active.chat, speaker, name)
             return _error(ErrorCode.FORBIDDEN, _OPERATOR_ONLY_MESSAGE)

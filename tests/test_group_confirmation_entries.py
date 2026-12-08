@@ -222,6 +222,9 @@ def test_default_manager_member_gets_no_tools_in_a_chat_only_binding(monkeypatch
             assert answer == {"status": "error", "error": {"code": "forbidden", "message": refusal}}, name
             assert caplog.records[-1].getMessage() == (
                 f"group tool refused: chat=oc_boundgroup1 speaker=member tool={name}")
+        assert await pool.fetchval("SELECT count(DISTINCT tool) FROM manager_actions "
+                                   "WHERE status='error' AND error_code='forbidden'") == len(
+                                       set(scope.tools) | {ops_service.CONFIRM_TOOL})
         await chat_routing.bind_chat("channel-lark", "oc_boundgroup1", "manager", sender_policy="chat", pool=pool)
         assert await ops.current_listing() == []
         await pool.execute("UPDATE manager_chat_bindings SET default_scope='legacy', legacy_allowed=true "

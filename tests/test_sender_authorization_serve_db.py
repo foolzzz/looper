@@ -133,12 +133,16 @@ sys.exit(main(['serve', '--host', '127.0.0.1', '--port', sys.argv[1], '--runtime
                 assert len((work / "turns.jsonl").read_text().splitlines()) == len(SCRIPT)
                 assert "looper_projects" not in json.loads((work / "tools.json").read_text())
                 return
-            assert summary == [
-                ("looper_projects", "needs_confirmation", None),
+            assert summary[:1] == [("looper_projects", "needs_confirmation", None)], summary
+            # The adapter can deliver the two rejected member calls in either order.
+            assert sorted(summary[1:-2]) == [
                 ("looper_confirm", "error", "forbidden"),
                 ("looper_projects", "error", "forbidden"),
+            ], summary
+            assert summary[-2:] == [
                 ("looper_projects", "needs_confirmation", None),
                 ("looper_projects", "ok", None),  # the confirmation runs the call and is audited as it
             ], (summary, (tmp_path / "serve.log").read_text()[-4000:])
             assert not kept  # only the operator's own confirmation ran the delete
-            assert json.loads(rows[1]["result"]) == {"reason": "operator_only"}
+            (confirmation,) = [row for row in rows if row["tool"] == "looper_confirm"]
+            assert json.loads(confirmation["result"]) == {"reason": "operator_only"}

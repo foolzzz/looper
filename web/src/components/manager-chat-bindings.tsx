@@ -131,7 +131,11 @@ export function ManagerChatBindings({ manager, managers, bindings, snapshot, rel
   return (
     <section role="region" aria-label={`Chats for ${manager.name}`} className="mt-2 rounded-md border border-border">
       <h4 id={id} tabIndex={-1} className="px-3 py-2 text-sm font-medium">Chats</h4>
-      <p className="px-3 pb-2 text-[11px] text-muted-foreground">Scope applies once scoped routing is on for this Manager.</p>
+      <p className="px-3 pb-2 text-[11px] text-muted-foreground">
+        {manager.builtin
+          ? "The binding's scope controls member tool access. Separate sessions require scoped routing."
+          : "Scope applies once scoped routing is on for this Manager."}
+      </p>
       {bindings.length > 0 && sets.status === "loading" && (
         <p role="status" className="px-3 pb-2 text-xs text-muted-foreground">Loading capability sets…</p>
       )}
