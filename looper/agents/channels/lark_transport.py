@@ -541,12 +541,12 @@ class CliTransport:
         inbox, on_activity = self.thread_inbox, self.on_thread_activity
         if return_id or inbox is not None or on_activity is not None:
             answer = await lark_cli.run_json(argv, keep_result=True)
+            sent_id = lark_cli.sent_message_id(answer)
             # The platform has the message. Thread bookkeeping below is another await a stop can land on.
-            note_transport_accepted()
+            note_transport_accepted(sent_id)
             data = answer.get("data")
             if not isinstance(data, dict):
                 data = answer
-            sent_id = lark_cli.sent_message_id(answer)
             if inbox is not None or on_activity is not None:
                 known_chat = data.get("chat_id") or chat_id
                 thread_id = data.get("thread_id")

@@ -524,9 +524,13 @@ class LarkChannelAdapter(ChannelAdapter):
                         del self._quote_deliveries[next(iter(self._quote_deliveries))]
             return receipt
 
-    @staticmethod
     @contextmanager
-    def _accept_reply_part(progress: ReplyProgress, part: str, *, final: bool):
+    def _accept_reply_part(self, progress: ReplyProgress, part: str, *, final: bool):
+        if self._outbound_on():
+            # The outbox owns settlement. Keep the caller's cancellation and its checkpoint.
+            with progress.accepting(part):
+                yield
+            return
         accepted = False
 
         def record() -> None:
