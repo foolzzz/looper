@@ -6843,6 +6843,27 @@ class PlannerAgent:
         await self._deliver_changes(plan)
         return plan.status in _LIVE and not plan.is_complete
 
+    async def _deliver_body(self, plan: TaskPlan) -> bool:
+        """Send a stored body longer than 1,000 characters before the task can complete.
+
+        At or below that length nothing here runs: no read, no send, and the completion payload is unchanged.
+        ``delivery_failed`` stays not completed. ``delivered_full`` and ``delivered_partial`` may complete.
+        """
+        from .. import body_delivery
+        from ..delivery_state import failure_reason
+
+        self._body_channel_pending = False
+        prepared = await body_delivery.prepare(self, plan)
+        if prepared.record is not None:
+            self._delivery_record = prepared.record
+        if prepared.blocked:
+            await self._activity("phase", failure_reason(prepared.record),
+                                 category=db_activity.ActivityCategory.PROGRESS)
+            return False
+        if prepared.record is not None:
+            self._body_channel_pending = True
+        return True
+
     async def _complete_plan(self, plan: TaskPlan) -> None:
         assert self._bus is not None
         if self._verification_repair_required(plan):
@@ -6850,6 +6871,8 @@ class PlannerAgent:
             return
         if await self._late_messages_taken(plan):
             return  # its steps run, and their decisions complete the task
+        if not await self._deliver_body(plan):
+            return
         plan.status = "completed"
         await self._clear_failure_holds()
         await self._save(plan, plan_row=True)
@@ -6891,6 +6914,11 @@ class PlannerAgent:
         process = await self._process_record(plan)
         if process is not None:
             summary += "\n\n" + workflows.process_record_summary(process)
+        body_channel = bool(getattr(self, "_body_channel_pending", False))
+        record = getattr(self, "_delivery_record", None)
+        if body_channel and record is not None:
+            from ..delivery_state import user_visible
+            summary = user_visible(summary, record)
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
             target=TASK_ROUTER_ADDRESS,
@@ -6905,6 +6933,7 @@ class PlannerAgent:
                 **({"acceptance": evidence.payload()} if evidence else {}),
                 **({"process_record": process, "delivery_summary": workflows.process_record_summary(process)}
                    if process is not None else {}),
+                **({"body_channel": True} if body_channel else {}),
             },
             correlation_id=plan.correlation_id,
             metadata={"origin_channel_id": plan.origin_channel_id},

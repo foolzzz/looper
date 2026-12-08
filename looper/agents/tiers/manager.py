@@ -2712,6 +2712,8 @@ class ManagerAgent:
         notice = Notice.from_payload(envelope.payload.get("notice"))
         thread = envelope.metadata.get("origin_thread")
         status = envelope.payload.get("status", "")
+        if envelope.payload.get("body_channel") and ends_task(status):
+            return  # the long body was already sent; the snapshot above is the only update here
         if thread and (ends_task(status) or status == "cancelled"):
             self._last_task_progress.pop((envelope.payload.get('task_id') or goal_id or envelope.correlation_id, thread), None)
             # A web task's end goes into the thread it was asked in: the answer stream is long closed.
