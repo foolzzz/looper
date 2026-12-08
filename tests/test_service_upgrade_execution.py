@@ -321,14 +321,8 @@ def test_live_start_timeout_reports_starting_without_restarting(deployment, caps
 
 def test_recovery_start_timeout_also_leaves_live_process_starting(deployment, capsys):
     deployment.scenario.install_error = True
-    get_status = deployment.host.get_status
-
-    def status(*args, **kwargs):
-        if "start" in deployment.events:
-            return None
-        return get_status(*args, **kwargs)
-
-    deployment.host.get_status = status
+    deployment.host.get_status = lambda *args, **kwargs: (
+        deployment.responses.status if "start" not in deployment.events else None)
     assert cli.main(["service", "upgrade", "--start-timeout", "2"]) == 1
     assert deployment.events.count("start") == 1 and deployment.state.running
     assert "drain_cancel" not in deployment.events
@@ -1969,8 +1963,14 @@ def test_control_plane_start_timeout_marks_adoption_unknown(deployment):
     deployment.responses.status["keepers"] = {"mode": "on", "pending": 0}
     deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
         {"worker_id": "kept-worker", "role": "worker", "keepable": True}]}}]
-    deployment.host.get_status = lambda *args, **kwargs: (
-        deployment.responses.status if "start" not in deployment.events else None)
+    get_status = deployment.host.get_status
+
+    def status(*args, **kwargs):
+        if "start" in deployment.events:
+            return None
+        return get_status(*args, **kwargs)
+
+    deployment.host.get_status = status
     assert cli.main(["service", "upgrade", "--start-timeout", "0.5"]) == 1
     data = report(deployment)
     assert data["adopted"] is None and data["kept_before"] == 1
