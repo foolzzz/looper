@@ -259,8 +259,8 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str) -> None:
     """A stop after the transport accepted a part, before that send's await returns, must not resend it.
 
-    The transport records the part and then waits (Lark thread bookkeeping, or a Telegram send whose result a
-    cancellation discards). Restart reads the accepted part from the journal and does not send it again.
+    Lark returns the accepted result when its thread bookkeeping is cancelled. An interrupted Telegram send
+    still leaves an accepted part in the journal that restart can resume.
     """
     from looper.agents import chat_settings
     from looper.agents.channels import lark_cli
@@ -318,7 +318,9 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
             deliver_task = asyncio.create_task(adapter.deliver(envelope))
             try:
                 async with asyncio.timeout(5):
-                    await asyncio.gather(deliver_task, return_exceptions=True)
+                    result, = await asyncio.gather(deliver_task, return_exceptions=True)
+                    if channel == "lark":
+                        assert result.success
             finally:
                 bus.mark_send_returned()
                 await bus.shutdown()
@@ -326,6 +328,9 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
 
         restarted = MessageBus(tmp_path)
         try:
+            if channel == "lark":
+                assert restarted.journal.undelivered() == []
+                return
             (pending,) = restarted.journal.undelivered()
             assert pending.metadata["answer_delivery"]["next_part"] >= 1
             adapter._bus = restarted
@@ -340,7 +345,7 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
 
 def test_lark_card_text_fallback_accepted_by_the_transport_is_not_sent_twice(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Transport ack, then cancel before the later record, then restart: the fallback text is sent once and kept."""
+    """Thread bookkeeping cancellation leaves the fallback delivered, even if restart precedes bus settlement."""
     from looper.agents import chat_settings
     from looper.agents.channels import lark_cli
     from looper.agents.channels.answer_delivery import journal_answer
@@ -382,7 +387,7 @@ def test_lark_card_text_fallback_accepted_by_the_transport_is_not_sent_twice(
             deliver_task = asyncio.create_task(adapter.deliver(envelope))
             try:
                 async with asyncio.timeout(5):
-                    await asyncio.gather(deliver_task, return_exceptions=True)
+                    assert (await deliver_task).success
             finally:
                 await bus.shutdown()
         assert sends == [BLOCK]
@@ -390,13 +395,10 @@ def test_lark_card_text_fallback_accepted_by_the_transport_is_not_sent_twice(
         restarted = MessageBus(tmp_path)
         try:
             (pending,) = restarted.journal.undelivered()
-            state = pending.metadata["answer_delivery"]
-            assert state.get("card_fallback") is True
-            assert state.get("next_part", 0) >= 1
+            assert pending.metadata["answer_delivery"]["card_index"] == 1
             adapter._bus = restarted
             with journal_answer(restarted):
-                receipt = await adapter.deliver(pending)
-            assert receipt.success
+                assert (await adapter.deliver(pending)).success
             assert sends == [BLOCK]
             settle_sent(restarted, pending)
             await restarted.wait_for_delivered()
@@ -497,8 +499,11 @@ def test_restart_after_channel_acceptance(tmp_path: Path, monkeypatch: pytest.Mo
         await bus.publish(envelope)
         adapter._bus = bus
         try:
-            with pytest.raises(asyncio.CancelledError):
-                await adapter.deliver(envelope)
+            if scenario in {"text", "notice", "fallback"}:
+                assert (await adapter.deliver(envelope)).success
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await adapter.deliver(envelope)
         finally:
             bus.mark_send_returned()
             await bus.shutdown()

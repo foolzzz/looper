@@ -51,7 +51,8 @@ from ..message import (
     planner_address,
 )
 from .. import acceptance_result, task_containers
-from ..task_notice import Notice, NotifyTarget, ends_task, notice_text, notify_channel
+from ..task_notice import (Notice, NotifyTarget, ends_task, notice_text,
+                           notify_channel)
 from .planner import PlannerAgent, closing_note
 
 logger = logging.getLogger(__name__)

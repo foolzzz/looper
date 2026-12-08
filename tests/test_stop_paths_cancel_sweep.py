@@ -165,7 +165,7 @@ def completion_in_a_pass(task):
 def outbox(task):
     return _stop(
         outbound.Outbox, _recovery_task=task(), _task=task(), _workers={task()},
-        _waiters={}, _claim_releases={}, protocol=outbound.OutboundProtocol.LARK,
+        _waiters={}, _shutdown_writes={}, protocol=outbound.OutboundProtocol.LARK,
     )
 
 

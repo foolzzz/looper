@@ -509,7 +509,7 @@ class Outbox:
         self._rejected_updates: set[asyncio.Task] = set()
         # Track claims from worker creation, including cancellations before _deliver starts.
         self._deliveries: dict[asyncio.Task, dict] = {}
-        self._claim_releases: dict[asyncio.Task, int] = {}
+        self._shutdown_writes: dict[asyncio.Task, int] = {}
 
     async def start_if_needed(self):
         # Off only gates new inserts; persisted work keeps its delivery promise.
@@ -579,14 +579,14 @@ class Outbox:
                 logger.info(template, elapsed, settled_count, still_in_flight)
         finally:
             await cancel_tasks(tasks)
-        # Workers can start releases during cancellation. Drain them before a restart can reclaim rows.
-        releases = self._claim_releases.copy()
+        # Drain releases and accepted receipts before a restart can reclaim the rows.
+        writes = self._shutdown_writes.copy()
         try:
             async with asyncio.timeout(STATE_WRITE_TIMEOUT):
-                await asyncio.gather(*releases)
+                await asyncio.gather(*writes, return_exceptions=True)
         except TimeoutError:
-            abandoned = [row_id for task, row_id in releases.items() if task.cancelled()]
-            logger.warning('outbound shutdown abandoned %d claim releases for row ids %s',
+            abandoned = [row_id for task, row_id in writes.items() if task.cancelled()]
+            logger.warning('outbound shutdown abandoned %d state writes for row ids %s',
                            len(abandoned), abandoned)
         self._task = None
         self._workers.clear()
@@ -832,15 +832,20 @@ class Outbox:
             logger.error('outbound delivery state write failed', exc_info=task.exception())
         self._wake.set()
 
-    def _claim_release_finished(self, task):
-        self._claim_releases.pop(task)
+    def _shutdown_write_finished(self, task):
+        self._shutdown_writes.pop(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error('outbound shutdown state write failed', exc_info=error)
         self._wake.set()
 
     def _start_claim_release(self, row):
         # A repeated worker cancel must not interrupt the write that makes this claim safe to retry.
-        task = asyncio.create_task(self._release_claim(row))
-        self._claim_releases[task] = row['id']
-        task.add_done_callback(self._claim_release_finished)
+        return self._start_shutdown_write(row, self._release_claim(row))
+
+    def _start_shutdown_write(self, row, write):
+        task = asyncio.create_task(write)
+        self._shutdown_writes[task] = row['id']
+        task.add_done_callback(self._shutdown_write_finished)
         return task
 
     async def _release_claim(self, row):
@@ -921,7 +926,11 @@ class Outbox:
                 for receipt in receipts:
                     receipt()
 
-            with transport_receipt(accepted) if receipts else contextlib.nullcontext():
+            def record_external_id(external_id: str | None) -> None:
+                row['accepted_external_id'] = external_id
+
+            recorder = record_external_id if self.protocol == OutboundProtocol.LARK else None
+            with transport_receipt(accepted, record_external_id=recorder) if receipts or recorder else contextlib.nullcontext():
                 return await self._call(row)
 
         async def check():
@@ -949,7 +958,10 @@ class Outbox:
         try:
             external_id = await self.gateway.write(row['kind'], lambda: self._attempt(row), keyed=True, retry=False)
         except asyncio.CancelledError:
-            if not row.get('transport_entered'):
+            if 'accepted_external_id' in row:
+                await asyncio.shield(self._start_shutdown_write(row, self._persist(
+                    lambda: self.db.mark_sent(row['id'], row['accepted_external_id']), timeout=STATE_WRITE_TIMEOUT)))
+            elif not row.get('transport_entered'):
                 await asyncio.shield(self._start_claim_release(row))
             raise
         except StateWriteUnavailable:
@@ -965,6 +977,10 @@ class Outbox:
             await self._persist(lambda: self.db.defer_unsent(row['id'], self.clock() + timedelta(
                 seconds=max(0.1, breaker.open_until - self.gateway.clock()))))
         except Exception as exc:
+            if 'accepted_external_id' in row:
+                await self._persist(lambda: self.db.mark_sent(row['id'], row['accepted_external_id']))
+                await self._complete(row)
+                return
             if row.get('settling_on_stop'):
                 # Preserve interrupted-send recovery if a late error would otherwise schedule a retry.
                 return

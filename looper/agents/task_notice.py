@@ -37,9 +37,10 @@ LEAD_CHARS = 300
 LONG_RESULT_READ_SECONDS = 2
 LONG_RESULT_TURN_SECONDS = 5
 PLANNER_NOTE_LEAD = "规划者的说明："
-logger = logging.getLogger(__name__)
 # A group notice is sent in messages of at most this many characters (Telegram's own limit is 4,096).
 GROUP_MESSAGE_CHARS = 4000
+
+logger = logging.getLogger(__name__)
 # The start of the second section of a Markdown summary: a heading line after the first line.
 _NEXT_SECTION = re.compile(r"\n(?=#{1,6} )")
 

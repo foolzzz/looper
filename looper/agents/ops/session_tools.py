@@ -128,8 +128,10 @@ async def _read(call: Call) -> dict[str, Any]:
             router = getattr(call.platform, "task_router", None)
             base = getattr(router, "_dashboard_url", "") or ""
             result = task_notice.notice_text(row["id"], row["title"] or row["id"], row["status"],
-                row["error"] if row["status"] == "failed" else row["result_summary"], channel=channel, group=call.turn.group,
-                dashboard_url=base)
+                row["error"] if row["status"] == "failed" else row["result_summary"], channel=channel,
+                group=call.turn.group, dashboard_url=base)
+            # Rebuilt fallback text is returned when the latest matching event has no reusable
+            # notice text, so annotate it too.
             result = await task_notice.annotate_long_result(
                 result, row["id"], expected_run_no=row["run_no"],
                 link=task_notice.chat_fact_link(base, row["id"], channel, group=call.turn.group))

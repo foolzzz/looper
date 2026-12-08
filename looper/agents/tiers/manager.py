@@ -2732,10 +2732,10 @@ class ManagerAgent:
             summary = envelope.payload.get("summary") or ""
             delivery_summary = envelope.payload.get("delivery_summary") or ""
             text = web_end_text(status, title, summary, delivery_summary)
-            task_id = envelope.payload.get("task_id")
-            if ends_task(status) and task_id:
-                text = await annotate_long_result(text, task_id, expected_run_no=run_no,
-                                                  link=web_fact_link(self._config.dashboard_url, task_id))
+            task_key = str(envelope.payload.get("task_id") or "")
+            if ends_task(status) and task_key:
+                text = await annotate_long_result(text, task_key, expected_run_no=run_no,
+                                                  link=web_fact_link(self._config.dashboard_url, task_key))
             recorded = None
             if ends_task(status):
                 recorded = await completion_events.record_web_end(self.agent_id, envelope, thread, text,
