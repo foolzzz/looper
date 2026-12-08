@@ -566,3 +566,143 @@ def test_group_intent_revoke_requires_bound_route(monkeypatch, bound):
             revoke.assert_not_awaited()
 
     _run(check())
+
+
+def test_private_chat_classification_and_authorization_match_main(monkeypatch, label):
+    """Main's private-chat branch is ``operator_id and origin['sender'] == operator_id``; kind is not read.
+
+    The display switch stays off: classification still sets the speaker, and that speaker is authorized.
+    """
+    message = envelope("hello", OP, group=False)
+    context = message.payload["channel_context"]
+    if label == "missing":
+        context.pop("sender_kind")
+    elif label == "unknown":
+        context["sender_kind"] = "not-a-kind"
+    elif label == "non-person":
+        context["sender_kind"] = "bot"
+    monkeypatch.setattr(manager_turn_context.channel_configs, "get_config", AsyncMock(return_value={
+        "config": {"operator_sender_id": OP}}))
+    monkeypatch.setattr(manager_turn_context.chat_settings, "_turn_context_enabled", False)
+
+    async def check():
+        turn = Turn(channel="lark", chat=OP, message_id="om_dm", sender=OP, group=False,
+                    channel_id="channel-lark", envelope=message)
+        assert await manager_turn_context.prepare(message, turn) is None
+        assert turn.speaker is turn_context.SpeakerKind.OPERATOR
+        assert ops_service._not_operator(turn) is False
+
+    _run(check())
+
+
+def test_one_bots_operator_is_not_authorized_on_the_other_bot(monkeypatch):
+    async def operator_id(channel_id):
+        return {"channel-lark": OP, "channel-lark_bot": OTHER}[channel_id]
+
+    monkeypatch.setattr(ops_service, "operator_sender_id", operator_id)
+    message = envelope("继续", OP)
+
+    async def check():
+        assert await ops_service._operator_turn(turn_for(message, OP)) is True
+        other = Turn(channel="lark_bot", chat="oc_bound_group", message_id="om_this", sender=OP, group=True,
+                     channel_id="channel-lark_bot", envelope=message)
+        assert await ops_service._operator_turn(other) is False
+
+    _run(check())
+
+
+def test_thread_reply_authorizes_the_replier_not_the_parent_author(monkeypatch, tmp_path):
+    from looper.agents.channels import lark_stream
+
+    parent = LARK_OTHER
+    raw = {
+        "header": {"event_type": lark_stream.RECEIVE_EVENT},
+        "event": {
+            "sender": {"sender_id": {"open_id": OPEN_ID}, "sender_type": "user"},
+            "message": {
+                "chat_id": "oc_group", "chat_type": "group", "message_type": "text", "message_id": "om_reply",
+                "parent_id": "om_parent", "root_id": "om_parent", "thread_id": "omt_thread",
+                "parent_sender_id": parent,
+                "content": json.dumps({"text": "@_user_1 继续"}),
+                "mentions": [{"key": "@_user_1", "name": "HelperBot", "id": {"open_id": BOT_OPEN_ID}}],
+            },
+        },
+    }
+    flat = lark_stream._flat_event(json.dumps(raw).encode())
+    assert flat["sender_id"] == OPEN_ID and flat["reply_to"] == "om_parent" and flat["sender_id"] != parent
+    snapshot = RoutingSnapshot("channel-lark", "manager", False, {"oc_group": "manager"})
+    adapter = LarkChannelAdapter(runtime_root=tmp_path, bot_open_id=BOT_OPEN_ID,
+                                 resolve_chat=lambda channel, chat: snapshot.resolve(chat),
+                                 allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID, parent})))
+    publish = AsyncMock()
+    adapter._bus = SimpleNamespace(publish=publish)
+    monkeypatch.setattr("looper.agents.channels.lark.observe_chat", AsyncMock())
+    monkeypatch.setattr(adapter, "_turned_off", AsyncMock(return_value=False))
+    monkeypatch.setattr(adapter, "_sender_name", AsyncMock(return_value="Replier"))
+    adapter._reactions.add = lambda *_args: None
+
+    async def check():
+        await adapter._process_lark_event(flat)
+        message = publish.call_args.args[0]
+        assert message.payload["channel_context"]["sender_id"] == OPEN_ID
+        assert message.payload["channel_context"]["reply_to"] == "om_parent"
+        assert message.metadata["explicit_chat_binding"] is True
+        monkeypatch.setattr(ops_service, "operator_sender_id", AsyncMock(return_value=OPEN_ID))
+        replier = Turn(channel="lark", chat="oc_group", message_id="om_reply", sender=OPEN_ID, group=True,
+                       channel_id="channel-lark", envelope=message)
+        author = Turn(channel="lark", chat="oc_group", message_id="om_reply", sender=parent, group=True,
+                      channel_id="channel-lark", envelope=message)
+        assert await ops_service._operator_turn(replier) is True
+        assert await ops_service._operator_turn(author) is False
+
+    _run(check())
+
+
+def test_group_settings_stay_on_the_direct_chat_boundary(monkeypatch, tmp_path):
+    from looper.agents.failures import FailureTyping
+    from looper.agents.ops import Call, ErrorCode, OpError
+    from looper.agents.ops import settings as ops_settings
+
+    async def operator_call(_turn):
+        return True
+
+    async def typing_mode():
+        return FailureTyping.ACT
+
+    async def engine_settings():
+        return {"failure_typing": "act"}
+
+    monkeypatch.setattr(ops_service, "operator_call", operator_call)
+    monkeypatch.setattr("looper.agents.failures.typing_mode", typing_mode)
+    monkeypatch.setattr("looper.agents.v1_domains.engine_settings.settings", engine_settings)
+    monkeypatch.setattr("looper.agents.v1_domains.gateway.settings", AsyncMock(return_value={
+        "enabled": False, "port": 1, "aliases": []}))
+    monkeypatch.setattr(ops_settings.db_profiles, "list_profiles", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ops_settings.db_roles, "list_configs", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ops_settings, "_read", AsyncMock(return_value={"system": {"values": {}}, "roles": {}}))
+    monkeypatch.setattr(ops_settings.scheduler_settings, "settings_view", AsyncMock(return_value={}))
+    monkeypatch.setattr(ops_settings.vault, "settings_view", AsyncMock(return_value={"configured": False}))
+    monkeypatch.setattr(ops_settings.waits, "settings_view", AsyncMock(return_value={}))
+    monkeypatch.setattr(ops_settings.llmrec_settings, "settings_view", AsyncMock(return_value={}))
+    platform = SimpleNamespace(runtime_root=tmp_path)
+
+    def call_for(group):
+        turn = Turn(channel="lark", chat="oc_bound_group" if group else OP, message_id="m", sender=OP,
+                    group=group, channel_id="channel-lark")
+        return Call({}, turn, platform)
+
+    async def check():
+        with pytest.raises(OpError) as vault_error:
+            await ops_settings._vault_operator(call_for(True))
+        assert vault_error.value.code is ErrorCode.FORBIDDEN
+        with pytest.raises(OpError) as engine_error:
+            await ops_settings._engine_operator(call_for(True))
+        assert engine_error.value.code is ErrorCode.FORBIDDEN
+        assert "engine" not in await ops_settings._view(call_for(True))
+        await ops_settings._vault_operator(call_for(False))
+        await ops_settings._engine_operator(call_for(False))
+        assert (await ops_settings._view(call_for(False)))["engine"] == {"failure_typing": "act"}
+
+    _run(check())
+
+

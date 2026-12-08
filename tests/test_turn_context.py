@@ -53,7 +53,7 @@ def classify(message, **overrides):
     ("lark_bot", {"sender_id": "owner", "chat_type": "group", "sender_kind": "person", "bound": True},
      "operator", "group"),
     ("lark_bot", {"sender_id": "owner", "chat_type": "group", "sender_kind": "person"}, "member", "group"),
-    ("lark", {"sender_id": "owner", "chat_type": "p2p", "sender_kind": "bot"}, "member", "direct"),
+    ("lark", {"sender_id": "owner", "chat_type": "p2p", "sender_kind": "bot"}, "operator", "direct"),
     ("lark", {"sender_id": "owner", "chat_type": "group", "sender_kind": "app"}, "member", "group"),
     ("lark_bot", {"sender_id": "owner", "chat_type": "group"}, "member", "group"),
     ("lark", {"sender_id": "allowed", "chat_type": "group", "thread_id": "topic"}, "allowed", "topic"),
