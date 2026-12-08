@@ -152,3 +152,138 @@ def test_start_over_rolls_back_step_deletion_when_run_update_fails(monkeypatch, 
         assert (snapshot["run_no"], snapshot["summary"]) == (1, BODY)
 
     run_db(check, monkeypatch, setup=seed, fresh=True)
+
+
+def test_restart_after_body_claim_stops_stale_channel_dispatch(tmp_path, monkeypatch):
+    from looper.agents.channels.registry import ChannelRegistry
+
+    async def check(pool):
+        arrival, release = asyncio.Event(), asyncio.Event()
+        write = task_delivery.write_delivery
+
+        async def after_claim(*args, **kwargs):
+            result = await write(*args, **kwargs)
+            if not arrival.is_set():
+                assert result
+                arrival.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(task_delivery, "write_delivery", after_claim)
+        async with started(tmp_path) as old:
+            old._body_sender = None
+            registry = old._channels = ChannelRegistry(AsyncMock())
+            adapter = registry._channels["channel-telegram"] = AsyncMock()
+            pending = asyncio.create_task(body_delivery.prepare(old, plan()))
+            try:
+                async with asyncio.timeout(5):
+                    await arrival.wait()
+                    async with pool.acquire() as other:
+                        await restart(other, keep_steps=True, expected_status="failed")
+                    release.set()
+                    assert (await pending).blocked
+            finally:
+                release.set()
+                await pending
+            adapter.post.assert_not_awaited()
+            assert not await pool.fetchval("SELECT count(*) FROM channel_outbox")
+
+    run_db(check, monkeypatch, setup=seed)
+
+
+@pytest.mark.parametrize("route", ["telegram", "lark-outbox", "lark-direct", "lark-gateway", "web"])
+def test_stale_body_cannot_enqueue_or_direct_post_after_restart(tmp_path, monkeypatch, route):
+    from types import SimpleNamespace
+
+    from looper.agents import chat_settings
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels import outbound
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from looper.agents.channels.registry import ChannelRegistry
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+    from looper.agents.channels.telegram_request import TelegramOutboxTransport
+    from looper.agents.channels.web import WebChannelAdapter
+    from looper.agents.task_notice import NotifyTarget, TargetKind
+    from looper.db import channel_outbox, chat
+
+    async def check(pool):
+        arrival, release = asyncio.Event(), asyncio.Event()
+        platform = AsyncMock(return_value="message")
+        outbox = gateway = None
+        monkeypatch.setattr(chat_settings, "_outbound_enabled", route.endswith(("outbox", "gateway")))
+
+        async def pause():
+            if not arrival.is_set():
+                arrival.set()
+                await release.wait()
+
+        if route == "telegram":
+            platform.return_value = SimpleNamespace(message_id=1)
+            adapter = TelegramChannelAdapter(bot_token="0:synthetic",
+                                             allowlist=SenderAllowlist("channel-telegram", frozenset()))
+            adapter._app = SimpleNamespace(bot=SimpleNamespace(send_message=platform))
+            gateway = outbound.Gateway(adapter.channel_id)
+            outbox = adapter._channel_outbox = outbound.Outbox(
+                adapter.channel_id, TelegramOutboxTransport(lambda: adapter._app.bot), gateway,
+                protocol=outbound.OutboundProtocol.TELEGRAM)
+            target = NotifyTarget(TargetKind.CHAT, "7")
+        elif route.startswith("lark"):
+            inner = SimpleNamespace(send=platform, reply=platform)
+            adapter = LarkChannelAdapter(allowlist=SenderAllowlist("channel-lark", frozenset()),
+                                         runtime_root=tmp_path, transport=inner)
+            outbox, gateway = adapter._channel_outbox, adapter._gateway
+            target = NotifyTarget(TargetKind.CHAT, "oc_test")
+            if route == "lark-direct":
+                adapter._transport.startup_gate = SimpleNamespace(wait=lambda _: pause())
+            if route == "lark-gateway":
+                adapter._transport.outbox = None
+                write = gateway.write
+
+                async def delayed_write(*args, **kwargs):
+                    await pause()
+                    return await write(*args, **kwargs)
+
+                monkeypatch.setattr(gateway, "write", delayed_write)
+        else:
+            adapter = WebChannelAdapter(port=18075)
+            adapter.outbound_gate = SimpleNamespace(wait=lambda _: pause())
+            monkeypatch.setattr(chat, "save_message", platform)
+            target = NotifyTarget(TargetKind.WEB_SESSION, "thread")
+        if route in ("telegram", "lark-outbox"):
+            insert = channel_outbox.insert_or_get
+
+            async def delayed_insert(*args):
+                await pause()
+                return await insert(*args)
+
+            monkeypatch.setattr(channel_outbox, "insert_or_get", delayed_insert)
+
+        registry = ChannelRegistry(AsyncMock())
+        registry._channels[adapter.channel_id] = adapter
+
+        async def submit():
+            with outbound.body_post(retry_rejected=False, owner=(TASK, 1)):
+                return await registry.post(adapter.channel_id, target, "stale", idempotency_key="stale")
+
+        pending = asyncio.create_task(submit())
+        try:
+            async with asyncio.timeout(5):
+                await arrival.wait()
+                async with pool.acquire() as other:
+                    await restart(other, keep_steps=True, expected_status="failed")
+                release.set()
+                assert (await pending).result is outbound.PostOutcome.SUPERSEDED
+                platform.assert_not_awaited()
+                assert await pool.fetchval("SELECT count(*) FROM channel_outbox WHERE state IN ('pending', 'sending')") == 0
+                assert (await registry.post(adapter.channel_id, target, "valid", idempotency_key="valid")).success
+                assert platform.await_count == 1
+        finally:
+            release.set()
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            if outbox is not None:
+                await outbox.stop()
+            if gateway is not None:
+                await gateway.stop()
+
+    run_db(check, monkeypatch, setup=seed)

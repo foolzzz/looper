@@ -1095,6 +1095,8 @@ class LarkChannelAdapter(ChannelAdapter):
         """Send ``text`` as Markdown: a reply to the message ``reply_to`` (``om_...``) when given, which @-mentions
         nobody; else to ``target`` like an end notice (a user, or a group @-mentioning the requester). Lark sends one
         message per ``idempotency_key`` within an hour, so a post retried after a lost answer is not sent twice."""
+        from .outbound import SupersededDelivery, superseded_receipt
+
         text = files.redact(text, self._runtime_root)
         try:
             if reply_to:
@@ -1102,7 +1104,11 @@ class LarkChannelAdapter(ChannelAdapter):
                                                          return_id=True)
             else:
                 message_id = await self._send_target(target, text, idempotency_key=idempotency_key, return_id=True)
+        except SupersededDelivery:
+            return superseded_receipt()
         except LarkCliError as exc:
+            if isinstance(exc, OutboundDeliveryError) and exc.receipt.result is PostOutcome.SUPERSEDED:
+                return exc.receipt
             # The error's text (lark-cli's own words, and whatever it printed) is in the receipt, not in the log.
             # Receipt parsing has a distinct type for metrics; keep the existing failed-post log classification.
             error_type = LarkCliError.__name__ if isinstance(exc, LarkCliOutputError) else type(exc).__name__

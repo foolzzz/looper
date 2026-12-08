@@ -78,6 +78,9 @@ class GatedRequest(HTTPXRequest):
             return code, payload
 
         async def call():
+            from .outbound import check_platform_run
+
+            await check_platform_run()
             try:
                 code, payload = await raw(url=url, **kwargs)
             except Exception as exc:

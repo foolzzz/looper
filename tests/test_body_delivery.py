@@ -545,6 +545,9 @@ def test_a_fence_cut_closes_when_the_markers_fit_and_stays_exact_when_they_do_no
 
 
 def test_registry_post_marks_every_group_part_and_mentions_only_the_notice(tmp_path, monkeypatch):
+    from looper.db import task_delivery
+
+    monkeypatch.setattr(task_delivery, "is_current_run", AsyncMock(return_value=True))
     async def main():
         from looper.agents.bus import MessageBus
         from looper.agents.channels.base import PostReceipt
@@ -579,7 +582,10 @@ def test_registry_post_marks_every_group_part_and_mentions_only_the_notice(tmp_p
     asyncio.run(main())
 
 
-def test_web_delivery_posts_through_the_adapter_with_the_idempotency_key(tmp_path):
+def test_web_delivery_posts_through_the_adapter_with_the_idempotency_key(tmp_path, monkeypatch):
+    from looper.db import task_delivery
+
+    monkeypatch.setattr(task_delivery, "is_current_run", AsyncMock(return_value=True))
     async def main():
         from looper.agents.bus import MessageBus
         from looper.agents.channels.base import PostReceipt
@@ -720,6 +726,9 @@ def test_false_operator_receipt_is_retried(monkeypatch):
 
 
 def test_group_replacement_does_not_deliver_the_body(tmp_path, monkeypatch):
+    from looper.db import task_delivery
+
+    monkeypatch.setattr(task_delivery, "is_current_run", AsyncMock(return_value=True))
     from looper.agents.bus import MessageBus
     from looper.agents.channels.base import PostReceipt
     from looper.agents.channels.registry import ChannelRegistry

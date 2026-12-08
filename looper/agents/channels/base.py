@@ -222,6 +222,7 @@ class PostOutcome(StrEnum):
     SENT = "sent"
     REJECTED = "rejected"
     UNKNOWN = "unknown"
+    SUPERSEDED = "superseded"
 
 
 class NotifyAnswer:

@@ -10,7 +10,7 @@ from uuid import UUID
 
 import asyncpg
 
-from .connection import get_pool
+from .connection import _connection, get_pool
 
 
 class Kind(str, Enum):
@@ -32,6 +32,37 @@ class State(str, Enum):
     SENT = "sent"
     FAILED = "failed"
     UNCERTAIN = "uncertain"
+    SUPERSEDED = "superseded"
+
+
+def _current(alias: str) -> str:
+    return f"""(({alias}.task_id IS NULL AND {alias}.run_no IS NULL) OR EXISTS (
+        SELECT 1 FROM tasks t WHERE t.id={alias}.task_id AND t.run_no={alias}.run_no
+    ))"""
+
+
+_STALE_SET = """state='superseded', terminal_at=now(), claim_token=NULL,
+                sent_at=NULL, error_class=NULL, error=NULL"""
+
+
+class BindingMismatch(Exception):
+    """An existing key belongs to a different delivery."""
+
+
+async def supersede(id: int, *, pool: asyncpg.Pool | None = None) -> bool:
+    """Finish a stale active row without touching receipts that settled before restart."""
+    return await (pool or get_pool()).fetchval(f"""
+        UPDATE channel_outbox o SET {_STALE_SET}
+        WHERE o.id=$1 AND o.state IN ('pending','sending') AND NOT {_current('o')}
+        RETURNING true
+        """, id) is True
+
+
+async def can_dispatch(id: int, claim_token: UUID, *, pool: asyncpg.Pool | None = None) -> bool:
+    return await (pool or get_pool()).fetchval(f"""
+        SELECT EXISTS (SELECT 1 FROM channel_outbox o
+            WHERE o.id=$1 AND o.state='sending' AND o.claim_token=$2 AND {_current('o')})
+        """, id, claim_token)
 
 
 def _row(record) -> dict[str, Any] | None:
@@ -44,22 +75,40 @@ def _row(record) -> dict[str, Any] | None:
 
 async def insert_or_get(row: Mapping[str, Any], *, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
     pool = pool or get_pool()
-    # Separate statements ensure a conflicting insert committed while we waited
-    # is visible to the SELECT at READ COMMITTED.
-    await pool.execute("""
-        INSERT INTO channel_outbox (channel_id, idempotency_key, kind, chat, reply_to, body, source)
-        VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
-        ON CONFLICT (channel_id, idempotency_key) DO NOTHING
-        """, row["channel_id"], row["idempotency_key"], Kind(row["kind"]).value, row["chat"],
-        row.get("reply_to"), json.dumps(row["body"]), Source(row["source"]).value)
-    result = _row(await pool.fetchrow("SELECT * FROM channel_outbox WHERE channel_id=$1 AND idempotency_key=$2",
-                                     row["channel_id"], row["idempotency_key"]))
-    assert result is not None
-    return result
+    task_id, run_no = row.get("task_id"), row.get("run_no")
+    async with _connection(pool) as conn, conn.transaction():
+        # Separate statements make a conflicting insert visible at READ COMMITTED.
+        await conn.execute("""
+            INSERT INTO channel_outbox
+                (channel_id, idempotency_key, kind, chat, reply_to, body, source, task_id, run_no, state, terminal_at)
+            SELECT $1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,
+                   CASE WHEN current THEN 'pending' ELSE 'superseded' END,
+                   CASE WHEN current THEN NULL ELSE now() END
+            FROM (SELECT ($8::text IS NULL AND $9::integer IS NULL) OR EXISTS (
+                SELECT 1 FROM tasks WHERE id=$8 AND run_no=$9
+            ) AS current) binding
+            ON CONFLICT (channel_id, idempotency_key) DO NOTHING
+            """, row["channel_id"], row["idempotency_key"], Kind(row["kind"]).value, row["chat"],
+            row.get("reply_to"), json.dumps(row["body"]), Source(row["source"]).value, task_id, run_no)
+        result = _row(await conn.fetchrow(
+            "SELECT * FROM channel_outbox WHERE channel_id=$1 AND idempotency_key=$2",
+            row["channel_id"], row["idempotency_key"]))
+        assert result is not None
+        if (result["task_id"], result["run_no"]) != (task_id, run_no):
+            raise BindingMismatch
+        if task_id is not None and await supersede(result["id"], pool=conn):
+            result = await get(result["id"], pool=conn)
+        return result
 
 
 async def get(id: int, *, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
-    return _row(await (pool or get_pool()).fetchrow("SELECT * FROM channel_outbox WHERE id=$1", id))
+    pool = pool or get_pool()
+    return _row(await pool.fetchrow("SELECT * FROM channel_outbox WHERE id=$1", id))
+
+
+async def superseded_rows(ids: list[int], *, pool: asyncpg.Pool | None = None) -> list[int]:
+    return [row["id"] for row in await (pool or get_pool()).fetch(
+        "SELECT id FROM channel_outbox WHERE id=ANY($1::bigint[]) AND state='superseded'", ids)]
 
 
 async def replace_rejected_body(id: int, body: Mapping[str, Any], *, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
@@ -69,11 +118,11 @@ async def replace_rejected_body(id: int, body: Mapping[str, Any], *, pool: async
     the row pending. A sent, uncertain, or otherwise-failed row is left unchanged.
     """
     pool = pool or get_pool()
-    await pool.execute("""
-        UPDATE channel_outbox SET body=$2::jsonb, state='pending', next_attempt_at=now(),
+    await pool.execute(f"""
+        UPDATE channel_outbox o SET body=$2::jsonb, state='pending', next_attempt_at=now(),
           attempts=0, created_at=now(),
           error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL
-        WHERE id=$1 AND state='failed' AND error_class='rejected' AND body<>$2::jsonb
+        WHERE id=$1 AND {_current('o')} AND state='failed' AND error_class='rejected' AND body<>$2::jsonb
         """, id, json.dumps(body))
     row = await get(id, pool=pool)
     assert row is not None
@@ -87,10 +136,10 @@ async def reopen_rejected(id: int, *, pool: asyncpg.Pool | None = None) -> dict[
     and the retry gets a new deadline instead of the one that already ran out. A sent or uncertain row is not reopened.
     """
     pool = pool or get_pool()
-    await pool.execute("""
-        UPDATE channel_outbox SET state='pending', next_attempt_at=now(), attempts=0, created_at=now(),
+    await pool.execute(f"""
+        UPDATE channel_outbox o SET state='pending', next_attempt_at=now(), attempts=0, created_at=now(),
           error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL
-        WHERE id=$1 AND state='failed' AND error_class='rejected'
+        WHERE id=$1 AND {_current('o')} AND state='failed' AND error_class='rejected'
         """, id)
     row = await get(id, pool=pool)
     assert row is not None
@@ -98,58 +147,92 @@ async def reopen_rejected(id: int, *, pool: asyncpg.Pool | None = None) -> dict[
 
 
 async def next_due(channel_id: str, now: datetime, *, expired_before: datetime | None = None, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
-    return _row(await (pool or get_pool()).fetchrow("""
+    return _row(await (pool or get_pool()).fetchrow(f"""
+        WITH stale AS (
+            UPDATE channel_outbox o SET {_STALE_SET}
+            WHERE o.channel_id=$1 AND o.state IN ('pending','sending') AND NOT {_current('o')}
+        )
         SELECT o.* FROM channel_outbox o
-        WHERE o.channel_id=$1 AND o.state='pending'
+        WHERE o.channel_id=$1 AND o.state='pending' AND {_current('o')}
           AND (o.next_attempt_at <= $2 OR o.created_at <= $3)
           AND NOT EXISTS (SELECT 1 FROM channel_outbox prior
-              WHERE prior.channel_id=o.channel_id AND prior.chat=o.chat
+              WHERE prior.channel_id=o.channel_id AND prior.chat=o.chat AND {_current("prior")}
                 AND (prior.state='sending' OR (prior.state='pending' AND prior.id < o.id)))
         ORDER BY o.id LIMIT 1
         """, channel_id, now, expired_before))
 
 
 async def mark_sending(id: int, *, claim_token: UUID | None = None, pool: asyncpg.Pool | None = None) -> bool:
-    return await (pool or get_pool()).fetchval("""
+    pool = pool or get_pool()
+    claimed = await pool.fetchval(f"""
         UPDATE channel_outbox o SET state='sending',
           attempts=attempts+CASE WHEN state='pending' THEN 1 ELSE 0 END, claim_token=$2
-        WHERE o.id=$1 AND (o.state='pending' OR
+        WHERE o.id=$1 AND {_current('o')} AND (o.state='pending' OR
           (o.state='sending' AND $2::uuid IS NOT NULL AND o.claim_token=$2))
           AND NOT EXISTS (SELECT 1 FROM channel_outbox prior
-              WHERE prior.channel_id=o.channel_id AND prior.chat=o.chat AND prior.id<>o.id
+              WHERE prior.channel_id=o.channel_id AND prior.chat=o.chat AND {_current("prior")} AND prior.id<>o.id
                 AND (prior.state='sending' OR (prior.state='pending' AND prior.id<o.id)))
         RETURNING TRUE
         """, id, claim_token) is True
+    if not claimed:
+        await supersede(id, pool=pool)
+    return claimed
 
 
-async def mark_sent(id: int, external_id: str | None, *, pool: asyncpg.Pool | None = None) -> None:
-    await (pool or get_pool()).execute("UPDATE channel_outbox SET state='sent', external_id=$2, sent_at=now(), "
-                                      "error_class=NULL, error=NULL WHERE id=$1", id, external_id)
+async def _settle(id: int, updates: str, *args, claim_token: UUID | None, pool: asyncpg.Pool | None) -> None:
+    pool = pool or get_pool()
+    token = f"${len(args) + 2}"
+    changed = await pool.execute(f"""
+        UPDATE channel_outbox o SET {updates}
+        WHERE id=$1 AND state <> 'superseded' AND (
+            (o.task_id IS NULL AND o.run_no IS NULL)
+            OR ({_current('o')} AND (
+                (o.state='sending' AND o.claim_token={token})
+                OR (o.state='pending' AND {token}::uuid IS NULL)
+            ))
+        )
+        """, id, *args, claim_token)
+    if changed != "UPDATE 1":
+        await supersede(id, pool=pool)
 
 
-async def retry_later(id: int, at: datetime, error_class: str, error: str, *, clear_possible: bool = False, pool: asyncpg.Pool | None = None) -> None:
-    await (pool or get_pool()).execute("UPDATE channel_outbox SET state='pending', next_attempt_at=$2, "
-        "error_class=$3, error=$4, sent_at=NULL, "
-        "first_possible_at=CASE WHEN $5 THEN NULL ELSE first_possible_at END WHERE id=$1",
-        id, at, error_class, error[:500], clear_possible)
+async def mark_sent(id: int, external_id: str | None, *, claim_token: UUID | None = None,
+                    pool: asyncpg.Pool | None = None) -> None:
+    await _settle(id, "state='sent', external_id=$2, sent_at=now(), error_class=NULL, error=NULL",
+                  external_id, claim_token=claim_token, pool=pool)
 
 
-async def mark_failed(id: int, error_class: str, error: str, *, pool: asyncpg.Pool | None = None) -> None:
-    await (pool or get_pool()).execute("UPDATE channel_outbox SET state='failed', error_class=$2, error=$3, "
-                                      "sent_at=NULL, terminal_at=now() WHERE id=$1", id, error_class, error[:500])
+async def retry_later(id: int, at: datetime, error_class: str, error: str, *, clear_possible: bool = False,
+                      claim_token: UUID | None = None, pool: asyncpg.Pool | None = None) -> None:
+    await _settle(id, "state='pending', next_attempt_at=$2, error_class=$3, error=$4, sent_at=NULL, "
+                  "first_possible_at=CASE WHEN $5 THEN NULL ELSE first_possible_at END",
+                  at, error_class, error[:500], clear_possible, claim_token=claim_token, pool=pool)
 
 
-async def mark_uncertain(id: int, error: str, *, pool: asyncpg.Pool | None = None) -> None:
-    await (pool or get_pool()).execute("UPDATE channel_outbox SET state='uncertain', error_class='unknown', "
-                                      "error=$2, sent_at=NULL, terminal_at=now() WHERE id=$1", id, error[:500])
+async def mark_failed(id: int, error_class: str, error: str, *, claim_token: UUID | None = None,
+                      pool: asyncpg.Pool | None = None) -> None:
+    await _settle(id, "state='failed', error_class=$2, error=$3, sent_at=NULL, terminal_at=now()",
+                  error_class, error[:500], claim_token=claim_token, pool=pool)
 
 
-async def mark_attempted(id: int, now: datetime, *, pool: asyncpg.Pool | None = None) -> datetime:
+async def mark_uncertain(id: int, error: str, *, claim_token: UUID | None = None,
+                         pool: asyncpg.Pool | None = None) -> None:
+    await _settle(id, "state='uncertain', error_class='unknown', error=$2, sent_at=NULL, terminal_at=now()",
+                  error[:500], claim_token=claim_token, pool=pool)
+
+
+async def mark_attempted(id: int, now: datetime, *, claim_token: UUID | None = None, pool: asyncpg.Pool | None = None) -> datetime:
     """Persist the start of the platform dedupe window before any possible delivery."""
-    return await (pool or get_pool()).fetchval("""
-        UPDATE channel_outbox SET first_possible_at=coalesce(first_possible_at, $2)
-        WHERE id=$1 AND state='sending' RETURNING first_possible_at
-        """, id, now)
+    pool = pool or get_pool()
+    attempt = await pool.fetchval(f"""
+        UPDATE channel_outbox o SET first_possible_at=coalesce(first_possible_at, $2)
+        WHERE id=$1 AND state='sending' AND {_current('o')}
+          AND (task_id IS NULL OR claim_token=$3)
+        RETURNING first_possible_at
+        """, id, now, claim_token)
+    if attempt is None:
+        await supersede(id, pool=pool)
+    return attempt
 
 
 async def recover(channel_id: str, now: datetime, keyed_window: float, *, pool: asyncpg.Pool | None = None) -> None:
@@ -158,8 +241,12 @@ async def recover(channel_id: str, now: datetime, keyed_window: float, *, pool: 
     A stored timestamp means the call may have started. Lark retries that row on the same key
     while the dedupe window holds. Telegram, and a Lark row outside the window, become uncertain.
     """
-    await (pool or get_pool()).execute("""
-        UPDATE channel_outbox SET
+    await (pool or get_pool()).execute(f"""
+        WITH stale AS (
+            UPDATE channel_outbox o SET {_STALE_SET}
+            WHERE o.channel_id=$1 AND o.state IN ('pending','sending') AND NOT {_current('o')}
+        )
+        UPDATE channel_outbox o SET
           state=CASE WHEN first_possible_at IS NULL OR ($4 AND first_possible_at > $3)
                      THEN 'pending' ELSE 'uncertain' END,
           next_attempt_at=$2, claim_token=NULL,
@@ -169,7 +256,7 @@ async def recover(channel_id: str, now: datetime, keyed_window: float, *, pool: 
           error=CASE WHEN first_possible_at IS NULL THEN error ELSE 'interrupted while sending' END,
           attempts=CASE WHEN first_possible_at IS NULL AND state='sending'
                         THEN greatest(attempts - 1, 0) ELSE attempts END
-        WHERE channel_id=$1 AND (state='sending' OR
+        WHERE channel_id=$1 AND {_current('o')} AND (state='sending' OR
             (state='pending' AND first_possible_at IS NOT NULL AND (NOT $4 OR first_possible_at <= $3)))
         """, channel_id, now, now-timedelta(seconds=keyed_window), keyed_window > 0)
 
@@ -177,13 +264,14 @@ async def recover(channel_id: str, now: datetime, keyed_window: float, *, pool: 
 async def release_before_transport(id: int, at: datetime, *, claim_token: UUID, clear_timestamp: bool = False,
                                    pool: asyncpg.Pool | None = None) -> None:
     """Release the original claim even if a retry follows a lost commit acknowledgment."""
-    await (pool or get_pool()).execute("""
-        UPDATE channel_outbox SET state='pending', next_attempt_at=$2, claim_token=NULL,
+    await (pool or get_pool()).execute(f"""
+        UPDATE channel_outbox o SET state='pending', next_attempt_at=$2, claim_token=NULL,
           first_possible_at=CASE WHEN $3 THEN NULL ELSE first_possible_at END,
           attempts=CASE WHEN state='sending' THEN greatest(attempts - 1, 0) ELSE attempts END
-        WHERE id=$1 AND state='sending' AND claim_token=$4
+        WHERE id=$1 AND {_current('o')} AND state='sending' AND claim_token=$4
         """, id, at, clear_timestamp, claim_token)
 
+    await supersede(id, pool=pool)
 
 async def counts(channel_id: str, *, pool: asyncpg.Pool | None = None) -> dict[str, int]:
     result = {state.value: 0 for state in State}
@@ -203,26 +291,28 @@ async def purge(now: datetime, *, pool: asyncpg.Pool | None = None) -> int:
 
 async def defer_unsent(id: int, at: datetime, *, pool: asyncpg.Pool | None = None) -> None:
     """Defer an unsent row, releasing its claim without consuming a retry."""
-    await (pool or get_pool()).execute("""
-        UPDATE channel_outbox SET state='pending', next_attempt_at=$2,
+    await (pool or get_pool()).execute(f"""
+        UPDATE channel_outbox o SET state='pending', next_attempt_at=$2,
           attempts=CASE WHEN state='sending' THEN greatest(attempts-1, 0) ELSE attempts END
-        WHERE id=$1 AND state IN ('pending', 'sending')
+        WHERE id=$1 AND {_current('o')} AND state IN ('pending', 'sending')
         """, id, at)
 
+    await supersede(id, pool=pool)
 
 async def has_unfinished(channel_id: str, *, pool: asyncpg.Pool | None = None) -> bool:
     return await (pool or get_pool()).fetchval(
-        "SELECT EXISTS(SELECT 1 FROM channel_outbox WHERE channel_id=$1 AND state IN ('pending','sending'))",
+        f"SELECT EXISTS(SELECT 1 FROM channel_outbox o WHERE channel_id=$1 "
+        f"AND state IN ('pending','sending') AND {_current('o')})",
         channel_id)
 
 
 async def next_attempt(channel_id: str, *, delivery_deadline: float | None = None, pool: asyncpg.Pool | None = None) -> datetime | None:
     """Earliest unblocked chat head; completion wakes heads blocked by in-flight calls."""
-    return await (pool or get_pool()).fetchval("""
+    return await (pool or get_pool()).fetchval(f"""
         SELECT min(least(o.next_attempt_at, o.created_at + $2 * interval '1 second')) FROM channel_outbox o
-        WHERE o.channel_id=$1 AND o.state='pending'
+        WHERE o.channel_id=$1 AND o.state='pending' AND {_current('o')}
           AND NOT EXISTS (SELECT 1 FROM channel_outbox prior
-              WHERE prior.channel_id=o.channel_id AND prior.chat=o.chat
+              WHERE prior.channel_id=o.channel_id AND prior.chat=o.chat AND {_current("prior")}
                 AND (prior.state='sending' OR (prior.state='pending' AND prior.id < o.id)))
         """, channel_id, delivery_deadline)
 
@@ -261,10 +351,12 @@ async def record_answer_failure(channel_id: str, key: str, chat: str, preview: s
         ON CONFLICT (channel_id, idempotency_key) DO UPDATE SET
             state=excluded.state, error_class=excluded.error_class, error=excluded.error,
             terminal_at=excluded.terminal_at
+        WHERE channel_outbox.task_id IS NULL AND channel_outbox.run_no IS NULL
         """, channel_id, key, chat, json.dumps({"answer_preview": preview}),
         "uncertain" if error_class == "unknown" else "failed", error_class, error[:500])
 
 
 async def clear_answer_failure(channel_id: str, key: str) -> None:
-    await get_pool().execute("DELETE FROM channel_outbox WHERE channel_id=$1 AND idempotency_key=$2",
+    await get_pool().execute("DELETE FROM channel_outbox WHERE channel_id=$1 AND idempotency_key=$2 "
+                             "AND task_id IS NULL AND run_no IS NULL",
                              channel_id, key)

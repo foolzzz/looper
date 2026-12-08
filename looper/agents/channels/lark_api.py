@@ -120,8 +120,11 @@ class LarkApi:
 
     async def call(self, method: str, path: str, *, params: Any = None, body: Any = None) -> dict[str, Any]:
         """Call an API as the bot, refreshing an invalid token and retrying once."""
+        from .outbound import check_platform_run
+
         for attempt in range(2):
             token = await self.tenant_token()
+            await check_platform_run()
             response = await self._request(method, path, params=params, body=body,
                                            headers={"Authorization": f"Bearer {token}"})
             if response.status_code == 429:

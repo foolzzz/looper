@@ -81,7 +81,7 @@ def test_sent_state_failure_retries_only_persistence_and_releases_chat(monkeypat
             assert all(r.success for r in receipts)
             assert transport.send.await_count == 2
             assert writes == 3
-            assert await db.counts('app') == dict(pending=0, sending=0, sent=2, failed=0, uncertain=0)
+            assert await db.counts('app') == dict(pending=0, sending=0, sent=2, failed=0, uncertain=0, superseded=0)
         finally:
             await box.stop()
     run_db(check, monkeypatch)
@@ -241,3 +241,163 @@ def test_attempt_write_deadline_releases_app_slot_and_defers_without_sending(mon
             await asyncio.gather(worker, return_exceptions=True)
             await box.stop()
     run_db(check, monkeypatch)
+
+
+async def _seed_owned_outbox(pool):
+    from looper.db import tasks
+
+    await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Project')")
+    await tasks.create_task(task_id="t", requirement="Write", project_id="p", status="failed")
+
+
+async def _restart_outbox_task(conn):
+    from looper.db import tasks
+
+    await tasks.reset_task_for_restart("t", pool=conn, keep_steps=True, expected_status="failed", notify=False)
+    assert (await tasks.get_task("t", pool=conn))["run_no"] == 2
+
+
+def _outbox_restart_window(monkeypatch, location):
+    from looper.agents.channels import outbound
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        arrival, release = asyncio.Event(), asyncio.Event()
+        transport = AsyncMock()
+        transport.send.return_value = "receipt"
+        box = outbound.Outbox("app", transport, outbound.Gateway("app"))
+
+        async def pause():
+            arrival.set()
+            await release.wait()
+
+        if location == "scan":
+            attempt = AsyncMock(wraps=db.mark_attempted)
+            monkeypatch.setattr(db, "mark_attempted", attempt)
+            gate = AsyncMock()
+
+            async def after_scan(name):
+                if name.endswith(".worker") and not arrival.is_set():
+                    await pause()
+
+            gate.wait.side_effect = after_scan
+            box.startup_gate = gate
+        elif location == "claim":
+            mark_attempted = db.mark_attempted
+
+            async def before_mark_attempted(*args, **kwargs):
+                if not arrival.is_set():
+                    await pause()
+                return await mark_attempted(*args, **kwargs)
+
+            monkeypatch.setattr(db, "mark_attempted", before_mark_attempted)
+        else:
+            call = box._call
+
+            async def after_mark_attempted(row):
+                if not arrival.is_set():
+                    assert row["first_possible_at"] is not None
+                    await pause()
+                return await call(row)
+
+            monkeypatch.setattr(box, "_call", after_mark_attempted)
+
+        async def submit():
+            with outbound.body_post(retry_rejected=False, owner=("t", 1)):
+                return await box.send("send", "chat", {"text": "stale"}, None, "stale", "post")
+
+        stale = asyncio.create_task(submit())
+        try:
+            async with asyncio.timeout(5):
+                await arrival.wait()
+                async with pool.acquire() as other:
+                    await _restart_outbox_task(other)
+                release.set()
+                receipt = await stale
+                assert receipt.result is outbound.PostOutcome.SUPERSEDED
+                transport.send.assert_not_awaited()
+                if location == "scan":
+                    attempt.assert_not_awaited()
+                if location == "claim":
+                    timestamp = await pool.fetchval(
+                        "SELECT first_possible_at FROM channel_outbox WHERE idempotency_key = 'stale'")
+                    assert timestamp is None
+                later = await box.send("send", "chat", {"text": "valid"}, None, "valid", "post")
+                assert later.success
+                assert transport.send.await_count == 1
+        finally:
+            release.set()
+            stale.cancel()
+            await asyncio.gather(stale, return_exceptions=True)
+            await box.stop()
+
+    run_db(check, monkeypatch, setup=_seed_owned_outbox)
+
+
+def test_restart_after_outbox_scan_prevents_worker_claim(monkeypatch):
+    _outbox_restart_window(monkeypatch, "scan")
+
+
+@pytest.mark.parametrize("location", ["claim", "attempt"])
+def test_restart_before_platform_call_blocks_claimed_body_outbox(monkeypatch, location):
+    _outbox_restart_window(monkeypatch, location)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_restart_during_platform_send_allows_only_the_inflight_slice(monkeypatch, accepted):
+    from types import SimpleNamespace
+
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels import outbound
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+    from looper.agents.channels.telegram_request import TelegramOutboxTransport, TelegramWriteError
+    from looper.agents.task_notice import NotifyTarget, TargetKind
+
+    async def check(pool):
+        arrival, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def send_message(*, text, **kwargs):
+            calls.append(text)
+            if len(calls) == 1:
+                arrival.set()
+                await release.wait()
+                if not accepted:
+                    raise TelegramWriteError("busy", outbound.ErrorClass.RATE_LIMITED)
+            return SimpleNamespace(message_id=len(calls))
+
+        adapter = TelegramChannelAdapter(bot_token="0:synthetic",
+                                         allowlist=SenderAllowlist("channel-telegram", frozenset()))
+        adapter._app = SimpleNamespace(bot=SimpleNamespace(send_message=send_message))
+        gateway = outbound.Gateway(adapter.channel_id)
+        box = adapter._channel_outbox = outbound.Outbox(
+            adapter.channel_id, TelegramOutboxTransport(lambda: adapter._app.bot), gateway,
+            protocol=outbound.OutboundProtocol.TELEGRAM)
+
+        async def submit():
+            with outbound.body_post(retry_rejected=False, owner=("t", 1)):
+                return await adapter.post(NotifyTarget(TargetKind.CHAT, "7"), "x" * 4100,
+                                          idempotency_key="body:t:1:1")
+
+        pending = asyncio.create_task(submit())
+        try:
+            async with asyncio.timeout(5):
+                await arrival.wait()
+                async with pool.acquire() as other:
+                    await _restart_outbox_task(other)
+                release.set()
+                assert (await pending).result is outbound.PostOutcome.SUPERSEDED
+                assert calls == ["x" * 4000]
+                assert await pool.fetchval("SELECT state FROM channel_outbox") == "superseded"
+                assert await pool.fetchval("SELECT count(*) FROM channel_outbox") == 1
+                later = await box.send("send", "7", {"chat_id": 7, "text": "valid"}, None, "next", "post")
+                assert later.success
+                assert calls[-1] == "valid"
+        finally:
+            release.set()
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            await box.stop()
+            await gateway.stop()
+
+    run_db(check, monkeypatch, setup=_seed_owned_outbox)

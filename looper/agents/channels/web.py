@@ -29,7 +29,7 @@ from ..message import (
     channel_address,
 )
 from ..task_notice import NotifyTarget, TargetKind
-from .base import ChannelAdapter, DeliveryReceipt, PostReceipt, settle_sent
+from .base import ChannelAdapter, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
 from .proactive import record_delivery, store_envelope_body
 
 logger = logging.getLogger(__name__)
@@ -184,6 +184,10 @@ class WebChannelAdapter(ChannelAdapter):
         if isinstance(entry_kind, str):
             saved["entry_kind"] = entry_kind
         receipt = DeliveryReceipt(channel="web", success=True)
+        from .outbound import current_body_run
+
+        if not await current_body_run():
+            return DeliveryReceipt(channel="web", success=False, outcome=PostOutcome.SUPERSEDED)
         try:
             await save_message(**saved)
         except Exception as exc:

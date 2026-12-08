@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 
 from ..db.connection import PoolNotInitializedError
 from . import delivery_state
-from .channels.base import PostReceipt
+from .channels.base import PostOutcome, PostReceipt
 from .delivery_state import (
     DeliveryRecord,
     DeliveryState,
@@ -89,6 +89,8 @@ def _normalize(outcome) -> PartOutcome:
     if isinstance(outcome, PartOutcome):
         return outcome
     if isinstance(outcome, PostReceipt):
+        if outcome.result is PostOutcome.SUPERSEDED:
+            return PartOutcome.SUPERSEDED
         if outcome.replaced:
             return PartOutcome.REPLACED
         outcome = outcome.result
@@ -288,14 +290,14 @@ async def _deliver(agent, body, sender, final_text, prior, save, run_no, manual)
             retry = expected is not None and expected.failed_message == name
             await keep(stamp(inflight=name, failed_message=name if retry else None, failed_part=failed_part))
             try:
-                with outbound.body_post(retry_rejected=retry):
+                with outbound.body_post(retry_rejected=retry, owner=(agent._task_id, run_no)):
                     outcome = _normalize(await sender(text, key=key))
             except Exception:
                 await keep(stamp(inflight=name, uncertain=True, failed_message=name, failed_part=failed_part))
                 raise
             if outcome is PartOutcome.SENT:
                 return outcome, stamp()
-            if outcome is PartOutcome.UNCERTAIN:
+            if outcome in (PartOutcome.UNCERTAIN, PartOutcome.SUPERSEDED):
                 return outcome, await keep(stamp(inflight=name, uncertain=True, failed_message=name))
             if outcome is PartOutcome.REPLACED:
                 return outcome, await keep(stamp(failed_part=failed_part, failed_message=name, replaced=True))

@@ -29,6 +29,7 @@ class DeliveryState(StrEnum):
 
 
 class PartOutcome(StrEnum):
+    SUPERSEDED = "superseded"
     SENT = "sent"
     FAILED = "failed"
     UNCERTAIN = "uncertain"

@@ -23,6 +23,7 @@ import httpx
 
 from ..self_check import is_unreachable_database_error
 from ..supervisor import cancel_tasks
+from ...db import channel_outbox
 from .base import PostOutcome, PostReceipt, transport_receipt
 from . import outbound_metrics
 from .outbound_metrics import EventKind
@@ -54,14 +55,41 @@ STOP_CLEANUP_RESERVE_SECONDS = 0.1
 
 # None for ordinary traffic. A body send can reopen only the part it durably recorded as rejected.
 body_post_retry: ContextVar[bool | None] = ContextVar("body_post_retry", default=None)
+body_owner: ContextVar[tuple[str, int] | None] = ContextVar("body_owner", default=None)
+_platform_check: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("platform_check", default=None)
+
+
+class SupersededDelivery(Exception):
+    """The owning task has restarted before platform entry."""
+
+
+def superseded_receipt():
+    return PostReceipt(False, error="task run was superseded", outcome=PostOutcome.SUPERSEDED)
+
+
+async def current_body_run() -> bool:
+    from ...db.task_delivery import is_current_run
+
+    owner = body_owner.get()
+    return owner is None or await is_current_run(*owner)
+
+
+async def check_platform_run():
+    check = _platform_check.get()
+    if check is not None:
+        await check()
+    elif not await current_body_run():
+        raise SupersededDelivery
 
 
 @contextlib.contextmanager
-def body_post(*, retry_rejected: bool):
+def body_post(*, retry_rejected: bool, owner: tuple[str, int] | None = None):
     token = body_post_retry.set(retry_rejected)
+    binding = body_owner.set(owner)
     try:
         yield
     finally:
+        body_owner.reset(binding)
         body_post_retry.reset(token)
 
 
@@ -379,7 +407,7 @@ class Gateway:
             except asyncio.CancelledError:
                 cancelled = True
                 raise
-            except (CircuitOpen, DeliveryExpired, StateWriteUnavailable):
+            except (CircuitOpen, DeliveryExpired, StateWriteUnavailable, SupersededDelivery):
                 raise
             except Exception as exc:
                 error_class, retry_after = classify(exc)
@@ -450,7 +478,6 @@ class Outbox:
     def __init__(self, channel_id, transport, gateway, db=None, clock=None, *,
                  protocol: OutboundProtocol = OutboundProtocol.LARK, enabled: Callable[[], bool] = lambda: True):
         if db is None:
-            from ...db import channel_outbox
             db = channel_outbox
         self.channel_id, self.transport, self.gateway, self.db = channel_id, transport, gateway, db
         self.clock = clock or (lambda: datetime.now(timezone.utc))
@@ -463,6 +490,7 @@ class Outbox:
         self._task: asyncio.Task | None = None
         self._recovery_task: asyncio.Task | None = None
         self._workers: set[asyncio.Task] = set()
+        self._owned_waiters: set[int] = set()
         self._waiters: dict[int, asyncio.Future] = {}
         self._transport_receipts: dict[str, set[Callable[[], None]]] = {}
         # Commits that must wake the scanner even if send() is cancelled after they land.
@@ -553,12 +581,13 @@ class Outbox:
         for future in self._waiters.values():
             future.cancel()
         self._waiters.clear()
+        self._owned_waiters.clear()
 
     async def _wake_if_pending(self, call):
         row = await call()
         # send() can be cancelled in the await that follows this commit. The wake has to happen
         # in this task, which send() shields, or an already idle scanner never sees the row.
-        if row['state'] not in {'sent', 'failed', 'uncertain'}:
+        if row['state'] not in {'sent', 'failed', 'uncertain', 'superseded'}:
             self._wake.set()
         return row
 
@@ -602,6 +631,9 @@ class Outbox:
         body = dict(row['body'])
         body.pop('answer_preview', None)
         body.update(idempotency_key=row['idempotency_key'], return_id=True)
+        if row.get('task_id') is not None:
+            await check_platform_run()
+            row['transport_entered'] = True
         if row['kind'] == 'reply':
             return await self.transport.reply(row['reply_to'], **body)
         if not ('chat_id' in body or 'user_id' in body):
@@ -610,6 +642,8 @@ class Outbox:
 
     @staticmethod
     def _receipt(row):
+        if row['state'] == 'superseded':
+            return superseded_receipt()
         if row['state'] == 'sent':
             return PostReceipt(True, external_ids=(row['external_id'],) if row['external_id'] else (),
                                outcome=PostOutcome.SENT)
@@ -636,13 +670,18 @@ class Outbox:
             raise ValueError('idempotency key must contain 1 to 50 characters')
         row = dict(channel_id=self.channel_id, idempotency_key=key, kind=kind,
                    chat=chat, body=body, reply_to=reply_to, source=source)
+        owner = body_owner.get()
+        if owner is not None:
+            row["task_id"], row["run_no"] = owner
         try:
             row = await self.db.insert_or_get(row)
+        except channel_outbox.BindingMismatch:
+            return superseded_receipt()
         except Exception:
             if wait_for_terminal:
                 logger.exception('could not persist an outbox answer; keeping it in the journal')
                 return PostReceipt(False, pending=True)
-            if require_persistence or replace_rejected or retry_rejected:
+            if owner is not None or require_persistence or replace_rejected or retry_rejected:
                 # Neither path may call the platform without a row this call could read. A replacement needs
                 # proof the previous payload was refused. A retry that cannot read the row may be looking at
                 # a send that already completed.
@@ -685,12 +724,14 @@ class Outbox:
             if row is None:
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery',
                                    pending=wait_for_terminal)
-        if row['state'] in {'sent', 'failed', 'uncertain'}:
+        if row['state'] in {'sent', 'failed', 'uncertain', 'superseded'}:
             return self._receipt(row)
         # Begin the receipt timeout only once the worker is allowed to attempt delivery.
         if self.startup_gate is not None:
             await self.startup_gate.wait(f"{self.channel_id}.outbox.{source}")
         future = self._waiters.setdefault(row['id'], asyncio.get_running_loop().create_future())
+        if owner is not None:
+            self._owned_waiters.add(row['id'])
         self._wake.set()
         try:
             if self._task is None:
@@ -702,9 +743,10 @@ class Outbox:
                 raise
             logger.exception('could not start or read the answer outbox; keeping it in the journal')
             return PostReceipt(False, pending=True)
-        if current['state'] in {'sent', 'failed', 'uncertain'} and not future.done():
+        if current['state'] in {'sent', 'failed', 'uncertain', 'superseded'} and not future.done():
             future.set_result(self._receipt(current))
             self._waiters.pop(row['id'], None)
+            self._owned_waiters.discard(row['id'])
         if wait_for_terminal:
             return await asyncio.shield(future)
         try:
@@ -720,6 +762,12 @@ class Outbox:
                 while True:
                     row = await self.db.next_due(self.channel_id, self.clock(),
                                                  expired_before=self.clock() - timedelta(seconds=DELIVERY_DEADLINE))
+                    if self._owned_waiters:
+                        for stale in await self.db.superseded_rows(list(self._owned_waiters)):
+                            self._owned_waiters.discard(stale)
+                            waiter = self._waiters.pop(stale, None)
+                            if waiter is not None and not waiter.done():
+                                waiter.set_result(superseded_receipt())
                     if row is None:
                         break
                     if self.startup_gate is not None:
@@ -738,6 +786,8 @@ class Outbox:
                         continue
                     claim_token = uuid4()
                     if not await self._persist(lambda: self.db.mark_sending(row['id'], claim_token=claim_token)):
+                        if row.get('task_id') is not None:
+                            await self._complete(row)
                         continue
                     row['attempts'] += 1
                     row['claim_token'] = claim_token
@@ -822,18 +872,26 @@ class Outbox:
             return 'delivery deadline expired'
         return None
 
+    @staticmethod
+    def _claim(row):
+        return {'claim_token': row.get('claim_token')} if row.get('task_id') is not None else {}
+
     async def _expire(self, row, reason):
+        claim = self._claim(row)
         if row.get('first_possible_at') is not None:
-            await self._persist(lambda: self.db.mark_uncertain(row['id'], reason))
+            await self._persist(lambda: self.db.mark_uncertain(row['id'], reason, **claim))
         else:
-            await self._persist(lambda: self.db.mark_failed(row['id'], ErrorClass.TRANSIENT, reason))
+            await self._persist(lambda: self.db.mark_failed(row['id'], ErrorClass.TRANSIENT, reason, **claim))
 
     async def _attempt(self, row):
         # This runs inside the shared slot, after token waits, immediately before I/O.
         if reason := self._expiry(row):
             raise DeliveryExpired(reason)
         attempted_at = self.clock()
-        row['first_possible_at'] = await self._persist(lambda: self.db.mark_attempted(row['id'], attempted_at),
+        owned = row.get('task_id') is not None
+        claim = self._claim(row)
+        row['first_possible_at'] = await self._persist(
+            lambda: self.db.mark_attempted(row['id'], attempted_at, **claim),
                                                       timeout=STATE_WRITE_TIMEOUT)
         if row['first_possible_at'] is None:
             raise DeliveryExpired('delivery claim no longer active')
@@ -843,7 +901,8 @@ class Outbox:
 
         async def call_platform():
             # Set only once the transport coroutine is entered. A cancel before that is not a delivery.
-            row['transport_entered'] = True
+            if not owned:
+                row['transport_entered'] = True
             receipts = tuple(self._transport_receipts.get(row['idempotency_key'], ()))
 
             def accepted():
@@ -853,10 +912,19 @@ class Outbox:
             with transport_receipt(accepted) if receipts else contextlib.nullcontext():
                 return await self._call(row)
 
-        async with asyncio.timeout(max(0, remaining)):
-            return await call_platform()
+        async def check():
+            if not await self.db.can_dispatch(row['id'], row['claim_token']):
+                raise SupersededDelivery
+
+        token = _platform_check.set(check if owned else None)
+        try:
+            async with asyncio.timeout(max(0, remaining)):
+                return await call_platform()
+        finally:
+            _platform_check.reset(token)
 
     async def _deliver(self, row):
+        claim = self._claim(row)
         # Set before any await. A task cancelled earlier never runs this line.
         row['deliver_entered'] = True
         # Captured before this attempt's timestamp write. An older timestamp must survive a cancel.
@@ -877,6 +945,8 @@ class Outbox:
             # the database also remains unavailable for this state write.
             await self._persist(lambda: self.db.defer_unsent(row['id'],
                                 self.clock() + timedelta(seconds=backoff(1))))
+        except SupersededDelivery:
+            await self._persist(lambda: self.db.supersede(row['id']))
         except DeliveryExpired as exc:
             await self._expire(row, str(exc))
         except CircuitOpen:
@@ -891,9 +961,9 @@ class Outbox:
                                ensure_ascii=False)
             if error_class == ErrorClass.UNKNOWN and (self.protocol != OutboundProtocol.LARK or (
                     row.get('source') == OutboxSource.ANSWER and row['attempts'] > MAX_RETRIES)):
-                await self._persist(lambda: self.db.mark_uncertain(row['id'], error))
+                await self._persist(lambda: self.db.mark_uncertain(row['id'], error, **claim))
             elif error_class == ErrorClass.REJECTED or row['attempts'] > MAX_RETRIES:
-                await self._persist(lambda: self.db.mark_failed(row['id'], error_class, error))
+                await self._persist(lambda: self.db.mark_failed(row['id'], error_class, error, **claim))
             else:
                 self.gateway.record_backoff()
                 delay = backoff(row['attempts'], retry_after)
@@ -901,15 +971,16 @@ class Outbox:
                     delay = max(delay, breaker.open_until - self.gateway.clock())
                 at = min(self.clock() + timedelta(seconds=delay),
                          row.get('created_at', self.clock()) + timedelta(seconds=DELIVERY_DEADLINE))
-                await self._persist(lambda: self.db.retry_later(row['id'], at, error_class, error,
+                await self._persist(lambda: self.db.retry_later(row['id'], at, error_class, error, **claim,
                     **({'clear_possible': True} if self.protocol == OutboundProtocol.TELEGRAM else {})))
         else:
-            await self._persist(lambda: self.db.mark_sent(row['id'], external_id))
+            await self._persist(lambda: self.db.mark_sent(row['id'], external_id, **claim))
         await self._complete(row)
 
     async def _complete(self, row):
         current = await self._persist(lambda: self.db.get(row['id']))
-        if current['state'] in {'sent', 'failed', 'uncertain'}:
+        if current['state'] in {'sent', 'failed', 'uncertain', 'superseded'}:
+            self._owned_waiters.discard(row['id'])
             future = self._waiters.pop(row['id'], None)
             if future is not None and not future.done():
                 future.set_result(self._receipt(current))

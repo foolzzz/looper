@@ -65,3 +65,8 @@ async def write_delivery(task_id: str, payload: dict[str, Any], *,
         task_id, json.dumps(payload), payload["run_no"],
         json.dumps(expected) if expected is not None else None,
     ) is True
+
+
+async def is_current_run(task_id: str, run_no: int) -> bool:
+    return await get_pool().fetchval(
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1 AND run_no = $2)", task_id, run_no)

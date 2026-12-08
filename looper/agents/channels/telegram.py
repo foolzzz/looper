@@ -726,7 +726,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             sent.extend(receipt.external_ids)
             if not receipt.success:
                 # Any part already handed over may be in the chat, so the whole message is not asked again.
-                outcome = PostOutcome.UNKNOWN if sent else receipt.outcome
+                outcome = (PostOutcome.UNKNOWN if sent and receipt.result is not PostOutcome.SUPERSEDED
+                           else receipt.outcome)
                 return replace(receipt, external_ids=tuple(sent),
                                error=redact(receipt.error or 'delivery failed'), outcome=outcome)
         return PostReceipt(True, external_ids=tuple(sent))
