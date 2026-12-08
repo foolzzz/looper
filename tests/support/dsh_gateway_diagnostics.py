@@ -87,7 +87,7 @@ def _describe_probe_shape(text: str) -> str:
 
 def _parse_probe_stdout_detail(text, *, wire=False, raw_text=None):
     shape_source = text if raw_text is None else raw_text
-    lines = text.splitlines()
+    lines = text.splitlines() if wire else text.strip().splitlines()
     if len(lines) != 1:
         return "multiline", None, _describe_probe_shape(shape_source)
     try:
@@ -127,11 +127,26 @@ def _tool_results(body):
         return []
 
 
+def _unwrap_bash_tool_result(text: str) -> tuple[str, int | None]:
+    # looper-dsh-bash (looper/agents/runtimes/dsh_plugins/bash/index.js) wraps
+    # command output as "<stdout>\nexit code <N>". Unwrap only the exact trailer.
+    if text.endswith("\nexit code 0"):
+        return text.removesuffix("\nexit code 0"), 0
+    if text.endswith("\nexit code 1"):
+        return text.removesuffix("\nexit code 1"), 1
+    return text, None
+
+
 def _report_from_body_detail(body):
     results = _tool_results(body)
     if len(results) != 1:
         return "wrong_result_count", None, None
-    return _parse_probe_stdout_detail(results[0])
+    raw = results[0]
+    unwrapped, exit_code = _unwrap_bash_tool_result(raw)
+    status, report, shape = _parse_probe_stdout_detail(unwrapped, raw_text=raw)
+    if exit_code == 1 and status != "probe_error":
+        return "multiline", None, _describe_probe_shape(raw)
+    return status, report, shape
 
 
 def _report_from_body(body):

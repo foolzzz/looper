@@ -25,6 +25,7 @@ from tests.support.dsh_gateway_diagnostics import (
     KEY,
     MessagesServer,
     _PROBE_SCRIPT,
+    _parse_probe_process,
     _parse_probe_stdout,
     _probe_command,
     _probe_report,
@@ -191,6 +192,50 @@ def test_machine_data_paths_redact_on_failure(case, expected, tmp_path):
 def test_probe_report_accepts_malformed_requests_without_raising():
     malformed = [{"body": {"messages": [{"content": [{"type": "tool_result", "content": [None]}]}]}}]
     assert _probe_report(malformed) == ("wrong_result_count", None)
+
+
+@pytest.mark.parametrize(("suffix", "expected_status", "has_report"), [
+    ("\n", "ok", True),
+    ("\n\n", "ok", True),
+    ("\n" + json.dumps(_synthetic_report()) + "\n", "multiline", False),
+    ("\nextra\n", "multiline", False),
+], ids=["trailing-newline", "trailing-blank-line", "two-json-lines", "json-plus-second-line"])
+def test_parse_probe_stdout_line_contract(suffix, expected_status, has_report):
+    report = _synthetic_report()
+    status, parsed = _parse_probe_stdout(json.dumps(report) + suffix)
+    assert status == expected_status
+    assert (parsed == report) if has_report else (parsed is None)
+
+
+def test_parse_probe_stdout_rejects_non_json_and_process_requires_trailing_newline():
+    assert _parse_probe_stdout("not-json\n") == ("invalid_json", None)
+    wire = json.dumps(_synthetic_report(has_hits="no"))
+    assert _parse_probe_process(0, wire) == ("invalid_json", None)
+    assert _parse_probe_process(0, wire + "\n" + wire) == ("multiline", None)
+    assert _parse_probe_process(0, wire + "\n")[0] == "ok"
+
+
+@pytest.mark.parametrize(("output", "expected_status", "expect_shape"), [
+    (json.dumps(_synthetic_report(has_hits="no")) + "\n\nexit code 0", "ok", None),
+    ('{"status": "probe_error"}\n\nexit code 1', "probe_error", None),
+    (json.dumps(_synthetic_report(has_hits="no")) + "\n\nexit code 1", "multiline", "lines=3"),
+    (json.dumps(_synthetic_report(has_hits="no")) + "\nextra\n\nexit code 0", "multiline", "lines=4"),
+    (json.dumps(_synthetic_report(has_hits="no")) + "\n\nkilled by SIGTERM", "multiline", "lines=3"),
+], ids=["bash-exit-0", "bash-probe-error-exit-1", "bash-ok-exit-1", "bash-two-lines-exit-0", "bash-killed"])
+def test_probe_report_unwraps_looper_bash_exit_trailer(output, expected_status, expect_shape):
+    body = {"messages": [{"content": [{"type": "tool_result", "content": output}]}]}
+    with MessagesServer([["done"]]) as upstream:
+        response = httpx.post(upstream.url + "/v1/messages", json=body, headers={"x-api-key": "fixture"}, trust_env=False)
+    assert response.status_code == 200
+    status, report = _probe_report(upstream.requests)
+    shape = _probe_shape(upstream.requests)
+    assert status == expected_status
+    if expected_status == "ok":
+        assert report == _synthetic_report() and shape is None
+    elif expected_status == "probe_error":
+        assert report == {"status": "probe_error"} and shape is None
+    else:
+        assert report is None and shape is not None and shape.startswith(expect_shape)
 
 
 @pytest.mark.parametrize("field", ["status", "platform", "chain_visibility", "kinship", "key_hits", "extra"])
