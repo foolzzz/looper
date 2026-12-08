@@ -68,7 +68,7 @@ async def hold_chat_owner(conn, row):
     task_id = _one_task(row)
     if task_id is None:
         return None
-    task = await conn.fetchrow(
+    task = await (conn or get_pool()).fetchrow(
         'SELECT origin_channel_id, chat_id, chat_kind, chat_mention, chat_group FROM tasks WHERE id=$1', task_id)
     return None if task is None else _typed_chat(task)
 
@@ -95,14 +95,14 @@ async def route(envelope, *, platform):
     else:
         allowed = operator_identity.is_operator(channel=channel, group=group, sender=sender_text,
                 client_id=client.get('id'), operator_id=operator)
-    if not allowed:
-        return None
-    bound_chat = _current_chat(envelope, True) if group else None
     explicit = match.group(1)
+    bound_chat = _current_chat(envelope, True) if group else None
+    if not allowed or (group and bound_chat is None):
+        return RouteResult(CROSS_CHAT_REPLY) if group and explicit and envelope.explicitly_bound_chat else None
     if explicit:
         number = int(explicit)
         if number > 9223372036854775807:
-            return RouteResult('没有这条花费等待。')
+            return RouteResult(CROSS_CHAT_REPLY if group else '没有这条花费等待。')
         # In private chat a bare 「继续 C-<id>」 decides only an unanswered hold.
         row = None
         if group or (continuing and continuing.group(2) is None):
@@ -110,19 +110,16 @@ async def route(envelope, *, platform):
         if not group and continuing and continuing.group(2) is None:
             if row is None or row.get('state') != 'pending' or row.get('reason') != 'unanswered':
                 return None
-        if group and row is not None and not _same_chat(await hold_chat_owner(get_pool(), row), bound_chat):
-            return RouteResult(CROSS_CHAT_REPLY)
+        if group:
+            if (row is None or row.get('state') != 'pending'
+                    or not _same_chat(await hold_chat_owner(None, row), bound_chat)):
+                return RouteResult(CROSS_CHAT_REPLY)
     else:
         pending = await store.list_pending()
-        if not pending:
+        if not pending and not group:
             return None
         if group:
-            kept = []
-            async with get_pool().acquire() as conn:
-                for row in pending:
-                    if _same_chat(await hold_chat_owner(conn, row), bound_chat):
-                        kept.append(row)
-            pending = kept
+            pending = [row for row in pending if _same_chat(await hold_chat_owner(None, row), bound_chat)]
             if not pending:
                 return RouteResult(CROSS_CHAT_REPLY)
         if len(pending) != 1:

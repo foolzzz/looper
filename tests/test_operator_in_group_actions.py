@@ -43,13 +43,13 @@ NOW = datetime(2026, 11, 22, 18, tzinfo=timezone.utc)
 _THIS_CHAT = {
     "origin_channel_id": "channel-lark", "chat_id": "oc_bound_group", "chat_kind": "chat", "chat_group": True,
 }
-_THIS_HOLD = {"id": 4, **_THIS_CHAT}
+_THIS_HOLD = {"id": 4, "scope": "task", **_THIS_CHAT}
 _OTHER_CHAT = {**_THIS_CHAT, "chat_id": "oc_other_group"}
 
 
 def _hold_of(message, hold_id=4):
     context = message.payload["channel_context"]
-    return {"id": hold_id, "origin_channel_id": message.source.agent_id, "chat_id": str(context["chat_id"]),
+    return {"id": hold_id, "scope": "task", "origin_channel_id": message.source.agent_id, "chat_id": str(context["chat_id"]),
             "chat_kind": "chat", "chat_group": True}
 
 
@@ -608,10 +608,11 @@ def test_group_hold_receipt_names_only_this_chat(monkeypatch):
         decide.assert_not_awaited()
 
         monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[]))
-        assert await cost_hold_routing.route(envelope("继续", OP), platform=object()) is None
+        empty = await cost_hold_routing.route(envelope("继续", OP), platform=object())
+        assert empty.reply == other.reply
 
         monkeypatch.setattr(cost_hold_routing.store, "get", AsyncMock(return_value={
-            "id": 4, "state": "pending", "reason": "unanswered", **_THIS_CHAT}))
+            "id": 4, "state": "pending", "reason": "unanswered", "scope": "schedule_day", **_THIS_CHAT}))
         named = await cost_hold_routing.route(envelope("继续 C-4", OP), platform=object())
         assert "C-4" in await named.action()
 
@@ -624,7 +625,8 @@ def test_group_hold_receipt_names_only_this_chat(monkeypatch):
         decide.assert_not_awaited()
 
         monkeypatch.setattr(cost_hold_routing.store, "get", AsyncMock(return_value=None))
-        assert await cost_hold_routing.route(envelope("继续 C-3", OP), platform=object()) is None
+        missing = await cost_hold_routing.route(envelope("继续 C-3", OP), platform=object())
+        assert missing.reply == hidden.reply
 
     _run(check())
 

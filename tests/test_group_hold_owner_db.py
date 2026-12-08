@@ -21,8 +21,8 @@ OPERATOR = "424242"
 TASK = "task-onechat"
 
 
-def message(text):
-    context = {"chat_id": CHAT, "sender_id": OPERATOR, "user_id": OPERATOR, "sender_kind": "person",
+def message(text, *, chat=CHAT, sender=OPERATOR):
+    context = {"chat_id": chat, "sender_id": sender, "user_id": sender, "sender_kind": "person",
                "message_id": "m-hold"}
     return MessageEnvelope.create(source=AgentAddress("channel", "channel-telegram", "telegram"),
                                   target=manager_address("manager"), message_type=MessageType.USER_MESSAGE,
@@ -74,5 +74,38 @@ def test_group_hold_requires_one_chat_owner_inside_the_decision(monkeypatch):
             assert refused == sentence
             assert str(hold["id"]) not in refused and amount not in refused and TASK not in refused
             assert await pool.fetchval("SELECT state FROM cost_holds WHERE id = $1", hold["id"]) == "pending"
+
+    run_db(check, monkeypatch, timeout=40)
+
+
+def test_group_spend_reply_does_not_disclose_existence_or_settlement(monkeypatch):
+    async def check(pool):
+        await seed_channel_configs(pool)
+        await pool.execute("UPDATE channel_configs SET config = config || '{\"operator_sender_id\":\"424242\"}'::jsonb "
+                           "WHERE channel_id = 'channel-telegram'")
+        await pool.execute("INSERT INTO projects (id, name) VALUES ('p-hold', 'Hold')")
+        await pool.execute("INSERT INTO tasks (id, project_id, requirement, status, origin_channel_id, chat_id, "
+                           "chat_kind, chat_group) VALUES ($1, 'p-hold', 'Synthetic', 'running', "
+                           "'channel-telegram', $2, 'chat', true)", TASK, CHAT)
+        hold, _ = await store.create_hold("task", TASK, "provider_priced_usd", 2, 1, "budget",
+                                          task_id=TASK, estimate_usd=8, pool=pool)
+        monkeypatch.setattr(cost_guard, "_guard", cost_guard.Guard(Config(mode=Mode.ENFORCE)))
+        monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
+        command = f"停 C-{hold['id']}"
+
+        async def respond(envelope):
+            result = await cost_hold_routing.route(envelope, platform=SimpleNamespace(bus=None))
+            assert result is not None
+            return await result.action() if result.action else result.reply
+
+        pending = await respond(message(command, chat="-1002312009"))
+        missing = await respond(message("停 C-9223372036854775807"))
+        unauthorized = await respond(message(command, sender="7"))
+        # Prepare while pending and execute after settlement to exercise the locked state check.
+        prepared = await cost_hold_routing.route(message(command), platform=SimpleNamespace(bus=None))
+        assert prepared is not None and prepared.action is not None
+        assert await stop(pool, hold["id"]) == f"C-{hold['id']} 已停下。"
+        settled = await respond(message(command))
+        assert pending == missing == unauthorized == settled == await prepared.action() == intent_routing.CROSS_CHAT_REPLY
 
     run_db(check, monkeypatch, timeout=40)
