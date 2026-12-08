@@ -203,6 +203,8 @@ def _task(row: Mapping[str, Any]) -> dict[str, Any]:
     # Admission only: who may later be issued a browser token. It is not part of the task JSON,
     # and a NULL value must not add a key.
     task.pop("initiator", None)
+    # Read through task_delivery. A null column is an old row and is not part of the task JSON.
+    task.pop("delivery", None)
     if "config" in task:
         task["config"] = _read_config(task["config"])
     for field in ("template", "workflow", "process_record"):
