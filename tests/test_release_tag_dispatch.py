@@ -127,22 +127,32 @@ def test_refuses_invalid_tag_before_actions(invoke, tag, sha, local, remote, git
     ("queued", None), ("in_progress", None), ("completed", "success"),
 ])
 def test_existing_run_suppresses_dispatch(invoke, status, conclusion):
+    """A viable main-branch dispatch is the publishing run and suppresses another one."""
     entry, _, _ = invoke
     transport = script(
-        listed(run(status=status, conclusion=conclusion)),
-        listed(), (200, {"workflow_run_id": 2}),
-        listed(), listed(),
+        listed(run(event="workflow_dispatch", status=status, conclusion=conclusion)),
     )
     code, output = entry(transport)
     assert transport.calls == POLL
-    assert code == 0 and "/runs/1" in output and "triggered" in output
+    assert code == 0 and "/runs/1" in output and "dispatched" in output
 
 
 def test_push_appears_at_dispatch_deadline(invoke):
+    """A tag-push run that appears as the wait ends does not replace the main dispatch."""
     entry, _, _ = invoke
-    transport = script(listed(), listed(run()))
-    assert entry(transport)[0] == 0
-    assert transport.calls == POLL * 2
+    dispatched = run(2, event="workflow_dispatch")
+    transport = script(
+        listed(),
+        listed(run()),
+        (200, {"workflow_run_id": 2}),
+        listed(run(), dispatched),
+        listed(run(), dispatched),
+    )
+    code, output = entry(transport)
+    assert code == 0 and "/runs/2" in output and "dispatched" in output
+    assert "cancellation" not in output
+    assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL]
+    assert CANCEL not in transport.calls
 
 
 def test_dispatch_once_and_second_invocation_finds_run(invoke):
@@ -162,17 +172,19 @@ def test_dispatch_once_and_second_invocation_finds_run(invoke):
 
 @pytest.mark.parametrize("already_visible", [False, True])
 def test_push_appears_after_dispatch(invoke, already_visible):
+    """A tag-push run that appears after the POST does not cancel that dispatch."""
     entry, _, _ = invoke
     dispatched = run(2, event="workflow_dispatch")
     transport = script(
         listed(), listed(), (200, {"workflow_run_id": 2}),
-        listed(dispatched) if already_visible else listed(),
-        listed(run(), dispatched) if already_visible else listed(run()),
-        (202, None),
+        listed(run(), dispatched) if already_visible else listed(),
+        listed(run(), dispatched),
     )
     code, output = entry(transport)
-    assert code == 0 and "/runs/1" in output and "cancellation" in output
-    assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL, CANCEL]
+    assert code == 0 and "/runs/2" in output and "dispatched" in output
+    assert "cancellation" not in output
+    assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL]
+    assert CANCEL not in transport.calls
 
 
 def test_dispatch_error_is_loud(invoke):
@@ -199,25 +211,31 @@ def test_missing_dispatched_run_is_loud_and_receipt_blocks_retry(invoke, tmp_pat
     assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL, *POLL, *POLL]
 
 
-@pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
-def test_failed_run_is_loud_and_never_replaced(invoke, event):
+def test_failed_dispatch_is_loud_and_never_replaced(invoke):
     entry, _, _ = invoke
-    failed = run(2, event=event, status="completed", conclusion="failure")
+    failed = run(2, event="workflow_dispatch", status="completed", conclusion="failure")
     transport = script(listed(failed))
     code, output = entry(transport)
     assert code != 0 and "failure" in output and "/runs/2" in output
     assert transport.calls == POLL
 
 
-def test_cancel_error_is_loud(invoke):
+def test_failed_push_does_not_block_the_main_dispatch(invoke):
     entry, _, _ = invoke
+    failed = run(1, event="push", status="completed", conclusion="failure")
+    dispatched = run(2, event="workflow_dispatch")
     transport = script(
-        listed(), listed(), (200, {"workflow_run_id": 2}), listed(run()),
-        (403, None),
+        listed(failed),
+        listed(failed),
+        (200, {"workflow_run_id": 2}),
+        listed(failed, dispatched),
+        listed(failed, dispatched),
     )
     code, output = entry(transport)
-    assert code != 0 and TAG in output and "cancel" in output and "HTTP 403" in output
-    assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, CANCEL]
+    assert code == 0 and "/runs/2" in output and "dispatched" in output
+    assert "cancellation" not in output
+    assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL]
+    assert CANCEL not in transport.calls
 
 
 def test_run_list_error_never_dispatches(invoke):

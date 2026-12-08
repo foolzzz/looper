@@ -1,11 +1,14 @@
 name: Release
 run-name: ${{ format('Release {0}{1}', inputs.tag || github.ref_name, inputs.expected_commit && format(' {0}', inputs.expected_commit) || '') }}
 
-# Pushing a vX.Y.Z tag publishes that release: the wheel is built and checked
-# here, never on a maintainer's machine. The release body is the committed
-# docs/releases/vX.Y.Z.md; vX.Y.Z.surfaces lists its optional-capability
-# surfaces, one per line (empty: the release declares none). A run can be
-# repeated for an existing tag from the Actions tab.
+# For image releases, pushing a vX.Y.Z tag runs verification and shows the
+# publishing jobs as skipped. The wheel, the image and the GitHub release
+# are published only by a workflow_dispatch on main. Nothing is built on a
+# maintainer's machine. The release body is the
+# committed docs/releases/vX.Y.Z.md; vX.Y.Z.surfaces lists its
+# optional-capability surfaces, one per line (empty: the release declares
+# none). A run can be repeated for an existing tag from the Actions tab
+# (workflow_dispatch on main).
 #
 # Tags below v2.15.66 stay on the wheel job, including a workflow_dispatch
 # rerun of v2.15.64 or v2.15.65. That job checks out the tag. The classify
@@ -102,6 +105,14 @@ jobs:
           ref: ${{ env.TAG }}
           fetch-depth: 0
 
+      - name: Checkout the workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tools
+          fetch-depth: 1
+          persist-credentials: false
+
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
@@ -133,7 +144,16 @@ jobs:
           done
 
       - name: Require installed runtime tests at the release PR head
-        run: python scripts/release/check_installed_tests.py "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          script="release-tools/scripts/release/check_installed_tests.py"
+          if [ ! -f "$script" ]; then
+            echo "::error::cannot read scripts/release/check_installed_tests.py from the workflow revision $WORKFLOW_SHA; refusing to fall back to the tag checkout"
+            exit 1
+          fi
+          python "$script" "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
 
       - name: Check the release body
         run: |
@@ -152,6 +172,18 @@ jobs:
 
       - name: Build the wheel
         run: uv build --wheel --out-dir dist
+
+      - name: Refuse publication unless dispatched from main
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" = "refs/heads/main" ]; then
+            exit 0
+          fi
+          echo "::error::only a workflow_dispatch on main may publish a release; this run verifies and reports only ($EVENT_NAME on $REF)"
+          exit 1
 
       - name: Publish the release
         run: |
@@ -308,7 +340,15 @@ jobs:
       - name: Require installed runtime tests at the release PR head
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/release/check_installed_tests.py "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          script="release-tools/scripts/release/check_installed_tests.py"
+          if [ ! -f "$script" ]; then
+            echo "::error::cannot read scripts/release/check_installed_tests.py from the workflow revision $WORKFLOW_SHA; refusing to fall back to the tag checkout"
+            exit 1
+          fi
+          python "$script" "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
 
       - name: Check the release body
         run: |
@@ -389,6 +429,8 @@ jobs:
     name: Publish the multi-arch image
     needs: [classify, decide, prepare]
     if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
       needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
       needs.decide.result == 'success' &&
@@ -411,6 +453,18 @@ jobs:
       ACTION: ${{ needs.decide.outputs.action }}
       RECORDED_DIGEST: ${{ needs.decide.outputs.digest }}
     steps:
+      - name: Refuse publication unless dispatched from main
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" = "refs/heads/main" ]; then
+            exit 0
+          fi
+          echo "::error::only a workflow_dispatch on main may publish a release; this run verifies and reports only ($EVENT_NAME on $REF)"
+          exit 1
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
@@ -1090,6 +1144,8 @@ jobs:
     needs: [classify, image, image-reuse, image-plan]
     if: >-
       always() &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
       needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
       (needs.image.result == 'success' || needs.image-reuse.result == 'success') &&
@@ -1110,6 +1166,18 @@ jobs:
       PROMOTE: ${{ needs.image-plan.outputs.promote }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Refuse publication unless dispatched from main
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" = "refs/heads/main" ]; then
+            exit 0
+          fi
+          echo "::error::only a workflow_dispatch on main may publish a release; this run verifies and reports only ($EVENT_NAME on $REF)"
+          exit 1
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
@@ -1191,6 +1259,8 @@ jobs:
     needs: [classify, image-plan, publish]
     if: >-
       always() &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
       needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
       needs.publish.result == 'success' &&
@@ -1209,6 +1279,18 @@ jobs:
       VERSION: ${{ needs.classify.outputs.version }}
       DIGEST: ${{ needs.image-plan.outputs.digest }}
     steps:
+      - name: Refuse publication unless dispatched from main
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" = "refs/heads/main" ]; then
+            exit 0
+          fi
+          echo "::error::only a workflow_dispatch on main may publish a release; this run verifies and reports only ($EVENT_NAME on $REF)"
+          exit 1
+
       - name: Checkout the workflow revision
         uses: actions/checkout@v7
         with:

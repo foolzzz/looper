@@ -103,6 +103,11 @@ def viable(run: dict) -> bool:
     return run["status"] in ACTIVE_STATES or run["conclusion"] == "success"
 
 
+def is_trusted_dispatch(run: dict) -> bool:
+    """A workflow_dispatch on the default branch is the run that may publish."""
+    return run["event"] == "workflow_dispatch" and run["head_branch"] == DEFAULT_BRANCH
+
+
 def report_run(run: dict) -> None:
     source = "triggered by the tag push" if run["event"] == "push" else "dispatched"
     url = f"{RUNS_WEB}/{run['id']}"
@@ -142,7 +147,13 @@ def ensure_run(
     sleep: Callable[[float], None],
 ) -> None:
     for _ in polls(wait, interval, clock, sleep):
-        runs = list(release_runs(transport, headers, tag, sha))
+        # A tag-push run verifies and reports. It does not publish, so it
+        # must not suppress the main-branch dispatch.
+        runs = [
+            run
+            for run in release_runs(transport, headers, tag, sha)
+            if is_trusted_dispatch(run)
+        ]
         existing = next((run for run in runs if viable(run)), None)
         if existing is None and runs:
             existing = runs[0]
@@ -169,22 +180,13 @@ def ensure_run(
             f"Check Actions before removing the receipt at {receipt}"
         ) from exc
 
-    # Prefer the native push run and cancel only the ID returned by our POST.
-    # Keep watching after the dispatch becomes visible so a late push can win.
+    # Keep watching the run this POST returned. A later tag-push run must
+    # not cancel it: that run does not publish, and cancelling the dispatch
+    # would drop the only run that does.
     dispatched = None
     for _ in polls(wait, interval, clock, sleep):
         for run in list(release_runs(transport, headers, tag, sha)):
-            if run["event"] == "push" and viable(run):
-                result = transport.send("POST", f"{ACTIONS}/runs/{dispatch_id}/cancel", headers)
-                if result.status != 202:
-                    raise ValueError(
-                        f"cannot cancel dispatched run {RUNS_WEB}/{dispatch_id} "
-                        f"(HTTP {result.status}). Inspect both runs in Actions"
-                    )
-                print(f"Requested cancellation of dispatched run {RUNS_WEB}/{dispatch_id}")
-                report_run(run)
-                return
-            if run["id"] == dispatch_id and run["event"] == "workflow_dispatch":
+            if run["id"] == dispatch_id and is_trusted_dispatch(run):
                 dispatched = run
     if dispatched is None:
         raise ValueError(
