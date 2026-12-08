@@ -255,8 +255,10 @@ def test_two_task_completion_batch_attributes_each_length_and_link_in_order(monk
 
 
 def test_three_task_completion_batch_expiry_drops_earliest_and_reverses_to_main(monkeypatch, tmp_path) -> None:
-    """When the turn bound allows only two reads across three tasks, t3 and t2 keep facts, t1 gets none,
-    and removing the inserted fact lines yields text byte-identical to origin/main's builders."""
+    """When the turn bound allows only two reads across three tasks, t3 and t2 keep facts and t1 gets none.
+
+    The baseline is origin/main's real link builder plus this version's body-join rule, rebuilt here; it is not
+    a captured outbound body from origin/main, so a later change to how the body is joined has to update it."""
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
     origin_main_completion = _origin_main_completion_events()
     task_specs = (("t1", "first", 1101), ("t2", "second", 2202), ("t3", "third", 3303))

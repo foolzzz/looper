@@ -248,6 +248,7 @@ def test_the_direct_chat_budget_matches_origin_main(origin_main) -> None:
     assert built.encode() == main_built.encode()
     link = chat_fact_link(DASHBOARD, TASK, NotifyChannel.TELEGRAM, group=False)
     final = with_long_result_fact(built, LONG, link=link, task_id=TASK)
+    assert final.count(_inserted(LONG, link)) == 1  # the removal below is reversal, not a no-op
     reversed_text = final.replace(_inserted(LONG, link), "", 1)
     assert reversed_text == main_built
     assert reversed_text.encode() == main_built.encode()
@@ -263,6 +264,7 @@ def test_the_web_budget_matches_origin_main(origin_main) -> None:
     assert built.encode() == main_built.encode()
     link = web_fact_link("", TASK)
     final = with_long_result_fact(built, LONG, link=link, task_id=TASK)
+    assert final.count(_inserted(LONG, link)) == 1  # the removal below is reversal, not a no-op
     reversed_text = final.replace(_inserted(LONG, link), "", 1)
     assert reversed_text == main_built
     assert reversed_text.encode() == main_built.encode()

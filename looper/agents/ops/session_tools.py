@@ -130,8 +130,8 @@ async def _read(call: Call) -> dict[str, Any]:
             result = task_notice.notice_text(row["id"], row["title"] or row["id"], row["status"],
                 row["error"] if row["status"] == "failed" else row["result_summary"], channel=channel,
                 group=call.turn.group, dashboard_url=base)
-            # Rebuilt fallback text is returned when no completion-event notice was recorded for
-            # this chat (for example cancelled/stopped tasks or older rows), so annotate it too.
+            # Rebuilt fallback text is returned when the latest matching event has no reusable
+            # notice text, so annotate it too.
             result = await task_notice.annotate_long_result(
                 result, row["id"], link=task_notice.chat_fact_link(base, row["id"], channel, group=call.turn.group))
             # Completion events retain the exact code notice, including evidence and
