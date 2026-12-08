@@ -566,11 +566,13 @@ async def _clear_restart_plan(conn: asyncpg.Connection, task_id: str) -> None:
     await conn.execute("DELETE FROM agent_sessions WHERE agent_id = $1", planner_agent_id(task_id))
 
 
+# ``delivery = NULL`` hides the previous run's claim on a pending task. The authority that a new run
+# delivers again is the run number and body hash checked in code, including when the body is unchanged.
 _RESET_FOR_RESTART = """
         UPDATE tasks
         SET status = 'pending', phase = 'pending', run_no = run_no + 1,
             error = NULL, completed_at = NULL, attempt_ended_at = NULL, fail_kind = NULL,
-            result_summary = NULL, process_record = NULL, updated_at = now()
+            result_summary = NULL, process_record = NULL, delivery = NULL, updated_at = now()
         WHERE id = $1
         """
 

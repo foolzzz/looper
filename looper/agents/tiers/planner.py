@@ -6850,7 +6850,7 @@ class PlannerAgent:
         ``delivery_failed`` stays not completed. ``delivered_full`` and ``delivered_partial`` may complete.
         """
         from .. import body_delivery
-        from ..delivery_state import failure_reason
+        from ..delivery_state import DeliveryState, failure_reason
 
         self._body_channel_pending = False
         prepared = await body_delivery.prepare(self, plan)
@@ -6860,7 +6860,8 @@ class PlannerAgent:
             await self._activity("phase", failure_reason(prepared.record),
                                  category=db_activity.ActivityCategory.PROGRESS)
             return False
-        if prepared.record is not None:
+        # No target: the record is not_applicable and the completion payload stays what it was.
+        if prepared.record is not None and prepared.record.state is not DeliveryState.NOT_APPLICABLE:
             self._body_channel_pending = True
         return True
 
@@ -6916,9 +6917,12 @@ class PlannerAgent:
             summary += "\n\n" + workflows.process_record_summary(process)
         body_channel = bool(getattr(self, "_body_channel_pending", False))
         record = getattr(self, "_delivery_record", None)
+        notice_key = None
         if body_channel and record is not None:
-            from ..delivery_state import user_visible
+            from ..delivery_state import idempotency_key, user_visible
             summary = user_visible(summary, record)
+            if record.notice_sent:
+                notice_key = idempotency_key(self._task_id, record.run_no, "notice")
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
             target=TASK_ROUTER_ADDRESS,
@@ -6934,6 +6938,7 @@ class PlannerAgent:
                 **({"process_record": process, "delivery_summary": workflows.process_record_summary(process)}
                    if process is not None else {}),
                 **({"body_channel": True} if body_channel else {}),
+                **({"body_notice_key": notice_key, "notice_sent": True} if notice_key else {}),
             },
             correlation_id=plan.correlation_id,
             metadata={"origin_channel_id": plan.origin_channel_id},

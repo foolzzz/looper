@@ -1067,11 +1067,9 @@ class LarkChannelAdapter(ChannelAdapter):
                 destination = {"user_id": chat}
             else:
                 raise LarkCliError("notification target must be a Lark chat ID (oc_) or user open ID (ou_)")
-            # A body part is already one slice plus its prefix. Do not split it again.
-            if idempotency_key and idempotency_key.startswith("body:") and len(text) <= 4096:
-                parts = [text]
-            else:
-                parts = split_message(text) if idempotency_key else [text]
+            # Body delivery posts through the registry and does not call notify, so this path does not
+            # special-case a body key. A keyed notify is still split like any other keyed notify.
+            parts = split_message(text) if idempotency_key else [text]
             gated = self._outbound_on()
             message_id = None
             for number, part in enumerate(parts):

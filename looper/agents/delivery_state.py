@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from dataclasses import dataclass
@@ -14,15 +15,17 @@ MAX_PARTS = 10
 MAX_CHARS = PART_CHARS * MAX_PARTS
 TELEGRAM_LIMIT = 4096
 
-_STATES = ("delivered_full", "delivered_partial", "delivery_failed")
-_CLAIM_SENTENCE = re.compile(r"[^.!\n]*delivered the complete document[^.!\n]*[.!]?", re.IGNORECASE)
+_STATES = ("delivered_full", "delivered_partial", "delivery_failed", "not_applicable")
 _DELIVERED_SECTION = re.compile(r"^## Delivered\n.*?(?=^## |\Z)", re.MULTILINE | re.DOTALL)
+# Same cut as task_notice.lead: the first section ends at the next heading.
+_NEXT_SECTION = re.compile(r"\n(?=#{1,6} )")
 
 
 class DeliveryState(StrEnum):
     DELIVERED_FULL = "delivered_full"
     DELIVERED_PARTIAL = "delivered_partial"
     DELIVERY_FAILED = "delivery_failed"
+    NOT_APPLICABLE = "not_applicable"
 
 
 class PartOutcome(StrEnum):
@@ -43,6 +46,12 @@ class DeliveryRecord:
     failed_part: int | None
     run_no: int
     uncertain: bool = False
+    body_sha256: str = ""
+    inflight: str | None = None
+    failed_message: str | None = None
+    operator_notified: bool = False
+    notice_sent: bool = False
+    attempts: int = 0
 
     def to_json(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -56,6 +65,18 @@ class DeliveryRecord:
         }
         if self.uncertain:
             payload["uncertain"] = True
+        if self.body_sha256:
+            payload["body_sha256"] = self.body_sha256
+        if self.inflight:
+            payload["inflight"] = self.inflight
+        if self.failed_message:
+            payload["failed_message"] = self.failed_message
+        if self.operator_notified:
+            payload["operator_notified"] = True
+        if self.notice_sent:
+            payload["notice_sent"] = True
+        if self.attempts:
+            payload["attempts"] = self.attempts
         return payload
 
     @classmethod
@@ -82,6 +103,12 @@ class DeliveryRecord:
                 None if failed is None else int(failed),
                 int(raw["run_no"]),
                 bool(raw.get("uncertain")),
+                str(raw.get("body_sha256") or ""),
+                raw.get("inflight") if isinstance(raw.get("inflight"), str) and raw.get("inflight") else None,
+                raw.get("failed_message") if isinstance(raw.get("failed_message"), str) else None,
+                bool(raw.get("operator_notified")),
+                bool(raw.get("notice_sent")),
+                int(raw.get("attempts") or 0),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -98,14 +125,49 @@ def parts_total_for(body: str) -> int:
     return math.ceil(len(body) / PART_CHARS)
 
 
-def body_slices(body: str) -> list[str]:
-    """Slices of exactly ``PART_CHARS`` (the last shorter), capped at 10 parts and 40,000 characters.
+def body_digest(body: str) -> str:
+    """Identity of the body this run is delivering. A new run delivers again even when this matches."""
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
-    The prefix is applied later and is outside this budget. ``split_message`` is not used: it keeps
-    four characters for a fence, so a 36,000-character body would not be nine parts.
+
+def _open_fence(text: str) -> str | None:
+    """The opening line of a code fence that ``text`` has not closed, else None."""
+    fence: str | None = None
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            fence = None if fence is not None else line.strip()
+    return fence
+
+
+def body_slices(body: str) -> list[str]:
+    """Exact ``PART_CHARS`` windows (the last shorter), at most 10 parts and 40,000 characters.
+
+    The prefix is applied later and is outside this budget. A newline-preferring cut can leave the next window
+    longer than ``PART_CHARS`` and add a part, so the count stays these exact windows and newline preference is
+    not applied. When a window ends inside a code fence, the fence is closed and the next window reopens it, as
+    ``split_message`` does, but only when the prefix plus those markers still fit ``TELEGRAM_LIMIT``. Otherwise
+    the exact window is sent unchanged.
     """
     capped = body[:MAX_CHARS]
-    return [capped[i:i + PART_CHARS] for i in range(0, len(capped), PART_CHARS)]
+    raw = [capped[i:i + PART_CHARS] for i in range(0, len(capped), PART_CHARS)]
+    count = len(raw)
+    if count < 2:
+        return raw
+    out = list(raw)
+    for index in range(count - 1):
+        opener = _open_fence(capped[: (index + 1) * PART_CHARS])
+        if opener is None:
+            continue
+        closer = "\n```"
+        reopen = opener + "\n"
+        grown = out[index] + closer
+        nxt = reopen + out[index + 1]
+        prefix_here = len(f"({index + 1}/{count}) ")
+        prefix_next = len(f"({index + 2}/{count}) ")
+        if prefix_here + len(grown) <= TELEGRAM_LIMIT and prefix_next + len(nxt) <= TELEGRAM_LIMIT:
+            out[index] = grown
+            out[index + 1] = nxt
+    return out
 
 
 def prefixed(index: int, count: int, slice_text: str) -> str:
@@ -119,7 +181,7 @@ def idempotency_key(task_id: str, run_no: int, part: int | str) -> str:
 
 
 def code_line(record: DeliveryRecord) -> str:
-    """The user-facing delivery line, written from the typed state."""
+    """The trailing delivery line, written from the typed state."""
     if record.state is DeliveryState.DELIVERED_FULL:
         return f"Delivered {record.chars_sent} characters in {record.parts_sent} parts."
     if record.state is DeliveryState.DELIVERED_PARTIAL:
@@ -127,29 +189,80 @@ def code_line(record: DeliveryRecord) -> str:
     return ""
 
 
-def strip_claims(text: str) -> str:
-    """Drop a model ``## Delivered`` section and any sentence that claims the complete document.
+def fact_line(record: DeliveryRecord) -> str:
+    """One line of what was actually handed to the user, from the typed state."""
+    if record.state is DeliveryState.DELIVERED_FULL:
+        return code_line(record)
+    if record.state is DeliveryState.DELIVERED_PARTIAL:
+        return (
+            f"Sent {record.parts_sent} of {record.parts_total} parts "
+            f"({record.chars_sent} of {record.chars_total} characters). The rest is on the task page."
+        )
+    if record.state is DeliveryState.DELIVERY_FAILED:
+        which = record.failed_message or (f"part:{record.failed_part}" if record.failed_part else "unconfirmed")
+        return (
+            f"Sent {record.parts_sent} of {record.parts_total} parts "
+            f"({record.chars_sent} of {record.chars_total} characters). Delivery stopped at {which}. "
+            "The rest is on the task page."
+        )
+    return ""
 
-    The typed state is the authority. A partial or failed send must not keep the model's claim.
-    """
-    stripped = _DELIVERED_SECTION.sub("", text or "")
-    stripped = _CLAIM_SENTENCE.sub("", stripped)
-    return stripped.strip()
+
+def delivery_statement(record: DeliveryRecord) -> str:
+    """The whole ``## Delivered`` body when the send was not complete. Code writes it; the model does not."""
+    if record.state is DeliveryState.DELIVERED_FULL:
+        return ""
+    return fact_line(record)
+
+
+def _first_section(text: str) -> tuple[str, str]:
+    match = _NEXT_SECTION.search(text)
+    if match is None:
+        return text, ""
+    return text[:match.start()], text[match.start():]
+
+
+def _append_fact(text: str, fact: str) -> str:
+    """Put ``fact`` at the end of the first section, so a direct-message lead and a group summary both show it."""
+    if not fact:
+        return text
+    stripped = (text or "").strip()
+    if not stripped:
+        return fact
+    head, tail = _first_section(stripped)
+    if fact in head:
+        return stripped
+    head = f"{head.rstrip()}\n{fact}" if head.strip() else fact
+    return f"{head}{tail}"
 
 
 def user_visible(text: str, record: DeliveryRecord) -> str:
-    """Model text with a false delivery claim removed, plus the code-written line when the state allows one."""
-    stripped = strip_claims(text)
-    line = code_line(record)
-    if not line:
-        return stripped
-    if record.state is DeliveryState.DELIVERED_FULL:
-        section = f"## Delivered\n{line}"
-        return f"{stripped}\n\n{section}".strip() if stripped else section
-    return f"{stripped}\n\n{line}".strip() if stripped else line
+    """The summary the user is shown.
+
+    A full delivery keeps the model's ``## Delivered`` text and adds one fact line. Any other body-channel state
+    replaces that section with the statement generated from the typed record. Other sections are not edited.
+    ``not_applicable`` leaves the text unchanged.
+    """
+    if record.state is DeliveryState.NOT_APPLICABLE:
+        return text or ""
+    source = text or ""
+    if record.state is not DeliveryState.DELIVERED_FULL:
+        statement = delivery_statement(record)
+        block = f"## Delivered\n{statement}" if statement else ""
+        if block:
+            if _DELIVERED_SECTION.search(source):
+                source = _DELIVERED_SECTION.sub(block, source).strip()
+                source = re.sub(r"\n{3,}", "\n\n", source)
+            else:
+                source = f"{source.rstrip()}\n\n{block}".strip() if source.strip() else block
+    return _append_fact(source, fact_line(record))
 
 
 def failure_reason(record: DeliveryRecord) -> str:
+    if record.failed_message:
+        return f"Long body delivery failed at {record.failed_message}; the task is not complete"
     if record.failed_part:
         return f"Long body delivery failed at part {record.failed_part}; the task is not complete"
+    if record.uncertain:
+        return "Long body delivery is unconfirmed; the task is not complete"
     return "Long body delivery did not finish; the task is not complete"

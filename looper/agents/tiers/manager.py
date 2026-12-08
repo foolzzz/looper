@@ -2712,8 +2712,13 @@ class ManagerAgent:
         notice = Notice.from_payload(envelope.payload.get("notice"))
         thread = envelope.metadata.get("origin_thread")
         status = envelope.payload.get("status", "")
+        # The body channel already handed this notice. The snapshot above still updates, and the branches
+        # below still run; only the second platform send is skipped.
+        handed = False
         if envelope.payload.get("body_channel") and ends_task(status):
-            return  # the long body was already sent; the snapshot above is the only update here
+            from .. import body_delivery
+            handed = body_delivery.notice_handed(envelope.payload.get("body_notice_key")) or bool(
+                envelope.payload.get("notice_sent"))
         if thread and (ends_task(status) or status == "cancelled"):
             self._last_task_progress.pop((envelope.payload.get('task_id') or goal_id or envelope.correlation_id, thread), None)
             # A web task's end goes into the thread it was asked in: the answer stream is long closed.
@@ -2730,7 +2735,8 @@ class ManagerAgent:
                 return  # the completion turn tells it, once its chat's gathering window closes
             if recorded is not None and not recorded.send_fallback:
                 return  # a replay of an end that was already told
-            await self._web_thread_reply(envelope, thread, text)
+            if not handed:
+                await self._web_thread_reply(envelope, thread, text)
             await completion_events.mark_sent(recorded)
         elif thread and (gate := envelope.payload.get("gate_opened")):
             text = gate_commands.web_notice(thread, envelope.payload['task_id'], gate,
@@ -2756,17 +2762,18 @@ class ManagerAgent:
                 return  # the completion turn tells it, once its chat's gathering window closes
             if recorded is not None and not recorded.send_fallback:
                 return  # a replay of an end that was already told
-            await self._bus.publish(MessageEnvelope.create(
-                source=self.agent_address,
-                target=channel_address(notice.channel.value, notice.channel_id),
-                message_type=MessageType.CHAT_NOTICE,
-                payload=notice.payload(),
-                correlation_id=envelope.correlation_id,
-                metadata={"origin_channel_id": origin,
-                          **self._proactive_metadata(ProactiveSource.TASK_NOTICE, envelope.payload.get("task_id")),
-                          **(task_notice_delivery.metadata(envelope.payload.get("task_id"), envelope.message_id)
-                             if ends_task(status) else {})},
-            ))
+            if not handed:
+                await self._bus.publish(MessageEnvelope.create(
+                    source=self.agent_address,
+                    target=channel_address(notice.channel.value, notice.channel_id),
+                    message_type=MessageType.CHAT_NOTICE,
+                    payload=notice.payload(),
+                    correlation_id=envelope.correlation_id,
+                    metadata={"origin_channel_id": origin,
+                              **self._proactive_metadata(ProactiveSource.TASK_NOTICE, envelope.payload.get("task_id")),
+                              **(task_notice_delivery.metadata(envelope.payload.get("task_id"), envelope.message_id)
+                                 if ends_task(status) else {})},
+                ))
             await completion_events.mark_sent(recorded)
         elif origin and not _group_task(envelope):
             progress_text = envelope.payload.get("phase_text") or envelope.payload.get("summary", "")

@@ -1,3 +1,4 @@
 ### Fixed
 
 - A task whose body was not delivered is no longer marked complete. A long body is now sent to the user in at most 10 parts; beyond that, the first 10 parts go out plus a pointer to the task page. The Planner's final-summary guidance asks what the task produced, how to use it, the evidence, and what is left open. The stored field name stays `delivered`. Code writes the delivery claim from the typed delivery state.
+- A task with no notification target still completes, and its delivery state is `not_applicable`. When a target exists, the completion notice goes out first and the body parts follow; a new run delivers that run's body; sends go through the channel registry; a failed send retries on the outbound schedule, then stays incomplete, tells the operator once, and can be re-sent for the missing parts only.
