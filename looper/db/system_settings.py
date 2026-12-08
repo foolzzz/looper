@@ -49,9 +49,22 @@ async def claim(key: str, value: str, *, pool: asyncpg.Pool | None = None) -> bo
         "WHERE system_settings.value <> EXCLUDED.value RETURNING true", key, value) is True
 
 
-async def claim_missing(key: str, value: str) -> bool:
-    """Claim an absent key without overwriting an active claim or a confirmed receipt."""
-    return await get_pool().fetchval(
-        "INSERT INTO system_settings (key, value) VALUES ($1, $2) "
-        "ON CONFLICT (key) DO NOTHING RETURNING true", key, value,
-    ) is True
+async def claim_lease(key: str, owner: str, *, expired_pattern: str, seconds: int) -> bool:
+    """Insert an absent lease or replace an expired one for the same operation."""
+    return await get_pool().fetchval("""
+        INSERT INTO system_settings (key, value) VALUES ($1, $2)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+        WHERE system_settings.value LIKE $3
+          AND system_settings.updated_at <= now() - make_interval(secs => $4)
+        RETURNING true
+        """, key, owner, expired_pattern, seconds) is True
+
+
+async def finish_lease(key: str, owner: str, *, receipt: str | None) -> bool:
+    """Only the current owner can record a receipt or release its lease."""
+    pool = get_pool()
+    if receipt is None:
+        return await pool.execute("DELETE FROM system_settings WHERE key=$1 AND value=$2", key, owner) == "DELETE 1"
+    return await pool.execute(
+        "UPDATE system_settings SET value=$3, updated_at=now() WHERE key=$1 AND value=$2",
+        key, owner, receipt) == "UPDATE 1"

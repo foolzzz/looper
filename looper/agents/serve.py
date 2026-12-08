@@ -1543,7 +1543,7 @@ async def _run_agent_system_watched(
             advisor_alerts.configure(registry.notify)
             chat_scope_alerts.configure(registry.notify)
             from . import admission_notices
-            admission_notices.configure(registry.notify)
+            admission_notices.configure(registry.notify, receipt_sender=registry.post)
             # So does the daily note that skill proposals wait for the operator (names and reasons, never content).
             from . import skill_proposal_notice
             skill_proposal_notice.configure(registry.notify, dashboard_url=dashboard_url)

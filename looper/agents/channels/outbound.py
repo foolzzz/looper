@@ -59,6 +59,18 @@ body_owner: ContextVar[tuple[str, int] | None] = ContextVar("body_owner", defaul
 _platform_check: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("platform_check", default=None)
 
 
+durable_post: ContextVar[bool] = ContextVar("durable_post", default=False)
+
+
+@contextlib.contextmanager
+def require_durable_post():
+    token = durable_post.set(True)
+    try:
+        yield
+    finally:
+        durable_post.reset(token)
+
+
 class SupersededDelivery(Exception):
     """The owning task has restarted before platform entry."""
 

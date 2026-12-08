@@ -101,6 +101,12 @@ async def insert_or_get(row: Mapping[str, Any], *, pool: asyncpg.Pool | None = N
         return result
 
 
+async def has_sent_key(channel_id: str, chat: str, key: str) -> bool:
+    return await get_pool().fetchval(
+        "SELECT EXISTS (SELECT 1 FROM channel_outbox WHERE channel_id=$1 AND chat=$2 AND idempotency_key=$3 AND state='sent')",
+        channel_id, chat, key)
+
+
 async def get(id: int, *, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
     pool = pool or get_pool()
     return _row(await pool.fetchrow("SELECT * FROM channel_outbox WHERE id=$1", id))

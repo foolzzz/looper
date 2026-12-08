@@ -375,9 +375,9 @@ class TelegramChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=f"not a Telegram message id: {reply_to!r}", outcome=PostOutcome.REJECTED)
         sent: list[str] = []
         text = self._redact(text)
-        from .outbound import body_post_retry
+        from .outbound import body_post_retry, durable_post
 
-        retry_rejected = body_post_retry.get()
+        retry_rejected = True if durable_post.get() else body_post_retry.get()
         if retry_rejected is not None and self._channel_outbox is None:
             return PostReceipt(False, outcome=PostOutcome.REJECTED, error="body outbox unavailable")
         if retry_rejected is not None or chat_settings.outbound_enabled():

@@ -5,3 +5,4 @@
 - A task restart prevents its previous Planner from claiming the new run's body. Starting over clears the old steps and resets the task's delivery in the same transaction.
 - Queued body messages now carry their task run. A restart retires older queued messages while letting an already-started platform call finish. An upgrade adds two nullable outbox columns without backfilling old messages.
 - Long-result notices report the stored length and the delivery outcome of the run that produced the result. Results of up to 1,000 characters keep their existing notice text.
+- Operator alerts can recover an interrupted send claim using its durable outbox receipt, so a lost confirmation write does not repeat a confirmed alert.
