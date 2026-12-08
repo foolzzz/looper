@@ -73,7 +73,13 @@ def test_the_token_is_dead_when_the_terminal_status_is_written(tmp_path, monkeyp
     async def phase(task_id, status, **kwargs):
         seen.append((status, ops.authorized(header)))
         return True
+
+    async def settle(task_id, **kwargs):
+        seen.append(("completed", ops.authorized(header)))
+        return True
+
     monkeypatch.setattr(planner, "update_task_phase", phase)
+    monkeypatch.setattr(planner, "settle_completion", settle)
     asyncio.run(_end(agent, _plan(ending), ending))
     assert seen == [(ending, False)]
 
@@ -112,7 +118,14 @@ def test_a_step_that_fails_after_the_revoke_still_ends_the_task(tmp_path, monkey
         if broken == "phase":
             raise ConnectionError("the database is down")
         return True
+
+    async def settle(task_id, **kwargs):
+        if broken == "phase":
+            raise ConnectionError("the database is down")
+        return True
+
     monkeypatch.setattr(planner, "update_task_phase", phase)
+    monkeypatch.setattr(planner, "settle_completion", settle)
     if broken == "summary":
         agent._advisor_summary = AsyncMock(side_effect=RuntimeError("cannot read the consults"))
     asyncio.run(_end(agent, _plan(ending), ending))

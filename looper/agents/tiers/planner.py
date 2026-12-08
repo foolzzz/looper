@@ -266,7 +266,7 @@ from ...db import waits as db_waits
 from ...db import room as db_room
 from ...db.agent_spawns import SpawnState
 from ...db.task_changes import TaskChanges
-from ...db.tasks import FailKind, update_task_phase
+from ...db.tasks import FailKind, settle_completion, update_task_phase
 
 # The pool reserves the channel's acceptance timeout; leave half a second for its
 # acknowledgement so refusal settles before this request expires.
@@ -598,6 +598,8 @@ class TaskPlan:
     # With step workspaces: the task directory's branch and its commit when the task dispatched its first step.
     start_branch: str = ""
     start_commit: str = ""
+    # The task run number that owns this plan row (task_plans.run_no); None for legacy rows saved before it existed.
+    run_no: int | None = None
     # Runtime projection only: never serialized into the plan or model context.
     network_pause: dict[str, Any] | None = None
 
@@ -697,6 +699,7 @@ class TaskPlan:
             "fail_reason": self.fail_reason,
             "start_branch": self.start_branch,
             "start_commit": self.start_commit,
+            "run_no": self.run_no,
         }
 
 
@@ -4406,6 +4409,19 @@ class PlannerAgent:
             ))
             return
         if plan.status in ("completed", "failed"):
+            if plan.status == "completed" and self._run_no is not None and plan.run_no != self._run_no:
+                why = (f"Cannot resume after a server restart: the saved completed plan belongs to run {plan.run_no}, "
+                       f"not run {self._run_no}" if plan.run_no is not None
+                       else "Cannot resume after a server restart: the saved completed plan carries no run number")
+                await self._fail_plan(plan, reason=why)
+                return
+            if plan.status == "failed" and plan.run_no is not None and self._run_no is not None and plan.run_no != self._run_no:
+                await self._fail_plan(
+                    plan,
+                    reason=(f"Cannot resume after a server restart: the saved failed plan belongs to run {plan.run_no}, "
+                            f"not run {self._run_no}"),
+                )
+                return
             return  # it ended before this turn (at its spend cap)
         from ...db import network_pauses
         from .. import network_pause_settings, network_pause
@@ -6905,9 +6921,7 @@ class PlannerAgent:
             return  # its steps run, and their decisions complete the task
         if not await self._deliver_body(plan):
             return
-        plan.status = "completed"
         await self._clear_failure_holds()
-        await self._save(plan, plan_row=True)
         await self._activity("phase", "All steps verified — task completed", category=db_activity.ActivityCategory.STEP_FINISHED)
         await self._remove_workspaces()
         if self._execution.lessons_on and not await self._project_lessons_enabled():
@@ -6919,17 +6933,12 @@ class PlannerAgent:
         await self._end_after_revoke(plan, "completed", self._send_completed(plan), run_no=self._run_no)
 
     async def _send_completed(self, plan: TaskPlan) -> None:
-        """The task shows as completed and the router gets its final status, with the summary."""
+        """Settle the task and plan completion in one transaction, then emit the completion event."""
         assert self._bus is not None
         # A Planner is started with its task's run. Missing that number is a broken start, not a stale run,
         # and an assertion would vanish under -O and bring the quiet return back.
         if self._run_no is None:
             raise RuntimeError(f"task {self._task_id} cannot complete without a run number")
-        # An old Planner after a restart no longer owns the row: discard this completion.
-        if not await update_task_phase(self._task_id, "completed", expected_run_no=self._run_no):
-            logger.info("task %s: discarded completion for run %r; the run number did not match",
-                        self._task_id, self._run_no)
-            return
 
         summary = plan.final_summary
         if not summary:
@@ -6959,6 +6968,22 @@ class PlannerAgent:
         if body_channel and record is not None:
             from ..delivery_state import user_visible
             summary = user_visible(summary, record)
+
+        # Check the run, write the task result and write the completed plan row in one transaction.
+        # An old Planner after a restart no longer owns the row: write nothing and emit no completion event.
+        if not await settle_completion(
+            self._task_id,
+            expected_run_no=self._run_no,
+            result_summary=summary,
+            plan=plan.row(),
+            process_record=process,
+        ):
+            logger.info("task %s: discarded completion for run %r; the run number did not match",
+                        self._task_id, self._run_no)
+            return
+
+        plan.status = "completed"
+        plan.run_no = self._run_no
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
             target=TASK_ROUTER_ADDRESS,
@@ -7550,6 +7575,8 @@ class PlannerAgent:
             if expect is not None and step.step_id in expect:
                 row["expect"] = list(expect[step.step_id])
             wait_rows.append(row)
+        if plan_row and self._run_no is not None:
+            plan.run_no = self._run_no
         saved = True
         try:
             await db_plans.save(self._task_id, plan=plan.row() if plan_row else None,
@@ -7758,6 +7785,7 @@ class PlannerAgent:
             fail_reason=row.get("fail_reason") or "",
             start_branch=row.get("start_branch") or "",
             start_commit=row.get("start_commit") or "",
+            run_no=row.get("run_no"),
         )
         for sd in stored["steps"]:
             wait, forced_status = self._stored_wait(sd, stored.get("waits") or {})

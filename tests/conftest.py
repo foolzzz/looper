@@ -646,6 +646,7 @@ _AGENT_DB_WRITES = (
     ("projects", "create_project"),
     ("tasks", "update_task_status"),
     ("tasks", "update_task_phase"),
+    ("tasks", "settle_completion"),
     ("activity", "insert_activity"),
     ("llm_records", "start_record"),
     ("llm_records", "append_events"),
@@ -1547,7 +1548,10 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
             mock = AsyncMock(side_effect=_created_project)
         else:
             # Record creation returns an id; recovery returns the number of interrupted events.
-            mock = AsyncMock(return_value={"start_record": 1, "recover": 0, "update_task_status": True, "update_task_phase": True}.get(function))
+            mock = AsyncMock(return_value={
+                "start_record": 1, "recover": 0,
+                "update_task_status": True, "update_task_phase": True, "settle_completion": True,
+            }.get(function))
         monkeypatch.setattr(importlib.import_module(f"looper.db.{module_name}"), function, mock)
         setattr(db, function, mock)
     for module_name, function, value in _AGENT_DB_READS:
@@ -1594,8 +1598,9 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
         yield None
 
     monkeypatch.setattr(db_connection, "transaction", _transaction)
-    # The Planner imports this one by name rather than through its module.
+    # The Planner imports these by name rather than through their module.
     monkeypatch.setattr(planner_module, "update_task_phase", db.update_task_phase)
+    monkeypatch.setattr(planner_module, "settle_completion", db.settle_completion)
     # Agent tests never ask the loop which waits are ready; that read stays off the real database and on the
     # in-memory rows (a copy, so a delivery cannot change the stored row before its save).
     db.for_planner = AsyncMock(side_effect=store.waits_for_planner)

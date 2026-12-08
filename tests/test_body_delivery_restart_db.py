@@ -394,8 +394,6 @@ def test_restart_after_final_body_receipt_rejects_old_completion_event(tmp_path,
             finally:
                 release.set()
                 await pending
-        if when == "before_event":
-            write.assert_not_awaited()
         router._finish_workspace.assert_not_awaited()
         router._teardown_task.assert_not_awaited()
         router._bus.publish.assert_not_awaited()
@@ -559,5 +557,209 @@ def test_operator_resend_requires_an_applicable_delivery_snapshot(monkeypatch, u
         with pytest.raises(ValueError, match="no body registered"):
             await body_delivery.resend_missing(TASK)
         registry.post.assert_not_awaited()
+
+    run_db(check, monkeypatch, setup=seed)
+
+
+def test_restart_during_completion_settles_atomically_and_blocks_stale_recovery(tmp_path, monkeypatch, caplog):
+    from looper.agents.message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS
+    from looper.agents.tiers import planner as planner_module
+    from looper.db import plans
+
+    async def check(pool):
+        await pool.execute("UPDATE tasks SET status = 'running', phase = 'executing' WHERE id = $1", TASK)
+        initial = TaskPlan("plan-1", "goal-1", "Write the report", str(tmp_path), status="executing", run_no=1,
+                           steps=[PlanStep("step", 1, "Write the report", status="verified",
+                                           result={"summary": "short"})])
+        await plans.save(TASK, plan=initial.row(), pool=pool)
+        caplog.set_level("INFO")
+
+        # Barrier between completion preparation (where plan completion used to be written)
+        # and checking/settling the run in the database.
+        before_settle, after_restart = asyncio.Event(), asyncio.Event()
+        real_settle = planner_module.settle_completion
+
+        async def paused_settle(*args, **kwargs):
+            if not before_settle.is_set():
+                before_settle.set()
+                await after_restart.wait()
+            return await real_settle(*args, **kwargs)
+
+        monkeypatch.setattr(planner_module, "settle_completion", paused_settle)
+
+        async with started(tmp_path) as old:
+            old._activity = AsyncMock()
+            old._remove_workspaces = AsyncMock()
+            old._vault_closeout = AsyncMock()
+            old._process_record = AsyncMock(return_value=None)
+            completing = TaskPlan("plan-1", "goal-1", "Write the report", str(tmp_path), status="executing",
+                                  final_summary="old run report", run_no=1,
+                                  steps=[PlanStep("step", 1, "Write the report", status="verified",
+                                                  result={"summary": "short"})])
+            pending = asyncio.create_task(old._complete_plan(completing))
+            try:
+                async with asyncio.timeout(5):
+                    await before_settle.wait()
+                    # Nothing was written to task_plans yet while waiting at the settlement boundary.
+                    mid_plan = await pool.fetchrow("SELECT status, final_summary, run_no FROM task_plans WHERE task_id = $1", TASK)
+                    assert mid_plan["status"] == "executing"
+                    assert mid_plan["final_summary"] == ""
+                    async with pool.acquire() as other:
+                        await restart(other, keep_steps=True)
+                    after_restart.set()
+                    await pending
+            finally:
+                after_restart.set()
+                await pending
+
+            row = await pool.fetchrow("SELECT status, phase, result_summary, run_no FROM tasks WHERE id = $1", TASK)
+            assert (row["status"], row["phase"], row["result_summary"], row["run_no"]) == ("pending", "pending", None, 2)
+            plan_row = await pool.fetchrow("SELECT status, final_summary, run_no FROM task_plans WHERE task_id = $1", TASK)
+            assert plan_row["status"] == "executing"
+            assert plan_row["final_summary"] == ""
+            assert plan_row["run_no"] == 1
+            old._bus.publish.assert_not_awaited()
+            assert sum("discarded completion" in r.message and TASK in r.message for r in caplog.records) == 1
+
+        # Recovery must never treat an old run's completed plan row as finished for run 2.
+        await pool.execute(
+            "UPDATE task_plans SET status = 'completed', final_summary = 'old run report', run_no = 1 WHERE task_id = $1",
+            TASK,
+        )
+        async with started(tmp_path) as recovered:
+            recovered._activity = AsyncMock()
+            recovered._vault_closeout = AsyncMock()
+            recovered._process_record = AsyncMock(return_value=None)
+            await recovered._load_plan(plans.STATUSES)
+            assert recovered._plan is not None
+            assert (recovered._plan.status, recovered._plan.run_no) == ("completed", 1)
+            await recovered._resume(MessageEnvelope.create(
+                source=TASK_ROUTER_ADDRESS, target=recovered.agent_address,
+                message_type=MessageType.TASK_RESUME, payload={"task_id": TASK},
+            ))
+            assert recovered._bus.publish.await_count == 1
+            sent = recovered._bus.publish.await_args.args[0]
+            assert sent.payload["status"] == "failed"
+            assert "run 1" in sent.payload["summary"] and "run 2" in sent.payload["summary"]
+
+        # Positive settlement on run 2 writes tasks, task_plans (with run_no=2) and emits one completion event.
+        await pool.execute("UPDATE tasks SET status = 'running', phase = 'executing' WHERE id = $1", TASK)
+        async with started(tmp_path) as current:
+            current._activity = AsyncMock()
+            current._remove_workspaces = AsyncMock()
+            current._vault_closeout = AsyncMock()
+            current._process_record = AsyncMock(return_value=None)
+            fresh_plan = TaskPlan("plan-2", "goal-1", "Write the report", str(tmp_path), status="executing",
+                                  final_summary="new run report", run_no=2,
+                                  steps=[PlanStep("step", 1, "Write the report", status="verified",
+                                                  result={"summary": "short"})])
+            await current._complete_plan(fresh_plan)
+            row = await pool.fetchrow("SELECT status, phase, result_summary, run_no FROM tasks WHERE id = $1", TASK)
+            assert (row["status"], row["phase"], row["result_summary"], row["run_no"]) == (
+                "completed", "completed", "new run report\nDelivered 4001 characters in 2 parts.", 2)
+            plan_row = await pool.fetchrow("SELECT status, final_summary, run_no FROM task_plans WHERE task_id = $1", TASK)
+            assert (plan_row["status"], plan_row["final_summary"], plan_row["run_no"]) == (
+                "completed", "new run report", 2)
+            assert current._bus.publish.await_count == 1
+            assert current._bus.publish.await_args.args[0].payload["status"] == "completed"
+
+    run_db(check, monkeypatch, setup=seed)
+
+
+@pytest.mark.parametrize("start_outcome", ["raises", "succeeds"])
+def test_stop_during_planner_start_wins_over_workspace_failed_and_assign(tmp_path, monkeypatch, start_outcome):
+    from looper.agents.message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS
+    from looper.agents.tiers.task import Task, TaskRouter
+
+    async def check(pool):
+        await pool.execute("UPDATE tasks SET status = 'pending', phase = 'pending' WHERE id = $1", TASK)
+        router = TaskRouter(runtime_root=tmp_path)
+        router._bus = AsyncMock()
+        router._bus.drain_queue = AsyncMock(return_value=[])
+        task = Task.from_row(TASK, await tasks.get_task(TASK))
+        router._tasks[TASK] = task
+
+        entered_start, release_start = asyncio.Event(), asyncio.Event()
+        real_start = PlannerAgent.start
+
+        async def paused_start(self, bus, *, run_no):
+            entered_start.set()
+            await release_start.wait()
+            if start_outcome == "raises":
+                raise RuntimeError("planner start boom")
+            self._message_loop = AsyncMock()
+            self._supervise_loop = AsyncMock()
+            self._idle_loop = AsyncMock()
+            await real_start(self, bus, run_no=run_no)
+
+        monkeypatch.setattr(PlannerAgent, "start", paused_start)
+        envelope = MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_REQUEST,
+            payload={"requirement": task.requirement, "goal_id": task.goal_id,
+                     "work_dir": str(tmp_path), "project_id": task.project_id},
+        )
+        assign = asyncio.create_task(router._assign_task(task, envelope))
+        try:
+            async with asyncio.timeout(5):
+                await entered_start.wait()
+                await router._handle_stop(MessageEnvelope.create(
+                    source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS,
+                    message_type=MessageType.TASK_STOP, payload={"task_id": TASK},
+                ))
+                assert task.status == "stopped"
+                release_start.set()
+                await assign
+        finally:
+            release_start.set()
+            await asyncio.gather(assign, return_exceptions=True)
+
+        assert task.status == "stopped"
+        assert (await tasks.get_task(TASK))["status"] == "stopped"
+        assert TASK not in router._planners
+        published_types = [call.args[0].message_type for call in router._bus.publish.await_args_list]
+        assert MessageType.GOAL_STATUS not in published_types
+        assert MessageType.TASK_REQUEST not in published_types
+
+    run_db(check, monkeypatch, setup=seed)
+
+
+def test_cancelled_error_during_planner_start_removes_planner_from_router(tmp_path, monkeypatch):
+    from looper.agents.message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS
+    from looper.agents.tiers.task import Task, TaskRouter
+
+    async def check(pool):
+        await pool.execute("UPDATE tasks SET status = 'pending', phase = 'pending' WHERE id = $1", TASK)
+        router = TaskRouter(runtime_root=tmp_path)
+        router._bus = AsyncMock()
+        router._bus.drain_queue = AsyncMock(return_value=[])
+        task = Task.from_row(TASK, await tasks.get_task(TASK))
+        router._tasks[TASK] = task
+
+        entered_start, never_set = asyncio.Event(), asyncio.Event()
+        stops = AsyncMock()
+        monkeypatch.setattr(PlannerAgent, "stop", stops)
+
+        async def paused_start(self, bus, *, run_no):
+            entered_start.set()
+            await never_set.wait()
+
+        monkeypatch.setattr(PlannerAgent, "start", paused_start)
+        envelope = MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_REQUEST,
+            payload={"requirement": task.requirement, "goal_id": task.goal_id,
+                     "work_dir": str(tmp_path), "project_id": task.project_id},
+        )
+        assign = asyncio.create_task(router._assign_task(task, envelope))
+        async with asyncio.timeout(5):
+            await entered_start.wait()
+            assert TASK in router._planners
+            assign.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await assign
+
+        assert TASK not in router._planners
+        stops.reset_mock()
+        await router.stop()
+        stops.assert_not_awaited()
 
     run_db(check, monkeypatch, setup=seed)

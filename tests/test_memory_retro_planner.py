@@ -33,6 +33,7 @@ def test_project_lessons_switch_keeps_journal_and_vault_closeout(
         if isinstance(problem, Exception):
             memory_lessons.settings_view.side_effect = problem
         monkeypatch.setattr(planner, "update_task_phase", AsyncMock())
+        monkeypatch.setattr(planner, "settle_completion", AsyncMock(return_value=True))
         monkeypatch.setattr(planner.acceptance_result, "for_plan", AsyncMock(return_value=None))
         add_draft = AsyncMock()
         monkeypatch.setattr(planner.project_knowledge, "add_draft", add_draft)

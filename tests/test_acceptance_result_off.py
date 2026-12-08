@@ -39,6 +39,7 @@ async def published(tmp_path, monkeypatch, ending, saved_checks=False):
     agent._vault_closeout = AsyncMock()
     agent._process_record = AsyncMock(return_value=None)
     monkeypatch.setattr(planner, "update_task_phase", AsyncMock())
+    monkeypatch.setattr(planner, "settle_completion", AsyncMock(return_value=True))
     monkeypatch.setattr(step_check_runs, "list_runs", AsyncMock(return_value=[]))
     steps = [planner.PlanStep(
         f"step-{number}", number, f"Create report part {number}.", key=f"s{number}",

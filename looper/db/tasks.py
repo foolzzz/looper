@@ -412,7 +412,7 @@ async def update_task_status(
             attempt_ended_at = COALESCE($9, attempt_ended_at),
             process_record = COALESCE($10::jsonb, process_record)
         WHERE id = $1 AND ($12::integer IS NULL OR run_no = $12)
-          AND NOT ($11 AND status IN ('stopped', 'cancelled') AND $2 NOT IN ('stopped', 'cancelled'))
+          AND NOT ($11 AND status IN ('completed', 'failed', 'stopped', 'cancelled') AND $2 <> status)
         """,
         task_id, status, planner_id, result_summary, error, now, completed_at,
         FailKind(fail_kind).value if fail_kind else None,
@@ -427,6 +427,55 @@ async def update_task_status(
     if notify and status in ("completed", "failed", "cancelled", "stopped"):
         await _task_ended(task_id)
     return True
+
+
+async def settle_completion(
+    task_id: str,
+    *,
+    expected_run_no: int,
+    result_summary: str,
+    plan: Mapping[str, Any] | None = None,
+    process_record: Mapping[str, Any] | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Check the run, write the task result and write the completed plan row in one transaction.
+
+    When the task is missing, its run number differs, or it is already in a terminal non-completed
+    state (``stopped``, ``cancelled`` or ``failed``), neither ``tasks`` nor ``task_plans`` is written
+    and the result is ``False``.
+    """
+    from . import plans as db_plans
+
+    pool = pool or get_pool()
+    now = datetime.now(timezone.utc)
+    async with _connection(pool) as conn:
+        own = not conn.is_in_transaction()
+        async with conn.transaction() if own else nullcontext():
+            updated = await conn.fetchval(
+                """
+                UPDATE tasks
+                SET status = 'completed',
+                    phase = 'completed',
+                    result_summary = $2,
+                    updated_at = $3,
+                    completed_at = COALESCE($3, completed_at),
+                    attempt_ended_at = COALESCE($3, attempt_ended_at),
+                    process_record = COALESCE($4::jsonb, process_record)
+                WHERE id = $1 AND run_no = $5
+                  AND status NOT IN ('stopped', 'cancelled', 'failed')
+                RETURNING id
+                """,
+                task_id, result_summary, now,
+                json.dumps(process_record, ensure_ascii=False) if process_record is not None else None,
+                expected_run_no,
+            )
+            if updated is None:
+                return False
+            if plan is not None:
+                await db_plans.write(
+                    conn, task_id, plan={**plan, "status": "completed", "run_no": expected_run_no},
+                )
+            return True
 
 
 async def update_task_phase(

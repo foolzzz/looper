@@ -53,6 +53,7 @@ def _agent(tmp_path, monkeypatch, *, stored=True):
     agent._vault_closeout = AsyncMock()
     agent._process_record = AsyncMock(return_value=None)
     monkeypatch.setattr(planner, "update_task_phase", AsyncMock())
+    monkeypatch.setattr(planner, "settle_completion", AsyncMock(return_value=True))
     monkeypatch.setattr(step_check_runs, "list_runs", AsyncMock(return_value=[]))
     return agent
 

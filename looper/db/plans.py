@@ -31,12 +31,13 @@ _DONE_STEP_STATUSES = ("completed", "verified", "failed", "skipped")
 
 _SAVE_PLAN = """
 INSERT INTO task_plans (task_id, plan_id, status, correlation_id, origin_channel_id, final_summary, fail_reason,
-                        start_branch, start_commit)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                        start_branch, start_commit, run_no)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 ON CONFLICT (task_id) DO UPDATE
 SET plan_id = EXCLUDED.plan_id, status = EXCLUDED.status, correlation_id = EXCLUDED.correlation_id,
     origin_channel_id = EXCLUDED.origin_channel_id, final_summary = EXCLUDED.final_summary,
     fail_reason = EXCLUDED.fail_reason, start_branch = EXCLUDED.start_branch, start_commit = EXCLUDED.start_commit,
+    run_no = COALESCE(EXCLUDED.run_no, task_plans.run_no),
     updated_at = now()
 """
 
@@ -147,7 +148,7 @@ async def write(
         await conn.execute(
             _SAVE_PLAN, task_id, plan["plan_id"], plan["status"], plan.get("correlation_id") or "",
             plan.get("origin_channel_id") or "", plan.get("final_summary") or "", plan.get("fail_reason") or "",
-            plan.get("start_branch") or "", plan.get("start_commit") or "",
+            plan.get("start_branch") or "", plan.get("start_commit") or "", plan.get("run_no"),
         )
     if steps:
         await conn.executemany(_SAVE_STEP, [_step_args(task_id, step) for step in steps])

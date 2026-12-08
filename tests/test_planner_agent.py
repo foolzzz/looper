@@ -497,7 +497,8 @@ class TestPlanning:
         assert [row["instruction"] for row in created["steps"]] == ["do s1", "do s2", "do s3"]
         assert [s["status"] for s in agent_db.store.steps["t1"].values()] == ["verified"] * 3
         phases = [call.args[1] for call in agent_db.update_task_phase.await_args_list]
-        assert phases == ["planning", "executing", "completed"]
+        assert phases == ["planning", "executing"]
+        agent_db.settle_completion.assert_awaited_once()
 
         first, *decisions = [turn["text"] for turn in claude.turns()]
         assert first.startswith("[PLAN]")

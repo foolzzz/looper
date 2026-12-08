@@ -65,6 +65,7 @@ TaskEndListener = Callable[[str, str], Awaitable[None]]
 # What a Planner's final status means to the operator; any other reported status is progress.
 _STATUS_CATEGORY = {"completed": db_activity.ActivityCategory.STEP_FINISHED,
                     "failed": db_activity.ActivityCategory.STEP_FAILED}
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "stopped", "cancelled"})
 
 
 def resolve_work_dir(raw: str | None) -> str:
@@ -514,6 +515,7 @@ class TaskRouter:
 
     async def _assign_task(self, task: Task, envelope: MessageEnvelope) -> None:
         assert self._bus is not None
+        initial_status = task.status
         try:
             work_dir = await self._prepare_workspace(task)
         except task_workspaces.TaskWorkspaceError as exc:
@@ -527,46 +529,87 @@ class TaskRouter:
             task.work_dir = work_dir
             if "work_dir" in envelope.payload:
                 envelope = replace(envelope, payload={**envelope.payload, "work_dir": work_dir})
+        if task.status in _TERMINAL_STATUSES and task.status != initial_status:
+            return
         held_at_budget = task.status == "awaiting_budget"
         task.status = "awaiting_budget" if held_at_budget else "assigned"
         planner = PlannerAgent(task_id=task.task_id, runtime_root=self._runtime_root, claude_bin=self._claude_bin,
                                ops=self.planner_ops, adopter=self.adopter)
         task.planner_id = planner.agent_id
         self._planners[task.task_id] = planner
-        # What an earlier Planner of the task left unread is not for this one: the cancel of a stop that came
-        # during its turn would end this Planner at once, and a late result answers no step it runs.
-        stale = await self._bus.drain_queue(planner.agent_id)
-        if stale:
-            logger.info("task %s: dropped %d message(s) its earlier Planner left unread", task.task_id, len(stale))
-
-        # Registered above, before this drain, so a stop or restart during start can find the Planner.
-        # Registering only after a successful start would hide it for the whole drain and start.
         refused: str | None = None
         try:
-            await planner.start(self._bus, run_no=task.run_no)
-        except Exception:
-            if type(task.run_no) is not int or task.run_no <= 0:
-                refused = f"task {task.task_id} cannot start because its stored run number is not usable"
-            else:
-                logger.exception("cannot start the planner of task %s", task.task_id)
-                refused = "its planner could not start"
+            # What an earlier Planner of the task left unread is not for this one: the cancel of a stop that came
+            # during its turn would end this Planner at once, and a late result answers no step it runs.
+            stale = await self._bus.drain_queue(planner.agent_id)
+            if stale:
+                logger.info("task %s: dropped %d message(s) its earlier Planner left unread", task.task_id, len(stale))
+
+            # Registered above, before this drain, so a stop or restart during start can find the Planner.
+            # Registering only after a successful start would hide it for the whole drain and start.
+            try:
+                await planner.start(self._bus, run_no=task.run_no)
+            except Exception:
+                if type(task.run_no) is not int or task.run_no <= 0:
+                    refused = f"task {task.task_id} cannot start because its stored run number is not usable"
+                else:
+                    logger.exception("cannot start the planner of task %s", task.task_id)
+                    refused = "its planner could not start"
+        except BaseException:
+            if self._planners.get(task.task_id) is planner:
+                self._planners.pop(task.task_id, None)
+            try:
+                await planner.stop()
+            except Exception:
+                logger.warning("task %s: its Planner did not stop after start was cancelled", task.task_id)
+            raise
         if refused is not None:
             # Still registered while it stops. Drop it before the task is failed, with no yield in between.
             try:
                 await planner.stop()
             except Exception:
                 logger.warning("task %s: its Planner did not stop after start was refused", task.task_id)
-            self._planners.pop(task.task_id, None)
+            finally:
+                if self._planners.get(task.task_id) is planner:
+                    self._planners.pop(task.task_id, None)
             await self._workspace_failed(task, envelope, refused)
             return
-        task.status = "awaiting_budget" if held_at_budget else "running"
+        if task.status in _TERMINAL_STATUSES or self._planners.get(task.task_id) is not planner:
+            if self._planners.get(task.task_id) is planner:
+                self._planners.pop(task.task_id, None)
+            try:
+                await planner.stop()
+            except Exception:
+                logger.warning("task %s: its Planner did not stop after the task ended during start", task.task_id)
+            return
+        next_status = "awaiting_budget" if held_at_budget else "running"
 
         try:
-            await db_tasks.update_task_status(
-                task.task_id, task.status, planner_id=planner.agent_id,
+            applied = await db_tasks.update_task_status(
+                task.task_id, next_status, planner_id=planner.agent_id, keep_ended=True,
             )
+            if applied is False:
+                if self._planners.get(task.task_id) is planner:
+                    self._planners.pop(task.task_id, None)
+                try:
+                    await planner.stop()
+                except Exception:
+                    logger.warning("task %s: its Planner did not stop after DB refused assign", task.task_id)
+                row = await db_tasks.get_task(task.task_id)
+                if row:
+                    task.status = str(row["status"])
+                return
         except Exception:
             logger.exception("failed to persist assign for task %s", task.task_id)
+        if task.status in _TERMINAL_STATUSES or self._planners.get(task.task_id) is not planner:
+            if self._planners.get(task.task_id) is planner:
+                self._planners.pop(task.task_id, None)
+            try:
+                await planner.stop()
+            except Exception:
+                logger.warning("task %s: its Planner did not stop after the task ended during assign", task.task_id)
+            return
+        task.status = next_status
 
         await self._bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS,
@@ -600,7 +643,8 @@ class TaskRouter:
     async def _workspace_failed(self, task: Task, envelope: MessageEnvelope, problem: str) -> None:
         """The task's worktree could not be made or used: the task fails with why, before any Planner runs."""
         logger.warning("task %s cannot start: %s", task.task_id, problem)
-        task.status = "running"  # so the status below is taken, and ends it
+        if task.status in _TERMINAL_STATUSES:
+            return
         await self._handle_planner_status(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
             payload={"task_id": task.task_id, "goal_id": task.goal_id, "status": "failed",
@@ -653,16 +697,9 @@ class TaskRouter:
 
         completed = status == "completed"
         run_no = envelope.payload.get("run_no")
-        if completed:
-            try:
-                current_run_no = await db_tasks.get_task_run_no(task_id)
-            except Exception:
-                logger.warning("task %s: discarded completion for run %r; cannot check current run", task_id, run_no)
-                return
-            if type(run_no) is not int or run_no != current_run_no:
-                logger.info("task %s: discarded completion for run %r; current run is %r",
-                            task_id, run_no, current_run_no)
-                return
+        if completed and type(run_no) is not int:
+            logger.info("task %s: discarded completion for invalid run %r", task_id, run_no)
+            return
         if task.status == "awaiting_budget" and not ends_task(status):
             status = "awaiting_budget"
         if ends_task(status) and not completed:
