@@ -160,21 +160,22 @@ def test_at_or_below_1000_characters_the_notice_is_byte_identical(count: int) ->
 
 @pytest.mark.usefixtures("agent_db")
 def test_a_task_with_no_notice_target_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_no = 1  # The agent_db fixture reports run 1 as current.
     called: list[str] = []
 
     async def load(task_id: str) -> dict[str, object]:
         called.append(task_id)
-        return {"summary": LONG, "run_no": 1, "delivery": None}
+        return {"summary": LONG, "run_no": run_no, "delivery": None}
 
     monkeypatch.setattr("looper.db.task_delivery.load_delivery_inputs", load)
     router = TaskRouter(runtime_root=tmp_path, dashboard_url=DASHBOARD)
     router._bus = SimpleNamespace(publish=AsyncMock())
     router._tasks["task-n1"] = Task(
         task_id="task-n1", requirement="Add division to calc.", goal_id="calc", work_dir="/w",
-        project_id="proj-1", origin_channel_id="channel-web", notify=None, title="calc")
+        project_id="proj-1", origin_channel_id="channel-web", notify=None, title="calc", run_no=run_no)
     envelope = MessageEnvelope.create(
         source=planner_address("task-n1"), target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
-        payload={"task_id": "task-n1", "status": "completed", "summary": SUMMARY})
+        payload={"task_id": "task-n1", "status": "completed", "run_no": run_no, "summary": SUMMARY})
     asyncio.run(router._handle_planner_status(envelope))
     passed = [call.args[0].payload for call in router._bus.publish.await_args_list]
     assert len(passed) == 1
