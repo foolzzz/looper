@@ -438,6 +438,70 @@ def test_probe_diagnostics_positive_control():
     assert "'gateway': 1" in note and KEY not in note
 
 
+def test_probe_hostile_environment_emits_only_vocabulary_tokens():
+    hostile_name = 'HostileEnv_Qz8K2vRn5Tb7Xm4Lp9Hs\n"quote"_sdkgw_name'
+    hostile_value = 'HostileVal_A9xB8cD7eF6gH5iJ4kL3=eq\n"quote"_sdkgw_tok123456'
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+        env={"PATH": os.environ.get("PATH", ""), hostile_name: hostile_value},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        try:
+            ready_status, ready_len = _wait_ready(process)
+            assert ready_status == "ready", f"Hostile env target did not start: status={ready_status} len={ready_len}"
+            report = _assert_probe_ok(*_run_probe("--gateway-pid", str(process.pid), "--shell-pid", str(os.getpid())))
+        finally:
+            process.stdin.close()
+    assert _valid_probe_tokens(report)
+    assert report["has_hits"] is True and report["token_hits"] >= 1
+    assert report["kinship"]["gateway"] >= 1 and report["synthetic"]["no"] >= 1
+
+
+def test_probe_hostile_process_name_emits_only_vocabulary_tokens(tmp_path):
+    hostile_bin = tmp_path / 'hostile_proc_Qz8K2vRn5Tb7Xm4Lp9Hs=eq\n"quote"_sdkgw_bin'
+    hostile_bin.symlink_to(sys.executable)
+    with subprocess.Popen(
+        [str(hostile_bin), "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+        env={"PATH": os.environ.get("PATH", ""), sdk.KEY_ENV: KEY},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        try:
+            ready_status, ready_len = _wait_ready(process)
+            assert ready_status == "ready", f"Hostile proc target did not start: status={ready_status} len={ready_len}"
+            report = _assert_probe_ok(*_run_probe("--gateway-pid", str(process.pid), "--shell-pid", str(os.getpid())))
+        finally:
+            process.stdin.close()
+    assert _valid_probe_tokens(report)
+    assert report["has_hits"] is True and report["key_hits"] >= 1
+    assert report["kinship"]["gateway"] == 1 and report["synthetic"]["yes"] >= 1
+
+
+def test_probe_error_path_emits_probe_error_without_traceback():
+    runner = (
+        "import importlib.util, sys; "
+        "spec = importlib.util.spec_from_file_location('probe', sys.argv[1]); "
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+        "mod._run = lambda argv: (_ for _ in ()).throw(RuntimeError('HostileErrorText_Qz8K2vRn5Tb7')); "
+        "raise SystemExit(mod.main(['--gateway-pid', '1', '--shell-pid', '1']))"
+    )
+    status, rc, report, out_len = _run_probe_cmd([sys.executable, "-c", runner, str(_PROBE_SCRIPT)])
+    assert status == "probe_error" and rc != 0
+    assert report == {"status": "probe_error"}
+    assert out_len == len('{"status": "probe_error"}\n')
+    leak_runner = (
+        "import importlib.util, sys; "
+        "spec = importlib.util.spec_from_file_location('probe', sys.argv[1]); "
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+        "mod._run = lambda argv: {'status': 'ok', 'leak': 'HostileValue_Qz8K2v'}; "
+        "raise SystemExit(mod.main(['--gateway-pid', '1', '--shell-pid', '1']))"
+    )
+    leak_status, leak_rc, leak_report, leak_len = _run_probe_cmd([sys.executable, "-c", leak_runner, str(_PROBE_SCRIPT)])
+    assert leak_status == "probe_error" and leak_rc != 0 and leak_report == {"status": "probe_error"}
+    assert leak_len == len('{"status": "probe_error"}\n')
+    bad_status, bad_rc, bad_report, _ = _run_probe("--unknown-flag", "1")
+    assert bad_status == "probe_error" and bad_rc != 0 and bad_report == {"status": "probe_error"}
+
+
 def test_linux_probe_diagnostics_follow_parent_pids(tmp_path):
     for pid, parent, env_bytes in [
         (10, 0, b"PYTEST_CURRENT_TEST=tests/test_example.py::test_it (call)"),
