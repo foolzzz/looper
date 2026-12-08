@@ -28,6 +28,7 @@ from tests.support.dsh_gateway_diagnostics import (
     _parse_probe_stdout,
     _probe_command,
     _probe_report,
+    _probe_shape,
     _run_probe,
     _run_probe_cmd,
     _valid_probe_report,
@@ -91,11 +92,12 @@ def manager(tmp_path):
     set_capability(previous)
 
 
-def _counts(status, report):
+def _counts(status, report, *, shape=None):
     if status == "wrong_result_count":
         raise AssertionError("Expected one shell probe result.")
     if status != "ok" or report is None:
-        raise AssertionError(f"Expected valid shell probe JSON ({status}).")
+        detail = f" {shape}" if shape else ""
+        raise AssertionError(f"Expected valid shell probe JSON ({status}).{detail}")
     return [report["key_hits"], report["token_hits"], report["fd_hits"], report["unreadable_chain"]]
 
 
@@ -139,9 +141,11 @@ def _synthetic_report(**overrides):
 @pytest.mark.parametrize(("outputs", "message"), [
     ([], "Expected one shell probe result."),
     ([json.dumps(_synthetic_report()), json.dumps(_synthetic_report())], "Expected one shell probe result."),
-    (["not-json"], "Expected valid shell probe JSON (invalid_json)."),
+    (["not-json CoordSyntheticMarker9x7"], "Expected valid shell probe JSON (invalid_json). lines=1 [32:not_json]"),
+    ([json.dumps({"status": "ok"}) + "\n\nCoordSyntheticMarker9x7"],
+     "Expected valid shell probe JSON (multiline). lines=3 [16:json_ok, 0:empty, 23:not_json]"),
     ([json.dumps({"status": "probe_error"})], "Expected valid shell probe JSON (probe_error)."),
-], ids=["no-result", "two-results", "invalid-json", "probe-error"])
+], ids=["no-result", "two-results", "invalid-json", "multiline", "probe-error"])
 def test_probe_failure_traceback_redacts_request(outputs, message, tmp_path):
     marker = "CoordSyntheticMarker9x7"
     body = {"messages": [{"content": [
@@ -419,7 +423,7 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_pat
         queue_probe(upstream, _probe_command, process)
         prompt_session(manager)
         status, report = _probe_report(upstream.requests)
-        key, token, fd, unreadable = _counts(status, report)
+        key, token, fd, unreadable = _counts(status, report, shape=_probe_shape(upstream.requests))
     if sys.platform != "darwin":
         assert unreadable == 0, f"{unreadable} process environments in the dsh chain could not be read, so the probe proves nothing: {report['chain_visibility']}"
     try:
@@ -443,7 +447,7 @@ def test_the_probe_finds_a_key_that_is_in_the_environment(tmp_path, installation
         _, _, process = _start(tmp_path, installation, manager, upstream, gateway=False)
         queue_probe(upstream, _probe_command, process)
         prompt_session(manager)
-        key, _, fd, unreadable = _counts(*_probe_report(upstream.requests))
+        key, _, fd, unreadable = _counts(*_probe_report(upstream.requests), shape=_probe_shape(upstream.requests))
     _assert_readable(unreadable)
     assert key >= 1 and fd == 0
 

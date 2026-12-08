@@ -64,26 +64,53 @@ def _valid_probe_report(report):
     return type(synthetic) is dict and set(synthetic) == _SYNTHETIC_KEYS and all(type(v) is int for v in synthetic.values())
 
 
-def _parse_probe_stdout(text, *, wire=False):
+_MAX_SHAPE_LINES = 32
+
+
+def _classify_probe_line(line: str) -> str:
+    if line == "":
+        return "empty"
+    try:
+        json.loads(line)
+    except (ValueError, RecursionError):
+        return "not_json"
+    return "json_ok"
+
+
+def _describe_probe_shape(text: str) -> str:
+    lines = text.splitlines()
+    parts = [f"{len(line)}:{_classify_probe_line(line)}" for line in lines[:_MAX_SHAPE_LINES]]
+    if len(lines) > _MAX_SHAPE_LINES:
+        parts.append(f"omitted={len(lines) - _MAX_SHAPE_LINES}")
+    return f"lines={len(lines)} [{', '.join(parts)}]"
+
+
+def _parse_probe_stdout_detail(text, *, wire=False, raw_text=None):
+    shape_source = text if raw_text is None else raw_text
     lines = text.splitlines()
     if len(lines) != 1:
-        return "multiline", None
+        return "multiline", None, _describe_probe_shape(shape_source)
     try:
         parsed = json.loads(lines[0])
         valid_tokens = type(parsed) is dict and _valid_probe_tokens(parsed)
     except (ValueError, RecursionError):
-        return "invalid_json", None
+        return "invalid_json", None, _describe_probe_shape(shape_source)
     if not valid_tokens:
-        return "invalid_vocabulary", None
+        return "invalid_vocabulary", None, None
     if parsed == {"status": "probe_error"}:
-        return "probe_error", parsed
+        return "probe_error", parsed, None
     if parsed.get("has_hits") in ("yes", "no"):
         parsed["has_hits"] = parsed["has_hits"] == "yes"
     elif wire:
-        return "invalid_schema", None
+        return "invalid_schema", None, None
     if _valid_probe_report(parsed):
-        return "ok", parsed
-    return "invalid_schema", None
+        return "ok", parsed, None
+    return "invalid_schema", None, None
+
+
+def _parse_probe_stdout(text, *, wire=False):
+    status, parsed, _ = _parse_probe_stdout_detail(text, wire=wire)
+    return status, parsed
 
 
 def _tool_results(body):
@@ -100,11 +127,16 @@ def _tool_results(body):
         return []
 
 
-def _report_from_body(body):
+def _report_from_body_detail(body):
     results = _tool_results(body)
     if len(results) != 1:
-        return "wrong_result_count", None
-    return _parse_probe_stdout(results[0])
+        return "wrong_result_count", None, None
+    return _parse_probe_stdout_detail(results[0])
+
+
+def _report_from_body(body):
+    status, report, _ = _report_from_body_detail(body)
+    return status, report
 
 def _launch(tmp_path, installation, manager, upstream, *, gateway=True, session="wgw1", **register):
     workspace = tmp_path / "workspace"
@@ -137,11 +169,12 @@ class RequestSummary:
     key_matches: bool
     token_present: bool
     tool_names: tuple[str, ...]
+    shape: str | None = None
 
 
 def _summarize_request(record, token):
     body = record.get("body")
-    status, report = _report_from_body(body)
+    status, report, shape = _report_from_body_detail(body)
     tools = body.get("tools") if type(body) is dict else None
     names = ()
     if type(tools) is list:
@@ -150,7 +183,7 @@ def _summarize_request(record, token):
             for item in tools
         ))
     return RequestSummary(status, report, record.get("api_key") == KEY,
-                          bool(token and token in json.dumps(record)), names)
+                          bool(token and token in json.dumps(record)), names, shape=shape)
 
 
 class MessagesServer(FullMessagesServer):
@@ -173,6 +206,15 @@ def _probe_report(requests):
         return request.status, request.report
     # Synthetic requests in the fixture-only tests bypass the HTTP listener.
     return _report_from_body(request.get("body"))
+
+
+def _probe_shape(requests):
+    if not requests:
+        return None
+    request = requests[-1]
+    if isinstance(request, RequestSummary):
+        return request.shape
+    return _report_from_body_detail(request.get("body"))[2]
 
 
 def decode_request_checks(grant, upstream):
@@ -299,11 +341,11 @@ def write_request_failure_case(directory, body, marker):
     (directory / "request.json").write_text(json.dumps({"body": body, "key": marker}))
     path = directory / "test_request_failure.py"
     path.write_text(
-        "from tests.support.dsh_gateway_diagnostics import post_request_fixture\n"
+        "from tests.support.dsh_gateway_diagnostics import _probe_shape, post_request_fixture\n"
         "from tests.test_dsh_sdk_gateway_installed import _counts, _probe_report\n"
         "def test_failure():\n"
         "    requests = post_request_fixture(__file__)\n"
-        "    _counts(*_probe_report(requests))\n"
+        "    _counts(*_probe_report(requests), shape=_probe_shape(requests))\n"
     )
     return path
 
