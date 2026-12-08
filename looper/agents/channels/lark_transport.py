@@ -537,7 +537,7 @@ class CliTransport:
                     known_chat = data.get("chat_id") or known_chat
                     thread_id = data.get("thread_id")
                     if known_chat and thread_id:
-                        if inbox is not None and sent_id:
+                        if inbox is not None:
                             # Once queued, this transaction records the thread and clears any pending row together.
                             with contextlib.suppress(asyncio.CancelledError):
                                 await asyncio.shield(inbox.finish_sent_thread(sent_id, known_chat, thread_id, time.time()))

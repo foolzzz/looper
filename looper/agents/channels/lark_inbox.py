@@ -358,7 +358,7 @@ class LarkInbox(SQLiteInbox):
                                 (message_id,)).fetchone()
 
     @serialized
-    def finish_sent_thread(self, message_id: str, chat_id: str, thread_id: str, at: float) -> None:
+    def finish_sent_thread(self, message_id: str | None, chat_id: str, thread_id: str, at: float) -> None:
         with self._db:
             self._store_thread(chat_id, thread_id, at)
             self._db.execute("DELETE FROM pending_sent_threads WHERE message_id = ?", (message_id,))

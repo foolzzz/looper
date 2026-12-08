@@ -292,19 +292,20 @@ def test_channels_status_deadline_excludes_cli_cleanup(monkeypatch, limiter):
     asyncio.run(run())
 
 
-def test_sent_thread_fast_receipt_needs_no_read(monkeypatch, tmp_path):
+@pytest.mark.parametrize("sent_id", ["om_sent", None], ids=["receipt-id", "no-receipt-id"])
+def test_sent_thread_fast_receipt_needs_no_read(monkeypatch, tmp_path, sent_id):
     async def run():
         async with opened_inbox(tmp_path / "inbox.sqlite3") as inbox:
             transport = CliTransport()
             transport.thread_inbox = inbox
             transport.on_thread_activity = AsyncMock()
-            command = AsyncMock(return_value={"data": {"message_id": "om_sent", "thread_id": "omt_thread"}})
+            command = AsyncMock(return_value={"data": {"message_id": sent_id, "thread_id": "omt_thread"}})
             read = AsyncMock(return_value=[{
                 "message_id": "om_sent", "chat_id": "oc_chat", "thread_id": "omt_thread",
             }])
             monkeypatch.setattr(lark_cli, "run_json", command)
             monkeypatch.setattr(transport, "get_message", read)
-            assert await transport.send(chat_id="oc_chat", text="example", return_id=True) == "om_sent"
+            assert await transport.send(chat_id="oc_chat", text="example", return_id=True) == sent_id
             command.assert_awaited_once()
             read.assert_not_awaited()
             assert await inbox.recent_threads("oc_chat", time()) == ["omt_thread"]
