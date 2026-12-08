@@ -99,11 +99,11 @@ def test_two_senders_with_the_same_snapshot_only_one_posts(monkeypatch):
                 calls.append(key)
                 return PartOutcome.SENT
 
-            first = asyncio.create_task(deliver(SimpleNamespace(_task_id="t"), "x" * 4001, winner))
+            first = asyncio.create_task(deliver(SimpleNamespace(_task_id="t"), "x" * 4001, winner, run_no=1))
             try:
                 async with asyncio.timeout(5):
                     await entered.wait()
-                    await deliver(SimpleNamespace(_task_id="t"), "x" * 4001, loser)
+                    await deliver(SimpleNamespace(_task_id="t"), "x" * 4001, loser, run_no=1)
             finally:
                 release.set()
                 await first

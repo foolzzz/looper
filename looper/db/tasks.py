@@ -595,26 +595,17 @@ async def reset_task_for_restart(
     False and runs them after committing.
     """
     pool = pool or get_pool()
-    if expected_status is None:
-        if not keep_steps:
-            async with pool.acquire() as conn, conn.transaction():
-                await _clear_restart_plan(conn, task_id)
-        result = await pool.execute(_RESET_FOR_RESTART, task_id)
-        if notify:
-            await _task_ended(task_id)  # the previous attempt's explorers end with it, however briefly it is `pending`
-        return result == "UPDATE 1"
-
     async with _connection(pool) as conn:
         own = not conn.is_in_transaction()
         async with conn.transaction() if own else nullcontext():
             current = await conn.fetchval(
                 "SELECT status FROM tasks WHERE id = $1 FOR NO KEY UPDATE", task_id)
-            if current != expected_status:
+            if current is None or (expected_status is not None and current != expected_status):
                 updated = False
             else:
                 if not keep_steps:
                     await _clear_restart_plan(conn, task_id)
-                result = await conn.execute(_RESET_FOR_RESTART + " AND status = $2", task_id, expected_status)
+                result = await conn.execute(_RESET_FOR_RESTART, task_id)
                 updated = result == "UPDATE 1"
         if updated and notify and own:
             await _task_ended(task_id)

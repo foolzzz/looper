@@ -25,6 +25,28 @@ async def load_step_summary(task_id: str) -> str | None:
     return text if isinstance(text, str) and text else None
 
 
+async def load_delivery_inputs(task_id: str) -> dict[str, Any] | None:
+    """Read delivery, routing and the last verified step from one statement snapshot."""
+    row = await get_pool().fetchrow(
+        """
+        SELECT t.run_no, t.delivery, t.title, t.goal_id, t.requirement,
+               t.origin_thread, t.origin_channel_id, t.chat_id, t.chat_kind,
+               t.chat_mention, t.chat_group, s.summary
+        FROM tasks t
+        LEFT JOIN LATERAL (
+            SELECT p.result->>'summary' AS summary
+            FROM task_steps p
+            WHERE p.task_id = t.id AND p.status = 'verified'
+            ORDER BY p.step_index DESC
+            LIMIT 1
+        ) s ON true
+        WHERE t.id = $1
+        """,
+        task_id,
+    )
+    return dict(row) if row is not None else None
+
+
 async def read_delivery(task_id: str) -> Any:
     """The raw ``tasks.delivery`` value (a dict, a JSON string, or None)."""
     return await get_pool().fetchval("SELECT delivery FROM tasks WHERE id = $1", task_id)

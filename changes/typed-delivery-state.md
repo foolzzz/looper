@@ -2,3 +2,4 @@
 
 - Long task results send an in-progress notice followed by up to 10 confirmed body parts. Larger results include a pointer to the full result on the task page. The task's usual completion notice follows confirmed delivery and includes the recorded delivery facts.
 - Explicitly rejected parts may be retried. An operator re-send continues from the missing parts and wakes the Planner to finish the same task. An unconfirmed or replaced part keeps completion blocked. Tasks without a notification target still complete with delivery marked as not applicable.
+- A task restart prevents its previous Planner from claiming the new run's body. Starting over clears the old steps and resets the task's delivery in the same transaction.

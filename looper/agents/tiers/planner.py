@@ -1021,6 +1021,7 @@ class PlannerAgent:
     def __init__(self, *, task_id: str, runtime_root: Path, claude_bin: str = "claude", ops: Any = None,
                  adopter: Callable[[str, RunHold], Awaitable[AdoptResult]] | None = None) -> None:
         self._task_id = task_id
+        self._run_no: int | None = None
         self._runtime_root = runtime_root
         self._claude_bin = claude_bin
         self._turn_kind: TurnKind | None = None
@@ -1126,12 +1127,13 @@ class PlannerAgent:
     def agent_address(self) -> AgentAddress:
         return planner_address(self._task_id)
 
-    async def start(self, bus: MessageBus) -> None:
+    async def start(self, bus: MessageBus, *, run_no: int | None = None) -> None:
         self._bus = bus
         self._replies: dict[int, str] = {}  # a supplement's journal id → the reply of the turn that delivered it
         self._running = True
         if self._ops is not None:
             self._token = self._ops.issue(self._task_id)  # the task's earlier Planner's stops working
+        self._run_no = run_no if isinstance(run_no, int) and run_no > 0 else None
         await self._load_plan()
         if self._plan is not None:
             # Only a restored owner can quarantine launches left by its predecessor.
@@ -6857,7 +6859,7 @@ class PlannerAgent:
     async def _deliver_body(self, plan: TaskPlan) -> bool:
         """Send a stored body longer than 1,000 characters before the task can complete.
 
-        At or below that length nothing here runs: no read, no send, and the completion payload is unchanged.
+        At or below that length the sender is not used and the completion payload is unchanged.
         ``delivery_failed`` stays not completed. ``delivered_full`` and ``delivered_partial`` may complete.
         """
         from .. import body_delivery
@@ -6868,7 +6870,8 @@ class PlannerAgent:
         if prepared.record is not None:
             self._delivery_record = prepared.record
         if prepared.blocked:
-            await self._activity("phase", failure_reason(prepared.record),
+            await self._activity("phase", failure_reason(prepared.record) if prepared.record is not None
+                                 else "Task run is unavailable for body delivery",
                                  category=db_activity.ActivityCategory.PROGRESS)
             return False
         # No target: the record is not_applicable and the completion payload stays what it was.

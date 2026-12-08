@@ -111,41 +111,6 @@ async def _pause(delay: float) -> None:
     await asyncio.sleep(delay)
 
 
-async def _stored_body(task_id: str, fallback: str) -> str:
-    """The stored summary when the pool can answer. A missing pool keeps the plan's own copy."""
-    from ..db import task_delivery
-
-    try:
-        loaded = await task_delivery.load_step_summary(task_id)
-    except PoolNotInitializedError:
-        return fallback
-    return loaded if isinstance(loaded, str) and loaded else fallback
-
-
-async def _load_row(agent):
-    injected = getattr(agent, "_task_row", None)
-    if injected is not None:
-        return injected
-    from ..db import tasks as db_tasks
-
-    try:
-        return await db_tasks.get_task(agent._task_id)
-    except PoolNotInitializedError:
-        return None
-
-
-def _run_no_of(row, agent) -> int:
-    if row is not None and row.get("run_no") is not None:
-        try:
-            return int(row["run_no"])
-        except (TypeError, ValueError):
-            pass
-    explicit = getattr(agent, "_run_no", None)
-    if explicit is not None:
-        return int(explicit)
-    return 1
-
-
 async def _prior(agent) -> DeliveryRecord | None:
     from ..db import task_delivery
 
@@ -245,14 +210,13 @@ async def _tell_operator(agent, record: DeliveryRecord) -> DeliveryRecord:
 
 
 async def deliver(agent, body: str, sender: Send, *, final_text: str = "", prior: DeliveryRecord | None = None,
-                  save: Save | None = None, run_no: int | None = None, manual: bool = False) -> DeliveryRecord:
+                  save: Save | None = None, run_no: int, manual: bool = False) -> DeliveryRecord:
     """Send ``body`` and return the typed state. ``sender`` is awaited once per message, never gathered.
 
     ``run_no`` is this run's number. A previous run's record is not a reason to skip, even when the body matches:
     the user restarted, so this run's result is this run's delivery. ``manual`` re-sends failed or missing parts
     after automatic retries are exhausted, and still does not resend a sent or unconfirmed part.
     """
-    run_no = int(run_no if run_no is not None else _run_no_of(getattr(agent, "_task_row", None), agent))
     try:
         return await _deliver(agent, body, sender, final_text, prior, save, run_no, manual)
     except _ClaimLost:
@@ -379,29 +343,31 @@ async def _deliver(agent, body, sender, final_text, prior, save, run_no, manual)
 
 
 async def prepare(agent, plan) -> Prepared:
-    """Decide whether completion may proceed. A short summary does not touch the database or the sender.
+    """Prepare the current run's stored body before completion."""
+    from ..db import task_delivery
 
-    A long summary on a task with no notification target records ``not_applicable`` and does not block: the task
-    completes with the same payload it had before the body channel existed.
-    """
-    memory = step_summary(plan)
-    if not opens_body(memory):
-        return Prepared(None, False)
-    run_no = _run_no_of(getattr(agent, "_task_row", None), agent)
+    run_no = agent._run_no
     try:
-        body = await _stored_body(agent._task_id, memory)
-        if not opens_body(body):
+        row = await task_delivery.load_delivery_inputs(agent._task_id)
+    except PoolNotInitializedError:
+        if _bus is None and not opens_body(step_summary(plan)):
             return Prepared(None, False)
-        row = await _load_row(agent)
-        if row is not None:
-            agent._task_row = row
-        agent._delivery_plan = plan
-        run_no = _run_no_of(row, agent)
-        prior = await _prior(agent)
+        return Prepared(None, True)
     except Exception:
         logger.warning("task %s: cannot read its delivery inputs", agent._task_id, exc_info=True)
-        return Prepared(_record(memory, run_no=run_no, uncertain=True), True)
-    if row is not None and not has_target(row):
+        return Prepared(None, True)
+    if row is None or row["run_no"] != run_no:
+        return Prepared(None, True)
+    body = row["summary"] or ""
+    if not opens_body(body):
+        return Prepared(None, False)
+    raw = row["delivery"]
+    prior = DeliveryRecord.from_json(raw)
+    if raw is not None and prior is None:
+        return Prepared(_record(body, run_no=run_no, uncertain=True), True)
+    agent._task_row = row
+    agent._delivery_plan = plan
+    if not has_target(row):
         record = _record(body, run_no=run_no, state=DeliveryState.NOT_APPLICABLE)
         try:
             await _persist(agent, record, None, prior)
@@ -419,8 +385,6 @@ def _production_sender(agent, plan) -> Send:
 
     async def send(text: str, *, key: str) -> PartOutcome:
         row = getattr(agent, "_task_row", None)
-        if row is None:
-            row = await _load_row(agent)
         if not row:
             return PartOutcome.FAILED
         thread = row.get("origin_thread")

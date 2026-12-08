@@ -104,6 +104,7 @@ class Task:
     origin_thread: str = ""
     # The original chat/message for progress, independent of the task's end-notice recipient.
     origin_reply_route: dict[str, Any] | None = None
+    run_no: int | None = None
 
     @classmethod
     def from_row(cls, task_id: str, row: dict[str, Any]) -> Task:
@@ -125,6 +126,7 @@ class Task:
             manager_id=row.get("manager_id") or "manager",
             origin_thread=row.get("origin_thread") or "",
             origin_reply_route=row.get("origin_reply_route"),
+            run_no=row.get("run_no"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -536,7 +538,7 @@ class TaskRouter:
         if stale:
             logger.info("task %s: dropped %d message(s) its earlier Planner left unread", task.task_id, len(stale))
 
-        await planner.start(self._bus)
+        await planner.start(self._bus, run_no=task.run_no)
         task.status = "awaiting_budget" if held_at_budget else "running"
 
         try:
@@ -1004,7 +1006,9 @@ class TaskRouter:
                     notify=False, pool=conn)
                 if not claimed:
                     raise _RestartClaimLost()
-                task = Task.from_row(task_id, row)
+                restarted = await db_tasks.get_task(task_id, pool=conn)
+                assert restarted is not None
+                task = Task.from_row(task_id, restarted)
                 ended = str(row["status"])
                 fail_kind = row.get("fail_kind")
         except _RestartClaimLost:
