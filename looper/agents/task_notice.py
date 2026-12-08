@@ -18,6 +18,8 @@ final status from the Manager as before; the dashboard shows the task.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -26,11 +28,16 @@ from typing import Any
 
 from ..db import tasks as db_tasks
 from .acceptance_result import ResultEvidence
+from .delivery_state import DeliveryRecord, DeliveryState, TRIGGER_CHARS, body_digest, fact_line
 from .links import is_public, task_link
 from .message import builtin_channel_id, is_lark, parse_channel_id
 
 NAME_CHARS = 40
 LEAD_CHARS = 300
+LONG_RESULT_READ_SECONDS = 2
+LONG_RESULT_TURN_SECONDS = 5
+PLANNER_NOTE_LEAD = "规划者的说明："
+logger = logging.getLogger(__name__)
 # A group notice is sent in messages of at most this many characters (Telegram's own limit is 4,096).
 GROUP_MESSAGE_CHARS = 4000
 # The start of the second section of a Markdown summary: a heading line after the first line.
@@ -154,6 +161,110 @@ def notify_target(origin_channel_id: str | None, *, sender: str | None, chat: st
 def ends_task(status: str | None) -> bool:
     """Whether a Planner's status is its task's end: completed, or failed (``db.tasks.PLANNER_END_STATUSES``)."""
     return isinstance(status, str) and status in db_tasks.PLANNER_END_STATUSES
+
+
+def _full(count, record, link, task_id, english):
+    if english:
+        return f"The result contains {count} characters. The full body was delivered."
+    return f"结果共 {count} 个字符，正文已完整送达。"
+
+
+def _partial(count, record, link, task_id, english):
+    sent = f"{record.parts_sent}/{record.parts_total}"
+    if english:
+        page = f"the task page: {link}" if link else f"the Looper task page ({task_id})."
+        return f"The result contains {count} characters. Part {sent} was delivered. The rest is on {page}"
+    page = f"任务页：{link}" if link else f" Looper 任务页（{task_id}）。"
+    return f"结果共 {count} 个字符，正文已送达第 {sent} 部分，其余见{page}"
+
+
+def _failed(count, record, link, task_id, english):
+    if english:
+        page = f"the task page: {link}" if link else f"the Looper task page ({task_id})."
+        return f"The result contains {count} characters. The body could not be delivered. Read it on {page}"
+    page = f"任务页：{link}" if link else f" Looper 任务页（{task_id}）。"
+    return f"结果共 {count} 个字符，正文未能送达，全文见{page}"
+
+
+def _unattempted(count, record, link, task_id, english):
+    if link:
+        return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在任务页：{link}"
+    return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在 Looper 任务页（{task_id}）。"
+
+
+_DELIVERY_SENTENCES = {
+    DeliveryState.DELIVERED_FULL: _full,
+    DeliveryState.DELIVERED_PARTIAL: _partial,
+    DeliveryState.DELIVERY_FAILED: _failed,
+    DeliveryState.NOT_APPLICABLE: _unattempted,
+}
+if missing := set(DeliveryState).difference(_DELIVERY_SENTENCES):
+    raise RuntimeError(f"Missing long-result notice sentences for delivery states: {sorted(missing)}")
+
+
+def long_result_fact(count: int, *, link: str | None, task_id: str,
+                     record: DeliveryRecord | None = None, english: bool = False) -> str:
+    """Choose the long-result line from the delivery outcome and the stored length."""
+    state = record.state if record is not None else DeliveryState.NOT_APPLICABLE
+    return _DELIVERY_SENTENCES[state](count, record, link, task_id, english)
+
+
+def with_long_result_fact(text: str, stored: str | None, *, link: str | None, task_id: str,
+                          record: DeliveryRecord | None = None, lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    if not isinstance(stored, str) or len(stored) <= TRIGGER_CHARS:
+        return text
+    lines = text.split("\n")
+    if record is not None and (previous := fact_line(record)):
+        lines = [line for line in lines if line != previous]
+    inserted = [long_result_fact(len(stored), link=link, task_id=task_id, record=record)]
+    if lead is not None:
+        inserted.append(lead)
+    position = next((i + 1 for i, line in enumerate(lines) if line == "## Delivered"), 1)
+    lines[position:position] = inserted
+    return "\n".join(lines)
+
+
+def chat_fact_link(base: str, task_id: str, channel: NotifyChannel, *, group: bool) -> str | None:
+    """The address a chat fact line may carry: ``task_link_line`` only when ``base`` is absolute ``http`` or ``https``.
+
+    A group chat still gets an address only from a public dashboard base. Any other base yields None, and the fact
+    line names the task page with the task id instead of an address a chat client cannot open.
+    """
+    if not isinstance(base, str) or not (base.startswith("http://") or base.startswith("https://")):
+        return None
+    return task_link_line(base, task_id, channel, group=group)
+
+
+def web_fact_link(base: str, task_id: str) -> str:
+    """The task page a web fact line names. A site-relative address is usable there."""
+    return task_link(base, task_id)
+
+
+async def annotate_long_result(text: str, task_id: str, *, link: str | None, expected_run_no: int | None = None,
+                               lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    """Read the run, stored body and delivery together before rendering its fact."""
+    from ..db.connection import PoolNotInitializedError
+    from ..db.task_delivery import load_delivery_inputs
+
+    if not task_id:
+        return text
+    try:
+        async with asyncio.timeout(LONG_RESULT_READ_SECONDS):
+            row = await load_delivery_inputs(task_id)
+    except (PoolNotInitializedError, TimeoutError):
+        return text
+    except Exception:
+        logger.warning("task %s: cannot read long-result facts", task_id, exc_info=True)
+        return text
+    if row is None or (expected_run_no is not None and row["run_no"] != expected_run_no):
+        return text
+    body = row["summary"]
+    if not isinstance(body, str) or len(body) <= TRIGGER_CHARS:
+        return text
+    record = DeliveryRecord.from_json(row["delivery"])
+    if record is not None and (record.run_no, record.body_sha256) != (row["run_no"], body_digest(body)):
+        record = None
+    return with_long_result_fact(text, body, link=link, task_id=task_id, record=record, lead=lead)
 
 
 def web_end_text(status: str, title: str, summary: str, delivery_summary: str = "") -> str:

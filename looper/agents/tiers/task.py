@@ -701,6 +701,12 @@ class TaskRouter:
         if ends_task(status) and (notice := self._notice(
                 task, status, summary, branch_line, delivery_summary=payload.get("delivery_summary"),
                 evidence=acceptance_result.ResultEvidence.from_payload(payload.get("acceptance")))) is not None:
+            from ..task_notice import annotate_long_result, chat_fact_link
+
+            text = await annotate_long_result(
+                notice.text, task_id, expected_run_no=run_no if completed else task.run_no,
+                link=chat_fact_link(self._dashboard_url, task_id, notice.channel, group=notice.target.group))
+            notice = replace(notice, text=text)
             payload = {**payload, "notice": notice.payload()}
         if branch_line:  # where a worktree task's work is, for the Manager's completion turn (``completion_events``)
             payload = {**payload, "branch_line": branch_line}
