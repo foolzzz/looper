@@ -48,6 +48,15 @@ def _needs_project(label: str, candidates: list[dict[str, Any]]) -> str:
     return f"项目：这个会话没有绑定项目。候选：{names}\n回复「建 {label} <编号>」"
 
 
+def _may_act(*, channel: str, group: bool, sender, client_id, operator, kind) -> bool:
+    """A direct chat uses ``is_operator``. A group uses the verified person operator."""
+    if group:
+        return operator_identity.is_verified_group_operator(
+            sender=str(sender) if sender else None, operator_id=operator, principal_kind=kind)
+    return operator_identity.is_operator(channel=channel, group=group, sender=str(sender) if sender else None,
+                                        client_id=client_id, operator_id=operator)
+
+
 def is_reply(text: str) -> bool:
     """Whether text has the exact intent reply grammar, without reading or acting on an intent."""
     text = " ".join(text.split())
@@ -94,8 +103,8 @@ async def route(envelope: MessageEnvelope, *, platform: Any) -> RouteResult | No
     client = context.get("client")
     client_id = client.get("id") if isinstance(client, dict) else None
     operator = await operator_identity.operator_sender_id(envelope.source.agent_id) if channel != "web" else None
-    if not operator_identity.is_operator(channel=channel, group=group, sender=str(sender) if sender else None,
-                                        client_id=client_id, operator_id=operator):
+    if not _may_act(channel=channel, group=group, sender=sender, client_id=client_id, operator=operator,
+                    kind=context.get("sender_kind")):
         return RouteResult(_FORBIDDEN)
     if number is None:
         return RouteResult(f"没有 {label} 这条意图。")
@@ -169,8 +178,9 @@ async def _prepare_revoke(envelope, task_id, *, platform):
     sender = context.get("sender_id") or context.get("user_id")
     client = context.get("client") or {}
     operator = await operator_identity.operator_sender_id(envelope.source.agent_id) if channel != "web" else None
-    if not operator_identity.is_operator(channel=channel, group=group, sender=str(sender) if sender else None,
-            client_id=client.get("id") if isinstance(client, dict) else None, operator_id=operator):
+    if not _may_act(channel=channel, group=group, sender=sender,
+                    client_id=client.get("id") if isinstance(client, dict) else None, operator=operator,
+                    kind=context.get("sender_kind")):
         return RouteResult(_FORBIDDEN)
     row = await get_pool().fetchrow("SELECT id FROM intent_rule_executions WHERE task_id=$1", task_id)
     if row is None:

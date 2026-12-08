@@ -15,6 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .message import MessageEnvelope
+from .operator_identity import is_verified_group_operator
 from .untrusted_text import display_name
 
 logger = logging.getLogger(__name__)
@@ -128,7 +129,8 @@ def classify(envelope: MessageEnvelope, *, operator_id: str | None, allowlist: f
             speaker, chat = SpeakerKind.OPERATOR, ChatKind.DASHBOARD
             channel = "the Looper dashboard"
     else:
-        if operator_id and origin["sender"] == operator_id:
+        if is_verified_group_operator(sender=origin["sender"], operator_id=operator_id,
+                                     principal_kind=fields.get("sender_kind")):
             speaker = SpeakerKind.OPERATOR
         elif origin["sender"] in allowlist:
             speaker = SpeakerKind.ALLOWED

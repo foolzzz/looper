@@ -63,7 +63,7 @@ from ...db import card_actions as db_cards
 from ...db import ledger as db_ledger, manager_actions as db_actions, managers as db_managers, tasks as db_tasks, workflows as db_workflows
 from ..managers_api import DEFAULT_MANAGER_ID, ManagerDefinition, ManagerTools, TaskPolicy, TaskScope
 from ..message import BOT_CHANNEL_TYPES, MessageEnvelope, builtin_channel_id
-from ..operator_identity import is_operator, operator_sender_id
+from ..operator_identity import is_operator, is_verified_group_operator, operator_sender_id
 from ..chat_scopes import ScopeAudience
 from .. import session_routing, session_visibility, chat_scopes
 from ..reminders import reminders_on
@@ -495,6 +495,10 @@ class ManagerOps:
         if any(_audience(tool) is Audience.OPERATOR for tool in tools) and not (
                 turn is not None and await _operator_turn(turn)):
             tools = [tool for tool in tools if _audience(tool) is Audience.ANY]
+        if turn is not None and turn.group:
+            # Private operator reads stay hidden. Audience.ANY tools stay listed.
+            tools = [tool for tool in tools if not (
+                _audience(tool) is Audience.OPERATOR and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS)]
         return [task_directory_tool(project_tool(tool)).listing() for tool in tools]
 
     def _session_of(self, turn: Turn | None) -> str:
@@ -646,7 +650,9 @@ class ManagerOps:
                     raise _OperatorOnly(turn)
             if tool.name == memory_tools.TOOL_NAME and turn.autonomous:
                 raise OpError(ErrorCode.NEEDS_USER_TURN, "a memory proposal needs the user's own turn")
-            if _audience(tool) is Audience.OPERATOR and not await _operator_turn(turn):
+            if _audience(tool) is Audience.OPERATOR and (
+                    (turn.group and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS)
+                    or not await _operator_turn(turn)):
                 raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, tool).refusal)
             _check_answering(turn)
             matched_turn = turn if enforced else bound
@@ -1767,8 +1773,17 @@ async def _operator_turn(turn: Turn) -> bool:
     operator_id = None
     if turn.channel in BOT_CHANNEL_TYPES:
         operator_id = await operator_sender_id(turn.channel_id or builtin_channel_id(turn.channel))
+    if turn.group:
+        return is_verified_group_operator(sender=turn.sender, operator_id=operator_id,
+                                          principal_kind=_envelope_sender_kind(turn))
     return is_operator(channel=turn.channel, group=turn.group, sender=turn.sender, client_id=turn.client_id,
                        operator_id=operator_id)
+
+
+def _envelope_sender_kind(turn: Turn) -> object:
+    payload = turn.envelope.payload if turn.envelope is not None else None
+    context = payload.get("channel_context") if isinstance(payload, dict) else None
+    return context.get("sender_kind") if isinstance(context, dict) else None
 
 
 def _check_answering(turn: Turn) -> None:

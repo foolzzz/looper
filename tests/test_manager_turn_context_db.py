@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 
 def message(channel="lark", sender=OTHER, *, group=True, **fields):
     context = {"chat_id": "oc_synthetic_context", "chat_type": "group" if group else "p2p",
-               "sender_id": sender, "sender_name": "Alice", **fields}
+               "sender_id": sender, "sender_name": "Alice", "sender_kind": "person", **fields}
     if channel == "telegram":
         context.update(chat_id=-10042 if group else 42, user_id=sender)
         context.pop("sender_id")
@@ -365,7 +365,9 @@ def test_unreadable_bot_identity_still_answers_but_cannot_authorize(monkeypatch,
 
 def _routed_lark(sender, *, chat="oc_synthetic_context"):
     from tests.test_manager_session_routing_db import LARK, _lark
-    return _lark("please do it", chat, sender, group=True), LARK
+    envelope = _lark("please do it", chat, sender, group=True)
+    envelope.payload["channel_context"]["sender_kind"] = "person"
+    return envelope, LARK
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["switch_off", "switch_on"])

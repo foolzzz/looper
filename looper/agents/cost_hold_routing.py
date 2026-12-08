@@ -27,9 +27,16 @@ async def route(envelope, *, platform):
     sender = context.get('sender_id') or context.get('user_id')
     client = context.get('client') or {}
     operator = await operator_identity.operator_sender_id(envelope.source.agent_id) if channel != 'web' else None
-    if not operator_identity.is_operator(channel=channel, group=group, sender=str(sender) if sender else None,
-            client_id=client.get('id'), operator_id=operator):
-        return None
+    sender_text = str(sender) if sender else None
+    if group:
+        allowed = operator_identity.is_verified_group_operator(
+            sender=sender_text, operator_id=operator, principal_kind=context.get('sender_kind'))
+    else:
+        allowed = operator_identity.is_operator(channel=channel, group=group, sender=sender_text,
+                client_id=client.get('id'), operator_id=operator)
+    if not allowed:
+        # A direct chat that is not the operator's still falls through. A group match is a refusal.
+        return RouteResult('花费等待只能由你本人处理。') if group else None
     explicit = match.group(1)
     if explicit:
         number = int(explicit)

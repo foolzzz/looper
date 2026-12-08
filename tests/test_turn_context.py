@@ -48,12 +48,15 @@ def classify(message, **overrides):
 @pytest.mark.parametrize("channel,fields,speaker,chat", [
     ("web", {}, "operator", "dashboard"),
     ("web", {"client": {"id": "client-a", "name": "Builder"}}, "client", "client"),
-    ("lark", {"sender_id": "owner", "chat_type": "p2p"}, "operator", "direct"),
-    ("lark_bot", {"sender_id": "owner", "chat_type": "group"}, "operator", "group"),
+    ("lark", {"sender_id": "owner", "chat_type": "p2p", "sender_kind": "person"}, "operator", "direct"),
+    ("lark_bot", {"sender_id": "owner", "chat_type": "group", "sender_kind": "person"}, "operator", "group"),
+    ("lark", {"sender_id": "owner", "chat_type": "p2p", "sender_kind": "bot"}, "member", "direct"),
+    ("lark", {"sender_id": "owner", "chat_type": "group", "sender_kind": "app"}, "member", "group"),
+    ("lark_bot", {"sender_id": "owner", "chat_type": "group"}, "member", "group"),
     ("lark", {"sender_id": "allowed", "chat_type": "group", "thread_id": "topic"}, "allowed", "topic"),
     ("lark", {"sender_id": "other", "chat_type": "group"}, "member", "group"),
     ("telegram", {"user_id": 42, "chat_id": -100}, "member", "group"),
-    ("telegram", {"user_id": "owner", "chat_id": 42}, "operator", "direct"),
+    ("telegram", {"user_id": "owner", "chat_id": 42, "sender_kind": "person"}, "operator", "direct"),
     ("telegram", {"user_id": "allowed", "chat_id": 42}, "allowed", "direct"),
 ])
 def test_classification(channel, fields, speaker, chat):
@@ -70,8 +73,8 @@ def test_missing_operator_and_untrusted_client_do_not_become_operator():
 
 
 def test_display_name_and_persona_fallback():
-    assert classify(envelope(sender_id="owner", sender_name="Alex")).speaker_name == "Alex"
-    assert classify(envelope(sender_id="owner")).speaker_name == "Owner"
+    assert classify(envelope(sender_id="owner", sender_name="Alex", sender_kind="person")).speaker_name == "Alex"
+    assert classify(envelope(sender_id="owner", sender_kind="person")).speaker_name == "Owner"
     assert classify(envelope(sender_id="allowed")).speaker_name is None
     assert classify(envelope(sender_id="allowed", sender_name=123)).speaker_name is None
 
@@ -95,7 +98,8 @@ def test_render_exact_named_zone_and_replayed_turn_time():
      'the operator\'s coding agent (display name, set by the sender: "Builder")', 'an API client'),
     ("telegram", {"user_id": "other", "chat_id": -100, "thread_id": "topic"},
      "a group member, not the operator", "a Telegram topic"),
-    ("lark", {"sender_id": "owner"}, 'the operator (display name, set by the sender: "Owner")', "a Lark direct message"),
+    ("lark", {"sender_id": "owner", "sender_kind": "person"},
+     'the operator (display name, set by the sender: "Owner")', "a Lark direct message"),
 ])
 def test_render_speaker_and_chat(channel, fields, expected_speaker, expected_chat):
     lines = context.render(classify(envelope(channel, **fields)))
@@ -198,8 +202,8 @@ def test_cleaned_empty_name_is_absent_and_operator_uses_persona(raw):
     result = classify(envelope(sender_id="allowed", sender_name=raw, chat_type="p2p"))
     assert result.speaker_name is None
     assert context.render(result)[2] == "Speaker: another allowed sender, not the operator"
-    operator = classify(envelope(sender_id="owner", sender_name=raw, chat_type="p2p"))
-    assert operator == classify(envelope(sender_id="owner", chat_type="p2p"))
+    operator = classify(envelope(sender_id="owner", sender_name=raw, chat_type="p2p", sender_kind="person"))
+    assert operator == classify(envelope(sender_id="owner", chat_type="p2p", sender_kind="person"))
     assert operator.speaker_name == "Owner"
     assert context.render(operator)[2] == 'Speaker: the operator (display name, set by the sender: "Owner")'
 

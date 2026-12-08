@@ -403,21 +403,27 @@ def _message(data: Mapping[str, Any], gate: Mapping[str, Any] | None, *, end: bo
             "agenda_item": item_id, "option": option}
 
 
-async def sender_is_operator(channel_id: str | None, channel: str, *, group: bool, sender: str | None) -> bool:
-    """Whether a Lark or Telegram user wrote as the operator: in a direct chat, with the operator's sender id
-    (``operator_identity.is_operator``). Not when the operator's id cannot be read: the message counts as outside
+async def sender_is_operator(channel_id: str | None, channel: str, *, group: bool, sender: str | None,
+                             principal_kind: object = None) -> bool:
+    """Whether a Lark or Telegram user wrote as the operator.
+
+    A direct chat uses ``operator_identity.is_operator``. A group uses ``is_verified_group_operator``: the sender
+    id matches and ``principal_kind`` is a person. A missing kind is not a person, so a group card press (the event
+    has no kind) stays outside content. Not when the operator's id cannot be read: the message counts as outside
     content, which only fences it."""
     from .message import builtin_channel_id
-    from .operator_identity import is_operator, operator_sender_id
+    from .operator_identity import is_operator, is_verified_group_operator, operator_sender_id
 
-    if group or not sender:
-        return False  # never the operator's own turn, whoever it is
+    if not sender:
+        return False
     try:
         operator = await operator_sender_id(channel_id or builtin_channel_id(channel))
     except Exception:
         logger.warning("could not read the operator's sender id of %s; the message counts as someone else's",
                        channel_id or channel, exc_info=True)
         return False
+    if group:
+        return is_verified_group_operator(sender=sender, operator_id=operator, principal_kind=principal_kind)
     return is_operator(channel=channel, group=group, sender=sender, client_id=None, operator_id=operator)
 
 

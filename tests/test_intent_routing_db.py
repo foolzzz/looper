@@ -15,10 +15,12 @@ from tests.db_support import DSN, run_db
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
 
-def envelope(text, *, channel="lark", sender=stream.DM, group=False, quote=None, client=None):
+def envelope(text, *, channel="lark", sender=stream.DM, group=False, quote=None, client=None, sender_kind=None):
     chat = "oc_syntheticgroup" if group else "oc_syntheticdm" if channel == "lark" else sender
     context = {"chat_id": chat, "sender_id": sender,
                "chat_type": "group" if group else "p2p", "message_id": "om_command"}
+    if sender_kind:
+        context["sender_kind"] = sender_kind
     if quote:
         context["reply_to_message_id" if channel == "telegram" else "reply_to"] = quote
     if client:
@@ -78,6 +80,24 @@ def test_only_the_operator_may_handle_intents(monkeypatch, group, sender, channe
         await seed(pool)
         result = await route(envelope("驳回 I-1", channel=channel, sender=sender,
                                                     group=group, client=client), platform=object())
+        assert result.reply == "意图只能由你本人在私聊或意图页处理。"
+        assert await pool.fetchval("SELECT state FROM intents") == "pending"
+    run_db(check, monkeypatch)
+
+
+def test_a_person_operator_in_a_group_may_reject_an_intent(monkeypatch):
+    async def check(pool):
+        await seed(pool)
+        result = await route(envelope("驳回 I-1", group=True, sender_kind="person"), platform=object())
+        assert result.reply == "I-0001 已驳回。"
+        assert await pool.fetchval("SELECT state FROM intents") == "rejected"
+    run_db(check, monkeypatch)
+
+
+def test_a_bot_with_the_operators_id_cannot_reject_in_a_group(monkeypatch):
+    async def check(pool):
+        await seed(pool)
+        result = await route(envelope("驳回 I-1", group=True, sender_kind="bot"), platform=object())
         assert result.reply == "意图只能由你本人在私聊或意图页处理。"
         assert await pool.fetchval("SELECT state FROM intents") == "pending"
     run_db(check, monkeypatch)
