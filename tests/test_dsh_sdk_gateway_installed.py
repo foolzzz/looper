@@ -375,31 +375,81 @@ def _start(tmp_path, installation, manager, upstream, *, gateway=True, session="
 
 
 def _tool_results(requests):
-    found = []
-    for message in requests[-1]["body"]["messages"]:
-        for block in message["content"] if isinstance(message["content"], list) else []:
-            if block.get("type") == "tool_result":
-                content = block["content"]
-                found.append(content if isinstance(content, str) else "".join(p.get("text", "") for p in content))
-    return found
+    # Keep malformed request data out of pytest's traceback arguments.
+    try:
+        found = []
+        for message in requests[-1]["body"]["messages"]:
+            for block in message["content"] if isinstance(message["content"], list) else []:
+                if block.get("type") == "tool_result":
+                    content = block["content"]
+                    found.append(content if type(content) is str else "".join(p.get("text", "") for p in content))
+        return found
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return []
 
 
-def _counts(requests):
+def _probe_counters(requests):
     results = _tool_results(requests)
-    if len(results) != 1:
+    numbers = []
+    if len(results) == 1:
+        for line in results[0].splitlines():
+            line = line.strip()
+            if len(line) <= 20 and line.isascii() and (line.isdigit() or line == str(_UNSUPPORTED)):
+                numbers.append(int(line))
+    return len(results), numbers
+
+
+def _counts(result_count, numbers):
+    if result_count != 1:
         raise AssertionError("Expected one shell probe result.")
-    numbers = [line.strip() for line in results[0].splitlines()
-               if len(line.strip()) <= 20 and line.strip().isascii()
-               and (line.strip().isdigit() or line.strip() == str(_UNSUPPORTED))]
     if len(numbers) < 4:
         raise AssertionError("Expected four shell probe counters.")
-    return [int(n) for n in numbers[:4]]
+    return numbers[:4]
 
 
 def _assert_readable(unreadable):
     message = ("Process-chain environment visibility is unavailable." if unreadable == _UNSUPPORTED
                else f"{unreadable} process environments in the dsh chain could not be read.")
     assert unreadable == 0, message
+
+
+@pytest.mark.parametrize(("outputs", "message"), [
+    ([], "Expected one shell probe result."),
+    (["0\n0\n1\n0", "0\n0\n1\n0"], "Expected one shell probe result."),
+    (["0\n0\n1"], "Expected four shell probe counters."),
+], ids=["no-result", "two-results", "short-counters"])
+def test_probe_failure_traceback_redacts_request(outputs, message, tmp_path):
+    marker = "CoordSyntheticMarker9x7"
+    requests = [{"api_key": marker, "body": {"messages": [{"content": [
+        {"type": "tool_result", "content": output} for output in outputs
+    ]}]}}]
+    test_file = tmp_path / "test_probe_failure.py"
+    test_file.write_text(
+        "from tests.test_dsh_sdk_gateway_installed import _counts, _probe_counters\n"
+        f"REQUESTS = {requests!r}\n"
+        "def test_probe_failure():\n"
+        "    requests = REQUESTS\n"
+        "    _counts(*_probe_counters(requests))\n"
+    )
+    config = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    failure = subprocess.run(
+        [sys.executable, "-m", "pytest", "-c", str(config), "-o", "addopts=", "--tb=long", "--color=no", str(test_file)],
+        capture_output=True, text=True, timeout=30,
+    )
+    rendered = failure.stdout + failure.stderr
+    assert failure.returncode == pytest.ExitCode.TESTS_FAILED
+    fixed_failure = f"AssertionError: {message}" in rendered
+    assert fixed_failure, "The probe did not fail with its fixed message."
+    leaked = any(part in rendered for part in (
+        "requests = [", marker, hashlib.sha256(marker.encode()).hexdigest(),
+        *(marker[i:i + 5] for i in range(len(marker) - 4)),
+    ))
+    assert not leaked, "The probe traceback exposed the synthetic request marker or request list."
+
+
+def test_probe_counters_accept_malformed_requests_without_raising():
+    malformed = [{"body": {"messages": [{"content": [{"type": "tool_result", "content": [None]}]}]}}]
+    assert _probe_counters(malformed) == (0, [])
 
 
 @pytest.mark.parametrize("field", ["value", "variable", "process", "worker"])
@@ -576,7 +626,7 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(
         grant, composition, process = _start(tmp_path, installation, manager, upstream)
         replies.append(tool("bash", {"description": "probe", "command": _probe_command(process, _one_real_dsh_at_a_time)}))
         manager.prompt("wgw1", "go", timeout=120)
-        key, token, fd, unreadable = _counts(upstream.requests)
+        key, token, fd, unreadable = _counts(*_probe_counters(upstream.requests))
         _assert_readable(unreadable)
     try:
         assert (key, token) == (0, 0), "the provider key or the token is readable from the process table"
@@ -601,7 +651,7 @@ def test_the_probe_finds_a_key_that_is_in_the_environment(tmp_path, installation
         _, _, process = _start(tmp_path, installation, manager, upstream, gateway=False)
         replies.append(tool("bash", {"description": "probe", "command": _probe_command(process, _one_real_dsh_at_a_time)}))
         manager.prompt("wgw1", "go", timeout=120)
-        key, _, fd, unreadable = _counts(upstream.requests)
+        key, _, fd, unreadable = _counts(*_probe_counters(upstream.requests))
     _assert_readable(unreadable)
     assert key >= 1 and fd == 0
 
