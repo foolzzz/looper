@@ -1,3 +1,0 @@
-### Fixed
-
-- Follow a GitHub pagination link only when it is the same releases or artifact collection, or the same container package. Before a numeric repository page is read, the release asks the repository endpoint for that owner and name's id. The page is read only when its id is the same, which is one extra request, and only when a numeric page would be read. If that lookup errors or returns no id, the numeric page is not read. When the ids differ, the error names both. Later pages must keep that id. Container package version pages are followed. A link with another host, userinfo, a non-canonical path, or a different repository or package is refused, and the error names the link and the reason.
