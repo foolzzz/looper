@@ -123,7 +123,8 @@ def test_off_matches_main_prompt_tools_command_and_process_signature(monkeypatch
         rig = rig_with_ops(tmp_path)
         seen = capture(monkeypatch)
         try:
-            await rig.manager._handle(message())
+            # Compare a chat that has no binding policy against the pre-binding baseline.
+            await rig.manager._handle(message(bound=False))
             prepared, = seen
             # The speaker is classified for authorization even though nothing is rendered.
             assert prepared.turn.speaker is SpeakerKind.ALLOWED

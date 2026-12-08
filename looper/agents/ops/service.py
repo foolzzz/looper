@@ -504,14 +504,16 @@ class ManagerOps:
     async def _group_chat_only(self, turn: Turn | None) -> bool:
         if turn is None or not turn.group or self._scope.manager_id != DEFAULT_MANAGER_ID:
             return False
-        was_bound = turn.envelope is not None and turn.envelope.explicitly_bound_chat
-        if turn.speaker is SpeakerKind.OPERATOR or await _operator_turn(turn):
+        was_bound = isinstance(turn.envelope, MessageEnvelope) and turn.envelope.explicitly_bound_chat
+        if turn.speaker is SpeakerKind.OPERATOR:
             return False
         from ...db import capability_sets, chat_bindings
 
         if not turn.channel_id or not turn.chat:
             return was_bound
         try:
+            if (was_bound or turn.principal is not None) and await _operator_turn(turn):
+                return False
             config = await chat_bindings.scope_config(turn.channel_id, turn.chat, self._scope.manager_id)
         except Exception:
             return was_bound
@@ -625,7 +627,7 @@ class ManagerOps:
             tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
             if tool is not None:
                 await self._record(active, tool, {}, tool.risk, "error", error_code=ErrorCode.FORBIDDEN.value,
-                                   result={"reason": "operator_only" if name == CONFIRM_TOOL else "out_of_scope"})
+                                   result={"reason": "operator_only"})
             speaker = active.speaker.value if active.speaker is not None else "unknown"
             logger.info("group tool refused: chat=%s speaker=%s tool=%s", active.chat, speaker, name)
             return _error(ErrorCode.FORBIDDEN, _OPERATOR_ONLY_MESSAGE)
