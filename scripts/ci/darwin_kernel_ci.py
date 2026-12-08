@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CI guards for the GitHub-hosted macOS kernel test job.
 
-Two checks share this module:
+Three checks share this module:
 - ``check-markers``: inspects ``tests/`` (AST + real pytest collection of candidate
   files) and fails if any test guarded by a darwin / sandbox-exec / macOS kernel
   skip is missing ``@pytest.mark.darwin_kernel`` (unless listed in
@@ -11,6 +11,8 @@ Two checks share this module:
 - ``check-junit``: inspects the JUnit XML produced by the macOS job and fails if
   any selected test was skipped, failed, or errored, or if fewer than
   ``--min-tests`` tests actually ran.
+- ``gate-result``: classifies the ``darwin-kernel`` job outcome into one of three
+  typed states (``PASSED``, ``FAILED``, ``NOT_EXECUTED``) for the aggregate check.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -509,6 +512,76 @@ def audit_junit(junit_path: Path, *, min_tests: int) -> JUnitAudit:
     )
 
 
+class GateOutcome(str, Enum):
+    PASSED = "PASSED"
+    FAILED = "FAILED"
+    NOT_EXECUTED = "NOT_EXECUTED"
+
+
+_PASSING_RESULTS = frozenset({"success", "skipped"})
+_FAILED_RESULTS = frozenset({"failure"})
+
+MARKER_PASSED = "DARWIN_KERNEL_PASSED"
+MARKER_FAILED = "DARWIN_KERNEL_FAILED"
+MARKER_NOT_EXECUTED = "DARWIN_KERNEL_NOT_EXECUTED"
+
+
+@dataclass(frozen=True)
+class GateDecision:
+    outcome: GateOutcome
+    exit_code: int
+    marker: str
+    raw_result: str
+    tests_started: bool
+    message: str
+
+
+def evaluate_gate_result(
+    result: str,
+    *,
+    tests_started: str = "",
+    started_marker: Path | None = None,
+) -> GateDecision:
+    started = tests_started.strip() == "true" or (
+        started_marker is not None and started_marker.is_file()
+    )
+    started_label = "true" if started else "false"
+    raw_label = result.replace("\r", "\\r").replace("\n", "\\n") if result else "<empty>"
+
+    if result in _PASSING_RESULTS:
+        outcome = GateOutcome.PASSED
+        exit_code = 0
+        marker = MARKER_PASSED
+        message = (
+            f"{marker}: outcome={outcome.value} result={raw_label} tests_started={started_label}"
+        )
+    elif result in _FAILED_RESULTS or started:
+        outcome = GateOutcome.FAILED
+        exit_code = 1
+        marker = MARKER_FAILED
+        message = (
+            f"{marker}: outcome={outcome.value} result={raw_label} tests_started={started_label}"
+            " - darwin-kernel failed or stopped after tests started"
+        )
+    else:
+        outcome = GateOutcome.NOT_EXECUTED
+        exit_code = 1
+        marker = MARKER_NOT_EXECUTED
+        message = (
+            f"{marker}: outcome={outcome.value} result={raw_label} tests_started={started_label}"
+            " - darwin-kernel did not run; not a pass; rerun the job"
+        )
+
+    return GateDecision(
+        outcome=outcome,
+        exit_code=exit_code,
+        marker=marker,
+        raw_result=result,
+        tests_started=started,
+        message=message,
+    )
+
+
 def _append_summary(lines: list[str]) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
@@ -528,6 +601,19 @@ def main(argv: list[str] | None = None) -> int:
     p_junit = sub.add_parser("check-junit", help="Verify 0 skips, 0 failures, and >= min-tests ran.")
     p_junit.add_argument("--junit", type=Path, required=True)
     p_junit.add_argument("--min-tests", type=int, required=True)
+
+    p_gate = sub.add_parser(
+        "gate-result",
+        help="Classify the darwin-kernel job result as PASSED, FAILED, or NOT_EXECUTED.",
+    )
+    p_gate.add_argument("--result", required=True, help="Raw GitHub job result string.")
+    p_gate.add_argument("--tests-started", default="", help="Job tests_started output value.")
+    p_gate.add_argument(
+        "--started-marker",
+        type=Path,
+        default=None,
+        help="Path to the downloaded tests-started artifact file.",
+    )
 
     p_collect = sub.add_parser("_collect", help=argparse.SUPPRESS)
     p_collect.add_argument("--root", type=Path, required=True)
@@ -571,6 +657,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: {err}", file=sys.stderr)
             return 1
         return 0
+
+    if args.command == "gate-result":
+        decision = evaluate_gate_result(
+            args.result,
+            tests_started=args.tests_started,
+            started_marker=args.started_marker,
+        )
+        print(decision.message)
+        if decision.outcome is not GateOutcome.PASSED:
+            print(f"::error::{decision.message}")
+            _append_summary([decision.message])
+        return decision.exit_code
 
     return 2
 

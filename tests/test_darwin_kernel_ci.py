@@ -102,10 +102,19 @@ def test_darwin_kernel_workflow_wiring() -> None:
     assert '"$MIN_DARWIN_KERNEL_TESTS"' in junit_step["run"]
     assert int(job["env"]["MIN_DARWIN_KERNEL_TESTS"]) > 0
 
-    # Wired into the required aggregate check so a macOS kernel failure or post-start cancel fails CI,
-    # while a pre-test cancel warns without failing.
+    # Wired into the required aggregate check via scripts/ci/darwin_kernel_ci.py gate-result:
+    # success/skipped pass, failure or post-start non-success fails as DARWIN_KERNEL_FAILED,
+    # and pre-start non-success fails as DARWIN_KERNEL_NOT_EXECUTED.
     summary = jobs["agent-system-result"]
     assert "darwin-kernel" in summary["needs"]
+    checkout_step = next(
+        s for s in summary["steps"]
+        if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    setup_summary_py = next(
+        s for s in summary["steps"]
+        if str(s.get("uses", "")).startswith("actions/setup-python@")
+    )
     download_step = next(
         s for s in summary["steps"]
         if str(s.get("uses", "")).startswith("actions/download-artifact@")
@@ -114,8 +123,14 @@ def test_darwin_kernel_workflow_wiring() -> None:
         s for s in summary["steps"]
         if s.get("name") == "Require shards and any enabled checks to succeed"
     )
+    assert summary["steps"].index(checkout_step) < summary["steps"].index(download_step)
+    assert summary["steps"].index(setup_summary_py) < summary["steps"].index(summary_step)
     assert summary["steps"].index(download_step) < summary["steps"].index(summary_step)
-    assert download_step["if"] == "needs.darwin-kernel.result == 'cancelled'"
+    assert checkout_step["with"]["sparse-checkout"] == "scripts/ci"
+    assert setup_summary_py["with"]["python-version"] == "3.11"
+    assert download_step["if"] == (
+        "needs.darwin-kernel.result != 'success' && needs.darwin-kernel.result != 'skipped'"
+    )
     assert download_step["continue-on-error"] is True
     assert download_step["with"]["name"] == "darwin-kernel-tests-started-attempt-${{ github.run_attempt }}"
     assert download_step["with"]["path"] == "darwin-kernel-started"
@@ -124,40 +139,158 @@ def test_darwin_kernel_workflow_wiring() -> None:
     assert '"$DARWIN_KERNEL_RESULT"' in summary_step["run"]
 
 
-_PRETEST_CANCEL_LINE = "darwin-kernel: cancelled before tests ran — not a pass; rerun the job"
+def test_workflow_summary_invokes_gate_result_without_inline_case() -> None:
+    summary = _workflow()["jobs"]["agent-system-result"]
+    step = next(
+        s for s in summary["steps"]
+        if s.get("name") == "Require shards and any enabled checks to succeed"
+    )
+    script = step["run"]
+    assert "scripts/ci/darwin_kernel_ci.py gate-result" in script
+    assert '--result "$DARWIN_KERNEL_RESULT"' in script
+    assert '--tests-started "${DARWIN_KERNEL_TESTS_STARTED:-}"' in script
+    assert "--started-marker darwin-kernel-started/darwin-kernel-tests-started.txt" in script
+    assert 'case "$DARWIN_KERNEL_RESULT"' not in script
+    # The loop over the other optional jobs remains intact.
+    assert (
+        'for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" '
+        '"$WHEEL_RESULT" "$PARTITION_RESULT" "$REAL_COLLECTION_RESULT"; do'
+    ) in script
+
+
+_GATE_RESULT_CASES = [
+    pytest.param("success", "true", False, 0, "PASSED", "DARWIN_KERNEL_PASSED", id="success-started"),
+    pytest.param("success", "", False, 0, "PASSED", "DARWIN_KERNEL_PASSED", id="success-unstarted"),
+    pytest.param("skipped", "", False, 0, "PASSED", "DARWIN_KERNEL_PASSED", id="skipped"),
+    pytest.param("failure", "true", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="failure-started"),
+    pytest.param("failure", "", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="failure-unstarted"),
+    pytest.param("cancelled", "true", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="cancelled-started-output"),
+    pytest.param("cancelled", "", True, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="cancelled-started-marker-only"),
+    pytest.param("cancelled", "true", True, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="cancelled-started-both"),
+    pytest.param("cancelled", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="cancelled-not-started"),
+    pytest.param("abandoned", "true", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="abandoned-started"),
+    pytest.param("abandoned", "", True, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="abandoned-started-marker-only"),
+    pytest.param("abandoned", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="abandoned-not-started"),
+    pytest.param("", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="empty-not-started"),
+    pytest.param("", "true", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="empty-started"),
+    pytest.param("queued_timeout_future", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="unknown-not-started"),
+    pytest.param("queued_timeout_future", "true", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="unknown-started"),
+    pytest.param("success_ish", "", False, 1, "NOT_EXECUTED", "DARWIN_KERNEL_NOT_EXECUTED", id="prefix-success-not-started"),
+    pytest.param("skipped_later", "true", False, 1, "FAILED", "DARWIN_KERNEL_FAILED", id="prefix-skipped-started"),
+]
 
 
 @pytest.mark.parametrize(
-    "darwin_result,tests_started_output,has_started_artifact,expected_ok,expect_warning",
-    [
-        ("success", "true", False, True, False),
-        ("skipped", "", False, True, False),
-        ("failure", "true", True, False, False),
-        ("failure", "", False, False, False),
-        ("cancelled", "", False, True, True),
-        ("cancelled", "true", False, False, False),
-        ("cancelled", "", True, False, False),
-        ("cancelled", "true", True, False, False),
-    ],
+    "darwin_result,tests_started_output,has_started_artifact,expected_rc,expected_outcome,expected_marker",
+    _GATE_RESULT_CASES,
+)
+def test_gate_result_cli_outcomes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    darwin_result: str,
+    tests_started_output: str,
+    has_started_artifact: bool,
+    expected_rc: int,
+    expected_outcome: str,
+    expected_marker: str,
+) -> None:
+    marker_path = tmp_path / "darwin-kernel-started" / "darwin-kernel-tests-started.txt"
+    if has_started_artifact:
+        marker_path.parent.mkdir(parents=True)
+        marker_path.write_text("started\n", encoding="utf-8")
+    summary_file = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+    decision = ci.evaluate_gate_result(
+        darwin_result,
+        tests_started=tests_started_output,
+        started_marker=marker_path,
+    )
+    assert decision.outcome is ci.GateOutcome(expected_outcome)
+    assert decision.exit_code == expected_rc
+    assert decision.marker == expected_marker
+
+    rc = ci.main([
+        "gate-result",
+        "--result", darwin_result,
+        "--tests-started", tests_started_output,
+        "--started-marker", str(marker_path),
+    ])
+    captured = capsys.readouterr()
+    assert rc == expected_rc, captured.out + captured.err
+    lines = captured.out.splitlines()
+    assert lines, captured.out
+
+    outcome_line = lines[0]
+    expected_started = "true" if (tests_started_output == "true" or has_started_artifact) else "false"
+    expected_raw = darwin_result if darwin_result else "<empty>"
+    assert expected_marker in outcome_line
+    assert f"outcome={expected_outcome}" in outcome_line
+    assert f"result={expected_raw}" in outcome_line
+    assert f"tests_started={expected_started}" in outcome_line
+
+    other_markers = {"DARWIN_KERNEL_PASSED", "DARWIN_KERNEL_FAILED", "DARWIN_KERNEL_NOT_EXECUTED"} - {expected_marker}
+    for other in other_markers:
+        assert other not in captured.out
+
+    assert "::warning::" not in captured.out
+    if expected_outcome == "PASSED":
+        assert len(lines) == 1
+        assert "::error::" not in captured.out
+        assert not summary_file.exists()
+    else:
+        assert f"::error::{outcome_line}" in lines
+        assert summary_file.read_text(encoding="utf-8").strip() == outcome_line
+        if expected_outcome == "NOT_EXECUTED":
+            assert "not a pass; rerun the job" in outcome_line
+
+
+def test_gate_result_without_step_summary_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    rc = ci.main([
+        "gate-result",
+        "--result", "abandoned",
+        "--tests-started", "",
+        "--started-marker", str(tmp_path / "missing.txt"),
+    ])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "DARWIN_KERNEL_NOT_EXECUTED" in out
+    assert "not a pass; rerun the job" in out
+    assert "::error::" in out
+
+
+@pytest.mark.parametrize(
+    "darwin_result,tests_started_output,has_started_artifact,expected_rc,expected_outcome,expected_marker",
+    _GATE_RESULT_CASES,
 )
 def test_aggregate_check_enforces_darwin_kernel_result(
     tmp_path: Path,
     darwin_result: str,
     tests_started_output: str,
     has_started_artifact: bool,
-    expected_ok: bool,
-    expect_warning: bool,
+    expected_rc: int,
+    expected_outcome: str,
+    expected_marker: str,
 ) -> None:
     summary = _workflow()["jobs"]["agent-system-result"]
     step = next(
         s for s in summary["steps"]
         if s.get("name") == "Require shards and any enabled checks to succeed"
     )
+    (tmp_path / "scripts").symlink_to(ROOT / "scripts")
     if has_started_artifact:
         marker_dir = tmp_path / "darwin-kernel-started"
         marker_dir.mkdir()
         (marker_dir / "darwin-kernel-tests-started.txt").write_text("started\n", encoding="utf-8")
+    summary_file = tmp_path / "summary.md"
     env = os.environ.copy()
+    env["GITHUB_STEP_SUMMARY"] = str(summary_file)
     for name in step["env"]:
         if name == "DARWIN_KERNEL_RESULT":
             env[name] = darwin_result
@@ -173,13 +306,17 @@ def test_aggregate_check_enforces_darwin_kernel_result(
         text=True,
         timeout=10,
     )
-    assert (result.returncode == 0) is expected_ok, result.stdout + result.stderr
-    lines = result.stdout.splitlines()
-    if expect_warning:
-        assert _PRETEST_CANCEL_LINE in lines, result.stdout
-        assert f"::warning::{_PRETEST_CANCEL_LINE}" in lines, result.stdout
+    assert result.returncode == expected_rc, result.stdout + result.stderr
+    assert expected_marker in result.stdout, result.stdout
+    assert "::warning::" not in result.stdout, result.stdout
+    if expected_outcome == "PASSED":
+        assert "::error::" not in result.stdout, result.stdout
+        assert not summary_file.exists()
     else:
-        assert f"::warning::{_PRETEST_CANCEL_LINE}" not in lines, result.stdout
+        assert "::error::" in result.stdout, result.stdout
+        assert expected_marker in summary_file.read_text(encoding="utf-8")
+        if expected_outcome == "NOT_EXECUTED":
+            assert "not a pass; rerun the job" in result.stdout
 
 
 # --- Synthetic marker-audit unit tests (every guard pattern) ----------------------------------

@@ -683,10 +683,18 @@ jobs:
     # otherwise, and when the route job gave no answer.
     runs-on: ${{ (needs.route.outputs.summary_runner == 'phy-looper' && needs.agent-system.result == 'success') && 'phy-looper' || 'ubuntu-24.04' }}
     timeout-minutes: 5
+    env:
+      AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/ci
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
       - name: Check for macOS kernel tests-started marker
         id: darwin-started-artifact
-        if: needs.darwin-kernel.result == 'cancelled'
+        if: needs.darwin-kernel.result != 'success' && needs.darwin-kernel.result != 'skipped'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -717,23 +725,7 @@ jobs:
               *) echo "Enabled check did not succeed: $result"; exit 1 ;;
             esac
           done
-          # darwin-kernel runs on hosted macOS and can be cancelled while still queued after Linux shards pass.
-          # Fail on real test failures and on cancellation/timeout after tests started; only warn if cancelled before tests ran.
-          case "$DARWIN_KERNEL_RESULT" in
-            success|skipped) ;;
-            cancelled)
-              if [ "${DARWIN_KERNEL_TESTS_STARTED:-}" = true ] || [ -f darwin-kernel-started/darwin-kernel-tests-started.txt ]; then
-                echo "darwin-kernel: cancelled or timed out after tests started"
-                exit 1
-              fi
-              echo "darwin-kernel: cancelled before tests ran — not a pass; rerun the job"
-              echo "::warning::darwin-kernel: cancelled before tests ran — not a pass; rerun the job"
-              ;;
-            *)
-              echo "Enabled check did not succeed: $DARWIN_KERNEL_RESULT"
-              exit 1
-              ;;
-          esac
+          python3 scripts/ci/darwin_kernel_ci.py gate-result --result "$DARWIN_KERNEL_RESULT" --tests-started "${DARWIN_KERNEL_TESTS_STARTED:-}" --started-marker darwin-kernel-started/darwin-kernel-tests-started.txt
 
   dashboard:
     name: Dashboard tests
