@@ -501,8 +501,7 @@ def test_sent_thread_receipt_records_activity(monkeypatch, tmp_path, sent_id):
             monkeypatch.setattr(transport, "get_message", read)
             assert await transport.send(chat_id="oc_chat", text="example", return_id=True) == sent_id
             command.assert_awaited_once()
-            if sent_id is not None:
-                read.assert_not_awaited()
+            read.assert_not_awaited()
             assert await inbox.recent_threads("oc_chat", time()) == ["omt_thread"]
 
     asyncio.run(run())
