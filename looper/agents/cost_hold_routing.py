@@ -6,7 +6,7 @@ import re
 
 from ..db import cost_holds as store
 from . import cost_holds, gate_routing, operator_identity
-from .intent_routing import RouteResult
+from .intent_routing import CROSS_CHAT_REPLY, RouteResult
 from .message import is_lark
 
 _CONTINUE = re.compile(r"继续(?: C-([1-9][0-9]{0,18})(?: ([0-9]+(?:\.[0-9]+)?))?)?")
@@ -107,7 +107,7 @@ async def route(envelope, *, platform):
             if row is None or row.get('state') != 'pending' or row.get('reason') != 'unanswered':
                 return None
         if group and row is not None and not await _hold_in_chat(row, envelope):
-            return RouteResult(_GROUP_HOLD)
+            return RouteResult(CROSS_CHAT_REPLY)
     else:
         pending = await store.list_pending()
         if not pending:
@@ -119,7 +119,7 @@ async def route(envelope, *, platform):
                     kept.append(row)
             pending = kept
             if not pending:
-                return RouteResult(_GROUP_HOLD)
+                return RouteResult(CROSS_CHAT_REPLY)
         if len(pending) != 1:
             return RouteResult('有多条花费等待，请回复「继续 C-<id> <新上限美元>」或「停 C-<id>」。')
         number = pending[0]['id']
@@ -131,7 +131,7 @@ async def route(envelope, *, platform):
             await cost_holds.decide(number, 'continue' if continuing else 'stop', amount, via=via, platform=platform)
         except ValueError as exc:
             if group:
-                return _GROUP_HOLD
+                return CROSS_CHAT_REPLY if str(exc) == CROSS_CHAT_REPLY else _GROUP_HOLD
             return str(exc)
         return f'C-{number} 已继续。' if continuing else f'C-{number} 已停下。'
 

@@ -583,7 +583,7 @@ def test_group_intent_revoke_requires_bound_route(monkeypatch, bound):
     _run(check())
 
 
-_GROUP_HOLD = "未能处理花费等待。请在私聊或控制台查看详情。"
+_GROUP_HOLD = "无法处理这条回复。请在私聊或控制台查看。"
 
 
 def test_group_hold_receipt_names_only_this_chat(monkeypatch):

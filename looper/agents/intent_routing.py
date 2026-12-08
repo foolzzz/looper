@@ -21,6 +21,8 @@ _REVOKE = re.compile(r"撤销\s+(task-[a-z0-9]+)", re.IGNORECASE)
 _REJECT = re.compile(r"驳回(?:\s*(I-?\d+))?(?:\s+(.{1,200}))?", re.IGNORECASE)
 _FORBIDDEN = "意图只能由你本人在私聊或意图页处理。"
 _GROUP_UNAVAILABLE = "未能处理意图。请在私聊或意图页查看详情。"
+# One sentence for every cross-chat refusal: no status, id, amount, or chat name.
+CROSS_CHAT_REPLY = "无法处理这条回复。请在私聊或控制台查看。"
 logger = logging.getLogger(__name__)
 
 
@@ -129,7 +131,7 @@ async def route(envelope: MessageEnvelope, *, platform: Any) -> RouteResult | No
     # Build and reject both arrive here. A quoted message acts only when that thread is in this chat.
     # An explicit id does not need a post in this chat.
     if quoted_chat is not None and not thread_belongs_to_chat(quoted_chat, envelope):
-        return RouteResult(_GROUP_UNAVAILABLE)
+        return RouteResult(CROSS_CHAT_REPLY)
     if number is None:
         return RouteResult(_GROUP_UNAVAILABLE if group else f"没有 {label} 这条意图。")
     row = await pool.fetchrow("SELECT * FROM intents WHERE id=$1", number)
