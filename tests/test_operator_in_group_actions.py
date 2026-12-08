@@ -706,3 +706,119 @@ def test_group_settings_stay_on_the_direct_chat_boundary(monkeypatch, tmp_path):
     _run(check())
 
 
+
+_PROBE_REFUSAL = "only the operator can do this in their own direct chat"
+
+
+@pytest.mark.parametrize("channel", ["lark", "telegram"])
+@pytest.mark.parametrize("case", ["unbound", "bound", "other_group", "other_bot"])
+def test_group_confirmation_rechecks_binding(monkeypatch, tmp_path, channel, case):
+    from looper.agents import card_actions
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+    from looper.agents.ops import Audience, RestrictedTool, Risk
+    from looper.agents.serve import seed_channel_configs
+    from looper.db import system_settings
+    from looper.agents.channels import chat_routing
+    from tests.db_support import run_db
+
+    spec = {
+        "lark": ("lark", "channel-lark", "oc_boundgroup1", "oc_othergroup1", "ou_operator", "channel-lark_bot"),
+        "telegram": ("telegram", "channel-telegram", "-1002312001", "-1002312002", "42", "channel-telegram-2"),
+    }[channel]
+    kind, channel_id, chat, other_chat, sender, other_bot = spec
+
+    async def check(pool):
+        await seed_channel_configs(pool)
+        await pool.execute(
+            "UPDATE channel_configs SET config = config || jsonb_build_object('operator_sender_id', $2::text) "
+            "WHERE channel_id = $1", channel_id, sender)
+        await chat_routing.bind_chat(channel_id, chat, "manager", pool=pool)
+        await system_settings.put_settings({card_actions.ENABLED_KEY: "true"}, pool=pool)
+        ran = []
+
+        async def run(_call):
+            ran.append(True)
+            return {"done": True}
+
+        async def escalate(_call):
+            return "apply the synthetic change"
+
+        tool = RestrictedTool(
+            name="looper_group_probe", description="synthetic",
+            schema={"type": "object", "additionalProperties": False, "properties": {}}, risk=Risk.WRITE, run=run,
+            escalate=escalate, audience=Audience.OPERATOR, refusal=_PROBE_REFUSAL)
+        ops = ops_service.ManagerOps(ops_service.Platform(bus=None, task_router=None), url="http://127.0.0.1:9",
+                                     tools=(tool,))
+        monkeypatch.setitem(card_actions._handlers, "confirmation", ops.press)
+        context = {"sender_id": sender, "sender_kind": "person", "chat_id": chat,
+                   "chat_type": "group" if kind != "telegram" else "supergroup", "message_id": "m-ask"}
+        if kind == "telegram":
+            context["user_id"] = sender
+        message = MessageEnvelope.create(
+            source=channel_address(kind, channel_id), target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
+            payload={"text": "do it", "channel_context": context}, metadata={"explicit_chat_binding": True})
+        turn = Turn(channel=kind, chat=chat, message_id="m-ask", sender=sender, group=True, channel_id=channel_id,
+                    envelope=message, speaker=turn_context.SpeakerKind.OPERATOR)
+        binding = "ask"
+        ops.begin_turn(turn, binding=binding)
+        asked = await ops.call(tool.name, {}, binding=binding)
+        ops.end_turn(turn)
+        assert asked["status"] == "needs_confirmation", asked
+        assert len(turn.cards) == 1
+        value = next(button["value"] for button in turn.cards[0]["buttons"] if button["value"].endswith(":confirm"))
+        if case == "unbound":
+            await chat_routing.unbind_chat(channel_id, chat, pool=pool)
+        seen = {}
+
+        if kind == "lark":
+            press_channel = other_bot if case == "other_bot" else channel_id
+            press_type = "lark_bot" if case == "other_bot" else "lark"
+
+            class _Quiet:
+                pass
+
+            adapter = LarkChannelAdapter(
+                runtime_root=tmp_path, bot_open_id=BOT_OPEN_ID, transport=_Quiet(), channel_type=press_type,
+                channel_id=press_channel, allowlist=SenderAllowlist(press_channel, frozenset({sender})))
+            response = await adapter._card_action({
+                "operator_id": sender, "chat_id": other_chat if case == "other_group" else chat, "value": value,
+                "message_id": ""})
+            seen["toast"] = response["toast"]["content"]
+            seen["card"] = json.dumps(response.get("card") or {}, ensure_ascii=False)
+        else:
+            press_channel = other_bot if case == "other_bot" else channel_id
+            adapter = TelegramChannelAdapter(
+                bot_token="synthetic", channel_id=press_channel,
+                allowlist=SenderAllowlist(press_channel, frozenset({sender})))
+            edited = []
+
+            async def edit_message_text(**kwargs):
+                edited.append(kwargs.get("text") or "")
+
+            adapter._app = SimpleNamespace(bot=SimpleNamespace(edit_message_text=edit_message_text))
+            query = SimpleNamespace(data=value, answer=AsyncMock(), message=SimpleNamespace(message_id=1))
+            chat_id = int(other_chat if case == "other_group" else chat)
+            await adapter._on_button(SimpleNamespace(
+                callback_query=query, effective_user=SimpleNamespace(id=int(sender)),
+                effective_chat=SimpleNamespace(id=chat_id)), None)
+            seen["toast"] = query.answer.await_args.kwargs["text"]
+            seen["card"] = "\n".join(edited)
+
+        row = await pool.fetchrow("SELECT handled_at, outcome FROM card_actions")
+        ok = await pool.fetchval(
+            "SELECT count(*) FROM manager_actions WHERE tool = 'looper_group_probe' AND status = 'ok'")
+        if case == "bound":
+            assert ran and ok == 1 and row["outcome"] == "ok" and row["handled_at"] is not None
+            assert "已执行" in seen["card"]
+        else:
+            assert ran == [] and ok == 0 and row["handled_at"] is None
+            assert ops._pending
+            if case == "unbound":
+                refusal = f"❌ 没有执行：{_PROBE_REFUSAL}"
+                assert seen["toast"] == refusal and refusal in seen["card"]
+            elif case == "other_group":
+                assert seen["toast"] == card_actions.ELSEWHERE
+            else:
+                assert seen["toast"] == card_actions.HANDLED
+
+    run_db(check, monkeypatch, timeout=40)

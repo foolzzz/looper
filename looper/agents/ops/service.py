@@ -949,6 +949,10 @@ class ManagerOps:
             await db_cards.lapse([row["token"]])
             return card_actions.Answer(card_actions.HANDLED, card=card.settled(card_actions.HANDLED))
         confirm = choice == "confirm"
+        if confirm and not await _group_confirmation_still_bound(pending, event):
+            refusal = cast(RestrictedTool, pending.tool).refusal
+            text = f"❌ 没有执行：{refusal}"
+            return card_actions.Answer(text, "error", card=card.settled(text))
         if not await db_cards.claim(row["token"], by=event.presser, via="button", choice=choice,
                                     outcome="running" if confirm else "cancelled"):
             return card_actions.Answer(card_actions.HANDLED, card=card.settled(card_actions.HANDLED))
@@ -1737,6 +1741,26 @@ class _OperatorOnly(OpError):
 
 def _audience(tool: Tool) -> Audience:
     return tool.audience if isinstance(tool, RestrictedTool) else Audience.ANY
+
+
+async def _group_confirmation_still_bound(pending: _Pending, event: card_actions.Press) -> bool:
+    """A group operator confirmation runs only while that group is still explicitly bound to this bot.
+
+    The stored envelope keeps the binding from when the card was asked. The press is judged against the bot and
+    chat it arrives on now. Anything that is not that confirmation is left to the checks it already has."""
+    asker = pending.asker
+    if asker is None or not asker.group or _audience(pending.tool) is not Audience.OPERATOR:
+        return True
+    if not event.channel_id or event.channel_id != asker.channel_id:
+        return False
+    from ..channels.chat_routing import load_snapshot
+
+    try:
+        snapshot = await load_snapshot(event.channel_id)
+    except Exception:
+        logger.warning("could not read the current binding for a group confirmation", exc_info=True)
+        return False
+    return snapshot.resolve(event.chat or asker.chat or "").explicit
 
 
 def _private_group_tool(tool: Tool, turn: Turn) -> bool:
