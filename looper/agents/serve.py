@@ -42,7 +42,7 @@ from .. import ops_config
 from ..ops_config import KeeperMode, OpsConfig
 from ..db import connection
 from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld, LossKind
-from . import manager_shell_sandbox
+from . import body_delivery, manager_shell_sandbox
 from .broadcast import Broadcaster
 from .bus import MessageBus
 from .channels.allowlist import SenderAllowlist, allowlist_from_config, start_problem
@@ -1491,7 +1491,6 @@ async def _run_agent_system_watched(
             assert outbound_gate is not None
             registry = ChannelRegistry(bus=bus)
             registry.outbound_gate = outbound_gate
-            from . import body_delivery
             body_delivery.bind_channels(registry, bus=bus, dashboard_url=dashboard_url)
 
         # Dispatch a signal queued during synchronous construction before any adapter starts.
@@ -1936,6 +1935,7 @@ async def _run_agent_system_watched(
             else:
                 await clean_up_failed_start()
         finally:
+            body_delivery.bind_channels(None)
             if shutdown_timer is not None:
                 shutdown_timer.cancel()
             for sig, previous in startup_signal_previous:
