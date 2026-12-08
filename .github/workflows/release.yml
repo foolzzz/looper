@@ -1,9 +1,10 @@
 name: Release
 run-name: ${{ format('Release {0}{1}', inputs.tag || github.ref_name, inputs.expected_commit && format(' {0}', inputs.expected_commit) || '') }}
 
-# Pushing a vX.Y.Z tag verifies that release and reports. The wheel, the
-# image and the GitHub release are published only by a workflow_dispatch on
-# main. Nothing is built on a maintainer's machine. The release body is the
+# For image releases, pushing a vX.Y.Z tag runs verification and shows the
+# publishing jobs as skipped. The wheel, the image and the GitHub release
+# are published only by a workflow_dispatch on main. Nothing is built on a
+# maintainer's machine. The release body is the
 # committed docs/releases/vX.Y.Z.md; vX.Y.Z.surfaces lists its
 # optional-capability surfaces, one per line (empty: the release declares
 # none). A run can be repeated for an existing tag from the Actions tab
@@ -428,6 +429,8 @@ jobs:
     name: Publish the multi-arch image
     needs: [classify, decide, prepare]
     if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
       needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
       needs.decide.result == 'success' &&
@@ -1141,6 +1144,8 @@ jobs:
     needs: [classify, image, image-reuse, image-plan]
     if: >-
       always() &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
       needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
       (needs.image.result == 'success' || needs.image-reuse.result == 'success') &&
@@ -1254,6 +1259,8 @@ jobs:
     needs: [classify, image-plan, publish]
     if: >-
       always() &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
       needs.classify.result == 'success' &&
       needs.classify.outputs.image_release == 'true' &&
       needs.publish.result == 'success' &&

@@ -2455,6 +2455,82 @@ def test_a_tag_push_does_not_publish() -> None:
         assert allowed.returncode == 0, allowed.stdout
 
 
+@pytest.mark.parametrize("job_name", ("image", "publish", "promote"))
+def test_image_release_jobs_require_main_dispatch(job_name: str) -> None:
+    job = _workflow(WORKFLOWS / "release.yml")["jobs"][job_name]
+    clauses = job["if"].split(" && ")
+    assert "github.event_name == 'workflow_dispatch'" in clauses
+    assert "github.ref == 'refs/heads/main'" in clauses
+    assert job["steps"][0]["name"] == _REFUSE_PUBLICATION
+
+
+def _release_job_matches(job: dict, context: dict[str, str]) -> bool:
+    # Evaluate the comparisons, always(), and boolean operators used by these jobs.
+    expression = job.get("if", "true").replace("always()", "true")
+
+    def comparison(match: re.Match[str]) -> str:
+        path, operator, expected = match.groups()
+        equal = context[path] == expected
+        return str(equal if operator == "==" else not equal).lower()
+
+    expression = re.sub(r"([\w.-]+) (==|!=) '([^']+)'", comparison, expression)
+
+    def group_matches(group: str) -> bool:
+        terms = [branch.split(" && ") for branch in group.split(" || ")]
+        assert all(term in {"true", "false"} for branch in terms for term in branch), group
+        return any(all(term == "true" for term in branch) for branch in terms)
+
+    expression = re.sub(r"\(([^()]*)\)", lambda m: str(group_matches(m[1])).lower(), expression)
+    return group_matches(expression)
+
+
+@pytest.mark.parametrize("action", ("build", "reuse"))
+def test_a_tag_push_runs_verification_and_skips_image_release_publication(action: str) -> None:
+    jobs = _workflow(WORKFLOWS / "release.yml")["jobs"]
+    reuse_result = "success" if action == "reuse" else "skipped"
+    context = {
+        "github.event_name": "push",
+        "github.ref": "refs/tags/v2.15.68",
+        "needs.classify.result": "success",
+        "needs.classify.outputs.image_release": "true",
+        "needs.decide.result": "success",
+        "needs.decide.outputs.action": action,
+        "needs.prepare.result": "success",
+        "needs.image.result": "skipped",
+        "needs.image-reuse.result": reuse_result,
+        "needs.image-plan.result": reuse_result,
+        "needs.image-plan.outputs.promote": "move",
+        "needs.publish.result": "skipped",
+    }
+    for job_name in ("classify", "decide", "prepare"):
+        assert _release_job_matches(jobs[job_name], context), job_name
+    skipped = {name for name in _PUBLISHING_JOBS[1:] if not _release_job_matches(jobs[name], context)}
+    assert skipped == {"image", "publish", "promote"}
+
+
+def test_release_publication_refusal_steps_are_unchanged() -> None:
+    jobs = _workflow(WORKFLOWS / "release.yml")["jobs"]
+    guard = {
+        "name": _REFUSE_PUBLICATION,
+        "env": {"EVENT_NAME": "${{ github.event_name }}", "REF": "${{ github.ref }}"},
+        "run": (
+            'set -euo pipefail\n'
+            'if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" = "refs/heads/main" ]; then\n'
+            '  exit 0\n'
+            'fi\n'
+            'echo "::error::only a workflow_dispatch on main may publish a release; '
+            'this run verifies and reports only ($EVENT_NAME on $REF)"\n'
+            'exit 1\n'
+        ),
+    }
+    assert [
+        (name, step)
+        for name, job in jobs.items()
+        for step in job.get("steps", [])
+        if step.get("name") == _REFUSE_PUBLICATION
+    ] == [(name, guard) for name in _PUBLISHING_JOBS]
+
+
 def test_a_main_dispatch_publishes_the_same_steps() -> None:
     doc = _workflow(WORKFLOWS / "release.yml")
     for job_name in _PUBLISHING_JOBS:

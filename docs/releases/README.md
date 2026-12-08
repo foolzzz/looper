@@ -6,10 +6,10 @@ procedure that publishes them.
 
 ## How a release is published
 
-Looper releases are tagged in GitHub. Pushing the tag starts the
-[Release workflow](../../.github/workflows/release.yml), which verifies that
-tag and reports. The wheel, the image and the GitHub release are published
-only by a `workflow_dispatch` on `main`. Nothing is built or uploaded from a
+Looper releases are tagged in GitHub. Pushing an image release tag starts the
+[Release workflow](../../.github/workflows/release.yml) for verification and
+shows the publishing jobs as skipped. The wheel, the image and the GitHub
+release are published only by a `workflow_dispatch` on `main`. Nothing is built or uploaded from a
 maintainer's machine, and the fork does not publish to PyPI. `install.sh`
 installs the wheel attached to the latest GitHub release, so every release
 carries one, built from its tag. Users upgrade by running `install.sh` again.
@@ -80,9 +80,9 @@ carries one, built from its tag. Users upgrade by running `install.sh` again.
    The command verifies the local and GitHub tags against that SHA, then
    takes over the run lookup, dispatch and follow-up lookup. It waits up to
    90 seconds for a Release run dispatched from `main` for this tag. A run
-   started by the tag push verifies and reports only, so it does not count
-   and it does not cancel the dispatch. If no main-branch dispatch is
-   visible, the command dispatches once from `main`, passing the tag and
+   started by the tag push is excluded from the dispatch lookup and leaves
+   the dispatch running. If no main-branch dispatch is visible, the command
+   dispatches once from `main`, passing the tag and
    expected commit to the workflow. When a dispatch fails, the command can
    be run again; the checkout receipt survives only a dispatch that may have
    reached GitHub. During the next 90 seconds it looks for that dispatched
