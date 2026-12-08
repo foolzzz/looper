@@ -864,6 +864,33 @@ def test_unreadable_delivery_stops_automatic_and_operator_sends(tmp_path, monkey
     asyncio.run(main())
 
 
+def test_start_without_a_run_number_is_a_type_error(tmp_path):
+    async def main():
+        agent = planner.PlannerAgent(task_id="task-body", runtime_root=tmp_path)
+        with pytest.raises(TypeError):
+            await agent.start(object())
+
+    asyncio.run(main())
+
+
+def test_completion_without_a_run_number_names_the_task_and_nothing_else(tmp_path, monkeypatch):
+    async def main():
+        agent = _agent(tmp_path, monkeypatch)
+        agent._run_no = None
+        plan = _plan("body text", final="UNIQUE-SUMMARY", status="completed")
+        with pytest.raises(RuntimeError, match="task-body") as raised:
+            await agent._send_completed(plan)
+        message = str(raised.value)
+        assert message == "task task-body cannot complete without a run number"
+        assert "UNIQUE-SUMMARY" not in message
+        assert "completed" not in message
+        assert "None" not in message
+        assert not any(character.isdigit() for character in message)
+        agent._bus.publish.assert_not_awaited()
+
+    asyncio.run(main())
+
+
 def test_operator_notice_distinguishes_rejection_active_claim_and_confirmation(monkeypatch):
     from looper.agents import admission_notices, gate_service
     from looper.agents.admission_notices import NoticeReceipt, operator_notice_receipt
