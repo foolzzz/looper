@@ -13,6 +13,7 @@ say so.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -1065,6 +1066,7 @@ def publish_verified_index(
     tag: str,
     accepted: Mapping[str, str],
     transport: Transport,
+    github_username: str,
     github_token: str,
 ) -> str:
     """Assign ``tag`` to ``manifest`` only after the accepted digests match.
@@ -1081,17 +1083,23 @@ def publish_verified_index(
     if not isinstance(index, dict):
         raise ReleaseFailure("query", "image index is not an object")
     bind_accepted_index(index=index, accepted=accepted)
+    if not github_username.strip():
+        raise ReleaseFailure("auth", "GITHUB_ACTOR is empty")
     if not github_token:
         raise ReleaseFailure("auth", "GH_TOKEN is empty")
+    credentials = base64.b64encode(f"{github_username}:{github_token}".encode()).decode("ascii")
     token_url = f"https://{REGISTRY}/token?service={REGISTRY}&scope=repository:{REPOSITORY}:pull,push"
     token_result = transport.send(
         "GET",
         token_url,
-        {"Accept": "application/json", "Authorization": f"Bearer {github_token}"},
+        {"Accept": "application/json", "Authorization": f"Basic {credentials}"},
     )
     if token_result.status != 200:
-        kind = "auth" if token_result.status in {401, 403} else "query"
-        raise ReleaseFailure(kind, f"registry token request failed (HTTP {token_result.status})")
+        if token_result.status in {401, 403}:
+            raise ReleaseFailure(
+                "auth", f"registry refused the token request for the push scope (HTTP {token_result.status})"
+            )
+        raise ReleaseFailure("query", f"registry token request failed (HTTP {token_result.status})")
     try:
         token_payload = json.loads(token_result.body.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
@@ -1121,23 +1129,23 @@ def publish_verified_index(
     return expected
 
 
-def push_failure_text() -> str:
-    """Guidance printed when a registry push fails. Matches the release manual."""
-    return "\n".join(
-        [
-            "The image push failed before the version tag could be verified.",
-            "",
+def push_failure_text(kind: str | None = None) -> str:
+    """Print only the guidance supported by the failure kind."""
+    lines = ["The image push failed before the version tag could be verified.", ""]
+    if kind == "permission":
+        lines.extend([
             PACKAGE_SETTINGS_PATH,
             "",
             REPOSITORY_LINK_CHECK,
             "",
             "Check that Actions access for this repository is allowed to publish the package.",
-            "Authentication failures, query failures and network failures are separate errors.",
             "",
-            RERUN_STEPS,
-            "",
-        ]
-    )
+        ])
+    elif kind == "auth":
+        lines.extend(["This is an authentication-style failure during the registry token exchange.", ""])
+    if kind is None:
+        lines.extend([RERUN_STEPS, ""])
+    return "\n".join(lines)
 
 
 def accepted_digests(payload: Mapping[str, object]) -> dict[str, str]:
@@ -2051,6 +2059,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except ReleaseFailure as exc:
+        if args.command == "publish-index" and exc.kind in {"auth", "permission"}:
+            print(push_failure_text(exc.kind), file=sys.stderr, end="")
         return _fail(exc)
 
 
@@ -2196,12 +2206,14 @@ def _run(args: argparse.Namespace) -> int:
             tag=args.tag,
             accepted=accepted_digests(accepted_payload),
             transport=UrllibTransport(),
+            github_username=os.environ.get("GITHUB_ACTOR", ""),
             github_token=os.environ.get("GH_TOKEN", ""),
         )
         print(digest)
         return 0
     if args.command == "push-failure":
-        print(push_failure_text(), end="")
+        # This command explains a failed image push, so it uses the permission kind.
+        print(push_failure_text("permission"), end="")
         return 0
     if args.command == "decide-latest":
         state = _load_state_file(args.state)
