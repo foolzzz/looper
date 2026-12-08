@@ -2338,37 +2338,241 @@ def _step_ranges(lines: list[str]) -> list[tuple[str, int, int]]:
     return ranges
 
 
-_WHEEL_SCRIPT = re.compile(r"(?:^|[^A-Za-z0-9_./-])((?:scripts|examples)/[A-Za-z0-9_./-]+)")
-_WHEEL_SCRIPTS_BEFORE_BUILD = {
-    "scripts/release-surface-args.sh",
-    "examples/release/release-readiness-doc-smoke.py",
-    "scripts/stage-dashboard.sh",
-    "examples/release/agent-serve-wheel-smoke.py",
-    "scripts/release/check_installed_tests.py",
-    # Loaded with `git show` from the workflow revision, not run from the tag checkout.
-    "scripts/release/release_branch_check.py",
-}
+_REFUSE_PUBLICATION = "Refuse publication unless dispatched from main"
+_INSTALLED_GATE = "Require installed runtime tests at the release PR head"
+_TRUSTED_GATE = "release-tools/scripts/release/check_installed_tests.py"
+_GATE_MISSING = "cannot read scripts/release/check_installed_tests.py from the workflow revision"
+_GATE_NO_FALLBACK = "refusing to fall back to the tag checkout"
+_PUBLISHING_JOBS = ("release", "image", "publish", "promote")
+_PUBLISH_TOKENS = ("gh release", "push=true", "publish-index", "imagetools create")
+_PUBLISH_STEPS = Path(__file__).resolve().parent / "fixtures" / "release_main_dispatch_publish_steps.json"
+_GATE_SCRIPT = re.compile(r"(?:release-tools/)?scripts/release/[A-Za-z0-9_.-]+\.py")
+
+
+def _executed_release_scripts(run: str) -> list[str]:
+    assigns = dict(re.findall(r'(?m)^([A-Za-z_][A-Za-z0-9_]*)="([^"]*)"', run))
+    found: list[str] = []
+    for match in re.finditer(r"\bpython3?\s+(\S+)", run):
+        token = match.group(1).strip("'\"")
+        if token.startswith("$"):
+            name = token[1:]
+            if name.startswith("{") and name.endswith("}"):
+                name = name[1:-1]
+            token = assigns.get(name, "")
+        if _GATE_SCRIPT.fullmatch(token):
+            found.append(token)
+    return found
+
+
+def _workspace_is_tag(job: dict) -> bool:
+    for step in job.get("steps") or []:
+        if not str(step.get("uses") or "").startswith("actions/checkout@"):
+            continue
+        spec = step.get("with") or {}
+        if spec.get("path") not in (None, ".", ""):
+            continue
+        return "workflow_sha" not in str(spec.get("ref") or "")
+    return False
+
+
+def _run_shell(script: str, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _publish_actions(doc: dict) -> list[tuple[str, dict]]:
+    found = []
+    for name, job in doc["jobs"].items():
+        for step in job.get("steps") or []:
+            if step.get("name") == _REFUSE_PUBLICATION:
+                continue
+            rendered = json.dumps(step)
+            if any(token in rendered for token in _PUBLISH_TOKENS):
+                found.append((name, step))
+    return found
+
+
+def test_release_workflow_runs_the_check_from_the_workflow_revision() -> None:
+    """Both release jobs execute the installed-tests gate from the workflow revision."""
+    doc = _workflow(WORKFLOWS / "release.yml")
+    for job_name in ("release", "prepare"):
+        steps = doc["jobs"][job_name]["steps"]
+        gate_at = next(index for index, step in enumerate(steps) if step.get("name") == _INSTALLED_GATE)
+        checkout = next(
+            step
+            for step in steps[:gate_at]
+            if str(step.get("uses") or "").startswith("actions/checkout@")
+            and (step.get("with") or {}).get("path") == "release-tools"
+        )
+        assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
+        gate = steps[gate_at]
+        assert _executed_release_scripts(str(gate.get("run") or "")) == [_TRUSTED_GATE]
+        assert _GATE_MISSING in gate["run"] and _GATE_NO_FALLBACK in gate["run"]
+        assert "if" not in gate and "continue-on-error" not in gate
 
 
 def test_steps_before_the_wheel_build_do_not_run_a_script_from_the_tag_checkout() -> None:
+    """No release job executes a release-gate script from the tag working tree."""
     doc = _workflow(WORKFLOWS / "release.yml")
     classify_checkout = doc["jobs"]["classify"]["steps"][0]["with"]
     assert classify_checkout["ref"] == "${{ github.workflow_sha }}"
     assert "TAG" not in classify_checkout["ref"]
     assert "inputs.tag" not in classify_checkout["ref"]
     release = doc["jobs"]["release"]
-    wheel_at = next(
-        index for index, step in enumerate(release["steps"]) if step.get("name") == "Build the wheel"
-    )
-    for step in release["steps"][:wheel_at]:
-        text = "\n".join(str(step.get(key, "")) for key in ("name", "run", "uses", "with"))
-        assert "image_release.py" not in text
-        assert "release-tools/" not in text
-        for found in _WHEEL_SCRIPT.findall(text):
-            assert found in _WHEEL_SCRIPTS_BEFORE_BUILD, found
-    whole = "\n".join(str(step.get("run", "")) for step in release["steps"])
-    assert "image_release.py" not in whole
     assert release["steps"][0]["with"]["ref"] == "${{ env.TAG }}"
+    for job_name, job in doc["jobs"].items():
+        if not _workspace_is_tag(job):
+            continue
+        for step in job["steps"]:
+            for path in _executed_release_scripts(str(step.get("run") or "")):
+                assert path.startswith("release-tools/"), f"{job_name}:{step.get('name')}:{path}"
+    whole = "\n".join(str(step.get("run") or "") for step in release["steps"])
+    assert "image_release.py" not in whole
+
+
+def test_a_tag_push_does_not_publish() -> None:
+    doc = _workflow(WORKFLOWS / "release.yml")
+    for job_name in _PUBLISHING_JOBS:
+        steps = doc["jobs"][job_name]["steps"]
+        guard_at = next(index for index, step in enumerate(steps) if step.get("name") == _REFUSE_PUBLICATION)
+        for index, step in enumerate(steps):
+            rendered = json.dumps(step)
+            if any(token in rendered for token in _PUBLISH_TOKENS):
+                assert guard_at < index, job_name
+        guard = steps[guard_at]["run"]
+        refused = _run_shell(guard, EVENT_NAME="push", REF="refs/tags/v2.15.68")
+        assert refused.returncode != 0, job_name
+        assert "only a workflow_dispatch on main may publish a release" in refused.stdout
+        assert "verifies and reports only" in refused.stdout
+        other_branch = _run_shell(guard, EVENT_NAME="workflow_dispatch", REF="refs/heads/feature")
+        assert other_branch.returncode != 0, job_name
+        allowed = _run_shell(guard, EVENT_NAME="workflow_dispatch", REF="refs/heads/main")
+        assert allowed.returncode == 0, allowed.stdout
+
+
+@pytest.mark.parametrize("job_name", ("image", "publish", "promote"))
+def test_image_release_jobs_require_main_dispatch(job_name: str) -> None:
+    job = _workflow(WORKFLOWS / "release.yml")["jobs"][job_name]
+    clauses = job["if"].split(" && ")
+    assert "github.event_name == 'workflow_dispatch'" in clauses
+    assert "github.ref == 'refs/heads/main'" in clauses
+    assert job["steps"][0]["name"] == _REFUSE_PUBLICATION
+
+
+def _release_job_matches(job: dict, context: dict[str, str]) -> bool:
+    # Evaluate the comparisons, always(), and boolean operators used by these jobs.
+    expression = job.get("if", "true").replace("always()", "true")
+
+    def comparison(match: re.Match[str]) -> str:
+        path, operator, expected = match.groups()
+        equal = context[path] == expected
+        return str(equal if operator == "==" else not equal).lower()
+
+    expression = re.sub(r"([\w.-]+) (==|!=) '([^']+)'", comparison, expression)
+
+    def group_matches(group: str) -> bool:
+        terms = [branch.split(" && ") for branch in group.split(" || ")]
+        assert all(term in {"true", "false"} for branch in terms for term in branch), group
+        return any(all(term == "true" for term in branch) for branch in terms)
+
+    expression = re.sub(r"\(([^()]*)\)", lambda m: str(group_matches(m[1])).lower(), expression)
+    return group_matches(expression)
+
+
+@pytest.mark.parametrize("action", ("build", "reuse"))
+def test_a_tag_push_runs_verification_and_skips_image_release_publication(action: str) -> None:
+    jobs = _workflow(WORKFLOWS / "release.yml")["jobs"]
+    reuse_result = "success" if action == "reuse" else "skipped"
+    context = {
+        "github.event_name": "push",
+        "github.ref": "refs/tags/v2.15.68",
+        "needs.classify.result": "success",
+        "needs.classify.outputs.image_release": "true",
+        "needs.decide.result": "success",
+        "needs.decide.outputs.action": action,
+        "needs.prepare.result": "success",
+        "needs.image.result": "skipped",
+        "needs.image-reuse.result": reuse_result,
+        "needs.image-plan.result": reuse_result,
+        "needs.image-plan.outputs.promote": "move",
+        "needs.publish.result": "skipped",
+    }
+    for job_name in ("classify", "decide", "prepare"):
+        assert _release_job_matches(jobs[job_name], context), job_name
+    skipped = {name for name in _PUBLISHING_JOBS[1:] if not _release_job_matches(jobs[name], context)}
+    assert skipped == {"image", "publish", "promote"}
+
+
+def test_release_publication_refusal_steps_are_unchanged() -> None:
+    jobs = _workflow(WORKFLOWS / "release.yml")["jobs"]
+    guard = {
+        "name": _REFUSE_PUBLICATION,
+        "env": {"EVENT_NAME": "${{ github.event_name }}", "REF": "${{ github.ref }}"},
+        "run": (
+            'set -euo pipefail\n'
+            'if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" = "refs/heads/main" ]; then\n'
+            '  exit 0\n'
+            'fi\n'
+            'echo "::error::only a workflow_dispatch on main may publish a release; '
+            'this run verifies and reports only ($EVENT_NAME on $REF)"\n'
+            'exit 1\n'
+        ),
+    }
+    assert [
+        (name, step)
+        for name, job in jobs.items()
+        for step in job.get("steps", [])
+        if step.get("name") == _REFUSE_PUBLICATION
+    ] == [(name, guard) for name in _PUBLISHING_JOBS]
+
+
+def test_a_main_dispatch_publishes_the_same_steps() -> None:
+    doc = _workflow(WORKFLOWS / "release.yml")
+    for job_name in _PUBLISHING_JOBS:
+        guard = next(
+            step for step in doc["jobs"][job_name]["steps"] if step.get("name") == _REFUSE_PUBLICATION
+        )
+        allowed = _run_shell(guard["run"], EVENT_NAME="workflow_dispatch", REF="refs/heads/main")
+        assert allowed.returncode == 0, f"{job_name}:{allowed.stdout}"
+    expected = [
+        (item["job"], item["step"])
+        for item in json.loads(_PUBLISH_STEPS.read_text(encoding="utf-8"))
+    ]
+    assert _publish_actions(doc) == expected
+
+
+def test_unreadable_installed_gate_fails_without_fallback(tmp_path: Path) -> None:
+    doc = _workflow(WORKFLOWS / "release.yml")
+    for job_name in ("release", "prepare"):
+        gate = next(
+            step for step in doc["jobs"][job_name]["steps"] if step.get("name") == _INSTALLED_GATE
+        )
+        root = tmp_path / job_name
+        decoy = root / "scripts" / "release" / "check_installed_tests.py"
+        decoy.parent.mkdir(parents=True)
+        decoy.write_text("from pathlib import Path\nPath('decoy-ran').write_text('yes')\n", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", gate["run"]],
+            cwd=root,
+            env={
+                **os.environ,
+                "WORKFLOW_SHA": "abc123",
+                "GITHUB_REPOSITORY": "foolzzz/looper",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode != 0, job_name
+        assert _GATE_MISSING in result.stdout
+        assert "abc123" in result.stdout
+        assert _GATE_NO_FALLBACK in result.stdout
+        assert not (root / "decoy-ran").exists()
 
 
 def test_wheel_only_path_matches_the_previous_release_job() -> None:
@@ -2393,6 +2597,7 @@ def test_wheel_only_path_matches_the_previous_release_job() -> None:
     assert release["services"]["postgres"]["image"] == "postgres:16"
     assert [step.get("name") for step in release["steps"]] == [
         None,
+        "Checkout the workflow revision",
         None,
         None,
         "Install uv",
@@ -2402,10 +2607,11 @@ def test_wheel_only_path_matches_the_previous_release_job() -> None:
         "Build the dashboard",
         "Check that the installed wheel runs looper serve",
         "Build the wheel",
+        "Refuse publication unless dispatched from main",
         "Publish the release",
     ]
-    assert release["steps"][9]["run"] == "uv build --wheel --out-dir dist"
-    assert 'gh release edit "$TAG" --draft=false --latest' in release["steps"][10]["run"]
+    assert release["steps"][10]["run"] == "uv build --wheel --out-dir dist"
+    assert 'gh release edit "$TAG" --draft=false --latest' in release["steps"][12]["run"]
     assert "upload-artifact" not in json.dumps(release)
     assert "outputs" not in release
     assert doc["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
@@ -2708,7 +2914,8 @@ def test_promote_rechecks_the_registry_before_logging_in() -> None:
     assert keep["permissions"] == {"contents": "read", "packages": "read"}
     assert "needs.image-plan.outputs.promote == 'keep'" in keep["if"]
     steps = promote["steps"]
-    checkout = steps[0]
+    assert steps[0]["name"] == "Refuse publication unless dispatched from main"
+    checkout = next(step for step in steps if str(step.get("uses") or "").startswith("actions/checkout@"))
     assert checkout["uses"] == "actions/checkout@v7"
     assert checkout["with"] == {
         "ref": "${{ github.workflow_sha }}",
