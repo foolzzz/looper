@@ -160,7 +160,9 @@ def test_quota_probe_with_a_tool_call_is_not_replayed(monkeypatch, tmp_path):
                 assert not c.waiters and not c.running
                 assert c._state(PROVIDER).state is admission.AdmissionState.FROZEN
                 assert await pool.fetchval("SELECT failure_class FROM llm_records") == "quota"
-                assert user.message_id not in [e.message_id for e in chat.bus.journal.undelivered()]
+                # The Manager settles the journal after its turn, even after it reports idle.
+                await until(lambda: all(e.message_id != user.message_id for e in chat.bus.journal.undelivered()),
+                            "failed probe message is settled")
             finally:
                 await chat.manager.stop()
                 await c.stop()
