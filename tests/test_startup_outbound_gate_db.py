@@ -66,6 +66,8 @@ def run_child(root, dsn, boundary, log):
     guard = ROOT / "tests/runtime_root_guard"
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "PYTHONUNBUFFERED": "1",
            "PYTHONPATH": os.pathsep.join((str(guard), str(ROOT)))}
+    if "LOOPER_TEST_TIME_SCALE" in os.environ:
+        env["LOOPER_TEST_TIME_SCALE"] = os.environ["LOOPER_TEST_TIME_SCALE"]
     with log.open("w") as output:
         return subprocess.Popen(
             [sys.executable, "-m", "tests.test_startup_outbound_gate_db", str(root), boundary],
@@ -93,7 +95,7 @@ def run_to_boundary(root, dsn, boundary, *, terminate_startup=False):
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)
             try:
-                code = process.wait(timeout=10)
+                code = process.wait(timeout=10 * time_scale())
             except subprocess.TimeoutExpired:
                 process.kill()
                 pytest.fail(f"SIGTERM did not stop serve\n{log.read_text()}")
@@ -242,7 +244,7 @@ def test_a_blocked_cost_question_does_not_delay_http(database, tmp_path):
             assert len(lines) == 1 and str(lines[0]).startswith("C-"), (lines, log.read_text())
             process.send_signal(signal.SIGTERM)
             try:
-                code = process.wait(timeout=10)
+                code = process.wait(timeout=10 * time_scale())
             except subprocess.TimeoutExpired:
                 process.kill()
                 pytest.fail(f"SIGTERM did not stop serve\n{log.read_text()}")
@@ -252,7 +254,7 @@ def test_a_blocked_cost_question_does_not_delay_http(database, tmp_path):
         finally:
             if process.poll() is None:
                 process.kill()
-                process.wait(timeout=10)
+                process.wait(timeout=10 * time_scale())
             asyncio.run(cleanup())
 
 
@@ -651,7 +653,7 @@ async def child(root: Path, boundary: str):
             with (root / "replay.times").open("a") as output:
                 output.write(f"{time.monotonic()}\n")
     async def let_adapters_run():
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(5 * time_scale()):
             for event in platform_waiting.values():
                 await event.wait()
 
@@ -660,18 +662,18 @@ async def child(root: Path, boundary: str):
         # the already-running outbound loops can finish the replay only after start() returns it.
         await original_bus_start(self)
         if boundary in {"replay", "after_replay"}:
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(8 * time_scale()):
                 await replay_settled.wait()
             await halt()
 
     async def scheduler_start(self):
         await original_scheduler_start(self)
         if boundary == "services":
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(8 * time_scale()):
                 await replay_settled.wait()
             await halt()
         if boundary == "outbox_stop":
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(5 * time_scale()):
                 await outbox_waiting.wait()
             await halt()
         if boundary == "inbound":
@@ -692,7 +694,7 @@ async def child(root: Path, boundary: str):
                 }
                 for method, call in calls.items():
                     background.add(asyncio.create_task(call, name=f"{channel}-{method}"))
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(5 * time_scale()):
                 for event in reply_queued.values():
                     await event.wait()
                 for event in direct_waiting.values():
@@ -701,7 +703,7 @@ async def child(root: Path, boundary: str):
                                    writes={channel: list(messages) for channel, messages in writes.items()})
         if boundary == "fallback":
             await let_adapters_run()
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(5 * time_scale()):
                 await sent_all.wait()
 
     async def http_start(self):
@@ -760,7 +762,7 @@ async def child(root: Path, boundary: str):
 
     async def publish_notice():
         assert notice_channel in CHATS
-        async with asyncio.timeout(8):
+        async with asyncio.timeout(8 * time_scale()):
             await replay_settled.wait()
         channel_id = f"channel-{notice_channel}"
         notice = Notice(NotifyChannel(notice_channel), NotifyTarget(TargetKind.CHAT, CHATS[notice_channel]),
@@ -771,7 +773,7 @@ async def child(root: Path, boundary: str):
         ))
 
     async def normal_ready():
-        async with asyncio.timeout(8):
+        async with asyncio.timeout(8 * time_scale()):
             if boundary != "notice_restart":
                 await sent_all.wait()
             if boundary == "outbox":
@@ -866,7 +868,7 @@ async def child(root: Path, boundary: str):
     async def wait_for_database(dsn, state, stop):
         if boundary != "fallback":
             return await original_wait_for_database(dsn, state, stop)
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(5 * time_scale()):
             while not created_gates:
                 await asyncio.sleep(0)
         # This stand-in is the waiter. Production degraded start does not wait on the gate.
