@@ -346,7 +346,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             return self._delivery_receipt(receipt)
         sent_id: str | None = None
         try:
-            for chunk in self._split_message(text, max_len=4000):
+            for chunk in self._outbound_chunks(text, idempotency_key):
                 msg = await self._app.bot.send_message(chat_id=int(chat), text=chunk)
                 sent_id = str(msg.message_id)
             return DeliveryReceipt(channel="telegram", success=True, external_id=sent_id)
@@ -379,7 +379,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             return await self._outbox_messages(str(chat), text, key=idempotency_key,
                                                reply_to=reply, source=OutboxSource.POST)
         try:
-            for chunk in self._split_message(text, max_len=4000):
+            for chunk in self._outbound_chunks(text, idempotency_key):
                 extra = ({"reply_to_message_id": reply, "allow_sending_without_reply": True}
                          if reply is not None and not sent else {})
                 message = await self._app.bot.send_message(chat_id=chat, text=chunk, **extra)
@@ -699,7 +699,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=f'not a Telegram chat id: {chat!r}', outcome=PostOutcome.REJECTED)
         seed = message_id or key or str(uuid4())
         sent: list[str] = []
-        for i, chunk in enumerate(self._split_message(text, max_len=4000)):
+        for i, chunk in enumerate(self._outbound_chunks(text, key)):
             part_key = key if key is not None and i == 0 else derived_key(self.channel_id, seed, i)
             body: dict[str, Any] = {'chat_id': chat_id, 'text': chunk}
             if formatted:
@@ -1137,6 +1137,12 @@ class TelegramChannelAdapter(ChannelAdapter):
                 return envelope.payload.get("text", "")
             case _:
                 return ""
+
+    def _outbound_chunks(self, text: str, idempotency_key: str | None, *, max_len: int = 4000) -> list[str]:
+        """A body part already carries its ``(i/n)`` prefix and stays one message inside Telegram's 4,096 limit."""
+        if isinstance(idempotency_key, str) and idempotency_key.startswith("body:") and len(text) <= 4096:
+            return [text]
+        return self._split_message(text, max_len=max_len)
 
     @staticmethod
     def _split_message(text: str, *, max_len: int = 4000) -> list[str]:
