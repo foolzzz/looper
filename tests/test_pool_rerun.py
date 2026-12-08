@@ -168,10 +168,27 @@ def _run_step(tmp_path: Path, name: str, env: dict[str, str]) -> subprocess.Comp
     script.write_text(_step(name)["run"])
     base = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "HOME": str(tmp_path), "FAKE_LOG": str(tmp_path / "uv.log"),
+            "LOOPER_TEST_SHARD": "3/4",
             "GITHUB_OUTPUT": str(tmp_path / "output"), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
             "GITHUB_RUN_ID": "4242", "TEST_INTERRUPT_AT": str(int(dt.datetime.now().timestamp()) + 3600)}
     return subprocess.run(["bash", "-e", str(script)], cwd=work, env={**base, **env},
                           capture_output=True, text=True, timeout=60)
+
+
+def test_short_budget_is_reported_before_pytest_without_failing_the_step(tmp_path: Path) -> None:
+    name = "Report the remaining test budget"
+    steps = [step.get("name") for step in _steps()]
+    assert steps.index(name) + 1 == steps.index("Run the tests")
+    result = _run_step(tmp_path, name, {
+        "TEST_INTERRUPT_AT": "0",
+        "TEST_BUDGET_STARTED_AT": "0",
+        **{key: str(value) for key, value in _step(name)["env"].items()},
+    })
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("Test budget: remaining=") and " setup=" in lines[0]
+    assert lines[1].startswith("TESTS_BUDGET_SHORT: ") and " floor=960s " in lines[1]
 
 
 @pytest.mark.parametrize("code", [0, 1, 2, 3, 5, 124, 130])
@@ -179,6 +196,14 @@ def test_first_run_step_records_its_exit_code_and_still_exits_with_it(tmp_path: 
     result = _run_step(tmp_path, "Run the tests", {"FAKE_FIRST_RC": str(code)})
     assert result.returncode == code, result.stderr
     assert (tmp_path / "output").read_text() == f"exit_code={code}\n"
+    if code in (124, 130):
+        marker = (tmp_path / "summary.md").read_text().strip()
+        assert marker.startswith("TESTS_BUDGET_EXHAUSTED: ")
+        assert marker.endswith(" shard=3/4")
+        assert result.stdout.splitlines() == [marker, f"::error::{marker}"]
+    else:
+        assert result.stdout == result.stderr == ""
+        assert not (tmp_path / "summary.md").exists()
 
 
 def test_first_run_step_keeps_its_exit_code_when_the_output_cannot_be_written(tmp_path: Path) -> None:
@@ -260,6 +285,8 @@ def test_rerun_step_never_reruns_a_first_run_that_did_not_exit_with_1(tmp_path: 
     ({"tests.test_b::test_flaky": "AssertionError: again"}, 1),
     ({"tests.test_a::test_0": None}, 0),
     (None, 5),
+    (None, 124),
+    (None, 130),
 ])
 def test_rerun_step_fails_unless_the_failed_test_passed_on_rerun(
         tmp_path: Path, rerun: dict | None, rerun_rc: int) -> None:
@@ -269,6 +296,9 @@ def test_rerun_step_fails_unless_the_failed_test_passed_on_rerun(
     assert result.returncode == 1
     assert len((tmp_path / "uv.log").read_text().splitlines()) == 1
     assert not (tmp_path / "work" / "flaky").exists()
+    assert f"Rerun did not pass (rerun exit code {rerun_rc})" in (tmp_path / "summary.md").read_text()
+    assert result.stderr == ""
+    assert ("::error::TESTS_BUDGET_EXHAUSTED:" in result.stdout) == (rerun_rc in (124, 130))
 
 
 # --- a real session with the real test guard: only failures its JUnit file accounts for are rerun ---------------
