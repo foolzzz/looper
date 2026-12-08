@@ -62,7 +62,7 @@ async def post(pool, intent_id, external_id):
                        intent_id, CHAT_A, external_id)
 
 
-def test_quote_from_another_chat_does_not_reach_the_intent(monkeypatch):
+def test_one_direct_chat_per_channel_intent_push_makes_external_id_identify_one_thread(monkeypatch):
     async def check(pool):
         await ready(pool)
         owned = await one_intent(pool)
@@ -81,12 +81,12 @@ def test_quote_from_another_chat_does_not_reach_the_intent(monkeypatch):
         assert QUOTE not in wrong and "I-" not in wrong
         assert await pool.fetchval("SELECT state FROM intents WHERE id = $1", owned) == "pending"
 
-        home = await reply(message("驳回", CHAT_A, quote=HOME))
+        home = await reply(message("驳回", CHAT_A, quote=QUOTE))
         assert home == "已驳回意图。"
-        assert await pool.fetchval("SELECT state FROM intents WHERE id = $1", other) == "rejected"
-
-        explicit = await reply(message(f"驳回 I-{owned}", CHAT_B))
-        assert explicit == "已驳回意图。"
         assert await pool.fetchval("SELECT state FROM intents WHERE id = $1", owned) == "rejected"
+
+        explicit = await reply(message(f"驳回 I-{other}", CHAT_B))
+        assert explicit == "已驳回意图。"
+        assert await pool.fetchval("SELECT state FROM intents WHERE id = $1", other) == "rejected"
 
     run_db(check, monkeypatch, timeout=40)
