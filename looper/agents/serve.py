@@ -1492,7 +1492,7 @@ async def _run_agent_system_watched(
             registry = ChannelRegistry(bus=bus)
             registry.outbound_gate = outbound_gate
             from . import body_delivery
-            body_delivery.bind_channels(registry)
+            body_delivery.bind_channels(registry, bus=bus, dashboard_url=dashboard_url)
 
         # Dispatch a signal queued during synchronous construction before any adapter starts.
         await asyncio.sleep(0)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -99,9 +99,8 @@ def test_thirty_six_thousand_characters_deliver_nine_parts_and_full_state():
         visible = user_visible(final, record)
         assert "Delivered 36000 characters in 9 parts." in visible
         assert "## Delivered\nWe delivered the complete document." in visible
-        from looper.agents.task_notice import NotifyChannel, notice_text
-        assert sent[0] == (notice_text("task-body", "task-body", "completed", visible, channel=NotifyChannel.TELEGRAM),
-                           idempotency_key("task-body", 1, "notice"))
+        assert sent[0][0].startswith("正在发送任务结果")
+        assert CLAIM not in sent[0][0]
 
     asyncio.run(main())
 
@@ -151,7 +150,7 @@ def test_part_four_fails_does_not_complete_and_resume_sends_the_rest(tmp_path, m
         assert record.failed_message == "part:4"
         assert (record.parts_sent, record.chars_sent) == (3, 12000)
         assert not agent._bus.publish.await_count
-        assert first[0][0].startswith("✅ 任务完成")
+        assert first[0][0].startswith("正在发送任务结果")
         assert _parts(first)[0][0].startswith("(1/9) ")
         part_keys = [key.rsplit(":", 1)[-1] for _, key in _parts(first)]
         assert part_keys[:3] == ["1", "2", "3"]
@@ -225,7 +224,7 @@ def test_a_partial_delivery_replaces_the_delivered_section_with_the_typed_statem
         shown = user_visible(final, record)
         statement = ("Sent 10 of 12 parts (40000 of 45000 characters). The rest is on the task page.")
         delivered, _, rest = shown.partition("## How to use")
-        assert delivered.strip() == f"## Delivered\n{statement}"
+        assert delivered == f"## Delivered\n{statement}\n\n"
         assert chinese in rest
         assert english in rest
         assert record.to_json()["state"] == "delivered_partial"
@@ -446,6 +445,7 @@ def test_a_failed_send_retries_on_the_outbound_schedule_then_stops(monkeypatch):
 
         async def note(text):
             notes.append(text)
+            return True
 
         monkeypatch.setattr(outbound.random, "uniform", lambda _low, _high: 1)
         monkeypatch.setattr(body_delivery, "_pause", pause)
@@ -545,7 +545,8 @@ def test_registry_post_marks_every_group_part_and_mentions_only_the_notice(tmp_p
                 seen.append((target.mention, target.kind, text, idempotency_key))
                 return PostReceipt(True)
 
-        monkeypatch.setattr("looper.agents.channels.registry.for_group", lambda text: f"GROUP:{text}")
+        guard = Mock(side_effect=lambda text: text)
+        monkeypatch.setattr("looper.agents.channels.registry.for_group", guard)
         registry = ChannelRegistry(MessageBus(runtime_root=tmp_path))
         registry._channels["channel-lark-1"] = Adapter()
         agent = SimpleNamespace(
@@ -557,7 +558,7 @@ def test_registry_post_marks_every_group_part_and_mentions_only_the_notice(tmp_p
         record = await deliver(agent, "z" * 4001, body_delivery._production_sender(agent, SimpleNamespace(
             origin_channel_id="channel-lark-1")), final_text="Group result.")
         assert record.state is DeliveryState.DELIVERED_FULL
-        assert seen and all(text.startswith("GROUP:") for _mention, _kind, text, _key in seen)
+        assert [call.args[0] for call in guard.call_args_list] == [item[2] for item in seen]
         mentions = [mention for mention, _kind, _text, key in seen]
         assert mentions[0] == "ou_requester"
         assert all(mention is None for mention in mentions[1:])
@@ -613,7 +614,7 @@ def test_restart_clears_the_stored_delivery_claim():
     assert "delivery = NULL" in tasks._RESET_FOR_RESTART
 
 
-def test_a_body_channel_goal_still_updates_the_snapshot_and_skips_a_second_send(tmp_path):
+def test_a_body_channel_goal_updates_the_snapshot_and_sends_the_original_notice(tmp_path):
     async def main():
         from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
         from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind
@@ -626,12 +627,244 @@ def test_a_body_channel_goal_still_updates_the_snapshot_and_skips_a_second_send(
         envelope = MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=MANAGER_ADDRESS, message_type=MessageType.GOAL_STATUS,
             payload={"goal_id": "goal-1", "task_id": "task-body", "status": "completed", "summary": "done",
-                     "body_channel": True, "notice_sent": True, "body_notice_key": "body:task-body:1:notice",
+                     "body_channel": True,
                      "notice": notice.payload()},
             correlation_id="c1", metadata={"origin_channel_id": "channel-telegram"},
         )
         await manager._handle_goal_status(envelope)
         assert manager._goal_snapshots["goal-1"].status == "completed"
-        assert manager._bus.publish.await_count == 0
+        assert manager._bus.publish.await_args.args[0].payload == notice.payload()
 
     asyncio.run(main())
+
+
+def test_opening_notice_resumes_at_second_piece(monkeypatch):
+    async def main():
+        # A split opening preserves the renderer's text and boundaries, including whitespace.
+        opening = "Sending in progress\n" + "A" * 4096 + "\nBranch and link"
+        monkeypatch.setattr(body_delivery, "opening_notice", lambda *args: opening)
+        monkeypatch.setattr(body_delivery, "_pause", AsyncMock())
+        from looper.agents.task_notice import split_message
+        pieces = split_message(opening, 4096)
+        calls = []
+        sender, _ = await _send_all(calls, fail_at="notice-2")
+        agent = SimpleNamespace(_task_id="split")
+        failed = await deliver(agent, "x" * 4001, sender, final_text="Result")
+        assert not failed.notice_sent
+        assert calls[0][0] == pieces[0]
+        assert calls[1][0] == pieces[1]
+
+        recovered = []
+        sender, _ = await _send_all(recovered)
+        restarted = SimpleNamespace(_task_id="split")
+        record = await deliver(restarted, "x" * 4001, sender, prior=failed, manual=True)
+        assert [text for text, key in recovered if ":notice" in key] == pieces[1:]
+        assert record.notice_sent
+
+    asyncio.run(main())
+
+
+def test_opening_notice_does_not_claim_completion(monkeypatch):
+    async def main():
+        monkeypatch.setattr(body_delivery, "_pause", AsyncMock())
+        calls = []
+        sender, _ = await _send_all(calls, fail_at=":1")
+        from looper.agents.task_notice import NotifyChannel, notice_text
+
+        dashboard_url = "https://dashboard.example.com"
+        monkeypatch.setattr(body_delivery, "_dashboard_url", dashboard_url, raising=False)
+        agent = SimpleNamespace(
+            _task_id="opening", _task_row={"title": "Long document", "run_no": 1,
+                                          "origin_channel_id": "channel-telegram",
+                                          "chat_id": "7", "chat_kind": "chat"})
+        record = await deliver(agent, "x" * 4001, sender,
+                               final_text="## Delivered\nEntire result delivered.")
+        assert record.state is DeliveryState.DELIVERY_FAILED
+        assert "正在发送" in calls[0][0]
+        assert "任务完成" not in calls[0][0]
+        assert "Entire result delivered" not in calls[0][0]
+        assert calls[0][0] == notice_text("opening", "Long document", "sending_body", None,
+                                          channel=NotifyChannel.TELEGRAM, dashboard_url=dashboard_url)
+        assert dashboard_url in calls[0][0]
+
+    asyncio.run(main())
+
+
+def test_false_operator_receipt_is_retried(monkeypatch):
+    async def main():
+        monkeypatch.setattr(body_delivery, "_pause", AsyncMock())
+        calls = []
+        sender, _ = await _send_all(calls, fail_at=":1")
+        notice = AsyncMock(side_effect=[False, True])
+        agent = SimpleNamespace(_task_id="notice", _operator_notice=notice)
+        failed = await deliver(agent, "x" * 4001, sender)
+        assert failed.operator_notified is False
+        notified = await deliver(agent, "x" * 4001, sender, prior=failed)
+        assert notified.operator_notified is True
+        assert notice.await_count == 2
+
+    asyncio.run(main())
+
+
+def test_group_replacement_does_not_deliver_the_body(tmp_path, monkeypatch):
+    from looper.agents.bus import MessageBus
+    from looper.agents.channels.base import PostReceipt
+    from looper.agents.channels.registry import ChannelRegistry
+
+    async def main():
+        monkeypatch.setattr("looper.agents.channels.registry.for_group",
+                            lambda text: "Withheld" if PART.match(text) else text)
+        adapter = SimpleNamespace(post=AsyncMock(return_value=PostReceipt(True)))
+        registry = ChannelRegistry(MessageBus(runtime_root=tmp_path))
+        registry._channels["channel-lark-1"] = adapter
+        agent = SimpleNamespace(
+            _task_id="group", _channels=registry,
+            _task_row={"origin_channel_id": "channel-lark-1", "run_no": 1,
+                       "chat_id": "oc_group", "chat_kind": "chat", "chat_group": True},
+        )
+        record = await deliver(agent, "x" * 4001, body_delivery._production_sender(agent, None))
+        assert record.state is DeliveryState.DELIVERY_FAILED
+        assert record.parts_sent == 0
+        assert [call.args[1] for call in adapter.post.await_args_list if call.args[1] == "Withheld"] == ["Withheld"]
+
+    asyncio.run(main())
+
+
+def test_manual_resend_reopens_outbox_and_finishes_live_planner(tmp_path, monkeypatch):
+
+    from looper.agents import chat_settings
+    from looper.agents.bus import MessageBus
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.outbound import ErrorClass, Gateway, OutboundProtocol, Outbox
+    from looper.agents.channels.registry import ChannelRegistry
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+    from looper.agents.channels.telegram_request import TelegramOutboxTransport, TelegramWriteError
+    from looper.db import task_delivery, tasks
+    from tests.db_support import run_db
+
+    async def check(pool):
+        await pool.execute("INSERT INTO projects (id, name) VALUES ('body-project', 'Body project')")
+        await tasks.create_task(task_id="task-body", requirement="Write", project_id="body-project")
+        row = {"run_no": 1, "title": "Document", "origin_channel_id": "channel-telegram",
+               "chat_id": "7", "chat_kind": "chat"}
+        body = "x" * 4001
+        monkeypatch.setattr(tasks, "get_task", AsyncMock(return_value=row))
+        monkeypatch.setattr(task_delivery, "load_step_summary", AsyncMock(return_value=body))
+        monkeypatch.setattr(body_delivery, "_pause", AsyncMock())
+        monkeypatch.setattr(chat_settings, "_outbound_enabled", True)
+        agent = _agent(tmp_path, monkeypatch)
+        events = agent._bus
+        bus = MessageBus(tmp_path)
+        registry = ChannelRegistry(bus)
+        adapter = TelegramChannelAdapter(bot_token="0:synthetic", allowlist=SenderAllowlist("channel-telegram", frozenset()))
+        registry._channels["channel-telegram"] = adapter
+        monkeypatch.setattr(body_delivery, "channels", registry)
+        monkeypatch.setattr(body_delivery, "_bus", bus, raising=False)
+        monkeypatch.setattr(bus, "publish", events.publish)
+        rejected = True
+        attempts = []
+
+        async def platform(*, text, **kwargs):
+            if PART.match(text):
+                attempts.append(text[1:4])
+                if rejected:
+                    raise TelegramWriteError("synthetic rejection", ErrorClass.REJECTED)
+            return SimpleNamespace(message_id=len(attempts) + 1)
+
+        adapter._app = SimpleNamespace(bot=SimpleNamespace(send_message=platform))
+        gateway = Gateway(adapter.channel_id)
+        adapter._channel_outbox = Outbox(adapter.channel_id, TelegramOutboxTransport(lambda: adapter._app.bot),
+                                         gateway, protocol=OutboundProtocol.TELEGRAM)
+        plan = agent._plan = _plan(body, final="## Delivered\nDocument")
+        try:
+            await agent._complete_plan(plan)
+            assert plan.status == "executing"
+            assert attempts
+            assert await pool.fetchval("SELECT count(*) FROM channel_outbox WHERE state = 'failed'") == 1
+            rejected = False
+            before = len(attempts)
+            record = await body_delivery.resend_missing("task-body")
+            assert attempts[before:] == ["1/2", "2/2"]
+            assert record.state is DeliveryState.DELIVERED_FULL
+            assert agent._delivery_record.state is DeliveryState.DELIVERY_FAILED
+            event = events.publish.await_args.args[0]
+            await agent._handle_event(event)
+            assert plan.status == "completed"
+        finally:
+            await adapter._channel_outbox.stop()
+            await gateway.stop()
+            await bus.shutdown()
+
+    run_db(check, monkeypatch)
+
+
+def test_default_contract_matches_main_snapshot():
+    from pathlib import Path
+
+    from looper.agents.tiers.planner_protocol import reply_contract
+
+    assert "what the task delivered" in reply_contract()
+    fixture = Path(__file__).parent / "fixtures/planner_contract_main.txt"
+    assert reply_contract().strip() == fixture.read_text().strip()
+
+
+def test_unreadable_delivery_stops_automatic_and_operator_sends(tmp_path, monkeypatch):
+    from looper.db import task_delivery, tasks
+
+    async def main():
+        agent = _agent(tmp_path, monkeypatch)
+        agent._task_row = {"run_no": 1, "chat_id": "7", "chat_kind": "chat",
+                           "origin_channel_id": "channel-telegram"}
+        agent._body_sender = AsyncMock(return_value=PartOutcome.SENT)
+        monkeypatch.setattr(tasks, "get_task", AsyncMock(return_value=agent._task_row))
+        monkeypatch.setattr(task_delivery, "load_step_summary", AsyncMock(return_value="x" * 4001))
+        monkeypatch.setattr(task_delivery, "read_delivery", AsyncMock(side_effect=OSError("unavailable")))
+        production_sender = AsyncMock(return_value=PartOutcome.SENT)
+        monkeypatch.setattr(body_delivery, "_production_sender", lambda agent, plan: production_sender)
+        plan = _plan("x" * 4001)
+        await agent._complete_plan(plan)
+        assert plan.status == "executing"
+        agent._body_sender.assert_not_awaited()
+        with pytest.raises(OSError, match="unavailable"):
+            await body_delivery.resend_missing(agent._task_id)
+        production_sender.assert_not_awaited()
+
+    asyncio.run(main())
+
+
+def test_operator_notice_distinguishes_rejection_active_claim_and_confirmation(monkeypatch):
+    from looper.agents import admission_notices, gate_service
+    from looper.agents.admission_notices import NoticeReceipt, operator_notice_receipt
+    from looper.agents.task_notice import NotifyTarget, TargetKind
+    from tests.db_support import run_db
+
+    async def check(pool):
+        dashboard = SimpleNamespace(channel_id="channel-web", target=NotifyTarget(TargetKind.WEB_SESSION, "thread"))
+        target = AsyncMock(side_effect=[None, dashboard, dashboard])
+        monkeypatch.setattr(gate_service, "dashboard_target", target)
+        sent = asyncio.Event()
+        release = asyncio.Event()
+
+        async def sender(*args, **kwargs):
+            sent.set()
+            await release.wait()
+            return True, None
+
+        notify = AsyncMock(side_effect=[(False, "synthetic rejection")])
+        monkeypatch.setattr(admission_notices, "_sender", notify)
+        key = "body-delivery:test:1:part:1"
+        assert await operator_notice_receipt(key, "stopped") is NoticeReceipt.NOT_SENT
+        assert await operator_notice_receipt(key, "stopped") is NoticeReceipt.NOT_SENT
+        notify.assert_awaited_once()
+        monkeypatch.setattr(admission_notices, "_sender", sender)
+        active = asyncio.create_task(operator_notice_receipt(key, "stopped"))
+        try:
+            async with asyncio.timeout(5):
+                await sent.wait()
+                assert await operator_notice_receipt(key, "stopped") is NoticeReceipt.NOT_SENT
+        finally:
+            release.set()
+            assert await active is NoticeReceipt.CONFIRMED
+        assert await operator_notice_receipt(key, "stopped") is NoticeReceipt.PREVIOUSLY_CONFIRMED
+
+    run_db(check, monkeypatch)

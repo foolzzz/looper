@@ -41,3 +41,72 @@ def test_delivery_column_is_nullable_and_rejects_an_unknown_state():
                 await conn.execute("""UPDATE tasks SET delivery = '{"state": "nope"}'::jsonb""")
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("payload", ["{}", '{"state": null}'])
+def test_delivery_requires_a_non_null_state(payload):
+    async def main():
+        async with fresh_connection() as conn:
+            await conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY)")
+            await conn.execute(task_delivery.fresh_ddl)
+            with pytest.raises(asyncpg.CheckViolationError):
+                await conn.execute("INSERT INTO tasks VALUES ('t', $1::jsonb)", payload)
+
+    asyncio.run(main())
+
+
+def test_old_run_cannot_write_delivery_after_restart(monkeypatch):
+    from looper.db import task_delivery as store
+
+    async def main():
+        async with fresh_connection() as conn:
+            await conn.execute("""
+                CREATE TABLE tasks (id TEXT PRIMARY KEY, run_no INTEGER, updated_at TIMESTAMPTZ)
+            """)
+            await conn.execute(task_delivery.fresh_ddl)
+            await conn.execute("INSERT INTO tasks (id, run_no) VALUES ('t', 2)")
+            monkeypatch.setattr(store, "get_pool", lambda: conn)
+            await store.write_delivery("t", {"state": "delivery_failed", "run_no": 1})
+            assert await store.read_delivery("t") is None
+
+    asyncio.run(main())
+
+
+def test_two_senders_with_the_same_snapshot_only_one_posts(monkeypatch):
+    from types import SimpleNamespace
+
+    from looper.agents.body_delivery import deliver
+    from looper.agents.delivery_state import PartOutcome
+    from looper.db import task_delivery as store
+
+    async def main():
+        async with fresh_connection() as conn:
+            await conn.execute("""
+                CREATE TABLE tasks (id TEXT PRIMARY KEY, run_no INTEGER, updated_at TIMESTAMPTZ)
+            """)
+            await conn.execute(task_delivery.fresh_ddl)
+            await conn.execute("INSERT INTO tasks (id, run_no) VALUES ('t', 1)")
+            monkeypatch.setattr(store, "get_pool", lambda: conn)
+            entered, release = asyncio.Event(), asyncio.Event()
+            calls = []
+
+            async def winner(text, *, key):
+                entered.set()
+                await release.wait()
+                return PartOutcome.SENT
+
+            async def loser(text, *, key):
+                calls.append(key)
+                return PartOutcome.SENT
+
+            first = asyncio.create_task(deliver(SimpleNamespace(_task_id="t"), "x" * 4001, winner))
+            try:
+                async with asyncio.timeout(5):
+                    await entered.wait()
+                    await deliver(SimpleNamespace(_task_id="t"), "x" * 4001, loser)
+            finally:
+                release.set()
+                await first
+            assert calls == []
+
+    asyncio.run(main())

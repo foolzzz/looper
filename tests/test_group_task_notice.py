@@ -159,16 +159,12 @@ def test_lark_stops_a_group_notice_at_the_part_that_fails(tmp_path: Path, lark_c
     assert not receipt.success and len(sent) == 1  # the first part is not sent again, nothing follows the failure
 
 
-def test_lark_splits_a_long_direct_notice_like_a_group(tmp_path: Path, lark_cli_stand_in: Path) -> None:
-    """A direct message uses the same 4,000-character split as a group. A short notice is still one message."""
+def test_lark_sends_a_long_direct_notice_as_one_message(tmp_path: Path, lark_cli_stand_in: Path) -> None:
     receipt = asyncio.run(_lark(tmp_path).deliver(_deliver(
         "lark", Notice(NotifyChannel.LARK, LARK_USER, LONG, channel_id="channel-lark"))))
     assert receipt.success
-    texts = [json.loads(line)[-1] for line in lark_cli_stand_in.read_text().splitlines()]
-    assert texts == split_message(LONG)
-    assert len(texts) > 1
-    assert all(len(text) <= GROUP_MESSAGE_CHARS for text in texts)
-    assert "\n".join(texts) == LONG
+    (argv,) = [json.loads(line) for line in lark_cli_stand_in.read_text().splitlines()]
+    assert argv[-1] == LONG
 
 
 class _Bot:

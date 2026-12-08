@@ -52,6 +52,19 @@ TELEGRAM_STOP_WAIT_SECONDS = 5
 STOP_CLEANUP_RESERVE_SECONDS = 0.1
 
 
+# None for ordinary traffic. A body send can reopen only the part it durably recorded as rejected.
+body_post_retry: ContextVar[bool | None] = ContextVar("body_post_retry", default=None)
+
+
+@contextlib.contextmanager
+def body_post(*, retry_rejected: bool):
+    token = body_post_retry.set(retry_rejected)
+    try:
+        yield
+    finally:
+        body_post_retry.reset(token)
+
+
 @dataclass
 class OutboxShutdownBudget:
     service_deadline: float = math.inf
@@ -613,7 +626,7 @@ class Outbox:
                            else PostOutcome.UNKNOWN)
 
     async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False,
-                   retry_rejected: bool = False, wait_for_terminal: bool = False):
+                   retry_rejected: bool = False, wait_for_terminal: bool = False, require_persistence: bool = False):
         if WriteKind(kind) not in {WriteKind.SEND, WriteKind.REPLY}:
             raise ValueError('outbox only accepts sends and replies')
         OutboxSource(source)
@@ -629,7 +642,7 @@ class Outbox:
             if wait_for_terminal:
                 logger.exception('could not persist an outbox answer; keeping it in the journal')
                 return PostReceipt(False, pending=True)
-            if replace_rejected or retry_rejected:
+            if require_persistence or replace_rejected or retry_rejected:
                 # Neither path may call the platform without a row this call could read. A replacement needs
                 # proof the previous payload was refused. A retry that cannot read the row may be looking at
                 # a send that already completed.

@@ -1277,6 +1277,17 @@ class PlannerAgent:
             # TASK_RESUME yet. New recovery runs must not be adopted as old ones.
             self._failure_bootstrap_events.append(envelope)
             return
+        if envelope.message_type is MessageType.SYSTEM_EVENT:
+            from ..body_delivery import RESUME_EVENT
+
+            if envelope.payload.get("type") == RESUME_EVENT:
+                plan = self._plan
+                record = getattr(self, "_delivery_record", None)
+                if (plan is not None and plan.status in _LIVE and plan.is_complete and record is not None
+                        and (record.run_no, record.body_sha256)
+                        == (envelope.payload.get("run_no"), envelope.payload.get("body_sha256"))):
+                    await self._complete_plan(plan)
+                return
         self._condition_attempts.clear()
         # The running run is read again for this event, once, before its first wait check.
         self._run_deadline = None
@@ -6917,12 +6928,9 @@ class PlannerAgent:
             summary += "\n\n" + workflows.process_record_summary(process)
         body_channel = bool(getattr(self, "_body_channel_pending", False))
         record = getattr(self, "_delivery_record", None)
-        notice_key = None
         if body_channel and record is not None:
-            from ..delivery_state import idempotency_key, user_visible
+            from ..delivery_state import user_visible
             summary = user_visible(summary, record)
-            if record.notice_sent:
-                notice_key = idempotency_key(self._task_id, record.run_no, "notice")
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
             target=TASK_ROUTER_ADDRESS,
@@ -6938,7 +6946,6 @@ class PlannerAgent:
                 **({"process_record": process, "delivery_summary": workflows.process_record_summary(process)}
                    if process is not None else {}),
                 **({"body_channel": True} if body_channel else {}),
-                **({"body_notice_key": notice_key, "notice_sent": True} if notice_key else {}),
             },
             correlation_id=plan.correlation_id,
             metadata={"origin_channel_id": plan.origin_channel_id},

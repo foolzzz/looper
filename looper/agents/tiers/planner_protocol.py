@@ -1811,7 +1811,7 @@ result. The message lists the decisions allowed now.
   one and your decision completes the task: an accept, or a replan with no
   new steps): the task's final summary for the user, each field a non-empty
   text: {{"delivered": "...", "how_to_use": "...", "verification": "...",
-  "open_issues": "..."}}: what the task produced, how to use it, the evidence
+  "open_issues": "..."}}: what the task delivered, how to use it, the evidence
   that it works (commands run and what they showed), and what is left open
   ("none" when nothing).
   Write final in the user's language; headings may stay as the protocol defines them.

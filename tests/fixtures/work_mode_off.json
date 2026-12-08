@@ -30,7 +30,6 @@
     "continues_schedule_session": false,
     "correlation_id": "",
     "created_at": "<timestamp>",
-    "delivery": null,
     "error": null,
     "fail_kind": null,
     "goal_id": "frozen-goal",

@@ -30,8 +30,16 @@ async def read_delivery(task_id: str) -> Any:
     return await get_pool().fetchval("SELECT delivery FROM tasks WHERE id = $1", task_id)
 
 
-async def write_delivery(task_id: str, payload: dict[str, Any]) -> None:
-    await get_pool().execute(
-        "UPDATE tasks SET delivery = $2::jsonb, updated_at = now() WHERE id = $1",
-        task_id, json.dumps(payload),
-    )
+async def write_delivery(task_id: str, payload: dict[str, Any], *,
+                         expected: dict[str, Any] | None = None) -> bool:
+    """Advance only the current run and the exact body and part state the caller read."""
+    return await get_pool().fetchval(
+        """
+        UPDATE tasks SET delivery = $2::jsonb, updated_at = now()
+        WHERE id = $1 AND run_no = $3
+          AND delivery IS NOT DISTINCT FROM $4::jsonb
+        RETURNING true
+        """,
+        task_id, json.dumps(payload), payload["run_no"],
+        json.dumps(expected) if expected is not None else None,
+    ) is True

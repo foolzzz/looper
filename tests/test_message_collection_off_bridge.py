@@ -17,10 +17,6 @@ FIXTURE = Path(__file__).parent / "fixtures/message_collection_off_bridge.json"
 
 # Keep the historical fixture reproducible and record intentional schema changes separately.
 UPDATED_TOOL_DIGESTS = {
-    # The final-summary guidance stays, with one word changed. The historical fixture stays the old pin.
-    "contract/planner": "a8d555df499325848450de0fe7032d31f6ce8bfdca4d2c7ce868ae900726bb8f",
-    "prompt/planner": "a72390ccabd51aad85dabf1d1ff5475f1599d962cd32e720f0c01f516351f646",
-    "process/planner": "3313a7f4a9545f655e2b47ed7c8b50f634eb543199a7e700897bf9dae3857a58",
     "tool/client/looper_task_create": "278646a1aa9d3040333d93ab096462aa0fd4c7dd51585a8f4b9cbc9620e1b9fe",
     "tool/manager/looper_task_create": "4bd0595f380fccb800d9502db18f359ad4294a9e22c29c19966e59abf051e9a3",
     "tool/client/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",

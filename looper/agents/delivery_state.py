@@ -16,9 +16,9 @@ MAX_CHARS = PART_CHARS * MAX_PARTS
 TELEGRAM_LIMIT = 4096
 
 _STATES = ("delivered_full", "delivered_partial", "delivery_failed", "not_applicable")
-_DELIVERED_SECTION = re.compile(r"^## Delivered\n.*?(?=^## |\Z)", re.MULTILINE | re.DOTALL)
+_DELIVERED_SECTION = re.compile(r"^## Delivered\n.*?(?=\n+(?=^## )|\Z)", re.MULTILINE | re.DOTALL)
 # Same cut as task_notice.lead: the first section ends at the next heading.
-_NEXT_SECTION = re.compile(r"\n(?=#{1,6} )")
+_NEXT_SECTION = re.compile(r"\n+(?=#{1,6} )")
 
 
 class DeliveryState(StrEnum):
@@ -32,6 +32,7 @@ class PartOutcome(StrEnum):
     SENT = "sent"
     FAILED = "failed"
     UNCERTAIN = "uncertain"
+    REPLACED = "replaced"
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,9 @@ class DeliveryRecord:
     operator_notified: bool = False
     notice_sent: bool = False
     attempts: int = 0
+    notice_parts_sent: int = 0
+    opening_parts: tuple[str, ...] = ()
+    replaced: bool = False
 
     def to_json(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -77,6 +81,12 @@ class DeliveryRecord:
             payload["notice_sent"] = True
         if self.attempts:
             payload["attempts"] = self.attempts
+        if self.notice_parts_sent:
+            payload["notice_parts_sent"] = self.notice_parts_sent
+        if self.opening_parts:
+            payload["opening_parts"] = list(self.opening_parts)
+        if self.replaced:
+            payload["replaced"] = True
         return payload
 
     @classmethod
@@ -109,6 +119,9 @@ class DeliveryRecord:
                 bool(raw.get("operator_notified")),
                 bool(raw.get("notice_sent")),
                 int(raw.get("attempts") or 0),
+                int(raw.get("notice_parts_sent") or 0),
+                tuple(raw.get("opening_parts") or ()),
+                bool(raw.get("replaced")),
             )
         except (KeyError, TypeError, ValueError):
             return None

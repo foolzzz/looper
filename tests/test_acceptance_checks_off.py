@@ -145,14 +145,7 @@ def test_default_off_fixture_was_generated_from_main(tmp_path):
     baseline = _main_modules(BASELINE["main_revision"])
     outputs = _outputs(baseline, tmp_path)
     assert _hashes(outputs) == BASELINE["sha256"]
-    # The pin stays the public main revision. Planner text is frozen from the current
-    # contract, which differs from that revision by one word in the final-summary guidance.
-    current = SimpleNamespace(planner=planner, protocol=planner_protocol, prompt=system_prompt,
-                              tasks=tasks, worker=worker)
-    current_outputs = _outputs(current, tmp_path)
-    for name in _PLANNER_TEXT:
-        assert outputs[name].replace("what the task delivered", "what the task produced") == current_outputs[name]
-    _assert_planner_text(current_outputs)
+    _assert_planner_text(outputs)
     assert baseline.plans._SAVE_STEP == BASELINE["step_insert_sql"]
     for status, arguments in BASELINE["step_arguments"].items():
         assert _json(baseline.plans._step_args("task-off", baseline.planner._step_row(

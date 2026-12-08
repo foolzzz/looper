@@ -388,7 +388,7 @@ def test_a_restart_within_the_same_pause_sends_no_second_alert(monkeypatch, rese
 
     claimed: set[str] = set()
 
-    async def claim(key, value):
+    async def claim_missing(key, value):
         if key in claimed:
             return False
         claimed.add(key)
@@ -400,7 +400,8 @@ def test_a_restart_within_the_same_pause_sends_no_second_alert(monkeypatch, rese
         sends.append((idempotency_key, text))
         return True, None
 
-    monkeypatch.setattr(system_settings, "claim", claim)
+    monkeypatch.setattr(system_settings, "claim_missing", claim_missing)
+    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value={}))
     monkeypatch.setattr(system_settings, "put_settings", AsyncMock())
     monkeypatch.setattr(gate_service, "dashboard_target", AsyncMock(return_value=SimpleNamespace(
         channel_id="dashboard", target=SimpleNamespace(id="operator-chat", group=False))))

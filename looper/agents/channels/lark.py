@@ -951,8 +951,7 @@ class LarkChannelAdapter(ChannelAdapter):
                 text, flags=re.MULTILINE)
             # A group notice carries the whole summary: several messages in order, the first @-mentioning the
             # requester. A part that fails ends the notice; the parts before it are not sent again.
-            # A direct message uses the same 4,000-character split as a group. A short notice stays one part.
-            parts = split_message(rendered)
+            parts = split_message(rendered) if target.group else [rendered]
             message_id = None
             for number, part in enumerate(parts):
                 key = f"notice:{number}"
@@ -1067,8 +1066,6 @@ class LarkChannelAdapter(ChannelAdapter):
                 destination = {"user_id": chat}
             else:
                 raise LarkCliError("notification target must be a Lark chat ID (oc_) or user open ID (ou_)")
-            # Body delivery posts through the registry and does not call notify, so this path does not
-            # special-case a body key. A keyed notify is still split like any other keyed notify.
             parts = split_message(text) if idempotency_key else [text]
             gated = self._outbound_on()
             message_id = None

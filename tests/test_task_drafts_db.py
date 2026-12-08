@@ -407,5 +407,6 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
                 return value
             return replacements.get(str(value), str(value))
         assert _canonical(normalize(result)) == _canonical(frozen["create_result"])
+        assert row.pop("delivery") is None
         assert _canonical(normalize(row)) == _canonical(frozen["create_row"])
     run_db(check, monkeypatch)

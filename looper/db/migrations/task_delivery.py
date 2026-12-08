@@ -7,6 +7,7 @@ ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_delivery_check;
 ALTER TABLE tasks ADD CONSTRAINT tasks_delivery_check CHECK (
     delivery IS NULL OR (
         jsonb_typeof(delivery) = 'object'
+        AND delivery->>'state' IS NOT NULL
         AND delivery->>'state' IN (
             'delivered_full', 'delivered_partial', 'delivery_failed', 'not_applicable'
         )

@@ -27,7 +27,6 @@ from .delivery_state import (
     opens_body,
     parts_total_for,
     prefixed,
-    user_visible,
 )
 
 from .task_notice import (
@@ -47,23 +46,14 @@ Save = Callable[[DeliveryRecord], Awaitable[None]]
 
 # Set from serve once the channel registry exists. Tests inject ``agent._body_sender`` or ``agent._channels``.
 channels = None
-
-# Process-local keys of notices this process already handed to a channel. The manager still updates its snapshot
-# and still walks the notification branches; it skips only a second platform send of the same key.
-_handed_notices: set[str] = set()
-
-
-def bind_channels(registry) -> None:
-    global channels
-    channels = registry
+_bus = None
+_dashboard_url = ""
+RESUME_EVENT = "body_delivery_resumed"
 
 
-def remember_notice(key: str) -> None:
-    _handed_notices.add(key)
-
-
-def notice_handed(key: str | None) -> bool:
-    return bool(key) and key in _handed_notices
+def bind_channels(registry, *, bus=None, dashboard_url: str = "") -> None:
+    global channels, _bus, _dashboard_url
+    channels, _bus, _dashboard_url = registry, bus, dashboard_url
 
 
 @dataclass(frozen=True)
@@ -100,6 +90,8 @@ def _normalize(outcome) -> PartOutcome:
     if isinstance(outcome, PartOutcome):
         return outcome
     if isinstance(outcome, PostReceipt):
+        if outcome.replaced:
+            return PartOutcome.REPLACED
         outcome = outcome.result
     value = getattr(outcome, "value", outcome)
     if value in (PartOutcome.SENT.value, "sent", True):
@@ -128,9 +120,6 @@ async def _stored_body(task_id: str, fallback: str) -> str:
         loaded = await task_delivery.load_step_summary(task_id)
     except PoolNotInitializedError:
         return fallback
-    except Exception:
-        logger.warning("task %s: cannot read the stored step summary", task_id, exc_info=True)
-        return fallback
     return loaded if isinstance(loaded, str) and loaded else fallback
 
 
@@ -143,9 +132,6 @@ async def _load_row(agent):
     try:
         return await db_tasks.get_task(agent._task_id)
     except PoolNotInitializedError:
-        return None
-    except Exception:
-        logger.warning("task %s: cannot read its notice target", agent._task_id, exc_info=True)
         return None
 
 
@@ -162,36 +148,40 @@ def _run_no_of(row, agent) -> int:
 
 
 async def _prior(agent) -> DeliveryRecord | None:
-    current = getattr(agent, "_delivery_record", None)
-    if isinstance(current, DeliveryRecord):
-        return current
     from ..db import task_delivery
 
     try:
         raw = await task_delivery.read_delivery(agent._task_id)
     except PoolNotInitializedError:
-        return None
-    except Exception:
-        logger.warning("task %s: cannot read its delivery state", agent._task_id, exc_info=True)
-        return None
-    return DeliveryRecord.from_json(raw)
+        if _bus is not None:
+            raise
+        return getattr(agent, "_delivery_record", None)
+    record = DeliveryRecord.from_json(raw)
+    if raw is not None and record is None:
+        raise ValueError("cannot interpret the stored delivery state")
+    return record
 
 
-async def _persist(agent, record: DeliveryRecord, save: Save | None) -> None:
-    """Store ``record`` before the caller continues. A database error stops the delivery."""
-    agent._delivery_record = record
+class _ClaimLost(Exception):
+    pass
+
+
+async def _persist(agent, record: DeliveryRecord, save: Save | None, expected: DeliveryRecord | None) -> None:
+    """Keep the durable snapshot authoritative, including if another sender wins the update."""
     if save is not None:
         await save(record)
-        return
-    from ..db import task_delivery
+    else:
+        from ..db import task_delivery
 
-    try:
-        await task_delivery.write_delivery(agent._task_id, record.to_json())
-    except PoolNotInitializedError:
-        return
-    except Exception:
-        logger.warning("task %s: cannot store its delivery state", agent._task_id, exc_info=True)
-        raise
+        try:
+            wrote = await task_delivery.write_delivery(agent._task_id, record.to_json(),
+                                                       expected=expected.to_json() if expected else None)
+            if not wrote:
+                raise _ClaimLost
+        except PoolNotInitializedError:
+            if _bus is not None:
+                raise
+    agent._delivery_record = record
 
 
 def _record(body: str, *, run_no: int, state: DeliveryState = DeliveryState.DELIVERY_FAILED,
@@ -211,42 +201,21 @@ def _binds(prior: DeliveryRecord | None, body: str, run_no: int) -> bool:
     return prior.body_sha256 == body_digest(body)
 
 
-def _prospective(body: str, run_no: int) -> DeliveryRecord:
-    """The state a send of every slice would record. Known from the length, before any send."""
-    slices = body_slices(body)
-    state = (DeliveryState.DELIVERED_FULL if len(body) <= delivery_state.MAX_CHARS
-             else DeliveryState.DELIVERED_PARTIAL)
-    return _record(body, run_no=run_no, state=state, parts_sent=len(slices),
-                   chars_sent=min(len(body), delivery_state.MAX_CHARS))
+def opening_notice(agent) -> str:
+    """Use the normal notice renderer and task link for an in-progress delivery."""
+    from ..db.tasks import task_name
 
-
-def opening_notice(agent, summary: str) -> str:
-    """The end-of-task notice the router would build, or the web end line when the task has a web thread.
-
-    ``summary`` already carries the delivery fact at the end of its first section when this run expects one.
-    """
-    task_id = agent._task_id
     row = getattr(agent, "_task_row", None) or {}
     plan = getattr(agent, "_delivery_plan", None)
-    thread = row.get("origin_thread") if isinstance(row, Mapping) else None
-    title = ""
-    if isinstance(row, Mapping) and isinstance(row.get("title"), str):
-        title = row["title"]
-    if not title and plan is not None:
-        title = getattr(plan, "requirement", "") or ""
-    name = title or task_id
-    if isinstance(thread, str) and thread:
-        return web_end_text("completed", title or name, summary)
-    origin = None
-    if isinstance(row, Mapping):
-        origin = row.get("origin_channel_id")
-    if not origin and plan is not None:
-        origin = getattr(plan, "origin_channel_id", None)
-    channel = notify_channel(origin) or NotifyChannel.TELEGRAM
-    target = NotifyTarget.from_columns(row) if isinstance(row, Mapping) else None
-    group = bool(target and target.group)
-    extra = getattr(agent, "_branch_line", None)
-    return notice_text(task_id, name, "completed", summary, channel=channel, extra=extra, group=group)
+    name = task_name(title=row.get("title"), goal_id=row.get("goal_id"),
+                     requirement=row.get("requirement") or getattr(plan, "requirement", ""),
+                     task_id=agent._task_id)
+    if row.get("origin_thread"):
+        return web_end_text("sending_body", name, "")
+    channel = notify_channel(row.get("origin_channel_id") or getattr(plan, "origin_channel_id", None))
+    target = NotifyTarget.from_columns(row)
+    return notice_text(agent._task_id, name, "sending_body", None, channel=channel or NotifyChannel.TELEGRAM,
+                       dashboard_url=_dashboard_url, group=bool(target and target.group))
 
 
 async def _tell_operator(agent, record: DeliveryRecord) -> DeliveryRecord:
@@ -255,25 +224,19 @@ async def _tell_operator(agent, record: DeliveryRecord) -> DeliveryRecord:
         return record
     text = failure_reason(record)
     hook = getattr(agent, "_operator_notice", None)
-    notified = False
     if hook is not None:
-        await hook(text)
-        notified = True
+        notified = await hook(text) is True
     else:
         from ..db.connection import get_pool
+        from .admission_notices import NoticeReceipt, operator_notice_receipt
 
         try:
             get_pool()
         except PoolNotInitializedError:
-            notified = False
-        else:
-            try:
-                from .admission_notices import operator_notice
-                await operator_notice(f"body-delivery:{agent._task_id}:{record.run_no}:{record.failed_message}", text)
-                notified = True
-            except Exception:
-                logger.warning("task %s: cannot notify the operator of a failed body delivery", agent._task_id,
-                               exc_info=True)
+            return record
+        receipt = await operator_notice_receipt(
+            f"body-delivery:{agent._task_id}:{record.run_no}:{record.failed_message}", text)
+        notified = receipt in (NoticeReceipt.CONFIRMED, NoticeReceipt.PREVIOUSLY_CONFIRMED)
     if not notified:
         return record
     return replace(record, operator_notified=True)
@@ -287,22 +250,36 @@ async def deliver(agent, body: str, sender: Send, *, final_text: str = "", prior
     the user restarted, so this run's result is this run's delivery. ``manual`` re-sends failed or missing parts
     after automatic retries are exhausted, and still does not resend a sent or unconfirmed part.
     """
+    run_no = int(run_no if run_no is not None else _run_no_of(getattr(agent, "_task_row", None), agent))
+    try:
+        return await _deliver(agent, body, sender, final_text, prior, save, run_no, manual)
+    except _ClaimLost:
+        return _record(body, run_no=run_no, uncertain=True)
+
+
+async def _deliver(agent, body, sender, final_text, prior, save, run_no, manual) -> DeliveryRecord:
     from .channels import outbound
 
     slices = body_slices(body)
     count = len(slices)
-    run_no = int(run_no if run_no is not None else _run_no_of(getattr(agent, "_task_row", None), agent))
     bound = prior if _binds(prior, body, run_no) else None
 
+    expected = prior
+
     async def keep(record: DeliveryRecord) -> DeliveryRecord:
-        await _persist(agent, record, save)
+        nonlocal expected
+        await _persist(agent, record, save, expected)
+        expected = record
         return record
 
+    if prior is not None and bound is None and prior.run_no >= run_no:
+        # This run already claimed a different or unverifiable body.
+        return _record(body, run_no=run_no, uncertain=True)
     if bound is not None and bound.inflight:
-        # The process stopped after the in-flight write and before the resolved one. Do not send it again.
-        stopped = replace(bound, state=DeliveryState.DELIVERY_FAILED, uncertain=True,
-                          failed_message=bound.failed_message or bound.inflight)
-        return await keep(stopped)
+        # This can be a live sender or a crash. Neither allows another send or write.
+        return replace(bound, uncertain=True, failed_message=bound.failed_message or bound.inflight)
+    if bound is not None and bound.replaced:
+        return bound
     if bound is not None and bound.uncertain:
         return bound
     if bound is not None and bound.state in (DeliveryState.DELIVERED_FULL, DeliveryState.DELIVERED_PARTIAL):
@@ -322,62 +299,56 @@ async def deliver(agent, body: str, sender: Send, *, final_text: str = "", prior
         start = 1
     parts_sent = bound.parts_sent if bound is not None and start > 1 else 0
     chars_sent = bound.chars_sent if bound is not None and start > 1 else 0
-    notice_sent = bool(bound and bound.notice_sent and start > 1)
-    attempts = bound.attempts if bound is not None and start > 1 else 0
-    base_notice = bool(bound and bound.notice_sent)
+    notice_sent = bool(bound and bound.notice_sent)
+    notice_parts_sent = bound.notice_parts_sent if bound else 0
+    opening_parts = bound.opening_parts if bound else ()
+    if not opening_parts and not notice_sent and start == 1 and (final_text or getattr(agent, "_task_row", None)):
+        opening_parts = tuple(split_message(opening_notice(agent), delivery_state.TELEGRAM_LIMIT))
+    attempts = bound.attempts if bound and not manual else 0
 
-    def stamp(**kwargs) -> DeliveryRecord:
-        return _record(
-            body, run_no=run_no, parts_sent=kwargs.get("parts_sent", parts_sent),
-            chars_sent=kwargs.get("chars_sent", chars_sent), failed_part=kwargs.get("failed_part"),
-            uncertain=kwargs.get("uncertain", False), inflight=kwargs.get("inflight"),
-            failed_message=kwargs.get("failed_message"), state=kwargs.get("state", DeliveryState.DELIVERY_FAILED),
-            operator_notified=kwargs.get("operator_notified", False),
-            notice_sent=kwargs.get("notice_sent", notice_sent), attempts=kwargs.get("attempts", attempts),
-        )
+    def stamp(*, inflight: str | None = None, failed_part: int | None = None,
+              failed_message: str | None = None, uncertain: bool = False, replaced: bool = False) -> DeliveryRecord:
+        record = _record(body, run_no=run_no, parts_sent=parts_sent, chars_sent=chars_sent, failed_part=failed_part,
+                         uncertain=uncertain, inflight=inflight, failed_message=failed_message, notice_sent=notice_sent,
+                         attempts=attempts)
+        return replace(record, notice_parts_sent=notice_parts_sent, opening_parts=opening_parts, replaced=replaced)
 
     async def one(name: str, text: str, *, failed_part: int | None = None) -> tuple[PartOutcome, DeliveryRecord]:
-        """Persist the in-flight name, send, then resolve. An explicit rejection retries; uncertain stops."""
+        """Claim the exact snapshot before asking the platform to send this message."""
         nonlocal attempts
-        part: int | str = int(name.split(":", 1)[1]) if name.startswith("part:") else name
+        part: int | str = int(name.removeprefix("part:")) if name.startswith("part:") else name
         key = idempotency_key(agent._task_id, run_no, part)
-        current = stamp(inflight=name, failed_message=None, failed_part=None)
-        await keep(current)
         while True:
+            retry = expected is not None and expected.failed_message == name
+            await keep(stamp(inflight=name, failed_message=name if retry else None, failed_part=failed_part))
             try:
-                outcome = _normalize(await sender(text, key=key))
+                with outbound.body_post(retry_rejected=retry):
+                    outcome = _normalize(await sender(text, key=key))
             except Exception:
-                uncertain = stamp(inflight=name, uncertain=True, failed_message=name, failed_part=failed_part)
-                await keep(uncertain)
+                await keep(stamp(inflight=name, uncertain=True, failed_message=name, failed_part=failed_part))
                 raise
             if outcome is PartOutcome.SENT:
-                return outcome, stamp(inflight=None)
+                return outcome, stamp()
             if outcome is PartOutcome.UNCERTAIN:
-                uncertain = stamp(inflight=name, uncertain=True, failed_message=name)
-                return outcome, await keep(uncertain)
+                return outcome, await keep(stamp(inflight=name, uncertain=True, failed_message=name))
+            if outcome is PartOutcome.REPLACED:
+                return outcome, await keep(stamp(failed_part=failed_part, failed_message=name, replaced=True))
             attempts += 1
-            failed = stamp(inflight=None, failed_part=failed_part, failed_message=name, attempts=attempts)
-            await keep(failed)
+            failed = await keep(stamp(failed_part=failed_part, failed_message=name))
             if attempts >= sends:
-                failed = await _tell_operator(agent, failed)
-                return outcome, await keep(failed)
+                return outcome, await keep(await _tell_operator(agent, failed))
             await _pause(outbound.backoff(attempts))
-            await keep(stamp(inflight=name, failed_part=failed_part, failed_message=name, attempts=attempts))
 
-    if start == 1 and not base_notice:
-        prospective = _prospective(body, run_no)
-        shown = user_visible(final_text, prospective)
-        notice = opening_notice(agent, shown) if shown else ""
-        pieces = split_message(notice, delivery_state.TELEGRAM_LIMIT) if len(notice) > delivery_state.TELEGRAM_LIMIT else ([notice] if notice else [])
-        for index, piece in enumerate(pieces):
+    if start == 1 and not notice_sent:
+        for index in range(notice_parts_sent, len(opening_parts)):
             part_name = "notice" if index == 0 else f"notice-{index + 1}"
-            outcome, record = await one(part_name, piece)
+            outcome, record = await one(part_name, opening_parts[index])
             if outcome is not PartOutcome.SENT:
                 return record
-            notice_sent = True
+            notice_parts_sent = index + 1
+            notice_sent = notice_parts_sent == len(opening_parts)
             attempts = 0
-            remember_notice(idempotency_key(agent._task_id, run_no, part_name))
-            await keep(stamp(notice_sent=True))
+            await keep(stamp())
 
     if start <= count:
         capped = min(len(body), delivery_state.MAX_CHARS)
@@ -395,8 +366,7 @@ async def deliver(agent, body: str, sender: Send, *, final_text: str = "", prior
              else DeliveryState.DELIVERED_PARTIAL)
     # chars_sent counts original slice characters. Fence markers are extra and are not part of the body budget.
     chars_sent = min(len(body), delivery_state.MAX_CHARS) if parts_sent == count else chars_sent
-    prospective = _record(body, run_no=run_no, state=state, parts_sent=count, chars_sent=chars_sent,
-                          notice_sent=notice_sent)
+    prospective = replace(stamp(), state=state, parts_sent=count, chars_sent=chars_sent, attempts=0)
     line = code_line(prospective)
     part_name = "pointer" if state is DeliveryState.DELIVERED_PARTIAL else "line"
     if line and start <= count + 1:
@@ -415,24 +385,28 @@ async def prepare(agent, plan) -> Prepared:
     memory = step_summary(plan)
     if not opens_body(memory):
         return Prepared(None, False)
-    body = await _stored_body(agent._task_id, memory)
-    if not opens_body(body):
-        return Prepared(None, False)
-    row = await _load_row(agent)
-    if row is not None:
-        agent._task_row = row
-    agent._delivery_plan = plan
-    run_no = _run_no_of(row, agent)
-    prior = await _prior(agent)
+    run_no = _run_no_of(getattr(agent, "_task_row", None), agent)
+    try:
+        body = await _stored_body(agent._task_id, memory)
+        if not opens_body(body):
+            return Prepared(None, False)
+        row = await _load_row(agent)
+        if row is not None:
+            agent._task_row = row
+        agent._delivery_plan = plan
+        run_no = _run_no_of(row, agent)
+        prior = await _prior(agent)
+    except Exception:
+        logger.warning("task %s: cannot read its delivery inputs", agent._task_id, exc_info=True)
+        return Prepared(_record(memory, run_no=run_no, uncertain=True), True)
     if row is not None and not has_target(row):
         record = _record(body, run_no=run_no, state=DeliveryState.NOT_APPLICABLE)
-        await _persist(agent, record, None)
+        try:
+            await _persist(agent, record, None, prior)
+        except _ClaimLost:
+            return Prepared(_record(body, run_no=run_no, uncertain=True), True)
         return Prepared(record, False)
     sender = getattr(agent, "_body_sender", None) or _production_sender(agent, plan)
-    if sender is None:
-        record = _record(body, run_no=run_no, failed_part=1, failed_message="part:1")
-        await _persist(agent, record, None)
-        return Prepared(record, True)
     final_text = plan.final_summary or ""
     record = await deliver(agent, body, sender, final_text=final_text, prior=prior, run_no=run_no)
     return Prepared(record, record.state is DeliveryState.DELIVERY_FAILED)
@@ -478,15 +452,23 @@ async def resend_missing(task_id: str) -> DeliveryRecord:
     if not row:
         raise LookupError(task_id)
     body = await task_delivery.load_step_summary(task_id) or ""
-    prior = DeliveryRecord.from_json(await task_delivery.read_delivery(task_id))
-    agent = SimpleNamespace(_task_id=task_id, _task_row=dict(row), _delivery_record=prior,
-                            _run_no=int(row.get("run_no") or 1), _channels=channels, _bus=None)
+    agent = SimpleNamespace(_task_id=task_id, _task_row=dict(row),
+                            _run_no=int(row.get("run_no") or 1), _channels=channels)
+    prior = await _prior(agent)
     if not has_target(row):
         record = _record(body, run_no=agent._run_no, state=DeliveryState.NOT_APPLICABLE)
-        await _persist(agent, record, None)
+        await _persist(agent, record, None, prior)
         return record
     if not opens_body(body):
         raise ValueError("task has no long body to re-send")
     plan = SimpleNamespace(origin_channel_id=row.get("origin_channel_id"), correlation_id=None, final_summary="")
     sender = _production_sender(agent, plan)
-    return await deliver(agent, body, sender, prior=prior, run_no=agent._run_no, manual=True)
+    record = await deliver(agent, body, sender, prior=prior, run_no=agent._run_no, manual=True)
+    if _bus is not None and record.state in (DeliveryState.DELIVERED_FULL, DeliveryState.DELIVERED_PARTIAL):
+        from .message import TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType, planner_address
+
+        await _bus.publish(MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS, target=planner_address(task_id), message_type=MessageType.SYSTEM_EVENT,
+            payload={"type": RESUME_EVENT, "run_no": record.run_no, "body_sha256": record.body_sha256},
+        ))
+    return record

@@ -305,6 +305,7 @@ class ChannelRegistry:
                                               external_id=None, outcome=PostOutcome.REJECTED.value,
                                               dedupe_key=record_key)
             return PostReceipt(False, error=self._not_running(channel_id), outcome=PostOutcome.REJECTED)
+        original = text
         if target.group:
             text = for_group(text)
         await store_body(proactive, text, channel_id=channel_id, chat=target.id,
@@ -323,7 +324,7 @@ class ChannelRegistry:
             turn_metrics.record_proactive(proactive, channel_id=channel_id, chat=target.id, group=target.group,
                                           external_id=receipt.external_ids[0] if receipt.external_ids else None,
                                           outcome=receipt.result.value, dedupe_key=record_key)
-        return receipt
+        return replace(receipt, replaced=True) if text != original else receipt
 
     async def post_card(self, channel_id: str, target: NotifyTarget, card: Any, *,
                         reply_to: str | None = None, idempotency_key: str | None = None,

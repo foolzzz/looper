@@ -47,3 +47,11 @@ async def claim(key: str, value: str, *, pool: asyncpg.Pool | None = None) -> bo
         "INSERT INTO system_settings (key, value) VALUES ($1, $2) "
         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now() "
         "WHERE system_settings.value <> EXCLUDED.value RETURNING true", key, value) is True
+
+
+async def claim_missing(key: str, value: str) -> bool:
+    """Claim an absent key without overwriting an active claim or a confirmed receipt."""
+    return await get_pool().fetchval(
+        "INSERT INTO system_settings (key, value) VALUES ($1, $2) "
+        "ON CONFLICT (key) DO NOTHING RETURNING true", key, value,
+    ) is True

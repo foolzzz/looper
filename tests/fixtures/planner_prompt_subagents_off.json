@@ -1,4 +1,4 @@
 {
  "note": "sha256 of the Planner system prompt with the sub-agents switch off and the explorer tools wired; the bytes the base branch produced before this feature (checked against it when recorded). Update only when the prompt changes on purpose.",
- "sha256": "fb45a4bc44aff25e7e429943318b9e422f90c7086ea70c10f0dbc8e1f5b0a4e5"
+ "sha256": "cca7d98d48853045196be9bb29afa7feb466caf05df777450ccb7fbedcd4b39b"
 }

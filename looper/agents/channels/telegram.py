@@ -375,9 +375,15 @@ class TelegramChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=f"not a Telegram message id: {reply_to!r}", outcome=PostOutcome.REJECTED)
         sent: list[str] = []
         text = self._redact(text)
-        if chat_settings.outbound_enabled():
+        from .outbound import body_post_retry
+
+        retry_rejected = body_post_retry.get()
+        if retry_rejected is not None and self._channel_outbox is None:
+            return PostReceipt(False, outcome=PostOutcome.REJECTED, error="body outbox unavailable")
+        if retry_rejected is not None or chat_settings.outbound_enabled():
             return await self._outbox_messages(str(chat), text, key=idempotency_key,
-                                               reply_to=reply, source=OutboxSource.POST)
+                                               reply_to=reply, source=OutboxSource.POST,
+                                               retry_rejected=retry_rejected)
         try:
             for chunk in self._outbound_chunks(text, idempotency_key):
                 extra = ({"reply_to_message_id": reply, "allow_sending_without_reply": True}
@@ -689,7 +695,7 @@ class TelegramChannelAdapter(ChannelAdapter):
     async def _outbox_messages(self, chat: str, text: str, *, key: str | None = None,
                                message_id: str | None = None, reply_to: int | None = None,
                                source: OutboxSource, formatted: bool = False,
-                               wait_for_terminal: bool = False) -> PostReceipt:
+                               wait_for_terminal: bool = False, retry_rejected: bool | None = None) -> PostReceipt:
         from telegram.constants import ParseMode
 
         assert self._channel_outbox is not None
@@ -709,6 +715,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             opts = {"wait_for_terminal": True} if wait_for_terminal else {}
             if wait_for_terminal:
                 body["answer_preview"] = first_line(text)
+            if retry_rejected is not None:
+                opts.update(require_persistence=True, retry_rejected=retry_rejected)
             receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source, **opts)
             if formatted and receipt.result == PostOutcome.REJECTED:
                 body.pop('parse_mode')

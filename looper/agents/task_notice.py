@@ -172,6 +172,8 @@ def web_end_text(status: str, title: str, summary: str, delivery_summary: str = 
         summary = summary[:head_size] + marker + tail
     if delivery_summary:
         summary += "\n\n" + delivery_summary
+    if status == "sending_body":
+        return f"任务「{title}」正在发送结果。"
     if status == "completed":
         return f"任务「{title}」已完成：{summary}"
     if status == "failed":
@@ -196,6 +198,8 @@ def notice_text(task_id: str, name: str, status: str, summary: str | None, *, ch
     flat = " ".join(name.split())
     shown = (flat if len(flat) <= NAME_CHARS else f"{flat[:NAME_CHARS]}…") or task_id
     head = "✅ 任务完成" if db_tasks.task_group(status) is db_tasks.TaskGroup.COMPLETED else "❌ 任务失败"
+    if status == "sending_body":
+        head = "正在发送任务结果"
     lines = [f"{head} · {shown}"]
     if group:
         # The persisted summary already ends with the delivery summary, which follows once below.

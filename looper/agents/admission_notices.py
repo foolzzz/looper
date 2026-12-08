@@ -3,6 +3,7 @@
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 import logging
+from enum import StrEnum
 
 from ..db import profile_registry, provider_limits, system_settings
 
@@ -99,22 +100,35 @@ async def pause_alert(
     return await operator_notice(f"{kind}:{provider_id}:{label}:{episode}", text)
 
 
+class NoticeReceipt(StrEnum):
+    CONFIRMED = "confirmed"
+    PREVIOUSLY_CONFIRMED = "previously_confirmed"
+    NOT_SENT = "not_sent"
+
+
 async def operator_notice(key: str, text: str) -> bool:
-    """Send ``text`` to the operator's dashboard chat once per ``key`` (the claim row); an unsent claim is released.
-    Never raises; False when nothing was sent now (no sender or chat yet, already sent, or a failed send)."""
+    """Whether this call sent the operator notice."""
+    return await operator_notice_receipt(key, text) is NoticeReceipt.CONFIRMED
+
+
+async def operator_notice_receipt(key: str, text: str) -> NoticeReceipt:
+    """Send once per key, with an atomic claim distinct from a confirmed receipt."""
     from .gate_service import dashboard_target
 
     claimed = sent = False
     try:
+        if not (claimed := await system_settings.claim_missing(key, "sending")):
+            stored = (await system_settings.get_settings([key])).get(key)
+            return (NoticeReceipt.PREVIOUSLY_CONFIRMED if stored == "sent" else NoticeReceipt.NOT_SENT)
         chat = await dashboard_target()
-        if _sender is None or chat is None:
-            return False
-        claimed = await system_settings.claim(key, "sent")
-        if not claimed:
-            return False
-        sent, error = await _sender(chat.channel_id, chat.target.id, text, group=chat.target.group,
-                                    idempotency_key=key)
-        if not sent:
+        sender = _sender
+        if sender is None or chat is None:
+            return NoticeReceipt.NOT_SENT
+        sent, error = await sender(chat.channel_id, chat.target.id, text, group=chat.target.group,
+                                   idempotency_key=key)
+        if sent:
+            await system_settings.put_settings({key: "sent"})
+        else:
             logger.error("cannot send operator notice %s: %s", key, error)
     except Exception:
         logger.error("cannot deliver operator notice %s", key, exc_info=True)
@@ -124,4 +138,4 @@ async def operator_notice(key: str, text: str) -> bool:
                 await system_settings.put_settings({key: None})
             except Exception:
                 logger.error("cannot release operator notice claim %s", key, exc_info=True)
-    return sent
+    return NoticeReceipt.CONFIRMED if sent else NoticeReceipt.NOT_SENT

@@ -765,7 +765,7 @@ class GatedLarkTransport:
 
     async def _message(self, kind: str, body: dict[str, Any], reply_to: str | None = None) -> str | None:
         from .base import current_transport_receipt
-        from .outbound import derived_key
+        from .outbound import body_post_retry, derived_key
 
         if body.get("idempotency_key") is not None:
             try:
@@ -798,9 +798,12 @@ class GatedLarkTransport:
         wait_for_terminal = scope.answer_preview is not None
         if wait_for_terminal:
             payload["answer_preview"] = scope.answer_preview
+        opts = {"wait_for_terminal": True} if wait_for_terminal else {}
+        retry_rejected = body_post_retry.get()
+        if retry_rejected is not None:
+            opts.update(require_persistence=True, retry_rejected=retry_rejected)
         with self.outbox.track_transport_receipt(key, current_transport_receipt()):
-            receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source,
-                                             **({"wait_for_terminal": True} if wait_for_terminal else {}))
+            receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source, **opts)
         if not receipt.success:
             raise OutboundDeliveryError(receipt)
         return receipt.external_ids[0] if body.get("return_id") and receipt.external_ids else None

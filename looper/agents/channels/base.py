@@ -291,6 +291,7 @@ class PostReceipt:
     # Set by an adapter that can tell a refusal from a lost answer; a failure that says nothing is ``UNKNOWN``.
     outcome: PostOutcome | None = None
     pending: bool = False
+    replaced: bool = False  # The group guard sent replacement text in place of the original.
 
     @property
     def result(self) -> PostOutcome:
