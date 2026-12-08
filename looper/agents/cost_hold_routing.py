@@ -52,6 +52,25 @@ def _one_task(row):
     return None
 
 
+async def hold_chat_owner(conn, row):
+    """The one chat this hold belongs to, read on ``conn``. A global-day or role-day hold has none.
+
+    A hold with one related task is not thereby owned by that task's chat when its scope is the whole day
+    or one role. The deciding transaction uses this, not a snapshot taken earlier.
+    """
+    if row.get('scope') in ('global_day', 'role_day'):
+        return None
+    found = _typed_chat(row)
+    if found is not None:
+        return found
+    task_id = _one_task(row)
+    if task_id is None:
+        return None
+    task = await conn.fetchrow(
+        'SELECT origin_channel_id, chat_id, chat_kind, chat_mention, chat_group FROM tasks WHERE id=$1', task_id)
+    return None if task is None else _typed_chat(task)
+
+
 async def _hold_chat(row):
     found = _typed_chat(row)
     if found is not None:
@@ -125,10 +144,12 @@ async def route(envelope, *, platform):
         number = pending[0]['id']
     amount = float(continuing.group(2)) if continuing and continuing.group(2) else None
     via = 'dashboard' if channel == 'web' else 'lark' if is_lark(channel) else 'telegram'
+    bound_chat = _current_chat(envelope, True) if group else None
 
     async def execute():
         try:
-            await cost_holds.decide(number, 'continue' if continuing else 'stop', amount, via=via, platform=platform)
+            await cost_holds.decide(number, 'continue' if continuing else 'stop', amount, via=via,
+                                    platform=platform, bound_chat=bound_chat)
         except ValueError as exc:
             if group:
                 return CROSS_CHAT_REPLY if str(exc) == CROSS_CHAT_REPLY else _GROUP_HOLD
