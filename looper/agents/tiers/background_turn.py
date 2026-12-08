@@ -391,15 +391,23 @@ def _completion_fact_link(row: dict[str, Any], base: str) -> str | None:
 
 
 async def _with_long_result_facts(agent: Any, rows: list[dict[str, Any]], text: str) -> str:
-    """The completion turn's outgoing text, with one fact line per task whose stored result was not sent."""
-    from ..task_notice import annotate_long_result
+    """The completion turn's outgoing text, with one fact line per task whose stored result was not sent.
+
+    The reads share ``LONG_RESULT_TURN_SECONDS``. When that bound expires, fact lines already inserted stay and
+    every task the loop did not finish is left as it would be with no stored result. The expiry is not an error.
+    """
+    from ..task_notice import LONG_RESULT_TURN_SECONDS, annotate_long_result
 
     base = agent._config.dashboard_url
-    for row in reversed(rows):
-        task_id = row.get("task_id")
-        if not isinstance(task_id, str) or not task_id:
-            continue
-        text = await annotate_long_result(text, task_id, link=_completion_fact_link(row, base))
+    try:
+        async with asyncio.timeout(LONG_RESULT_TURN_SECONDS):
+            for row in reversed(rows):
+                task_id = row.get("task_id")
+                if not isinstance(task_id, str) or not task_id:
+                    continue
+                text = await annotate_long_result(text, task_id, link=_completion_fact_link(row, base))
+    except TimeoutError:
+        return text
     return text
 
 

@@ -4,7 +4,9 @@ earlier behaviour (``skipped``/``off``, the recorded notice sent unchanged)."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 
 import pytest
 
@@ -133,5 +135,51 @@ def test_a_successful_direct_completion_turn_names_the_task_when_the_base_is_emp
             assert "http" not in fact and "#tasks" not in fact
             assert text.split("规划者的说明：\n", 1)[1].startswith(REPLY.split("\n", 1)[1])
             assert "结果共 36000" not in _input(chat.model.requests[0])
+
+    run_db(run, monkeypatch, timeout=90)
+
+
+def test_an_expired_long_result_bound_still_sends_the_completion_turn(monkeypatch, tmp_path, caplog) -> None:
+    """The turn bound expiring keeps the reply, records no error, and leaves the task status as it was."""
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    monkeypatch.setattr("looper.agents.task_notice.LONG_RESULT_TURN_SECONDS", 0.25)
+    calls = {"n": 0}
+
+    async def slow(_task_id: str) -> str:
+        calls["n"] += 1
+        # The goal-status path reads once before the turn. The turn's own read is the one that expires.
+        if calls["n"] == 1:
+            return "x" * 36000
+        await asyncio.sleep(2)
+        return "x" * 36000
+
+    monkeypatch.setattr("looper.agents.task_notice.load_verified_summary", slow)
+
+    async def run(pool):
+        async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
+            await _task(pool, tmp_path, origin_thread=THREAD)
+            await pool.execute(
+                "INSERT INTO task_steps (id, task_id, step_index, instruction, status, result) "
+                "VALUES ('step-long', 't1', 0, 'deliver', 'verified', $1::jsonb)",
+                json.dumps({"summary": "x" * 36000}))
+            status_before = await pool.fetchval("SELECT status FROM tasks WHERE id = 't1'")
+            step_before = await pool.fetchval("SELECT status FROM task_steps WHERE id = 'step-long'")
+            with caplog.at_level(logging.ERROR):
+                await _end_and_tell(chat, _goal_status())
+            (reply,) = _drain(chat.bus, "channel-web")
+            plain = f"{REPLY}\n\n[/#tasks/t1](/#tasks/t1)"
+            assert reply.payload == {"text": plain, "chat_session_id": THREAD}
+            assert reply.payload["text"].encode() == plain.encode()
+            assert "结果共" not in reply.payload["text"]
+            (row,) = await _events(pool)
+            assert (row["state"], row["reason"], row["delivery"], row["delivery_error"]) == (
+                "delivered", None, "sent", None)
+            record = await pool.fetchrow("SELECT status, error FROM llm_records WHERE id = $1", row["record_id"])
+            assert (record["status"], record["error"]) == ("completed", None)
+            assert await pool.fetchval("SELECT status FROM tasks WHERE id = 't1'") == status_before == "completed"
+            assert await pool.fetchval("SELECT status FROM task_steps WHERE id = 'step-long'") == step_before
+            assert calls["n"] >= 2
+            assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+            assert "the completion turn" not in caplog.text
 
     run_db(run, monkeypatch, timeout=90)

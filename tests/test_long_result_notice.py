@@ -13,6 +13,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +28,7 @@ from looper.agents.task_notice import (
     LEAD_CHARS,
     LONG_RESULT_CHARS,
     LONG_RESULT_READ_SECONDS,
+    LONG_RESULT_TURN_SECONDS,
     PLANNER_NOTE_LEAD,
     NotifyChannel,
     chat_fact_link,
@@ -121,6 +123,7 @@ def test_the_builder_sources_match_origin_main() -> None:
     for name in ("notice_text", "web_end_text"):
         assert _function_source(branch, name) == _function_source(main, name)
     assert LONG_RESULT_READ_SECONDS == 2
+    assert LONG_RESULT_TURN_SECONDS == 5
 
 
 @pytest.mark.parametrize("channel", [NotifyChannel.TELEGRAM, NotifyChannel.LARK])
@@ -435,3 +438,47 @@ def test_a_missing_pool_or_an_unexpected_read_error_leaves_the_notice_unchanged(
         assert asyncio.run(load_verified_summary(TASK)) is None
     assert "cannot read the stored step summary" in caplog.text
     assert with_long_result_fact(built, None, link=None, task_id=TASK) is built
+
+
+def test_one_completion_turn_keeps_facts_already_read_and_drops_the_rest(monkeypatch) -> None:
+    """More rows than the turn bound can read: reached rows keep their fact, the rest match no stored result."""
+    from looper.agents.tiers.background_turn import _with_long_result_facts
+
+    assert LONG_RESULT_TURN_SECONDS == 5
+    assert LONG_RESULT_READ_SECONDS == 2
+    bound = 0.3
+    monkeypatch.setattr("looper.agents.task_notice.LONG_RESULT_TURN_SECONDS", bound)
+    calls = {"n": 0}
+
+    async def fetchrow(*_args, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return (LONG,)
+        await asyncio.sleep(5)
+        return (LONG,)
+
+    monkeypatch.setattr("looper.db.connection.get_pool", lambda: SimpleNamespace(fetchrow=fetchrow))
+    rows = [{"task_id": f"task-{index}"} for index in range(6)]
+    text = f"任务完成\n## Delivered\n{MODEL}"
+    agent = SimpleNamespace(_config=SimpleNamespace(dashboard_url=""))
+    started = time.monotonic()
+    result = asyncio.run(_with_long_result_facts(agent, rows, text))
+    elapsed = time.monotonic() - started
+    assert calls["n"] == 3  # two finished; the third is cancelled when the one bound expires
+    assert elapsed < bound + 0.5
+    assert elapsed < LONG_RESULT_READ_SECONDS
+
+    reached = ("task-5", "task-4")  # the loop walks the batch from the end
+    missed = ("task-3", "task-2", "task-1", "task-0")
+    expected = text
+    for task_id in reached:
+        expected = with_long_result_fact(expected, LONG, link=None, task_id=task_id)
+    for task_id in missed:
+        alone = with_long_result_fact(text, None, link=None, task_id=task_id)
+        assert alone == text and alone.encode() == text.encode()
+        expected = with_long_result_fact(expected, None, link=None, task_id=task_id)
+        assert long_result_fact(len(LONG), link=None, task_id=task_id).encode() not in result.encode()
+    assert result == expected
+    assert result.encode() == expected.encode()
+    for task_id in reached:
+        assert long_result_fact(len(LONG), link=None, task_id=task_id) in result

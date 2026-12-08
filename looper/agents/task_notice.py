@@ -37,6 +37,9 @@ LEAD_CHARS = 300
 LONG_RESULT_CHARS = 1000
 # Reading that summary must not hold the completion. Past this, the notice is the one with no stored result.
 LONG_RESULT_READ_SECONDS = 2
+# One completion turn may read several tasks. The whole read, not each task, stops after this.
+# Fact lines already added stay; a task not finished is sent as if it had no stored result.
+LONG_RESULT_TURN_SECONDS = 5
 PLANNER_NOTE_LEAD = "规划者的说明："
 _VERIFIED_SUMMARY = (
     "SELECT result->>'summary' FROM task_steps WHERE task_id = $1 AND status = 'verified' "
