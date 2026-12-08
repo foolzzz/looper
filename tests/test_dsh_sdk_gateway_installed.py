@@ -91,11 +91,14 @@ def _parse_probe_stdout(text):
 
 
 def _run_probe_cmd(cmd, *, timeout=15, shell=False):
-    proc = subprocess.run(
-        cmd, shell=shell, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=timeout,
-    )
+    try:
+        proc = subprocess.run(
+            cmd, shell=shell, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return "timeout", -1, None, len(exc.output) if exc.output is not None else 0
     status, report = _parse_probe_stdout(proc.stdout)
     return status, proc.returncode, report, len(proc.stdout)
 
@@ -109,6 +112,82 @@ def _assert_probe_ok(status, returncode, report, out_len):
         f"Process probe failed: status={status} returncode={returncode} stdout_len={out_len}"
     )
     return report
+
+
+def _wait_ready(process):
+    line = process.stdout.readline()
+    return ("ready" if line == b"ready\n" else "not_ready"), len(line)
+
+
+def _check_dsh_version(executable, expected, *, timeout=15):
+    try:
+        proc = subprocess.run(
+            [executable, "--version"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return "timeout", len(exc.output) if exc.output is not None else 0
+    out_len = len(proc.stdout)
+    if proc.returncode != 0:
+        return "nonzero", out_len
+    if proc.stdout.strip().removeprefix("dsh ") != expected:
+        return "mismatch", out_len
+    return "ok", out_len
+
+
+def _check_active(composition):
+    path = composition.layout.root / "stderr.log"
+    try:
+        length = path.stat().st_size
+        composition.require_active(stderr=path.read_text(errors="replace"))
+    except OSError:
+        return "missing", 0
+    except sdk.PluginInactive:
+        return "inactive", length
+    except Exception:
+        return "check_error", length
+    return "active", length
+
+
+def _assert_active(composition):
+    status, length = _check_active(composition)
+    assert status == "active", f"DSH session active check failed: status={status} log_len={length}"
+
+
+def _check_log_absent(path, marker):
+    try:
+        length = path.stat().st_size
+        present = marker.encode() in path.read_bytes()
+    except OSError:
+        return "missing", 0
+    return ("present" if present else "absent"), length
+
+
+def _assert_log_absent(path, marker):
+    status, length = _check_log_absent(path, marker)
+    assert status == "absent", f"Unexpected marker in session log: status={status} log_len={length}"
+
+
+def _check_pytest_failure_redaction(test_file, message, forbidden, *, timeout=30, showlocals=False):
+    repo_root = str(Path(__file__).resolve().parents[1])
+    cmd = [sys.executable, "-m", "pytest", "--noconftest", "--rootdir", str(test_file.parent),
+           "-o", "addopts=", "--tb=long", "--color=no", *(["--showlocals"] if showlocals else []), str(test_file)]
+    try:
+        proc = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=timeout, env={**os.environ, "PYTHONPATH": repo_root},
+        )
+    except subprocess.TimeoutExpired as exc:
+        return "timeout", -1, len(exc.output) if exc.output is not None else 0
+    out_len = len(proc.stdout)
+    if proc.returncode != pytest.ExitCode.TESTS_FAILED:
+        return "wrong_exit", proc.returncode, out_len
+    if message not in proc.stdout:
+        return "missing_message", proc.returncode, out_len
+    if any(part in proc.stdout for part in forbidden):
+        return "leaked", proc.returncode, out_len
+    return "ok", proc.returncode, out_len
 
 
 def _probe_command(process):
@@ -134,9 +213,11 @@ def installation():
     executable, node = shutil.which("dsh"), shutil.which("node")
     if not executable or not node:
         pytest.skip(f"GAP: installed dsh {sdk.SUPPORTED_VERSION} and Node are required; no replacement/download")
-    version = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=15)
-    if version.returncode != 0 or version.stdout.strip().removeprefix("dsh ") != sdk.SUPPORTED_VERSION:
-        pytest.skip(f"GAP: exact dsh {sdk.SUPPORTED_VERSION} unavailable; no substitution")
+    status, out_len = _check_dsh_version(executable, sdk.SUPPORTED_VERSION)
+    if status != "ok":
+        pytest.skip(
+            f"GAP: exact dsh {sdk.SUPPORTED_VERSION} unavailable (status={status} stdout_len={out_len}); no substitution"
+        )
     return executable, node
 
 
@@ -260,23 +341,67 @@ def test_probe_failure_traceback_redacts_request(outputs, message, tmp_path):
         "    requests = REQUESTS\n"
         "    _counts(*_probe_report(requests))\n"
     )
-    repo_root = str(Path(__file__).resolve().parents[1])
-    env = {**os.environ, "PYTHONPATH": repo_root}
-    failure = subprocess.run(
-        [sys.executable, "-m", "pytest", "--noconftest", "--rootdir", str(tmp_path),
-         "-o", "addopts=", "--tb=long", "--color=no", str(test_file)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=30, env=env,
-    )
-    rendered = failure.stdout
-    assert failure.returncode == pytest.ExitCode.TESTS_FAILED
-    fixed_failure = f"AssertionError: {message}" in rendered
-    assert fixed_failure, "The probe did not fail with its fixed message."
-    leaked = any(part in rendered for part in (
+    forbidden = (
         "requests = [", marker, hashlib.sha256(marker.encode()).hexdigest(),
         *(marker[i:i + 5] for i in range(len(marker) - 4)),
-    ))
-    assert not leaked, "The probe traceback exposed the synthetic request marker or request list."
+    )
+    status, rc, out_len = _check_pytest_failure_redaction(test_file, f"AssertionError: {message}", forbidden)
+    assert status == "ok", f"Probe redaction check failed: status={status} returncode={rc} stdout_len={out_len}"
+
+
+@pytest.mark.parametrize("case", ["require_active", "stderr_log_marker", "subprocess_timeout"])
+def test_machine_data_paths_redact_on_failure(case, tmp_path):
+    secret = "Qz8K2vRn5Tb7Xm4Lp9Hs"
+    test_file = tmp_path / f"test_{case}_failure.py"
+    if case == "require_active":
+        (tmp_path / "stderr.log").write_text(f"did not activate {secret}\n")
+        test_file.write_text(
+            "from pathlib import Path\n"
+            "from looper.agents.runtimes import dsh_sdk_composition as sdk\n"
+            "from tests.test_dsh_sdk_gateway_installed import _assert_active\n"
+            "def test_fail():\n"
+            f"    comp = sdk.SdkComposition(sdk.SdkLayout(Path({str(tmp_path)!r})), [], {{}}, (), '', '')\n"
+            "    _assert_active(comp)\n"
+        )
+        expected = "status=inactive log_len="
+    elif case == "stderr_log_marker":
+        (tmp_path / "stderr.log").write_text(f"LOOPER_GATEWAY {secret}\n")
+        test_file.write_text(
+            "from pathlib import Path\n"
+            "from tests.test_dsh_sdk_gateway_installed import _assert_log_absent\n"
+            "def test_fail():\n"
+            f"    _assert_log_absent(Path({str(tmp_path / 'stderr.log')!r}), 'LOOPER_GATEWAY')\n"
+        )
+        expected = "status=present log_len="
+    else:
+        slow = tmp_path / "slow.py"
+        slow.write_text(
+            f"import sys, time\nprint({secret!r}, flush=True)\n"
+            f"print({secret!r}, file=sys.stderr, flush=True)\ntime.sleep(5)\n"
+        )
+        test_file.write_text(
+            "import sys\n"
+            "from tests.test_dsh_sdk_gateway_installed import _assert_probe_ok, _run_probe_cmd\n"
+            "def test_fail():\n"
+            f"    _assert_probe_ok(*_run_probe_cmd([sys.executable, {str(slow)!r}], timeout=0.2))\n"
+        )
+        expected = "status=timeout returncode=-1 stdout_len="
+    forbidden = (secret, *(secret[i:i + 5] for i in range(len(secret) - 4)))
+    status, rc, out_len = _check_pytest_failure_redaction(test_file, expected, forbidden, showlocals=True)
+    assert status == "ok", f"Machine-data path {case} leaked or missed message: status={status} rc={rc} stdout_len={out_len}"
+
+
+def test_dsh_version_timeout_converts_to_status_and_length(tmp_path):
+    secret = "VersionSecretTimeout8k4"
+    script = tmp_path / "slow_dsh.py"
+    script.write_text(
+        f"import sys, time\nprint({secret!r}, flush=True)\nprint({secret!r}, file=sys.stderr, flush=True)\ntime.sleep(5)\n"
+    )
+    wrapper = tmp_path / "slow_dsh"
+    wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"$@\"\n")
+    wrapper.chmod(0o700)
+    status, out_len = _check_dsh_version(str(wrapper), sdk.SUPPORTED_VERSION, timeout=0.2)
+    assert status == "timeout" and out_len >= 0
 
 
 def test_probe_report_accepts_malformed_requests_without_raising():
@@ -300,7 +425,8 @@ def test_probe_diagnostics_positive_control():
         env={sdk.KEY_ENV: KEY}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as process:
         try:
-            assert process.stdout.readline() == b"ready\n"
+            ready_status, ready_len = _wait_ready(process)
+            assert ready_status == "ready", f"Probe target did not start: status={ready_status} len={ready_len}"
             report = _assert_probe_ok(*_run_probe_cmd(_probe_command(process), shell=True))
         finally:
             process.stdin.close()
@@ -436,7 +562,7 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_pat
         if (key, token) != (0, 0):
             error.add_note(_failure_note(report, include_visibility=sys.platform == "darwin"))
         raise
-    composition.require_active(stderr=(composition.layout.root / "stderr.log").read_text(errors="replace"))
+    _assert_active(composition)
 
 
 @pytest.mark.installed
@@ -466,7 +592,7 @@ def test_every_request_of_a_real_turn_is_admitted_metered_and_forwarded_with_the
     assert names == sorted(sdk.WORKER_TOOLS)
     assert (meter["requests"], meter["completed"], meter["input_tokens"], meter["output_tokens"]) == (2, 2, 31, 12)
     assert meter["refused"] == {} and meter["upstream_errors"] == 0
-    assert "LOOPER_GATEWAY" not in (composition.layout.root / "stderr.log").read_text(errors="replace")
+    _assert_log_absent(composition.layout.root / "stderr.log", "LOOPER_GATEWAY")
 
 
 @pytest.mark.installed
