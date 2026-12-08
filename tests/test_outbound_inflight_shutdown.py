@@ -7,11 +7,75 @@ import logging
 import pytest
 from telegram import Bot
 
-from looper.agents.channels import outbound
+from looper.agents.channels import lark_cli, outbound
+from looper.agents.channels.lark_transport import CliTransport
 from looper.agents.supervisor import cancel_tasks
 from looper.agents.channels.telegram_request import GatedRequest, TelegramOutboxTransport
 from looper.db import channel_outbox as db
 from tests.db_support import run_db
+
+
+@pytest.mark.parametrize("interrupt", ["stop", "deadline"])
+def test_lark_outbox_keeps_the_id_when_bookkeeping_is_cancelled(monkeypatch, interrupt):
+    async def check(pool):
+        reading = asyncio.Event()
+        writing, finish_write = asyncio.Event(), asyncio.Event()
+        sends = []
+
+        async def run_json(argv, **kwargs):
+            sends.append(argv)
+            return {"data": {"message_id": "om_sent", "chat_id": "oc_test", "thread_id": "omt_test"}}
+
+        async def remember(chat_id, thread_id):
+            reading.set()
+            await asyncio.Event().wait()
+
+        mark_sent = db.mark_sent
+
+        async def persist_receipt(row_id, external_id):
+            writing.set()
+            await finish_write.wait()
+            await mark_sent(row_id, external_id)
+
+        monkeypatch.setattr(lark_cli, "run_json", run_json)
+        if interrupt == "stop":
+            monkeypatch.setattr(db, "mark_sent", persist_receipt)
+        else:
+            monkeypatch.setattr(outbound, "DELIVERY_DEADLINE", 1)
+        transport = CliTransport()
+        transport.on_thread_activity = remember
+        gateway = outbound.Gateway("channel-lark")
+        outbox = outbound.Outbox("channel-lark", transport, gateway, protocol="lark")
+        send = asyncio.create_task(outbox.send(
+            "send", "oc_test", {"text": "example"}, None, "stable-key", "notify"))
+        stopping = None
+        try:
+            async with asyncio.timeout(5):
+                await reading.wait()
+                if interrupt == "stop":
+                    worker, = outbox._workers
+                    stopping = asyncio.create_task(outbox.stop())
+                    await writing.wait()
+                    worker.cancel()
+                    await asyncio.wait({worker})
+                    finish_write.set()
+                    await stopping
+                    with pytest.raises(asyncio.CancelledError):
+                        await send
+                else:
+                    receipt = await send
+                    assert receipt.success and receipt.external_ids == ("om_sent",)
+                row, = await pool.fetch("SELECT state, external_id FROM channel_outbox")
+                assert (row["state"], row["external_id"]) == ("sent", "om_sent")
+                assert len(sends) == 1
+        finally:
+            finish_write.set()
+            if stopping is not None:
+                await stopping
+            await outbox.stop()
+            await asyncio.gather(send, return_exceptions=True)
+
+    run_db(check, monkeypatch, timeout=10)
 
 
 @pytest.mark.parametrize(
