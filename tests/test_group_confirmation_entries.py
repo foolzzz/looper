@@ -169,3 +169,32 @@ def test_typed_confirmation_follows_the_binding_read_now(monkeypatch, cards, cas
             assert handled is None
 
     run_db(check, monkeypatch, timeout=40)
+
+
+def test_button_confirmation_executes_while_binding_stays_present(monkeypatch):
+    async def check(pool):
+        await seed_channel_configs(pool)
+        await pool.execute(
+            "UPDATE channel_configs SET config = config || jsonb_build_object('operator_sender_id', $2::text) "
+            "WHERE channel_id = $1", "channel-lark", "ou_operator")
+        await chat_routing.bind_chat("channel-lark", "oc_boundgroup1", "manager", pool=pool)
+        await system_settings.put_settings({card_actions.ENABLED_KEY: "true"}, pool=pool)
+        tool, ran = _probe()
+        ops = ops_service.ManagerOps(ops_service.Platform(bus=None, task_router=None), url="http://127.0.0.1:9",
+                                     tools=(tool,))
+        turn = _turn("m-ask")
+        ops.begin_turn(turn, binding="ask")
+        asked = await ops.call(tool.name, {}, binding="ask")
+        ops.end_turn(turn)
+        assert asked["status"] == "needs_confirmation", asked
+        token = ops._pending[turn.chat_key].card
+        assert token is not None
+        row = await ops_service.db_cards.get(token)
+        event = card_actions.Press("channel-lark", "ou_operator", f"{token}:confirm", chat="oc_boundgroup1")
+        answer = await ops.press(row, event, "confirm")
+        assert answer.later is not None, answer
+        await answer.later
+        assert ran == [True]
+        assert (await ops_service.db_cards.get(token))["outcome"] == "ok"
+
+    run_db(check, monkeypatch, timeout=40)
