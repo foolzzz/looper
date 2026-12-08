@@ -436,7 +436,7 @@ def test_a_step_continued_in_the_middle_of_its_review_roles_is_reviewed_again_wi
         agent_db.store.plans["t1"]["status"] = "failed"  # as the spend cap left it
         agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
             payload={"requirement": "build the calc package", "work_dir": str(h.work_dir), "project_id": "proj-1",
@@ -585,7 +585,7 @@ def test_the_planning_and_restart_turns_list_the_projects_role_templates(
         await h.planner.stop()
         agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
             payload={"requirement": "build the calc package", "goal_id": "g1", "work_dir": str(h.work_dir),

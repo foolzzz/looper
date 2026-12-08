@@ -282,7 +282,7 @@ class TestStepWorkspaces:
             store.steps["t1"] = {"step-1": {"id": "step-1", "index": 0, "key": "s1", "instruction": "do s1",
                                             "status": "deciding", "result": WORK_OK, "worker_id": "worker-1"}}
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             await h.bus.publish(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_RESUME,
                 payload={"task_id": "t1"}, correlation_id="corr-1",

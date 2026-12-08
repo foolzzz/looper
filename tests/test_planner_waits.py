@@ -224,7 +224,7 @@ def test_a_wait_is_saved_and_read_back_with_its_state(planner_claude: Any, agent
         await h.planner.stop()
         agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_RESUME,
             payload={"task_id": "t1"}, correlation_id="corr-1",
@@ -250,7 +250,7 @@ def test_a_missing_wait_row_is_pending_and_warned(planner_claude: Any, agent_db:
         agent_db.store.waits["t1"].clear()
         waits._limits = WaitLimits(max_wait_seconds=12345)
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         loaded = _step(h, "w1")
         assert loaded.status == "pending" and loaded.wait.state is WaitState.PENDING
         assert loaded.wait.spec == WaitSpec(TOPIC, 12345)
@@ -551,7 +551,7 @@ def test_a_restart_keeps_an_open_wait_and_cancels_a_pending_one_before_the_repla
         await h.planner.stop()
         agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
             payload={"requirement": "build the calc package", "goal_id": "g1", "work_dir": str(h.work_dir),
@@ -588,7 +588,7 @@ def test_restart_preserves_wait_moves_after_loading_the_plan(
         await h.planner.stop()
         agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         refresh = h.planner._refresh_project
         observed = []
 
@@ -636,7 +636,7 @@ def test_restart_resets_a_failed_wait_before_deciding_and_runs_its_dependents(
         await h.planner.stop()
         agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         h.statuses.clear()
         saved = agent_db.save_plan.await_count
         await h.planner._restart_plan(MessageEnvelope.create(

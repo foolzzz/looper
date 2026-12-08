@@ -440,7 +440,7 @@ class TestPlanner:
             agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
             h.statuses.clear()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             await h.bus.publish(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
                 payload={"requirement": "build the calc package", "work_dir": str(h.work_dir),
@@ -479,7 +479,7 @@ class TestPlanner:
             agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
             h.statuses.clear()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             await h.bus.publish(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
                 payload={"requirement": "build the calc package", "work_dir": str(h.work_dir),

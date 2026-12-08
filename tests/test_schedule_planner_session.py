@@ -856,7 +856,7 @@ def test_restart_after_reset_resumes_with_the_persisted_storage_label(
         saved["status"] = "deciding"
         saved["result"] = dict(WORK_OK)
         h.planner = type(h.planner)(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_RESUME,
             payload={"task_id": "t1"}, correlation_id="corr-1",
