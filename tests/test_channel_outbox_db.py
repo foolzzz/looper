@@ -187,6 +187,7 @@ def test_released_v2_15_68_outbox_queries_read_migrated_terminal_rows(monkeypatc
         await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Project')")
         await tasks.create_task(task_id="t", requirement="Write", project_id="p", status="failed")
         await pool.execute("""
+            DELETE FROM schema_migrations WHERE name = 'channel_outbox_task_run';
             ALTER TABLE channel_outbox DROP COLUMN task_id, DROP COLUMN run_no;
             ALTER TABLE channel_outbox DROP CONSTRAINT channel_outbox_state_check;
             ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_state_check
@@ -266,3 +267,57 @@ def test_rejected_outbox_row_cannot_reopen_after_its_task_restarts(monkeypatch, 
         assert actual["body"] == old["body"]
 
     run_db(check, monkeypatch)
+
+
+def test_channel_outbox_task_run_migration_records_marker_on_fresh_and_upgrade(monkeypatch):
+    from looper.db import connection
+    from looper.db.migrations import channel_outbox_task_run
+
+    async def check(pool):
+        # Fresh database: ensure_schema recorded the marker even though fresh_ddl already satisfied the DDL.
+        fresh_marker = await pool.fetchval(
+            "SELECT count(*) FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
+        assert fresh_marker == 1
+
+        # Verify the DDL-skip branch on a fresh database without its marker: apply records the marker without re-running DDL.
+        await pool.execute("DELETE FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
+        async with pool.acquire() as conn:
+            assert not await channel_outbox_task_run.pending(conn)
+            executed: list[str] = []
+
+            class RecordingConn:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                async def fetchval(self, query, *args):
+                    return await self._inner.fetchval(query, *args)
+
+                async def execute(self, query, *args):
+                    executed.append(query)
+                    return await self._inner.execute(query, *args)
+
+            assert await channel_outbox_task_run.apply(RecordingConn(conn), sql="", state="empty") is True
+            assert not any("ALTER TABLE" in q for q in executed)
+            assert any("INSERT INTO schema_migrations" in q for q in executed)
+            assert await channel_outbox_task_run.apply(conn, sql="", state="current") is False
+            fresh_skip_marker = await conn.fetchval(
+                "SELECT count(*) FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
+
+        # Upgrade database: columns, constraints and marker absent before ensure_schema.
+        await pool.execute("""
+            DELETE FROM schema_migrations WHERE name = 'channel_outbox_task_run';
+            ALTER TABLE channel_outbox DROP COLUMN task_id, DROP COLUMN run_no;
+            ALTER TABLE channel_outbox DROP CONSTRAINT channel_outbox_state_check;
+            ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_state_check
+                CHECK (state IN ('pending', 'sending', 'sent', 'failed', 'uncertain'));
+            """)
+        async with pool.acquire() as conn:
+            assert await channel_outbox_task_run.pending(conn) is True
+            await connection.ensure_schema(conn)
+            assert await channel_outbox_task_run.pending(conn) is False
+            upgrade_marker = await conn.fetchval(
+                "SELECT count(*) FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
+
+        assert fresh_marker == fresh_skip_marker == upgrade_marker == 1
+
+    run_db(check, monkeypatch, migrate=True)

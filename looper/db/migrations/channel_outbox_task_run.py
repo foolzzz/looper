@@ -17,10 +17,8 @@ ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_state_check CHECK (
 """
 
 
-async def pending(conn):
-    if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)", name):
-        return False
-    return not await conn.fetchval("""
+async def _satisfied(conn) -> bool:
+    return bool(await conn.fetchval("""
         SELECT (SELECT count(*) = 2 FROM pg_attribute
                 WHERE attrelid = to_regclass('channel_outbox')
                   AND attname IN ('task_id', 'run_no') AND NOT attisdropped AND NOT attnotnull)
@@ -29,12 +27,19 @@ async def pending(conn):
            AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('channel_outbox')
                        AND conname = 'channel_outbox_state_check' AND convalidated
                        AND position('superseded' IN pg_get_constraintdef(oid)) > 0)
-        """)
+        """))
+
+
+async def pending(conn) -> bool:
+    if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)", name):
+        return False
+    return not await _satisfied(conn)
 
 
 async def apply(conn, *, sql, state) -> bool:
-    if not await pending(conn):
+    if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)", name):
         return False
-    await conn.execute(fresh_ddl)
+    if not await _satisfied(conn):
+        await conn.execute(fresh_ddl)
     await conn.execute("INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING", name)
     return True
