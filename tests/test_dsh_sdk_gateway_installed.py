@@ -305,7 +305,7 @@ def _print_probe(gateway, acquired, worker_pid, current_test, shell_pid):
     counts, unreadable, lines = _probe(int(gateway), float(acquired), hashlib.sha256(KEY.encode()).digest(),
                                        int(worker_pid), current_test, int(shell_pid))
     print(*counts, sep="\n")
-    if unreadable:
+    if unreadable and (any(counts[:2]) or (sys.platform != "darwin" and counts[3] > 0)):
         print("unreadable:", *unreadable)
     if any(counts[:2]) and lines:
         print(_PAYLOAD + json.dumps(lines))
@@ -585,8 +585,34 @@ def test_linux_probe_lists_only_unreadable_pids(tmp_path, capsys, monkeypatch):
     (directory / "comm").write_text("Qz8K2vRn5Tb7Xm4Lp9Hs")
     counts, unreadable, _, _ = _linux_probe(hashlib.sha256(KEY.encode()).digest(), 12, tmp_path)
     monkeypatch.setattr(sys.modules[__name__], "_probe", lambda *args: (counts, unreadable, []))
+    monkeypatch.setattr(sys.modules[__name__], "sys", SimpleNamespace(platform="linux"))
     _print_probe("12", "1.0", "10", "test (call)", "12")
     assert capsys.readouterr().out == "0\n0\n0\n1\nunreadable: 12\n"
+
+
+@pytest.mark.parametrize("hit", [False, True], ids=["passing", "credential-hit"])
+def test_linux_probe_reports_outside_chain_read_failure_only_on_hit(tmp_path, capsys, monkeypatch, hit):
+    for pid in (12, 20):
+        directory = tmp_path / str(pid)
+        directory.mkdir()
+        (directory / "status").write_text(f"PPid:\t0\nUid:\t{os.geteuid()}\n")
+    environment = _FD_MARKER + b"3"
+    if hit:
+        environment += b"\0" + sdk.KEY_ENV.encode() + b"=" + KEY.encode()
+    (tmp_path / "12" / "environ").write_bytes(environment)
+    module = sys.modules[__name__]
+    linux_probe = _linux_probe
+    monkeypatch.setattr(module, "_linux_probe", lambda key_hash, pid: linux_probe(key_hash, pid, tmp_path))
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
+    _print_probe("12", "1.0", "10", "test (call)", "12")
+    captured = capsys.readouterr()
+    if hit:
+        assert "unreadable: 20\n" in captured.out
+        assert _probe_hits(captured.out)
+    else:
+        assert captured.out == "0\n0\n1\n0\n"
+        assert not _probe_hits(captured.out)
+    assert captured.err == ""
 
 
 @pytest.mark.parametrize(("shell_pid", "failed_pid", "expected", "state"), [
