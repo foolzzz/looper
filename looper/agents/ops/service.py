@@ -812,17 +812,29 @@ class ManagerOps:
                                              "answering the user's very next message, within "
                                              f"{CONFIRMATION_SECONDS // 60} minutes; run the tool again to ask again")
         if pending.card is None:
+            # No card: the same decision as the button, against a binding read now, then run.
+            if not await group_confirmation_may_run(
+                    pending, turn, manager_id=self._scope.manager_id, confirm=True, claim_card=False):
+                raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, pending.tool).refusal)
             del self._pending[turn.chat_key]
         else:
             # Claim its card before it leaves memory: a press meanwhile still finds it waiting, so it loses the claim
-            # instead of taking the confirmation for lapsed (then neither would run it).
-            claimed = await db_cards.claim(pending.card, by=turn.sender, via="typed", choice="confirm",
-                                           outcome="running")
-            if self._pending.get(turn.chat_key) is pending:
-                del self._pending[turn.chat_key]
+            # instead of taking the confirmation for lapsed (then neither would run it). The claim is the same
+            # transactional decision the button uses.
+            claimed = await group_confirmation_may_run(
+                pending, turn, manager_id=self._scope.manager_id, confirm=True, claim_card=True,
+                by=turn.sender, via="typed", choice="confirm", outcome="running")
             if not claimed:
+                current = await db_cards.get(pending.card)
+                if (current is not None and current.get("handled_at") is None and not current.get("expired")
+                        and _confirmation_requires_binding(pending)):
+                    raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, pending.tool).refusal)
+                if self._pending.get(turn.chat_key) is pending:
+                    del self._pending[turn.chat_key]
                 raise OpError(ErrorCode.CONFLICT, f"the user already answered confirmation {confirmation_id} with "
                                                   "its card's buttons; it does not run again")
+            if self._pending.get(turn.chat_key) is pending:
+                del self._pending[turn.chat_key]
         watch = receipts.Watch()
         try:
             result = await self._run_confirmed(pending, turn, watch)
@@ -949,15 +961,13 @@ class ManagerOps:
             await db_cards.lapse([row["token"]])
             return card_actions.Answer(card_actions.HANDLED, card=card.settled(card_actions.HANDLED))
         confirm = choice == "confirm"
-        require_binding = confirm and _confirmation_requires_binding(pending)
-        if require_binding and not await _group_confirmation_still_bound(pending, event):
-            refusal = cast(RestrictedTool, pending.tool).refusal
-            text = f"❌ 没有执行：{refusal}"
-            return card_actions.Answer(text, "error", card=card.settled(text))
-        if not await db_cards.claim(row["token"], by=event.presser, via="button", choice=choice,
-                                    outcome="running" if confirm else "cancelled",
-                                    require_binding=require_binding):
-            if require_binding:
+        # The button asks the same function as both typed paths. A card is decided by the transactional claim.
+        allowed = await group_confirmation_may_run(
+            pending, pending.asker or Turn(channel=key[0], chat=key[2], channel_id=key[1]),
+            manager_id=self._scope.manager_id, confirm=confirm, claim_card=True, by=event.presser, via="button",
+            choice=choice, outcome="running" if confirm else "cancelled")
+        if not allowed:
+            if confirm and _confirmation_requires_binding(pending):
                 current = await db_cards.get(row["token"])
                 # Still unanswered: the binding check refused the claim. An expired card, or one someone else
                 # handled, keeps the handled reply.
@@ -1761,33 +1771,44 @@ def _confirmation_requires_binding(pending: _Pending) -> bool:
     return asker is not None and bool(asker.group) and _audience(pending.tool) is Audience.OPERATOR
 
 
-def _group_binding_is_explicit(snapshot: Any, chat_id: str) -> bool:
-    """Whether ``chat_id`` is explicitly bound on this routing snapshot.
+async def group_confirmation_may_run(
+    pending: _Pending, turn: Turn, *, manager_id: str, confirm: bool, claim_card: bool,
+    by: str | None = None, via: str = "typed", choice: str | None = None, outcome: str = "running",
+) -> bool:
+    """Whether this confirmation may run in its group.
 
-    ``RoutingSnapshot.resolve`` only reads the in-memory map. It stays in this synchronous helper: a
-    ``.resolve`` call inside the async press check is the same spelling as ``Path.resolve``, which the
-    file-IO ratchet refuses."""
-    return snapshot.resolve(chat_id).explicit
-
-
-async def _group_confirmation_still_bound(pending: _Pending, event: card_actions.Press) -> bool:
-    """A group operator confirmation runs only while that group is still explicitly bound to this bot.
-
-    The stored envelope keeps the binding from when the card was asked. The press is judged against the bot and
-    chat it arrives on now. Anything that is not that confirmation is left to the checks it already has."""
-    asker = pending.asker
-    if asker is None or not asker.group or _audience(pending.tool) is not Audience.OPERATOR:
+    The button, a typed confirmation that kept a card, and a typed confirmation with no card all ask here.
+    A card is decided by the transactional claim (the same path the button uses). A typed confirmation with
+    no card reads the binding now, immediately before the caller runs it, and does not trust the binding
+    recorded on the message. Anything that is not a group operator confirmation is allowed; the caller keeps
+    the checks it already has.
+    """
+    requires = confirm and _confirmation_requires_binding(pending)
+    if claim_card and pending.card is not None:
+        return await db_cards.claim(
+            pending.card, by=by if by is not None else turn.sender, via=via, choice=choice, outcome=outcome,
+            require_binding=requires)
+    if not requires:
         return True
-    if not event.channel_id or event.channel_id != asker.channel_id:
-        return False
-    from ..channels.chat_routing import load_snapshot
-
+    asker = pending.asker or turn
     try:
-        snapshot = await load_snapshot(event.channel_id)
+        bound = await _read_bound_manager(asker.channel_id or "", asker.chat or "")
     except Exception:
         logger.warning("could not read the current binding for a group confirmation", exc_info=True)
         return False
-    return _group_binding_is_explicit(snapshot, event.chat or asker.chat or "")
+    return bound is not None and bound == manager_id
+
+
+async def _read_bound_manager(channel_id: str, chat_id: str) -> str | None:
+    """The manager bound to this one chat, read on a new transaction. Not the evidence on an envelope."""
+    from ...db import chat_bindings
+    from ...db.connection import get_pool
+
+    if not channel_id or not chat_id:
+        return None
+    pool = get_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        return await chat_bindings.binding_manager(channel_id, chat_id, conn=conn)
 
 
 def _private_group_tool(tool: Tool, turn: Turn) -> bool:

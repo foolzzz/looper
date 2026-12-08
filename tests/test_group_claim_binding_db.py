@@ -146,11 +146,7 @@ def test_press_runs_in_the_claimed_card_chat(monkeypatch):
             seen["require_binding"] = kwargs.get("require_binding", False)
             return True
 
-        async def still_bound(*_args, **_kwargs):
-            return True
-
         monkeypatch.setattr(db_cards, "claim", claim)
-        monkeypatch.setattr(ops_service, "_group_confirmation_still_bound", still_bound)
         answer = await _press(ops, asker, "oc_claimedchat1", "confirm", seen)
         await answer.later
         assert seen["require_binding"] is True
@@ -189,15 +185,11 @@ def test_unhandled_binding_refusal_is_not_the_handled_toast(monkeypatch):
             assert kwargs.get("require_binding") is True
             return False
 
-        async def still_bound(*_args, **_kwargs):
-            return True
-
         async def get(_token):
             return {"handled_at": None, "expired": False}
 
         monkeypatch.setattr(db_cards, "claim", claim)
         monkeypatch.setattr(db_cards, "get", get)
-        monkeypatch.setattr(ops_service, "_group_confirmation_still_bound", still_bound)
         event = card_actions.Press("channel-lark", "ou_operator", "tok-race:confirm", chat="oc_group")
         answer = await ops.press(row, event, "confirm")
         assert answer.toast == f"❌ 没有执行：{tool.refusal}"
