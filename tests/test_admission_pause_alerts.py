@@ -388,10 +388,13 @@ def test_a_restart_within_the_same_pause_sends_no_second_alert(monkeypatch, rese
 
     claimed: set[str] = set()
 
-    async def claim_missing(key, value):
+    async def claim_missing(key, value, **_kwargs):
         if key in claimed:
             return False
         claimed.add(key)
+        return True
+
+    async def finish_lease(*_args, **_kwargs):
         return True
 
     sends: list[tuple[str, str]] = []
@@ -400,11 +403,15 @@ def test_a_restart_within_the_same_pause_sends_no_second_alert(monkeypatch, rese
         sends.append((idempotency_key, text))
         return True, None
 
-    monkeypatch.setattr(system_settings, "claim_missing", claim_missing)
+    # Pause alerts dedupe through the lease, which reads the target kind before it sends.
+    monkeypatch.setattr(system_settings, "claim", claim_missing)
+    monkeypatch.setattr(system_settings, "claim_lease", claim_missing)
+    monkeypatch.setattr(system_settings, "finish_lease", finish_lease)
     monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value={}))
     monkeypatch.setattr(system_settings, "put_settings", AsyncMock())
     monkeypatch.setattr(gate_service, "dashboard_target", AsyncMock(return_value=SimpleNamespace(
-        channel_id="dashboard", target=SimpleNamespace(id="operator-chat", group=False))))
+        channel_id="dashboard", target=SimpleNamespace(
+            id="operator-chat", group=False, kind=SimpleNamespace(value="chat")))))
     monkeypatch.setattr(admission_notices, "_sender", sender)
     monkeypatch.setattr(profile_registry, "get_provider", AsyncMock(return_value={
         "id": "account", "name": "Account", "max_concurrency": None, "vendor_type": "anthropic"}))

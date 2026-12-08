@@ -278,7 +278,9 @@ def _capture_notices(monkeypatch: pytest.MonkeyPatch, *, chat: bool = True) -> l
     async def target():
         if not chat:
             return None
-        return SimpleNamespace(channel_id="synthetic-channel", target=SimpleNamespace(id="synthetic-chat", group=False))
+        return SimpleNamespace(
+            channel_id="synthetic-channel",
+            target=SimpleNamespace(id="synthetic-chat", group=False, kind=SimpleNamespace(value="chat")))
 
     monkeypatch.setattr(admission_notices, "_sender", send)
     monkeypatch.setattr(gate_service, "dashboard_target", target)
