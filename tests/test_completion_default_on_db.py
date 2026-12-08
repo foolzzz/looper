@@ -104,8 +104,8 @@ def test_a_successful_web_completion_turn_states_a_long_stored_result(monkeypatc
             fact = next(line for line in text.split("\n") if line.startswith("结果共 "))
             assert fact.startswith("结果共 36000 个字符，没有随这条消息发送")
             assert "/#tasks/t1" in fact
-            assert "规划者的说明：" in text
-            assert text.split("规划者的说明：\n", 1)[1].startswith(REPLY.split("\n", 1)[1])
+            assert "规划者的说明：" not in text
+            assert text.split(fact + "\n", 1)[1].startswith(REPLY.split("\n", 1)[1])
             sent = _input(chat.model.requests[0])
             assert "结果共 36000" not in sent
             assert "add and sub pass" in sent
@@ -133,7 +133,8 @@ def test_a_successful_direct_completion_turn_names_the_task_when_the_base_is_emp
             fact = next(line for line in text.split("\n") if line.startswith("结果共 "))
             assert "36000" in fact and "没有随这条消息发送" in fact and "t1" in fact
             assert "http" not in fact and "#tasks" not in fact
-            assert text.split("规划者的说明：\n", 1)[1].startswith(REPLY.split("\n", 1)[1])
+            assert "规划者的说明：" not in text
+            assert text.split(fact + "\n", 1)[1].startswith(REPLY.split("\n", 1)[1])
             assert "结果共 36000" not in _input(chat.model.requests[0])
 
     run_db(run, monkeypatch, timeout=90)

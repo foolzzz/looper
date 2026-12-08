@@ -184,17 +184,22 @@ def long_result_fact(count: int, *, link: str | None, task_id: str) -> str:
     return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在 Looper 任务页（{task_id}）。"
 
 
-def with_long_result_fact(text: str, stored: str | None, *, link: str | None, task_id: str) -> str:
-    """``text`` with the fact line and ``PLANNER_NOTE_LEAD`` inserted, or ``text`` itself when there is nothing to say.
+def with_long_result_fact(text: str, stored: str | None, *, link: str | None, task_id: str,
+                          lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    """``text`` with the fact line inserted, or ``text`` itself when there is nothing to say.
 
-    ``stored`` of None, not a string, or at most ``LONG_RESULT_CHARS`` returns ``text`` unchanged. Otherwise the two
-    lines go immediately after a ``## Delivered`` heading line, or after the first line when there is none. Everything
-    already in ``text`` stays, in order.
+    ``stored`` of None, not a string, or at most ``LONG_RESULT_CHARS`` returns ``text`` unchanged. Otherwise the fact
+    line goes immediately after a ``## Delivered`` heading line, or after the first line when there is none, and
+    ``lead`` follows it when ``lead`` is not None. Notice callers keep the default ``PLANNER_NOTE_LEAD``. A completion
+    turn passes ``lead=None``, so only the fact line is inserted: the rest of ``text`` is the manager's reply.
+    Everything already in ``text`` stays, in order.
     """
     if not isinstance(stored, str) or len(stored) <= LONG_RESULT_CHARS:
         return text
     lines = text.split("\n")
-    inserted = [long_result_fact(len(stored), link=link, task_id=task_id), PLANNER_NOTE_LEAD]
+    inserted = [long_result_fact(len(stored), link=link, task_id=task_id)]
+    if lead is not None:
+        inserted.append(lead)
     for index, line in enumerate(lines):
         if line == _DELIVERED_HEADING:
             lines[index + 1:index + 1] = inserted
@@ -241,11 +246,16 @@ async def load_verified_summary(task_id: str) -> str | None:
     return text if isinstance(text, str) and text else None
 
 
-async def annotate_long_result(text: str, task_id: str, *, link: str | None) -> str:
-    """The built notice or reply, with the long-result fact when this task's last verified summary is long."""
+async def annotate_long_result(text: str, task_id: str, *, link: str | None,
+                               lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    """The built notice or reply, with the long-result fact when this task's last verified summary is long.
+
+    ``lead`` defaults to ``PLANNER_NOTE_LEAD``. ``None`` inserts the fact line alone.
+    """
     if not task_id:
         return text
-    return with_long_result_fact(text, await load_verified_summary(task_id), link=link, task_id=task_id)
+    return with_long_result_fact(
+        text, await load_verified_summary(task_id), link=link, task_id=task_id, lead=lead)
 
 
 def web_end_text(status: str, title: str, summary: str, delivery_summary: str = "") -> str:

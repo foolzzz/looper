@@ -472,7 +472,7 @@ def test_one_completion_turn_keeps_facts_already_read_and_drops_the_rest(monkeyp
     missed = ("task-3", "task-2", "task-1", "task-0")
     expected = text
     for task_id in reached:
-        expected = with_long_result_fact(expected, LONG, link=None, task_id=task_id)
+        expected = with_long_result_fact(expected, LONG, link=None, task_id=task_id, lead=None)
     for task_id in missed:
         alone = with_long_result_fact(text, None, link=None, task_id=task_id)
         assert alone == text and alone.encode() == text.encode()
@@ -482,3 +482,103 @@ def test_one_completion_turn_keeps_facts_already_read_and_drops_the_rest(monkeyp
     assert result.encode() == expected.encode()
     for task_id in reached:
         assert long_result_fact(len(LONG), link=None, task_id=task_id) in result
+
+
+def _completion_body(first: str, rest: str, links: str) -> str:
+    return f"{first}\n{rest}\n\n{links}"
+
+
+def _run_completion_facts(monkeypatch: pytest.MonkeyPatch, task_ids: tuple[str, ...], body: str,
+                          stored: str | None) -> str:
+    from looper.agents.tiers.background_turn import _with_long_result_facts
+
+    async def load(_task_id: str) -> str | None:
+        return stored
+
+    monkeypatch.setattr("looper.agents.task_notice.load_verified_summary", load)
+    agent = SimpleNamespace(_config=SimpleNamespace(dashboard_url=""))
+    return asyncio.run(_with_long_result_facts(agent, [{"task_id": task_id} for task_id in task_ids], body))
+
+
+def test_a_completion_turn_with_one_long_result_has_no_planner_lead(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The completion reply carries one fact line for that task and does not call it the planner's note."""
+    stored = "x" * 1001
+    task_id = "task-a"
+    first, rest = "任务做完了。", "细节看下面。"
+    links = "[task-a](http://h/#tasks/a)"
+    fact = "结果共 1001 个字符，没有随这条消息发送，完整文本在 Looper 任务页（task-a）。"
+    body = _completion_body(first, rest, links)
+    result = _run_completion_facts(monkeypatch, (task_id,), body, stored)
+    expected = f"{first}\n{fact}\n{rest}\n\n{links}"
+    assert result == expected
+    assert result.encode() == expected.encode()
+    assert result.count(PLANNER_NOTE_LEAD) == 0
+    assert result.count("结果共 ") == 1
+    assert fact == long_result_fact(len(stored), link=None, task_id=task_id)
+    assert result.index(fact) < result.index(rest) < result.index(links)
+
+
+def test_a_completion_turn_with_three_long_results_inserts_contiguous_facts_and_no_lead(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three fact lines sit together after the reply's first line, before the rest of it and the links."""
+    stored = "x" * 1001
+    task_ids = ("task-a", "task-b", "task-c")
+    first, rest = "任务都做完了，三件事都落地了。", "细节看下面。"
+    links = "\n".join(f"[{task_id}](http://h/#tasks/{task_id[-1]})" for task_id in task_ids)
+    facts = (
+        "结果共 1001 个字符，没有随这条消息发送，完整文本在 Looper 任务页（task-a）。\n"
+        "结果共 1001 个字符，没有随这条消息发送，完整文本在 Looper 任务页（task-b）。\n"
+        "结果共 1001 个字符，没有随这条消息发送，完整文本在 Looper 任务页（task-c）。"
+    )
+    body = _completion_body(first, rest, links)
+    result = _run_completion_facts(monkeypatch, task_ids, body, stored)
+    expected = f"{first}\n{facts}\n{rest}\n\n{links}"
+    assert result == expected
+    assert result.encode() == expected.encode()
+    assert result.count(PLANNER_NOTE_LEAD) == 0
+    lines = result.split("\n")
+    fact_lines = [line for line in lines if line.startswith("结果共 ")]
+    assert fact_lines == [long_result_fact(len(stored), link=None, task_id=task_id) for task_id in task_ids]
+    indexes = [index for index, line in enumerate(lines) if line.startswith("结果共 ")]
+    assert indexes == [1, 2, 3]
+    rest_at = result.index(rest)
+    links_at = result.index(links)
+    for line in fact_lines:
+        assert result.index(line) < rest_at
+        assert result.index(line) < links_at
+
+
+def test_a_completion_turn_at_or_below_the_threshold_leaves_the_reply_byte_identical(
+        monkeypatch: pytest.MonkeyPatch, origin_main) -> None:
+    """Short or missing stored results change neither path. Both stay equal to origin/main's builders."""
+    from looper.agents.tiers.background_turn import _with_long_result_facts
+
+    body = _completion_body("任务做完了。", "细节看下面。", "[task-a](http://h/#tasks/a)")
+    rows = [{"task_id": "task-a"}, {"task_id": "task-b"}]
+    held: dict[str, str | None] = {"stored": None}
+
+    async def load(_task_id: str) -> str | None:
+        return held["stored"]
+
+    monkeypatch.setattr("looper.agents.task_notice.load_verified_summary", load)
+    agent = SimpleNamespace(_config=SimpleNamespace(dashboard_url=""))
+    summary = "## Delivered\n" + MODEL
+    for stored in (None, "", "y" * (LONG_RESULT_CHARS - 1), "y" * LONG_RESULT_CHARS):
+        held["stored"] = stored
+        result = asyncio.run(_with_long_result_facts(agent, rows, body))
+        assert result is body
+        assert result.encode() == body.encode()
+        assert "结果共" not in result and PLANNER_NOTE_LEAD not in result
+        built = notice_text(TASK, "calc", "completed", summary, channel=NotifyChannel.TELEGRAM,
+                            dashboard_url=DASHBOARD)
+        main_built = origin_main.notice_text(TASK, "calc", "completed", summary, channel=NotifyChannel.TELEGRAM,
+                                             dashboard_url=DASHBOARD)
+        final = with_long_result_fact(
+            built, stored, link=chat_fact_link(DASHBOARD, TASK, NotifyChannel.TELEGRAM, group=False),
+            task_id=TASK, lead=None)
+        assert final is built and final == main_built and final.encode() == main_built.encode()
+        web = web_end_text("completed", "calc", summary)
+        web_main = origin_main.web_end_text("completed", "calc", summary)
+        web_final = with_long_result_fact(
+            web, stored, link=web_fact_link(DASHBOARD, TASK), task_id=TASK, lead=None)
+        assert web_final is web and web_final == web_main and web_final.encode() == web_main.encode()
