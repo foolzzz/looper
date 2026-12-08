@@ -179,10 +179,10 @@ def test_switch_off_stored_rows_and_prompts_match_pinned_main_bytes(tmp_path, mo
     assert {name: text for name, text in outputs.items() if name not in _PLANNER_TEXT} == (
         {name: text for name, text in pinned.items() if name not in _PLANNER_TEXT})
     _assert_planner_text(outputs)
-    # Network: the pinned source that already has the checks contract; its Planner text legitimately differs
-    # from the off text, so the whole outputs are compared byte for byte.
+    # Network: a revision that has the checks contract and the current reply contract.
+    # Its Planner text differs from the off text, so the whole outputs are compared byte for byte.
     execution = ProjectExecution.from_row({"acceptance_checks": "network"})
-    pin = "ecc2eedbf2ac4a1b44ff9078e634002c228458c1"
+    pin = "f6efac038d61a590eddb5c86668f146467e17b5c"
     checked = _main_modules(pin)
     # The baseline modules import the current acceptance_checks, so its protocol text is pinned directly.
     tree = ast.parse(subprocess.check_output(["git", "show", f"{pin}:looper/agents/acceptance_checks.py"], text=True))

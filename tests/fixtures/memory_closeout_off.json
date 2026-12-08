@@ -10,7 +10,7 @@
   },
   "off_path": {
     "prompt": {
-      "system_prompt": "1fb72851acaf28becb36b02ba7ea01f90ec84922758118fb52eb1292f0d6768d",
+      "system_prompt": "5edd7b92de248330718be19f961a8c5a345b542521c81fc5a9c8675b7c35f9c1",
       "tools_guide": "dc8d29aa7fc55e6f39e7eef5d67948d0832ca40b9cb79c408bae4a9c6d3a7936"
     },
     "tools": {

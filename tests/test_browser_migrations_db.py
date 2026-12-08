@@ -456,6 +456,9 @@ async def _shape(conn):
         "WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position") for value in row]
     # Keep row grouping: each row is five fields.
     grouped = [tuple(columns[index:index + 5]) for index in range(0, len(columns), 5)]
+    # Physical order follows which ADD COLUMN ran first. This two-phase setup adds a later
+    # column before an excluded earlier one, so compare columns by name.
+    grouped.sort(key=lambda item: (item[0], item[1]))
     constraints = [tuple(_strip_schema(str(value), schema) if isinstance(value, str) else value for value in row)
                    for row in await conn.fetch(
         "SELECT c.relname, k.contype::text, pg_get_constraintdef(k.oid), k.convalidated "

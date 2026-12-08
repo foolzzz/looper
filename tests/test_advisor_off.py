@@ -21,7 +21,7 @@ from looper.agents.tiers.planner_protocol import (
 )
 from looper.agents.tiers.worker import WorkerPool
 
-CONTRACT_SHA256 = "e67f24b0f185d56fea945435d72d15c8a2d88de2d1126cdb6bdcea66aeb233cc"
+CONTRACT_SHA256 = "8a74bc1d5fc769739298f499ad3a8d3359c3ad3b598db1f3d7833cc695f7cbd8"
 DECISIONS_SHA256 = "d75c9b1cf1c0389e8490be6cdd77ff571c9244d5d814f1e84df2167377c94807"
 WORKER_SHA256 = "f2d8e4a1652f6323879950902bd875ea4245ed32c4b61c61730ccc158a27cc9c"
 REFUSALS_SHA256 = "1384050dfc66b745ecbfc588c67dffd6d41347494b1c4c71ffe4db796cc44008"
