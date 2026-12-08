@@ -136,9 +136,10 @@ def test_binding_cannot_change_between_its_read_and_the_claim_commit(monkeypatch
             await binding_read.wait()
         try:
             # NOWAIT proves the writer cannot acquire its row lock while the claim is paused.
+            writer_lock = "FOR UPDATE" if change == "unbind" else "FOR NO KEY UPDATE"
             with pytest.raises(asyncpg.LockNotAvailableError):
                 await pool.fetchrow("SELECT 1 FROM manager_chat_bindings WHERE channel_id=$1 AND chat_id=$2 "
-                                    "FOR UPDATE NOWAIT", CHANNEL, CHAT)
+                                    f"{writer_lock} NOWAIT", CHANNEL, CHAT)
         finally:
             release_claim.set()
             async with asyncio.timeout(10):

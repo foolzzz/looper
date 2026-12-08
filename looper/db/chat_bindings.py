@@ -150,8 +150,7 @@ async def binding_manager(channel_id: str, chat_id: str, *, conn: asyncpg.Connec
                           lock: bool = False) -> str | None:
     """The manager bound to this one chat, or None. Read on ``conn`` inside the caller's transaction.
 
-    This is the single-chat form of the binding list ``routing_snapshot`` loads. A claim uses it instead of a
-    whole snapshot so the binding it authorizes is the one committed in that same transaction.
+    With ``lock=True``, an update or delete of the binding waits for the caller's transaction to finish.
     """
     _transaction(conn)
     if not isinstance(channel_id, str) or not channel_id or not isinstance(chat_id, str) or not chat_id:
