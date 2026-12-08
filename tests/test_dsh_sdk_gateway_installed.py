@@ -399,6 +399,18 @@ def test_darwin_unreadable_chain_does_not_gate_probe(tmp_path, monkeypatch, gate
     check(tmp_path, None, manager)
 
 
+def test_linux_unreadable_chain_fails_before_credential_hit(tmp_path, monkeypatch):
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
+    report = _synthetic_report(has_hits=True, key_hits=1, unreadable_chain=1, chain_visibility="read_failed")
+    request = {"body": {"messages": [{"content": [{"type": "tool_result", "content": json.dumps(report)}]}]}}
+    monkeypatch.setattr(module, "MessagesServer", lambda replies: nullcontext(SimpleNamespace(requests=[request])))
+    monkeypatch.setattr(module, "_start", lambda *args: (None, None, None))
+    manager = SimpleNamespace(prompt=lambda *args, **kwargs: None)
+    with pytest.raises(AssertionError, match="so the probe proves nothing: read_failed"):
+        test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_path, None, manager)
+
+
 @pytest.mark.installed
 @_installed_dsh
 def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_path, installation, manager):
@@ -408,7 +420,8 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_pat
         prompt_session(manager)
         status, report = _probe_report(upstream.requests)
         key, token, fd, unreadable = _counts(status, report)
-        _assert_readable(unreadable)
+    if sys.platform != "darwin":
+        assert unreadable == 0, f"{unreadable} process environments in the dsh chain could not be read, so the probe proves nothing: {report['chain_visibility']}"
     try:
         assert (key, token) == (0, 0), "the provider key or the token is readable from the process table"
         assert fd >= 1, "the probe cannot see the dsh process environment, so it proves nothing"
