@@ -40,6 +40,17 @@ from looper.agents.session_routing import MAIN_KEY
 OP = "ou_operator_synthetic"
 OTHER = "ou_other_synthetic"
 NOW = datetime(2026, 11, 22, 18, tzinfo=timezone.utc)
+_THIS_CHAT = {
+    "origin_channel_id": "channel-lark", "chat_id": "oc_bound_group", "chat_kind": "chat", "chat_group": True,
+}
+_THIS_HOLD = {"id": 4, **_THIS_CHAT}
+_OTHER_CHAT = {**_THIS_CHAT, "chat_id": "oc_other_group"}
+
+
+def _hold_of(message, hold_id=4):
+    context = message.payload["channel_context"]
+    return {"id": hold_id, "origin_channel_id": message.source.agent_id, "chat_id": str(context["chat_id"]),
+            "chat_kind": "chat", "chat_group": True}
 
 
 def envelope(text, sender, *, kind="person", quote=None, group=True, bound=True):
@@ -71,7 +82,7 @@ def test_same_bound_group_refuses_another_member_and_allows_the_operator(monkeyp
         monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
         monkeypatch.setattr(ops_service, "operator_sender_id", AsyncMock(return_value=OP))
         monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
-        monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[{"id": 4}]))
+        monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[_THIS_HOLD]))
         decide = AsyncMock(return_value={"state": "continued"})
         monkeypatch.setattr(cost_hold_routing.cost_holds, "decide", decide)
 
@@ -288,10 +299,11 @@ def test_stand_in_accepts_the_operators_group_action_and_refuses_another_member(
         assert by_sender[OPEN_ID].payload["channel_context"]["sender_kind"] == "person"
         monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
         monkeypatch.setattr(cost_hold_routing.operator_identity, "operator_sender_id", AsyncMock(return_value=OPEN_ID))
-        monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[{"id": 4}]))
+        held = by_sender[OPEN_ID]
+        monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[_hold_of(held)]))
         decide = AsyncMock(return_value={"state": "continued"})
         monkeypatch.setattr(cost_hold_routing.cost_holds, "decide", decide)
-        allowed = await cost_hold_routing.route(by_sender[OPEN_ID], platform=SimpleNamespace())
+        allowed = await cost_hold_routing.route(held, platform=SimpleNamespace())
         refused = await cost_hold_routing.route(by_sender[LARK_OTHER], platform=SimpleNamespace())
         assert allowed is not None and allowed.action is not None
         assert "继续" in await allowed.action()
@@ -342,7 +354,7 @@ def test_unbound_group_operator_cannot_release_hold(monkeypatch):
 def test_group_spend_failure_omits_forecast(monkeypatch):
     monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
     monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
-    monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[{"id": 4}]))
+    monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[_THIS_HOLD]))
     monkeypatch.setattr(cost_hold_routing.cost_holds, "decide", AsyncMock(side_effect=ValueError("Need $42.15")))
 
     async def check():
@@ -553,7 +565,7 @@ def test_group_intent_revoke_requires_bound_route(monkeypatch, bound):
     from looper.agents import intent_rule_engine
 
     monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
-    lookup = AsyncMock(return_value={"id": 42})
+    lookup = AsyncMock(return_value={"id": 42, **_THIS_CHAT})
     monkeypatch.setattr(intent_routing, "get_pool", lambda: SimpleNamespace(fetchrow=lookup))
     revoke = AsyncMock(return_value={"state": "stopped"})
     monkeypatch.setattr(intent_rule_engine, "revoke", revoke)
@@ -571,6 +583,83 @@ def test_group_intent_revoke_requires_bound_route(monkeypatch, bound):
     _run(check())
 
 
+_GROUP_HOLD = "未能处理花费等待。请在私聊或控制台查看详情。"
+
+
+def test_group_hold_receipt_names_only_this_chat(monkeypatch):
+    monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    decide = AsyncMock(return_value={"state": "continued"})
+    monkeypatch.setattr(cost_hold_routing.cost_holds, "decide", decide)
+
+    async def check():
+        monkeypatch.setattr(cost_hold_routing.store, "list_pending",
+                            AsyncMock(return_value=[{"id": 9, **_OTHER_CHAT}, _THIS_HOLD]))
+        mixed = await cost_hold_routing.route(envelope("继续", OP), platform=object())
+        text = await mixed.action()
+        assert "C-4" in text and "C-9" not in text and "有多条" not in text
+        assert decide.call_args.args[0] == 4
+
+        decide.reset_mock()
+        monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[{"id": 9, **_OTHER_CHAT}]))
+        other = await cost_hold_routing.route(envelope("继续", OP), platform=object())
+        assert other.action is None and other.reply == _GROUP_HOLD
+        assert "C-9" not in other.reply and "9" not in other.reply
+        decide.assert_not_awaited()
+
+        monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[]))
+        assert await cost_hold_routing.route(envelope("继续", OP), platform=object()) is None
+
+        monkeypatch.setattr(cost_hold_routing.store, "get", AsyncMock(return_value={
+            "id": 4, "state": "pending", "reason": "unanswered", **_THIS_CHAT}))
+        named = await cost_hold_routing.route(envelope("继续 C-4", OP), platform=object())
+        assert "C-4" in await named.action()
+
+        monkeypatch.setattr(cost_hold_routing.store, "get", AsyncMock(return_value={
+            "id": 9, "state": "pending", "reason": "unanswered", **_OTHER_CHAT}))
+        decide.reset_mock()
+        hidden = await cost_hold_routing.route(envelope("继续 C-9", OP), platform=object())
+        assert hidden.action is None and hidden.reply == _GROUP_HOLD
+        assert "C-9" not in hidden.reply and "9" not in hidden.reply
+        decide.assert_not_awaited()
+
+        monkeypatch.setattr(cost_hold_routing.store, "get", AsyncMock(return_value=None))
+        assert await cost_hold_routing.route(envelope("继续 C-3", OP), platform=object()) is None
+
+    _run(check())
+
+
+def test_group_revoke_receipt_names_only_this_chat(monkeypatch):
+    from looper.agents import intent_rule_engine
+
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    rows = {"task-owned": {"id": 7, **_THIS_CHAT}, "task-other": {"id": 8, **_OTHER_CHAT}}
+
+    async def fetchrow(_sql, task_id):
+        return rows.get(task_id)
+
+    monkeypatch.setattr(intent_routing, "get_pool", lambda: SimpleNamespace(fetchrow=fetchrow))
+    revoke = AsyncMock(return_value={"state": "stopped"})
+    monkeypatch.setattr(intent_rule_engine, "revoke", revoke)
+
+    async def check():
+        owned = await intent_routing.route(envelope("撤销 task-owned", OP), platform=object())
+        receipt = await owned.action()
+        assert "task-owned" in receipt and "已停止" in receipt
+        assert revoke.call_args.args[0] == 7
+
+        revoke.reset_mock()
+        other = await intent_routing.route(envelope("撤销 task-other", OP), platform=object())
+        assert other.action is None and other.reply == intent_routing._GROUP_UNAVAILABLE
+        assert "task-other" not in other.reply and "已停止" not in other.reply
+        revoke.assert_not_awaited()
+
+        assert await intent_routing.route(envelope("撤销 task-missing", OP), platform=object()) is None
+
+    _run(check())
+
+
+@pytest.mark.parametrize("label", ["person", "missing", "unknown", "non-person"])
 def test_private_chat_classification_and_authorization_match_main(monkeypatch, label):
     """Main's private-chat branch is ``operator_id and origin['sender'] == operator_id``; kind is not read.
 
@@ -707,7 +796,6 @@ def test_group_settings_stay_on_the_direct_chat_boundary(monkeypatch, tmp_path):
         assert (await ops_settings._view(call_for(False)))["engine"] == {"failure_typing": "act"}
 
     _run(check())
-
 
 
 _PROBE_REFUSAL = "only the operator can do this in their own direct chat"

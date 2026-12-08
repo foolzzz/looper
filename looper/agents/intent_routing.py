@@ -187,6 +187,35 @@ async def _execute(envelope: MessageEnvelope, *, platform: Any, number: int, lab
         return f"无法建任务：{strip_mentions(str(exc))}"
 
 
+def _typed_chat(row: dict[str, Any]) -> tuple[Any, ...] | None:
+    """The record's own chat, as typed columns. Mention is who to address, not which chat."""
+    from .task_notice import NotifyTarget
+
+    target = NotifyTarget.from_columns(row)
+    channel = row.get("origin_channel_id")
+    if target is None or not isinstance(channel, str) or not channel:
+        return None
+    return channel, target.kind, target.id, target.group
+
+
+def _current_chat(envelope: MessageEnvelope, group: bool) -> tuple[Any, ...] | None:
+    from .task_notice import notify_target
+
+    context = envelope.payload.get("channel_context") or {}
+    chat = context.get("chat_id")
+    sender = context.get("sender_id") or context.get("user_id")
+    target = notify_target(envelope.source.agent_id, sender=str(sender) if sender else None,
+                           chat=str(chat) if chat else None, group=group)
+    channel = envelope.source.agent_id
+    if target is None or not isinstance(channel, str) or not channel:
+        return None
+    return channel, target.kind, target.id, target.group
+
+
+def _same_chat(record: tuple[Any, ...] | None, current: tuple[Any, ...] | None) -> bool:
+    return record is not None and current is not None and record == current
+
+
 async def _prepare_revoke(envelope, task_id, *, platform):
     # Preparation is read-only; Manager's existing final stop check owns execution.
     context = envelope.payload.get("channel_context") or {}
@@ -199,9 +228,13 @@ async def _prepare_revoke(envelope, task_id, *, platform):
                     client_id=client.get("id") if isinstance(client, dict) else None, operator=operator,
                     kind=context.get("sender_kind"), bound=envelope.explicitly_bound_chat):
         return RouteResult(_FORBIDDEN)
-    row = await get_pool().fetchrow("SELECT id FROM intent_rule_executions WHERE task_id=$1", task_id)
+    row = await get_pool().fetchrow(
+        "SELECT e.id, t.origin_channel_id, t.chat_id, t.chat_kind, t.chat_mention, t.chat_group "
+        "FROM intent_rule_executions e LEFT JOIN tasks t ON t.id = e.task_id WHERE e.task_id=$1", task_id)
     if row is None:
         return None
+    if group and not _same_chat(_typed_chat(row), _current_chat(envelope, group)):
+        return RouteResult(_GROUP_UNAVAILABLE)
     async def execute():
         from .api_v1 import OPERATOR
         from .intent_rule_engine import revoke

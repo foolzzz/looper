@@ -11,6 +11,63 @@ from .message import is_lark
 
 _CONTINUE = re.compile(r"继续(?: C-([1-9][0-9]{0,18})(?: ([0-9]+(?:\.[0-9]+)?))?)?")
 _STOP = re.compile(r"停(?: C-([1-9][0-9]{0,18}))?")
+_GROUP_HOLD = '未能处理花费等待。请在私聊或控制台查看详情。'
+
+
+def _typed_chat(row):
+    """The record's own chat, as typed columns. Mention is who to address, not which chat."""
+    from .task_notice import NotifyTarget
+
+    target = NotifyTarget.from_columns(row)
+    channel = row.get('origin_channel_id')
+    if target is None or not isinstance(channel, str) or not channel:
+        return None
+    return channel, target.kind, target.id, target.group
+
+
+def _current_chat(envelope, group):
+    from .task_notice import notify_target
+
+    context = envelope.payload.get('channel_context') or {}
+    chat = context.get('chat_id')
+    sender = context.get('sender_id') or context.get('user_id')
+    target = notify_target(envelope.source.agent_id, sender=str(sender) if sender else None,
+                           chat=str(chat) if chat else None, group=group)
+    channel = envelope.source.agent_id
+    if target is None or not isinstance(channel, str) or not channel:
+        return None
+    return channel, target.kind, target.id, target.group
+
+
+def _same_chat(record, current) -> bool:
+    return record is not None and current is not None and record == current
+
+
+def _one_task(row):
+    ids = row.get('task_ids')
+    if isinstance(ids, (list, tuple)) and len(ids) == 1 and isinstance(ids[0], str) and ids[0]:
+        return ids[0]
+    if row.get('scope') == 'task' and isinstance(row.get('scope_ref'), str) and row['scope_ref']:
+        return row['scope_ref']
+    return None
+
+
+async def _hold_chat(row):
+    found = _typed_chat(row)
+    if found is not None:
+        return found
+    task_id = _one_task(row)
+    if task_id is None:
+        return None
+    from ..db.connection import get_pool
+
+    task = await get_pool().fetchrow(
+        "SELECT origin_channel_id, chat_id, chat_kind, chat_mention, chat_group FROM tasks WHERE id=$1", task_id)
+    return None if task is None else _typed_chat(task)
+
+
+async def _hold_in_chat(row, envelope) -> bool:
+    return _same_chat(await _hold_chat(row), _current_chat(envelope, True))
 
 
 async def route(envelope, *, platform):
@@ -43,14 +100,26 @@ async def route(envelope, *, platform):
         if number > 9223372036854775807:
             return RouteResult('没有这条花费等待。')
         # A bare 「继续 C-<id>」 decides only an unanswered hold. Budget holds keep today's fall-through.
-        if continuing and continuing.group(2) is None:
+        row = None
+        if group or (continuing and continuing.group(2) is None):
             row = await store.get(number)
+        if continuing and continuing.group(2) is None:
             if row is None or row.get('state') != 'pending' or row.get('reason') != 'unanswered':
                 return None
+        if group and row is not None and not await _hold_in_chat(row, envelope):
+            return RouteResult(_GROUP_HOLD)
     else:
         pending = await store.list_pending()
         if not pending:
             return None
+        if group:
+            kept = []
+            for row in pending:
+                if await _hold_in_chat(row, envelope):
+                    kept.append(row)
+            pending = kept
+            if not pending:
+                return RouteResult(_GROUP_HOLD)
         if len(pending) != 1:
             return RouteResult('有多条花费等待，请回复「继续 C-<id> <新上限美元>」或「停 C-<id>」。')
         number = pending[0]['id']
@@ -62,7 +131,7 @@ async def route(envelope, *, platform):
             await cost_holds.decide(number, 'continue' if continuing else 'stop', amount, via=via, platform=platform)
         except ValueError as exc:
             if group:
-                return '未能处理花费等待。请在私聊或控制台查看详情。'
+                return _GROUP_HOLD
             return str(exc)
         return f'C-{number} 已继续。' if continuing else f'C-{number} 已停下。'
 
