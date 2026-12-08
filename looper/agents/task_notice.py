@@ -18,6 +18,7 @@ final status from the Manager as before; the dashboard shows the task.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -31,8 +32,19 @@ from .message import builtin_channel_id, is_lark, parse_channel_id
 
 NAME_CHARS = 40
 LEAD_CHARS = 300
+# The planner is shown at most this many characters of a step summary. A longer stored summary was not sent
+# with the end notice; the notice says so instead of letting the planner's sentence stand as the delivery.
+LONG_RESULT_CHARS = 1000
+PLANNER_NOTE_LEAD = "规划者的说明："
+_VERIFIED_SUMMARY = (
+    "SELECT result->>'summary' FROM task_steps WHERE task_id = $1 AND status = 'verified' "
+    "AND coalesce(result->>'summary', '') <> '' ORDER BY step_index DESC LIMIT 1"
+)
+_DELIVERED_HEADING = "## Delivered\n"
 # A group notice is sent in messages of at most this many characters (Telegram's own limit is 4,096).
 GROUP_MESSAGE_CHARS = 4000
+
+logger = logging.getLogger(__name__)
 # The start of the second section of a Markdown summary: a heading line after the first line.
 _NEXT_SECTION = re.compile(r"\n(?=#{1,6} )")
 
@@ -156,9 +168,56 @@ def ends_task(status: str | None) -> bool:
     return isinstance(status, str) and status in db_tasks.PLANNER_END_STATUSES
 
 
-def web_end_text(status: str, title: str, summary: str, delivery_summary: str = "") -> str:
+def long_result_fact(count: int, page: str) -> str:
+    """One code-written line: how long the stored result is, that this message did not carry it, and where it is."""
+    where = f"任务页：{page}" if page else "任务页。"
+    return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在{where}"
+
+
+def apply_long_result_fact(summary: str | None, stored: str | None, page: str) -> str | None:
+    """``## Delivered`` with the fact line, then ``PLANNER_NOTE_LEAD``, then the model's text unchanged.
+
+    Every other section is left byte-identical. At or below ``LONG_RESULT_CHARS``, or with no Delivered
+    section, ``summary`` is returned as it was given.
+    """
+    if not isinstance(summary, str) or not isinstance(stored, str) or len(stored) <= LONG_RESULT_CHARS:
+        return summary
+    start = summary.find(_DELIVERED_HEADING)
+    if start < 0 or (start > 0 and summary[start - 1] != "\n"):
+        return summary
+    preface = f"{long_result_fact(len(stored), page)}\n{PLANNER_NOTE_LEAD}\n"
+    at = start + len(_DELIVERED_HEADING)
+    return summary[:at] + preface + summary[at:]
+
+
+async def load_verified_summary(task_id: str) -> str | None:
+    """The last non-empty verified step summary. Read only; none when there is none or it cannot be read."""
+    from ..db.connection import PoolNotInitializedError, get_pool
+
+    try:
+        row = await get_pool().fetchrow(_VERIFIED_SUMMARY, task_id)
+    except PoolNotInitializedError:
+        return None
+    except Exception:
+        logger.warning("task %s: cannot read the stored step summary", task_id, exc_info=True)
+        return None
+    if row is None:
+        return None
+    text = row[0]
+    return text if isinstance(text, str) and text else None
+
+
+def web_end_text(status: str, title: str, summary: str, delivery_summary: str = "", *,
+                 stored_summary: str | None = None, task_id: str = "", dashboard_url: str = "") -> str:
     """What a web chat session is told when its task ended: the summary (clipped to 2,000 characters around a
-    marker that keeps its tail, the delivery summary appended once after it), or that the task was cancelled."""
+    marker that keeps its tail, the delivery summary appended once after it), or that the task was cancelled.
+
+    When ``stored_summary`` is longer than ``LONG_RESULT_CHARS``, the Delivered section states that the stored
+    result was not sent with this message. Otherwise the text is unchanged.
+    """
+    if isinstance(stored_summary, str) and len(stored_summary) > LONG_RESULT_CHARS:
+        page = task_link(dashboard_url, task_id) if task_id else ""
+        summary = apply_long_result_fact(summary, stored_summary, page) or summary
     if delivery_summary:
         # The persisted result includes the appendix; append it once, outside the chat's result clip.
         summary = summary.removesuffix("\n\n" + delivery_summary)
@@ -188,11 +247,19 @@ def lead(summary: str | None) -> str:
 
 def notice_text(task_id: str, name: str, status: str, summary: str | None, *, channel: NotifyChannel,
                 dashboard_url: str = "", extra: str | None = None, delivery_summary: str | None = None,
-                group: bool = False, evidence: ResultEvidence | None = None) -> str:
+                group: bool = False, evidence: ResultEvidence | None = None,
+                stored_summary: str | None = None) -> str:
     """What ended and how, the start of its summary (or closing note), ``extra`` (where a worktree task's work is),
     and the link to the task, as Markdown for ``channel``. ``name`` is what the user asked for, else the
     requirement; the task id when both are empty. In a group chat (``group``) the whole summary, which the people
-    there cannot open the task page to read, and the link only to a public dashboard (``task_link_line``)."""
+    there cannot open the task page to read, and the link only to a public dashboard (``task_link_line``).
+
+    When ``stored_summary`` is longer than ``LONG_RESULT_CHARS``, the Delivered section starts with that fact
+    and keeps the model's text after ``PLANNER_NOTE_LEAD``. At or below that length the text is unchanged.
+    """
+    if isinstance(stored_summary, str) and len(stored_summary) > LONG_RESULT_CHARS:
+        page = task_link_line(dashboard_url, task_id, channel, group=group) or ""
+        summary = apply_long_result_fact(summary, stored_summary, page)
     flat = " ".join(name.split())
     shown = (flat if len(flat) <= NAME_CHARS else f"{flat[:NAME_CHARS]}…") or task_id
     head = "✅ 任务完成" if db_tasks.task_group(status) is db_tasks.TaskGroup.COMPLETED else "❌ 任务失败"
