@@ -307,7 +307,7 @@ def test_verification_repair_requirement_survives_replan_and_restart(planner_cla
         await h.planner.stop()
         saved = {s["key"]: s for s in agent_db.store.steps["t1"].values()}
         assert saved["v1"]["status"] == "skipped"
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.held.clear()
         resumed = True
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)

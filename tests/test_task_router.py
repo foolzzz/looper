@@ -194,7 +194,7 @@ class TestEveryTaskStarts:
         _planner_limits(agent_db, projects={"proj-a": 1})
         row = {"id": "task-old", "requirement": "a2", "goal_id": "g", "work_dir": "/tmp", "project_id": "proj-a",
                "status": "stopped" if arrival == "restart" else "executing", "correlation_id": "c-old",
-               "origin_channel_id": ""}
+               "origin_channel_id": "", "run_no": 1}
         monkeypatch.setattr(db_tasks, "get_task", AsyncMock(return_value=row))
         monkeypatch.setattr(db_tasks, "reset_task_for_restart", AsyncMock(return_value=True))
 
@@ -231,7 +231,7 @@ class TestEveryTaskStarts:
         from looper.db import plans as db_plans, tasks as db_tasks
 
         row = {"id": "task-left", "requirement": "left", "goal_id": "g", "work_dir": "/tmp", "project_id": "proj-a",
-               "status": "pending", "correlation_id": "c-left", "origin_channel_id": ""}
+               "status": "pending", "correlation_id": "c-left", "origin_channel_id": "", "run_no": 1}
         monkeypatch.setattr(db_tasks, "get_task", AsyncMock(return_value=row))
         monkeypatch.setattr(db_plans, "load", AsyncMock(return_value=saved))
 
@@ -355,7 +355,7 @@ class TestTaskProject:
         from looper.db import tasks as db_tasks
 
         row = {"id": "t1", "requirement": "build it", "goal_id": "g1", "work_dir": "/tmp/p",
-               "project_id": "proj-7", "status": "stopped", "correlation_id": "c1", "origin_channel_id": ""}
+               "project_id": "proj-7", "status": "stopped", "correlation_id": "c1", "origin_channel_id": "", "run_no": 1}
         monkeypatch.setattr(db_tasks, "get_task", AsyncMock(return_value=row))
         monkeypatch.setattr(db_tasks, "reset_task_for_restart", AsyncMock(return_value=reset))
 

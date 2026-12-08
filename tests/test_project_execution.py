@@ -437,7 +437,7 @@ class TestPlanner:
             starts.append(s1()["started_at"])
 
             agent_db.get_task_project.return_value = _project(task_budget_usd=2)
-            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
             h.statuses.clear()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
             await h.planner.start(h.bus, run_no=1)
@@ -476,7 +476,7 @@ class TestPlanner:
             assert h.reviews == []
 
             agent_db.get_task_project.return_value = _project(task_budget_usd=2)
-            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
             h.statuses.clear()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
             await h.planner.start(h.bus, run_no=1)

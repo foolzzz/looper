@@ -195,7 +195,7 @@ def test_loaded_schedule_plan_respects_current_session_holder(
                         steps=[PlanStep("step-a", 0, "do it")])
         await old._save(plan, *plan.steps, plan_row=True)
         await old._save_session(plan)
-        agent_db.store.tasks["task-old"] = {"requirement": "do it", "work_dir": str(tmp_path)}
+        agent_db.store.tasks["task-old"] = {"requirement": "do it", "work_dir": str(tmp_path), "run_no": 1}
         agent = PlannerAgent(task_id="task-old", runtime_root=tmp_path, claude_bin=claude.bin)
         try:
             await agent._load_plan(("failed",))
@@ -257,7 +257,7 @@ def test_restarted_holder_writes_its_replacement_session_back(
         await old._save_session(plan)
         # The stand-in session store does not keep the provider; the restarted holder must still see it.
         agent_db.store.sessions["planner-task-old"]["provider_id"] = "other-provider"
-        agent_db.store.tasks["task-old"] = {"requirement": "do it", "work_dir": str(tmp_path)}
+        agent_db.store.tasks["task-old"] = {"requirement": "do it", "work_dir": str(tmp_path), "run_no": 1}
         agent = PlannerAgent(task_id="task-old", runtime_root=tmp_path, claude_bin=claude.bin)
         try:
             await agent._load_plan(("failed",))
@@ -297,7 +297,7 @@ def test_restore_after_reset_does_not_resume_a_session_a_live_run_still_has(
     }))
     monkeypatch.setattr(schedules, "save_planner_session", AsyncMock())
     claude = planner_claude("reply retained")
-    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path)}
+    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path), "run_no": 1}
     agent_db.store.sessions["planner-task-b"] = {
         "session_id": session, "session_totals": {}, "runtime_type": "claude-code",
         "profile_id": None, "clean_start": False,
@@ -311,7 +311,7 @@ def test_restore_after_reset_does_not_resume_a_session_a_live_run_still_has(
                         steps=[PlanStep("step-a", 0, "do it")])
         await failed._save(plan, *plan.steps, plan_row=True)
         await failed._save_session(plan)
-        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path)}
+        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path), "run_no": 1}
         agent = PlannerAgent(task_id="task-a", runtime_root=tmp_path, claude_bin=claude.bin)
         try:
             await agent._load_plan(("failed",))
@@ -379,7 +379,7 @@ def test_giving_up_a_held_session_persists_an_independent_label(
     }))
     monkeypatch.setattr(schedules, "save_planner_session", AsyncMock())
     claude = planner_claude("reply retained")
-    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path)}
+    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path), "run_no": 1}
     agent_db.store.sessions["planner-task-b"] = {
         "session_id": session, "session_totals": {}, "runtime_type": "claude-code",
         "profile_id": None, "clean_start": False,
@@ -394,7 +394,7 @@ def test_giving_up_a_held_session_persists_an_independent_label(
                         steps=[PlanStep("step-a", 0, "do it")])
         await failed._save(plan, *plan.steps, plan_row=True)
         await failed._save_session(plan)
-        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path)}
+        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path), "run_no": 1}
         agent = PlannerAgent(task_id="task-a", runtime_root=tmp_path, claude_bin=claude.bin)
         try:
             await agent._load_plan(("failed",))
@@ -497,7 +497,7 @@ def test_a_failed_own_label_write_stops_the_turn_and_a_retry_keeps_the_other_dir
         return resident(name)
 
     monkeypatch.setattr(CLAUDE_CODE, "resident_session", spy)
-    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path)}
+    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path), "run_no": 1}
     agent_db.store.sessions["planner-task-b"] = {
         "session_id": session, "session_totals": {}, "runtime_type": "claude-code",
         "profile_id": None, "clean_start": False,
@@ -511,7 +511,7 @@ def test_a_failed_own_label_write_stops_the_turn_and_a_retry_keeps_the_other_dir
                         steps=[PlanStep("step-a", 0, "do it")])
         await failed._save(plan, *plan.steps, plan_row=True)
         await failed._save_session(plan)
-        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path)}
+        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path), "run_no": 1}
         agent = PlannerAgent(task_id="task-a", runtime_root=tmp_path, claude_bin=claude.bin)
         restarted = None
         try:
@@ -636,7 +636,7 @@ def test_restart_after_a_failed_own_label_write_starts_fresh_under_the_task_labe
         return resident(name)
 
     monkeypatch.setattr(CLAUDE_CODE, "resident_session", spy)
-    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path)}
+    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path), "run_no": 1}
     agent_db.store.sessions["planner-task-b"] = {
         "session_id": session, "session_totals": {}, "runtime_type": "claude-code",
         "profile_id": None, "clean_start": False,
@@ -650,7 +650,7 @@ def test_restart_after_a_failed_own_label_write_starts_fresh_under_the_task_labe
                         steps=[PlanStep("step-a", 0, "do it")])
         await failed._save(plan, *plan.steps, plan_row=True)
         await failed._save_session(plan)
-        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path)}
+        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path), "run_no": 1}
         agent = PlannerAgent(task_id="task-a", runtime_root=tmp_path, claude_bin=claude.bin)
         restarted = None
         try:
@@ -757,7 +757,7 @@ def test_a_failed_session_check_starts_fresh_and_leaves_the_other_run(
 
         monkeypatch.setattr(agent_sessions, "other_live_task_has_session", boom)
     claude = planner_claude("reply retained")
-    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path)}
+    agent_db.store.tasks["task-b"] = {"status": "running", "requirement": "the later run", "work_dir": str(tmp_path), "run_no": 1}
     agent_db.store.sessions["planner-task-b"] = {
         "session_id": session, "session_totals": {}, "runtime_type": "claude-code",
         "profile_id": None, "clean_start": False,
@@ -771,7 +771,7 @@ def test_a_failed_session_check_starts_fresh_and_leaves_the_other_run(
                         steps=[PlanStep("step-a", 0, "do it")])
         await failed._save(plan, *plan.steps, plan_row=True)
         await failed._save_session(plan)
-        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path)}
+        agent_db.store.tasks["task-a"] = {"status": "failed", "requirement": "do it", "work_dir": str(tmp_path), "run_no": 1}
         agent = PlannerAgent(task_id="task-a", runtime_root=tmp_path, claude_bin=claude.bin)
         try:
             await agent._load_plan(("failed",))
@@ -851,7 +851,7 @@ def test_restart_after_reset_resumes_with_the_persisted_storage_label(
         # The in-flight run was cut off while a decision was pending; reset has cleared the holder.
         # A restart reads the task row for the directory the turn runs in.
         agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir),
-                                      "status": "running"}
+                                      "status": "running", "run_no": 1}
         saved = next(iter(agent_db.store.steps["t1"].values()))
         saved["status"] = "deciding"
         saved["result"] = dict(WORK_OK)

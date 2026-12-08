@@ -424,7 +424,7 @@ def test_a_restart_during_the_plans_consult_plans_again_told_it_was_interrupted(
         await h.until(lambda: len(consults.submitted) == 1)
         await h.planner.stop()  # the server stops while the plan's consult runs
         assert agent_db.store.plans["t1"]["status"] == "planning" and consults.expired == ["interrupted"]
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(

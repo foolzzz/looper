@@ -593,7 +593,7 @@ def test_a_restart_reply_that_cancels_the_last_open_gate_must_add_steps_or_carry
         await h.start()
         await h.until(lambda: (_gate(agent_db) or {}).get("state") == "open")
         await h.planner.stop()  # the task stops while the gate waits
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
@@ -775,7 +775,7 @@ def test_a_restart_gives_the_messages_a_failed_turn_kept_whatever_retries_were_s
         await _write(h, agent_db, "PostgreSQL")
         await h.until(lambda: ("looper", "error") in _messages(agent_db))
         await h.planner.stop()  # the task stops with the message not delivered
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(

@@ -1149,7 +1149,7 @@ class TestResidentClaude:
             await h.start()
             await h.until(lambda: h.held)  # planned (0.25); the Worker keeps running
             # The server stops; the database keeps the plan, the session and its running total.
-            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
             await h.planner.stop()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
             await h.planner.start(h.bus, run_no=1)
@@ -1455,7 +1455,7 @@ class TestResume:
             assert saved["d"]["result"]["summary"] == "did it"  # the cut-off decision's input
 
             resumed = True
-            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
             await h.planner.start(h.bus, run_no=1)
             await h.bus.publish(MessageEnvelope.create(

@@ -222,7 +222,7 @@ def test_a_wait_is_saved_and_read_back_with_its_state(planner_claude: Any, agent
         seen["next_check_at"] = wait.next_check_at
 
         await h.planner.stop()
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
@@ -549,7 +549,7 @@ def test_a_restart_keeps_an_open_wait_and_cancels_a_pending_one_before_the_repla
         deadline = stored["deadline_at"]
         stored["failures"], stored["failed_at"] = 2, failed_at
         await h.planner.stop()
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
@@ -586,7 +586,7 @@ def test_restart_preserves_wait_moves_after_loading_the_plan(
         await h.start()
         await h.until(lambda: _wait_state(h, "w1") is WaitState.WAITING)
         await h.planner.stop()
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         await h.planner.start(h.bus, run_no=1)
         refresh = h.planner._refresh_project
@@ -634,7 +634,7 @@ def test_restart_resets_a_failed_wait_before_deciding_and_runs_its_dependents(
         assert previous["state"] == "failed" and previous["closed_at"] is not None
         assert not h.work_items
         await h.planner.stop()
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         await h.planner.start(h.bus, run_no=1)
         h.statuses.clear()

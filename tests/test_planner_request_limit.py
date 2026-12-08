@@ -163,7 +163,7 @@ def test_a_restart_continues_planning_in_its_session_with_new_continuations(plan
         await h.start()
         await h.until(lambda: _stops(h))
         await h.planner.stop()
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         turns.append(_capping(h.planner, monkeypatch, REQUEST_LIMIT_CONTINUATIONS))  # all of a fresh budget
         await h.planner.start(h.bus, run_no=1)
@@ -199,7 +199,7 @@ def test_a_restart_of_a_task_stopped_otherwise_plans_anew_as_before(planner_clau
         await h.start()
         await h.until(lambda: _stops(h))
         await h.planner.stop()
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
