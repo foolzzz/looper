@@ -44,7 +44,10 @@ _PAYLOAD = "process hit metadata: "
 def _clock():
     if sys.platform == "darwin":
         return time.time()
-    return time.clock_gettime(time.CLOCK_BOOTTIME)
+    # /proc/<pid>/stat reports whole ticks. Use the same resolution so a
+    # process started just after acquisition cannot appear to predate the lock.
+    ticks = os.sysconf("SC_CLK_TCK")
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * ticks) / ticks
 
 
 @dataclass
