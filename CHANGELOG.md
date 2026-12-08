@@ -18,6 +18,14 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.70] - 2026-12-08
+
+### Fixed
+
+- CI now reports the time left for pytest after setup and flags timeouts or interrupts once the shard's test budget has elapsed. Diagnostic failures leave the test result unchanged, and pytest output is logged as plain text without creating workflow annotations. The self-hosted pool keeps budget-exhausted shards failed and explains why it skipped the retry.
+
+- **Lark catch-up accounting and reason-graded self-checks.** Every message counted in `messages_found` lands in an explicit bucket: `handled`, `duplicates`, `too_old`, `failures`, `interrupted` on cancellation, or `ignored` with a breakdown by reason. An accounting mismatch is logged as `unaccounted`. The `dropped` count keeps its existing definition. Intentional skips (`too_old`, `stale`, and `boundary_expired`) are status warnings outside Needs you, including rows previously acknowledged as failures. `looper service status` displays warnings separately, and only failures mark the checks as degraded. A failed message fetch records its reason and tells eligible senders the message could not be read. The size warning is reserved for messages confirmed over the limit.
+
 ## [2.15.69] - 2026-12-08
 
 ### Changed
