@@ -891,6 +891,31 @@ def test_completion_without_a_run_number_names_the_task_and_nothing_else(tmp_pat
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("run_no", [None, 0, -1, True, 1])
+def test_start_rejects_a_run_number_that_is_not_a_positive_int(tmp_path, run_no):
+    async def main():
+        agent = planner.PlannerAgent(task_id="task-body", runtime_root=tmp_path)
+        agent._load_plan = AsyncMock()
+        agent._message_loop = AsyncMock()
+        agent._supervise_loop = AsyncMock()
+        agent._idle_loop = AsyncMock()
+        if type(run_no) is int and run_no > 0:
+            await agent.start(AsyncMock(), run_no=run_no)
+            assert agent._run_no == 1
+            for task in (agent._loop_task, agent._supervise_task, agent._idle_task):
+                await task
+            return
+        with pytest.raises(ValueError, match="task-body") as raised:
+            await agent.start(AsyncMock(), run_no=run_no)
+        message = str(raised.value)
+        assert "task-body" in message
+        assert type(run_no).__name__ in message
+        if type(run_no) is int:
+            assert str(run_no) in message
+
+    asyncio.run(main())
+
+
 def test_operator_notice_distinguishes_rejection_active_claim_and_confirmation(monkeypatch):
     from looper.agents import admission_notices, gate_service
     from looper.agents.admission_notices import NoticeReceipt, operator_notice_receipt

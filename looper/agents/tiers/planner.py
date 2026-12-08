@@ -1128,12 +1128,17 @@ class PlannerAgent:
         return planner_address(self._task_id)
 
     async def start(self, bus: MessageBus, *, run_no: int) -> None:
+        # type() rejects bool, which is an int. A missing or non-positive number is a broken start.
+        if type(run_no) is not int or run_no <= 0:
+            raise ValueError(
+                f"task {self._task_id} cannot start with run number {run_no!r} ({type(run_no).__name__})"
+            )
         self._bus = bus
         self._replies: dict[int, str] = {}  # a supplement's journal id → the reply of the turn that delivered it
         self._running = True
         if self._ops is not None:
             self._token = self._ops.issue(self._task_id)  # the task's earlier Planner's stops working
-        self._run_no = run_no if isinstance(run_no, int) and run_no > 0 else None
+        self._run_no = run_no
         await self._load_plan()
         if self._plan is not None:
             # Only a restored owner can quarantine launches left by its predecessor.
