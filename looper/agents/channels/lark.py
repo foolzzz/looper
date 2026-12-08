@@ -1967,7 +1967,10 @@ class LarkChannelAdapter(ChannelAdapter):
         self._correlation_chat[correlation_id] = chat_id
         context = {"chat_id": chat_id, "chat_type": "group" if group else "p2p", "sender_id": sender_open_id or "",
                    "message_id": message_id}
-        if sender_type == "user":
+        if not group:
+            # A private chat records a person unless the sender is an app or a bot, including when the type is missing.
+            context["sender_kind"] = "bot" if bot else "person"
+        elif sender_type == "user":
             context["sender_kind"] = "person"
         elif bot:
             context["sender_kind"] = "bot"
