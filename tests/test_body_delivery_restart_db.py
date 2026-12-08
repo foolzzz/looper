@@ -131,9 +131,11 @@ def test_start_over_between_body_and_run_reads_drops_deleted_body(tmp_path, monk
 def test_invalid_startup_run_cannot_own_a_stored_body(tmp_path, monkeypatch):
     async def check(pool):
         await pool.execute("UPDATE tasks SET run_no = 0 WHERE id = $1", TASK)
-        async with started(tmp_path) as agent:
-            assert (await body_delivery.prepare(agent, plan())).blocked
-            agent._body_sender.assert_not_awaited()
+        with pytest.raises(ValueError, match=TASK):
+            async with started(tmp_path):
+                pass
+        row = await pool.fetchrow("SELECT run_no, delivery, result_summary FROM tasks WHERE id = $1", TASK)
+        assert (row["run_no"], row["delivery"], row["result_summary"]) == (0, None, None)
 
     run_db(check, monkeypatch, setup=seed)
 
