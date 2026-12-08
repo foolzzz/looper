@@ -288,9 +288,12 @@ jobs:
 
       - name: Report the remaining test budget
         if: needs.changes.outputs.docs_only != 'true'
+        continue-on-error: true
         env:
           TEST_BUDGET_FLOOR_SECONDS: 960
-        run: python scripts/ci/test_budget_ci.py before "$TEST_INTERRUPT_AT" "$TEST_BUDGET_STARTED_AT" "$(date +%s)" "$TEST_BUDGET_FLOOR_SECONDS"
+        run: |
+          (timeout --kill-after=1s 5s python scripts/ci/test_budget_ci.py before "$TEST_INTERRUPT_AT" "$TEST_BUDGET_STARTED_AT" "$(date +%s)" "$TEST_BUDGET_FLOOR_SECONDS") 2>/dev/null ||
+            printf '%s\n' 'Test budget diagnostic failed' >&2 || :
 
       - name: Run the tests
         id: tests
@@ -312,9 +315,17 @@ jobs:
           trap 'rc=$?; set +e; echo "exit_code=$rc" >> "$GITHUB_OUTPUT"; exit "$rc"' EXIT
           remaining=$(( TEST_INTERRUPT_AT - $(date +%s) ))
           if (( remaining < 60 )); then remaining=60; fi
+          # Pytest output is log text, including anything that looks like a workflow command.
+          read -r token 2>/dev/null </proc/sys/kernel/random/uuid || token="pytest-$RANDOM-$RANDOM-$RANDOM-$RANDOM"
+          printf '::stop-commands::%s\n' "$token" || :
+          test_rc=0
           started=$SECONDS
-          timeout --signal=INT --kill-after=60s "${remaining}s" uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance" ||
-            python scripts/ci/test_budget_ci.py after "$?" "$remaining" "$(( SECONDS - started ))" "$LOOPER_TEST_SHARD"
+          timeout --signal=INT --kill-after=60s "${remaining}s" env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance" 2>&1 || test_rc=$?
+          elapsed=$(( SECONDS - started ))
+          printf '\n::%s::\n' "$token" || :
+          (timeout --kill-after=1s 5s python scripts/ci/test_budget_ci.py after "$test_rc" "$remaining" "$elapsed" "$LOOPER_TEST_SHARD") 2>/dev/null ||
+            printf '%s\n' 'Test budget diagnostic failed' >&2 || :
+          exit "$test_rc"
 
       - name: Rerun the failed tests once (pool only)
         # Only the tests that failed in the first run, with its selection and workers. The shard passes only when all
@@ -331,17 +342,25 @@ jobs:
           SHARD: ${{ matrix.shard }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          # The planner can also log details from the first test session.
+          read -r token 2>/dev/null </proc/sys/kernel/random/uuid || token="pytest-$RANDOM-$RANDOM-$RANDOM-$RANDOM"
+          printf '::stop-commands::%s\n' "$token" || :
           rerun_rc=skipped
-          if python scripts/ci/flaky_rerun.py plan --junit agent-shard-junit.xml --session-report agent-shard-session.json --exit-code "$FIRST_EXIT_CODE" --deadline "$TEST_INTERRUPT_AT"; then
+          if python scripts/ci/flaky_rerun.py plan --junit agent-shard-junit.xml --session-report agent-shard-session.json --exit-code "$FIRST_EXIT_CODE" --deadline "$TEST_INTERRUPT_AT" 2>&1; then
             remaining=$(( TEST_INTERRUPT_AT - $(date +%s) ))
-            set +e
+            rerun_rc=0
             started=$SECONDS
-            timeout --signal=INT --kill-after=60s "${remaining}s" env -u LOOPER_TEST_SHARD -u LOOPER_TEST_SHARD_BY uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --last-failed --last-failed-no-failures none --junitxml=agent-shard-rerun-junit.xml -o junit_family=xunit1 -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance" ||
-              python scripts/ci/test_budget_ci.py after "$?" "$remaining" "$(( SECONDS - started ))" "$LOOPER_TEST_SHARD"
-            rerun_rc=$?
-            set -e
+            timeout --signal=INT --kill-after=60s "${remaining}s" env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u LOOPER_TEST_SHARD -u LOOPER_TEST_SHARD_BY uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --last-failed --last-failed-no-failures none --junitxml=agent-shard-rerun-junit.xml -o junit_family=xunit1 -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance" 2>&1 || rerun_rc=$?
+            elapsed=$(( SECONDS - started ))
           fi
-          python scripts/ci/flaky_rerun.py record --first agent-shard-junit.xml --second agent-shard-rerun-junit.xml --rerun-rc "$rerun_rc" --out-dir flaky --run-id "$GITHUB_RUN_ID" --shard "$SHARD" --run-url "$RUN_URL"
+          record_rc=0
+          python scripts/ci/flaky_rerun.py record --first agent-shard-junit.xml --second agent-shard-rerun-junit.xml --rerun-rc "$rerun_rc" --out-dir flaky --run-id "$GITHUB_RUN_ID" --shard "$SHARD" --run-url "$RUN_URL" 2>&1 || record_rc=$?
+          printf '\n::%s::\n' "$token" || :
+          if [[ "$rerun_rc" != skipped ]]; then
+            (timeout --kill-after=1s 5s python scripts/ci/test_budget_ci.py after "$rerun_rc" "$remaining" "$elapsed" "$LOOPER_TEST_SHARD") 2>/dev/null ||
+              printf '%s\n' 'Test budget diagnostic failed' >&2 || :
+          fi
+          exit "$record_rc"
 
       - name: Report the pool shard's memory use
         # Numbers only. The database's tmpfs is charged to the database container's memory cgroup (inside the pod's

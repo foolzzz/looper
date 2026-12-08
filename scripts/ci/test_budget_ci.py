@@ -14,7 +14,8 @@ def budget_lines(remaining: int, floor: int, setup: int) -> list[str]:
 
 
 def exhaustion_line(status: int, remaining: int, elapsed: int, shard: str) -> str | None:
-    if status not in _EXHAUSTED_STATUSES:
+    # GNU timeout can also forward the child's status when it exits early.
+    if status not in _EXHAUSTED_STATUSES or remaining <= 0 or elapsed < remaining:
         return None
     label = shard.replace("\r", "\\r").replace("\n", "\\n")
     return f"TESTS_BUDGET_EXHAUSTED: remaining={remaining}s elapsed={elapsed}s shard={label}"
@@ -41,13 +42,13 @@ def main() -> int:
 
     line = exhaustion_line(args.status, args.remaining, args.elapsed, args.shard)
     if line is not None:
-        print(line)
-        print("::error::" + line.replace("%", "%25"))
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a", encoding="utf-8") as out:
                 out.write(line + "\n")
-    return args.status
+        print(line)
+        print("::error::" + line.replace("%", "%25"))
+    return 0
 
 
 if __name__ == "__main__":

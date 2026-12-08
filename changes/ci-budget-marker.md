@@ -1,3 +1,3 @@
 ### Fixed
 
-- Explain exhausted CI test shard budgets in the job log and summary, and show how much time setup left for pytest.
+- CI now reports the time left for pytest after setup and flags timeouts or interrupts once the shard's test budget has elapsed. Diagnostic failures leave the test result unchanged, and pytest output is logged as plain text without creating workflow annotations. The self-hosted pool keeps budget-exhausted shards failed and explains why it skipped the retry.
