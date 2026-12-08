@@ -18,6 +18,18 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.69] - 2026-12-08
+
+### Changed
+
+- **Darwin kernel CI gate (#2323)**: A Python Tests run whose darwin-kernel job never executed now ends **red** with `DARWIN_KERNEL_NOT_EXECUTED` instead of green with a warning, and a dropped job is no longer reported as a test failure.
+
+### Fixed
+
+- Lark channel status returns partial results at its time budget while CLI cleanup finishes separately (#2301).
+- Lark propagates thread lookup cancellation to notification callers while preserving accepted sends in the outbox. It stores unresolved thread associations across restarts and bounds parent lookups by the original read deadline (#2309).
+- A Lark message read's deadline now includes reaping its sibling call, so a read that finishes within the last 2 seconds before that deadline can be treated as a timeout and its items are dropped.
+
 ## [2.15.68] - 2026-12-08
 
 ### Fixed
