@@ -97,9 +97,13 @@ def _session_failures(report: Path) -> list[dict] | None:
 def plan(junit: Path, session_report: Path, exit_code: str, deadline: int | None,
          now: float | None = None) -> str | None:
     """None when the failed tests should be rerun, else the reason they are not."""
-    if exit_code.strip() != TESTS_FAILED:
-        return (f"the first run exited with {exit_code.strip() or 'no recorded exit code'}, not {TESTS_FAILED}: "
+    exit_code = exit_code.strip()
+    if exit_code != TESTS_FAILED:
+        reason = (f"the first run exited with {exit_code or 'no recorded exit code'}, not {TESTS_FAILED}: "
                 "it was interrupted, crashed or did not finish, so its failures are not rerun")
+        if exit_code in {"124", "130"}:
+            reason += f"\nBudget timeout or interrupt exit ({exit_code}): the pool did not rerun the shard."
+        return reason
     session = _session_failures(session_report)
     if session is None:
         return ("the first run left no readable session report, so failures outside its JUnit file cannot be ruled "

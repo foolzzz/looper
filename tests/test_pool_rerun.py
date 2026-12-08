@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -54,7 +55,7 @@ def _pytest_line(script: str) -> str:
 def _rerun_unsets() -> set[str]:
     """Variables the rerun's pytest command removes from the job environment (`env -u NAME`)."""
     words = shlex.split(_pytest_line(_step("Rerun the failed tests once")["run"]))
-    return {words[i + 1] for i, word in enumerate(words[:-1]) if word == "-u"}
+    return {words[i + 1] for i, word in enumerate(words[:-1]) if word == "-u" and words[i + 1].startswith("LOOPER_")}
 
 
 # --- workflow shape -------------------------------------------------------------------------------------------
@@ -118,10 +119,10 @@ def test_only_the_pools_first_run_writes_the_session_report_that_the_plan_reads(
 
 def test_a_failed_rerun_or_a_missing_rerun_still_fails_the_job() -> None:
     script = _step("Rerun the failed tests once")["run"]
-    lines = script.strip().splitlines()
-    assert lines[-1].lstrip().startswith("python scripts/ci/flaky_rerun.py record")  # its exit code is the step's
-    assert '--rerun-rc "$rerun_rc"' in lines[-1]
-    assert "rerun_rc=skipped" in script and "set -e" in script  # a skipped rerun reaches record as a failure
+    record = next(line for line in script.splitlines() if "python scripts/ci/flaky_rerun.py record" in line)
+    assert '--rerun-rc "$rerun_rc"' in record
+    assert script.rstrip().endswith('exit "$record_rc"')
+    assert "rerun_rc=skipped" in script  # a skipped rerun reaches record as a failure
 
 
 def test_flaky_artifact_is_uploaded_from_the_pool_with_run_and_shard_in_its_name() -> None:
@@ -145,10 +146,17 @@ def _bin(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "timeout").write_text('#!/usr/bin/env bash\nwhile [[ "$1" == --* ]]; do shift; done\nshift\n'
+                                     'if [[ "$1" == python ]]; then exec "$@"; fi\n'
+                                     'if [[ -n "${REAL_TIMEOUT:-}" ]]; then exec "$REAL_TIMEOUT" --signal=INT 0.1s sleep 5; fi\n'
                                      'if [[ -n "${FAKE_FIRST_RC:-}" ]]; then exit "$FAKE_FIRST_RC"; fi\nexec "$@"\n')
     (bin_dir / "uv").write_text(
         '#!/usr/bin/env bash\n'
         'echo "shard=${LOOPER_TEST_SHARD-<unset>} shard_by=${LOOPER_TEST_SHARD_BY-<unset>} args=$*" >> "$FAKE_LOG"\n'
+        'if [[ -n "${FORGE_MARKER:-}" ]]; then\n'
+        '  for arg; do\n'
+        '    if [[ "$arg" == --junitxml=* ]]; then exec python -m pytest -q -s "$arg" test_forge.py; fi\n'
+        '  done\n'
+        'fi\n'
         'if [[ -n "${FAKE_RERUN_JUNIT:-}" ]]; then cp "$FAKE_RERUN_JUNIT" agent-shard-rerun-junit.xml; fi\n'
         'exit "${FAKE_RERUN_RC:-0}"\n')
     (bin_dir / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
@@ -168,17 +176,103 @@ def _run_step(tmp_path: Path, name: str, env: dict[str, str]) -> subprocess.Comp
     script.write_text(_step(name)["run"])
     base = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "HOME": str(tmp_path), "FAKE_LOG": str(tmp_path / "uv.log"),
+            "LOOPER_TEST_SHARD": "3/4",
             "GITHUB_OUTPUT": str(tmp_path / "output"), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
             "GITHUB_RUN_ID": "4242", "TEST_INTERRUPT_AT": str(int(dt.datetime.now().timestamp()) + 3600)}
     return subprocess.run(["bash", "-e", str(script)], cwd=work, env={**base, **env},
                           capture_output=True, text=True, timeout=60)
 
 
-@pytest.mark.parametrize("code", [0, 1, 2, 3, 5, 124, 130])
+def test_short_budget_is_reported_before_pytest_without_failing_the_step(tmp_path: Path) -> None:
+    name = "Report the remaining test budget"
+    steps = [step.get("name") for step in _steps()]
+    assert steps.index(name) + 1 == steps.index("Run the tests")
+    result = _run_step(tmp_path, name, {
+        "TEST_INTERRUPT_AT": "0",
+        "TEST_BUDGET_STARTED_AT": "0",
+        **{key: str(value) for key, value in _step(name)["env"].items()},
+    })
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("Test budget: remaining=") and " setup=" in lines[0]
+    assert lines[1].startswith("TESTS_BUDGET_SHORT: ") and " floor=960s " in lines[1]
+
+
+@pytest.mark.parametrize("code", [*range(6), *range(120, 132), 134, 137, 141, 143])
 def test_first_run_step_records_its_exit_code_and_still_exits_with_it(tmp_path: Path, code: int) -> None:
     result = _run_step(tmp_path, "Run the tests", {"FAKE_FIRST_RC": str(code)})
     assert result.returncode == code, result.stderr
     assert (tmp_path / "output").read_text() == f"exit_code={code}\n"
+    # Even timeout-like statuses can arrive before the deadline.
+    assert "TESTS_BUDGET_EXHAUSTED" not in result.stdout
+    assert not (tmp_path / "summary.md").exists()
+
+
+@pytest.mark.parametrize("status", [124, 130])
+def test_failing_diagnostic_preserves_timeout_status(tmp_path: Path, status: int) -> None:
+    bin_dir = _bin(tmp_path)
+    (bin_dir / "python").write_text("#!/bin/sh\necho 'diagnostic traceback' >&2\nexit 1\n")
+    result = _run_step(tmp_path, "Run the tests", {"FAKE_FIRST_RC": str(status)})
+    assert result.returncode == status
+    assert (tmp_path / "output").read_text() == f"exit_code={status}\n"
+    assert result.stderr.splitlines() == ["Test budget diagnostic failed"]
+
+
+def test_failing_setup_diagnostic_cannot_block_pytest(tmp_path: Path) -> None:
+    assert _step("Report the remaining test budget")["continue-on-error"] is True
+    bin_dir = _bin(tmp_path)
+    (bin_dir / "python").write_text("#!/bin/sh\nexit 1\n")
+    result = _run_step(tmp_path, "Report the remaining test budget", {})
+    assert result.returncode == 0
+    assert result.stderr.splitlines() == ["Test budget diagnostic failed"]
+
+
+def test_real_timeout_survives_a_failing_diagnostic(tmp_path: Path) -> None:
+    timeout = shutil.which("timeout")
+    if timeout is None:
+        pytest.skip("requires GNU timeout")
+    bin_dir = _bin(tmp_path)
+    (bin_dir / "python").write_text("#!/bin/sh\nexit 1\n")
+    result = _run_step(tmp_path, "Run the tests", {"REAL_TIMEOUT": timeout})
+    assert result.returncode == 124
+    assert result.stderr.splitlines() == ["Test budget diagnostic failed"]
+    print(f"real timeout with failing diagnostic: exit {result.returncode}")
+
+
+@pytest.mark.parametrize("pool_rerun", [False, True])
+def test_pytest_output_cannot_forge_a_budget_annotation(tmp_path: Path, pool_rerun: bool) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    marker = "TESTS_BUDGET_EXHAUSTED: remaining=60s elapsed=60s shard=3/4"
+    (work / "test_forge.py").write_text(
+        "import os\n"
+        "def test_forge():\n"
+        "    assert not {'GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY', 'GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_STATE'} & os.environ.keys()\n"
+        f"    print({marker!r})\n"
+        f"    print({('::error::' + marker)!r})\n    assert False, {marker!r}\n"
+    )
+    if pool_rerun:
+        _first_run(work, failing="test_forge::test_forge")
+        result = _run_step(tmp_path, "Rerun the failed tests once", {
+            **_rerun_env(tmp_path, "1", None), "FORGE_MARKER": "1",
+        })
+        assert "Rerun did not pass (rerun exit code 1)" in (tmp_path / "summary.md").read_text()
+    else:
+        result = _run_step(tmp_path, "Run the tests", {"FORGE_MARKER": "1"})
+        assert (tmp_path / "output").read_text() == "exit_code=1\n"
+        assert not (tmp_path / "summary.md").exists()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "TESTS_BUDGET_EXHAUSTED" not in result.stderr
+    # Model the runner's stop-commands protocol around the actual pytest output.
+    before, suspended = result.stdout.split("::stop-commands::", 1)
+    token, suspended = suspended.split("\n", 1)
+    pytest_output, after = suspended.split(f"::{token}::\n", 1)
+    assert marker in pytest_output.splitlines()
+    assert f"::error::{marker}" in pytest_output.splitlines()
+    assert "TESTS_BUDGET_EXHAUSTED" not in before + after
+    entry = "pool rerun" if pool_rerun else "hosted shard"
+    print(f"{entry} conclusion: failure (exit {result.returncode}); budget annotations: 0")
 
 
 def test_first_run_step_keeps_its_exit_code_when_the_output_cannot_be_written(tmp_path: Path) -> None:
@@ -255,11 +349,41 @@ def test_rerun_step_never_reruns_a_first_run_that_did_not_exit_with_1(tmp_path: 
     assert "the first run exited with" in (tmp_path / "summary.md").read_text()
 
 
+def test_pool_budget_exit_stays_red_with_visible_reason(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _first_run(work)
+    result = _run_step(tmp_path, "Rerun the failed tests once",
+                       _rerun_env(tmp_path, "124", {"tests.test_b::test_flaky": None}))
+    assert result.returncode == 1
+    assert not (tmp_path / "uv.log").exists()
+    summary = (tmp_path / "summary.md").read_text()
+    assert "Budget timeout or interrupt exit (124): the pool did not rerun the shard." in summary
+    print(f"pool shard conclusion: failure (exit {result.returncode})\n{summary}")
+
+
+def test_failing_diagnostic_preserves_rerun_status(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _first_run(work)
+    bin_dir = _bin(tmp_path)
+    (bin_dir / "python").write_text(
+        f"#!/bin/sh\nif [ \"$1\" = scripts/ci/test_budget_ci.py ]; then exit 1; fi\n"
+        f'exec "{sys.executable}" "$@"\n'
+    )
+    result = _run_step(tmp_path, "Rerun the failed tests once", _rerun_env(tmp_path, "1", None, 130))
+    assert result.returncode == 1
+    assert result.stderr.splitlines() == ["Test budget diagnostic failed"]
+    assert "Rerun did not pass (rerun exit code 130)" in (tmp_path / "summary.md").read_text()
+
+
 @pytest.mark.parametrize("rerun,rerun_rc", [
     ({"tests.test_b::test_flaky": "skip:needs a resource"}, 0),
     ({"tests.test_b::test_flaky": "AssertionError: again"}, 1),
     ({"tests.test_a::test_0": None}, 0),
     (None, 5),
+    (None, 124),
+    (None, 130),
 ])
 def test_rerun_step_fails_unless_the_failed_test_passed_on_rerun(
         tmp_path: Path, rerun: dict | None, rerun_rc: int) -> None:
@@ -269,6 +393,9 @@ def test_rerun_step_fails_unless_the_failed_test_passed_on_rerun(
     assert result.returncode == 1
     assert len((tmp_path / "uv.log").read_text().splitlines()) == 1
     assert not (tmp_path / "work" / "flaky").exists()
+    assert f"Rerun did not pass (rerun exit code {rerun_rc})" in (tmp_path / "summary.md").read_text()
+    assert result.stderr == ""
+    assert "::error::TESTS_BUDGET_EXHAUSTED:" not in result.stdout  # the fake timeout returned immediately
 
 
 # --- a real session with the real test guard: only failures its JUnit file accounts for are rerun ---------------
