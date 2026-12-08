@@ -1,7 +1,7 @@
 """An isolated serve process authorizes high-risk calls and confirmations by sender identity.
 
 Real serve, HTTP and MCP path with a scripted Claude and the lark-cli stand-in (native CliTransport): the inbound
-group messages arrive through the Lark channel's event consumer. The turn-context switch is off (its default)."""
+bound group messages arrive through the Lark channel's event consumer. The turn-context switch is off (its default)."""
 
 import asyncio
 import json
@@ -22,6 +22,7 @@ from tests.lark_cli_stand_in import BOT_MENTION, OPEN_ID, OTHER
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
+GROUP_CHAT = "oc_synthetic_group"
 DELETE = {"action": "delete", "project": "sample"}
 CONFIRM = {"confirmation_id": "<confirmation>"}
 # The group's messages in order: who says it, and what the scripted model then calls.
@@ -35,7 +36,7 @@ SCRIPT = [
 
 
 def _event(index, sender):
-    return {"type": "im.message.receive_v1", "chat_id": "oc_synthetic_group", "chat_type": "group",
+    return {"type": "im.message.receive_v1", "chat_id": GROUP_CHAT, "chat_type": "group",
             "message_id": f"om_synthetic_{index}", "message_type": "text", "sender_id": sender,
             "sender_type": "user", "content": f"@HelperBot step {index}", "mentions": [BOT_MENTION]}
 
@@ -75,6 +76,9 @@ sys.exit(main(['serve', '--host', '127.0.0.1', '--port', sys.argv[1], '--runtime
                     "UPDATE channel_configs SET enabled=true,config=$1::jsonb WHERE channel_id='channel-lark'",
                     json.dumps({"profile": "cli_main", "allowlist_app_id": "cli_main",
                                 "allowed_open_ids": [OPEN_ID, OTHER], "operator_sender_id": OPEN_ID}))
+                await conn.execute(
+                    "INSERT INTO manager_chat_bindings (channel_id, chat_id, manager_id) "
+                    "VALUES ('channel-lark', $1, 'manager')", GROUP_CHAT)
                 await conn.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2) "
                                    "ON CONFLICT (key) DO UPDATE SET value = $2",
                                    "manager.session_routing.enabled", "true" if routed else "false")
