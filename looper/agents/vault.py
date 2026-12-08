@@ -67,36 +67,33 @@ class VaultConfig:
     vault_name: str | None = None  # the obs-srv vault the requests name; None: the key's only vault
     # The obs-srv admin address, when the setting names one: Looper never calls it; the Manager's shell sandbox denies it.
     admin_url: str | None = None
+    # The registry of folders Looper's own runs (a Planner, a Worker, a room seat: no operator in the turn) may
+    # write. Each lies inside a writable folder; empty by default, so an unattended run writes nowhere. A write
+    # outside it is refused; only an operator-confirmed write keeps the writable-folder rule alone.
+    generated: tuple[str, ...] = ()
     # obs-srv only: a vault-relative folder the backend is confined to. Searches stay inside it, reads and writes are
     # joined to it, every path the model sees is relative to it. None: the whole vault, as before.
     root: str | None = None
     # obs-srv only: the explicit choice to read the whole vault (no root). A setting with neither a root nor this is
     # "scope not configured" and is refused for use, never read as the whole vault.
     whole_vault: bool = False
-    # Folders an unattended obs-srv write may land in. Each lies inside a writable folder. Empty by default, so an
-    # unattended write is refused until the operator registers one. An attended write keeps the writable-folder rule.
-    generated: tuple[str, ...] = ()
 
     def folders(self) -> str:
         return ", ".join(f"{w}/" for w in self.writable)
 
     def generated_text(self) -> str:
-        """The registered folders, as a refusal names them."""
+        """The folders a role's looper_vault_write may write: what it is told and what a refusal names."""
         return ", ".join(f"{w}/" for w in self.generated)
 
 
-def _within(rel: str, folder: str) -> bool:
-    parts, base = PurePosixPath(rel).parts, PurePosixPath(folder).parts
-    return parts[:len(base)] == base
-
-
 def _check_generated(raw: Mapping, writable: Sequence[str], root: str | None = None) -> tuple[str, ...]:
-    """``generated_folders``: relative folders, each equal to or inside a writable folder. Under an obs-srv root
-    they are root-relative, so a name that could climb or fold out of it is refused here."""
+    """The ``generated_folders`` setting: relative folders, each equal to or inside a writable folder. Under an
+    obs-srv ``root`` they are root-relative like every other path and are joined to the root on each write, so a
+    folder that could climb or fold out of it (an encoded dot or separator, a Unicode fold) is refused here."""
     value = raw.get("generated_folders")
     if value is None:
         return ()
-    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+    if not isinstance(value, list) or any(not isinstance(w, str) for w in value):
         raise ValueError("generated_folders must be a list of strings")
     folders: list[str] = []
     for item in value:
@@ -106,10 +103,15 @@ def _check_generated(raw: Mapping, writable: Sequence[str], root: str | None = N
         name = PurePosixPath(name).as_posix()
         if name in folders:
             raise ValueError(f"duplicate generated folder {name}")
-        if not any(_within(name, folder) for folder in writable):
+        if not any(_within(name, w) for w in writable):
             raise ValueError(f"generated folder {name} must be inside a writable folder")
         folders.append(name)
     return tuple(folders)
+
+
+def _within(rel: str, folder: str) -> bool:
+    parts, base = PurePosixPath(rel).parts, PurePosixPath(folder).parts
+    return parts[:len(base)] == base
 
 
 def _path_problem(raw: Any) -> str | None:
@@ -316,7 +318,7 @@ def _check_obs_srv(raw: Mapping, manager_read: bool) -> VaultConfig:
     if not isinstance(source, str):
         raise ValueError("profile_source must be a path relative to the knowledge vault")
     return VaultConfig(None, tuple(folders), rules, manager_read, source, None, OBS_SRV, url, token_file, token,
-                       vault_name, admin_url, root, root is None, generated=_check_generated(raw, folders, root))
+                       vault_name, admin_url, _check_generated(raw, folders, root), root, root is None)
 
 
 def _scope_word(root: str | None, whole_vault: bool) -> str | None:
@@ -377,17 +379,17 @@ async def with_stored_token(body: Mapping) -> Mapping:
 
 
 async def with_stored_generated(body: Mapping) -> Mapping:
-    """An update that omits ``generated_folders`` keeps the stored ones that still lie inside a writable folder.
-    The settings page does not send the registry, and saving it must not wipe a registry the operator registered."""
+    """An update that does not name ``generated_folders`` keeps the stored ones that still lie inside a writable
+    folder: the settings page does not carry the registry, and saving it must not widen or silently empty it."""
     if "generated_folders" in body:
         return body
     stored = await _stored_raw()
     kept = stored.get("generated_folders")
     if not isinstance(kept, list) or stored.get("backend", FILES) != body.get("backend", FILES):
         return body
-    writable = [item.strip().rstrip("/") for item in body.get("writable") or [] if isinstance(item, str)]
-    return {**body, "generated_folders": [item for item in kept if isinstance(item, str)
-                                          and any(_within(item.strip().rstrip("/"), folder) for folder in writable)]}
+    writable = [w.strip().rstrip("/") for w in body.get("writable") or [] if isinstance(w, str)]
+    return {**body, "generated_folders": [g for g in kept if isinstance(g, str)
+                                          and any(_within(g.strip().rstrip("/"), w) for w in writable)]}
 
 
 async def read_text(config: VaultConfig, path: str) -> str:
@@ -502,18 +504,49 @@ async def for_task(task_id: str) -> tuple[VaultConfig | None, str]:
     return config, "" if config else problem or "the knowledge vault is not configured"
 
 
+def unattended_state(config: VaultConfig | None, problem: str | None) -> dict[str, Any]:
+    """Whether a run may write the vault with no operator in the turn, and the typed reason.
+
+    Enabled only while the setting holds and names a generated folder. A holding setting that names a
+    writable folder and no generated folder is ``no_generated_folders``: that is when unattended writes stop.
+    ``not_configured`` is no stored setting; ``setting_invalid`` is a stored setting that no longer holds;
+    ``no_writable_folder`` is a holding vault with nothing writable. ``knowledge_vault.get`` returns this.
+    """
+    if config is None:
+        return {"enabled": False, "reason": "setting_invalid" if problem else "not_configured"}
+    if config.generated:
+        return {"enabled": True, "reason": "registered"}
+    if config.writable:
+        return {"enabled": False, "reason": "no_generated_folders"}
+    return {"enabled": False, "reason": "no_writable_folder"}
+
+
+def _redact_probe_problem(text: str, config: VaultConfig) -> str:
+    """Strip the configured obs-srv token if a server error echoed it back."""
+    secret = config.token
+    if not secret and config.token_file is not None:
+        try:
+            secret = vault_obs_srv.read_token(None, config.token_file)
+        except OpError:
+            secret = None
+    if secret and secret in text:
+        text = " ".join(text.replace(secret, "[redacted]").split())
+    return text[:300]
+
+
 async def _probe(config: VaultConfig) -> dict:
     """One small search through the obs-srv backend: does its URL answer and does the token (and vault name) work."""
     try:
         await vault_obs_srv.call(config, "/v1/search", {"query": "looper", "limit": 1}, "probe")
     except OpError as exc:
-        return {"ok": False, "problem": str(exc)[:300]}
+        return {"ok": False, "problem": _redact_probe_problem(str(exc), config)}
     return {"ok": True, "problem": None}
 
 
 async def settings_view(*, probe: bool = False) -> dict:
     """The setting for the operator. ``probe`` also asks an obs-srv backend one question (``probe: {ok, problem}``);
-    the files backend has nothing to ask, and its directory problems are already in ``problem``."""
+    the files backend has nothing to ask, and its directory problems are already in ``problem``.
+    ``unattended_writes`` is always present: enabled only when a generated folder is registered."""
     config, problem = await load_any()
     raw: Mapping = {}
     if config and config.backend == OBS_SRV:
@@ -525,7 +558,7 @@ async def settings_view(*, probe: bool = False) -> dict:
                 "path": None, "writable": list(config.writable), "rules_file": config.rules_file,
                 "manager_read": config.manager_read, "profile_source": config.profile_source, "git": False,
                 **({"generated_folders": list(config.generated)} if config.generated else {}),
-                "problem": None}
+                "unattended_writes": unattended_state(config, problem), "problem": None}
     if config:
         raw = {"path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
                "manager_read": config.manager_read, "profile_source": config.profile_source,
@@ -550,13 +583,14 @@ async def settings_view(*, probe: bool = False) -> dict:
                 "writable": raw.get("writable") or [], "rules_file": raw.get("rules_file"),
                 "manager_read": raw.get("manager_read") is True,
                 "profile_source": raw.get("profile_source", DEFAULT_PROFILE_SOURCE), "git": False,
-                **_generated_view(raw), "problem": problem}
+                **_generated_view(raw), "unattended_writes": unattended_state(config, problem), "problem": problem}
     path = raw.get("path")
     is_git = await _git_root(Path(path)) is not None if isinstance(path, str) and os.path.isabs(path) else False
     return {"configured": config is not None, "path": path, "writable": raw.get("writable") or [],
             "rules_file": raw.get("rules_file"), "manager_read": raw.get("manager_read") is True,
             "profile_source": raw.get("profile_source", DEFAULT_PROFILE_SOURCE), "git": is_git,
-            "problem": problem, **({"worktree_root": raw["worktree_root"]} if raw.get("worktree_root") else {}),
+            "problem": problem, "unattended_writes": unattended_state(config, problem),
+            **({"worktree_root": raw["worktree_root"]} if raw.get("worktree_root") else {}),
             **_generated_view(raw)}
 
 
@@ -855,13 +889,13 @@ async def _git_root(root: Path) -> Path | None:
 
 
 async def write(config: VaultConfig, path: str, content: str, expected_sha256: str | None, reason: str, *,
-                task_id: str, who: str, attended: bool = True) -> dict:
+                task_id: str, who: str, attended: bool) -> dict:
     """Replace one note after a sha256 check, then commit that path only, keeping other staged changes.
 
-    ``attended`` defaults to True, so a caller that does not pass it keeps the writable-folder rule. An unattended
-    obs-srv write (a role tool call, with no operator in the turn) may land only inside ``generated``; anything
-    else is refused and nothing is sent.
-    """
+    ``attended`` is required, never defaulted: True only for a write the operator confirmed in the turn that makes
+    it, which keeps the writable-folder rule alone. A role's own call (a Planner's, a Worker's, a room seat's: Looper
+    sends its turns, the operator is not in them) passes False and may write only inside the registered
+    ``generated`` folders; anything else is refused with FORBIDDEN, nothing written."""
     rel = _relative(config, path, what="path", resolve=False)
     if rel.suffix != ".md":
         raise OpError(ErrorCode.INVALID, "only Markdown notes (.md) can be written")
@@ -871,8 +905,7 @@ async def write(config: VaultConfig, path: str, content: str, expected_sha256: s
         raise OpError(ErrorCode.FORBIDDEN,
                       f"{path} is not in a writable folder of the vault; the writable folders are {config.folders()}"
                       if config.writable else "the vault is read only: no folder is writable")
-    if (config.backend == OBS_SRV and not attended
-            and not any(_within(rel.as_posix(), item) for item in config.generated)):
+    if not attended and not any(_within(rel.as_posix(), g) for g in config.generated):
         raise OpError(ErrorCode.FORBIDDEN,
                       f"{path} is outside the folders a run may write without the operator "
                       f"({config.generated_text() or 'none are registered'}); nothing was written. Put what should be "
@@ -891,7 +924,7 @@ async def write(config: VaultConfig, path: str, content: str, expected_sha256: s
     reason = reason.strip()
     if config.backend == OBS_SRV:
         # obs-srv checks the sha256 under its own lock and makes the commit; Looper keeps its policies above.
-        written = await vault_obs_srv.write(config, rel, content, expected_sha256, reason)
+        written = await vault_obs_srv.write(config, rel, content, expected_sha256, f"looper: {task_id} {who}: {reason}")
         result = {"path": rel.as_posix(), "sha256": written["sha256"], "bytes": len(data), "commit": written["commit"]}
         if expected_sha256 == written["sha256"] and not written["commit"]:
             return {**result, "unchanged": True, "note": "the note already has this text: nothing written"}

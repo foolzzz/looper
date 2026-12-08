@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -100,23 +100,24 @@ async def configure(pool, monkeypatch, enabled=True):
     monkeypatch.setattr(attention, "collect", collect)
 
 
-async def events(pool, count=2):
+async def events(pool, count=2, *, sender="ou_alice", run_id="r", now=NOW, title_prefix="Synthetic event"):
     await source(pool)
-    await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Synthetic')")
+    await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Synthetic') ON CONFLICT DO NOTHING")
     await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, kind, requirement) "
-                       "VALUES ('s', 'p', 'Synthetic', '0 * * * *', 'UTC', 'subscription', 'r')")
+                       "VALUES ('s', 'p', 'Synthetic', '0 * * * *', 'UTC', 'subscription', 'r') "
+                       "ON CONFLICT DO NOTHING")
     await pool.execute("INSERT INTO schedule_runs (id, schedule_id, status, trigger, scheduled_for) "
-                       "VALUES ('r', 's', 'completed', 'manual', $1)", NOW)
-    seqs = [await add(pool, f"Synthetic {n}", sent_at=NOW) for n in range(count)]
+                       "VALUES ($1, 's', 'completed', 'manual', $2)", run_id, now)
+    seqs = [await add(pool, f"{title_prefix} {n}", sent_at=now, sender=sender) for n in range(count)]
     await pool.execute("INSERT INTO subscription_runs (run_id, from_seq, to_seq, window_seqs) "
-                       "VALUES ('r', 0, 0, $1)", seqs)
+                       "VALUES ($1, 0, 0, $2)", run_id, seqs)
     ids = []
     for n, seq in enumerate(seqs):
         eid = await pool.fetchval(
             "INSERT INTO triage_events (source_id, schedule_id, run_id, category, title, summary, reason, "
             "reason_kind, confidence, flagged, first_sent_at, last_sent_at, created_at) "
-            "VALUES ('stream', 's', 'r', 'digest', $1, 'A synthetic summary', 'r', 'model', 'high', true, "
-            "$2, $2, $2) RETURNING id", f"Synthetic event {n}", NOW)
+            "VALUES ('stream', 's', $1, 'digest', $2, 'A synthetic summary', 'r', 'model', 'high', true, "
+            "$3, $3, $3) RETURNING id", run_id, f"{title_prefix} {n}", now)
         await pool.execute("INSERT INTO triage_event_sources (event_id, event_seq) VALUES ($1, $2)", eid, seq)
         ids.append(eid)
     return ids
@@ -286,3 +287,397 @@ def test_upgrade_repairs_each_object_even_with_a_marker(monkeypatch, object_sql)
         await connection.ensure_schema(pool)
         assert not await migration.pending(pool)
     run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("other_kind", ["digest", "peer_triage", "reminder"])
+def test_only_own_progress_day_sends_nothing_and_carries_notes_to_next_nonempty_brief(monkeypatch, other_kind):
+    """Option b: an empty weekday with only the operator's own progress notes sends 0 briefs, leaves the notes
+    unconsumed, and carries them into the next non-empty brief without repeating them on day 3."""
+    async def check(pool):
+        [own_id] = await events(pool, 1, sender=DM, run_id="day1-own", now=NOW, title_prefix="Own progress")
+        await configure(pool, monkeypatch, enabled=True)
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        # (a) Day 1: only the operator's own progress note -> 0 messages, skipped, note unconsumed.
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert posts == []
+        row = await pool.fetchrow("SELECT status, detail FROM morning_briefs WHERE local_date = $1", DAY)
+        assert dict(row) == {"status": "skipped", "detail": "nothing to say"}
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage") == 0
+
+        # (b) Day 2: other content arrives -> brief is sent and includes Day 1's carried own-progress note.
+        day2_now = NOW + timedelta(days=1)
+        day2 = day2_now.date()
+        if other_kind == "digest":
+            await pool.execute(
+                "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+                "decision, reason, counted, local_date, digest_date, decided_at) VALUES "
+                "(9101, 'day2-digest', 'task_notice', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+                "false, $3, $3, $4)", CHANNEL, DM, day2, day2_now)
+        elif other_kind == "peer_triage":
+            await events(pool, 1, sender="ou_alice", run_id="day2-peer", now=day2_now, title_prefix="Peer event")
+        else:
+            from looper.db import reminders as reminder_store
+            await reminder_store.create(
+                text="Day 2 reminder", due_at=day2_now + timedelta(hours=2), timezone="America/Los_Angeles",
+                channel_id=CHANNEL, chat=DM, created_channel="lark", created_message_id=None, db=pool)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: day2_now).run_once()
+        assert len(posts) == 1
+        assert f"E-{own_id} Own progress 0" in posts[0]
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage WHERE event_id = $1", own_id) == 1
+
+        # Day 3: nothing new -> carried note is already consumed, so 0 new messages.
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW + timedelta(days=2)).run_once()
+        assert len(posts) == 1
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_day_with_other_content_and_own_progress_sends_both_unchanged(monkeypatch):
+    """(c) A day that already has other content sends its brief with the operator's own progress notes included."""
+    async def check(pool):
+        [own_id] = await events(pool, 1, sender=DM, run_id="same-day-own", now=NOW, title_prefix="Own progress")
+        await configure(pool, monkeypatch, enabled=True)
+        await baseline_digest(pool)
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert len(posts) == 1
+        assert "推迟到这份晨报的消息" in posts[0]
+        assert f"E-{own_id} Own progress 0" in posts[0]
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage WHERE event_id = $1", own_id) == 1
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_only_own_progress_over_limit_sends_nothing_while_older_peer_event_sends(monkeypatch):
+    """Beyond the 10-event brief cap: 11 own-only notes still send 0; 10 own + 1 older peer event sends 1."""
+    async def check(pool):
+        await events(pool, 11, sender=DM, run_id="many-own", now=NOW + timedelta(minutes=1), title_prefix="Own note")
+        await configure(pool, monkeypatch, enabled=True)
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert posts == []
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage") == 0
+
+        # Day 2 adds one older peer event behind the 11 newer own notes -> non-empty brief must send.
+        await events(pool, 1, sender="ou_alice", run_id="older-peer", now=NOW, title_prefix="Older peer")
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW + timedelta(days=1)).run_once()
+        assert len(posts) == 1
+        assert "另有 2 条，见消息流页" in posts[0]
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_second_render_after_rule_digest_filter_refuses_sending_only_own_progress(monkeypatch):
+    """Negative entry point: when the pre-post filter removes the last deferred rule digest and only operator-own
+    progress notes remain, the second render returns None and releases the claim without posting."""
+    async def check(pool):
+        [own_id] = await events(pool, 1, sender=DM, run_id="filtered-own", now=NOW, title_prefix="Own progress")
+        await configure(pool, monkeypatch, enabled=True)
+        await pool.execute(
+            "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+            "decision, reason, counted, local_date, digest_date, decided_at, source_ref) VALUES "
+            "(9201, 'rule-ref', 'intent', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+            "false, $3, $3, $4, '99999')", CHANNEL, DM, DAY, NOW)
+
+        async def drop_all(conn, rows, *, channel_id, chat):
+            return []
+
+        monkeypatch.setattr(store, "filter_rule_digests", drop_all)
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert posts == []
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage WHERE event_id = $1", own_id) == 0
+        assert await store.get(pool, DAY, CHANNEL, DM) is None
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_carry_window_bounds_own_progress_to_last_seven_local_days(monkeypatch):
+    """Nine consecutive own-only weekdays then a day with other content: only notes from the last 7 local days
+    (starting at day - 6 local midnight) are shown and consumed; older notes never widen the window."""
+    async def check(pool):
+        await configure(pool, monkeypatch, enabled=True)
+        seen_starts: list[datetime] = []
+        orig_for_brief = triage_events.for_brief
+
+        async def spy_for_brief(conn, *, dates_start, limit=10):
+            seen_starts.append(dates_start)
+            return await orig_for_brief(conn, dates_start=dates_start, limit=limit)
+
+        monkeypatch.setattr(triage_events, "for_brief", spy_for_brief)
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        # Nine consecutive own-only weekdays starting Monday 2026-11-23:
+        # 11-23..11-27 (5 days) and 11-30..12-03 (4 days).
+        own_weekdays = [NOW + timedelta(days=offset) for offset in (0, 1, 2, 3, 4, 7, 8, 9, 10)]
+        own_ids: list[tuple[datetime, int]] = []
+        for idx, when in enumerate(own_weekdays):
+            [eid] = await events(pool, 1, sender=DM, run_id=f"own-wd-{idx}", now=when,
+                                 title_prefix=f"Own day {idx}")
+            own_ids.append((when, eid))
+            await morning_brief.MorningBriefService(Channel(), clock=lambda w=when: w).run_once()
+        assert posts == []
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage") == 0
+
+        # Day 10 (Friday 2026-12-04): other content arrives -> brief sends.
+        # 7 local days ending 2026-12-04 start at 2026-11-28 00:00 in America/Los_Angeles.
+        day10_now = NOW + timedelta(days=11)
+        day10 = day10_now.date()
+        expected_start = datetime.combine(day10 - timedelta(days=6), time.min, tzinfo=ZONE)
+        await pool.execute(
+            "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+            "decision, reason, counted, local_date, digest_date, decided_at) VALUES "
+            "(9301, 'day10-digest', 'task_notice', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+            "false, $3, $3, $4)", CHANNEL, DM, day10, day10_now)
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: day10_now).run_once()
+
+        assert len(posts) == 1
+        assert seen_starts[-1] == expected_start
+        expected_kept = [eid for when, eid in own_ids if when >= expected_start]
+        expected_dropped = [eid for when, eid in own_ids if when < expected_start]
+        assert len(expected_kept) == 4 and len(expected_dropped) == 5
+        for eid in expected_kept:
+            assert f"E-{eid} " in posts[0]
+        for eid in expected_dropped:
+            assert f"E-{eid} " not in posts[0]
+        assert "另有" not in posts[0]
+        consumed = {row["event_id"] for row in await pool.fetch("SELECT event_id FROM morning_brief_triage")}
+        assert consumed == set(expected_kept)
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_carry_window_exact_midnight_boundary_in_operator_timezone(monkeypatch):
+    """Exactly at the 7-local-day bound in the operator's timezone: day - 6 at local 00:00:00 is included,
+    day - 7 at local 23:59:59 is excluded (even though both share the same UTC date)."""
+    async def check(pool):
+        await configure(pool, monkeypatch, enabled=True)
+        seen_starts: list[datetime] = []
+        orig_for_brief = triage_events.for_brief
+
+        async def spy_for_brief(conn, *, dates_start, limit=10):
+            seen_starts.append(dates_start)
+            return await orig_for_brief(conn, dates_start=dates_start, limit=limit)
+
+        monkeypatch.setattr(triage_events, "for_brief", spy_for_brief)
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        # Establish an older first_attempt_date (Monday 2026-11-23) via an own-only day.
+        await events(pool, 1, sender=DM, run_id="origin-own", now=NOW, title_prefix="Origin own")
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert posts == []
+
+        # Target brief day: Friday 2026-12-04. day - 6 = 2026-11-28, day - 7 = 2026-11-27.
+        day10_now = NOW + timedelta(days=11)
+        day10 = day10_now.date()
+        bound_start = datetime.combine(day10 - timedelta(days=6), time.min, tzinfo=ZONE)
+        just_before = datetime.combine(day10 - timedelta(days=7), time(23, 59, 59), tzinfo=ZONE)
+        [outside_id] = await events(pool, 1, sender=DM, run_id="just-before", now=just_before,
+                                    title_prefix="Outside bound")
+        [at_bound_id] = await events(pool, 1, sender=DM, run_id="at-bound", now=bound_start,
+                                     title_prefix="At bound")
+        await pool.execute(
+            "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+            "decision, reason, counted, local_date, digest_date, decided_at) VALUES "
+            "(9302, 'bound-digest', 'task_notice', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+            "false, $3, $3, $4)", CHANNEL, DM, day10, day10_now)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: day10_now).run_once()
+        assert len(posts) == 1
+        assert seen_starts[-1] == bound_start
+        assert f"E-{at_bound_id} At bound 0" in posts[0]
+        assert f"E-{outside_id} " not in posts[0]
+        assert "Outside bound" not in posts[0]
+        assert "Origin own" not in posts[0]
+        assert "另有" not in posts[0]
+        consumed = {row["event_id"] for row in await pool.fetch("SELECT event_id FROM morning_brief_triage")}
+        assert consumed == {at_bound_id}
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+@pytest.mark.parametrize(("task_variant", "heading"), [
+    ("anomalies", "异常"),
+    ("ended_tasks", "昨天结束的任务"),
+    ("anomalies_overflow", "异常"),
+    ("ended_overflow", "昨天结束的任务"),
+])
+@pytest.mark.parametrize("render_path", ["first_render", "pre_delivery_rerender"])
+@pytest.mark.parametrize("outcome", [PostOutcome.SENT, PostOutcome.UNKNOWN])
+def test_task_section_only_brief_includes_own_triage_and_never_settles_unshown_ids(
+        monkeypatch, task_variant, heading, render_path, outcome):
+    """When a task section (including an overflow-only section) is the only other content — on the first render or
+    after pre-delivery rule-digest filtering — operator-own triage notes render before it and only shown ids settle."""
+    async def check(pool):
+        [own_id] = await events(pool, 1, sender=DM, run_id="task-only-own", now=NOW, title_prefix="Own progress")
+        await configure(pool, monkeypatch, enabled=True)
+        monkeypatch.setattr(chat_settings, "_morning_brief_task_sections", True)
+        yesterday = NOW - timedelta(days=1)
+        if task_variant == "anomalies":
+            await pool.execute(
+                "INSERT INTO tasks (id, project_id, requirement, status, title, error, attempt_ended_at) "
+                "VALUES ('task-bad', 'p', 'r', 'failed', 'Failed task', 'boom', $1)", yesterday)
+        elif task_variant == "ended_tasks":
+            await pool.execute(
+                "INSERT INTO tasks (id, project_id, requirement, status, title, result_summary, "
+                "attempt_ended_at, completed_at) "
+                "VALUES ('task-good', 'p', 'r', 'completed', 'Done task', 'All done.', $1, $1)", yesterday)
+        else:
+            overflow = (morning_brief.TaskSections(anomalies_more=2) if task_variant == "anomalies_overflow"
+                        else morning_brief.TaskSections(ended_more=2))
+
+            async def read_overflow(**kwargs):
+                return overflow
+
+            monkeypatch.setattr(morning_brief, "read_task_sections", read_overflow)
+
+        if render_path == "pre_delivery_rerender":
+            await pool.execute(
+                "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+                "decision, reason, counted, local_date, digest_date, decided_at, source_ref) VALUES "
+                "(9250, 'rule-ref', 'intent', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+                "false, $3, $3, $4, '99999')", CHANNEL, DM, DAY, NOW)
+
+            async def drop_all(conn, rows, *, channel_id, chat):
+                return []
+
+            monkeypatch.setattr(store, "filter_rule_digests", drop_all)
+
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(outcome is PostOutcome.SENT, outcome=outcome)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert len(posts) == 1
+        sent = posts[0]
+        settled = {row["event_id"] for row in await pool.fetch("SELECT event_id FROM morning_brief_triage")}
+        shown = {eid for eid in (own_id,) if f"E-{eid} " in sent}
+        assert settled <= shown, f"settled unshown triage ids {settled - shown} not in brief:\n{sent}"
+        assert f"E-{own_id} Own progress 0" in sent
+        assert sent.index("进摘要的事件") < sent.index(f"{heading}\n")
+        assert settled == {own_id}
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+@pytest.mark.parametrize("render_path", ["first_render", "pre_delivery_rerender"])
+def test_empty_task_sections_still_suppress_own_only_brief_and_consume_nothing(monkeypatch, render_path):
+    """With task sections enabled but empty, operator-own triage still sends nothing and settles nothing."""
+    async def check(pool):
+        [own_id] = await events(pool, 1, sender=DM, run_id="empty-task-own", now=NOW, title_prefix="Own progress")
+        await configure(pool, monkeypatch, enabled=True)
+        monkeypatch.setattr(chat_settings, "_morning_brief_task_sections", True)
+        if render_path == "pre_delivery_rerender":
+            await pool.execute(
+                "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+                "decision, reason, counted, local_date, digest_date, decided_at, source_ref) VALUES "
+                "(9251, 'rule-ref', 'intent', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+                "false, $3, $3, $4, '99999')", CHANNEL, DM, DAY, NOW)
+
+            async def drop_all(conn, rows, *, channel_id, chat):
+                return []
+
+            monkeypatch.setattr(store, "filter_rule_digests", drop_all)
+
+        posts: list[str] = []
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                posts.append(text)
+                return PostReceipt(True)
+
+        await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+        assert posts == []
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage WHERE event_id = $1", own_id) == 0
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+@pytest.mark.parametrize("render_path", ["first_render", "pre_delivery_rerender"])
+@pytest.mark.parametrize("settlement", ["sent", "uncertain", "recovery"])
+def test_unrendered_triage_ids_are_never_claimed_or_settled(monkeypatch, render_path, settlement):
+    """Even when a brief renders non-empty text without triage, claim, re-render update, settlement (sent and
+    uncertain), and crash recovery must never consume triage ids that were absent from the rendered brief."""
+    async def check(pool):
+        [own_id] = await events(pool, 1, sender=DM, run_id="unrendered-own", now=NOW, title_prefix="Own progress")
+        await configure(pool, monkeypatch, enabled=True)
+        if render_path == "pre_delivery_rerender":
+            await pool.execute(
+                "INSERT INTO proactive_deliveries (id, dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+                "decision, reason, counted, local_date, digest_date, decided_at, source_ref) VALUES "
+                "(9252, 'rule-ref', 'intent', 'normal', $1, $2, 'direct', 'digest', 'quiet_hours', "
+                "false, $3, $3, $4, '99999')", CHANNEL, DM, DAY, NOW)
+
+            async def drop_all(conn, rows, *, channel_id, chat):
+                return []
+
+            monkeypatch.setattr(store, "filter_rule_digests", drop_all)
+
+        orig_render = morning_brief._render_brief
+        calls = 0
+
+        def render_without_triage(**kwargs):
+            nonlocal calls
+            calls += 1
+            if render_path == "pre_delivery_rerender" and calls == 1:
+                return orig_render(**kwargs)
+            return morning_brief._RenderedBrief("晨报 · 11-23（周一）\n\n异常\n- synthetic", ())
+
+        monkeypatch.setattr(morning_brief, "_render_brief", render_without_triage)
+
+        class _CrashAfterStart(BaseException):
+            pass
+
+        class Channel:
+            async def post(self, channel_id, target, text, **kwargs):
+                if settlement == "recovery":
+                    raise _CrashAfterStart()
+                outcome = PostOutcome.SENT if settlement == "sent" else PostOutcome.UNKNOWN
+                return PostReceipt(outcome is PostOutcome.SENT, outcome=outcome)
+
+        if settlement == "recovery":
+            with pytest.raises(_CrashAfterStart):
+                await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+            async with pool.acquire() as conn:
+                assert await store.orphans_uncertain(conn, NOW) == 1
+        else:
+            await morning_brief.MorningBriefService(Channel(), clock=lambda: NOW).run_once()
+
+        assert await pool.fetchval("SELECT triage_ids FROM morning_briefs WHERE local_date = $1", DAY) == []
+        assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage WHERE event_id = $1", own_id) == 0
+
+    run_with_channel_configs(check, monkeypatch)

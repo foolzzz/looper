@@ -238,7 +238,16 @@ def test_the_failures_alert_goes_out_once_per_streak_with_one_recovery(monkeypat
         assert (await kinds())[5:] == ["failures_recovered"]  # once; completed runs send nothing under "failures"
         schedule = (await env.ok("POST", "/api/v1/schedule_admin/get", {"schedule_id": sid}))["schedule"]
         assert (schedule["alerts"]["failures_since"], schedule["consecutive_failures"]) == (None, 0)
-        assert len([text for _, _, text in sender.sent if "仍没有成功运行" not in text and "又有成功" not in text]) == 6
+        # One failed run, the failures alert, and its recovery reach the chat. Later failed runs in the same
+        # 24 hours stay on the dashboard.
+        runs = [n for n in await _outbox(env, sid) if n["kind"] == "run"]
+        assert [(n["status"], n["error"]) for n in runs] == [
+            ("sent", None),
+            ("dashboard", "a run message of this schedule reached the chat within 24 hours"),
+            ("dashboard", "a run message of this schedule reached the chat within 24 hours"),
+            ("dashboard", "a run message of this schedule reached the chat within 24 hours"),
+        ]
+        assert len([text for _, _, text in sender.sent if "仍没有成功运行" not in text and "又有成功" not in text]) == 3
 
     run_scheduled(test, monkeypatch, tmp_path)
 

@@ -19,7 +19,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from . import failures, proc_tree
+from . import dsh_key_handoff, failures, proc_tree
 from .secret_text import scrub_text, scrub_value
 
 if TYPE_CHECKING:
@@ -99,14 +99,22 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
     ``label`` in the log; ``quiet`` keeps what the process wrote out of the record (the module's notes). Raises
     ``StartFailed`` when the process does not start."""
     runtime = launch.runtime
+    # Preparation raises the same OSError as a process that does not start, so it stays
+    # inside this handler. A handoff already returned is still discarded below.
+    env: dict[str, str] | None = None
     try:
-        process = await proc_tree.spawn(*command, cwd=cwd, env=launch.environment(),
+        env = launch.environment()
+        process = await proc_tree.spawn(*command, cwd=cwd, env=env,
                                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                                         stderr=asyncio.subprocess.PIPE)
     except OSError as exc:
         await recorder.finish(output_text=None, result_event=None, error=f"cannot start {what}: {exc}",
                               failure=failures.start_failure(exc))
         raise StartFailed(str(exc)) from None
+    finally:
+        # Take already consumed the token on the way into a live child. A launch that
+        # raised before that still holds the key; drop it now. A later timer is a no-op.
+        dsh_key_handoff.discard(env)
     recorder.track_pid(lambda: process.pid)
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     result: dict[str, Any] | None = None

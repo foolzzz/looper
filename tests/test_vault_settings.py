@@ -69,7 +69,8 @@ def test_vault_settings_are_saved_read_back_and_cleared_without_a_database(
                                             "rules_file": "rules.md"})
         expected = {"path": str(tmp_path.resolve()), "writable": ["codex-mem"], "rules_file": "rules.md"}
         assert json.loads(stored_vault[vault.SETTING_KEY]) == expected
-        assert view == {"configured": True, **expected, "manager_read": False, "profile_source": "关于我.md", "git": False, "problem": None}
+        assert view == {"configured": True, **expected, "manager_read": False, "profile_source": "关于我.md", "git": False,
+                        "problem": None, "unattended_writes": {"enabled": False, "reason": "no_generated_folders"}}
         assert await vault.settings_view() == view
         config, problem = await vault.load()
         assert config == vault.VaultConfig(tmp_path.resolve(), ("codex-mem",), "rules.md") and problem is None
@@ -91,7 +92,8 @@ def test_invalid_saved_json_disables_the_vault_with_a_problem(
         config, problem = await vault.load()
         assert config is None and problem and problem.startswith("the knowledge vault setting no longer holds: ")
         view = await vault.settings_view()
-        assert view == {**_view(), "problem": problem}
+        assert view == {**_view(), "problem": problem,
+                        "unattended_writes": {"enabled": False, "reason": "setting_invalid"}}
         assert await vault.active() is None
         assert stored_vault[vault.SETTING_KEY] == raw
 
@@ -117,8 +119,9 @@ def test_a_removed_vault_is_inactive_but_its_saved_values_stay_visible(
         root.rmdir()
         config, problem = await vault.load()
         assert config is None and problem and "does not exist" in problem
-        assert await vault.settings_view() == {"configured": False, **saved, "manager_read": False, "profile_source": "关于我.md", "git": False,
-                                               "problem": problem}
+        assert await vault.settings_view() == {"configured": False, **saved, "manager_read": False,
+                                               "profile_source": "关于我.md", "git": False, "problem": problem,
+                                               "unattended_writes": {"enabled": False, "reason": "setting_invalid"}}
         assert await vault.active() is None
         assert stored_vault[vault.SETTING_KEY] == raw
 
@@ -166,7 +169,9 @@ def _setting_call(values: Any = None, *, include: bool = True) -> Call:
 
 def _view(path: str | None = None) -> dict[str, Any]:
     return {"configured": path is not None, "path": path, "writable": [], "rules_file": None,
-            "manager_read": False, "profile_source": "关于我.md", "git": False, "problem": None}
+            "manager_read": False, "profile_source": "关于我.md", "git": False, "problem": None,
+            "unattended_writes": {"enabled": False,
+                                  "reason": "not_configured" if path is None else "no_writable_folder"}}
 
 
 def test_the_settings_schema_accepts_the_vault_action() -> None:
@@ -281,6 +286,55 @@ def test_the_vault_action_preserves_dashboard_validation_errors(monkeypatch: pyt
     assert caught.value.code is ErrorCode.INVALID and "bad vault" in str(caught.value)
 
 
+def test_the_manager_view_shows_obs_srv_backend_url_and_scope_without_a_path_or_token(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import api_v1
+    from looper.agents.v1_domains import gateway
+    from looper.agents.v1_domains.settings_pages import (
+        VAULT_SETTINGS, _COMPACT_VAULT, _COMPACT_VAULT_EXCLUDED, _COMPACT_VAULT_FILES, _COMPACT_VAULT_OBS_SRV)
+    nested = {"type": "object", "properties": {"knowledge_vault": _COMPACT_VAULT}, "required": ["knowledge_vault"]}
+
+    assert set(_COMPACT_VAULT_FILES["properties"]) == set(VAULT_SETTINGS["properties"]) - set(_COMPACT_VAULT_EXCLUDED)
+    assert {"token_configured", "obs_srv_token_file", "obs_srv_admin_url", "probe"} <= set(_COMPACT_VAULT_EXCLUDED)
+    assert "path" not in _COMPACT_VAULT_OBS_SRV["properties"]
+    assert {"backend", "obs_srv_url", "obs_srv_root", "obs_srv_scope"} <= set(_COMPACT_VAULT_OBS_SRV["properties"])
+    for hidden in ("token_configured", "obs_srv_token_file", "obs_srv_vault", "obs_srv_admin_url", "probe"):
+        assert hidden not in _COMPACT_VAULT_OBS_SRV["properties"]
+
+    token = "obs-srv-token-value"
+    vault_view = {**_view(), "configured": True, "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9",
+                  "token_configured": True, "obs_srv_token_file": "/tmp/token", "obs_srv_vault": "work",
+                  "obs_srv_admin_url": "http://127.0.0.1:19090", "probe": {"ok": True, "problem": None},
+                  "obs_srv_root": "codex-mem", "obs_srv_scope": "root",
+                  "path": None, "obs_srv_token": token}
+    monkeypatch.setattr(gateway, "settings", AsyncMock(return_value={"enabled": False, "port": None, "aliases": []}))
+    monkeypatch.setattr(settings.db_profiles, "list_profiles", AsyncMock(return_value=[]))
+    monkeypatch.setattr(settings.db_roles, "list_configs", AsyncMock(return_value=[]))
+    monkeypatch.setattr(settings, "_read", AsyncMock(return_value={"system": {"values": {}}, "roles": {}}))
+    monkeypatch.setattr(settings.scheduler_settings, "settings_view", AsyncMock(return_value={}))
+    monkeypatch.setattr(settings.llmrec_settings, "settings_view", AsyncMock(return_value={}))
+    monkeypatch.setattr(vault, "settings_view", AsyncMock(return_value=vault_view))
+    call = Call({"action": "view"}, Turn("web", "A"), SimpleNamespace(runtime_root=None))
+    shown = asyncio.run(settings._settings(call))["knowledge_vault"]
+    assert shown == {"configured": True, "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9",
+                     "obs_srv_root": "codex-mem", "obs_srv_scope": "root",
+                     "writable": [], "rules_file": None, "problem": None}
+    assert "path" not in shown and token not in json.dumps(shown)
+    for hidden in ("token_configured", "obs_srv_token_file", "obs_srv_admin_url", "probe"):
+        assert hidden not in shown
+    api_v1.validate_arguments(nested, {"knowledge_vault": shown})
+    for extra in ({"obs_srv_token": token}, {"obs_srv_admin_url": "http://127.0.0.1:19090"},
+                  {"probe": {"ok": True, "problem": None}}):
+        with pytest.raises(OpError):
+            api_v1.validate_arguments(nested, {"knowledge_vault": {**shown, **extra}})
+
+    vault.settings_view.return_value = {**vault_view, "obs_srv_root": None, "obs_srv_scope": "whole_vault"}
+    whole = asyncio.run(settings._settings(call))["knowledge_vault"]
+    assert whole["obs_srv_scope"] == "whole_vault" and whole["obs_srv_root"] is None
+    assert "obs_srv_token_file" not in whole and token not in json.dumps(whole)
+    api_v1.validate_arguments(nested, {"knowledge_vault": whole})
+
+
 def test_the_global_settings_view_includes_the_vault_without_git(monkeypatch: pytest.MonkeyPatch) -> None:
     from looper.agents.v1_domains import gateway
 
@@ -294,7 +348,8 @@ def test_the_global_settings_view_includes_the_vault_without_git(monkeypatch: py
     monkeypatch.setattr(vault, "settings_view", AsyncMock(return_value=view))
     call = Call({"action": "view"}, Turn("web", "A"), SimpleNamespace(runtime_root=None))
     result = asyncio.run(settings._settings(call))
-    assert result["knowledge_vault"] == {key: value for key, value in view.items() if key not in ("git", "manager_read", "profile_source")}
+    assert result["knowledge_vault"] == {key: value for key, value in view.items()
+                                        if key not in ("git", "manager_read", "profile_source", "unattended_writes")}
 
 
 def test_the_vault_http_routes_use_the_settings_functions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -12,7 +12,7 @@ from looper.agents import subscription_runs, subscriptions
 from looper.agents.serve import seed_role_configs
 from looper.db import schedules as db_schedules, subscriptions as db_subs
 from tests.db_support import DSN, run_db
-from tests.model_call_support import assert_golden, golden_cli, read_launches, table_rows
+from tests.model_call_support import assert_golden, pin_failure_typing_off, golden_cli, read_launches, table_rows
 from tests.subscription_support import DM, SUBSCRIPTION, Poster, add, lark_targets, source
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -46,6 +46,7 @@ async def _seed(pool: Any) -> None:
 def test_subscription_preserves_launch_records_delivery_and_failure_mapping(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str, reply: str, status: str, outcome: str,
 ) -> None:
+    pin_failure_typing_off(monkeypatch)
     executable = golden_cli(monkeypatch, tmp_path, runs=[{"mode": case, "reply": reply}],
                             uuid_modules=(db_schedules,))
 
