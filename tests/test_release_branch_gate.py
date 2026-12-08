@@ -215,6 +215,46 @@ def test_clean_merge_passes_when_every_entry_matches_a_parent(tmp_path):
     assert code == 0 and f"commit {merge} clean-merge" in output
 
 
+@pytest.mark.parametrize(
+    ("shared_file", "approved"),
+    [(True, False), (True, True), (False, False)],
+    ids=["shared-unapproved", "shared-approved", "one-parent"],
+)
+def test_merge_deletion_requires_approval_only_if_novel(tmp_path, shared_file, approved):
+    repo = Repo(tmp_path / "repo")
+    if shared_file:
+        repo.write("removed.txt", "shared\n")
+        repo.commit("track the file before branching")
+    parent = repo.head()
+    if shared_file:
+        git(repo.path, "commit", "--allow-empty", "-qm", "advance main")
+        main = repo.head()
+    else:
+        repo.write("removed.txt", "main\n")
+        main = repo.commit("add the file only on main")
+    repo.checkout(parent, branch="release")
+    git(repo.path, "merge", "--no-ff", "--no-commit", main)
+    git(repo.path, "rm", "-f", "removed.txt")
+    merge = repo.commit("merge main and omit the file")
+    if approved:
+        repo.checkout(main)
+        repo.write(MANIFEST, _approval(merge, None, "merge", "remove a retired file"))
+        main = repo.commit("record merge approval")
+    repo.publish(merge, merge, main)
+    code, output = run_gate(repo.path, main)
+    if approved:
+        assert code == 0 and f"commit {merge} approved merge" in output
+    elif shared_file:
+        _refused(code, output)
+        assert f"commit {merge} " in output and "removed.txt" in output
+    else:
+        assert code == 0
+        assert output == (
+            f"main: {main}\nmanifest_blob: absent\ntrusted_revision: {main}\n"
+            f"commit {merge} clean-merge\nverdict: passed\n"
+        )
+
+
 def test_same_patch_id_with_different_content_is_refused(tmp_path):
     repo = Repo(tmp_path / "repo")
     repo.write("product.py", 'value = "hello"\n')
@@ -374,6 +414,58 @@ def test_conflict_adjusted_entry_merged_on_main_passes(tmp_path):
     assert f"manifest_blob: {blob}" in output
 
 
+def test_manifest_audit_reports_the_trusted_blob(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.checkout(repo.base, branch="release")
+    repo.write("product.py", "release only\n")
+    tip = repo.commit("release edit")
+    repo.checkout(repo.base)
+    approval = _approval(tip, None, "conflict_adjusted", "release edit approved")
+    repo.write(MANIFEST, approval)
+    trusted = repo.commit("approve the release edit")
+    repo.write(MANIFEST, "# Main annotation\n" + approval)
+    main = repo.commit("annotate the manifest")
+    repo.publish(tip, tip, main)
+    code, output = run_gate(repo.path, trusted)
+    assert code == 0
+    blob = git(repo.path, "rev-parse", f"{trusted}:{MANIFEST}").stdout.strip()
+    assert f"manifest_blob: {blob}" in output
+    assert f"commit {tip} approved conflict_adjusted" in output
+
+
+@pytest.mark.parametrize(
+    "difference", ["comment-only", "class", "reason", "source", "late", "malformed", "matching"],
+)
+def test_trusted_approval_must_match_structured_entry_at_main_baseline(tmp_path, difference):
+    repo = Repo(tmp_path / "repo")
+    repo.checkout(repo.base, branch="release")
+    repo.write("product.py", "release only\n")
+    tip = repo.commit("release edit")
+    repo.checkout(repo.base, branch="prior-main")
+    approval = _approval(tip, None, "conflict_adjusted", "approved release edit")
+    prior = {
+        "comment-only": f"# Mention {tip} without approving it\n",
+        "class": _approval(tip, None, "merge", "approved release edit"),
+        "reason": _approval(tip, None, "conflict_adjusted", "different reason"),
+        "source": _approval(tip, repo.base, "conflict_adjusted", "approved release edit"),
+        "late": "",
+        "malformed": "[[entry]\n",
+        "matching": "# Original annotation\n" + approval,
+    }[difference]
+    repo.write(MANIFEST, prior)
+    repo.commit("prepare earlier manifest")
+    git(repo.path, "merge", "--no-ff", "--no-edit", tip)
+    repo.write(MANIFEST, approval)
+    main = repo.commit("record the trusted manifest")
+    repo.publish(tip, tip, main)
+    code, output = run_gate(repo.path, main)
+    if difference == "matching":
+        assert code == 0 and f"commit {tip} approved conflict_adjusted" in output
+    else:
+        _refused(code, output)
+        assert f"commit {tip} approved" not in output
+
+
 def test_approval_carried_only_by_the_release_commit_does_not_count(tmp_path):
     repo = Repo(tmp_path / "repo")
     repo.checkout(repo.base, branch="release")
@@ -476,12 +568,56 @@ def test_missing_main_ref_is_refused_instead_of_an_empty_pass(tmp_path):
     assert "main: absent" in output
 
 
-def test_tag_on_main_without_a_release_branch_passes(tmp_path):
+@pytest.mark.parametrize("tag_on_main", [False, True])
+def test_missing_release_ref_is_unvouchable(tmp_path, tag_on_main):
     repo = Repo(tmp_path / "repo")
+    repo.write("product.py", "release edit\n")
+    tip = repo.commit("release edit")
     git(repo.path, "update-ref", MAIN_REF, repo.base)
-    git(repo.path, "update-ref", TAG_REF, repo.base)
+    git(repo.path, "update-ref", TAG_REF, repo.base if tag_on_main else tip)
     code, output = run_gate(repo.path, repo.base)
-    assert code == 0 and "verdict: passed" in output
+    assert code == 2
+    assert RELEASE_REF in output and "verdict: refused" in output
+
+
+@pytest.mark.parametrize("tip_on_main", [False, True])
+def test_first_parent_tag_history_is_unvouchable(tmp_path, tip_on_main):
+    repo = Repo(tmp_path / "repo")
+    _versions(repo, "1.2.2", "1.2.2")
+    repo.commit("track the version metadata")
+    repo.write("product.py", "release edit\n")
+    tagged = repo.commit("release edit fast-forwarded to main")
+    repo.checkout(tagged, branch="release")
+    tip = tagged
+    if not tip_on_main:
+        _versions(repo, "1.2.3", "1.2.3")
+        tip = repo.commit("add a post-tag commit")
+    repo.publish(tip, tagged, tagged)
+    code, output = run_gate(repo.path, tagged)
+    assert code == 2
+    assert "fast-forward" in output and "verdict: refused" in output
+
+
+@pytest.mark.parametrize("approved", [False, True], ids=["replay", "approval"])
+def test_source_reaching_main_after_merge_back_does_not_count(tmp_path, approved):
+    repo = Repo(tmp_path / "repo")
+    repo.checkout(repo.base, branch="source")
+    repo.write("product.py", "same change\n")
+    source = repo.commit("source edit")
+    repo.checkout(repo.base, branch="release")
+    git(repo.path, "cherry-pick", "-x", source)
+    tip = repo.head()
+    repo.checkout(repo.base, branch="prior-main")
+    if approved:
+        repo.write(MANIFEST, _approval(tip, source, "conflict_adjusted", "approve release edit"))
+        repo.commit("record approval before merge-back")
+    git(repo.path, "merge", "--no-ff", "--no-edit", tip)
+    git(repo.path, "merge", "--no-ff", "--no-edit", source)
+    main = repo.head()
+    repo.publish(tip, tip, main)
+    code, output = run_gate(repo.path, main)
+    _refused(code, output)
+    assert "EXACT_CHERRY_PICK" not in output and f"commit {tip} approved" not in output
 
 
 def test_workflow_reads_the_gate_from_the_workflow_revision():
@@ -492,11 +628,9 @@ def test_workflow_reads_the_gate_from_the_workflow_revision():
     prepare = next(step for step in document["jobs"]["prepare"]["steps"] if step.get("name") == "Check the tag")
     assert "|| true" not in wheel["run"]
     assert "|| true" not in prepare["run"]
-    assert 'git show "${{ github.workflow_sha }}:scripts/release/release_branch_check.py"' in wheel["run"]
-    assert 'python "$RUNNER_TEMP/release_branch_check.py"' in wheel["run"]
-    assert "python scripts/release/release_branch_check.py" not in wheel["run"]
-    assert "release-tools/scripts/release/release_branch_check.py" in prepare["run"]
     for run in (wheel["run"], prepare["run"]):
+        assert "python release-tools/scripts/release/release_branch_check.py" in run
+        assert "python scripts/release/release_branch_check.py" not in run
         assert '--trusted-revision "${{ github.workflow_sha }}"' in run
         assert "contents: write" not in run
     assert document["jobs"]["prepare"]["permissions"]["contents"] == "read"

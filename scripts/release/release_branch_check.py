@@ -4,12 +4,14 @@
 A passing run means every commit reachable from ``refs/remotes/origin/release/<x.y.z>``
 (including commits after the tag) was already on ``refs/remotes/origin/main``,
 or is an exact cherry-pick of one commit that was, or changes only the two
-version assignment values, or is named by an approval entry that main already
-contained. A trailer is not proof. A patch id is not proof. The manifest is
-read from the trusted workflow revision, never from the tag checkout.
+version assignment values, or is a merge whose tree entries (including
+absences) can all be inherited from its parents, or is named by an approval
+entry matching the main baseline. The workflow revision provides the
+manifest. The gate verifies a cherry-pick by replaying the named commit.
 
 Exit 0 is a pass. Exit 1 is a refusal. Exit 2 is history this run cannot
-vouch for (a shallow clone, or a remote-tracking ref that was not fetched).
+vouch for (such as a shallow clone, a missing remote-tracking ref, or a tag
+on main's first-parent chain).
 The verdict, the compared main SHA, and the manifest blob id are written to
 stdout and, when set, to ``GITHUB_STEP_SUMMARY``. Nothing is written into
 the repository.
@@ -218,17 +220,17 @@ class Gate:
             return None
         return result.stdout.strip()
 
-    def _file_text(self, rev: str) -> str | None:
-        oid = self._blob_id(rev, self.path)
+    def _manifest(self, oid: str | None) -> list[_Entry]:
         if oid is None:
-            return None
+            return []
         kind = self._git("cat-file", "-t", oid).stdout.strip()
         if kind != "blob":
             raise ManifestError("manifest parse failure: manifest path is not a file")
         try:
-            return self._bytes("cat-file", "blob", oid).decode("utf-8")
+            text = self._bytes("cat-file", "blob", oid).decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ManifestError("manifest parse failure: manifest is not utf-8") from exc
+        return _parse_manifest(text)
 
     def _finish(self, code: int, lines: list[str]) -> int:
         text = "\n".join(lines) + "\n"
@@ -277,42 +279,37 @@ class Gate:
                 EXIT_UNVOUCHABLE,
                 "unvouchable history: trusted revision was not fetched",
             )
-        self.manifest_blob = self._blob_id(main, self.path)
-        try:
-            text = self._file_text(self.trusted)
-            entries = [] if text is None else _parse_manifest(text)
-        except ManifestError as exc:
-            return self._refuse(EXIT_REFUSED, str(exc))
-        self.manifest_missing = text is None
         release_ref = f"refs/remotes/origin/release/{self.tag[1:]}"
         release_tip = self._exists(release_ref)
         if release_tip is None:
-            if not self._ancestor(tag_commit, main):
-                return self._refuse(
-                    EXIT_UNVOUCHABLE,
-                    f"unvouchable history: {release_ref} was not fetched and the tag is not contained in main",
-                )
-            commits: list[str] = []
-            baseline = main
-        else:
-            if not self._ancestor(tag_commit, release_tip):
-                return self._refuse(EXIT_REFUSED, "tag is not contained in the release branch")
-            baseline = self._baseline(main, release_tip, tag_commit)
-            if baseline is None:
-                return self._refuse(
-                    EXIT_UNVOUCHABLE,
-                    "unvouchable history: release history is contained in main only by fast-forward",
-                )
-            commits = [
-                line for line in self._git(
-                    "rev-list", "--reverse", release_tip, "--not", baseline,
-                ).stdout.splitlines() if line
-            ]
-        by_sha = self._count(entries, baseline)
+            return self._refuse(
+                EXIT_UNVOUCHABLE,
+                f"unvouchable history: {release_ref} is missing",
+            )
+        self.manifest_blob = self._blob_id(self.trusted, self.path)
+        self.manifest_missing = self.manifest_blob is None
+        try:
+            entries = self._manifest(self.manifest_blob)
+        except ManifestError as exc:
+            return self._refuse(EXIT_REFUSED, str(exc))
+        if not self._ancestor(tag_commit, release_tip):
+            return self._refuse(EXIT_REFUSED, "tag is not contained in the release branch")
+        baseline = self._baseline(main, tag_commit)
+        if baseline is None:
+            return self._refuse(
+                EXIT_UNVOUCHABLE,
+                "unvouchable history: the tag is on main's first-parent chain "
+                "and a fast-forward cannot be ruled out",
+            )
+        commits = self._git("rev-list", "--reverse", release_tip, "--not", baseline).stdout.splitlines()
+        try:
+            by_sha = self._count(entries, baseline)
+        except ManifestError as exc:
+            return self._refuse(EXIT_REFUSED, f"main baseline manifest: {exc}")
         record: list[str] = []
         reasons: list[str] = []
         for sha in commits:
-            line, reason = self._classify(sha, by_sha)
+            line, reason = self._classify(sha, by_sha, baseline)
             if line:
                 record.append(line)
             if reason:
@@ -324,76 +321,38 @@ class Gate:
         return self._finish(EXIT_PASS, self._header([*record, "verdict: passed"]))
 
     def _count(self, entries: list[_Entry], baseline: str) -> dict[str, _Entry]:
-        counted: dict[str, _Entry] = {}
+        if not entries:
+            return {}
+        baseline_blob = self._blob_id(baseline, self.path)
+        approved = {entry.release: entry for entry in self._manifest(baseline_blob)}
         for entry in entries:
-            intro = self._introducer(entry.release)
-            entry.counts = bool(
-                intro
-                and self._ancestor(intro, MAIN_REF)
-                and self._ancestor(intro, baseline)
+            entry.counts = approved.get(entry.release) == entry and (
+                entry.source is None or self._source_on_main(entry.source, baseline)
             )
-            if entry.source is not None and not self._source_on_main(entry.source):
-                entry.counts = False
-            counted[entry.release] = entry
-        return counted
+        return {entry.release: entry for entry in entries}
 
-    def _introducer(self, release_sha: str) -> str | None:
-        result = self._git(
-            "log", "--reverse", "-S", release_sha, "--format=%H", MAIN_REF, "--", self.path,
-            check=False,
-        )
-        if result.returncode != 0:
-            return None
-        lines = [line for line in result.stdout.splitlines() if line]
-        return lines[0] if lines else None
+    def _source_on_main(self, sha: str, baseline: str) -> bool:
+        return self._exists(sha) == sha and self._ancestor(sha, baseline)
 
-    def _source_on_main(self, sha: str) -> bool:
-        resolved = self._exists(sha)
-        return resolved == sha and self._ancestor(sha, MAIN_REF)
-
-    def _baseline(self, main: str, release_tip: str, tag_commit: str) -> str | None:
-        # Guard: a release main does not contain is classified against main itself.
-        # After a merge-back the tip is contained, and this early return must not hide it.
-        if not self._ancestor(release_tip, main) and not self._ancestor(tag_commit, main):
+    def _baseline(self, main: str, tag_commit: str) -> str | None:
+        if not self._ancestor(tag_commit, main):
             return main
+        # The tip contains the tag, so it cannot have reached main earlier.
+        # Find the oldest first-parent commit that contains the tag.
         chain = self._git("rev-list", "--first-parent", main).stdout.splitlines()
-        present = set(chain)
-        tip_in = self._ancestor(release_tip, main)
-        tag_in = self._ancestor(tag_commit, main)
-        tip_side = tip_in and release_tip not in present
-        tag_side = tag_in and tag_commit not in present
-        if not tip_side and not tag_side:
-            return main
-
-        def contains(commit: str) -> bool:
-            return (tip_in and self._ancestor(release_tip, commit)) or (
-                tag_in and self._ancestor(tag_commit, commit)
-            )
-
-        low, high, last = 0, len(chain) - 1, None
-        while low <= high:
-            mid = (low + high) // 2
-            if contains(chain[mid]):
-                last = mid
-                low = mid + 1
+        low, high = 0, len(chain) - 1
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self._ancestor(tag_commit, chain[mid]):
+                low = mid
             else:
                 high = mid - 1
-        if last is None:
+        introduced_by = chain[low]
+        if introduced_by == tag_commit:
             return None
-        parents = self._parents(chain[last])
-        if len(parents) < 2:
-            return None
-        first, *rest = parents
-        if self._ancestor(release_tip, first) or self._ancestor(tag_commit, first):
-            return None
-        if not any(
-            self._ancestor(release_tip, parent) or self._ancestor(tag_commit, parent)
-            for parent in rest
-        ):
-            return None
-        return first
+        return chain[low + 1]
 
-    def _exact(self, sha: str) -> str:
+    def _exact(self, sha: str, baseline: str) -> str:
         sources = [
             match.group(1) for line in self._message(sha).splitlines()
             if (match := _CHERRY.match(line))
@@ -403,7 +362,7 @@ class Gate:
         if len(sources) != 1:
             return _Replay.REJECTED
         source = sources[0]
-        if self._exists(source) != source or not self._ancestor(source, MAIN_REF):
+        if not self._source_on_main(source, baseline):
             return _Replay.REJECTED
         source_parents = self._parents(source)
         # A merge source is not replayed. Cherry-pick of a merge needs a
@@ -469,26 +428,34 @@ class Gate:
             entries[path] = (mode, kind, oid)
         return entries
 
-    def _novel(self, sha: str) -> bool:
-        parents = self._parents(sha)
+    def _novel(self, sha: str, parents: list[str]) -> str | None:
         trees = [self._entries(parent) for parent in parents]
-        for path, entry in self._entries(sha).items():
+        merged = self._entries(sha)
+        # Absence can be inherited from a parent just like a tree entry.
+        for path in sorted(trees[0].keys() - merged.keys()):
+            if all(path in tree for tree in trees[1:]):
+                return f"merge deletes {os.fsdecode(path)!r}, present in every parent"
+        for path, entry in merged.items():
             if not any(tree.get(path) == entry for tree in trees):
-                return True
-        return False
+                return "merge introduces content in neither parent"
+        return None
 
-    def _classify(self, sha: str, entries: dict[str, _Entry]) -> tuple[str | None, str | None]:
-        exact = self._exact(sha)
+    def _classify(
+        self, sha: str, entries: dict[str, _Entry], baseline: str,
+    ) -> tuple[str | None, str | None]:
+        exact = self._exact(sha, baseline)
         if exact is _Replay.PROVEN:
             return f"commit {sha} EXACT_CHERRY_PICK", None
         if exact is _Replay.REJECTED:
             return self._approved(sha, entries, "replay is not an exact cherry-pick")
         if self._version_metadata(sha):
             return f"commit {sha} VERSION_METADATA_ONLY", None
-        if len(self._parents(sha)) > 1 and not self._novel(sha):
-            return f"commit {sha} clean-merge", None
-        if len(self._parents(sha)) > 1:
-            return self._approved(sha, entries, "merge introduces content in neither parent")
+        parents = self._parents(sha)
+        if len(parents) > 1:
+            novel = self._novel(sha, parents)
+            if novel is None:
+                return f"commit {sha} clean-merge", None
+            return self._approved(sha, entries, novel)
         return self._approved(sha, entries, "no counterpart on main")
 
     def _approved(
@@ -501,7 +468,7 @@ class Gate:
                 return None, f"commit {sha} missing manifest: no approval for {sha} ({why})"
             return None, f"commit {sha} no approval entry for {sha} ({why})"
         if not entry.counts:
-            return None, f"commit {sha} approval for {sha} was not introduced on main"
+            return None, f"commit {sha} approval for {sha} does not match a valid entry at the main baseline"
         if entry.klass != expected:
             return None, f"commit {sha} approval class for {sha} does not match the commit"
         return f"commit {sha} approved {entry.klass}", None
