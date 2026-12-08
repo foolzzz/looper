@@ -62,6 +62,8 @@ class LarkInbox(SQLiteInbox):
         self._db.execute("CREATE TABLE IF NOT EXISTS discovery (id INTEGER PRIMARY KEY CHECK (id = 1), start REAL NOT NULL, end REAL NOT NULL)")
         self._db.execute("CREATE TABLE IF NOT EXISTS thread_activity (chat_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
                          "at REAL NOT NULL, PRIMARY KEY (chat_id, thread_id))")
+        self._db.execute("CREATE TABLE IF NOT EXISTS pending_sent_threads (message_id TEXT PRIMARY KEY, "
+                         "chat_id TEXT NOT NULL, parent_id TEXT NOT NULL)")
         self._db.execute("CREATE TABLE IF NOT EXISTS bot_activity (chat_id TEXT PRIMARY KEY, at REAL NOT NULL)")
         for table in ("catchup_debt", "discovery"):
             columns = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
@@ -341,6 +343,25 @@ class LarkInbox(SQLiteInbox):
     def remember_thread(self, chat_id: str, thread_id: str, at: float) -> None:
         with self._db:
             self._store_thread(chat_id, thread_id, at)
+
+    @serialized
+    def defer_sent_thread(self, message_id: str, chat_id: str, parent_id: str) -> None:
+        # Pending sends have no age or count cap. Keep each destination until its routing is resolved.
+        with self._db:
+            self._db.execute("INSERT INTO pending_sent_threads VALUES (?, ?, ?) ON CONFLICT(message_id) "
+                             "DO UPDATE SET chat_id = coalesce(nullif(excluded.chat_id, ''), chat_id)",
+                             (message_id, chat_id, parent_id))
+
+    @serialized
+    def pending_sent_route(self, message_id: str) -> tuple[str, str] | None:
+        return self._db.execute("SELECT chat_id, parent_id FROM pending_sent_threads WHERE message_id = ?",
+                                (message_id,)).fetchone()
+
+    @serialized
+    def finish_sent_thread(self, message_id: str, chat_id: str, thread_id: str, at: float) -> None:
+        with self._db:
+            self._store_thread(chat_id, thread_id, at)
+            self._db.execute("DELETE FROM pending_sent_threads WHERE message_id = ?", (message_id,))
 
     def _store_thread(self, chat_id: str, thread_id: str, at: float) -> None:
         self._db.execute("INSERT INTO thread_activity VALUES (?, ?, ?) ON CONFLICT(chat_id, thread_id) "

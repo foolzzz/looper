@@ -379,8 +379,8 @@ class LarkChannelAdapter(ChannelAdapter):
 
         if self.channel_type == "lark":
             self._inbox = await LarkInbox.open(bus.runtime_root / ".local" / "lark" / self.channel_id / "inbox.sqlite3")
-            if self._transport.kind is LarkTransportKind.CLI:
-                self._transport.inner.on_thread_activity = self._remember_thread
+            if isinstance(self._transport.inner, CliTransport):
+                self._transport.inner.thread_inbox = self._inbox
             boundary = self._inbox.boundary
             # Discovery itself can fail or be cancelled while live checkpoints advance.
             if boundary is not None:
@@ -436,10 +436,10 @@ class LarkChannelAdapter(ChannelAdapter):
         for press in tuple(self._card_tasks):
             await cancel_and_wait(press, again_after=RECANCEL_SEC)
         await self._reactions.stop()
-        if self._transport.kind is LarkTransportKind.CLI:
-            self._transport.inner.on_thread_activity = None
         await self._channel_outbox.stop()
         await self._transport.aclose()
+        if isinstance(self._transport.inner, CliTransport):
+            self._transport.inner.thread_inbox = None
         if self._inbox is not None:
             if clean:
                 await self._inbox.checkpoint(stopped_at)
@@ -588,11 +588,13 @@ class LarkChannelAdapter(ChannelAdapter):
                             in_thread = self._reply_in_thread(resolved)
                             if reply_receipt:
                                 message_id = await self._metrics_id(
-                                    self._reply(resolved.reply_to, markdown=text, reply_in_thread=in_thread,
+                                    self._reply(resolved.reply_to, chat_id=resolved.chat_id,
+                                                markdown=text, reply_in_thread=in_thread,
                                                 **reply_receipt)
                                 )
                             else:
-                                await self._reply(resolved.reply_to, markdown=text, reply_in_thread=in_thread)
+                                await self._reply(resolved.reply_to, chat_id=resolved.chat_id,
+                                                  markdown=text, reply_in_thread=in_thread)
                                 message_id = None
                         except LarkCliError as exc:
                             logger.warning("%s: a recovered task progress reply failed: %s", self.channel_id, exc)
@@ -719,7 +721,8 @@ class LarkChannelAdapter(ChannelAdapter):
 
             async def send_direct(_formatted: bool) -> str | None:
                 if reply_to is not None:
-                    call = self._reply(reply_to, markdown=text, reply_in_thread=reply_in_thread, **receipt_kwargs)
+                    call = self._reply(reply_to, chat_id=chat_id, markdown=text, reply_in_thread=reply_in_thread,
+                                       **receipt_kwargs)
                     return await self._metrics_id(call) if receipt_kwargs else await call
                 if receipt_kwargs:
                     call = self._transport.send(chat_id=chat_id, markdown=text, **receipt_kwargs)
@@ -736,16 +739,20 @@ class LarkChannelAdapter(ChannelAdapter):
             with self._transport.answer_body(first_line(text) if journal is not None else None, outbox=use_outbox):
                 if reply_to is not None:
                     return await self._send_reply(
-                        envelope.correlation_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread,
+                        envelope.correlation_id, text, reply_to=reply_to, chat_id=chat_id,
+                        reply_in_thread=reply_in_thread,
                         **receipt_kwargs)
                 return await self._send_message(chat_id, text, **receipt_kwargs)
 
         return await outbox_answer(journal, envelope, self.channel_type, send) if journal is not None else await send()
 
-    async def _reply(self, message_id: str, *, reply_in_thread: bool | None = None, **kwargs: Any) -> str | None:
+    async def _reply(self, message_id: str, *, chat_id: str | None = None, reply_in_thread: bool | None = None,
+                     **kwargs: Any) -> str | None:
         in_thread = (message_id in self._thread_messages) if reply_in_thread is None else reply_in_thread
         if in_thread:
             kwargs["reply_in_thread"] = True
+        if chat_id is not None and isinstance(self._transport.inner, CliTransport):
+            kwargs["chat_id"] = chat_id
         return await self._transport.reply(message_id, **kwargs)
 
     async def _answer(self, correlation_id: str, *, text: str | None = None,
@@ -753,7 +760,8 @@ class LarkChannelAdapter(ChannelAdapter):
         """Answer the triggering group message, or send to its direct chat."""
         message_id = self._group_message.get(correlation_id)
         if message_id is not None:
-            return await self._reply(message_id, text=text, markdown=markdown, return_id=return_id)
+            return await self._reply(message_id, chat_id=self._correlation_chat.get(correlation_id),
+                                     text=text, markdown=markdown, return_id=return_id)
         return await self._transport.send(chat_id=self._correlation_chat[correlation_id], text=text, markdown=markdown,
                                           return_id=return_id)
 
@@ -766,11 +774,12 @@ class LarkChannelAdapter(ChannelAdapter):
             return None
 
     async def _send_reply(self, correlation_id: str, text: str, *, return_id: bool = False,
-                          reply_to: str | None = None, reply_in_thread: bool | None = None) -> DeliveryReceipt:
+                          reply_to: str | None = None, chat_id: str | None = None,
+                          reply_in_thread: bool | None = None) -> DeliveryReceipt:
         """Answer a group message with a Markdown reply to it."""
         try:
             if reply_to is not None:
-                send = self._reply(reply_to, markdown=text, reply_in_thread=reply_in_thread,
+                send = self._reply(reply_to, chat_id=chat_id, markdown=text, reply_in_thread=reply_in_thread,
                                    **({"return_id": True} if return_id else {}))
             else:
                 send = self._answer(correlation_id, markdown=text, **({"return_id": True} if return_id else {}))
@@ -997,7 +1006,7 @@ class LarkChannelAdapter(ChannelAdapter):
         outcome = "answered"
         try:
             if group_message:
-                await self._reply(group_message, text=text)
+                await self._reply(group_message, chat_id=chat_id, text=text)
             else:
                 await self._transport.send(chat_id=chat_id, text=text)
         except Exception as exc:
@@ -1028,7 +1037,7 @@ class LarkChannelAdapter(ChannelAdapter):
         with self._transport.message_scope(correlation_id, durable=False):
             if route is not None:
                 if route.reply_to is not None:
-                    return await self._reply(route.reply_to, text=text, return_id=True,
+                    return await self._reply(route.reply_to, chat_id=route.chat_id, text=text, return_id=True,
                                              reply_in_thread=self._reply_in_thread(route))
                 return await self._transport.send(chat_id=route.chat_id, text=text, return_id=True)
             return await self._answer(correlation_id, text=text, return_id=True)
@@ -1098,8 +1107,8 @@ class LarkChannelAdapter(ChannelAdapter):
         text = files.redact(text, self._runtime_root)
         try:
             if reply_to:
-                message_id = await self._reply(reply_to, markdown=text, idempotency_key=idempotency_key,
-                                                         return_id=True)
+                message_id = await self._reply(reply_to, chat_id=target.id if target.kind is TargetKind.CHAT else None,
+                                               markdown=text, idempotency_key=idempotency_key, return_id=True)
             else:
                 message_id = await self._send_target(target, text, idempotency_key=idempotency_key, return_id=True)
         except LarkCliError as exc:
@@ -1740,16 +1749,12 @@ class LarkChannelAdapter(ChannelAdapter):
         try:
             with self._transport.message_scope(message_id or str(_uuid.uuid4()), chat=chat_id):
                 if group and message_id:
-                    await self._reply(message_id, text=_TOO_LARGE_REPLY)
+                    await self._reply(message_id, chat_id=chat_id, text=_TOO_LARGE_REPLY)
                 else:
                     await self._transport.send(chat_id=chat_id, text=_TOO_LARGE_REPLY)
         except LarkCliError:
             logger.warning("%s: could not tell the sender that a message was too large", self.channel_id,
                            exc_info=True)
-
-    async def _remember_thread(self, chat_id: str, thread_id: str) -> None:
-        if self._inbox is not None:
-            await self._inbox.remember_thread(chat_id, thread_id, time())
 
     async def _handle_lark_event(self, event: dict[str, Any]) -> Literal["handled", "duplicate", "ignored", "too_old"]:
         metrics = None
@@ -1935,7 +1940,7 @@ class LarkChannelAdapter(ChannelAdapter):
             reply = lark_content.UNSUPPORTED_REPLY.format(kind=message_type or "unknown")
             try:
                 if group:
-                    await self._reply(message_id, text=reply)
+                    await self._reply(message_id, chat_id=chat_id, text=reply)
                 else:
                     await self._transport.send(chat_id=chat_id, text=reply)
             except LarkCliError:
@@ -1953,7 +1958,7 @@ class LarkChannelAdapter(ChannelAdapter):
             try:
                 reply = _not_received(attachments)
                 if group:
-                    await self._reply(message_id, text=reply)
+                    await self._reply(message_id, chat_id=chat_id, text=reply)
                 else:
                     await self._transport.send(chat_id=chat_id, text=reply)
                 attachments = [replace(item, told=True) if item.state is not AttachmentState.SAVED else item

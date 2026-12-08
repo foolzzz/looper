@@ -26,6 +26,7 @@ from uuid import uuid4
 from .. import chat_settings
 from . import lark_cli
 from .lark_content import ResourceRef
+from .lark_inbox import LarkInbox
 from .startup_gate import OutboundStartupGate
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,6 @@ _CARD_EVENTS_KEPT = 1024
 # the same message about 3 s; on a long merged forward the platform sometimes gives up after about 5 s.
 READ_FIRST_SECONDS = 7.0
 SENT_THREAD_READ_SECONDS = 8.0
-_PENDING_SENT_THREADS_KEPT = 1024
 # One event is one JSON line on lark-cli's stdout. ASSUMPTION: no official figure for the open platform's event or
 # message body size was found (a text message is documented at roughly 150 KB, a rich post or card at roughly
 # 30 KB); JSON escaping can inflate that several times, so the default cap is 4 MiB. A longer line is never
@@ -339,7 +339,7 @@ class CliTransport:
         self.consumer_started = asyncio.Event()
         self._history_chat_types: dict[str, str] = {}
         self.on_thread_activity: Callable[[str, str], Awaitable[None]] | None = None
-        self._pending_sent_threads: dict[str, str | None] = {}
+        self.thread_inbox: LarkInbox | None = None
         self._card_events_seen: dict[str, None] = {}
 
     async def _history_chat_type(self, chat_id: str) -> str:
@@ -413,6 +413,7 @@ class CliTransport:
         ``upper_message_id``). The batch read runs beside that read and answers instead when it returns the
         message, not recalled, and it is neither a merged forward (whose children only the single read returns) nor
         a card; otherwise the single read answers (``_read_message``)."""
+        deadline = time.monotonic() + timeout
         single = asyncio.ensure_future(self._read_message(message_id, timeout=timeout))
         batch = asyncio.ensure_future(lark_cli.run_json(lark_cli.batch_message_command(
             message_id, profile=self._profile), timeout=min(timeout, READ_FIRST_SECONDS)))
@@ -428,13 +429,19 @@ class CliTransport:
             for task in (single, batch):
                 if not task.cancelled():
                     task.exception()  # retrieved: the other read's failure is not the answer
-        if message_id in self._pending_sent_threads and self.on_thread_activity is not None:
+        if (inbox := self.thread_inbox) is not None:
             item = _message_item(items, message_id)
-            chat_id = item.get("chat_id") or self._pending_sent_threads[message_id]
-            if chat_id and (thread_id := item.get("thread_id")):
+            if thread_id := item.get("thread_id"):
                 try:
-                    await self.on_thread_activity(chat_id, thread_id)
-                    self._pending_sent_threads.pop(message_id, None)
+                    if route := await inbox.pending_sent_route(message_id):
+                        known_chat, parent_id = route
+                        chat_id = item.get("chat_id") or known_chat
+                        remaining = deadline - time.monotonic()
+                        if not chat_id and parent_id and remaining > 0:
+                            parent = await self._read_message(parent_id, timeout=remaining)
+                            chat_id = _message_item(parent, parent_id).get("chat_id")
+                        if chat_id:
+                            await inbox.finish_sent_thread(message_id, chat_id, thread_id, time.time())
                 except Exception:
                     logger.debug("could not resolve pending sent Lark thread", exc_info=True)
         return items
@@ -481,14 +488,15 @@ class CliTransport:
 
     async def reply(self, message_id: str, *, text: str | None = None, markdown: str | None = None,
                     idempotency_key: str | None = None, return_id: bool = False,
-                    reply_in_thread: bool = False) -> str | None:
+                    reply_in_thread: bool = False, chat_id: str | None = None) -> str | None:
         try:
             argv = lark_cli.reply_command(
                 message_id, text=text, markdown=markdown, profile=self._profile,
                 idempotency_key=idempotency_key, reply_in_thread=reply_in_thread)
         except ValueError as exc:
             raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
-        return await self._message(argv, return_id=return_id, resolve_thread=True)
+        return await self._message(argv, return_id=return_id, resolve_thread=True, chat_id=chat_id,
+                                   parent_id=message_id)
 
     async def _sent_thread_item(self, message_id: str) -> dict[str, Any]:
         async def read() -> dict[str, Any]:
@@ -507,37 +515,49 @@ class CliTransport:
             return await read()
 
     async def _message(self, argv: list[str], *, return_id: bool, resolve_thread: bool = False,
-                       chat_id: str | None = None) -> str | None:
+                       chat_id: str | None = None, parent_id: str = "") -> str | None:
         """Remember successful thread sends without turning a bookkeeping error into a send retry."""
         from .base import note_transport_accepted
 
-        if return_id or self.on_thread_activity is not None:
+        inbox, on_activity = self.thread_inbox, self.on_thread_activity
+        if return_id or inbox is not None or on_activity is not None:
             answer = await lark_cli.run_json(argv, keep_result=True)
             # The platform has the message. Thread bookkeeping below is another await a stop can land on.
             note_transport_accepted()
-            data = answer.get("data", answer)
+            data = answer.get("data")
+            if not isinstance(data, dict):
+                data = answer
             sent_id = lark_cli.sent_message_id(answer)
-            if self.on_thread_activity is not None:
-                known_chat = chat_id
+            if inbox is not None or on_activity is not None:
+                known_chat = data.get("chat_id") or chat_id
                 try:
-                    known_chat = data.get("chat_id") or known_chat
                     # Some shortcut versions return only the sent id and chat, omitting thread metadata.
-                    if resolve_thread and not (data.get("thread_id") and data.get("chat_id")) and sent_id:
+                    if resolve_thread and not (data.get("thread_id") and known_chat) and sent_id:
                         data = await self._sent_thread_item(sent_id)
                     known_chat = data.get("chat_id") or known_chat
-                    if known_chat and data.get("thread_id"):
-                        await self.on_thread_activity(known_chat, data["thread_id"])
-                        self._pending_sent_threads.pop(sent_id, None)
-                except Exception:
-                    if sent_id and resolve_thread:
-                        self._pending_sent_threads.pop(sent_id, None)
-                        self._pending_sent_threads[sent_id] = known_chat
-                        if len(self._pending_sent_threads) > _PENDING_SENT_THREADS_KEPT:
-                            self._pending_sent_threads.pop(next(iter(self._pending_sent_threads)))
+                    thread_id = data.get("thread_id")
+                    if known_chat and thread_id:
+                        if inbox is not None and sent_id:
+                            # Once queued, this transaction records the thread and clears any pending row together.
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await asyncio.shield(inbox.finish_sent_thread(sent_id, known_chat, thread_id, time.time()))
+                        elif on_activity is not None:
+                            await on_activity(known_chat, thread_id)
+                    elif thread_id and resolve_thread:
+                        raise lark_cli.LarkCliError("the sent message read returned no chat")
+                except (Exception, asyncio.CancelledError):
+                    # Acceptance is final. Shield the queued SQLite write from another stop cancellation.
+                    if inbox is not None and sent_id and resolve_thread:
+                        try:
+                            await asyncio.shield(inbox.defer_sent_thread(sent_id, known_chat or "", parent_id))
+                        except asyncio.CancelledError:
+                            pass  # The inbox drains submitted writes on close.
+                        except Exception:
+                            logger.exception("could not persist pending sent Lark thread")
                     logger.warning("could not remember sent Lark thread", exc_info=True)
             from .lark_quote import capture_sent
 
-            if isinstance(data, dict) and data.get("message_id") == sent_id:
+            if data.get("message_id") == sent_id:
                 capture_sent(data)
             return sent_id if return_id else None
         await lark_cli.run(argv, keep_result=True)

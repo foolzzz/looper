@@ -1,4 +1,4 @@
 ### Fixed
 
-- Lark channel status has a time budget and returns the known bot and allowlist details when name lookup times out (#2301).
-- Lark retries the thread lookup after a successful send and retains unresolved message IDs for later reads (#2309).
+- Lark channel status returns partial results at its time budget while CLI cleanup finishes separately (#2301).
+- Lark keeps accepted sends delivered if thread lookup is cancelled and stores unresolved thread associations across restarts (#2309).
