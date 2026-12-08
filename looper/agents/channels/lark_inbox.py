@@ -35,7 +35,8 @@ class CatchupDropReason(str, Enum):
     PAGE_CAP = "page_cap"
     PAGINATION = "pagination"
     PERMISSION = "permission"
-    TOO_LARGE = "too_large"  # one message over the event-size cap that could not be fetched by id
+    TOO_LARGE = "too_large"  # one message whose fetched body still exceeded the event-size cap
+    FETCH_FAILED = "fetch_failed"  # one over-cap event whose body could not be fetched by id
 
 
 class UnhandledReason(str, Enum):
