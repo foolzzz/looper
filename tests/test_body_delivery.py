@@ -683,8 +683,9 @@ def test_opening_notice_does_not_claim_completion(monkeypatch):
         assert "正在发送" in calls[0][0]
         assert "任务完成" not in calls[0][0]
         assert "Entire result delivered" not in calls[0][0]
-        assert calls[0][0] == notice_text("opening", "Long document", "sending_body", None,
-                                          channel=NotifyChannel.TELEGRAM, dashboard_url=dashboard_url)
+        original = notice_text("opening", "Long document", "completed", None,
+                               channel=NotifyChannel.TELEGRAM, dashboard_url=dashboard_url)
+        assert calls[0][0].partition(" · ")[1:] == original.partition(" · ")[1:]
         assert dashboard_url in calls[0][0]
 
     asyncio.run(main())

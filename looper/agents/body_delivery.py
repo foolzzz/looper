@@ -36,7 +36,6 @@ from .task_notice import (
     notice_text,
     notify_channel,
     split_message,
-    web_end_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -211,11 +210,14 @@ def opening_notice(agent) -> str:
                      requirement=row.get("requirement") or getattr(plan, "requirement", ""),
                      task_id=agent._task_id)
     if row.get("origin_thread"):
-        return web_end_text("sending_body", name, "")
+        return f"任务「{name}」正在发送结果。"
     channel = notify_channel(row.get("origin_channel_id") or getattr(plan, "origin_channel_id", None))
     target = NotifyTarget.from_columns(row)
-    return notice_text(agent._task_id, name, "sending_body", None, channel=channel or NotifyChannel.TELEGRAM,
-                       dashboard_url=_dashboard_url, group=bool(target and target.group))
+    rendered = notice_text(agent._task_id, name, "completed", None, channel=channel or NotifyChannel.TELEGRAM,
+                           dashboard_url=_dashboard_url, group=bool(target and target.group))
+    # Reuse the task name and link from the original renderer. Only the opening header changes.
+    _, separator, details = rendered.partition(" · ")
+    return f"正在发送任务结果{separator}{details}"
 
 
 async def _tell_operator(agent, record: DeliveryRecord) -> DeliveryRecord:
