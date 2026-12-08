@@ -166,6 +166,19 @@ jobs:
           INTERRUPT_MARGIN_MINUTES: 4
         run: echo "TEST_INTERRUPT_AT=$(( $(date +%s) + (JOB_LIMIT_MINUTES - INTERRUPT_MARGIN_MINUTES) * 60 ))" >> "$GITHUB_ENV"
 
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@v7
+        with:
+          # Bridge tests execute the pinned release from source history.
+          fetch-depth: 0
+
+      - name: Fetch the required database bridge source
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
+          test "$(git rev-parse v2.13.165^{commit})" = f2935092d44c4707d92d4b60c32a334a934d4db9
+          git cat-file -e f2935092d44c4707d92d4b60c32a334a934d4db9:looper/db/schema.sql
+
       - name: Increase PostgreSQL lock capacity
         if: needs.changes.outputs.docs_only != 'true'
         env:
@@ -173,20 +186,9 @@ jobs:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           if [ "$RUNNER_LABEL" = phy-looper ]; then
-            # Pool only. The database's data directory is a tmpfs (see the service options): the pool's shared disk was
-            # the bottleneck when several pods wrote to it. A restart empties a tmpfs, so the settings go into an init
-            # script that lives in the container's own filesystem and appends them to postgresql.conf whenever the
-            # entrypoint initializes the new cluster. The throwaway database needs no crash safety. A pod runs as many
-            # pytest workers as it has CPUs, and the serve tests each open their own pools: the default 100 connections
-            # ran out ("too many clients already").
-            # Every database test creates and drops a schema, which leaves dead rows in the catalog tables; with the
-            # default autovacuum (one pass a minute, 3 workers, throttled) a shard's data directory reached 6-10 GB for
-            # databases whose tables are almost empty. Clearing them every second keeps it near 1.5 GB.
-            printf '%s\n' '#!/bin/sh' 'cat >> "$PGDATA/postgresql.conf" <<CONF' "max_locks_per_transaction = 1024" \
-              "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '1GB'" \
-              "shared_buffers = '512MB'" "max_connections = 400" "autovacuum_naptime = '1s'" "autovacuum_max_workers = 8" "autovacuum_vacuum_cost_delay = 0" "autovacuum_vacuum_threshold = 50" "autovacuum_vacuum_scale_factor = 0.01" 'CONF' > "$RUNNER_TEMP/zz-tune.sh"
-            chmod 755 "$RUNNER_TEMP/zz-tune.sh"
-            docker cp "$RUNNER_TEMP/zz-tune.sh" "$PG_ID:/docker-entrypoint-initdb.d/zz-tune.sh"
+            # Pool only. The data directory is a tmpfs (see the service options): a restart empties it, so the
+            # settings go into an init script the entrypoint runs on the new cluster. The list is the shared one.
+            scripts/ci/tune_test_postgres.sh init-script "$PG_ID"
           else
             # Hosted only: concurrent schema creation/drop locks every table and index until commit. Its data
             # directory survives the restart, so ALTER SYSTEM in the running cluster is enough there.
@@ -201,19 +203,6 @@ jobs:
             sleep 1
           done
           test "$(docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
-
-      - if: needs.changes.outputs.docs_only != 'true'
-        uses: actions/checkout@v7
-        with:
-          # Bridge tests execute the pinned release from source history.
-          fetch-depth: 0
-
-      - name: Fetch the required database bridge source
-        if: needs.changes.outputs.docs_only != 'true'
-        run: |
-          git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
-          test "$(git rev-parse v2.13.165^{commit})" = f2935092d44c4707d92d4b60c32a334a934d4db9
-          git cat-file -e f2935092d44c4707d92d4b60c32a334a934d4db9:looper/db/schema.sql
 
       - uses: actions/setup-python@v6
         if: needs.changes.outputs.docs_only != 'true'
@@ -282,6 +271,21 @@ jobs:
         env:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: echo "PYTEST_WORKERS=$(python scripts/ci/phy_route.py workers)" >> "$GITHUB_ENV"
+
+      - name: Report the database tuning in effect
+        if: needs.changes.outputs.docs_only != 'true'
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          set -o pipefail
+          # Read back from the running server, after the restart above. Hosted shards keep the image default
+          # connection limit; a pool shard fails here when max_connections is below 400.
+          if [ "$RUNNER_LABEL" = phy-looper ]; then
+            scripts/ci/tune_test_postgres.sh show-line "$PG_ID" "$PYTEST_WORKERS" 400 | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            scripts/ci/tune_test_postgres.sh show-line "$PG_ID" "$PYTEST_WORKERS" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Run the tests
         id: tests

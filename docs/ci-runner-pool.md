@@ -140,8 +140,11 @@ it creates no issue or comment.
 
 Each pool shard's database is a Docker service container with two explicit limits, identical for every shard: its
 data directory is a tmpfs capped at 10 GB (`--tmpfs /var/lib/postgresql/data:size=10g`) and its memory is limited to
-13 GB (`--memory 13g --memory-swap 13g`, no swap). A restart empties the tmpfs, so the pool's durability and vacuum
-settings are written into an init script in `/docker-entrypoint-initdb.d/` rather than applied with `ALTER SYSTEM`.
+13 GB (`--memory 13g --memory-swap 13g`, no swap). A restart empties the tmpfs, so the settings in
+`scripts/ci/tune_test_postgres.sh` (including `max_connections` 400) are written into an init script in
+`/docker-entrypoint-initdb.d/` rather than applied with `ALTER SYSTEM`. The review-tests database has the same
+memory limit and the same settings, but no tmpfs: its data directory survives a restart, so that job applies the
+list with `ALTER SYSTEM`.
 The tmpfs cap is below the memory limit on purpose, so a full tmpfs ends as an out-of-space error from the database
 (the tests fail) before the memory limit can be reached by data. A `Report the pool shard's memory use` step prints,
 for every pool shard, the job's cgroup limit and peak, the database container's cgroup peak and limit, and the node's
@@ -281,12 +284,18 @@ not stop a fork pull request that brings its own workflow. Approvers should look
   `phy_route.py workers` derives `-n` from it. Hosted runners keep `-n auto`.
 - **PostgreSQL storage and durability.** Each test builds its own schema, and with the data on the shared disk the
   eight databases saturated it (see "What was measured"). On the pool only, the throwaway service database keeps its
-  data on a tmpfs and runs with `fsync`, `synchronous_commit` and `full_page_writes` off and `max_wal_size` 1 GB.
-  This is safe because the database lives and dies with the job; hosted shards keep the defaults. A tmpfs is empty
-  after `docker restart`, which the lock-capacity step needs, so on the pool the settings (`max_locks_per_transaction`
-  1024 included) are written into a script in `/docker-entrypoint-initdb.d/` of the container; the entrypoint runs
-  it when it initializes the new cluster. The step then waits over TCP for the final server (during initialization
-  only a temporary server answers, on the socket) and fails unless `max_locks_per_transaction` is 1024.
+  data on a tmpfs and runs with the settings in `scripts/ci/tune_test_postgres.sh`: `fsync`, `synchronous_commit` and
+  `full_page_writes` off, `max_wal_size` 1 GB, `shared_buffers` 512 MB, `max_connections` 400,
+  `max_locks_per_transaction` 1024, and a faster autovacuum. This is safe because the database lives and dies with
+  the job; hosted shards keep the defaults except `max_locks_per_transaction` 1024. A tmpfs is empty after
+  `docker restart`, which the lock-capacity step needs, so on the pool that script installs
+  `/docker-entrypoint-initdb.d/zz-tune.sh` and the entrypoint runs it when it initializes the new cluster. The step
+  then waits over TCP for the final server (during initialization only a temporary server answers, on the socket)
+  and fails unless `max_locks_per_transaction` is 1024. The review-tests job uses the same settings and the same
+  memory limit, but its data directory is not a tmpfs, so a restart keeps the cluster and an init script would not
+  run; that job applies the list with `ALTER SYSTEM` instead. Both jobs then print one line,
+  `db-tuning: max_connections=<n> max_locks_per_transaction=<n> pytest_workers=<n>`, from `SHOW` on the running
+  server. The review job, and a pool shard, fail if `max_connections` is below 400. A hosted shard only prints the line.
 - **Locale and `make`.** The stock runner image sets no `LANG` and has no `make`: a test that compares the child
   process environment sees a locale variable the interpreter adds, and two eval tests call `make`. The pool's runner
   image sets `LANG=C.UTF-8` and has `make`; hosted shards are unchanged.
