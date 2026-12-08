@@ -281,8 +281,11 @@ class ClaudeCodeRuntime(RuntimeAdapter):
             env = {**dict(TRANSLATED_ENV), AUTH_TOKEN: "", API_KEY: ""}
             binding = self.bind_provider(launch.profile.provider, launch.model, launch.effort)
             process_env = dict((*launch.env, *binding.env))
-            env.update({name: process_env[name] for name in ("ANTHROPIC_MODEL", *MAIN_MODEL_VARS,
-                                                            *BACKGROUND_MODEL_VARS)})
+            # A missing catalog background model omits those variables. Do not require them, and do not
+            # fill them from the main model. The main model and its aliases stay pinned.
+            required = ("ANTHROPIC_MODEL", *MAIN_MODEL_VARS)
+            env.update({name: process_env[name] for name in required})
+            env.update({name: process_env[name] for name in BACKGROUND_MODEL_VARS if name in process_env})
             # Commands are built before Runs records; environment() refuses missing routes at process startup.
             if isinstance(launch.llmrec, LlmrecRoute) and launch.llmrec.kind is RouteKind.TRANSLATE:
                 env[BASE_URL] = launch.llmrec.url

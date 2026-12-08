@@ -62,6 +62,8 @@ def test_missing_catalog_background_is_typed_and_not_the_main_model(tmp_path, mo
 
     It must not copy the launch model into ANTHROPIC_DEFAULT_HAIKU_MODEL or ANTHROPIC_SMALL_FAST_MODEL.
     """
+    import json
+    from pathlib import Path
     from unittest.mock import AsyncMock
 
     from looper.agents.agent_settings import AgentSettings, Launch
@@ -119,6 +121,15 @@ def test_missing_catalog_background_is_typed_and_not_the_main_model(tmp_path, mo
     route = RouteFile.read(tmp_path / ROUTES_DIR / f"{attached.llmrec.id}.json")
     assert "chat-main" in route.models
     assert set(route.models) <= {"chat-main"}
+
+    # Isolation settings pin only variables the binding set. A missing background model is absent there too.
+    for command in (runtime.run_command, runtime.resident_command):
+        args = command("claude", cwd=tmp_path, prompt_file=tmp_path / "prompt.md", launch=attached)
+        settings = json.loads(Path(args[args.index("--settings") + 1]).read_text())
+        assert settings["env"]["ANTHROPIC_MODEL"] == "chat-main"
+        for name in BACKGROUND_MODEL_VARS:
+            assert name not in settings["env"]
+            assert settings["env"].get(name) != "chat-main"
 
 
 def test_processor_uses_are_independent_settings() -> None:

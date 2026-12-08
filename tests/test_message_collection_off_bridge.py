@@ -24,6 +24,12 @@ UPDATED_TOOL_DIGESTS = {
     "tool/client/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
     "tool/manager/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
     "tool/room/looper_room_post": "316c732ca47b3f1f2981058f942078c20e8b26c618e259d0546fdfa2c9f03546",
+    # A missing catalog background model is omitted from the binding, so each process digest moved.
+    "process/manager": "0bfc5fb415b434e2fce83c507ea76da5d047bbf606040139b234f56828ca820f",
+    "process/planner": "05ff25ea1a9aa8dd3cf94842dfd49e471e549e19c133befb075d0d8e7d46fc3a",
+    "process/processor": "8e715d0bc45d18731d3af3131268f110ea3d00779c49c0361fdbfba94814c957",
+    "process/reviewer": "1d25d70d107d62a67a0b6d08ecb37ba25a655ce6e8a6172833e936acef9fad64",
+    "process/worker": "2c270da0fe8d5a57e0a373f359f735d6f41f6c88dd95c4230cc2552aa5ae8985",
 }
 
 
