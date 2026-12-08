@@ -215,7 +215,7 @@ def test_cli_first_turn_keeps_its_start_budget(agent_db, tmp_path, monkeypatch, 
             await manager.stop()
             await bus.shutdown()
 
-    asyncio.run(asyncio.wait_for(exercise(), 10))
+    asyncio.run(asyncio.wait_for(exercise(), 10 * time_scale()))
 
 
 def test_runtime_hosted_session_uses_runner_budget(agent_db, tmp_path, monkeypatch):
@@ -235,7 +235,7 @@ def test_runtime_hosted_session_uses_runner_budget(agent_db, tmp_path, monkeypat
             await manager.stop()
             await bus.shutdown()
 
-    asyncio.run(asyncio.wait_for(exercise(), 10))
+    asyncio.run(asyncio.wait_for(exercise(), 10 * time_scale()))
 
 
 @pytest.mark.parametrize("exception", [OSError(), RuntimeError()])
@@ -255,4 +255,4 @@ def test_empty_start_exception_has_a_cause(agent_db, tmp_path, caplog, exception
             await manager.stop()
             await bus.shutdown()
 
-    asyncio.run(asyncio.wait_for(exercise(), 10))
+    asyncio.run(asyncio.wait_for(exercise(), 10 * time_scale()))
