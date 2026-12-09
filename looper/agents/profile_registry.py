@@ -1495,8 +1495,11 @@ async def register_found_runtimes(*, defer_warm: list[tuple[str, Launcher]] | No
     pairs = [(adapter, launcher) for adapter in runtimes.ADAPTERS.values()
              for launcher in sorted(adapter.launchers, key=lambda item: item.value)
              if adapter.type != "acp" and not (adapter is runtimes.CLAUDE_CODE and launcher is Launcher.NATIVE)]
-    rows = await asyncio.gather(*(_detected_runtime(adapter, launcher, defer_warm=defer_warm)
-                                  for adapter, launcher in pairs))
+    rows = await asyncio.gather(*(
+        _detected_runtime(adapter, launcher) if defer_warm is None
+        else _detected_runtime(adapter, launcher, defer_warm=defer_warm)
+        for adapter, launcher in pairs
+    ))
     found = []
     for (adapter, launcher), row in zip(pairs, rows):
         if row is not None and await db.insert_builtin_runtime(builtin_runtime_id(adapter, launcher), row):

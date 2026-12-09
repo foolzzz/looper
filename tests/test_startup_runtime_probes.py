@@ -340,3 +340,17 @@ def test_registered_coco_defers_catalog_warm_and_deduplicates_targets(tmp_path, 
     finally:
         coco_login.forget_probe()
         coco_login.forget_models()
+
+
+def test_register_found_runtimes_preserves_two_arg_detected_runtime_call(monkeypatch):
+    adapter = _adapter("alpha", delay=0)
+    store = _RuntimeStore()
+    _install(monkeypatch, [adapter], store)
+
+    async def detected(a, launcher):
+        assert a is adapter and launcher is Launcher.NATIVE
+        return {"name": "alpha", "type": "alpha", "executable": "", "launcher": launcher.value,
+                "version": "alpha 1.0", "capabilities": ["run"], "probe_error": None}
+
+    monkeypatch.setattr(registry, "_detected_runtime", detected)
+    assert asyncio.run(registry.register_found_runtimes()) == ["alpha"]
