@@ -97,6 +97,7 @@ describe("Manager explicit chats", () => {
 
   it("shows a default Manager's explicit own binding", async () => {
     await render();
+    expect(region().textContent).toContain("Group members get Looper tools only with the Legacy scope. Scoped routing is available for scenario Managers.");
     expect(region().textContent).toContain("Design");
     expect(region().textContent).toContain("Bound to Manager");
     expect(region().textContent).toContain("Scope: chat_only");

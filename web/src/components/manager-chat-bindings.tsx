@@ -133,7 +133,7 @@ export function ManagerChatBindings({ manager, managers, bindings, snapshot, rel
       <h4 id={id} tabIndex={-1} className="px-3 py-2 text-sm font-medium">Chats</h4>
       <p className="px-3 pb-2 text-[11px] text-muted-foreground">
         {manager.builtin
-          ? "The binding's scope controls member tool access. Separate sessions require scoped routing."
+          ? "Group members get Looper tools only with the Legacy scope. Scoped routing is available for scenario Managers."
           : "Scope applies once scoped routing is on for this Manager."}
       </p>
       {bindings.length > 0 && sets.status === "loading" && (
