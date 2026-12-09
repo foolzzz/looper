@@ -21,6 +21,7 @@ import {
 } from "@/lib/api";
 import { historyFrom, joinStaged, pullBack } from "@/lib/composer";
 import { randomId } from "@/lib/ids";
+import { isSessionEnded } from "@/lib/session";
 import { errorText } from "@/lib/use-action";
 import { useReplyStream } from "@/lib/use-reply-stream";
 import { useWorkConversationState } from "@/lib/use-work-conversation-state";
@@ -39,6 +40,9 @@ const STOPPING = "正在停止…";
 const CONNECT_FAILED = "连接失败，请检查服务器是否运行。";
 const STREAM_LOST = "回复流已断开，服务端可能仍在运行";
 const INVALID_PAGE = "服务器返回了无效的对话分页。";
+const THREAD_RETRY_INITIAL_MS = 1000;
+const THREAD_RETRY_MAX_MS = 15_000;
+const REPLY_RECOVERY_POLL_MS = 2500;
 const COMMANDS = ["/stop", "/done", "/pause", "/background", "/takeover", "/start"] as const;
 const QUEUED_REASONS = ["cap", "turn"] as const;
 const SWITCH_REASONS = ["busy", "invalid_profile", "runtime_unsupported", "sandbox_required_runtime_unsupported"] as const;
@@ -536,6 +540,19 @@ function prependMessages(current: WorkPaneMessage[], older: WorkPaneMessage[]): 
   return [...older.filter((message) => !seen.has(message.id)), ...current];
 }
 
+function mergeServerMessages(server: WorkPaneMessage[], current: WorkPaneMessage[]): WorkPaneMessage[] {
+  const serverIds = new Set(server.map((message) => message.id));
+  const streamingUsers = new Set(
+    current
+      .filter((message) => message.streaming && message.id.endsWith(":reply"))
+      .map((message) => message.id.slice(0, -":reply".length)),
+  );
+  const liveOnly = current.filter(
+    (message) => !serverIds.has(message.id) && (message.streaming || streamingUsers.has(message.id)),
+  );
+  return [...server, ...liveOnly];
+}
+
 function taskTurn(page: ChatHistoryPage): TaskTurnState {
   if (page.turn_state !== "idle" && page.turn_state !== "running" && page.turn_state !== "interrupted") {
     throw new Error(INVALID_PAGE);
@@ -624,8 +641,19 @@ export function useWorkTaskConversation({
   const finalSeen = useRef(false);
   const sending = useRef(false);
   const sendRef = useRef<(text: string) => void>(() => {});
+  const recoveryRef = useRef<{ timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } | null>(null);
+  const clearRecovery = () => {
+    const active = recoveryRef.current;
+    if (!active) return;
+    if (active.timer !== undefined) clearTimeout(active.timer);
+    active.ctrl?.abort();
+    recoveryRef.current = null;
+  };
 
-  useEffect(() => () => { replyRef.current.cancel(); }, [taskId]);
+  useEffect(() => () => {
+    replyRef.current.cancel();
+    clearRecovery();
+  }, [taskId]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -678,8 +706,17 @@ export function useWorkTaskConversation({
 
   useEffect(() => {
     const turn = gen.current;
-    return streamChatThread(sessionId, (event) => {
-      if (turn !== gen.current || taskRef.current !== taskId) return;
+    let alive = true;
+    let delayMs = THREAD_RETRY_INITIAL_MS;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let syncCtrl: AbortController | null = null;
+    let stopStream: (() => void) | undefined;
+
+    const isActive = () => alive && turn === gen.current && taskRef.current === taskId;
+
+    const handleEvent = (event: SSEEvent) => {
+      if (!isActive()) return;
+      delayMs = THREAD_RETRY_INITIAL_MS;
       if (event.kind !== "agent.tool" && event.kind !== "task.event") return;
       if (event.kind === "task.event" && asEvent(event.payload)?.kind === "stopped") sending.current = false;
       setLive((current) => {
@@ -696,7 +733,68 @@ export function useWorkTaskConversation({
           notice: ended && current.notice === STOPPING ? "" : current.notice,
         };
       });
-    });
+    };
+
+    const syncMissed = () => {
+      syncCtrl?.abort();
+      const ctrl = new AbortController();
+      syncCtrl = ctrl;
+      const sent = sendGen.current;
+      fetchChatHistory(sessionId, { signal: ctrl.signal }).then((page) => {
+        if (ctrl.signal.aborted || !isActive() || sent !== sendGen.current) return;
+        const state = taskTurn(page);
+        const parsed = readTaskHistory(page.messages);
+        nextBefore.current = page.has_more ? page.next_before : null;
+        setLive((current) => {
+          if (current.taskId !== taskId) return current;
+          const merged = mergeHistory(current.records, current.eventKeys, parsed);
+          const running = state === "running";
+          const historyStopped = parsed.records.some((record) => record.source === "task-event" && record.kind === "stopped");
+          const serverMessages = !historyStopped && merged.records.some((record) => record.source === "task-event" && record.kind === "stopped")
+            ? withStopped(parsed.messages) : parsed.messages;
+          const messages = mergeServerMessages(serverMessages, current.messages);
+          return {
+            ...current,
+            messages,
+            records: merged.records,
+            eventKeys: merged.keys,
+            history: messages.length === 0 && merged.records.length === 0 ? "empty" : "ready",
+            historyError: "",
+            turnState: state,
+            replying: running || sending.current,
+            stopping: running ? current.stopping : false,
+            notice: running || current.notice !== STOPPING ? current.notice : "",
+            earlier: page.has_more ? "ready" : "hidden",
+            earlierError: "",
+          };
+        });
+      }).catch(() => {});
+    };
+
+    const connect = (isReconnect: boolean) => {
+      if (!isActive()) return;
+      if (isReconnect) syncMissed();
+      stopStream = streamChatThread(sessionId, handleEvent, () => {
+        if (!isActive() || isSessionEnded()) return;
+        const wait = delayMs;
+        delayMs = Math.min(delayMs * 2, THREAD_RETRY_MAX_MS);
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          connect(true);
+        }, wait);
+      });
+    };
+
+    connect(false);
+    return () => {
+      alive = false;
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+      syncCtrl?.abort();
+      stopStream?.();
+    };
   }, [taskId, sessionId]);
 
   useEffect(() => {
@@ -743,8 +841,10 @@ export function useWorkTaskConversation({
     const turn = gen.current;
     const target: ChatTarget = { kind: "task", task_id: taskId };
     sendGen.current += 1;
+    const sendToken = sendGen.current;
     finalSeen.current = false;
     sending.current = true;
+    clearRecovery();
     reply.cancel();
     const id = randomId();
     const assistantId = `${id}:reply`;
@@ -774,6 +874,7 @@ export function useWorkTaskConversation({
         if (turn !== gen.current || taskRef.current !== taskId || !still.current()) return;
         if (event.kind === "task.event" && asEvent(event.payload)?.kind === "stopped") sending.current = false;
         if (event.kind === "answer.final") {
+          clearRecovery();
           finalSeen.current = true;
           sending.current = false;
           const finalText = String(event.payload.text ?? "");
@@ -803,17 +904,116 @@ export function useWorkTaskConversation({
       },
       onDone: () => {
         if (turn !== gen.current || taskRef.current !== taskId || !still.current()) return;
-        const disconnected = !finalSeen.current;
-        sending.current = false;
-        setLive((current) => ({
-          ...current,
-          replying: false,
-          stopping: false,
-          phase: "",
-          notice: disconnected ? STREAM_LOST : current.notice === STOPPING ? "" : current.notice,
-          messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
-        }));
-        if (disconnected) restoreDraft();
+        if (finalSeen.current) {
+          sending.current = false;
+          setLive((current) => ({
+            ...current,
+            replying: false,
+            stopping: false,
+            phase: "",
+            notice: current.notice === STOPPING ? "" : current.notice,
+            messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
+          }));
+          return;
+        }
+        // Stream ended without answer.final: verify server turn_state before clearing replying state.
+        const markLost = () => {
+          clearRecovery();
+          sending.current = false;
+          setLive((current) => current.taskId !== taskId ? current : {
+            ...current,
+            replying: false,
+            stopping: false,
+            phase: "",
+            notice: STREAM_LOST,
+            messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
+          });
+          restoreDraft();
+        };
+        const pollRecovery = () => {
+          if (turn !== gen.current || taskRef.current !== taskId || sendToken !== sendGen.current) {
+            clearRecovery();
+            return;
+          }
+          clearRecovery();
+          const ctrl = new AbortController();
+          const stateBox: { timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } = { ctrl };
+          recoveryRef.current = stateBox;
+          fetchChatHistory(sessionId, { signal: ctrl.signal }).then((page) => {
+            if (ctrl.signal.aborted || turn !== gen.current || taskRef.current !== taskId || sendToken !== sendGen.current) return;
+            const state = taskTurn(page);
+            const parsed = readTaskHistory(page.messages);
+            nextBefore.current = page.has_more ? page.next_before : null;
+            if (state === "running") {
+              setLive((current) => {
+                if (current.taskId !== taskId) return current;
+                const merged = mergeHistory(current.records, current.eventKeys, parsed);
+                return {
+                  ...current,
+                  messages: mergeServerMessages(parsed.messages, current.messages),
+                  records: merged.records,
+                  eventKeys: merged.keys,
+                  turnState: state,
+                  replying: true,
+                  earlier: page.has_more ? "ready" : "hidden",
+                  earlierError: "",
+                };
+              });
+              stateBox.timer = setTimeout(pollRecovery, REPLY_RECOVERY_POLL_MS);
+              return;
+            }
+            const userIdx = parsed.messages.findIndex((message) => message.id === id);
+            const persistedReply = parsed.messages.find((message) => message.id === assistantId && message.role === "assistant")
+              ?? (userIdx >= 0 ? parsed.messages.slice(userIdx + 1).find((message) => message.role === "assistant") : undefined);
+            clearRecovery();
+            sending.current = false;
+            if (persistedReply) {
+              setLive((current) => {
+                if (current.taskId !== taskId) return current;
+                const merged = mergeHistory(current.records, current.eventKeys, parsed);
+                const historyStopped = parsed.records.some((record) => record.source === "task-event" && record.kind === "stopped");
+                const messages = !historyStopped && merged.records.some((record) => record.source === "task-event" && record.kind === "stopped")
+                  ? withStopped(parsed.messages) : parsed.messages;
+                return {
+                  ...current,
+                  messages,
+                  records: merged.records,
+                  eventKeys: merged.keys,
+                  history: messages.length === 0 && merged.records.length === 0 ? "empty" : "ready",
+                  historyError: "",
+                  turnState: state,
+                  replying: false,
+                  stopping: false,
+                  phase: "",
+                  notice: current.notice === STOPPING ? "" : current.notice,
+                  earlier: page.has_more ? "ready" : "hidden",
+                  earlierError: "",
+                };
+              });
+              return;
+            }
+            setLive((current) => {
+              if (current.taskId !== taskId) return current;
+              const merged = mergeHistory(current.records, current.eventKeys, parsed);
+              return {
+                ...current,
+                records: merged.records,
+                eventKeys: merged.keys,
+                turnState: state,
+                replying: false,
+                stopping: false,
+                phase: "",
+                notice: STREAM_LOST,
+                messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
+              };
+            });
+            restoreDraft();
+          }).catch(() => {
+            if (ctrl.signal.aborted || turn !== gen.current || taskRef.current !== taskId || sendToken !== sendGen.current) return;
+            markLost();
+          });
+        };
+        pollRecovery();
       },
       onError: (error) => {
         if (turn !== gen.current || taskRef.current !== taskId || !still.current()) return;

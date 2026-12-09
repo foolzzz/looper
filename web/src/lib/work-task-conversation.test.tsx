@@ -143,6 +143,7 @@ describe("task conversation", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     if (root) act(() => root.unmount());
     container?.remove();
     vi.restoreAllMocks();
@@ -777,6 +778,134 @@ describe("task conversation", () => {
     expect(container.querySelectorAll('[data-feed-key="tool:tu1"]')).toHaveLength(1);
     expect(container.querySelector('[data-feed-key="tool:user-1:tool:tu1"]')).toBeNull();
     expect(container.querySelector('[data-feed-key="tool:tu1"]')?.textContent).toContain("完成");
+  });
+
+  it("keeps replying and polls history when reply stream disconnects while turn_state is running", async () => {
+    vi.useFakeTimers();
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await act(async () => { root.render(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Send a message, then stage a follow-up while the reply is streaming.
+    type("hello");
+    key("Enter");
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const sentId = api.sendChat.mock.calls[0]?.[2] as string;
+    expect(sentId).toBeTruthy();
+
+    type("queued while running");
+    key("Enter");
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(input().value).toBe("");
+
+    // Server reports turn_state="running" on initial disconnect check, then completes with the saved reply.
+    api.fetchChatHistory
+      .mockResolvedValueOnce(idle([row(sentId, "user", "hello", "2026-11-25T00:00:00Z")], { turn_state: "running" }))
+      .mockResolvedValueOnce(idle([
+        row(sentId, "user", "hello", "2026-11-25T00:00:00Z"),
+        row(`${sentId}:reply`, "assistant", "recovered from db", "2026-11-25T00:00:02Z"),
+      ], { turn_state: "idle" }));
+
+    act(() => { replyDone?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Must remain replying, without STREAM_LOST notice or restoring draft prematurely.
+    expect(stopButton()).not.toBeNull();
+    expect(container.textContent).not.toContain("回复流已断开");
+    expect(input().value).toBe("");
+
+    // After 2.5s poll completes with persisted reply, replying ends and reply text is merged cleanly.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).toContain("recovered from db");
+    expect(container.textContent).not.toContain("回复流已断开");
+    vi.useRealTimers();
+  });
+
+  it("shows STREAM_LOST and restores staged draft when reply stream disconnects and server is idle with no reply", async () => {
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await show(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />);
+    await say("hello");
+    const sentId = api.sendChat.mock.calls[0]?.[2] as string;
+
+    // Stage a follow-up message while replying.
+    type("follow up");
+    key("Enter");
+    await flush();
+    expect(input().value).toBe("");
+
+    api.fetchChatHistory.mockResolvedValueOnce(idle([row(sentId, "user", "hello", "2026-11-25T00:00:00Z")], { turn_state: "idle" }));
+    act(() => { replyDone?.(); });
+    await flush();
+
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).toContain("回复流已断开，服务端可能仍在运行");
+    expect(input().value).toBe("follow up");
+  });
+
+  it("reconnects streamChatThread with exponential backoff, syncs missed history, and cleans up on unmount", async () => {
+    vi.useFakeTimers();
+    const threadDoneCallbacks: ((() => void) | undefined)[] = [];
+    const threadStops: ReturnType<typeof vi.fn>[] = [];
+    api.streamChatThread.mockImplementation((_session: string, onEvent: Handler, onDone?: () => void) => {
+      threadEmit = onEvent;
+      threadDoneCallbacks.push(onDone);
+      const stop = vi.fn();
+      threadStops.push(stop);
+      return stop;
+    });
+
+    await act(async () => { root.render(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(1);
+    const initialHistoryCalls = api.fetchChatHistory.mock.calls.length;
+
+    // First disconnect -> retries after 1s and syncs history on reconnect.
+    api.fetchChatHistory.mockResolvedValue(idle([
+      row("missed-1", "assistant", "missed while offline", "2026-11-25T00:00:01Z"),
+    ]));
+    act(() => { threadDoneCallbacks[0]?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(999); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(2);
+    expect(api.fetchChatHistory.mock.calls.length).toBeGreaterThan(initialHistoryCalls);
+    expect(container.textContent).toContain("missed while offline");
+
+    // Second disconnect without receiving events -> backs off to 2s.
+    act(() => { threadDoneCallbacks[1]?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1999); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(3);
+
+    // Third disconnect -> backs off to 4s.
+    act(() => { threadDoneCallbacks[2]?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(4);
+
+    // Unmounting while a reconnect timer is pending cancels it cleanly and stops the stream.
+    act(() => { threadDoneCallbacks[3]?.(); });
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(4);
+    expect(threadStops[3]).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
   });
 });
 
