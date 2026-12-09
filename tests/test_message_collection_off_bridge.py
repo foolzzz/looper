@@ -27,6 +27,7 @@ UPDATED_TOOL_DIGESTS = {
     "tool/manager/looper_task_create": "30acc6f991e15bd193aeba8ab63b136b284729ee190297f074453627357ffcb7",
     "tool/client/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
     "tool/manager/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
+    "tool/manager/looper_confirm": "f973292e40966f9332e2e7e98abeafccf98d9b71c3ae70ba6373f7bbe7b7e38f",
     "tool/client/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
     "tool/manager/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
     "tool/room/looper_room_post": "316c732ca47b3f1f2981058f942078c20e8b26c618e259d0546fdfa2c9f03546",

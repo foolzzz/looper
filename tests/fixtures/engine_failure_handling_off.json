@@ -3342,7 +3342,7 @@
         },
         {
           "name": "looper_confirm",
-          "description": "Run the operation the user was asked to confirm, when the user's message you answer confirms it; the note before that message gives its confirmation_id. It runs as it was asked, unchanged.",
+          "description": "Act on the operation the user was asked to confirm, using the confirmation_id from the note before the user's message. action=\"confirm\" (default) runs the confirmed operation unchanged; action=\"hold\" keeps it waiting across a read-only clarification turn; action=\"cancel\" cancels it when declined.",
           "inputSchema": {
             "type": "object",
             "required": [
@@ -3353,6 +3353,14 @@
               "confirmation_id": {
                 "type": "string",
                 "minLength": 1
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "confirm",
+                  "hold",
+                  "cancel"
+                ]
               }
             }
           }
@@ -4567,7 +4575,7 @@
         },
         {
           "name": "looper_confirm",
-          "description": "Run the operation the user was asked to confirm, when the user's message you answer confirms it; the note before that message gives its confirmation_id. It runs as it was asked, unchanged.",
+          "description": "Act on the operation the user was asked to confirm, using the confirmation_id from the note before the user's message. action=\"confirm\" (default) runs the confirmed operation unchanged; action=\"hold\" keeps it waiting across a read-only clarification turn; action=\"cancel\" cancels it when declined.",
           "inputSchema": {
             "type": "object",
             "required": [
@@ -4578,6 +4586,14 @@
               "confirmation_id": {
                 "type": "string",
                 "minLength": 1
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "confirm",
+                  "hold",
+                  "cancel"
+                ]
               }
             }
           }
@@ -5792,7 +5808,7 @@
         },
         {
           "name": "looper_confirm",
-          "description": "Run the operation the user was asked to confirm, when the user's message you answer confirms it; the note before that message gives its confirmation_id. It runs as it was asked, unchanged.",
+          "description": "Act on the operation the user was asked to confirm, using the confirmation_id from the note before the user's message. action=\"confirm\" (default) runs the confirmed operation unchanged; action=\"hold\" keeps it waiting across a read-only clarification turn; action=\"cancel\" cancels it when declined.",
           "inputSchema": {
             "type": "object",
             "required": [
@@ -5803,6 +5819,14 @@
               "confirmation_id": {
                 "type": "string",
                 "minLength": 1
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "confirm",
+                  "hold",
+                  "cancel"
+                ]
               }
             }
           }
