@@ -380,8 +380,11 @@ def test_the_completion_message_names_each_ended_task_and_the_contract() -> None
     assert message.endswith(completion_events.CONTRACT)
     links = completion_events.link_block(
         [{**row, "channel_id": "channel-telegram"} for row in rows], base="http://127.0.0.1:8767")
-    assert links.splitlines() == ["「calc」http://127.0.0.1:8767/#tasks/t1", "Branch looper/t1 of the repo",
-                                  "「docs」http://127.0.0.1:8767/#tasks/t2"]
+    assert links.splitlines() == ["Branch looper/t1 of the repo"]
+    public_links = completion_events.link_block(
+        [{**row, "channel_id": "channel-telegram"} for row in rows], base="https://looper.example.com")
+    assert public_links.splitlines() == ["「calc」https://looper.example.com/#tasks/t1", "Branch looper/t1 of the repo",
+                                         "「docs」https://looper.example.com/#tasks/t2"]
 
 
 def test_the_switch_changes_no_prompt_tool_or_command_of_a_users_turn(monkeypatch, tmp_path):

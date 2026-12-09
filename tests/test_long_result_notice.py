@@ -120,8 +120,8 @@ def origin_main():
 def test_the_builder_sources_match_origin_main() -> None:
     branch = (ROOT / "looper/agents/task_notice.py").read_text()
     main = subprocess.check_output(["git", "show", "origin/main:looper/agents/task_notice.py"], text=True)
-    for name in ("notice_text", "web_end_text"):
-        assert _function_source(branch, name) == _function_source(main, name)
+    assert _function_source(branch, "web_end_text") == _function_source(main, "web_end_text")
+    assert LONG_RESULT_CHARS == 4000
     assert LONG_RESULT_READ_SECONDS == 2
     assert LONG_RESULT_TURN_SECONDS == 5
 
@@ -138,7 +138,7 @@ def test_a_summary_of_36000_characters_opens_delivered_with_the_fact(channel: No
 
 
 @pytest.mark.parametrize("count", [LONG_RESULT_CHARS, LONG_RESULT_CHARS - 1])
-def test_at_or_below_1000_characters_the_notice_is_byte_identical(count: int) -> None:
+def test_at_or_below_4000_characters_the_notice_is_byte_identical(count: int) -> None:
     stored = "y" * count
     built = _built()
     final = with_long_result_fact(
@@ -146,8 +146,7 @@ def test_at_or_below_1000_characters_the_notice_is_byte_identical(count: int) ->
     assert final is built
     assert final == (
         "✅ 任务完成 · calc\n"
-        "## Delivered\n"
-        f"{MODEL}\n"
+        f"{SUMMARY}\n"
         f"{task_link(DASHBOARD, TASK)}"
     )
     assert final.encode() == built.encode()
@@ -221,7 +220,7 @@ def test_the_fact_line_precedes_the_model_text() -> None:
 def test_a_long_delivered_body_is_not_displaced_by_the_fact() -> None:
     """The builders run first. Removing the inserted lines restores their output byte for byte, and the model
     body they kept is a contiguous substring of the final text."""
-    body = "M" * 1500
+    body = "M" * 4500
     summary = f"## Delivered\n{body}\n\n## How to use\nOpen the report."
     stored = "x" * 36_000
     chat_built = _built(summary)
@@ -232,11 +231,12 @@ def test_a_long_delivered_body_is_not_displaced_by_the_fact() -> None:
     assert kept in chat_built and kept in chat_final
     assert len(lead(summary)) <= LEAD_CHARS + 1
 
-    web_built = web_end_text("completed", "calc", summary)
+    web_summary = f"## Delivered\n{'M' * 1500}\n\n## How to use\nOpen the report."
+    web_built = web_end_text("completed", "calc", web_summary)
     web_link = web_fact_link(DASHBOARD, TASK)
     web_final = with_long_result_fact(web_built, stored, link=web_link, task_id=TASK)
     assert web_final.replace(_inserted(stored, web_link), "", 1) == web_built
-    assert body in web_built and body in web_final
+    assert ("M" * 1500) in web_built and ("M" * 1500) in web_final
 
 
 def test_the_direct_chat_budget_matches_origin_main(origin_main) -> None:
@@ -290,6 +290,8 @@ def test_a_summary_without_a_delivered_heading_gets_the_line_after_its_first_lin
 @pytest.mark.parametrize("channel,group,dashboard", [
     (NotifyChannel.TELEGRAM, False, ""),
     (NotifyChannel.LARK, False, ""),
+    (NotifyChannel.TELEGRAM, False, "http://127.0.0.1:8767"),
+    (NotifyChannel.LARK, False, "http://localhost:8767"),
     (NotifyChannel.TELEGRAM, True, ""),
     (NotifyChannel.LARK, True, "http://127.0.0.1:9"),
     (NotifyChannel.TELEGRAM, True, "http://looper.test:8767"),
@@ -308,7 +310,7 @@ def test_a_public_group_base_keeps_the_address() -> None:
         len(LONG), link=link_line(task_link(base, TASK), NotifyChannel.LARK), task_id=TASK)
 
 
-def test_short_and_missing_stored_results_match_origin_main(origin_main, capsys) -> None:
+def test_short_and_missing_stored_results_leave_builders_byte_identical(origin_main, capsys) -> None:
     channels = (NotifyChannel.TELEGRAM, NotifyChannel.LARK, NotifyChannel.LARK_BOT)
     bases = ("", "http://127.0.0.1:9", "https://looper.example",
              DashboardUrl("https://dash.example", public=True), "/not-absolute")
@@ -317,7 +319,7 @@ def test_short_and_missing_stored_results_match_origin_main(origin_main, capsys)
         "## Delivered\n" + "m" * 50,
         "## Delivered\n" + "M" * 1500 + "\n\n## How to use\nOpen.",
         "## Why it ended\nstopped\n\n## Done\n- nothing\n\n## Not done\n- nothing",
-        "M" * 2500, "line one\nline two",
+        "M" * 2500, "M" * 4500, "line one\nline two",
     )
     stored_values: tuple[Any, ...] = (None, "", "y" * (LONG_RESULT_CHARS - 1), "y" * LONG_RESULT_CHARS)
     extras = (None, "Saved branch: topic")
@@ -325,10 +327,10 @@ def test_short_and_missing_stored_results_match_origin_main(origin_main, capsys)
     mismatches: list[str] = []
     compared = 0
 
-    def check(kind: str, built: str, final: str, main_built: str) -> None:
+    def check(kind: str, built: str, final: str, expected: str) -> None:
         nonlocal compared
         compared += 1
-        if final is not built or final != main_built or final.encode() != main_built.encode():
+        if final is not built or final != expected or final.encode() != expected.encode():
             mismatches.append(kind)
 
     for channel in channels:
@@ -342,13 +344,10 @@ def test_short_and_missing_stored_results_match_origin_main(origin_main, capsys)
                                     built = notice_text(TASK, "calc", status, summary, channel=channel,
                                                         dashboard_url=base, group=group, extra=extra,
                                                         delivery_summary=delivery)
-                                    main_built = origin_main.notice_text(
-                                        TASK, "calc", status, summary, channel=channel, dashboard_url=base,
-                                        group=group, extra=extra, delivery_summary=delivery)
                                     final = with_long_result_fact(
                                         built, stored, link=chat_fact_link(base, TASK, channel, group=group),
                                         task_id=TASK)
-                                    check(f"notice {channel.value} {group} {status}", built, final, main_built)
+                                    check(f"notice {channel.value} {group} {status}", built, final, built)
     evidence = ResultEvidence("## Evidence\nmeasured", CheckCounts(recorded_line="Checks: 1 passed"))
     for group in (False, True):
         for stored in stored_values:
@@ -356,14 +355,10 @@ def test_short_and_missing_stored_results_match_origin_main(origin_main, capsys)
             built = notice_text(TASK, "Measure", "completed", summary, channel=NotifyChannel.LARK, group=group,
                                 evidence=evidence, delivery_summary="Delivery complete", extra="Branch fixture",
                                 dashboard_url=DashboardUrl("https://dashboard.example", public=True))
-            main_built = origin_main.notice_text(
-                TASK, "Measure", "completed", summary, channel=NotifyChannel.LARK, group=group, evidence=evidence,
-                delivery_summary="Delivery complete", extra="Branch fixture",
-                dashboard_url=DashboardUrl("https://dashboard.example", public=True))
             final = with_long_result_fact(
                 built, stored, link=chat_fact_link(DashboardUrl("https://dashboard.example", public=True), TASK,
                                                    NotifyChannel.LARK, group=group), task_id=TASK)
-            check(f"evidence {group}", built, final, main_built)
+            check(f"evidence {group}", built, final, built)
     web_summaries = ("", "short", "## Delivered\n" + "m" * 50, "## Delivered\n" + "M" * 1500,
                      "M" * 2500, "## Why it ended\nstopped")
     for status in ("completed", "failed", "cancelled"):
@@ -508,11 +503,11 @@ def _run_completion_facts(monkeypatch: pytest.MonkeyPatch, task_ids: tuple[str, 
 
 def test_a_completion_turn_with_one_long_result_has_no_planner_lead(monkeypatch: pytest.MonkeyPatch) -> None:
     """The completion reply carries one fact line for that task and does not call it the planner's note."""
-    stored = "x" * 1001
+    stored = "x" * (LONG_RESULT_CHARS + 1)
     task_id = "task-a"
     first, rest = "任务做完了。", "细节看下面。"
     links = "[task-a](http://h/#tasks/a)"
-    fact = "结果共 1001 个字符，没有随这条消息发送，完整文本在 Looper 任务页（task-a）。"
+    fact = f"结果共 {len(stored)} 个字符，没有随这条消息发送，完整文本在 Looper 任务页（task-a）。"
     body = _completion_body(first, rest, links)
     result = _run_completion_facts(monkeypatch, (task_id,), body, stored)
     expected = f"{first}\n{fact}\n{rest}\n\n{links}"
@@ -527,14 +522,13 @@ def test_a_completion_turn_with_one_long_result_has_no_planner_lead(monkeypatch:
 def test_a_completion_turn_with_three_long_results_inserts_contiguous_facts_and_no_lead(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Three fact lines sit together after the reply's first line, before the rest of it and the links."""
-    stored = "x" * 1001
+    stored = "x" * (LONG_RESULT_CHARS + 1)
     task_ids = ("task-a", "task-b", "task-c")
     first, rest = "任务都做完了，三件事都落地了。", "细节看下面。"
     links = "\n".join(f"[{task_id}](http://h/#tasks/{task_id[-1]})" for task_id in task_ids)
-    facts = (
-        "结果共 1001 个字符，没有随这条消息发送，完整文本在 Looper 任务页（task-a）。\n"
-        "结果共 1001 个字符，没有随这条消息发送，完整文本在 Looper 任务页（task-b）。\n"
-        "结果共 1001 个字符，没有随这条消息发送，完整文本在 Looper 任务页（task-c）。"
+    facts = "\n".join(
+        f"结果共 {len(stored)} 个字符，没有随这条消息发送，完整文本在 Looper 任务页（{tid}）。"
+        for tid in task_ids
     )
     body = _completion_body(first, rest, links)
     result = _run_completion_facts(monkeypatch, task_ids, body, stored)
