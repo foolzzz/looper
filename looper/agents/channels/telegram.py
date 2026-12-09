@@ -687,7 +687,8 @@ class TelegramChannelAdapter(ChannelAdapter):
         return DeliveryReceipt(channel='telegram', success=receipt.success,
                                external_id=receipt.external_ids[-1] if receipt.external_ids else None,
                                error=redact(receipt.error) if receipt.error else None,
-                               outcome=outcome, pending=receipt.pending)
+                               outcome=outcome, pending=receipt.pending,
+                               provably_unsent=receipt.provably_unsent)
 
     async def _outbox_messages(self, chat: str, text: str, *, key: str | None = None,
                                message_id: str | None = None, reply_to: int | None = None,
@@ -710,6 +711,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             if reply_to is not None and i == 0:
                 body.update(reply_to_message_id=reply_to, allow_sending_without_reply=True)
             opts = {"wait_for_terminal": True} if wait_for_terminal else {}
+            if source is OutboxSource.NOTICE:
+                opts["retry_transient"] = True
             if wait_for_terminal:
                 body["answer_preview"] = first_line(text)
             receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source, **opts)
@@ -1125,7 +1128,10 @@ class TelegramChannelAdapter(ChannelAdapter):
                 self.record_envelope_delivery(envelope, receipt)
                 # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
                 # landing in them must not leave the sent message undelivered, or a restart would send it again.
-                if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
+                # A notice the platform rejected, or whose outcome is unknown, is terminal. A part that
+                # failed before the platform could accept it stays in the journal until its reopen cap.
+                if not receipt.pending and (receipt.success or (
+                        envelope.message_type == MessageType.CHAT_NOTICE and not receipt.provably_unsent)):
                     settle_sent(self._bus, envelope)
                 if envelope.metadata.get("proactive"):
                     route = envelope.metadata.get("reply_route")

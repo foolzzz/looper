@@ -97,6 +97,30 @@ async def reopen_rejected(id: int, *, pool: asyncpg.Pool | None = None) -> dict[
     return row
 
 
+async def reopen_transient(id: int, *, bound: int, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
+    """Open one provably unsent notice part again, or leave the row as it is.
+
+    The update matches only ``state='failed' AND error_class='transient'`` for a
+    ``notice``, and only while ``reopen_count`` is below ``bound``. The increment
+    is in that same update. A sent, uncertain, rejected, rate-limited, or answer
+    row is not reopened. ``bound`` is the caller's cap (``MAX_NOTICE_TRANSIENT_REOPENS``).
+    """
+    pool = pool or get_pool()
+    updated = _row(await pool.fetchrow("""
+        UPDATE channel_outbox SET state='pending', next_attempt_at=now(), attempts=0, created_at=now(),
+          error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL,
+          reopen_count=reopen_count+1
+        WHERE id=$1 AND state='failed' AND error_class='transient' AND source='notice'
+          AND reopen_count < $2
+        RETURNING *
+        """, id, bound))
+    if updated is not None:
+        return updated
+    row = await get(id, pool=pool)
+    assert row is not None
+    return row
+
+
 async def next_due(channel_id: str, now: datetime, *, expired_before: datetime | None = None, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
     return _row(await (pool or get_pool()).fetchrow("""
         SELECT o.* FROM channel_outbox o
