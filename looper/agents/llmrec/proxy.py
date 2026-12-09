@@ -37,6 +37,7 @@ from .translate_stream import StreamTranslator, sse_events
 
 log = logging.getLogger(__name__)
 PING_INTERVAL_S = 15
+ROUTES_CACHE_MAX = 1024
 # After grace, stop waiting for a peer that no longer reads. Same bound as HTTP shutdown.
 PROXY_SHUTDOWN_CLEANUP_SECONDS = 1.0
 HOP = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer',
@@ -253,7 +254,7 @@ class Proxy:
         self._aliases = AliasResolver(lambda: getattr(self.sink, 'pool', None))
         self._auth_failures = 0
         self._alias_usage = {}
-        self._routes = {}
+        self._routes: OrderedDict[str, tuple[tuple[int, int, int], RouteFile | None]] = OrderedDict()
         self._handlers = {}
         self._server = None
         self._client = None
@@ -313,10 +314,15 @@ class Proxy:
         path = self.root / ROUTES_DIR / f'{id}.json'
         try:
             stat = path.stat()
-            stamp = stat.st_mtime_ns, stat.st_size
+            stamp = stat.st_mtime_ns, stat.st_ino, stat.st_size
             cached = self._routes.get(id)
             if cached is None or cached[0] != stamp:
                 self._routes[id] = stamp, RouteFile.read(path)
+                self._routes.move_to_end(id)
+                while len(self._routes) > ROUTES_CACHE_MAX:
+                    self._routes.popitem(last=False)
+            else:
+                self._routes.move_to_end(id)
             route = self._routes[id][1]
             return route if route and route.id == id else None
         except OSError:
