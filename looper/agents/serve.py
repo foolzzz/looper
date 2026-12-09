@@ -274,9 +274,21 @@ async def _enabled_bot_rows() -> list[dict[str, Any]]:
         if row["enabled"] and row["channel_type"] in BOT_TYPES:
             rows.append({**row, "config": row.get("config") or {},
                          "secret": await get_bot_token(row["channel_id"]) or ""})
-    app_ids = await asyncio.gather(*(lark_app_id(r["channel_type"], r["config"]) for r in rows))
-    return [{**r, "env_token": builtin_env_token(r["config"]) if r["channel_id"] == "channel-telegram" else "",
-             "app_id": app_id} for r, app_id in zip(rows, app_ids)]
+    unique_lark: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if r["channel_type"] == "lark":
+            unique_lark.setdefault(str(r["config"].get("profile") or ""), r["config"])
+    lark_profiles = list(unique_lark)
+    probed = dict(zip(
+        lark_profiles,
+        await asyncio.gather(*(lark_app_id("lark", unique_lark[p]) for p in lark_profiles)),
+    ))
+    return [{
+        **r,
+        "env_token": builtin_env_token(r["config"]) if r["channel_id"] == "channel-telegram" else "",
+        "app_id": (probed[str(r["config"].get("profile") or "")]
+                   if r["channel_type"] == "lark" else await lark_app_id(r["channel_type"], r["config"])),
+    } for r in rows]
 
 
 async def _register_bots(registry: ChannelRegistry, rows: list[dict[str, Any]], runtime_root: Path,
@@ -1449,14 +1461,8 @@ async def _run_agent_system_watched(
         if ownership is not None:
             ownership.push_async_callback(task_managers.shutdown)
 
-        # Before any agent launches: remove the read-only copies of replaced or
-        # deleted content that no running process mounts, so stale session homes
-        # are already gone before the login inspections walk the remaining ones.
-        with startup.measure("reclaim_unused"):
-            from .read_only_copies import reclaim_unused
-            await reclaim_unused(runtime_root)
-
-        # A Codex, Grok or coco login that forked in a run the previous server did not see end.
+        # A Codex, Grok or coco login that forked in a run the previous server did not see end (before the session
+        # directories it may be in are reclaimed).
         from .runtimes import coco_login, codex_login, grok_login
 
         async def _inspect_login(login: Any, label: str) -> None:
@@ -1471,6 +1477,12 @@ async def _run_agent_system_watched(
             _inspect_login(login, label)
             for login, label in ((codex_login, "Codex"), (grok_login, "Grok"), (coco_login, "coco"))
         ))
+
+        # Before any agent launches: remove the read-only copies of replaced or
+        # deleted content that no running process mounts.
+        with startup.measure("reclaim_unused"):
+            from .read_only_copies import reclaim_unused
+            await reclaim_unused(runtime_root)
         # Kept run sessions of tasks that are gone or ended over a week ago.
         # Resolve the keep set and rename expired directories aside before HTTP
         # listens and before any task can be created or resumed. Only that rename

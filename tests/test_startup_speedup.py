@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import time
 from types import SimpleNamespace
@@ -123,47 +124,74 @@ def test_manifest_prewarm_overlaps_early_startup_and_cleans_up_on_early_failure(
         assert "startup step: code_manifest" in caplog.text
 
         # Early failure before code_manifest cancels and reaps the prewarm task cleanly.
+        # Even if the shielded background read later raises an error, the done callback
+        # clears _loaded_manifest_task and retrieves the exception without warning.
         components.loaded_manifest.cache_clear()
         started_read = threading.Event()
         release_read = threading.Event()
+        finished_read = threading.Event()
 
-        def blocked_manifest(root):
+        def failing_blocked_manifest(root):
             started_read.set()
             release_read.wait(2.0)
-            return expected
+            try:
+                raise OSError("background manifest failure")
+            finally:
+                finished_read.set()
 
         async def failing_pool(dsn):
             await asyncio.sleep(0.02)
             raise RuntimeError("early pool failure")
 
-        monkeypatch.setattr(components, "manifest_from_directory", blocked_manifest)
+        monkeypatch.setattr(components, "manifest_from_directory", failing_blocked_manifest)
         monkeypatch.setattr(db, "init_pool", failing_pool)
 
         async def run_failure() -> None:
+            loop = asyncio.get_running_loop()
+            unhandled: list[dict] = []
+            previous_handler = loop.get_exception_handler()
+            loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
             try:
                 with pytest.raises(RuntimeError, match="early pool failure"):
-                    await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path, skip_backup=True)
+                    await serve._run_agent_system_owned(
+                        ops=ops, runtime_root=tmp_path, work_dir=tmp_path, skip_backup=True,
+                    )
                 assert not any(t.get_name() == "code-manifest-prewarm" for t in asyncio.all_tasks())
+                assert started_read.wait(2.0 * time_scale())
+                release_read.set()
+                assert finished_read.wait(2.0 * time_scale())
+                # Let the done callback run on the event loop, then check for unretrieved exceptions.
+                for _ in range(5):
+                    await asyncio.sleep(0.01)
+                    if components._loaded_manifest_task is None:
+                        break
+                gc.collect()
+                assert components._loaded_manifest_task is None
+                assert unhandled == []
+                # A subsequent startup can retry cleanly.
+                monkeypatch.setattr(components, "manifest_from_directory", lambda _root: expected)
+                assert await components.prepare_loaded_manifest() is expected
             finally:
                 release_read.set()
-                # Drain any shielded background read left by the cancelled waiter before the loop closes.
-                if components._loaded_manifest_task is not None:
-                    await asyncio.gather(components._loaded_manifest_task, return_exceptions=True)
+                loop.set_exception_handler(previous_handler)
 
-        asyncio.run(asyncio.wait_for(run_failure(), 5))
+        asyncio.run(asyncio.wait_for(run_failure(), 5 * time_scale()))
     finally:
         components.loaded_manifest.cache_clear()
 
 
-def test_enabled_bot_rows_probes_lark_profiles_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_enabled_bot_rows_probes_lark_profiles_concurrently_and_deduplicates(monkeypatch: pytest.MonkeyPatch) -> None:
     configs = [
         {"channel_id": "channel-lark", "channel_type": "lark", "enabled": True, "config": {"profile": "p1"}},
         {"channel_id": "channel-lark-2", "channel_type": "lark", "enabled": True, "config": {"profile": "p2"}},
+        {"channel_id": "channel-lark-3", "channel_type": "lark", "enabled": True, "config": {"profile": "p1"}},
     ]
     monkeypatch.setattr(db_channel_configs, "list_configs", AsyncMock(return_value=configs))
     monkeypatch.setattr(db_channel_configs, "get_bot_token", AsyncMock(return_value=""))
+    probed_profiles: list[str | None] = []
 
     async def slow_identity(profile: str | None = None, *, fresh: bool = False) -> lark_cli.Identity:
+        probed_profiles.append(profile)
         await asyncio.sleep(0.15)
         return lark_cli.Identity(profile=profile or "", app_id=f"cli_{profile}", bot_name="Bot", bot_open_id="ou_bot1")
 
@@ -178,7 +206,9 @@ def test_enabled_bot_rows_probes_lark_profiles_concurrently(monkeypatch: pytest.
     assert [(r["channel_id"], r["app_id"]) for r in rows] == [
         ("channel-lark", "cli_p1"),
         ("channel-lark-2", "cli_p2"),
+        ("channel-lark-3", "cli_p1"),
     ]
+    assert probed_profiles == ["p1", "p2"]
     assert elapsed < 0.25 * time_scale(), f"expected concurrent lark_app_id probes, took {elapsed:.3f}s"
 
 
@@ -264,7 +294,7 @@ def test_register_bots_reuses_cached_lark_identity_on_first_pass_and_refreshes_o
         lark_cli.forget()
 
 
-def test_login_inspections_run_off_loop_and_in_parallel_after_reclaim_unused(
+def test_login_inspections_run_off_loop_and_in_parallel_before_reclaim_unused(
     monkeypatch: pytest.MonkeyPatch, tmp_path,
 ) -> None:
     # 1. Verify each login module's inspect_at_start runs inspect_homes off the event loop thread.
@@ -284,7 +314,8 @@ def test_login_inspections_run_off_loop_and_in_parallel_after_reclaim_unused(
 
     asyncio.run(check_off_loop())
 
-    # 2. Verify serve runs reclaim_unused before the three login inspections and overlaps all three.
+    # 2. Verify serve runs all three login inspections concurrently BEFORE reclaim_unused so forked OAuth
+    # links in stale session homes are still detected before those directories can be removed.
     from looper.agents import operator_mcp, step_workspaces, task_manager_settings, task_workspaces
     from looper.agents.llmrec import control as llmrec_control
     from looper.db import llm_records, room as db_room, system_settings
@@ -305,27 +336,28 @@ def test_login_inspections_run_off_loop_and_in_parallel_after_reclaim_unused(
     order: list[str] = []
     login_starts: list[float] = []
     login_ends: list[float] = []
-    reclaim_done = False
-
-    async def fake_reclaim(_root):
-        nonlocal reclaim_done
-        order.append("reclaim_start")
-        await asyncio.sleep(0.02)
-        reclaim_done = True
-        order.append("reclaim_end")
-        return []
+    finished_logins: set[str] = set()
 
     def make_login_inspect(name: str):
         async def inspect(_root):
-            assert reclaim_done, f"{name} started before reclaim_unused finished"
             login_starts.append(time.monotonic())
             order.append(f"{name}_start")
             await asyncio.sleep(0.15)
             order.append(f"{name}_end")
+            finished_logins.add(name)
             login_ends.append(time.monotonic())
             return None
 
         return inspect
+
+    async def fake_reclaim(_root):
+        assert finished_logins == {"codex", "grok", "coco"}, (
+            f"reclaim_unused started before all login inspections finished: {finished_logins}"
+        )
+        order.append("reclaim_start")
+        await asyncio.sleep(0.02)
+        order.append("reclaim_end")
+        return []
 
     class StopAtRunSessions(Exception):
         pass
@@ -349,8 +381,8 @@ def test_login_inspections_run_off_loop_and_in_parallel_after_reclaim_unused(
             await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path, skip_backup=True)
 
     asyncio.run(asyncio.wait_for(run_startup(), 10 * time_scale()))
-    assert order[:2] == ["reclaim_start", "reclaim_end"]
-    assert set(order[2:5]) == {"codex_start", "grok_start", "coco_start"}
-    assert set(order[5:8]) == {"codex_end", "grok_end", "coco_end"}
+    assert set(order[:3]) == {"codex_start", "grok_start", "coco_start"}
+    assert set(order[3:6]) == {"codex_end", "grok_end", "coco_end"}
+    assert order[6:8] == ["reclaim_start", "reclaim_end"]
     login_window = max(login_ends) - min(login_starts)
     assert login_window < 0.35 * time_scale(), f"expected three 0.15s login inspections to overlap, window={login_window:.3f}s"

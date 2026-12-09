@@ -331,11 +331,22 @@ def loaded_manifest() -> Manifest:
 _loaded_manifest_task: asyncio.Task[Manifest] | None = None
 
 
+def _finish_loaded_manifest_task(task: asyncio.Task[Manifest]) -> None:
+    global _loaded_manifest_task
+    if _loaded_manifest_task is task:
+        _loaded_manifest_task = None  # loaded_manifest owns the snapshot, not this task.
+    if not task.cancelled():
+        task.exception()
+
+
 async def prepare_loaded_manifest() -> Manifest:
     """Share the cold startup read without blocking the server's event loop."""
     global _loaded_manifest_task
-    if _loaded_manifest_task is None or _loaded_manifest_task.cancelled():
+    loop = asyncio.get_running_loop()
+    if (_loaded_manifest_task is None or _loaded_manifest_task.cancelled()
+            or _loaded_manifest_task.get_loop() is not loop):
         _loaded_manifest_task = asyncio.create_task(asyncio.to_thread(loaded_manifest))
+        _loaded_manifest_task.add_done_callback(_finish_loaded_manifest_task)
     task = _loaded_manifest_task
     try:
         # A cancelled waiter must not let another caller start a second cold read.
