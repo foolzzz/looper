@@ -2475,6 +2475,7 @@ class WorkerPool:
         # then its Planner's for the rest of the task.
         agent_settings = agent_settings or await load_agent_settings(
             agent, project_id, parent_task_id or None, step_id=payload.get("task_id") or None,
+            profile_id=(payload.get("ladder_profile_id") or None) if agent is AgentType.WORKER else None,
             task_role=(task_role.key, task_role.version) if task_role is not None and parent_task_id else None)
         room_for_plugins = ProjectExecution.from_row(project).room_on
 
