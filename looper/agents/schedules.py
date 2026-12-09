@@ -959,8 +959,7 @@ async def reset_cursor(schedule_id: str, after: datetime, *, runtime_root: Path 
     """Move a subscription's cursor to just before the first event its source ingested after ``after``: its next run
     reads exactly the events stored since then. Refused while a run is in progress. Returns the schedule and
     where the cursor is (``cursor``)."""
-    async with db_connection.transaction() as conn:
-        row = await db_schedules.lock_schedule(conn, schedule_id)
+    async def _validate(conn: Any, row: Mapping[str, Any] | None) -> None:
         if row is None:
             raise RequestError(HTTP_404, f"schedule {schedule_id!r} not found")
         if row["kind"] != Kind.SUBSCRIPTION.value:
@@ -971,8 +970,19 @@ async def reset_cursor(schedule_id: str, after: datetime, *, runtime_root: Path 
             raise RequestError(HTTP_400, "after is in the future: events not stored yet cannot be skipped")
         if await db_schedules.open_runs(conn, schedule_id):
             raise RequestError(HTTP_409, "a run of the subscription is in progress: reset its cursor when it ends")
+
+    async def _validate_locked(conn: Any) -> None:
+        await _validate(conn, await db_schedules.lock_schedule(conn, schedule_id))
+
+    pool = db_connection.get_pool()
+    acq = (pool.acquire(timeout=db_connection._acquire_timeout)
+           if isinstance(pool, db_connection.asyncpg.Pool) else pool.acquire())
+    async with acq as conn:
+        await _validate(conn, await db_schedules.get_schedule(schedule_id, pool=conn))
         try:
-            cursor = await db_subs.reset_cursor_after(conn, schedule_id, after)
+            cursor = await db_subs.reset_cursor_after(conn, schedule_id, after, before_update=_validate_locked)
+        except LookupError:
+            raise RequestError(HTTP_404, f"schedule {schedule_id!r} not found") from None
         except db_subs.SourceBusy:
             raise RequestError(HTTP_409, "the source is being read right now: try again in a moment") from None
     return {**await _schedule_answer(schedule_id, runtime_root=runtime_root), "cursor": cursor}
