@@ -16,7 +16,8 @@ from .message import BOT_CHANNEL_TYPES, MessageEnvelope
 from .session_routing import SessionKey, full_capability
 
 logger = logging.getLogger(__name__)
-HEADING = persona.HEADING
+HEADING = "Persona (set by the operator: your name and tone; Looper's rules still apply):"
+ADDRESS_HEADING = persona.HEADING
 NAME_HEADING = "Persona (set by the operator: your name; Looper's rules still apply):"
 
 
@@ -56,7 +57,7 @@ async def scope(manager_id: str, route: SessionKey, envelope: MessageEnvelope | 
 
     value = persona.current()
     # Clearing the live value can still leave a private persona in main's last whole block.
-    had_persona = bool(shown and shown[0] == HEADING)
+    had_persona = bool(shown and shown[0] in (HEADING, ADDRESS_HEADING))
     if manager_id != DEFAULT_MANAGER_ID or not (value.name or value.address or value.tone or value.notes or had_persona or private):
         return Scope.FULL  # off: no identity read or change to the stable block
     if not full_capability(route):
@@ -79,5 +80,5 @@ def section(manager_id: str, audience: Scope) -> list[str]:
         return []
     value = replace(persona.current(), address="") if audience is Scope.NAME else persona.current()
     lines = persona.section(value, group=audience is Scope.NAME)
-    heading = NAME_HEADING if audience is Scope.NAME else HEADING
+    heading = NAME_HEADING if audience is Scope.NAME else (ADDRESS_HEADING if value.address else HEADING)
     return [heading, *lines[1:]] if lines else []
