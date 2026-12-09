@@ -18,8 +18,9 @@ _NULL_OBJECT = {"type": ["object", "null"]}
 _BOOL = {"type": "boolean"}
 PROXY = _object({"state": {"type": "string", "enum": ["running", "stopped", "unavailable", "outdated"]},
     "port": _NULL_INT, "pid": _NULL_INT,
-    **dict.fromkeys(("requests", "recorded", "gaps", "dropped", "write_errors"), _INT),
-    "gap_reasons": {"type": "object", "additionalProperties": _INT}}, closed=True)
+    **dict.fromkeys(("requests", "recorded", "gaps", "dropped", "skipped", "write_errors"), _INT),
+    "gap_reasons": {"type": "object", "additionalProperties": _INT},
+    "skip_reasons": {"type": "object", "additionalProperties": _INT}}, closed=True)
 
 
 def _setting(value):
@@ -96,7 +97,8 @@ async def settings():
         enabled = values.get("llmrec.enabled", "true") == "true"
         result = {"enabled": enabled, "include_oauth": values.get("llmrec.include_oauth") == "true",
             "proxy": {"state": "unavailable" if enabled else "stopped", "port": None, "pid": None,
-                      "requests": 0, "recorded": 0, "gaps": 0, "gap_reasons": {}, "dropped": 0, "write_errors": 0}, "translate": {}}
+                      "requests": 0, "recorded": 0, "gaps": 0, "gap_reasons": {}, "dropped": 0,
+                      "skipped": 0, "skip_reasons": {}, "write_errors": 0}, "translate": {}}
     result.setdefault("auth_failures", 0)
     result.setdefault("alias_usage", {})
     async with get_pool().acquire() as conn, conn.transaction():

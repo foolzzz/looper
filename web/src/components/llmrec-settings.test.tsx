@@ -15,7 +15,7 @@ function settingsOf(fields: Partial<LlmrecSettings> = {}): LlmrecSettings {
     max_total_mb: { value: 2048, built_in: 2048, source: "built-in", minimum: 256, maximum: 65536 },
     stored_bytes: 3 * 1024 * 1024, request_count: 12,
     proxy: { state: "stopped", port: null, pid: null, requests: 0, recorded: 0, gaps: 0,
-      gap_reasons: {}, dropped: 0, write_errors: 0 }, ...fields,
+      gap_reasons: {}, dropped: 0, skipped: 0, skip_reasons: {}, write_errors: 0 }, ...fields,
   };
 }
 
@@ -87,7 +87,8 @@ it("confirms turning recording on, disables directly, and preserves saved values
 it.each(["running", "stopped", "unavailable", "outdated"])("shows proxy %s, port and all counters", async (state) => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: {
     ...settingsOf(),
-    proxy: { state, port: 32123, requests: 12, recorded: 9, dropped: 2, write_errors: 1 },
+    proxy: { state, port: 32123, requests: 12, recorded: 8, gaps: 1, dropped: 2, skipped: 1,
+      skip_reasons: { non_model_no_body: 1 }, write_errors: 1 },
   } })));
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -97,7 +98,9 @@ it.each(["running", "stopped", "unavailable", "outdated"])("shows proxy %s, port
     expect(container.textContent).toContain("32123");
     const facts = Array.from(container.querySelectorAll("dl > div"))
       .map((entry) => [entry.querySelector("dt")?.textContent, entry.querySelector("dd")?.textContent]);
-    expect(facts).toEqual([["Requests", "12"], ["Recorded", "9"], ["Dropped", "2"], ["Write errors", "1"]]);
+    expect(facts).toEqual([["Requests", "12"], ["Recorded", "8"], ["Gaps", "1"], ["Dropped", "2"],
+      ["Skipped", "1"], ["Write errors", "1"]]);
+    expect(container.textContent).toContain("Non-model requests without a body: 1");
   } finally {
     act(() => root.unmount());
   }

@@ -12,7 +12,8 @@ const environment = "export ANTHROPIC_MODEL=local-chat\nexport ANTHROPIC_AUTH_TO
 function settings(): GatewaySettings {
   return { enabled: true, port: 32991, url: "http://127.0.0.1:32991/gw", key_exists: true, aliases: [alias],
     client_environment: { "local-chat": environment },
-    proxy: { state: "running", port: 32991, pid: null, requests: 12, recorded: 12, gaps: 0, gap_reasons: {}, dropped: 0, write_errors: 0 },
+    proxy: { state: "running", port: 32991, pid: null, requests: 12, recorded: 12, gaps: 0,
+      gap_reasons: {}, dropped: 0, skipped: 0, skip_reasons: {}, write_errors: 0 },
     translate: { requests: 12, input_tokens: 20, cache_read_input_tokens: 80, output_tokens: 10, usage_missing: 1 },
     auth_failures: 2, alias_usage: { "local-chat": { requests: 12, input_tokens: 20, cache_read_input_tokens: 80, output_tokens: 10 } } };
 }

@@ -492,8 +492,10 @@ class ProxyControl:
             "state": "outdated" if health and self._outdated else "running" if health else
                      "unavailable" if self.enabled or self.gateway_enabled or state or self._start_attempted else "stopped",
             "port": state["port"] if state else None, "pid": state["pid"] if state else None,
-            **{name: int(counters.get(name, 0)) for name in ("requests", "recorded", "gaps", "dropped", "write_errors")},
-            "gap_reasons": counters.get("gap_reasons", {})},
+            **{name: int(counters.get(name, 0)) for name in
+               ("requests", "recorded", "gaps", "dropped", "skipped", "write_errors")},
+            "gap_reasons": counters.get("gap_reasons", {}),
+            "skip_reasons": counters.get("skip_reasons", {})},
             "translate": counters.get("translate", {}),
             "auth_failures": counters.get("auth_failures", 0), "alias_usage": counters.get("alias_usage", {})}
 
