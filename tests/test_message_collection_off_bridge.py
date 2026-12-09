@@ -15,10 +15,13 @@ from tests.db_support import DSN, run_db
 FIXTURE = Path(__file__).parent / "fixtures/message_collection_off_bridge.json"
 
 
-# Keep the historical fixture reproducible and record intentional schema changes separately.
+# Keep the historical fixture reproducible and record intentional schema and Manager prompt changes separately.
 UPDATED_TOOL_DIGESTS = {
-    "tool/client/looper_task_create": "278646a1aa9d3040333d93ab096462aa0fd4c7dd51585a8f4b9cbc9620e1b9fe",
-    "tool/manager/looper_task_create": "4bd0595f380fccb800d9502db18f359ad4294a9e22c29c19966e59abf051e9a3",
+    "contract/manager": "fc5d535018017852eed026ccdb85832857b14fae55f5171075350a54027d4a22",
+    "process/manager": "97d020fef01debd4a839c86be6c5097b461ab59b0d8958dfe59e4d6e36d99071",
+    "prompt/manager": "19d365fda7bd60167e6f175bfe775a97119b622348c48d28868e76badb6b1630",
+    "tool/client/looper_task_create": "1fc3e8916e1216ec553a596010858ce8cd1d24bff80664bff401dc2678724b77",
+    "tool/manager/looper_task_create": "30acc6f991e15bd193aeba8ab63b136b284729ee190297f074453627357ffcb7",
     "tool/client/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
     "tool/manager/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
     "tool/client/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
