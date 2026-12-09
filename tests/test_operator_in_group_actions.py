@@ -408,6 +408,7 @@ def test_group_intent_receipt_omits_private_names(monkeypatch, outcome):
 
 
 @pytest.mark.parametrize("tool_name,arguments", [
+    ("looper_config_export", {}),
     ("looper_intents_recognize", {"action": "status", "recognition": 1}),
     ("looper_reminder_cancel", {"id": 1}),
     ("looper_task_hold", {"action": "view", "task_id": "task-synthetic"}),
@@ -416,10 +417,10 @@ def test_group_intent_receipt_omits_private_names(monkeypatch, outcome):
 ])
 @pytest.mark.parametrize("entry", ["list", "call", "confirmed"])
 def test_private_tools_refused_in_group_at_each_entry(monkeypatch, tool_name, arguments, entry):
-    from looper.agents.ops import intents_recognize, reminders, skill_proposals, task_hold
+    from looper.agents.ops import config, intents_recognize, reminders, skill_proposals, task_hold
 
     tools = {tool.name: tool for tool in (
-        intents_recognize.TOOL, *reminders.TOOLS, task_hold.TOOL, skill_proposals.TOOL)}
+        *config.TOOLS, intents_recognize.TOOL, *reminders.TOOLS, task_hold.TOOL, skill_proposals.TOOL)}
     tool = tools[tool_name]
     run = AsyncMock(return_value={"private": True})
     tool = replace(tool, run=run)
@@ -436,7 +437,7 @@ def test_private_tools_refused_in_group_at_each_entry(monkeypatch, tool_name, ar
             assert tool_name not in {item["name"] for item in listing}
         elif entry == "call":
             binding = "group-turn"
-            ops.register(turn, binding)
+            ops.begin_turn(turn, binding=binding)
             response = await ops.call(tool_name, arguments, binding=binding)
             assert response["error"]["code"] == "forbidden"
         else:
@@ -602,17 +603,6 @@ def test_group_hold_receipt_names_only_this_chat(monkeypatch):
         assert "C-4" in text and "C-9" not in text and "有多条" not in text
         assert decide.call_args.args[0] == 4
 
-        decide.reset_mock()
-        monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[{"id": 9, **_OTHER_CHAT}]))
-        other = await cost_hold_routing.route(envelope("继续", OP), platform=object())
-        assert other.action is None and other.reply == _GROUP_HOLD
-        assert "C-9" not in other.reply and "9" not in other.reply
-        decide.assert_not_awaited()
-
-        monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=[]))
-        empty = await cost_hold_routing.route(envelope("继续", OP), platform=object())
-        assert empty.reply == other.reply
-
         monkeypatch.setattr(cost_hold_routing.store, "get", AsyncMock(return_value={
             "id": 4, "state": "pending", "reason": "unanswered", "scope": "schedule_day", **_THIS_CHAT}))
         named = await cost_hold_routing.route(envelope("继续 C-4", OP), platform=object())
@@ -631,6 +621,15 @@ def test_group_hold_receipt_names_only_this_chat(monkeypatch):
         assert missing.reply == hidden.reply
 
     _run(check())
+
+
+@pytest.mark.parametrize("text", ["继续", "停"])
+@pytest.mark.parametrize("pending", [[], [{"id": 9, **_OTHER_CHAT}]], ids=["empty", "other_chat"])
+def test_bound_operator_bare_spend_command_falls_through_without_a_local_hold(monkeypatch, text, pending):
+    monkeypatch.setattr(settings, "cached", lambda: Config(mode=Mode.ENFORCE))
+    monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
+    monkeypatch.setattr(cost_hold_routing.store, "list_pending", AsyncMock(return_value=pending))
+    assert _run(cost_hold_routing.route(envelope(text, OP), platform=object())) is None
 
 
 def test_group_revoke_receipt_names_only_this_chat(monkeypatch):

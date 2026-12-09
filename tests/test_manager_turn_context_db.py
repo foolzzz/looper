@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from looper.agents import card_actions, chat_settings
+from looper.agents.channels import chat_routing
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
 from looper.agents.ops import Risk, Tool, Turn, TurnOrigin, client_policy
 from looper.agents.ops.service import ManagerOps, Platform
@@ -22,7 +23,7 @@ from looper.agents.tiers.manager import ManagerAgent
 from looper.agents.turn_context import SpeakerKind, TURN_CONTEXT_CONTRACT
 from tests.db_support import DSN, run_db
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
-from tests.manager_surface_support import assert_main_surfaces
+from tests.manager_surface_support import BASELINE, surfaces
 from tests.test_manager_session_routing_db import _Rig
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -30,7 +31,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 
 
 def message(channel="lark", sender=OTHER, *, group=True, bound=True, **fields):
-    context = {"chat_id": "oc_synthetic_context", "chat_type": "group" if group else "p2p",
+    context = {"chat_id": "oc_syntheticcontext", "chat_type": "group" if group else "p2p",
                "sender_id": sender, "sender_name": "Alice", "sender_kind": "person", **fields}
     if channel == "telegram":
         context.update(chat_id=-10042 if group else 42, user_id=sender)
@@ -133,7 +134,15 @@ def test_off_matches_main_prompt_tools_command_and_process_signature(monkeypatch
             tools = await rig.manager.ops.current_listing(prepared.turn)
             actual = fingerprint(prepared, tools, tmp_path)
             assert actual == OFF_BASELINE, actual
-            assert_main_surfaces(tools, prepared.system_prompt.text, tmp_path)
+            # The group export exclusion applies even with turn-context rendering off.
+            expected = BASELINE["tools"]
+            assert surfaces(tools, prepared.system_prompt.text, tmp_path) == {
+                "tools": {
+                    "order": [name for name in expected["order"] if name != "looper_config_export"],
+                    "each": {**expected["each"], "looper_config_export": None},
+                },
+                "system": BASELINE["system"]["default"],
+            }
         finally:
             await rig.close()
 
@@ -234,6 +243,7 @@ def test_manager_speaker_enforces_escalation(monkeypatch, tmp_path, enabled, sen
 def test_confirmation_hijack_uses_the_next_messages_typed_sender(monkeypatch, tmp_path, speaker):
     async def check(pool):
         await seed(pool)
+        await chat_routing.bind_chat("channel-lark", "oc_syntheticcontext", "manager", pool=pool)
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'true')", card_actions.ENABLED_KEY)
         ran, answers, listings = [], [], []
 
@@ -325,7 +335,7 @@ def test_background_turns_keep_channel_and_have_no_speaker(monkeypatch, tmp_path
         rig = rig_with_ops(tmp_path)
         seen = capture(monkeypatch)
         envelope = message()
-        turn = Turn(channel="lark", chat="oc_synthetic_context", origin=origin, envelope=envelope)
+        turn = Turn(channel="lark", chat="oc_syntheticcontext", origin=origin, envelope=envelope)
         try:
             await rig.manager._run_turn("Channel: a Lark group chat\n\nBackground work", envelope, ops_turn=turn)
             prepared, = seen
@@ -365,7 +375,7 @@ def test_unreadable_bot_identity_still_answers_but_cannot_authorize(monkeypatch,
     run_db(check, monkeypatch, timeout=40)
 
 
-def _routed_lark(sender, *, chat="oc_synthetic_context", bound=True):
+def _routed_lark(sender, *, chat="oc_syntheticcontext", bound=True):
     from tests.test_manager_session_routing_db import LARK, _lark
     envelope = _lark("please do it", chat, sender, group=True)
     envelope.payload["channel_context"]["sender_kind"] = "person"
@@ -380,6 +390,7 @@ def test_group_authorization_follows_the_sender_whatever_the_switch(monkeypatch,
 
     async def check(pool):
         await seed(pool, enabled=enabled)
+        await chat_routing.bind_chat("channel-lark", "oc_syntheticcontext", "manager", pool=pool)
         ran, answers = [], []
 
         async def run(call):
@@ -448,7 +459,7 @@ def test_switch_off_renders_nothing_new_and_switch_on_context_is_unchanged(monke
     async def check(pool):
         await seed(pool, enabled=True)
         envelope = message(sender=OPEN_ID)
-        on = Turn(channel="lark", channel_id="channel-lark", chat="oc_synthetic_context", group=True, sender=OPEN_ID,
+        on = Turn(channel="lark", channel_id="channel-lark", chat="oc_syntheticcontext", group=True, sender=OPEN_ID,
                    message_id="m1")
         rendered = await manager_turn_context.prepare(envelope, on)
         assert rendered is not None and on.speaker is SpeakerKind.OPERATOR
@@ -458,7 +469,7 @@ def test_switch_off_renders_nothing_new_and_switch_on_context_is_unchanged(monke
         assert lines[3:] == ["Chat: a Lark group chat", "Reply in: Chinese", ""]
         await pool.execute("UPDATE system_settings SET value = 'false' WHERE key = $1", chat_settings.TURN_CONTEXT_KEY)
         await chat_settings.load()
-        off = Turn(channel="lark", channel_id="channel-lark", chat="oc_synthetic_context", group=True, sender=OTHER,
+        off = Turn(channel="lark", channel_id="channel-lark", chat="oc_syntheticcontext", group=True, sender=OTHER,
                    message_id="m2")
         assert await manager_turn_context.prepare(message(sender=OTHER), off) is None
         assert off.speaker is SpeakerKind.ALLOWED
@@ -506,7 +517,7 @@ def test_routed_session_turns_carry_the_speaker_and_refuse_every_sender_the_high
         await rig.start()
         monkeypatch.setattr(session_routing, "_routing_enabled", True)
         monkeypatch.setattr(session_routing, "_max_resident", 2)
-        resident = rig.group("oc_synthetic_context", _Resident("sess-group"))
+        resident = rig.group("oc_syntheticcontext", _Resident("sess-group"))
         seen = []
 
         async def calls(on_event):

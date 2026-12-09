@@ -381,6 +381,12 @@ def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, cha
         ops = _ops()
         monkeypatch.setitem(card_actions._handlers, "confirmation", ops.press)
         group = chat == "oc_team"
+        if group:
+            from looper.agents.channels import chat_routing
+            from looper.agents.serve import seed_channel_configs
+
+            await seed_channel_configs(pool)
+            await chat_routing.bind_chat(channel_id, chat, "manager", pool=pool)
         envelope = MessageEnvelope.create(
             source=channel_address(channel, channel_id), target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
             payload={"text": "Delete sample", "channel_context": {
