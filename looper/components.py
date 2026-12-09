@@ -14,6 +14,7 @@ import sys
 import tomllib
 import zipfile
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -85,8 +86,12 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _fingerprint_digests(digests: Mapping[str, str]) -> str:
+    return _sha("".join(f"{path} {digests[path]}\n" for path in sorted(digests)).encode())
+
+
 def _fingerprint(files: Mapping[str, bytes]) -> str:
-    return _sha("".join(f"{path} {_sha(files[path])}\n" for path in sorted(files)).encode())
+    return _fingerprint_digests({path: _sha(data) for path, data in files.items()})
 
 
 def _recorded_hash(data: bytes) -> str:
@@ -130,9 +135,11 @@ def _paths(directory: Path) -> Iterable[Path]:
             yield Path(current) / name
 
 
-def _source_paths(root: Path) -> Iterable[Path]:
+def _source_paths(root: Path, *, include_web: bool = True) -> Iterable[Path]:
     if (root / ".git").exists():
-        names = _git(root, "ls-files", "-z", "--", "looper", "web", "runners", "pyproject.toml", "uv.lock")
+        targets = ("looper", "web", "runners", "pyproject.toml", "uv.lock") if include_web else (
+            "looper", "runners", "pyproject.toml", "uv.lock")
+        names = _git(root, "ls-files", "-z", "--", *targets)
         return (root / name.decode() for name in names.split(b"\0") if name)
     records = list(root.glob("looper-*.dist-info/RECORD"))
     if records:
@@ -143,7 +150,8 @@ def _source_paths(root: Path) -> Iterable[Path]:
                              if row and row[0].startswith("looper/") and ".." not in Path(row[0]).parts)
         return (root / name for name in sorted(names))
     # Unpacked source trees have neither Git metadata nor installed wheel records.
-    return (path for prefix in ("looper", "web", "runners") for path in _paths(root / prefix))
+    prefixes = ("looper", "web", "runners") if include_web else ("looper", "runners")
+    return (path for prefix in prefixes for path in _paths(root / prefix))
 
 
 def record_web_source(root: Path, dist: Path) -> str:
@@ -189,7 +197,7 @@ def _seat_tools(sources: tuple[tuple[str, bytes], ...]) -> dict:
         raise ValueError("cannot read target Worker/Reviewer seat tool contracts") from exc
 
 
-def _manifest(files: Mapping[str, bytes], *, packaged: bool) -> Manifest:
+def _manifest(files: Mapping[str, bytes], *, packaged: bool, web_source_hash: str | None = None) -> Manifest:
     config = tomllib.loads(files.get("looper/components.toml", CONFIG.read_bytes()).decode())
     canonical = {}
     for path, data in files.items():
@@ -207,21 +215,36 @@ def _manifest(files: Mapping[str, bytes], *, packaged: bool) -> Manifest:
             raise ValueError(f"conflicting component aliases for {path}")
         canonical[path] = data
     files = canonical
+    digests: dict[str, str] = {}
+
+    def digest(path: str) -> str:
+        value = digests.get(path)
+        if value is None:
+            value = _sha(files[path])
+            digests[path] = value
+        return value
+
     hashes = {}
     for name, spec in config["components"].items():
+        if name == "web" and web_source_hash is not None:
+            hashes[name] = web_source_hash
+            continue
+        if name == "web" and packaged:
+            record = files.get("looper/web/dashboard/" + WEB_SOURCE_RECORD)
+            hashes[name] = _recorded_hash(record) if record is not None else _fingerprint({})
+            continue
         patterns = spec["include"]
-        selected = {path: data for path, data in files.items()
-                    if _matches(path, patterns) and not _matches(path, spec.get("exclude", ()))}
+        exclude = spec.get("exclude", ())
+        selected_paths = [path for path in files if _matches(path, patterns) and not _matches(path, exclude)]
         if name == "control_plane":
-            selected.pop("pyproject.toml", None)
-            selected.pop("uv.lock", None)
-            selected["runtime-dependencies"] = _runtime_hash(files).encode()
-        hashes[name] = _fingerprint(selected)
-    if packaged:
-        record = files.get("looper/web/dashboard/" + WEB_SOURCE_RECORD)
-        hashes["web"] = _recorded_hash(record) if record is not None else _fingerprint({})
-    built = {p.replace("looper/web/dashboard/", "web/dist/", 1): b for p, b in files.items()
-             if _matches(p, config["components"]["web"]["verify"]) and not p.endswith("/" + WEB_SOURCE_RECORD)}
+            selected = {path: digest(path) for path in selected_paths if path not in ("pyproject.toml", "uv.lock")}
+            selected["runtime-dependencies"] = _sha(_runtime_hash(files).encode())
+        else:
+            selected = {path: digest(path) for path in selected_paths}
+        hashes[name] = _fingerprint_digests(selected)
+    verify_patterns = config["components"]["web"]["verify"]
+    built = {p.replace("looper/web/dashboard/", "web/dist/", 1): digest(p) for p in files
+             if _matches(p, verify_patterns) and not p.endswith("/" + WEB_SOURCE_RECORD)}
     contracts = files["looper/agents/system_prompt.py"]
     adoption = {"run_manifest_version": config["adoption"]["run_manifest_version"],
                 "work_contract": _sha(_literal(contracts, "WORK_CONTRACT").encode()),
@@ -229,7 +252,7 @@ def _manifest(files: Mapping[str, bytes], *, packaged: bool) -> Manifest:
                 "seat_tools": _seat_tools(tuple((p, files[p]) for p in SEAT_SOURCES)),
                 "keeper_protocols": sorted(set(config["adoption"]["keeper_protocols"]))}
     return Manifest(_literal(files["looper/__init__.py"], "__version__"),
-                    datetime.now(timezone.utc).isoformat(), hashes, adoption, {"web": _fingerprint(built)})
+                    datetime.now(timezone.utc).isoformat(), hashes, adoption, {"web": _fingerprint_digests(built)})
 
 
 def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
@@ -269,27 +292,34 @@ def manifest_from_wheel(path: Path) -> Manifest:
     return _manifest(files, packaged=True)
 
 
+def _read_directory_entry(root: Path, entry: tuple[Path, bool]) -> tuple[str, bytes] | None:
+    path, built = entry
+    if built:
+        return (path.relative_to(root).as_posix(), path.read_bytes()) if path.is_file() else None
+    if path.is_symlink():
+        return path.relative_to(root).as_posix(), os.readlink(path).encode()
+    if (path.is_file() and "__pycache__" not in path.parts
+            and "node_modules" not in path.parts and path.suffix != ".pyc"):
+        return path.relative_to(root).as_posix(), path.read_bytes()
+    return None
+
+
 def manifest_from_directory(root: Path) -> Manifest:
     """root is the directory containing looper, never the working directory."""
-    files = {}
-    for path in _source_paths(root):
-        relative = path.relative_to(root).as_posix()
-        if path.is_symlink():
-            files[relative] = os.readlink(path).encode()
-        elif (path.is_file() and "__pycache__" not in path.parts
-              and "node_modules" not in path.parts and path.suffix != ".pyc"):
-            files[relative] = path.read_bytes()
+    record = root / "web/dist" / WEB_SOURCE_RECORD
+    recorded_web = _recorded_hash(record.read_bytes()) if record.is_file() else None
+    entries = [(path, False) for path in _source_paths(root, include_web=recorded_web is None)]
     # Dashboard assets are generated rather than tracked source inputs.
-    for path in _paths(root / "web/dist"):
-        if path.is_file():
-            files[path.relative_to(root).as_posix()] = path.read_bytes()
+    entries.extend((path, True) for path in _paths(root / "web/dist"))
+    files: dict[str, bytes] = {}
+    if entries:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for item in pool.map(lambda entry: _read_directory_entry(root, entry), entries):
+                if item is not None:
+                    files[item[0]] = item[1]
     if not (root / ".git").exists() and not any(root.glob("looper-*.dist-info/RECORD")):
         files.update(_runtime_files(root))
-    manifest = _manifest(files, packaged=not (root / "web").is_dir())
-    record = root / "web/dist" / WEB_SOURCE_RECORD
-    if record.is_file():
-        manifest.components["web"] = _recorded_hash(record.read_bytes())
-    return manifest
+    return _manifest(files, packaged=not (root / "web").is_dir(), web_source_hash=recorded_web)
 
 
 @lru_cache(maxsize=1)

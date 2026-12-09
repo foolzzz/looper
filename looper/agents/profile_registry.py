@@ -50,7 +50,7 @@ import logging
 import math
 import re
 import time
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import MISSING, dataclass, field, fields, replace
 from types import MappingProxyType
@@ -1415,7 +1415,8 @@ async def _probe(runtime_type: str, executable: str, server_claude: str,
 
 
 async def _detected_runtime(adapter: runtimes.RuntimeAdapter,
-                            launcher: Launcher = Launcher.NATIVE) -> dict[str, Any] | None:
+                            launcher: Launcher = Launcher.NATIVE, *,
+                            defer_warm: list[tuple[str, Launcher]] | None = None) -> dict[str, Any] | None:
     """Probe an available, unregistered pair without writing, so startup can gather then write in order."""
     import shutil
 
@@ -1427,8 +1428,11 @@ async def _detected_runtime(adapter: runtimes.RuntimeAdapter,
     if current := await db.get_runtime(builtin_runtime_id(adapter, launcher)):
         # Startup skips saved probes, but the process-local model catalog is cold after a restart.
         if adapter.type == "coco":
-            await _warm_coco_models(_probe_executable(adapter.type, current["executable"],
-                                                     adapter.default_executable, launcher), launcher)
+            target = _probe_executable(adapter.type, current["executable"], adapter.default_executable, launcher)
+            if defer_warm is not None:
+                defer_warm.append((target, launcher))
+            else:
+                await _warm_coco_models(target, launcher)
         return None
     probe = await _probe(adapter.type, "", adapter.default_executable, launcher)
     if adapter.in_process and probe["probe_error"]:
@@ -1447,7 +1451,31 @@ async def _detect(adapter: runtimes.RuntimeAdapter, launcher: Launcher = Launche
     return row is not None and await db.insert_builtin_runtime(builtin_runtime_id(adapter, launcher), row)
 
 
-async def register_found_runtimes() -> list[str]:
+async def warm_deferred_runtimes(targets: Sequence[tuple[str, Launcher]]) -> None:
+    """Warm process-local runtime caches (such as coco's model catalog) off the startup critical path."""
+    from .runtimes.coco import native_executable
+
+    seen: set[str] = set()
+    unique: list[tuple[str, Launcher]] = []
+    for executable, launcher in targets:
+        resolved = native_executable(executable, launcher)
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append((executable, launcher))
+
+    async def _warm_one(executable: str, launcher: Launcher) -> None:
+        try:
+            await _warm_coco_models(executable, launcher)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "could not warm model catalog for coco (%s, %s)",
+                executable, launcher.value, exc_info=True,
+            )
+
+    await asyncio.gather(*(_warm_one(executable, launcher) for executable, launcher in unique))
+
+
+async def register_found_runtimes(*, defer_warm: list[tuple[str, Launcher]] | None = None) -> list[str]:
     """Register a built-in runtime for each runtime type other than Claude Code whose default executable is on
     PATH; existing rows retain their operator fields. Cursor's and Claude Code's built-in capabilities are refreshed
     from their adapters, DSH's when its row was probed at the supported version (Claude Code's built-in runtime comes with the schema, and an installation from before one of
@@ -1467,7 +1495,8 @@ async def register_found_runtimes() -> list[str]:
     pairs = [(adapter, launcher) for adapter in runtimes.ADAPTERS.values()
              for launcher in sorted(adapter.launchers, key=lambda item: item.value)
              if adapter.type != "acp" and not (adapter is runtimes.CLAUDE_CODE and launcher is Launcher.NATIVE)]
-    rows = await asyncio.gather(*(_detected_runtime(adapter, launcher) for adapter, launcher in pairs))
+    rows = await asyncio.gather(*(_detected_runtime(adapter, launcher, defer_warm=defer_warm)
+                                  for adapter, launcher in pairs))
     found = []
     for (adapter, launcher), row in zip(pairs, rows):
         if row is not None and await db.insert_builtin_runtime(builtin_runtime_id(adapter, launcher), row):
