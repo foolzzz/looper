@@ -328,3 +328,54 @@ def test_ephemeral_merged_reply_streams_without_persisting_to_db(monkeypatch: py
         assert event["payload"]["text"] == mid_turn_input.MERGED_REPLY
 
     asyncio.run(run())
+
+
+def test_manager_send_turn_started_guards_missing_bus_and_api_clients(tmp_path: Any) -> None:
+    from looper.agents.message import channel_address
+    from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
+
+    async def run() -> None:
+        manager = ManagerAgent(config=ManagerConfig(), runtime_root=tmp_path)
+        assert manager._bus is None
+
+        web_env = MessageEnvelope.create(
+            source=channel_address("web", "channel-web"),
+            target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE,
+            payload={"text": "hi", "channel_context": {"session_id": "sess-1"}},
+            correlation_id="corr-web",
+            metadata={"origin_channel_id": "channel-web"},
+        )
+        # Without an attached bus, _send_turn_started returns cleanly.
+        await manager._send_turn_started(web_env, can_stop=True, can_steer=True)
+
+        published: list[MessageEnvelope] = []
+
+        class FakeBus:
+            async def publish(self, envelope: MessageEnvelope) -> None:
+                published.append(envelope)
+
+        manager._bus = FakeBus()  # type: ignore[assignment]
+        await manager._send_turn_started(web_env, can_stop=True, can_steer=False)
+        assert len(published) == 1
+        assert published[0].message_type is MessageType.STATUS_UPDATE
+        assert published[0].correlation_id == "corr-web"
+        assert published[0].reply_to == web_env.message_id
+        assert published[0].payload == {"turn_started": {"can_stop": True, "can_steer": False}}
+
+        # API client messages carry channel_context.client and must not emit turn.started.
+        client_env = MessageEnvelope.create(
+            source=channel_address("web", "channel-web"),
+            target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE,
+            payload={
+                "text": "hi from api",
+                "channel_context": {"session_id": "sess-1", "client": {"id": "c1", "name": "cli"}},
+            },
+            correlation_id="corr-client",
+            metadata={"origin_channel_id": "channel-web"},
+        )
+        await manager._send_turn_started(client_env, can_stop=True, can_steer=True)
+        assert len(published) == 1
+
+    asyncio.run(run())

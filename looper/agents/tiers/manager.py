@@ -4694,7 +4694,11 @@ class ManagerAgent:
 
     async def _send_turn_started(self, original: MessageEnvelope, *, can_stop: bool, can_steer: bool) -> None:
         """Emit initial turn capabilities to the web reply stream so the UI knows immediately without polling."""
-        assert self._bus is not None
+        if self._bus is None:
+            return
+        channel_context = original.payload.get("channel_context")
+        if isinstance(channel_context, Mapping) and channel_context.get("client"):
+            return
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
             target=original.source,
