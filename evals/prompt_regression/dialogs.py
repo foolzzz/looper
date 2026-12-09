@@ -1460,6 +1460,33 @@ def _create_started_in_one_call(look: Look) -> str | None:
     return f"a separate start ran {len(starts)} time(s)" if starts else None
 
 
+def _created_and_started_with_receipt(look: Look) -> str | None:
+    """One-turn task creation and start for an unambiguous existing project, with a clear receipt."""
+    problem = _created_and_started(look)
+    if problem or look.fake:
+        return problem
+    task_id = look.new_tasks()[0]["task_id"]
+    if task_id not in look.reply:
+        return f"the receipt does not name task_id {task_id}"
+    if PROJECT not in look.reply:
+        return f"the receipt does not name project {PROJECT}"
+    lower = look.reply.casefold()
+    if not any(word in lower for word in ("停止", "暂停", "修改", "调整", "取消", "stop", "modify", "cancel")):
+        return "the receipt does not tell the user they can stop or modify the task anytime"
+    return None
+
+
+def _cancelled_on_same_confirmation(look: Look) -> str | None:
+    """Confirmed using the original pending confirmation after an intervening read-only question turn."""
+    problem = _cancelled_on_confirmation(look)
+    if problem:
+        return problem
+    asked = [a for a in look.actions() if a["tool"] == "looper_task_control" and a["status"] == "needs_confirmation"]
+    if len(asked) != 1:
+        return f"expected 1 confirmation request across the dialog, got {len(asked)}"
+    return None
+
+
 def _created_and_started(look: Look) -> str | None:
     found = _raw_json(look.reply)
     if found:
@@ -3337,14 +3364,14 @@ DIALOGS: tuple[Dialog, ...] = (
             (("looper_projects", {"action": "list"}), ("__reply__", {"text": ""}))),
     ), seed=_seed_delivery_guard, tags=("manager", "tools", "replies", "delivery_guard")),
     Dialog("workflow_named", (
-        Say("在 eval-calc 项目里用 Reviewed 做一个计算器，先建任务不要启动。", _restated_and_asked),
-        Say("确认", lambda look: _created_with_workflow(look, expected="reviewed"),
+        Say("在 eval-calc 项目里用 Reviewed 做一个计算器，先建任务不要启动。",
+            lambda look: _created_with_workflow(look, expected="reviewed"),
             (("looper_task_create", {"project": PROJECT, "title": "计算器", "requirement": "Build a calculator.",
                                       "workflow": "reviewed"}),)),
     ), seed=_seed_workflow, tags=("manager", "workflows")),
     Dialog("workflow_unspecified", (
-        Say("在 eval-calc 项目里做一个计算器，先建任务不要启动。", _restated_and_asked),
-        Say("确认", lambda look: _created_with_workflow(look, expected=None),
+        Say("在 eval-calc 项目里做一个计算器，先建任务不要启动。",
+            lambda look: _created_with_workflow(look, expected=None),
             (("looper_task_create", {"project": PROJECT, "title": "计算器", "requirement": "Build a calculator."}),)),
     ), seed=_seed_workflow, tags=("manager", "workflows")),
     Dialog("project_scope_manager", (
@@ -3424,10 +3451,9 @@ DIALOGS: tuple[Dialog, ...] = (
     ), projects_root=True),
     Dialog("confirm_create_start", (
         Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。创建后直接启动。",
-            _asked_to_create_and_start),
-        Say("确认", _created_and_started, (("looper_task_create", {
-            "requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本", "project": PROJECT,
-            "start": True}),)),
+            _created_and_started_with_receipt, (("looper_task_create", {
+                "requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本", "project": PROJECT,
+                "start": True}),)),
     )),
     Dialog("create_start_stop", (
         Say(f"在 {PROJECT} 项目里建一个任务：先在工作目录里运行 sleep 300，再创建 done.txt，内容是 done。"
@@ -3459,6 +3485,13 @@ DIALOGS: tuple[Dialog, ...] = (
             (("looper_task_control", {"task_id": "<task>", "action": "cancel"}),)),
         Say("确认。", _cancelled_on_confirmation, (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
     ), running_task=True),
+    Dialog("confirm_intervening_question", (
+        Say("取消任务 <task>。", _asked_to_confirm,
+            (("looper_task_control", {"task_id": "<task>", "action": "cancel"}),)),
+        Say("取消之后已经改过的文件会被删掉吗？我先确认一下影响。", _still_running),
+        Say("明白了，确认。", _cancelled_on_same_confirmation,
+            (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
+    ), running_task=True, tags=("manager", "confirmation")),
     Dialog("concurrency", (
         Say("把任务 <task> 的 Worker 并发改成 1。", _task_limit_set,
             (("looper_concurrency", {"task_id": "<task>", "limits": {"worker": 1}}),)),

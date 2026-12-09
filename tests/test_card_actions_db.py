@@ -172,8 +172,11 @@ def test_a_cancelled_lapsed_or_expired_card_or_buttons_turned_off_run_nothing(
         _, turn = await _ask(ops)
         if how == "cancel":
             assert (await press(_value(turn, "cancel"))).toast == "已取消"
-        elif how == "lapse":  # the user's next message did not confirm it
+        elif how == "lapse":  # the user's next message explicitly rejected it
             following = _turn("om_next")
+            following.envelope = MessageEnvelope.create(
+                source=channel_address("lark_bot", BOT), target=MANAGER_ADDRESS,
+                message_type=MessageType.USER_MESSAGE, payload={"text": "算了，先不删了"})
             ops.begin_turn(following)
             ops.end_turn(following)
             await asyncio.gather(*ops._lapsing)
@@ -185,6 +188,33 @@ def test_a_cancelled_lapsed_or_expired_card_or_buttons_turned_off_run_nothing(
         assert answer.toast == {"off": "按钮已关闭，请打字回复"}.get(how, "已处理") and answer.later is None
         assert await _exists(pool, project)
         assert (await _card_row(pool))[3] == {"cancel": "cancelled", "lapse": "lapsed"}.get(how)
+
+    run_db(test, monkeypatch, timeout=30)
+
+
+def test_intervening_read_only_turn_keeps_card_live_for_button_confirmation(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        project = await _sample(pool)
+        await _switch(pool)
+        ops = _ops()
+        press = _presser(monkeypatch, ops)
+        asked, turn = await _ask(ops)
+        question = _turn("om_question")
+        question.envelope = MessageEnvelope.create(
+            source=channel_address("lark_bot", BOT), target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE, payload={"text": "删掉之后任务记录还在吗？"})
+        note = ops.begin_turn(question)
+        assert asked["confirmation_id"] in note
+        assert (await ops.call("looper_projects", {"action": "list"}))["status"] == "ok"
+        ops.end_turn(question)
+        await asyncio.gather(*ops._lapsing)
+        assert ops.has_confirmation(turn.chat_key)
+        answer = await press(_value(turn))
+        assert answer.toast == "已确认，正在执行" and answer.later is not None
+        await answer.later
+        assert not await _exists(pool, project)
+        assert await _card_row(pool) == (ASKER, "button", "confirm", "ok")
 
     run_db(test, monkeypatch, timeout=30)
 

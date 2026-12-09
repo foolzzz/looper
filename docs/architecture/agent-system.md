@@ -862,8 +862,17 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   Manager path and need no new configuration command. Real-model evaluation remains pending maintainer approval.
   See the [operator profile RFC](rfcs/operator-profile-v0.zh-CN.md) for the original compiler design.
 - The reply is Claude's words, then what Looper itself writes to the user in
-  that turn (`Turn.blocks`): a new task's configuration with the question
-  whether to start it, and what an operation needing confirmation does. In a
+  that turn (`Turn.blocks`): a new task's configuration (saying it was started
+  when `looper_task_create(..., start=True)` ran in an operator's direct turn,
+  otherwise with the question whether to start it), and what an operation
+  needing confirmation does. For a clear operator execution/build/fix request on
+  an unambiguous existing project and directory (with no destructive or external
+  side effects), the recommended Manager prompt and `TOOLS_CONTRACT` instruct
+  one-turn creation and start via `looper_task_create(..., start=True)` with a
+  receipt naming the task ID, title, project, and that the user can stop or
+  modify it anytime; 1-step confirmation remains required for new
+  projects/directories, ambiguous targets/requirements, and destructive or
+  external side effects. In a
   group chat (`Turn.group`) a new task or schedule adds only the question
   (「现在开始吗？@我回复「开始」就会启动。」, 「要启用吗？@我回复「启用」就启用…」),
   and nothing once the turn started the task: the configuration (directories,
@@ -7578,11 +7587,17 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
   answers a user's message. `high` runs only after the user confirms: the
   call is registered for its chat (one per chat, a new one replacing it; at
   most 50 chats), Looper adds what it does and 「回复「确认」就执行」 to the
-  reply, and the user's next message in that chat starts with a `[Looper]`
-  note naming its `confirmation_id`. Only in the turn answering that message,
-  within 10 minutes, does `looper_confirm` run it, with the arguments it was
-  asked with; after that turn it lapses. Another chat speaking in between
-  changes nothing. Confirmations live in memory: a restart or `/new` drops
+  reply, and subsequent user messages in that chat start with a `[Looper]`
+  note naming its stable `confirmation_id` for up to 10 minutes
+  (`CONFIRMATION_TTL_SECONDS = 600`). Intervening read-only clarification turns
+  retain the pending confirmation (and keep any associated confirmation card
+  live) with the same `confirmation_id`; it clears immediately on confirmation,
+  explicit cancellation/rejection, a stopped turn, a mutating turn, outside
+  content entering the turn, replacement by a newer confirmation, session
+  reset, or expiry after 600s. Same-turn outside content blocks `looper_confirm`,
+  and unquoted prompt-field/attention confirmations re-check outside content
+  before executing. Another chat speaking in between changes nothing.
+  Confirmations live in memory: a restart or `/new` drops
   them, unless card buttons are on ([Card buttons](#card-buttons)): then each
   is also a `card_actions` row, which a restart brings back and which the
   typed confirmation and the card's 确认 button both claim, so it runs once.
