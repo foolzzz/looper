@@ -9,7 +9,7 @@ import logging
 import math
 import random
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
@@ -50,6 +50,9 @@ STATE_WRITE_TIMEOUT = 5
 TELEGRAM_STOP_WAIT_SECONDS = 5
 # Leave time to cancel workers and close transports before the service backstop.
 STOP_CLEANUP_RESERVE_SECONDS = 0.1
+# Keep the last edit timestamp per message across completed flushes so edit intervals still apply
+# without retaining finished tasks or closures in Gateway._edits.
+_EDIT_HISTORY_MAX = 1000
 
 
 @dataclass
@@ -302,6 +305,7 @@ class Gateway:
         self._app_limits: _AppLimits | None = None
         self.counters = Counters()
         self._edits: dict[str, _Edit] = {}
+        self._edit_last_at: OrderedDict[str, float] = OrderedDict()
         self._outbox_wakes: WeakSet[asyncio.Event] = WeakSet()
 
     @property
@@ -402,6 +406,9 @@ class Gateway:
         tasks = [item.task for item in self._edits.values() if item.task is not None and not item.task.done()]
         await cancel_tasks(tasks)
         self._edits.clear()
+        edit_last_at = getattr(self, "_edit_last_at", None)
+        if edit_last_at is not None:
+            edit_last_at.clear()
 
     async def edit(self, message_id: str, call_with_text):
         if self.breaker.probe_in_flight or (self.breaker.state == 'open' and
@@ -409,26 +416,36 @@ class Gateway:
             raise CircuitOpen('outbound circuit is open')
         item = self._edits.get(message_id)
         if item is None:
-            item = self._edits[message_id] = _Edit(call_with_text)
+            item = self._edits[message_id] = _Edit(
+                call_with_text, last_at=self._edit_last_at.get(message_id, float('-inf')))
         item.call = call_with_text
         if item.task is None or item.task.done():
             async def flush():
-                delay = self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)
-                if delay > 0:
-                    await self.sleep(delay)
-                while True:
-                    call = item.call
-                    async def transmit():
-                        # Rate/slot waits must not shorten the interval between actual edits.
-                        remaining = self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)
-                        if remaining > 0:
-                            await self.sleep(remaining)
-                        item.last_at = self.clock()
-                        return await call()
-                    result = await self.write(WriteKind.EDIT, transmit)
-                    if item.call is call:
-                        return result
-                    await self.sleep(max(0, self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)))
+                try:
+                    delay = self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)
+                    if delay > 0:
+                        await self.sleep(delay)
+                    while True:
+                        call = item.call
+                        async def transmit():
+                            # Rate/slot waits must not shorten the interval between actual edits.
+                            remaining = self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)
+                            if remaining > 0:
+                                await self.sleep(remaining)
+                            item.last_at = self.clock()
+                            return await call()
+                        result = await self.write(WriteKind.EDIT, transmit)
+                        if item.call is call:
+                            return result
+                        await self.sleep(max(0, self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)))
+                finally:
+                    if item.last_at > float('-inf'):
+                        self._edit_last_at[message_id] = item.last_at
+                        self._edit_last_at.move_to_end(message_id)
+                        while len(self._edit_last_at) > _EDIT_HISTORY_MAX:
+                            self._edit_last_at.popitem(last=False)
+                    if self._edits.get(message_id) is item:
+                        del self._edits[message_id]
             item.task = asyncio.create_task(flush())
         return await asyncio.shield(item.task)
 

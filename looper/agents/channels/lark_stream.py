@@ -171,15 +171,21 @@ class SeenEvents:
     def __init__(self) -> None:
         self._ids: OrderedDict[str, None] = OrderedDict()
 
-    def first(self, *ids: str) -> bool:
-        keys = [item for item in ids if item]
-        first = not any(item in self._ids for item in keys)
-        for item in keys:
-            self._ids[item] = None
-            self._ids.move_to_end(item)
+    def seen(self, *ids: str) -> bool:
+        return any(item in self._ids for item in ids if item)
+
+    def remember(self, *ids: str) -> None:
+        for item in ids:
+            if item:
+                self._ids[item] = None
+                self._ids.move_to_end(item)
         while len(self._ids) > 1000:
             self._ids.popitem(last=False)
-        return first
+
+    def first(self, *ids: str) -> bool:
+        is_first = not self.seen(*ids)
+        self.remember(*ids)
+        return is_first
 
 
 @dataclass
@@ -458,12 +464,14 @@ async def _cancel_remaining(tasks: list[asyncio.Task[Any]]) -> None:
 async def stream_events(api: LarkApi, *, seen: SeenEvents | None = None,
                         ping_interval: float | None = None,
                         admit: Callable[[dict], bool] | None = None,
+                        prefilter: Callable[[dict[str, Any]], bool] | None = None,
                         stats: StreamStats | None = None,
                         on_card: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
                         ) -> AsyncIterator[dict[str, Any]]:
-    """Yield messages from one connection, acknowledging frames before delivery. With ``on_card``, a press of a
-    card's button is not yielded: its frame is acknowledged with what ``on_card`` answers, within
-    ``CARD_ANSWER_SECONDS`` (a plain acknowledgement past it)."""
+    """Yield messages from one connection, enqueuing before acknowledging so a full queue is never silently
+    acknowledged as delivered. With ``prefilter``, events that return False are acknowledged and dropped before
+    queueing. With ``on_card``, a press of a card's button is not yielded: its frame is acknowledged with what
+    ``on_card`` answers, within ``CARD_ANSWER_SECONDS`` (a plain acknowledgement past it)."""
     url, config = await api.stream_endpoint()
     service = int(parse_qs(urlsplit(url).query)["service_id"][0])
     interval = _interval(ping_interval if ping_interval is not None else config.get("PingInterval"))
@@ -494,6 +502,12 @@ async def stream_events(api: LarkApi, *, seen: SeenEvents | None = None,
             except TimeoutError:
                 await socket.send(Frame(service=service, headers=[("type", "ping")]).encode())
 
+    async def send_ack(socket: ClientConnection, frame: Frame, start: float, code: int = 200) -> None:
+        ack = replace(frame, headers=[(key, value) for key, value in frame.headers if key != "biz_rt"]
+                      + [("biz_rt", str(int((time.monotonic() - start) * 1000)))],
+                      payload=f'{{"code":{code}}}'.encode())
+        await socket.send(ack.encode())
+
     async def receive(socket: ClientConnection) -> None:
         nonlocal interval, told_legacy
         fragments = _Fragments()
@@ -519,55 +533,65 @@ async def stream_events(api: LarkApi, *, seen: SeenEvents | None = None,
                 if frame.method != 1:
                     logger.debug("Lark stream ignored an unknown frame method")
                     continue
-                assembled, invalid, payload = False, False, None
-                if kind == "event" and on_card is not None:
-                    # A card press is answered in its acknowledgement, so it is read before acknowledging.
-                    assembled = True
-                    try:
-                        payload = fragments.add(frame)
-                    except ValueError:
-                        invalid = True
-                    card = _card_event(payload) if payload is not None else None
-                    if card is not None:
-                        task = asyncio.create_task(answer_card(socket, frame, start, card))
-                        answering.add(task)
-                        task.add_done_callback(answering.discard)
-                        continue
-                ack = replace(frame, headers=[(key, value) for key, value in frame.headers if key != "biz_rt"]
-                              + [("biz_rt", str(int((time.monotonic() - start) * 1000)))], payload=b'{"code":200}')
-                await socket.send(ack.encode())
                 if kind != "event":
+                    await send_ack(socket, frame, start, 200)
                     if kind == "card" and not told_legacy:
                         told_legacy = True
                         logger.info("Lark stream ignored a frame of the old card callback; card buttons are "
                                     "answered as %s events", CARD_EVENT)
                     logger.debug("Lark stream ignored a non-event data frame")
                     continue
-                if invalid:
-                    raise ValueError("invalid frame fragment")
-                if not assembled:
+                try:
                     payload = fragments.add(frame)
+                except ValueError:
+                    await send_ack(socket, frame, start, 200)
+                    raise
                 if payload is None:
+                    await send_ack(socket, frame, start, 200)
                     continue
-                event = _flat_event(payload)
+                if on_card is not None:
+                    # A card press is answered in its acknowledgement, so it is read before acknowledging.
+                    card = _card_event(payload)
+                    if card is not None:
+                        task = asyncio.create_task(answer_card(socket, frame, start, card))
+                        answering.add(task)
+                        task.add_done_callback(answering.discard)
+                        continue
+                try:
+                    event = _flat_event(payload)
+                except (ValueError, TypeError, AttributeError):
+                    await send_ack(socket, frame, start, 200)
+                    raise
                 if event is None:
+                    await send_ack(socket, frame, start, 200)
                     logger.debug("Lark stream ignored a non-message event")
-                elif seen.first(event["event_id"], event["message_id"]):
-                    if admit is not None:
-                        event["admitted"] = admit(event)
-                    if event.get("admitted") is False:
-                        event = {key: event[key] for key in (
-                            "type", "event_id", "message_id", "chat_id", "chat_type", "sender_id",
-                            "sender_type", "mentions", "message_type", "admitted")}
-                        event["content"] = ""
-                    try:
-                        events.put_nowait(event)
-                    except asyncio.QueueFull:
-                        stats.dropped += 1
-                        if stats.dropped == 1 or stats.dropped % 100 == 0:
-                            logger.warning("Lark stream event queue is full; dropped %d events", stats.dropped)
-                else:
+                    continue
+                if prefilter is not None and not prefilter(event):
+                    await send_ack(socket, frame, start, 200)
+                    logger.debug("Lark stream ignored a prefiltered event")
+                    continue
+                if seen.seen(event["event_id"], event["message_id"]):
+                    seen.remember(event["event_id"], event["message_id"])
+                    await send_ack(socket, frame, start, 200)
                     logger.debug("Lark stream ignored a duplicate event")
+                    continue
+                if admit is not None:
+                    event["admitted"] = admit(event)
+                if event.get("admitted") is False:
+                    event = {key: event[key] for key in (
+                        "type", "event_id", "message_id", "chat_id", "chat_type", "sender_id",
+                        "sender_type", "mentions", "message_type", "admitted")}
+                    event["content"] = ""
+                try:
+                    events.put_nowait(event)
+                except asyncio.QueueFull:
+                    stats.dropped += 1
+                    if stats.dropped == 1 or stats.dropped % 100 == 0:
+                        logger.warning("Lark stream event queue is full; dropped %d events", stats.dropped)
+                    await send_ack(socket, frame, start, 500)
+                    continue
+                seen.remember(event["event_id"], event["message_id"])
+                await send_ack(socket, frame, start, 200)
             except (ValueError, TypeError, AttributeError):
                 logger.debug("Lark stream ignored an invalid frame")
 

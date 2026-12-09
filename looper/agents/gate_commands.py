@@ -206,7 +206,8 @@ async def _gate(envelope: MessageEnvelope, number: str, answer: str, *, has_plan
                                     via=f"command:{channel}", end=end, origin=origin,
                                     from_operator=await sender_is_operator(
                                         channel_id, channel, group=_group(channel, context),
-                                        sender=str(context.get("sender_id") or context.get("user_id") or ""))
+                                        sender=str(context.get("sender_id") or context.get("user_id") or ""),
+                                        principal_kind=context.get("sender_kind"), bound=envelope.explicitly_bound_chat)
                                     if chat_origin else not context.get("client"))  # the dashboard: unless a client
     except RequestError as exc:
         if exc.status in (HTTP_404, HTTP_409):

@@ -215,6 +215,11 @@ def test_a_group_chat_is_shown_no_schedule_settings_when_one_is_changed_enabled_
     before and after values, directory, command, requirement or budget, which are the operator's. The change and the
     confirmed enable take effect as from a direct chat."""
     async def test(pool: Any) -> None:
+        from looper.agents.channels import chat_routing
+        from looper.agents.serve import seed_channel_configs
+
+        await seed_channel_configs(pool)
+        await chat_routing.bind_chat("channel-lark", "oc_1", "manager", pool=pool)
         project = await _project(pool, "calc", str(tmp_path))
         await _schedule(project, "nightly", "0 2 * * *", daily_budget_usd=3)
         await _schedule(project, "pull", kind="command", command="exit 0", requirement="")

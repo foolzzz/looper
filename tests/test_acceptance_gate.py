@@ -6,7 +6,7 @@ from itertools import product
 import pytest
 
 from looper.agents.acceptance_checks import CommandCheck
-from looper.agents.acceptance_gate import Gate, current_evidence, gate
+from looper.agents.acceptance_gate import current_evidence, gate
 from looper.agents.tiers.planner_protocol import (
     Decision, DecisionContext, PlanView, ProtocolError, ResultKind, parse_decision,
 )
@@ -115,10 +115,14 @@ def test_no_evidence_and_empty_checks_keep_fixed_baseline_decisions():
             assert tuple(item.value for item in current.offered(True)) == tuple(item.value for item in before.offered(True))
 
 
-@pytest.mark.parametrize(("state", "kind", "offered"), [
-    ("error", "timeout", True), ("error", "budget", False),
+@pytest.mark.parametrize(("state", "kind", "retry_offered", "recheck_offered"), [
+    ("error", "timeout", True, True),
+    ("error", "budget", False, False),
 ])
-def test_recheck_is_not_offered_for_a_spent_step_budget(state, kind, offered):
+def test_retry_and_recheck_are_not_offered_for_a_spent_step_budget(state, kind, retry_offered, recheck_offered):
     current = (evidence(state, error_kind=kind),)
     context = DecisionContext("s1", ResultKind.WORK, True, False, 0, 3, evidence=gate((CHECK,), current, VERSION))
-    assert (Decision.RECHECK in context.allowed()) is offered
+    allowed = context.allowed()
+    assert (Decision.RETRY in allowed) is retry_offered
+    assert (Decision.RECHECK in allowed) is recheck_offered
+    assert Decision.REPLAN in allowed and Decision.FAIL in allowed

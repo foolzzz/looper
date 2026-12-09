@@ -397,6 +397,17 @@ class SubscriptionRuns:
                 if decided is None and chat_settings.delivery_enabled():
                     decided = await self._delivery_decision(run_id, channel, chat)
                     if decided.outcome is not delivery.Outcome.SEND:
+                        if decided.outcome is delivery.Outcome.DIGEST and stream["output_text"]:
+                            from .channels.proactive import store_body
+
+                            await store_body(
+                                turn_metrics.ProactiveRef(turn_metrics.ProactiveSource.SUBSCRIPTION, run_id),
+                                stream["output_text"],
+                                channel_id=builtin_channel_id(channel),
+                                chat=chat,
+                                group=push_target(channel, chat).group,
+                                dedupe_key=f"subscription_run:{run_id}",
+                            )
                         refused = f"delivery {decided.outcome.value}: {decided.reason.value}"
                         logger.info("subscription run %s: %s", run_id, refused)
                         break
@@ -450,7 +461,7 @@ class SubscriptionRuns:
             await self._end(run_id, status="completed", outcome="dashboard_only", advance=True, output=message,
                             summary=f"{message}\n\n(the rest stayed on the dashboard: {refused})", pushed=pushed)
         elif any(state in ("pending", "failed", "sending") for state in states):
-            failed = next(d for d in rows if d["state"] in ("pending", "failed"))
+            failed = next(d for d in rows if d["state"] in ("pending", "failed", "sending"))
             await self._end(run_id, status="failed", outcome="failed", advance=out, output=message, pushed=pushed,
                             error=f"the push to {stream['target_channel']} {stream['target_chat']} failed at message "
                                   f"{failed['segment']} of {len(rows)}: {failed['error'] or 'not sent'}")

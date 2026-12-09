@@ -7,6 +7,7 @@ import asyncio
 import functools
 import json
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -368,7 +369,8 @@ def test_a_typed_confirmation_and_a_press_that_race_run_the_call_exactly_once(
 
 
 @pytest.mark.parametrize(("channel", "channel_id", "chat", "other"), [
-    ("lark_bot", BOT, "oc_dm", "oc_team"), ("telegram", "channel-telegram", "4242", "-1004242")])
+    ("lark_bot", BOT, "oc_dm", "oc_team"), ("lark_bot", BOT, "oc_team", "oc_other"),
+    ("telegram", "channel-telegram", "4242", "-1004242")])
 def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, channel: str, channel_id: str,
                                             chat: str, other: str) -> None:
     """The asker's own token pressed from another chat, from a copy of the card's message, or from a message with
@@ -378,7 +380,23 @@ def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, cha
         await _switch(pool)
         ops = _ops()
         monkeypatch.setitem(card_actions._handlers, "confirmation", ops.press)
-        turn = Turn(channel=channel, chat=chat, message_id="m-ask", sender=ASKER, channel_id=channel_id, speaker=SpeakerKind.OPERATOR)
+        group = chat == "oc_team"
+        if group:
+            from looper.agents.channels import chat_routing
+            from looper.agents.serve import seed_channel_configs
+
+            await seed_channel_configs(pool)
+            await chat_routing.bind_chat(channel_id, chat, "manager", pool=pool)
+        envelope = MessageEnvelope.create(
+            source=channel_address(channel, channel_id), target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
+            payload={"text": "Delete sample", "channel_context": {
+                "chat_id": chat, "chat_type": "group" if group else "p2p", "sender_id": ASKER,
+                "sender_kind": "person"}},
+            metadata={"explicit_chat_binding": True} if group else {})
+        turn = Turn(channel=channel, chat=chat, message_id="m-ask", sender=ASKER, channel_id=channel_id,
+                    speaker=SpeakerKind.OPERATOR, group=group, envelope=envelope)
+        confirmed = AsyncMock(wraps=ops._run_confirmed)
+        monkeypatch.setattr(ops, "_run_confirmed", confirmed)
         ops.begin_turn(turn)
         await ops.call("looper_projects", DELETE)
         ops.end_turn(turn)
@@ -397,6 +415,10 @@ def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, cha
         assert await pool.fetchval("SELECT handled_at FROM card_actions") is None
         answer = await press(chat, "m-card")
         await answer.later
+        confirmed.assert_awaited_once()
+        answered_turn = confirmed.call_args.args[1]
+        assert answered_turn.envelope is envelope
+        assert answered_turn.sender == ASKER and answered_turn.group is group
         assert not await _exists(pool, project)
 
     run_db(test, monkeypatch, timeout=30)
@@ -420,7 +442,7 @@ def test_a_claim_that_waited_for_the_rows_lock_past_the_expiry_does_not_handle_i
             await asyncio.sleep(1.0)  # the claim waits for the lock while the card expires
             assert not claim.done()
             await transaction.rollback()
-            assert await claim is False
+            assert await claim is None
         assert await pool.fetchval("SELECT handled_at FROM card_actions WHERE token = 'tok'") is None
 
     run_db(test, monkeypatch, timeout=30)

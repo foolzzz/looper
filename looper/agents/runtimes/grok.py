@@ -156,6 +156,9 @@ class GrokRuntime(RuntimeAdapter):
     can_interrupt = True  # ACP's ``session/cancel`` (not once the session has fallen back to per turn)
     room_push = RoomPush.STEER
     room_receipt_fallback = False  # Acceptance alone never proves the model saw an interjection.
+    probe_env_vars = ("XAI_BASE_URL", "OPENAI_BASE_URL")
+    default_probe_url = "https://api.x.ai"
+    oauth_probe_url = "https://api.x.ai"
 
     def reported_model(self, event: Mapping[str, Any]) -> str | None:
         if (event.get("type") != "assistant" or event.get("parent_tool_use_id")

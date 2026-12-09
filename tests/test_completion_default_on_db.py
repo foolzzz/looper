@@ -212,10 +212,10 @@ def _web_goal_status(task_id: str, title: str, *, thread: str = THREAD) -> Messa
 
 
 def test_two_task_completion_batch_attributes_each_length_and_link_in_order(monkeypatch, tmp_path) -> None:
-    """Two tasks with distinct stored lengths (1101 and 2202) each get their own length and link in old->new order."""
+    """Two tasks with distinct stored lengths (4101 and 5202) each get their own length and link in old->new order."""
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
     origin_main_completion = _origin_main_completion_events()
-    task_specs = (("t1", "first", 1101), ("t2", "second", 2202))
+    task_specs = (("t1", "first", 4101), ("t2", "second", 5202))
 
     async def run(pool):
         async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
@@ -236,8 +236,8 @@ def test_two_task_completion_batch_attributes_each_length_and_link_in_order(monk
             main_links = origin_main_completion.link_block(rows, base=chat.manager._config.dashboard_url)
             main_body = "\n\n".join(part for part in (REPLY.strip(), main_links) if part)
             first_line, rest_reply = REPLY.split("\n", 1)
-            fact_t1 = "结果共 1101 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t1"
-            fact_t2 = "结果共 2202 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t2"
+            fact_t1 = "结果共 4101 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t1"
+            fact_t2 = "结果共 5202 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t2"
             expected_links = "「first」[/#tasks/t1](/#tasks/t1)\n「second」[/#tasks/t2](/#tasks/t2)"
             assert main_links == expected_links
             expected = f"{first_line}\n{fact_t1}\n{fact_t2}\n{rest_reply}\n\n{expected_links}"
@@ -261,7 +261,7 @@ def test_three_task_completion_batch_expiry_drops_earliest_and_reverses_to_main(
     a captured outbound body from origin/main, so a later change to how the body is joined has to update it."""
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
     origin_main_completion = _origin_main_completion_events()
-    task_specs = (("t1", "first", 1101), ("t2", "second", 2202), ("t3", "third", 3303))
+    task_specs = (("t1", "first", 4101), ("t2", "second", 5202), ("t3", "third", 6303))
 
     async def run(pool):
         async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
@@ -297,13 +297,13 @@ def test_three_task_completion_batch_expiry_drops_earliest_and_reverses_to_main(
             main_links = origin_main_completion.link_block(rows, base=chat.manager._config.dashboard_url)
             main_body = "\n\n".join(part for part in (REPLY.strip(), main_links) if part)
             first_line, rest_reply = REPLY.split("\n", 1)
-            fact_t2 = "结果共 2202 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t2"
-            fact_t3 = "结果共 3303 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t3"
+            fact_t2 = "结果共 5202 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t2"
+            fact_t3 = "结果共 6303 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t3"
             expected = f"{first_line}\n{fact_t2}\n{fact_t3}\n{rest_reply}\n\n{main_links}"
             text = reply.payload["text"]
             assert text == expected
             assert text.encode() == expected.encode()
-            assert "1101" not in text
+            assert "4101" not in text
             assert [line for line in text.split("\n") if line.startswith("结果共 ")] == [fact_t2, fact_t3]
             assert "规划者的说明：" not in text
             stripped = text.replace(f"{fact_t2}\n{fact_t3}\n", "", 1)
@@ -355,7 +355,7 @@ def test_completion_turn_without_chat_notice_target_but_with_web_thread_delibera
             await pool.execute(
                 "INSERT INTO task_steps (id, task_id, step_index, instruction, status, result) "
                 "VALUES ('step-long', 't1', 0, 'deliver', 'verified', $1::jsonb)",
-                json.dumps({"summary": "x" * 1500}))
+                json.dumps({"summary": "x" * 4500}))
             envelope = _goal_status(thread=THREAD, notice=None)
             assert "notice" not in envelope.payload
             assert envelope.metadata["origin_thread"] == THREAD
@@ -366,7 +366,7 @@ def test_completion_turn_without_chat_notice_target_but_with_web_thread_delibera
             main_links = origin_main_completion.link_block(rows, base=chat.manager._config.dashboard_url)
             main_body = "\n\n".join(part for part in (REPLY.strip(), main_links) if part)
             first_line, rest_reply = REPLY.split("\n", 1)
-            fact = "结果共 1500 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t1"
+            fact = "结果共 4500 个字符，没有随这条消息发送，完整文本在任务页：/#tasks/t1"
             expected = f"{first_line}\n{fact}\n{rest_reply}\n\n[/#tasks/t1](/#tasks/t1)"
             text = reply.payload["text"]
             assert reply.payload == {"text": expected, "chat_session_id": THREAD}

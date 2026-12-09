@@ -26,13 +26,15 @@ class BotTransport:
     kind = LarkTransportKind.BOT
 
     def __init__(self, app_id: str, app_secret: str, *, base_url: str | None = None,
-                 admit: Callable[[dict[str, Any]], bool] | None = None) -> None:
+                 admit: Callable[[dict[str, Any]], bool] | None = None,
+                 prefilter: Callable[[dict[str, Any]], bool] | None = None) -> None:
         from .lark_api import LarkApi
         from .lark_stream import SeenEvents, StreamStats
 
         self._api = LarkApi(app_id, app_secret, **({"base_url": base_url} if base_url is not None else {}))
         self._seen = SeenEvents()
         self._admit = admit
+        self._prefilter = prefilter
         self._stats = StreamStats()
         # Answers a press of a card's button on the long connection (``LarkChannelAdapter._card_action``).
         self.on_card: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
@@ -107,6 +109,7 @@ class BotTransport:
         from .lark_stream import stream_events
 
         return stream_events(self._api, seen=self._seen, admit=self._admit, stats=self._stats,
+                             **({"prefilter": self._prefilter} if self._prefilter is not None else {}),
                              **({"on_card": self.on_card} if self.on_card is not None else {}))
 
     async def names(self, open_ids: Iterable[str]) -> dict[str, str]:
@@ -137,9 +140,23 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
         return sender_id in allowlist.ids or (decision is not None and (sender_id in decision.senders or (event.get("chat_type") == "group"
                     and decision.explicit and decision.sender_policy == "chat")))
 
+    def prefilter(event: dict[str, Any]) -> bool:
+        """Drop group chatter that does not @-mention this bot and own-bot echoes before the stream queue."""
+        chat_type = event.get("chat_type")
+        if chat_type not in {"p2p", "group"}:
+            return False
+        if bot_open_id and event.get("sender_id") == bot_open_id:
+            return False
+        if chat_type == "group":
+            mentions = event.get("mentions")
+            if not bot_open_id or not isinstance(mentions, list):
+                return False
+            return any(isinstance(m, dict) and m.get("id") == bot_open_id for m in mentions)
+        return True
+
     config = stored_config(config)
     transport = BotTransport(config["app_id"], app_secret, base_url=base_url or BASE_URLS[config["domain"]],
-                             admit=admit)
+                             admit=admit, prefilter=prefilter)
     adapter = LarkChannelAdapter(channel_type="lark_bot", transport=transport, runtime_root=runtime_root,
                               allowlist=allowlist, on_rejected=on_rejected, bot_open_id=bot_open_id, bot_app_id=config["app_id"], backoff=True,
                               channel_id=channel_id, manager_id=manager_id, manager_running=manager_running,

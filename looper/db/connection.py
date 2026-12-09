@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
+import os
 import re
 import time
 from collections.abc import AsyncIterator, Callable
@@ -21,7 +23,14 @@ from .timing import record_query
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_POOL_MIN_SIZE = 2
+DEFAULT_POOL_MAX_SIZE = 20
+DEFAULT_ACQUIRE_TIMEOUT = 30.0
+POOL_MAX_SIZE_ENV = "LOOPER_DB_POOL_MAX_SIZE"
+ACQUIRE_TIMEOUT_ENV = "LOOPER_DB_ACQUIRE_TIMEOUT"
+
 _pool: asyncpg.Pool | None = None
+_acquire_timeout: float = DEFAULT_ACQUIRE_TIMEOUT
 _fenced = False
 # Degraded control plane (lock unconfirmed): every transaction a pooled connection starts is read-only.
 _read_only = False
@@ -65,19 +74,71 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
     conn.add_query_logger(record_query)
 
 
-async def init_pool(dsn: str, *, min_size: int = 2, max_size: int = 10) -> asyncpg.Pool:
+class _BoundedPool(asyncpg.Pool):
+    """An asyncpg Pool whose acquire() enforces a bounded default timeout."""
+
+    __slots__ = ()
+
+    def acquire(self, *, timeout: float | None = None):
+        return super().acquire(timeout=_acquire_timeout if timeout is None else timeout)
+
+
+def resolved_pool_max_size(max_size: int | None = None, *, min_size: int = DEFAULT_POOL_MIN_SIZE) -> int:
+    if max_size is not None:
+        if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size < 1:
+            raise ValueError("db pool max_size must be a positive integer")
+        if max_size < min_size:
+            raise ValueError(f"db pool max_size ({max_size}) must be >= min_size ({min_size})")
+        return max_size
+    raw = (os.environ.get(POOL_MAX_SIZE_ENV) or "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            raise ValueError(f"{POOL_MAX_SIZE_ENV} must be an integer from 1 to 200") from None
+        if not 1 <= parsed <= 200:
+            raise ValueError(f"{POOL_MAX_SIZE_ENV} must be an integer from 1 to 200")
+        return parsed
+    return max(DEFAULT_POOL_MAX_SIZE, min_size)
+
+
+def resolved_acquire_timeout(timeout: float | None = None) -> float:
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("db pool acquire_timeout must be a positive finite number")
+        return float(timeout)
+    raw = (os.environ.get(ACQUIRE_TIMEOUT_ENV) or "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            raise ValueError(f"{ACQUIRE_TIMEOUT_ENV} must be a positive finite number") from None
+        if not math.isfinite(parsed) or parsed <= 0:
+            raise ValueError(f"{ACQUIRE_TIMEOUT_ENV} must be a positive finite number")
+        return parsed
+    return DEFAULT_ACQUIRE_TIMEOUT
+
+
+async def init_pool(dsn: str, *, min_size: int = DEFAULT_POOL_MIN_SIZE, max_size: int | None = None,
+                    acquire_timeout: float | None = None) -> asyncpg.Pool:
     """The pool for ``dsn``, the ops file's ``database.url`` (``looper.ops_config``)."""
-    global _pool
+    global _pool, _acquire_timeout
     if _fenced:
         raise PoolFencedError(_FENCED_MESSAGE)
-    pool = await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size,
+    effective_max = resolved_pool_max_size(max_size, min_size=min_size)
+    effective_min = min(min_size, effective_max) if max_size is None else min_size
+    effective_timeout = resolved_acquire_timeout(acquire_timeout)
+    pool = await asyncpg.create_pool(dsn, min_size=effective_min, max_size=effective_max,
                                      init=_init_connection, setup=_check_connection_fence)
     # Loss can happen while create_pool is connecting, before _pool exists.
     if _fenced:
         pool.terminate()
         raise PoolFencedError(_FENCED_MESSAGE)
+    _acquire_timeout = effective_timeout
+    if type(pool) is asyncpg.Pool:
+        pool.__class__ = _BoundedPool
     _pool = pool
-    logger.info("database pool created (%s connections)", max_size)
+    logger.info("database pool created (%s connections, acquire_timeout=%.1fs)", effective_max, effective_timeout)
     return _pool
 
 
@@ -129,7 +190,9 @@ def get_pool() -> asyncpg.Pool:
 @asynccontextmanager
 async def transaction(*, on_commit: Callable[[], None] | None = None) -> AsyncIterator[asyncpg.Connection]:
     """Commit on exit; notify synchronously before releasing the pooled connection."""
-    async with get_pool().acquire() as conn:
+    pool = get_pool()
+    acq = pool.acquire(timeout=_acquire_timeout) if isinstance(pool, asyncpg.Pool) else pool.acquire()
+    async with acq as conn:
         async with conn.transaction():
             yield conn
         if on_commit is not None:
@@ -1569,7 +1632,7 @@ async def ensure_schema(pool: asyncpg.Pool | asyncpg.Connection | None = None) -
 @asynccontextmanager
 async def _connection(pool: asyncpg.Pool | asyncpg.Connection) -> AsyncIterator[asyncpg.Connection]:
     if isinstance(pool, asyncpg.Pool):
-        async with pool.acquire() as conn:
+        async with pool.acquire(timeout=_acquire_timeout) as conn:
             yield conn
     else:
         yield pool

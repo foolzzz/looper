@@ -130,7 +130,9 @@ async def route(envelope: MessageEnvelope, *, has_planner: Any, bus: MessageBus,
                                         has_planner=has_planner(task_id), bus=bus, source=source, via=channel,
                                         end=end, origin=origin, from_operator=await sender_is_operator(
                                             channel_id, channel, group=_group(channel, context),
-                                            sender=str(context.get("sender_id") or context.get("user_id") or "")))
+                                            sender=str(context.get("sender_id") or context.get("user_id") or ""),
+                                            principal_kind=context.get("sender_kind"),
+                                            bound=envelope.explicitly_bound_chat))
         except RequestError as exc:
             if exc.status != HTTP_409:
                 logger.info("a %s reply to gate %s of task %s was refused: %s", channel, label, task_id, exc)

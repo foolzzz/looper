@@ -67,6 +67,10 @@ def test_tasks_ending_within_the_window_are_told_in_one_turn(monkeypatch, tmp_pa
         async with _manager(pool, tmp_path, monkeypatch, [ResponseScript(events=text_events(REPLY, usage=USAGE))]) \
                 as chat:
             await _tasks(pool, tmp_path, "t1", "t2", "t3")
+            # Keep a concurrent running task on the same chat so the 60s batching window stays open.
+            project_id = await pool.fetchval("SELECT project_id FROM tasks WHERE id = 't1'")
+            await tasks.create_task(task_id="t4", requirement="r", project_id=project_id, work_dir=str(tmp_path),
+                                    status="running", title="calc t4", pool=pool, origin_thread=THREAD)
             for task_id in ("t1", "t2", "t3"):
                 await chat.manager._handle(_end(task_id))
             service = _service(chat.bus)
@@ -83,6 +87,19 @@ def test_tasks_ending_within_the_window_are_told_in_one_turn(monkeypatch, tmp_pa
                 "「calc t1」[/#tasks/t1", "「calc t2」[/#tasks/t2", "「calc t3」[/#tasks/t3"]
             rows = await _events(pool)
             assert {row["state"] for row in rows} == {"delivered"} and len({row["batch"] for row in rows}) == 1
+
+    run_db(run, monkeypatch, timeout=60)
+
+
+def test_single_task_completion_wakes_immediately_without_window_wait(monkeypatch, tmp_path):
+    async def run(pool):
+        async with _manager(pool, tmp_path, monkeypatch, []) as chat:
+            await _tasks(pool, tmp_path, "t1")
+            await chat.manager._handle(_end("t1"))
+            service = _service(chat.bus)
+            assert await service.run_once(now=_later(0)) == 1
+            (due,) = _wakes(chat.bus)
+            assert due.payload == {"manager_id": "manager", "channel_id": "channel-web", "chat": THREAD}
 
     run_db(run, monkeypatch, timeout=60)
 
@@ -194,7 +211,7 @@ def test_after_a_restart_pending_events_are_told_and_a_stopped_managers_running_
                 await until(lambda: chat.bus.get_queue("channel-web").qsize() == 1, "the cut-off turn's notice")
                 (notice,) = _drain(chat.bus, "channel-web")
                 assert notice.payload["text"] == web_end_text("completed", "calc t1", "## Done\nadd and sub pass")
-                await service.run_once(now=_later(61))
+                await until(lambda: chat.bus.get_queue("manager").qsize() == 1, "the pending task's wake-up")
                 (due,) = _wakes(chat.bus)
                 assert due.payload == {"manager_id": "manager", "channel_id": "channel-web", "chat": THREAD}
             finally:

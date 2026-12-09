@@ -56,7 +56,7 @@ def _effective(*items):
 ], ids=["operator", "missing-kind", "bot-not-operator", "no-operator-id", "person-override", "bot-override",
         "bot-default-null", "bot-legacy", "person-legacy", "person-default-null", "unbound", "operator-first"])
 def test_resolve(sender, kind, operator, config, expected, audience):
-    result = scopes.resolve(sender=sender, sender_kind=kind, operator_id=operator, config=config)
+    result = scopes.resolve_scope(sender=sender, sender_kind=kind, operator_id=operator, config=config)
     assert result == scopes.Resolved(expected, audience, kind or BOT, config.legacy_allowed)
 
 
@@ -71,8 +71,8 @@ def test_resolved_rejects(scope, audience, legacy):
 @pytest.mark.parametrize("scope", ["full", "legacy"])
 def test_resolved_rejects_override(scope):
     with pytest.raises(scopes.ScopeInvariantViolation):
-        scopes.resolve(sender="member", sender_kind=PERSON, operator_id=None,
-                       config=_config(override={"member": scopes.Override("member", PERSON, scope)}))
+        scopes.resolve_scope(sender="member", sender_kind=PERSON, operator_id=None,
+                             config=_config(override={"member": scopes.Override("member", PERSON, scope)}))
 
 
 @pytest.mark.parametrize("scope,audience,items,mode,reason", [
