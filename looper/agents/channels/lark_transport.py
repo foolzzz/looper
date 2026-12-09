@@ -96,6 +96,7 @@ class LarkTransport(Protocol):
                     idempotency_key: str | None = None, return_id: bool = False,
                     reply_in_thread: bool = False) -> str | None: ...
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None: ...
+    async def delete(self, message_id: str) -> None: ...
     async def react(self, message_id: str) -> None: ...
     async def download(self, message_id: str, ref: ResourceRef, part: Path, *, max_bytes: int) -> None: ...
     def events(self) -> AsyncIterator[dict[str, Any]]: ...
@@ -108,7 +109,7 @@ class LarkTransport(Protocol):
 # transport write cannot silently bypass the gateway even before it is added to the protocol.
 # The card writes of a transport that has cards (``CliTransport``, ``BotTransport``), gated like the text writes.
 LARK_CARD_WRITE_METHODS: frozenset[str] = frozenset({'send_card', 'reply_card', 'update_card'})
-LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'react'}) | LARK_CARD_WRITE_METHODS
+LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'delete', 'react'}) | LARK_CARD_WRITE_METHODS
 _LARK_READ_ATTRIBUTES = frozenset({'download', 'events', 'names', 'available', 'consumer_started',
                                  'get_message', 'list_messages', 'list_threads', 'list_thread_messages',
                                  'chat_mode'})  # card authorization checks whether the source chat is direct
@@ -590,6 +591,9 @@ class CliTransport:
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
         await lark_cli.run(lark_cli.edit_command(message_id, text=text, markdown=markdown, profile=self._profile))
 
+    async def delete(self, message_id: str) -> None:
+        await lark_cli.run(lark_cli.delete_command(message_id, profile=self._profile))
+
     async def react(self, message_id: str) -> None:
         await lark_cli.run(lark_cli.reaction_command(message_id, profile=self._profile))
 
@@ -906,6 +910,14 @@ class GatedLarkTransport:
         if not self._enabled():
             return await self.inner.edit(message_id, **kwargs)
         await self.gateway.edit(message_id, lambda: self.inner.edit(message_id, **kwargs))
+
+    async def delete(self, message_id: str) -> None:
+        from .outbound import WriteKind
+
+        await self._wait_for_startup("delete")
+        if not self._enabled():
+            return await self.inner.delete(message_id)
+        await self.gateway.write(WriteKind.DELETE, lambda: self.inner.delete(message_id))
 
     async def aclose(self) -> None:
         await self.gateway.stop()

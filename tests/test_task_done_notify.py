@@ -535,11 +535,14 @@ def test_a_lark_group_task_is_answered_and_told_in_the_group(
     # Each message was seen at once, and its status message and answer reply to it.
     assert sorted(argv[6] for argv in calls if argv[:3] == ["im", "reactions", "create"]) == ["om_in1", "om_in2"]
     replies = [argv for argv in calls if "+messages-reply" in argv]
-    assert {argv[5] for argv in replies} == {"om_in1", "om_in2"}
-    assert [argv[6] for argv in replies] == ["--text", "--markdown", "--text", "--markdown"]
+    assert [argv[5] for argv in replies] == ["om_in1", "om_in2"]
+    assert [argv[6] for argv in replies] == ["--text", "--text"]
+    # Single-bubble finalization: each turn's status reply is edited in place with the final Markdown answer.
+    edits = [argv for argv in calls if "+messages-edit" in argv and argv[6] == "--markdown"]
+    assert [argv[5] for argv in edits] == ["om_r0001", "om_r0002"]
     # The answers show the group the question whether to start the task, never its configuration; once it started,
     # nothing is added.
-    answers = {argv[5]: argv[7] for argv in replies if argv[6] == "--markdown"}
+    answers = {"om_in1": edits[0][7], "om_in2": edits[1][7]}
     assert answers["om_in1"].endswith(f"\n\n{GROUP_START_QUESTION}")
     assert not any(word in answer for answer in answers.values()
                    for word in ("任务已创建", "- 目录：", "- 项目：", "- Planner：", START_QUESTION))

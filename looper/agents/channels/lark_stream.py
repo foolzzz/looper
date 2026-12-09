@@ -467,11 +467,14 @@ async def stream_events(api: LarkApi, *, seen: SeenEvents | None = None,
                         prefilter: Callable[[dict[str, Any]], bool] | None = None,
                         stats: StreamStats | None = None,
                         on_card: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
+                        persist: Callable[[dict[str, Any]], Awaitable[bool]] | None = None,
+                        connected: asyncio.Event | None = None,
                         ) -> AsyncIterator[dict[str, Any]]:
-    """Yield messages from one connection, enqueuing before acknowledging so a full queue is never silently
-    acknowledged as delivered. With ``prefilter``, events that return False are acknowledged and dropped before
-    queueing. With ``on_card``, a press of a card's button is not yielded: its frame is acknowledged with what
-    ``on_card`` answers, within ``CARD_ANSWER_SECONDS`` (a plain acknowledgement past it)."""
+    """Yield messages from one connection, persisting (when ``persist`` is given) and enqueuing before
+    acknowledging so a full queue or failed persistence is never silently acknowledged as delivered. With
+    ``prefilter``, events that return False are acknowledged and dropped before queueing. With ``on_card``,
+    a press of a card's button is not yielded: its frame is acknowledged with what ``on_card`` answers, within
+    ``CARD_ANSWER_SECONDS`` (a plain acknowledgement past it)."""
     url, config = await api.stream_endpoint()
     service = int(parse_qs(urlsplit(url).query)["service_id"][0])
     interval = _interval(ping_interval if ping_interval is not None else config.get("PingInterval"))
@@ -582,14 +585,33 @@ async def stream_events(api: LarkApi, *, seen: SeenEvents | None = None,
                         "type", "event_id", "message_id", "chat_id", "chat_type", "sender_id",
                         "sender_type", "mentions", "message_type", "admitted")}
                     event["content"] = ""
+                if events.full():
+                    stats.dropped += 1
+                    if stats.dropped == 1 or stats.dropped % 100 == 0:
+                        logger.warning("Lark stream event queue is full; dropped %d events", stats.dropped)
+                    await send_ack(socket, frame, start, 500)
+                    continue
+                if persist is not None:
+                    try:
+                        accepted = await persist(event)
+                    except Exception:
+                        logger.warning("Lark stream could not persist event before ack", exc_info=True)
+                        await send_ack(socket, frame, start, 500)
+                        continue
+                    if not accepted:
+                        seen.remember(event["event_id"], event["message_id"])
+                        await send_ack(socket, frame, start, 200)
+                        logger.debug("Lark stream ignored an already-persisted duplicate event")
+                        continue
                 try:
                     events.put_nowait(event)
                 except asyncio.QueueFull:
                     stats.dropped += 1
                     if stats.dropped == 1 or stats.dropped % 100 == 0:
                         logger.warning("Lark stream event queue is full; dropped %d events", stats.dropped)
-                    await send_ack(socket, frame, start, 500)
-                    continue
+                    if persist is None:
+                        await send_ack(socket, frame, start, 500)
+                        continue
                 seen.remember(event["event_id"], event["message_id"])
                 await send_ack(socket, frame, start, 200)
             except (ValueError, TypeError, AttributeError):
@@ -601,6 +623,8 @@ async def stream_events(api: LarkApi, *, seen: SeenEvents | None = None,
             async with connect(url, proxy=None, max_size=_MAX_BYTES, open_timeout=20, ping_interval=None,
                                logger=_wire_logger) as socket:
                 logger.info("Lark stream connected")
+                if connected is not None:
+                    connected.set()
                 tasks = [asyncio.create_task(receive(socket)), asyncio.create_task(ping(socket))]
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
@@ -608,6 +632,8 @@ async def stream_events(api: LarkApi, *, seen: SeenEvents | None = None,
         except (OSError, WebSocketException, TimeoutError) as exc:
             raise ConnectionError(f"the Lark stream connection failed: {type(exc).__name__}") from None
         finally:
+            if connected is not None:
+                connected.clear()
             try:
                 await _cancel_remaining([*tasks, *answering])
             finally:
