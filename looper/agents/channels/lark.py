@@ -2011,7 +2011,8 @@ class LarkChannelAdapter(ChannelAdapter):
                     if admitted is not False and self._resolve_chat is not None else None)
         if not group and decision is not None:
             decision = replace(decision, sender_policy=SenderPolicy.LISTED)
-        bot = event.get("sender_type") in {"app", "bot"}
+        sender_type = event.get("sender_type")
+        bot = sender_type in ("app", "bot")
         log_refusal = True
         if bot:
             now = monotonic()
@@ -2063,6 +2064,8 @@ class LarkChannelAdapter(ChannelAdapter):
             manager_id, explicit = decision.manager_id, decision.explicit
             silent = decision.action is RouteAction.SILENT
             if not silent:
+                if group and explicit:
+                    metadata["explicit_chat_binding"] = True
                 metadata["channel_thread_id"] = channel_thread_id(self.channel_id, chat_id, manager_id, self._manager_id)
                 metadata["channel_manager_id"] = self._manager_id
             await observe_chat(self.channel_id, chat_id, suppressed=silent)
@@ -2129,7 +2132,14 @@ class LarkChannelAdapter(ChannelAdapter):
         correlation_id = str(_uuid.uuid4())
         self._correlation_chat[correlation_id] = chat_id
         context = {"chat_id": chat_id, "chat_type": "group" if group else "p2p", "sender_id": sender_open_id or "",
-                   "message_id": message_id, "sender_kind": "bot" if bot else "person"}
+                   "message_id": message_id}
+        if not group:
+            # A private chat records a person unless the sender is an app or a bot, including when the type is missing.
+            context["sender_kind"] = "bot" if bot else "person"
+        elif sender_type == "user":
+            context["sender_kind"] = "person"
+        elif bot:
+            context["sender_kind"] = "bot"
         # What the message replies to: the message it answers and the first of its thread (a gate's messages).
         for key in ("reply_to", "root_id", "thread_id"):
             if isinstance(ref := event.get(key), str) and ref:

@@ -63,7 +63,7 @@ from ...db import card_actions as db_cards
 from ...db import ledger as db_ledger, manager_actions as db_actions, managers as db_managers, tasks as db_tasks, workflows as db_workflows
 from ..managers_api import DEFAULT_MANAGER_ID, ManagerDefinition, ManagerTools, TaskPolicy, TaskScope
 from ..message import BOT_CHANNEL_TYPES, MessageEnvelope, builtin_channel_id
-from ..operator_identity import is_operator, operator_sender_id
+from ..operator_identity import is_operator, may_act_in_bound_group, operator_sender_id
 from ..chat_scopes import ScopeAudience
 from .. import session_routing, session_visibility, chat_scopes
 from ..reminders import reminders_on
@@ -480,6 +480,8 @@ class ManagerOps:
         listed only in such a turn, never with no turn running."""
         turn = (turn or self._turn) if session_key is None else (
             self._session_turns.get(session_key) or Turn(channel=None, chat=None))
+        if await self._group_chat_only(turn):
+            return []
         key = session_key if session_key is not None else self._session_of(turn)
         policy = session_visibility.for_session(self.route_of(key), manager_id=self._scope.manager_id)
         if policy is not None and policy is not session_visibility.CLIENT_ALLOWLIST:
@@ -495,7 +497,40 @@ class ManagerOps:
         if any(_audience(tool) is Audience.OPERATOR for tool in tools) and not (
                 turn is not None and await _operator_turn(turn)):
             tools = [tool for tool in tools if _audience(tool) is Audience.ANY]
+        if turn is not None:
+            tools = [tool for tool in tools if not _private_group_tool(tool, turn)]
         return [task_directory_tool(project_tool(tool)).listing() for tool in tools]
+
+    async def _group_chat_only(self, turn: Turn | None) -> bool:
+        if turn is None or not turn.group or self._scope.manager_id != DEFAULT_MANAGER_ID:
+            return False
+        was_bound = isinstance(turn.envelope, MessageEnvelope) and turn.envelope.explicitly_bound_chat
+        if turn.speaker is SpeakerKind.OPERATOR:
+            return False
+        from ...db import capability_sets, chat_bindings
+
+        if not turn.channel_id or not turn.chat:
+            return was_bound
+        try:
+            if (was_bound or turn.principal is not None) and await _operator_turn(turn):
+                return False
+            config = await chat_bindings.scope_config(turn.channel_id, turn.chat, self._scope.manager_id)
+        except Exception:
+            return was_bound
+        if not config.bound:
+            return was_bound
+        try:
+            raw_kind = _envelope_sender_kind(turn)
+            kind = chat_scopes.PrincipalKind(raw_kind) if raw_kind in ("person", "bot") else None
+            resolved = chat_scopes.resolve_scope(sender=turn.sender, sender_kind=kind, operator_id=None, config=config)
+            if resolved.scope_id != chat_scopes.LEGACY:
+                return True
+            current = await capability_sets.current([resolved.scope_id])
+            _, raw_items = current[resolved.scope_id]
+            items = chat_scopes.parse_items(raw_items, scope=resolved.scope_id)
+            return not any(isinstance(item, chat_scopes.Shell) for item in items)
+        except Exception:
+            return True
 
     def _session_of(self, turn: Turn | None) -> str:
         return next((key for key, active in self._session_turns.items() if active is turn), MAIN_SESSION)
@@ -583,6 +618,19 @@ class ManagerOps:
             return _error(ErrorCode.FORBIDDEN, "this turn belongs to another session; the call did not run")
         key = session_key if session_key is not None else self._binding_sessions.get(
             binding or "", self._session_of(bound or self._turn))
+        enforced = (chat_settings.stop_enabled() or session_routing.routes(self._scope.manager_id)
+                    or bool(self._routed_turns) or session_key not in (None, MAIN_SESSION))
+        active = bound if enforced else self._turn
+        if active is None:
+            active = self._session_turns.get(key)
+        if active is not None and await self._group_chat_only(active):
+            tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+            if tool is not None:
+                await self._record(active, tool, {}, tool.risk, "error", error_code=ErrorCode.FORBIDDEN.value,
+                                   result={"reason": "operator_only"})
+            speaker = active.speaker.value if active.speaker is not None else "unknown"
+            logger.info("group tool refused: chat=%s speaker=%s tool=%s", active.chat, speaker, name)
+            return _error(ErrorCode.FORBIDDEN, _OPERATOR_ONLY_MESSAGE)
         route = self.route_of(key)
         policy = session_visibility.for_session(route, manager_id=self._scope.manager_id)
         if policy is session_visibility.CLIENT_ALLOWLIST and name not in policy.tools:
@@ -619,8 +667,6 @@ class ManagerOps:
                                                    f"Manager's tools are: {', '.join(self._scope.tools)}")
             return _error(ErrorCode.INVALID, f"no tool {name!r}; the tools are: {', '.join(self._scope.tools)}")
         # With session routing on, sessions run in parallel: a call belongs only to the turn its binding names.
-        enforced = (chat_settings.stop_enabled() or session_routing.routes(self._scope.manager_id)
-                    or bool(self._routed_turns) or session_key not in (None, MAIN_SESSION))
         bound = self._bindings.get(binding) if binding else None
         self._observe_turn(name, binding, bound, enforced=enforced)
         turn = (bound if enforced else self._turn) or Turn(channel=None, chat=None)
@@ -646,7 +692,9 @@ class ManagerOps:
                     raise _OperatorOnly(turn)
             if tool.name == memory_tools.TOOL_NAME and turn.autonomous:
                 raise OpError(ErrorCode.NEEDS_USER_TURN, "a memory proposal needs the user's own turn")
-            if _audience(tool) is Audience.OPERATOR and not await _operator_turn(turn):
+            if _audience(tool) is Audience.OPERATOR and (
+                    _private_group_tool(tool, turn)
+                    or not await _operator_turn(turn)):
                 raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, tool).refusal)
             _check_answering(turn)
             matched_turn = turn if enforced else bound
@@ -808,17 +856,29 @@ class ManagerOps:
                                              "answering the user's very next message, within "
                                              f"{CONFIRMATION_SECONDS // 60} minutes; run the tool again to ask again")
         if pending.card is None:
+            # No card: the same decision as the button, against a binding read now, then run.
+            if not await group_confirmation_may_run(
+                    pending, turn, manager_id=self._scope.manager_id, confirm=True, claim_card=False):
+                raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, pending.tool).refusal)
             del self._pending[turn.chat_key]
         else:
             # Claim its card before it leaves memory: a press meanwhile still finds it waiting, so it loses the claim
-            # instead of taking the confirmation for lapsed (then neither would run it).
-            claimed = await db_cards.claim(pending.card, by=turn.sender, via="typed", choice="confirm",
-                                           outcome="running")
-            if self._pending.get(turn.chat_key) is pending:
-                del self._pending[turn.chat_key]
+            # instead of taking the confirmation for lapsed (then neither would run it). The claim is the same
+            # transactional decision the button uses.
+            claimed = await group_confirmation_may_run(
+                pending, turn, manager_id=self._scope.manager_id, confirm=True, claim_card=True,
+                by=turn.sender, via="typed", choice="confirm", outcome="running")
             if not claimed:
+                current = await db_cards.get(pending.card)
+                if (current is not None and current.get("handled_at") is None and not current.get("expired")
+                        and _confirmation_requires_binding(pending)):
+                    raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, pending.tool).refusal)
+                if self._pending.get(turn.chat_key) is pending:
+                    del self._pending[turn.chat_key]
                 raise OpError(ErrorCode.CONFLICT, f"the user already answered confirmation {confirmation_id} with "
                                                   "its card's buttons; it does not run again")
+            if self._pending.get(turn.chat_key) is pending:
+                del self._pending[turn.chat_key]
         watch = receipts.Watch()
         try:
             result = await self._run_confirmed(pending, turn, watch)
@@ -841,6 +901,9 @@ class ManagerOps:
             except OpError:
                 raise OpError(ErrorCode.FORBIDDEN, "the operation was not run: this Manager may no longer do "
                                                    "it") from None
+            if _private_group_tool(tool, turn) or (
+                    turn.group and _audience(tool) is Audience.OPERATOR and not await _operator_turn(turn)):
+                raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, tool).refusal)
             answer = await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
                                                      confirmation=pending.confirmation, mark_task=self._mark_task), watch)
             result = _plain(answer)
@@ -942,8 +1005,21 @@ class ManagerOps:
             await db_cards.lapse([row["token"]])
             return card_actions.Answer(card_actions.HANDLED, card=card.settled(card_actions.HANDLED))
         confirm = choice == "confirm"
-        if not await db_cards.claim(row["token"], by=event.presser, via="button", choice=choice,
-                                    outcome="running" if confirm else "cancelled"):
+        # The button asks the same function as both typed paths. A card is decided by the transactional claim.
+        allowed = await group_confirmation_may_run(
+            pending, pending.asker or Turn(channel=key[0], chat=key[2], channel_id=key[1]),
+            manager_id=self._scope.manager_id, confirm=confirm, claim_card=True, by=event.presser, via="button",
+            choice=choice, outcome="running" if confirm else "cancelled",
+            press_location=(row.get("chat"), row.get("message_id")))
+        if not allowed:
+            if confirm and _confirmation_requires_binding(pending):
+                current = await db_cards.get(row["token"])
+                # Still unanswered: the binding check refused the claim. An expired card, or one someone else
+                # handled, keeps the handled reply.
+                if current is not None and current.get("handled_at") is None and not current.get("expired"):
+                    refusal = cast(RestrictedTool, pending.tool).refusal
+                    text = f"❌ 没有执行：{refusal}"
+                    return card_actions.Answer(text, "error", card=card.settled(text))
             return card_actions.Answer(card_actions.HANDLED, card=card.settled(card_actions.HANDLED))
         if self._pending.get(key) is pending:  # type: ignore[arg-type]
             del self._pending[key]  # type: ignore[arg-type]
@@ -954,7 +1030,8 @@ class ManagerOps:
             self._note_button(key, event.presser, pending.id, "it was cancelled; it did not run")  # type: ignore[arg-type]
             return card_actions.Answer("已取消", card=card.settled("已取消，没有执行。"))
         asker = pending.asker or Turn(channel=key[0], chat=key[2], channel_id=key[1])
-        turn = Turn(channel=asker.channel, chat=asker.chat, message_id=pending.asked_in or f"card:{row['token']}",
+        chat = cast(db_cards.ClaimedCard, allowed).chat or asker.chat
+        turn = Turn(channel=asker.channel, chat=chat, message_id=pending.asked_in or f"card:{row['token']}",
                     sender=event.presser, group=asker.group, envelope=asker.envelope, channel_id=asker.channel_id,
                     client_id=asker.client_id, client_name=asker.client_name,
                     # The presser is who the press check let in; their class is the asker's only when they are the asker.
@@ -1715,14 +1792,19 @@ class _NotInitiator(OpError):
                          "it was not run and nothing waits for confirmation; tell the speaker")
 
 
+_OPERATOR_ONLY_MESSAGE = (
+    "only the operator can authorize this: it was not run and nothing waits for confirmation; "
+    "tell the speaker that the operator has to ask for it themselves"
+)
+
+
 class _OperatorOnly(OpError):
     """A speaker refusal with a typed audit reason, without changing other forbidden errors."""
 
     operator_only = True  # no receipt: the model tells the speaker (``receipts.escalate``)
 
     def __init__(self, turn: Turn) -> None:
-        message = ("only the operator can authorize this: it was not run and nothing waits for confirmation; "
-                   "tell the speaker that the operator has to ask for it themselves")
+        message = _OPERATOR_ONLY_MESSAGE
         if turn.operator_id_missing:
             message += " (this bot has no operator id set)"
         super().__init__(ErrorCode.FORBIDDEN, message)
@@ -1732,12 +1814,66 @@ def _audience(tool: Tool) -> Audience:
     return tool.audience if isinstance(tool, RestrictedTool) else Audience.ANY
 
 
+def _confirmation_requires_binding(pending: _Pending) -> bool:
+    """A group operator confirmation is claimed only while its own chat is still bound to the card's manager."""
+    asker = pending.asker
+    return asker is not None and bool(asker.group) and _audience(pending.tool) is Audience.OPERATOR
+
+
+async def group_confirmation_may_run(
+    pending: _Pending, turn: Turn, *, manager_id: str, confirm: bool, claim_card: bool,
+    by: str | None = None, via: str = "typed", choice: str | None = None, outcome: str = "running",
+    press_location: tuple[str | None, str | None] | None = None,
+) -> bool | db_cards.ClaimedCard | None:
+    """Whether this confirmation may run in its group.
+
+    The button, a typed confirmation that kept a card, and a typed confirmation with no card all ask here.
+    A card is decided by the transactional claim (the same path the button uses). A typed confirmation with
+    no card reads the binding now, immediately before the caller runs it, and does not trust the binding
+    recorded on the message. Anything that is not a group operator confirmation is allowed; the caller keeps
+    the checks it already has.
+    """
+    requires = confirm and _confirmation_requires_binding(pending)
+    if claim_card and pending.card is not None:
+        return await db_cards.claim(
+            pending.card, by=by if by is not None else turn.sender, via=via, choice=choice, outcome=outcome,
+            require_binding=requires, press_location=press_location)
+    if not requires:
+        return True
+    asker = pending.asker or turn
+    try:
+        bound = await _read_bound_manager(asker.channel_id or "", asker.chat or "")
+    except Exception:
+        logger.warning("could not read the current binding for a group confirmation", exc_info=True)
+        return False
+    return bound is not None and bound == manager_id
+
+
+async def _read_bound_manager(channel_id: str, chat_id: str) -> str | None:
+    """The manager bound to this one chat, read on a new transaction. Not the evidence on an envelope."""
+    from ...db import chat_bindings
+    from ...db.connection import get_pool
+
+    if not channel_id or not chat_id:
+        return None
+    pool = get_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        return await chat_bindings.binding_manager(channel_id, chat_id, conn=conn)
+
+
+def _private_group_tool(tool: Tool, turn: Turn) -> bool:
+    return (turn.group and _audience(tool) is Audience.OPERATOR
+            and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS)
+
+
 async def _who(turn: Turn) -> Any:
     """Whose turn it is, as the outbound review reads it (``outbound.Who``): by code, never by what the model says."""
     from ..outbound import Who
 
     if turn.autonomous:
         return Who.AUTONOMOUS
+    if turn.group and turn.principal is None:
+        return Who.GROUP_MEMBER
     if await _operator_turn(turn):
         return Who.OPERATOR
     return Who.GROUP_MEMBER if turn.group else Who.ALLOWLISTED_PERSON
@@ -1767,8 +1903,18 @@ async def _operator_turn(turn: Turn) -> bool:
     operator_id = None
     if turn.channel in BOT_CHANNEL_TYPES:
         operator_id = await operator_sender_id(turn.channel_id or builtin_channel_id(turn.channel))
+    if turn.group:
+        return may_act_in_bound_group(
+            bound=turn.envelope is not None and turn.envelope.explicitly_bound_chat,
+            sender=turn.sender, operator_id=operator_id, principal_kind=_envelope_sender_kind(turn))
     return is_operator(channel=turn.channel, group=turn.group, sender=turn.sender, client_id=turn.client_id,
                        operator_id=operator_id)
+
+
+def _envelope_sender_kind(turn: Turn) -> object:
+    payload = turn.envelope.payload if turn.envelope is not None else None
+    context = payload.get("channel_context") if isinstance(payload, dict) else None
+    return context.get("sender_kind") if isinstance(context, dict) else None
 
 
 def _check_answering(turn: Turn) -> None:

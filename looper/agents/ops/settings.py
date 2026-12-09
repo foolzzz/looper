@@ -667,7 +667,7 @@ async def _vault_connection_guard(values: Mapping[str, Any]) -> None:
 async def _vault_operator(call: Call) -> None:
     from .service import operator_call
 
-    if not await operator_call(call.turn):
+    if call.turn.group or not await operator_call(call.turn):
         raise OpError(ErrorCode.FORBIDDEN, "knowledge vault settings are operator-only")
 
 
@@ -833,7 +833,7 @@ async def _view(call: Call) -> dict[str, Any]:
             answer["manager_session"] = session
         from ..failures import FailureTyping, typing_mode
         from .service import operator_call
-        if await typing_mode() is FailureTyping.ACT and await operator_call(call.turn):
+        if await typing_mode() is FailureTyping.ACT and not call.turn.group and await operator_call(call.turn):
             from ..v1_domains import engine_settings
             answer["engine"] = await engine_settings.settings()
         return answer
@@ -980,7 +980,7 @@ async def _engine_operator(call: Call) -> None:
     from .service import operator_call
     if await typing_mode() is not FailureTyping.ACT:
         raise OpError(ErrorCode.CONFLICT, "engine settings in the Manager are available only while act is enabled")
-    if not await operator_call(call.turn):
+    if call.turn.group or not await operator_call(call.turn):
         raise OpError(ErrorCode.FORBIDDEN, "engine settings are operator-only")
 
 
