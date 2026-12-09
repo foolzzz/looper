@@ -9772,9 +9772,10 @@ when the channel has one.
 One read-only summary of what waits for the operator
 ([RFC](rfcs/assistant-needs-you-v0.zh-CN.md), `looper/agents/attention.py`),
 gathered by code from what Looper already keeps: no model call, nothing
-stored. It is off until the system setting `attention.enabled` is `true`.
-The operator-only `attention.settings_update` operation writes the switch
-(`enabled`: true, false or null to restore off). Off, `attention.summary` answers `conflict`,
+stored. It is on by default: an absent `attention.enabled` row inherits on,
+while an explicit `false` turns it off. The operator-only
+`attention.settings_update` operation writes the switch (`enabled`: true,
+false or null to restore the default, on). Off, `attention.summary` answers `conflict`,
 the dashboard lists no page for it, `/todo` is an ordinary message for the
 Manager's model and Telegram drops the command as before; no prompt, tool
 list or command line changes either way.
