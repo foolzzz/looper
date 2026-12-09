@@ -4259,7 +4259,7 @@ class PlannerAgent:
         if row is None:
             return None
         state = row.get("state")
-        if state == "cancelled":
+        if state == SpawnState.CANCELLED.value:
             return ladder.ConsultState.FAILED
         try:
             return ladder.ConsultState(state) if isinstance(state, str) else None
@@ -4268,11 +4268,15 @@ class PlannerAgent:
 
     async def _ladder_advisor_retry_dispatched(self, step: PlanStep, consult_row: Mapping[str, Any]) -> bool:
         """Whether an advisor-guided retry attempt already ran for ``consult_row``."""
+        brief = consult_row.get("brief")
+        if isinstance(brief, Mapping) and isinstance(brief.get("attempt"), int) and (step.retries + 1) >= brief["attempt"]:
+            return True
         raw_db = await attempts.latest_ladder_level(self._task_id, step.step_id)
         if raw_db in (ladder.LadderLevel.ADVISOR.value, ladder.LadderLevel.STRONG.value,
                       ladder.LadderLevel.HANDOFF.value):
             return True
         spawn_id = consult_row.get("id")
+        brief_attempt_id = brief.get("attempt_id") if isinstance(brief, Mapping) else None
         if isinstance(spawn_id, int):
             from ...db import advisor_advice
             try:
@@ -4281,7 +4285,8 @@ class PlannerAgent:
                 logger.warning("Cannot read advisor_advice for ladder consult %s on step %s",
                                spawn_id, step.step_id, exc_info=True)
                 advice_row = None
-            if advice_row is not None and advice_row.get("attempt_id") is not None:
+            if (advice_row is not None and advice_row.get("attempt_id") is not None
+                    and advice_row.get("attempt_id") != brief_attempt_id):
                 return True
         return False
 
@@ -4600,6 +4605,7 @@ class PlannerAgent:
                 f"failing required check(s): {sig_text}. User gates are unavailable ({self._gate_policy.value}); "
                 "failing step."
             )
+            plan.fail_reason = reason_note
             await self._activity("error", reason_note[:500], category=db_activity.ActivityCategory.PROGRESS)
             await self._step_settled(plan, step, note=reason_note)
             return

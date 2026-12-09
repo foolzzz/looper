@@ -4654,7 +4654,7 @@ export async function deleteAgentProfile(profileId: string): Promise<{ deleted: 
 export type SettingLayer = "builtin" | "system" | "role" | "project" | "role_project";
 /** Where a value came from: a layer, the selected profile itself (its effort), a task's choice of profile, or its
  * Planner's choice of its Workers' or Reviewers' profile, for the rest of the task or for one step. */
-export type SettingSource = SettingLayer | "session" | "profile" | "task" | "planner_task" | "planner_step" | "task_role" | "manager";
+export type SettingSource = SettingLayer | "session" | "profile" | "task" | "planner_task" | "planner_step" | "task_role" | "manager" | "ladder_strong";
 /** The roles a project's agents have: the Manager spans every project. */
 export type ProjectRole = Exclude<AgentRole, "manager">;
 

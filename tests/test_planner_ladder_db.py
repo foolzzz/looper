@@ -646,6 +646,7 @@ def test_ladder_handoff_fails_cleanly_when_user_gates_off(
     assert h.planner._plan.steps[0].status == "failed"
     assert h.planner._plan.steps[0].ladder_level is LadderLevel.HANDOFF
     assert h.planner._plan.steps[0].result["ladder_handoff_reason"] == "advisor_disabled"
+    assert "advisor_disabled" in h.planner._plan.fail_reason
     assert decide_calls[-1] == (2, attempts.Decision.FAIL, None)
 
 
@@ -796,3 +797,113 @@ def test_ladder_restart_recovers_answered_consult_before_retry_dispatch(
         AsyncMock(return_value={"id": 43, "state": SpawnState.CANCELLED.value}),
     )
     assert asyncio.run(planner._ladder_consult_state(step_obj)) is ConsultState.FAILED
+
+
+@pytest.mark.skipif(not DSN, reason="requires disposable LOOPER_TEST_DATABASE_URL")
+def test_ladder_restart_recovers_answered_consult_with_pre_attempt_link_db(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+):
+    from looper.agents.project_execution import ProjectExecution
+    from looper.db import advisor_advice
+
+    async def run(pool):
+        project = await projects.create_project(name="LadderRestartConsultDB", pool=pool)
+        profile_name = await pool.fetchval("SELECT name FROM agent_profiles WHERE id = 'agent-claude-code-opus'")
+        assert profile_name
+        await projects.set_ladder_settings(
+            project["id"], ladder="on", ladder_strong_profile=profile_name, ladder_repeat=2, pool=pool,
+        )
+        task_id = "task-ladder-consult-rec-1"
+        await tasks.create_task(task_id=task_id, goal_id="goal-rec", requirement="recover answered consult",
+                                project_id=project["id"], pool=pool)
+        step_id = "step-consult-rec-1"
+        await pool.execute(
+            "INSERT INTO task_steps (id, task_id, step_index, step_key, instruction, status, retries) "
+            "VALUES ($1, $2, 0, 's1', 'fix failing check', 'deciding', 1)",
+            step_id, task_id,
+        )
+
+        # Attempts 1 (base) and 2 (evidence_retry) both failed check c1.
+        check_def = {"id": "c1", "criterion": 1, "type": "command", "required": True}
+        a1 = await attempts.dispatch_attempt(task_id, step_id, "s1", ladder_level=LadderLevel.BASE.value)
+        r1 = await step_check_runs.create_run(task_id, step_id, check_def, attempt=1, pool=pool)
+        await step_check_runs.finish_run(r1["id"], CheckState.FAILED, exit_code=1, pool=pool)
+        await attempts.decide_attempt(a1, attempts.Decision.RETRY, failure_kind=attempts.FailureKind.CHECK_FAILED)
+
+        pre_attempt_id = await attempts.dispatch_attempt(
+            task_id, step_id, "s1", ladder_level=LadderLevel.EVIDENCE_RETRY.value,
+        )
+        assert pre_attempt_id is not None
+        r2 = await step_check_runs.create_run(task_id, step_id, check_def, attempt=2, pool=pool)
+        await step_check_runs.finish_run(r2["id"], CheckState.FAILED, exit_code=1, pool=pool)
+
+        # Ladder opened consult for upcoming attempt 3; advisor.submit linked advisor_advice.attempt_id to
+        # pre_attempt_id and finished ANSWERED before the Planner crashed prior to dispatching attempt 3.
+        spawn = await agent_spawns.create(
+            kind="advisor", task_id=task_id, step_id=step_id, parent_record_id=None,
+            brief={"task_id": task_id, "step_id": step_id, "attempt": 3, "attempt_id": pre_attempt_id, "source": "ladder"},
+            inputs={}, budget_usd=1.0, pool=pool,
+        )
+        await advisor_advice.record_question(
+            spawn_id=spawn["id"], task_id=task_id, step_id=step_id, attempt=3,
+            source="ladder", kind="diagnose", question={"summary": "c1 failed twice"}, pool=pool,
+        )
+        await attempts.link_advice(pre_attempt_id, spawn["id"], pool=pool)
+        await advisor_advice.record_advice(
+            spawn["id"], {"answers": [{"question_id": "q1", "conclusion": "Fix import cycle in module"}]}, pool=pool,
+        )
+        await agent_spawns.move(spawn["id"], SpawnState.LINTING, expect=SpawnState.DRAFTING, pool=pool)
+        await agent_spawns.move(spawn["id"], SpawnState.ASKING, expect=SpawnState.LINTING, pool=pool)
+        await agent_spawns.move(spawn["id"], SpawnState.ANSWERED, expect=SpawnState.ASKING, pool=pool)
+
+        # Verify precondition: advisor_advice.attempt_id IS already set to pre_attempt_id in PostgreSQL.
+        assert (await advisor_advice.get(spawn["id"], pool=pool))["attempt_id"] == pre_attempt_id
+
+        planner = PlannerAgent(task_id=task_id, runtime_root=tmp_path)
+        planner._execution = ProjectExecution.from_row({
+            **(await projects.get_project(project["id"], pool=pool)),
+            "advisor": "on",
+        })
+        planner._save = AsyncMock()
+        planner._dispatch_step = AsyncMock()
+        planner._report_progress = AsyncMock()
+        planner._activity = AsyncMock()
+        planner._ladder_advise = AsyncMock()
+        planner._ladder_handoff_gate = AsyncMock()
+
+        step_obj = PlanStep(
+            step_id=step_id, index=0, instruction="fix failing check", key="s1",
+            status="deciding", retries=1, ladder_level=LadderLevel.ADVISOR,
+            result={"ladder_level": "advisor"},
+            checks=(CommandCheck(id="c1", criterion=1, command="pytest", required=True),),
+            attempt_id=pre_attempt_id, attempt_loaded=True,
+        )
+        plan_obj = TaskPlan(plan_id="p-rec-db", goal_id="goal-rec", requirement="recover",
+                            work_dir=str(tmp_path), project_id=project["id"], steps=[step_obj], status="executing")
+
+        # Restart recovery MUST dispatch the ADVISOR retry (not skip straight to STRONG despite attempt_id == pre_attempt_id).
+        handled = await planner._handle_ladder(
+            plan_obj, step_obj, DecisionContext("s1", ResultKind.WORK, False, False, 1, 3), [],
+        )
+        assert handled is True
+        assert step_obj.ladder_level is LadderLevel.ADVISOR
+        assert step_obj.retries == 2
+        assert step_obj.consult == spawn["id"]
+        assert any("Fix import cycle in module" in fb for fb in step_obj.feedback)
+        planner._dispatch_step.assert_awaited_once()
+        planner._ladder_advise.assert_not_awaited()
+
+        # Once attempt 3 runs and fails (step.retries == 2 => retries + 1 >= brief["attempt"]),
+        # ladder advances cleanly to STRONG even if latest_ladder_level is checked or unavailable.
+        a3 = await attempts.dispatch_attempt(task_id, step_id, "s1", ladder_level=LadderLevel.ADVISOR.value)
+        r3 = await step_check_runs.create_run(task_id, step_id, check_def, attempt=3, pool=pool)
+        await step_check_runs.finish_run(r3["id"], CheckState.FAILED, exit_code=1, pool=pool)
+        step_obj.attempt_id = a3
+        handled_next = await planner._handle_ladder(
+            plan_obj, step_obj, DecisionContext("s1", ResultKind.WORK, False, False, 2, 3), [],
+        )
+        assert handled_next is True
+        assert step_obj.ladder_level is LadderLevel.STRONG
+        assert step_obj.ladder_strong_profile_id == "agent-claude-code-opus"
+
+    run_db(run, monkeypatch)

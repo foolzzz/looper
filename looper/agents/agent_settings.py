@@ -848,7 +848,8 @@ async def load_agent_settings(
         settings = replace(
             settings,
             profile=_stored_profile(row),
-            **({"profile_source": profile_source, "profile_chosen_by": None} if profile_source is not None else {}),
+            profile_source=profile_source if profile_source is not None else settings.profile_source,
+            profile_chosen_by=None if profile_source is not None else settings.profile_chosen_by,
             profile_error=None,
             pricing_catalog=(),
         )
