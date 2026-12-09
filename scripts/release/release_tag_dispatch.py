@@ -95,7 +95,7 @@ def release_runs(transport: Transport, headers: dict[str, str], tag: str, sha: s
         # The default-branch run's head SHA describes the workflow revision.
         # Its exact display title binds it to the separately checked release commit.
         if (run["head_branch"] == DEFAULT_BRANCH and run["event"] == "workflow_dispatch"
-                and run["display_title"] in {f"Release {tag} {sha}", f"Release {tag}"}):
+                and run["display_title"] == f"Release {tag} {sha}"):
             yield run
 
 

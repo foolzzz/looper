@@ -23,7 +23,8 @@ import httpx
 import looper
 from looper import child_env
 from . import (LOG_FILE, OWNER_FILE, OwnerMode, PROXY_ENV, TLS_ENV, ROUTES_DIR, ROUTE_FORMAT, ROUTE_ID, STATE_FILE, LlmrecRoute, LlmrecSkip,
-               RouteFile, RouteKind, SkipReason, boot_argv, code_sha256, process_alive)
+               RouteFile, RouteKind, SkipReason, boot_argv, check_process_identity, code_sha256, process_alive)
+_DEFAULT_PROCESS_ALIVE = process_alive
 from .. import proc_tree
 from ..held_file import HeldFile, Unusable
 from ..keeper import read_json, read_json_off_loop, write_json
@@ -141,6 +142,7 @@ class ProxyControl:
         self.gateway_enabled = False
         self.gateway_port = None
         self._outdated = False
+        self._identity_error: str | None = None
         self._health_cache = None
         self._failed_health = None
         self._health_at = 0.0
@@ -239,11 +241,34 @@ class ProxyControl:
             return True
         return False
 
-    async def _running(self, state) -> bool:
-        child = self._children.get(state["pid"]) if state else None
+    def _check_identity(self, pid: int, start_time: str) -> tuple[bool | None, str | None]:
+        if process_alive is _DEFAULT_PROCESS_ALIVE:
+            return check_process_identity(pid, start_time)
+        alive = process_alive(pid, start_time)
+        return (alive, "process identity could not be checked" if alive is None else None)
+
+    async def _process_status(self, state) -> tuple[bool | None, str | None]:
+        if not state:
+            self._identity_error = None
+            return False, None
+        child = self._children.get(state["pid"])
         if child is not None and child.returncode is not None:
-            return False
-        return bool(state and await asyncio.to_thread(process_alive, state["pid"], state["start_time"]))
+            self._identity_error = None
+            return False, None
+        alive, reason = await asyncio.to_thread(self._check_identity, state["pid"], state["start_time"])
+        if alive is None:
+            reason = reason or "process identity could not be checked"
+            if reason != self._identity_error:
+                logger.warning("request recording proxy process identity could not be checked for pid=%s: %s",
+                               state["pid"], reason)
+            self._identity_error = reason
+            return None, reason
+        self._identity_error = None
+        return alive, None
+
+    async def _running(self, state) -> bool:
+        alive, _ = await self._process_status(state)
+        return alive is True
 
     async def _health(self, *, cached=False) -> dict | None:
         # Status polls never probe processes or HTTP, even when the periodic tick is late.
@@ -254,7 +279,8 @@ class ProxyControl:
         if self._failed_health and (not state or any(
                 self._failed_health.get(key) != state[key] for key in ("instance", "pid"))):
             self._failed_health = None
-        if await self._running(state):
+        alive, _ = await self._process_status(state)
+        if alive is True:
             try:
                 verify = await _health_verify_context()
                 async with httpx.AsyncClient(trust_env=False, timeout=2, verify=verify) as client:
@@ -488,12 +514,22 @@ class ProxyControl:
         health = await self._health(cached=cached)
         state = await self._read_state()
         counters = health or self._failed_health or {}
-        return {"enabled": self.enabled, "include_oauth": self.include_oauth, "proxy": {
-            "state": "outdated" if health and self._outdated else "running" if health else
-                     "unavailable" if self.enabled or self.gateway_enabled or state or self._start_attempted else "stopped",
+        proxy_state = (
+            "outdated" if health and self._outdated else
+            "running" if health else
+            "unknown" if state and self._identity_error else
+            "unavailable" if self.enabled or self.gateway_enabled or state or self._start_attempted else
+            "stopped"
+        )
+        proxy = {
+            "state": proxy_state,
             "port": state["port"] if state else None, "pid": state["pid"] if state else None,
             **{name: int(counters.get(name, 0)) for name in ("requests", "recorded", "gaps", "dropped", "write_errors")},
-            "gap_reasons": counters.get("gap_reasons", {})},
+            "gap_reasons": counters.get("gap_reasons", {}),
+        }
+        if proxy_state == "unknown" and self._identity_error:
+            proxy["reason"] = self._identity_error
+        return {"enabled": self.enabled, "include_oauth": self.include_oauth, "proxy": proxy,
             "translate": counters.get("translate", {}),
             "auth_failures": counters.get("auth_failures", 0), "alias_usage": counters.get("alias_usage", {})}
 

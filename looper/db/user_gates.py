@@ -17,7 +17,7 @@ types and states are ``agents.user_gates``'s.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -30,6 +30,10 @@ WAITING = ("open", "discussing")
 CLOSED = ("passed", "cancelled", "skipped")
 # The supplement a message that reached a gate as it closed becomes.
 LATE_VIA = "gate_late"
+
+
+class AlreadyClaimed(Exception):
+    """The action card was already handled (or expired) before the gate message could be written."""
 
 _WRITE = f"""
 INSERT INTO task_user_gates (step_id, task_id, topic, agenda, findings, state, summary, resolution, ended_by_user,
@@ -257,11 +261,15 @@ async def thread(step_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None
 
 async def add_user_message(
     task_id: str, label: str, message: Mapping[str, Any], *, pool: asyncpg.Pool | None = None,
+    claim_card: Callable[[asyncpg.Connection], Awaitable[Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Add the user's ``message`` (``kind`` ``message`` or ``end``, ``text``, ``via`` and optionally ``author``,
     ``agenda_item``, ``option``, ``channel``, ``chat``, ``external_id``) to the gate labelled ``label``, when it
     waits for the user: an open one becomes ``discussing``, and its first message is stamped. Returns the gate
-    (None: no such gate) and the message (None: the gate does not wait, so nothing was added)."""
+    (None: no such gate) and the message (None: the gate does not wait, so nothing was added).
+
+    When ``claim_card`` is provided, it runs in the same transaction as the gate update and message insert so a
+    failed write rolls back the card claim and a duplicate press raises ``AlreadyClaimed`` without writing twice."""
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
@@ -275,6 +283,8 @@ async def add_user_message(
             "WHERE step_id = $1 AND state = ANY($2::text[]) RETURNING step_id", row["step_id"], list(WAITING))
         if gate is None:
             return await get(task_id, label, pool=conn), None
+        if claim_card is not None and not await claim_card(conn):
+            raise AlreadyClaimed()
         added = await conn.fetchrow(_ADD_MESSAGE, *_message_args(
             task_id, {**message, "step_id": row["step_id"], "role": "user"}))
         return await get(task_id, label, pool=conn), dict(added)

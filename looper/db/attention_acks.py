@@ -57,16 +57,17 @@ async def upsert(rows: Sequence[Mapping[str, Any]], *, db: Db | None = None) -> 
 
 
 async def latest_batch(*, db: Db | None = None) -> str | None:
-    """The batch of the most recent acknowledgement that is not undone."""
+    """The batch of the most recent live acknowledgement that is not undone."""
     return await (db or get_pool()).fetchval(
-        "SELECT batch_id FROM attention_acks WHERE undone_at IS NULL ORDER BY acked_at DESC, item_key LIMIT 1")
+        "SELECT batch_id FROM attention_acks WHERE undone_at IS NULL AND missing_since IS NULL "
+        "ORDER BY acked_at DESC, item_key LIMIT 1")
 
 
 async def undo(*, keys: Sequence[str] | None, batch_id: str | None, now: datetime,
                db: Db | None = None) -> list[dict[str, Any]]:
-    """Mark the matching acknowledgements undone; returns the rows it changed (the items show again)."""
+    """Mark the matching live acknowledgements undone; returns the rows it changed (the items show again)."""
     rows = await (db or get_pool()).fetch(
-        f"UPDATE attention_acks SET undone_at = $3 WHERE undone_at IS NULL "
+        f"UPDATE attention_acks SET undone_at = $3 WHERE undone_at IS NULL AND missing_since IS NULL "
         f"AND (item_key = ANY($1::text[]) OR batch_id = $2) RETURNING {_COLUMNS}",
         list(keys or []), batch_id, now)
     return [_row(row) for row in rows]

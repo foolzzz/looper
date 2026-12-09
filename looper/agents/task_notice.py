@@ -353,35 +353,156 @@ def task_link_line(base: str, task_id: str, channel: NotifyChannel, *, group: bo
     return link_line(task_link(base, task_id), channel)
 
 
+_OPEN_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _open_fence(line: str) -> tuple[str, str, int] | None:
+    """If ``line`` opens a fenced code block, return ``(open_line, char, length)``."""
+    match = _OPEN_FENCE_RE.match(line)
+    if not match:
+        return None
+    marker, info = match.group(1), match.group(2)
+    if marker[0] == "`" and "`" in info:
+        return None
+    return line.strip(), marker[0], len(marker)
+
+
+def _closes_fence(line: str, char: str, length: int) -> bool:
+    """Whether ``line`` is a valid closing fence for ``(char, length)``."""
+    match = _OPEN_FENCE_RE.match(line)
+    if not match:
+        return False
+    marker, rest = match.group(1), match.group(2)
+    return marker[0] == char and len(marker) >= length and rest.strip() == ""
+
+
 def split_message(text: str, limit: int = GROUP_MESSAGE_CHARS) -> list[str]:
     """``text`` as messages of at most ``limit`` characters, in order, cut between lines (a single line longer than
-    ``limit`` is cut where it must be). A cut inside a code fence closes the fence and reopens it in the next
-    message, so each renders on its own."""
+    ``limit`` is cut where it must be). A cut inside a code fence closes the fence with its matching delimiter and
+    reopens it in the next message, so each renders on its own without exceeding ``limit``."""
     if len(text) <= limit:
         return [text]
-    room = limit - len("\n```")  # for the fence a cut inside one closes
     parts: list[str] = []
     current: list[str] = []
     size = 0
-    fence: str | None = None  # the opening line of the fence the next line is in
+    fence: tuple[str, str, int] | None = None  # (open_line, char, length)
+    fence_has_body = False
+
+    def closing_of(active: tuple[str, str, int]) -> str:
+        return active[1] * active[2]
+
+    def reopen_line(active: tuple[str, str, int]) -> str:
+        open_line, char, length = active
+        closing = char * length
+        if len(open_line) + 1 + 1 + 1 + len(closing) <= limit:
+            return open_line
+        if len(closing) + 1 + 1 + 1 + len(closing) <= limit:
+            return closing
+        return ""
 
     def flush() -> None:
-        nonlocal current, size
+        nonlocal current, size, fence_has_body
+        if not current:
+            return
         if fence is not None:
-            current.append("```")
+            reopened = reopen_line(fence)
+            if not fence_has_body:
+                if len(current) == 1:
+                    return
+                # Drop the empty opening fence from the end of this part and start the next part with it.
+                opening = current.pop()
+                parts.append("\n".join(current))
+                current, size = [opening], len(opening)
+                return
+            current.append(closing_of(fence))
+            parts.append("\n".join(current))
+            current, size = ([reopened], len(reopened)) if reopened else ([], 0)
+            fence_has_body = False
+            return
         parts.append("\n".join(current))
-        current, size = ([fence] if fence is not None else []), (len(fence) if fence is not None else 0)
+        current, size = [], 0
 
     for line in text.split("\n"):
-        for piece in [line[i:i + room] for i in range(0, len(line), room)] or [""]:
-            if current and size + 1 + len(piece) > room:
+        if fence is None:
+            opened = _open_fence(line)
+            if opened is not None:
+                closing = closing_of(opened)
+                if current and size + 1 + len(line) + 1 + 1 + 1 + len(closing) > limit:
+                    flush()
+                if len(line) + 1 + len(closing) <= limit:
+                    size += len(line) + (1 if current else 0)
+                    current.append(line)
+                    fence = opened
+                    fence_has_body = False
+                    continue
+            remaining = line
+            while True:
+                if current and size + 1 + len(remaining) > limit:
+                    flush()
+                if len(remaining) <= limit:
+                    size += len(remaining) + (1 if current else 0)
+                    current.append(remaining)
+                    break
+                piece, remaining = remaining[:limit], remaining[limit:]
+                size += len(piece) + (1 if current else 0)
+                current.append(piece)
                 flush()
+            continue
+
+        _open_line, char, length = fence
+        closing = closing_of(fence)
+        if _closes_fence(line, char, length):
+            if current and size + 1 + len(line) > limit:
+                flush()
+            size += len(line) + (1 if current else 0)
+            current.append(line)
+            fence = None
+            fence_has_body = False
+            continue
+
+        max_body = limit - (1 + len(closing))
+        reopened = reopen_line(fence)
+        piece_limit = max(1, max_body - (len(reopened) + 1 if reopened else 0))
+        remaining = line
+        while True:
+            if not remaining:
+                if current and size + 1 > max_body:
+                    flush()
+                size += 1 if current else 0
+                current.append("")
+                fence_has_body = True
+                break
+            avail = (max_body - size - 1) if current else max_body
+            if len(remaining) <= avail:
+                size += len(remaining) + (1 if current else 0)
+                current.append(remaining)
+                fence_has_body = True
+                break
+            if current and len(remaining) <= piece_limit and (fence_has_body or len(current) > 1):
+                flush()
+                continue
+            take = avail if avail > 0 else 0
+            if take == 0:
+                flush()
+                avail = (max_body - size - 1) if current else max_body
+                take = max(1, min(len(remaining), avail))
+            piece, remaining = remaining[:take], remaining[take:]
             size += len(piece) + (1 if current else 0)
             current.append(piece)
-        if line.lstrip().startswith("```"):
-            fence = None if fence is not None else line.strip()
-    if current and (len(current) > 1 or current[0] != fence):
-        parts.append("\n".join(current))
+            fence_has_body = True
+            if remaining:
+                flush()
+
+    if current:
+        if fence is not None:
+            if fence_has_body:
+                current.append(closing_of(fence))
+                parts.append("\n".join(current))
+            elif len(current) > 1:
+                current.pop()
+                parts.append("\n".join(current))
+        else:
+            parts.append("\n".join(current))
     return parts
 
 

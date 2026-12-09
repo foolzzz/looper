@@ -16,10 +16,12 @@ logger = logging.getLogger(__name__)
 _NULL_INT = {"type": ["integer", "null"]}
 _NULL_OBJECT = {"type": ["object", "null"]}
 _BOOL = {"type": "boolean"}
-PROXY = _object({"state": {"type": "string", "enum": ["running", "stopped", "unavailable", "outdated"]},
-    "port": _NULL_INT, "pid": _NULL_INT,
+PROXY = _object({"state": {"type": "string", "enum": ["running", "stopped", "unavailable", "outdated", "unknown"]},
+    "port": _NULL_INT, "pid": _NULL_INT, "reason": _NULL_STR,
     **dict.fromkeys(("requests", "recorded", "gaps", "dropped", "write_errors"), _INT),
-    "gap_reasons": {"type": "object", "additionalProperties": _INT}}, closed=True)
+    "gap_reasons": {"type": "object", "additionalProperties": _INT}},
+    required=("state", "port", "pid", "requests", "recorded", "gaps", "dropped", "write_errors", "gap_reasons"),
+    closed=True)
 
 
 def _setting(value):

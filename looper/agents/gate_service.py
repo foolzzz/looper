@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -106,7 +106,8 @@ def gate_chat(task: Mapping[str, Any], dashboard: GateChat | None) -> GateChat |
             except ValueError:
                 return None
             kind = TargetKind.USER if channel.is_lark and not chat.startswith("oc_") else TargetKind.CHAT
-            return GateChat(channel, NotifyTarget(kind, chat))
+            group = chat.startswith("oc_") if channel.is_lark else chat.startswith("-")
+            return GateChat(channel, NotifyTarget(kind, chat, group=group))
         return dashboard
     channel = notify_channel(task.get("origin_channel_id"))
     if channel is not None:
@@ -144,7 +145,10 @@ def _dashboard_chat(raw: Any) -> GateChat | None:
     if not (isinstance(chat, str) and chat):
         return None
     kind = TargetKind.USER if channel.is_lark and not chat.startswith("oc_") else TargetKind.CHAT
-    return GateChat(channel, NotifyTarget(kind, chat))
+    group = value["group"] if isinstance(value.get("group"), bool) else (
+        chat.startswith("oc_") if channel.is_lark else chat.startswith("-")
+    )
+    return GateChat(channel, NotifyTarget(kind, chat, group=group))
 
 
 async def _stored_dashboard_chat() -> GateChat | None:
@@ -202,8 +206,11 @@ async def update_gate_settings(body: Mapping[str, Any]) -> dict[str, Any]:
     if not offered["channel_enabled"]:
         raise RequestError(HTTP_400, f"the {_CHANNEL_WORDS[NotifyChannel(offered['channel'])]} channel is off: turn "
                                      "it on in Settings → Channels first")
+    channel = NotifyChannel(raw["channel"])
+    chat_id = str(raw["chat"])
+    group = chat_id.startswith("oc_") if channel.is_lark else chat_id.startswith("-")
     await db_settings.put_settings({DASHBOARD_TARGET_KEY: json.dumps(
-        {"channel": raw["channel"], "chat": raw["chat"]})})
+        {"channel": raw["channel"], "chat": raw["chat"], "group": group})})
     return await gate_settings()
 
 
@@ -431,6 +438,7 @@ async def post_message(
     task_id: str, label: str, data: Mapping[str, Any], *, has_planner: bool, bus: MessageBus, source: AgentAddress,
     via: str = VIA_DASHBOARD, end: bool = False, origin: Mapping[str, Any] | None = None,
     from_operator: bool | None = None,
+    claim_card: Callable[[Any], Awaitable[Any]] | None = None,
 ) -> dict[str, Any]:
     """Add the user's message (``end``: their end of the discussion) to the task's gate ``label``, and wake its
     Planner when it runs (``has_planner``). ``origin`` is the channel message it is, when it came from one
@@ -450,7 +458,8 @@ async def post_message(
         raise RequestError(HTTP_404, f"task {task_id} has no gate {label}")
     message = {**_message(data, current, end=end), "via": via, "from_operator": from_operator,
                **{key: origin.get(key) for key in ("author", "channel", "channel_id", "chat", "external_id") if origin}}
-    gate, added = await db_user_gates.add_user_message(task_id, label, message)
+    write_kwargs = {"claim_card": claim_card} if claim_card is not None else {}
+    gate, added = await db_user_gates.add_user_message(task_id, label, message, **write_kwargs)
     if gate is None:
         raise RequestError(HTTP_404, f"task {task_id} has no gate {label}")
     if added is None:
