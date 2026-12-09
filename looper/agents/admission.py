@@ -213,6 +213,8 @@ class Waiter:
     user_message: bool = False
     task_id: str | None = None  # the task whose turn waits, for its status and its run's timeout clock
     usage_hold: WaitHold | None = None  # set while a frozen account or a paused lane holds it
+    parent: str | None = None
+    reacquiring: bool = False
 
 
 def effective_lane(lane: Lane, waited_seconds: float) -> Lane:
@@ -612,11 +614,12 @@ class Controller:
             self.overadmissions,
         )
 
-    def _grant(self, waiter: Waiter, *, probe=False) -> None:
+    def _grant(self, waiter: Waiter, *, probe=False, borrowed=False) -> None:
         grant = Grant(
             waiter.provider_id,
             waiter.owner,
             waiter.lane,
+            borrowed=borrowed,
             probe=probe,
             arrived=waiter.arrived,
             sequence=waiter.sequence,
@@ -652,7 +655,12 @@ class Controller:
         eligible = [
             w
             for w in waiting
-            if not self.draining() and (not w.draining or not w.draining())
+            if (
+                not self.draining()
+                or w.reacquiring
+                or (w.parent is not None and w.parent in self.running)
+            )
+            and (not w.draining or not w.draining())
         ]
         if account.state is AdmissionState.PROBING:
             if (
@@ -701,17 +709,25 @@ class Controller:
         for waiter in eligible:
             if waiter.ready.done():
                 continue
-            if waiter.lane is Lane.BACKGROUND and paused:
+            borrow_for_drain = (
+                self.draining()
+                and waiter.parent is not None
+                and waiter.parent in self.running
+            )
+            if waiter.lane is Lane.BACKGROUND and paused and not borrow_for_drain:
                 continue
             count = sum(g.provider_id == provider_id for g in self.running.values())
             over = (
                 waiter.lane is Lane.INTERACTIVE
                 and (now - waiter.arrived).total_seconds() >= INTERACTIVE_SECONDS
             )
-            if limit is None or count < limit or over:
-                if limit is not None and count >= limit:
+            if limit is None or count < limit or over or borrow_for_drain:
+                if limit is not None and count >= limit and not borrow_for_drain:
                     self._overadmitted()
-                self._grant(waiter)
+                self._grant(
+                    waiter,
+                    borrowed=borrow_for_drain and limit is not None and count >= limit,
+                )
         await self._notify_waiters(provider_id, provider, pause)
 
     async def _notify_waiters(self, provider_id: str, provider: dict, pause: Pause | None = None) -> None:
@@ -773,6 +789,7 @@ class Controller:
         owner: str,
         *,
         parent: str | None = None,
+        borrow_parent: bool = True,
         on_wait=None,
         on_frozen: Callable[[Frozen], Awaitable[None]] | None = None,
         draining=None,
@@ -785,10 +802,10 @@ class Controller:
         waiter = None
         try:
             async with self.lock:
+                parent_running = parent is not None and parent in self.running
                 if (
-                    parent is not None
-                    and parent in self.running
-                    and not self.draining()
+                    parent_running
+                    and (borrow_parent or self.draining())
                     and (not draining or not draining())
                 ):
                     grant = Grant(
@@ -809,6 +826,8 @@ class Controller:
                     on_frozen=on_frozen,
                     user_message=user_message,
                     task_id=task_id,
+                    parent=parent,
+                    reacquiring=_original is not None,
                 )
                 self.waiters.append(waiter)
                 while not waiter.ready.done():
@@ -844,6 +863,7 @@ class Controller:
         *,
         owner: str,
         parent: str | None = None,
+        borrow_parent: bool = True,
         on_wait=None,
         on_frozen: Callable[[Frozen], Awaitable[None]] | None = None,
         draining=None,
@@ -854,7 +874,7 @@ class Controller:
             yield Grant(provider_id, owner, lane)
             return
         grant = await self.acquire(
-            provider_id, lane, owner, parent=parent, on_wait=on_wait,
+            provider_id, lane, owner, parent=parent, borrow_parent=borrow_parent, on_wait=on_wait,
             on_frozen=on_frozen, draining=draining, user_message=user_message, task_id=task_id
         )
         token = _current_owner.set(owner)

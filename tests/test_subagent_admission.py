@@ -404,6 +404,27 @@ def test_drain_does_not_admit_explorers(tmp_path,monkeypatch):
     run_db(check,monkeypatch,timeout=10)
 
 
+@pytest.mark.parametrize("planner", [True, False])
+def test_drain_admits_in_turn_explorer_for_running_parent(tmp_path, monkeypatch, planner):
+    async def check(pool):
+        case = await _setup(pool, tmp_path, monkeypatch, planner=planner)
+        gates, started = _runtime(case, monkeypatch)
+        await case.controller.register(case.provider, Lane.USER_TASK, case.owner)
+        case.controller.draining = lambda: True
+        row = await case.service.admit(case.parent.caller(), BRIEF, key="in-turn-drain")
+        running = asyncio.create_task(case.service.run(row["id"]))
+        try:
+            await until(lambda: started or running.done(), "in-turn explorer admitted during drain")
+            assert started == [row["id"]]
+            gates[row["id"]].set()
+            result = await asyncio.wait_for(running, 5)
+            assert result["state"] == "answered"
+        finally:
+            await _close(case, running)
+            await case.controller.release(case.owner)
+    run_db(check, monkeypatch, timeout=10)
+
+
 def test_explorer_refused_before_record_creation_does_not_complete_probe(tmp_path, monkeypatch):
     async def check(pool):
         case = await _setup(pool, tmp_path, monkeypatch)

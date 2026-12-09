@@ -2688,3 +2688,105 @@ def test_the_check_command_is_uvs_offline_in_sync_verdict_and_changes_nothing(tm
     (record / "METADATA").write_text("Metadata-Version: 2.1\nName: contract-probe\nVersion: 1.0\n")
     present = check()
     assert present.returncode == 0, present.stderr
+
+
+def test_control_plane_drain_runs_waits_for_keepable_runs_without_turns_cutoff(deployment, monkeypatch):
+    deployment.responses.status["keepers"] = {"mode": "on", "pending": 1, "adopted_at_start": 0}
+    requests = []
+    operation = deployment.host.system_operation
+
+    def drain_ops(port, token, name, args, **kwargs):
+        if name == "drain":
+            requests.append(args)
+        if name in ("drain", "drain_status"):
+            deployment.events.append(name)
+            drained = deployment.elapsed[0] >= 5
+            runs = [] if drained else [
+                {"worker_id": "kept-worker", "role": "worker", "keepable": True,
+                 "since": "2026-01-01T00:00:00+00:00"}]
+            return {"phase": "drained" if drained else "draining",
+                    "waiting": {"runs": runs, "manager_turns": [] if drained else ["manager"]}}
+        return operation(port, token, name, args, **kwargs)
+
+    deployment.host.system_operation = drain_ops
+    assert cli.main(["service", "upgrade", "--drain-runs", "--drain-timeout", "20", "--turns-timeout", "2"]) == 0
+    assert requests == [{"scope": "runs", "timeout_seconds": 20}]
+    data = report(deployment)
+    assert data["plan"] == "CONTROL_PLANE"
+    assert data["drain_scope"] == "runs"
+    assert data["drain_seconds"] == pytest.approx(5)
+    assert data["turns_wait_seconds"] == 0.0
+    assert data["kept_before"] == 0
+    assert data["adopted"] == 0
+    assert data["interrupted"] == []
+    assert data["cut_turns"] == []
+    assert "alerts" not in data
+    assert deployment.events[-3:] == ["stop", "install", "start"]
+    assert deployment.elapsed[0] < 30  # no 330 s keeper-adoption wait after a runs drain
+
+
+@pytest.mark.parametrize("no_force", [True, False])
+def test_control_plane_drain_runs_deadline_includes_keepable_runs_and_cancels_on_no_force(
+        deployment, monkeypatch, capsys, no_force):
+    monkeypatch.setattr(service, "_DRAIN_SUMMARY_SECONDS", 1)
+    deployment.responses.status["keepers"] = {"mode": "on", "pending": 0}
+    kept = {"worker_id": "kept-worker", "role": "worker", "keepable": True,
+            "since": "2026-01-01T00:00:00+00:00"}
+    deployment.statuses[:] = [
+        {"phase": "draining", "deadline_passed": False, "waiting": {
+            "runs": [kept], "manager_turns": ["manager"], "planner_turns": ["planner-task"],
+            "gates": 0, "waits": 0, "consults": 0, "starting": 0}},
+        {"phase": "draining", "deadline_passed": False, "waiting": {
+            "runs": [kept], "manager_turns": ["manager"], "planner_turns": ["planner-task"],
+            "gates": 0, "waits": 0, "consults": 0, "starting": 0}},
+        {"phase": "draining", "deadline_passed": False, "waiting": {
+            "runs": [kept], "manager_turns": ["manager"], "planner_turns": ["planner-task"],
+            "gates": 0, "waits": 0, "consults": 0, "starting": 0}},
+        {"phase": "draining", "deadline_passed": False, "waiting": {
+            "runs": [kept], "manager_turns": ["manager"], "planner_turns": ["planner-task"],
+            "gates": 0, "waits": 0, "consults": 0, "starting": 0}},
+        {"phase": "draining", "deadline_passed": True, "waiting": {
+            "runs": [kept], "manager_turns": ["manager"], "planner_turns": ["planner-task"],
+            "gates": 0, "waits": 0, "consults": 0, "starting": 0}},
+    ]
+    flags = ["--drain-runs", "--drain-timeout", "2", "--turns-timeout", "1", *(["--no-force"] if no_force else [])]
+    assert cli.main(["service", "upgrade", *flags]) == int(no_force)
+    data = report(deployment)
+    assert data["plan"] == "CONTROL_PLANE"
+    assert data["drain_scope"] == "runs"
+    assert data["kept_before"] == 0
+    assert data["turns_wait_seconds"] == 0.0
+    err = capsys.readouterr().err
+    progress = [line for line in err.splitlines() if line.startswith("drain waiting")]
+    assert progress and all("keepable_runs" in line and "kept-worker" in line for line in progress)
+    if no_force:
+        assert data["status"] == "failed"
+        assert data["blockers"]["keepable_runs"] == [kept]
+        assert "drain_cancel" in deployment.events and "stop" not in deployment.events
+    else:
+        assert data["status"] == "ok"
+        assert data["interrupted"] == [{"worker_id": "kept-worker", "role": "worker", "reason": "deadline"}]
+        assert data["cut_turns"] == [{"agent_id": "manager", "role": "manager"},
+                                     {"agent_id": "planner-task", "role": "planner"}]
+        assert deployment.events[-3:] == ["stop", "install", "start"]
+
+
+def test_control_plane_drain_runs_dry_run_previews_runs_scope_and_active_runs(deployment, capsys):
+    deployment.responses.status["keepers"] = {"mode": "on", "pending": 0}
+    deployment.responses.status["drain"] = {"phase": "serving", "waiting": {"runs": [
+        {"worker_id": "kept-worker", "task_id": "t-1", "step": "s1", "role": "worker",
+         "keepable": True, "since": "2026-01-01T00:00:00+00:00"}]}}
+    assert cli.main(["service", "upgrade", "--dry-run", "--drain-runs"]) == 0
+    out = capsys.readouterr().out
+    assert "plan       CONTROL_PLANE" in out
+    assert "drain      runs (wait for all active runs before stopping)" in out
+    assert 'run        task="t-1" step="s1" role="worker"' in out
+    assert "total      1" in out
+    assert deployment.events == []
+
+    # Default dry-run without --drain-runs keeps existing CONTROL_PLANE output unchanged.
+    assert cli.main(["service", "upgrade", "--dry-run"]) == 0
+    default_out = capsys.readouterr().out
+    assert "plan       CONTROL_PLANE" in default_out
+    assert "drain      runs" not in default_out
+    assert "total      1" not in default_out
