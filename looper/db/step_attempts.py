@@ -127,7 +127,7 @@ async def decide_attempt(attempt_id: int, decision: str, record_id: int | None =
         "THEN run_outcome END, adjudicated=adjudicated OR $4, "
         "review_outcome=CASE WHEN $4 AND $2='accept' AND review_outcome='not_passed' "
         "THEN 'passed_by_adjudication' ELSE COALESCE(review_outcome,'none') END WHERE id=$1 AND decision IS NULL RETURNING id) "
-        "UPDATE llm_records SET attempt_id=$1 WHERE id=$3 AND EXISTS (SELECT 1 FROM settled)",
+        "UPDATE llm_records SET attempt_id=$1 WHERE id=$3 AND attempt_id IS NULL AND EXISTS (SELECT 1 FROM settled)",
         attempt_id, decision, record_id, adjudicated, failure_kind)
 
 

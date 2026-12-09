@@ -464,6 +464,7 @@ const SETTING_SOURCES: Record<string, string> = {
   planner_step: "Planner's choice for this step",
   task_role: "role the Planner defined",
   manager: "Manager definition",
+  ladder_strong: "escalation ladder strong profile",
 };
 export const sourceName = (source?: RecordSource | null) =>
   source?.label ?? (source?.code ? SETTING_SOURCES[source.code] ?? "unknown" : "unknown");

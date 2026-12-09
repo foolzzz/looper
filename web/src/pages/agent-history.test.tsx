@@ -64,6 +64,7 @@ describe("run system prompt mode", () => {
   it("uses normalized sources and canonical Profiles without interpreting historical labels", () => {
     expect(sourceName({ code: null, label: "Manager override" })).toBe("Manager override");
     expect(sourceName({ code: "planner_step", label: null })).toBe("Planner's choice for this step");
+    expect(sourceName({ code: "ladder_strong", label: null })).toBe("escalation ladder strong profile");
     expect(sourceName({ code: null, label: null })).toBe("unknown");
     expect(runProfile({ metadata: { profile: { name: "Custom runtime" } } } as LlmRecord)?.name).toBe("Custom runtime");
   });

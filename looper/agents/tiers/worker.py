@@ -57,7 +57,7 @@ from ..acp_guards import AcpFallbackError
 from ..supervisor import RECANCEL_SEC, cancel_tasks
 from .. import file_io
 from .. import fallback_policy
-from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings, load_agent_settings, load_task_limit
+from ..agent_settings import AgentSettings, AgentType, Launch, Layer, fallback_settings, load_agent_settings, load_task_limit
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
 from .. import admission, attempts, cost_guard, cost_dispatch, failures, host_admission, outbound_hook, proc_tree, reported_files, vault
@@ -2473,9 +2473,11 @@ class WorkerPool:
                                        task_role.items if task_role is not None else ())
         # The task's own choice of Agent Profile for this role wins over the layers, then its Planner's for this step,
         # then its Planner's for the rest of the task.
+        ladder_profile_id = (payload.get("ladder_profile_id") or None) if agent is AgentType.WORKER else None
         agent_settings = agent_settings or await load_agent_settings(
             agent, project_id, parent_task_id or None, step_id=payload.get("task_id") or None,
-            profile_id=(payload.get("ladder_profile_id") or None) if agent is AgentType.WORKER else None,
+            profile_id=ladder_profile_id,
+            profile_source=Layer.LADDER_STRONG if ladder_profile_id else None,
             task_role=(task_role.key, task_role.version) if task_role is not None and parent_task_id else None)
         if parent_task_id and not fallbacks:
             from ..mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for

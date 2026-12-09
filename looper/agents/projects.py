@@ -1756,6 +1756,7 @@ SOURCE_WORDS = {
     Layer.PLANNER_TASK: "规划者为本任务剩下的步骤所选",
     Layer.PLANNER_STEP: "规划者为这一步所选",
     Layer.TASK: "本任务",
+    Layer.LADDER_STRONG: "升级阶梯强模型",
 }
 START_QUESTION = "现在开始吗？回复「开始」就会启动；也可以稍后在 Tasks 页面点 Start。"
 
