@@ -771,8 +771,8 @@ def test_consult_service_cancel_task_cancels_queued_and_in_flight_without_affect
         holder = asyncio.create_task(hold_slot())
         try:
             await asyncio.wait_for(slot_ready.wait(), timeout=2)
-            service._start(1, "task-a")
-            service._start(3, "task-b")
+            service._start(1)
+            service._start(3)
             await asyncio.wait_for(task_b_running.wait(), timeout=2)
             # Let consult #1 reach slot_for() waiter queue.
             await asyncio.sleep(0.05)
@@ -796,6 +796,80 @@ def test_consult_service_cancel_task_cancels_queued_and_in_flight_without_affect
             release_worker_a.set()
             release_task_b.set()
             await asyncio.gather(holder, return_exceptions=True)
+            await service.stop()
+
+    asyncio.run(run())
+
+
+def test_consult_service_start_keeps_one_arg_signature_for_monkeypatched_callers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Monkeypatching service._start = held.append and later calling start(held[0]) tracks _by_task."""
+    from looper.agents.room import Member, MemberKind, Presence
+    from looper.db import projects as db_projects, room as db_room, steps as db_steps
+
+    async def run() -> None:
+        pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+        monkeypatch.setattr(worker_module, "load_task_limit", AsyncMock(return_value=1))
+        monkeypatch.setattr(pool, "_project_id", AsyncMock(return_value="proj-1"))
+
+        row = {"id": 42, "task_id": "task-patch", "seat": "worker@s1", "state": "queued", "questions": [7]}
+        monkeypatch.setattr(
+            db_tasks, "get_task",
+            AsyncMock(return_value={"id": "task-patch", "status": "executing", "project_id": "proj-1"}),
+        )
+        monkeypatch.setattr(db_projects, "get_project", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            db_steps, "list_steps",
+            AsyncMock(return_value=[{"id": "step-1", "step_key": "s1", "worker_id": "w-1", "role_key": None}]),
+        )
+        monkeypatch.setattr(
+            db_room, "latest_run",
+            AsyncMock(return_value={
+                "id": 9, "status": "completed", "session_id": "sess-1",
+                "metadata": {"profile": {"runtime": {"type": "claude-code"}}},
+            }),
+        )
+        monkeypatch.setattr(db_room, "admit_consult", AsyncMock(return_value=(row, True)))
+        monkeypatch.setattr(db_room, "get_consult", AsyncMock(return_value=row))
+        monkeypatch.setattr(db_room, "consults", AsyncMock(return_value=[row]))
+        monkeypatch.setattr(
+            db_room, "start_consult",
+            AsyncMock(return_value=(row, db_room.ConsultStart.STARTED)),
+        )
+        monkeypatch.setattr(db_room, "move_consult", AsyncMock(return_value=row))
+
+        service = ConsultService(room=SimpleNamespace(), worker_pool=pool, runtime_root=tmp_path)
+        service._recovered = True
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_consult(*args: Any) -> None:
+            started.set()
+            await release.wait()
+
+        service._consult = fake_consult  # type: ignore[method-assign]
+        orig_start = service._start
+        held: list[int] = []
+        service._start = held.append  # type: ignore[method-assign]
+
+        member = Member(
+            seat="worker@s1", role="worker", step_key="s1", step_status="verified",
+            kind=MemberKind.WORK, presence=Presence.OFFLINE,
+        )
+        reason = await service.ask("task-patch", member, {"id": 7})
+        assert reason is None
+        assert held == [42]
+
+        service._start = orig_start  # type: ignore[method-assign]
+        orig_start(held[0])
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            assert "task-patch" in service._by_task and len(service._by_task["task-patch"]) == 1
+            await service.cancel_task("task-patch")
+            assert "task-patch" not in service._by_task
+        finally:
+            release.set()
             await service.stop()
 
     asyncio.run(run())

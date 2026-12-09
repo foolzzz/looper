@@ -153,6 +153,7 @@ class ConsultService:
         self.claude_bin = claude_bin
         self._running: set[asyncio.Task[Any]] = set()
         self._by_task: dict[str, set[asyncio.Task[Any]]] = {}
+        self._consult_task: dict[int, str] = {}
         self._cancelling_tasks: dict[str, int] = {}
         self._stopping = False
         self._recovered = False
@@ -189,7 +190,8 @@ class ConsultService:
         if row is None:
             return FallbackReason.LIMIT
         if start:
-            self._start(row["id"], task_id)
+            self._consult_task[int(row["id"])] = task_id
+            self._start(row["id"])
         return None
 
     def _session_dir(self, runtime: str, task_id: str, run: str, record: Mapping[str, Any]) -> Path | None:
@@ -216,8 +218,9 @@ class ConsultService:
             return None  # its Reviewer now is the other review's
         return step.get("reviewer_id")
 
-    def _start(self, consult_id: int, task_id: str | None = None) -> None:
+    def _start(self, consult_id: int) -> None:
         """Start a queued consult only after recovery has swept and requeued the previous server's consults."""
+        task_id = self._consult_task.pop(int(consult_id), None)
         if self._stopping or not self._recovered or (task_id is not None and task_id in self._cancelling_tasks):
             return
         task = asyncio.get_running_loop().create_task(self._run(consult_id))
@@ -253,7 +256,8 @@ class ConsultService:
             seat = (row["task_id"], row["seat"])
             if seat not in seats:
                 seats.add(seat)
-                self._start(row["id"], row["task_id"])
+                self._consult_task[int(row["id"])] = row["task_id"]
+                self._start(row["id"])
 
     # --- Running ---
 
@@ -263,13 +267,25 @@ class ConsultService:
         row = await db_room.get_consult(consult_id)
         if row is None or row["state"] != "queued":
             return
-        if row["task_id"] in self._cancelling_tasks:
+        task_id = row["task_id"]
+        if task_id in self._cancelling_tasks:
             return
+        current = asyncio.current_task()
+        registered = False
+        if current is not None and current not in self._by_task.get(task_id, ()):
+            self._by_task.setdefault(task_id, set()).add(current)
+            registered = True
         try:
             await self._run_queued(row)
         finally:
-            if not self._stopping and row["task_id"] not in self._cancelling_tasks:
-                await self._next(row["task_id"], row["seat"])
+            if registered and current is not None:
+                bucket = self._by_task.get(task_id)
+                if bucket is not None:
+                    bucket.discard(current)
+                    if not bucket:
+                        self._by_task.pop(task_id, None)
+            if not self._stopping and task_id not in self._cancelling_tasks:
+                await self._next(task_id, row["seat"])
 
     async def _next(self, task_id: str, seat: str) -> None:
         """Start the seat's next queued consult, once none of its consults runs."""
@@ -281,7 +297,8 @@ class ConsultService:
             logger.warning("task %s: cannot read the consults of %s", task_id, seat, exc_info=True)
             return
         if not any(c["state"] == "running" for c in rows) and (queued := [c for c in rows if c["state"] == "queued"]):
-            self._start(queued[0]["id"], task_id)
+            self._consult_task[int(queued[0]["id"])] = task_id
+            self._start(queued[0]["id"])
 
     async def _run_queued(self, row: Mapping[str, Any]) -> None:
         consult_id, task_id, seat_name = row["id"], row["task_id"], row["seat"]
@@ -646,6 +663,8 @@ class ConsultService:
     async def cancel_task(self, task_id: str) -> None:
         """Cancel every queued or running consult for ``task_id`` before task teardown frees worker slots."""
         self._cancelling_tasks[task_id] = self._cancelling_tasks.get(task_id, 0) + 1
+        for cid in [cid for cid, tid in self._consult_task.items() if tid == task_id]:
+            self._consult_task.pop(cid, None)
         try:
             while tasks := list(self._by_task.get(task_id, ())):
                 await cancel_tasks(tasks, again_after=RECANCEL_SEC)
@@ -671,6 +690,7 @@ class ConsultService:
 
     async def stop(self) -> None:
         self._stopping = True
+        self._consult_task.clear()
         # A consult still ending its process after the reap grace is cancelled again.
         await cancel_tasks(list(self._running), again_after=RECANCEL_SEC)
 
