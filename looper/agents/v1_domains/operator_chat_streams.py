@@ -37,6 +37,7 @@ SCHEMAS = {
     "OperatorChatAnswerDelta": _object({"text": _STR}, closed=True),
     "OperatorChatAnswerFinal": _object({"text": _STR,
         "response": _object({"message": _STR}, closed=True), "outcome": _STR}, closed=True),
+    "OperatorChatTurnStarted": _object({"can_stop": {"type": "boolean"}, "can_steer": {"type": "boolean"}}, closed=True),
     "OperatorChatAgentPhase": _object({"label": _STR, "activity": _STR, "tool": _STR,
         "steer": {"enum": ["merged", "queued"]}}, ["label"], closed=True),
     "OperatorChatAgentTool": _object({"tool_use_id": _STR, "name": _STR, "args": _STR, "result": _STR,
@@ -84,8 +85,8 @@ SCHEMAS = {
     "OperatorChatSystemEvent": _object({"type": _STR}),
 }
 _EVENTS = {kind: {"data": {"$ref": "#/components/schemas/OperatorChat" + name}} for kind, name in (
-    ("answer.delta", "AnswerDelta"), ("answer.final", "AnswerFinal"), ("agent.phase", "AgentPhase"),
-    ("agent.tool", "AgentTool"), ("task.event", "TaskEvent"),
+    ("answer.delta", "AnswerDelta"), ("answer.final", "AnswerFinal"), ("turn.started", "TurnStarted"),
+    ("agent.phase", "AgentPhase"), ("agent.tool", "AgentTool"), ("task.event", "TaskEvent"),
     ("chat.message", "Message"), ("heartbeat", "Heartbeat"), ("system.event", "SystemEvent"))}
 RESULTS = {}
 
@@ -117,7 +118,7 @@ OPERATIONS = (
         risk="write", operator_only=True),
     _stream("reply_events", {"correlation_id": _ID}, ["correlation_id"],
         "Follow one dashboard reply until its final answer or timeout; unknown correlations end immediately.",
-        ("answer.delta", "answer.final", "agent.phase", "heartbeat", "system.event", "agent.tool", "task.event")),
+        ("answer.delta", "answer.final", "turn.started", "agent.phase", "heartbeat", "system.event", "agent.tool", "task.event")),
     _stream("thread_events", {"session_id": _ID, "manager": _STR}, ["session_id"],
         "Follow saved answers and autonomous messages in an open dashboard thread, checking its Manager owner.",
         ("chat.message", "task.event", "heartbeat")),

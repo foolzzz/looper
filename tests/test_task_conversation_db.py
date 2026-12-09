@@ -508,13 +508,15 @@ def _stripped_document():
     send["requestBody"]["content"]["application/json"]["schema"]["properties"]["target"]["oneOf"] = kept
     events = document["paths"]["/operator_chat/reply_events"]["post"]["responses"]["200"]["content"][
         "text/event-stream"]["schema"]["x-looper-events"]
-    assert "agent.tool" in events and "task.event" in events
+    assert "agent.tool" in events and "task.event" in events and "turn.started" in events
     events.pop("agent.tool")
     events.pop("task.event")
+    events.pop("turn.started")
     schemas = document["components"]["schemas"]
-    assert "OperatorChatAgentTool" in schemas and "OperatorChatTaskEvent" in schemas
+    assert "OperatorChatAgentTool" in schemas and "OperatorChatTaskEvent" in schemas and "OperatorChatTurnStarted" in schemas
     schemas.pop("OperatorChatAgentTool")
     schemas.pop("OperatorChatTaskEvent")
+    schemas.pop("OperatorChatTurnStarted")
     thread = document["paths"]["/operator_chat/thread_events"]["post"]["responses"]["200"]["content"][
         "text/event-stream"]["schema"]["x-looper-events"]
     assert "agent.tool" not in thread and "task.event" in thread
