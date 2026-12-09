@@ -306,3 +306,64 @@ def test_a_worker_turn_emulates_the_model_response_limit(tmp_path: Path) -> None
             await process.wait()
 
     asyncio.run(run())
+
+
+def test_abnormal_exit_preserves_prior_turn_usage_and_marks_incomplete(tmp_path: Path) -> None:
+    """When a Grok ACP run dies before its prompt result, retain accumulated tokens and mark usage incomplete."""
+    from looper.agents.run_usage import reported_totals
+
+    script = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    m = msg.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif m == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'sessionId': 'sess-crash'}}), flush=True)\n"
+        "    elif m == 'session/prompt':\n"
+        "        sid = msg['params']['sessionId']\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, "
+        "'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Working...'}}}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': '_x.ai/session_notification', 'params': {'sessionId': sid, "
+        "'update': {'sessionUpdate': 'response_completed', 'usage': {'input_tokens': 1200, 'output_tokens': 300, "
+        "'cache_read_input_tokens': 400, 'cache_creation_input_tokens': 50}}}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, "
+        "'update': {'sessionUpdate': 'tool_call', 'toolCallId': 't1', 'title': 'bash', 'rawInput': {}}}}), flush=True)\n"
+        "        sys.exit(1)\n"
+    )
+
+    async def run() -> None:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-u", "-c", script, cwd=tmp_path,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        channel = GrokChannel(process, model="grok-4.7", cwd=str(tmp_path))
+        events: list[dict[str, Any]] = []
+        try:
+            await asyncio.wait_for(channel.start("crash mid-run"), 2)
+            async with asyncio.timeout(5):
+                async for event in channel.events():
+                    events.append(event)
+            await asyncio.wait_for(process.wait(), 2)
+        finally:
+            channel.end_input()
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+        result, = [e for e in events if e.get("type") == "result"]
+        assert result["is_error"] is True
+        assert result["usage_complete"] is False
+        assert result["usage"] == {
+            "input_tokens": 1200, "output_tokens": 300,
+            "cache_read_input_tokens": 400, "cache_creation_input_tokens": 50,
+        }
+        assert result["modelUsage"] == {"grok-4.7": {
+            "inputTokens": 1200, "outputTokens": 300,
+            "cacheReadInputTokens": 400, "cacheCreationInputTokens": 50,
+        }}
+        totals = reported_totals(result)
+        assert (totals.input_tokens, totals.output_tokens, totals.cache_read_tokens,
+                totals.cache_creation_tokens, totals.cost_usd) == (1200, 300, 400, 50, None)
+
+    asyncio.run(run())
