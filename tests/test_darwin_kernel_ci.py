@@ -97,6 +97,12 @@ def test_darwin_kernel_workflow_wiring() -> None:
     assert "-m darwin_kernel" in run_step["run"]
     assert "-rs" in run_step["run"]
     assert "--junitxml=darwin-kernel-junit.xml" in run_step["run"]
+    # The job budget includes time spent waiting for a runner. The pytest step
+    # budget starts only after the tests-started marker is written, so a
+    # cancellation while still queued still has no marker.
+    assert job["timeout-minutes"] == 45
+    assert run_step["timeout-minutes"] == 12
+    assert [step for step in steps if "timeout-minutes" in step] == [run_step]
     assert junit_step["if"] == "always()"
     assert '"$MIN_DARWIN_KERNEL_TESTS"' in marker_step["run"]
     assert '"$MIN_DARWIN_KERNEL_TESTS"' in junit_step["run"]

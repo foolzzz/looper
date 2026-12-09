@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import os
 import stat
@@ -118,11 +119,15 @@ async def launch_problem() -> str | None:
     return None
 
 
+def _inspect_start_homes(runtime_root: Path) -> list[linked_login.LinkProblem]:
+    grok_dir = Path(runtime_root).absolute() / ".local" / "grok"
+    return inspect_homes(grok_dir, login_file()) if grok_dir.is_dir() else []
+
+
 async def inspect_at_start(runtime_root: Path) -> str | None:
     """Inspect every home under ``runtime_root`` when the server starts (a run the server did not see end);
     what was recorded, or None."""
-    grok_dir = Path(runtime_root).absolute() / ".local" / "grok"
-    problems = inspect_homes(grok_dir, login_file()) if grok_dir.is_dir() else []
+    problems = await asyncio.to_thread(_inspect_start_homes, runtime_root)
     return await record_problems(problems) if problems else None
 
 

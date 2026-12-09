@@ -141,11 +141,8 @@ looper/agents/runtimes/acp_policy.py	prepare_policy	.resolve	1	existing
 looper/agents/runtimes/acp_policy.py	prepare_policy	os.access	0	existing
 looper/agents/runtimes/agy_channel.py	AgyChannel.start	.read_bytes	0	existing
 looper/agents/runtimes/api/session.py	ApiSession.start	.read_text	0	existing
-looper/agents/runtimes/coco_login.py	inspect_at_start	.is_dir	0	existing
 looper/agents/runtimes/codex_login.py	launch_problem	.is_file	0	existing
-looper/agents/runtimes/codex_login.py	inspect_at_start	.is_dir	0	existing
 looper/agents/runtimes/dsh_sdk/worker.py	SdkRun._run	.open	0	existing
-looper/agents/runtimes/grok_login.py	inspect_at_start	.is_dir	0	existing
 looper/agents/runtimes/runner/session.py	RunnerSession.start	.read_text	0	existing
 looper/agents/runtimes/runner/supervisor.py	RunnerSupervisor.acquire	.mkdir	0	existing
 looper/agents/runtimes/runner/supervisor.py	RunnerSupervisor.acquire	shutil.rmtree	0	existing

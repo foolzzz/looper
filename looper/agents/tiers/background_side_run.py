@@ -157,7 +157,7 @@ def record_committed_summary(
 
 async def _build_context(agent: ManagerAgent, session: ManagerSession, target: MessageEnvelope) -> str:
     """Bounded same-session summary (goals, handoff, recent same-chat excerpt). Never crosses session scope."""
-    from .manager import _session_key
+    from .manager import _session_key, active_goal_snapshots
 
     parts: list[str] = [f"Session scope: {session.key}"]
     if session.pending_handoff:
@@ -165,7 +165,7 @@ async def _build_context(agent: ManagerAgent, session: ManagerSession, target: M
         if len(handoff) > _MAX_HANDOFF_CHARS:
             handoff = handoff[: _MAX_HANDOFF_CHARS - 1] + "…"
         parts.append(f"Session handoff summary:\n{handoff}")
-    goals = list(getattr(agent, "_goal_snapshots", {}).values())[:_MAX_GOALS]
+    goals = [snap for _, snap in active_goal_snapshots(getattr(agent, "_goal_snapshots", {}))][:_MAX_GOALS]
     if goals:
         goal_lines = [
             f"- {g.goal_id}: status={g.status}" + (f" ({g.progress[:_MAX_GOAL_CHARS]})" if g.progress else "")

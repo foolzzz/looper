@@ -165,7 +165,8 @@ class RunnerTurn:
                     raise ProtocolError(ErrorCode.INVALID_PARAMS)
             call = ToolCall(params["call_id"], params["name"], json.dumps(arguments, ensure_ascii=False))
             timeout = 120
-            wait = arguments.get("wait_seconds") if call.name == "looper_room_inbox" else None
+            wait = (arguments.get("wait_seconds")
+                    if call.name in {"looper_room_inbox", "looper_agent_spawn", "looper_agent_wait"} else None)
             if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
                 timeout = max(timeout, float(wait) + 20)
             work = asyncio.create_task(self._tools.call(call))

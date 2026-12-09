@@ -59,6 +59,7 @@ class PiRunnerRuntime(PiRuntime):
     caps_turn_requests = True
     platform_tools_in_process = True
     can_interrupt = True
+    tool_run_command = False
     isolation_id = "pi-runner/v1"
 
     def __init__(self, supervisor: RunnerSupervisor | None, *, pi: Path | None,
