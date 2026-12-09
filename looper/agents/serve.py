@@ -1809,6 +1809,10 @@ async def _run_agent_system_watched(
                     room_ops.import_pending(candidate.grant)
 
             # --- HTTP Server ---
+            # Prepare the command runner before HTTP starts or degraded recovery attaches services.
+            if hasattr(scheduler, "prepare"):
+                await scheduler.prepare()
+            check_starting()
 
             if http_server is None:
                 http_server = AgentHTTPServer(

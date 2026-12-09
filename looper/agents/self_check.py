@@ -628,6 +628,10 @@ async def llmrec_check(*, runtime_root: Path | None = None, database_url: str = 
         else:
             status = await control.status(cached=cached)
             enabled, proxy = status["enabled"], status["proxy"]
+        if enabled and proxy["state"] == "unknown":
+            reason = proxy.get("reason") or "process identity could not be checked"
+            return Check("llmrec", "Model request recording", WARN,
+                         f"recording proxy identity could not be checked ({reason})")
         if enabled and proxy["state"] in ("unavailable", "stopped"):
             errors = f"; write_errors={proxy['write_errors']} since proxy startup" if proxy.get("write_errors") else ""
             return Check("llmrec", "Model request recording", FAIL, "recording proxy unavailable" + errors)
@@ -695,6 +699,10 @@ async def gateway_check(*, runtime_root: Path | None = None, database_url: str =
         proxy = status.get("proxy", {})
         if proxy.get("state") is None:
             return Check("gateway", "Local gateway", WARN, "gateway status unavailable")
+        if proxy["state"] == "unknown":
+            reason = proxy.get("reason") or "process identity could not be checked"
+            return Check("gateway", "Local gateway", WARN,
+                         f"local gateway identity could not be checked ({reason})")
         if external and (proxy["state"] != "running" or str(proxy.get("port")) != values.get("gateway.port")):
             return Check("gateway", "Local gateway", FAIL, "local gateway endpoint port unavailable")
         if proxy["state"] == "stopped":

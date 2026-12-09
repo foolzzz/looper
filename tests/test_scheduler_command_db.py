@@ -779,3 +779,40 @@ def test_command_schedule_without_running_run_can_be_deleted(monkeypatch, tmp_pa
         assert not env.scheduler._commands._owned
         assert (await env.call("POST", "/api/v1/schedule_admin/delete", {"schedule_id": sid}))[0] == 404
     run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_serve_prepares_scheduler_command_runner_before_starting_http_server():
+    import ast
+    import looper.agents.serve as serve
+
+    tree = ast.parse(Path(serve.__file__).read_text(encoding="utf-8"))
+    run = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+               and node.name == "_run_agent_system_watched")
+
+    def startup_body(body: list[ast.stmt]) -> list[ast.stmt]:
+        return [statement for node in body
+                for statement in (startup_body(node.body) if isinstance(node, (ast.Try, ast.With, ast.If)) else [node])]
+
+    calls = [ast.unparse(node.value.value.func) for node in startup_body(run.body)
+             if isinstance(node, ast.Expr) and isinstance(node.value, ast.Await)
+             and isinstance(node.value.value, ast.Call)]
+    wanted = ["scheduler.prepare", "http_server.start", "scheduler.start"]
+    assert [name for name in calls if name in wanted] == wanted
+
+
+@pytest.mark.parametrize("prepared_beforehand", [True, False])
+def test_manual_command_run_succeeds_before_scheduler_start(monkeypatch, tmp_path, prepared_beforehand):
+    """A manual command run triggered before scheduler.start() must prepare and succeed, never fail with
+    'prepare must be called before starting a command runner'."""
+    async def test(env: ScheduleEnv):
+        sid = await _command(env, "printf ready")
+        fresh = Scheduler(bus=env.bus, clock=env.clock, runtime_root=env.runtime_root, tick_seconds=3600)
+        if prepared_beforehand:
+            await fresh.prepare()
+        assert not fresh.is_running()
+        env.scheduler = fresh
+        run_id = await fresh.run_now(sid)
+        assert run_id
+        [ended] = await _ended(env, sid)
+        assert ended["status"] == "succeeded" and ended["error"] is None
+    run_scheduled(test, monkeypatch, tmp_path)

@@ -551,9 +551,13 @@ class Scheduler:
                         schedule["id"], launched.run_id, launched.task_id)
             launched.task_id = None
 
-    async def start(self) -> None:
+    async def prepare(self) -> None:
+        """Prepare the standalone command runner before HTTP requests can trigger manual command runs."""
         if self._commands is not None:
             await asyncio.to_thread(self._commands.prepare)
+
+    async def start(self) -> None:
+        await self.prepare()
         # A gate cannot outlive the server that ran it. A notice claimed as sending cannot be told from one the
         # channel already accepted, so it is uncertain and is not sent again.
         async with db_connection.transaction() as conn:
@@ -1241,6 +1245,7 @@ class Scheduler:
     async def _start_runner(self, schedule: Mapping[str, Any], spec: CommandSpec) -> None:
         assert self._commands is not None
         try:
+            await self.prepare()
             pid, started = await asyncio.to_thread(self._commands.spawn, spec)
         except (OSError, RuntimeError) as exc:
             async with db_connection.transaction() as conn:

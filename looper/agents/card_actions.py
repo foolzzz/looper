@@ -447,21 +447,27 @@ async def press_gate(row: dict[str, Any], event: Press, choice: str, *, bus: Any
     data = {"text": ""} if end else payload["answers"].get(choice)
     if data is None:
         return Answer(HANDLED)
-    if not await db_cards.claim(token, by=event.presser, via="button", choice=choice, outcome="answered"):
-        return Answer(HANDLED, card=card.settled(HANDLED))
     parsed = parse_channel_id(row["channel_id"])
     channel = parsed.channel_type if parsed is not None else ""
     group = bool(payload.get("group"))
     origin = {"author": event.presser if group else None, "channel": channel, "channel_id": row["channel_id"],
               "chat": row["chat"], "external_id": None}
+    from_operator = await sender_is_operator(row["channel_id"], channel, group=group, sender=event.presser)
+
+    async def claim_card(conn: Any) -> Any:
+        return await db_cards.claim(token, by=event.presser, via="button", choice=choice, outcome="answered",
+                                    pool=conn)
+
     try:
         posted = await post_message(task_id, label, data, has_planner=has_planner(task_id), bus=bus,
                                     source=manager_address(row.get("manager_id") or "manager"),
                                     via=f"button:{channel}", end=end, origin=origin,
-                                    from_operator=await sender_is_operator(row["channel_id"], channel, group=group,
-                                                                           sender=event.presser))
+                                    from_operator=from_operator, claim_card=claim_card)
+    except db_user_gates.AlreadyClaimed:
+        return Answer(HANDLED, card=card.settled(HANDLED))
     except RequestError as exc:
-        await db_cards.finish(token, "error")
+        outcome = "error" if exc.status == HTTP_400 else "stale"
+        await db_cards.claim(token, by=event.presser, via="button", choice=choice, outcome=outcome)
         if exc.status == HTTP_400:
             return Answer(f"没能交给规划者：{exc}", "error", card=card.settled(f"❌ 没能交给规划者：{exc}"))
         return Answer("这个关卡已经不在等你了", "warning", card=card.settled("这个关卡已经不在等你了。"))

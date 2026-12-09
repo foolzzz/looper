@@ -28,7 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ... import child_env
-from . import RuntimeUnsupported
+from . import RuntimeUnsupported, dsh
 
 log = logging.getLogger(__name__)
 
@@ -283,7 +283,9 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     config = {
         "agent-default-model": {"provider": route, "model": model},
         "llm-deepseek": {"apiKeyEnv": key_env, "baseURL": base_url, "reasoningEffort": effort,
-                         "models": [{"id": model, **({"contextWindow": context_window} if context_window else {})}]},
+                         "models": [{"id": model,
+                                     "maxTokens": dsh.session_max_output_tokens(context_window),
+                                     **({"contextWindow": context_window} if context_window else {})}]},
         "sandbox-policy": {"mode": "danger-full-access", "workspaceRoot": str(cwd)},
         "approval": {"policy": "never"},
         "compaction-basic": {"auto": True, "thresholdRatio": .8, "headroomTokens": 65536, "retainRatio": .16,

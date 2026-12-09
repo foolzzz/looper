@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -1774,3 +1775,114 @@ def _runner_join_bound_is_normal():
     turn.reset_service_shutdown()
     yield
     turn.reset_service_shutdown()
+
+
+def _enclosing_git_toplevel(path: Path) -> Path | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    return Path(result.stdout.strip()).resolve()
+
+
+def checkout_looper_artifacts(repo_root: Path) -> tuple[dict[str, str], set[str]] | None:
+    """Return ``(refs_under_looper, commits_authored_by_looper_localhost)`` for ``repo_root``, or ``None`` if git
+    cannot be queried (for example on timeout under heavy runner load)."""
+    refs: dict[str, str] = {}
+    commits: set[str] = set()
+    try:
+        ref_run = subprocess.run(
+            ["git", "-C", str(repo_root), "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/looper/"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if ref_run.returncode != 0:
+            return None
+        for line in ref_run.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                refs[parts[0]] = parts[1]
+        log_run = subprocess.run(
+            ["git", "-C", str(repo_root), "log", "--all", "--author=looper@localhost", "--format=%H"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if log_run.returncode != 0:
+            return None
+        commits = {line.strip() for line in log_run.stdout.splitlines() if line.strip()}
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return refs, commits
+
+
+_ENCLOSING_CHECKOUT = _enclosing_git_toplevel(Path(__file__).resolve().parents[1])
+
+
+@pytest.fixture(autouse=True)
+def _isolate_step_workspaces_from_enclosing_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent tests from resolving ``step_workspaces`` to the enclosing repository checkout."""
+    if _ENCLOSING_CHECKOUT is None:
+        return
+    from looper.agents import step_workspaces
+
+    def _resolves_to_enclosing_checkout(directory: Path) -> bool:
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            return False
+        for candidate in (resolved, *resolved.parents):
+            if candidate == _ENCLOSING_CHECKOUT:
+                return True
+            if (candidate / ".git").exists():
+                return False
+        return False
+
+    def _guarded_in_repository(directory: Path) -> bool:
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            return False
+        for candidate in (resolved, *resolved.parents):
+            if candidate == _ENCLOSING_CHECKOUT:
+                return False
+            if (candidate / ".git").exists():
+                return True
+        return False
+
+    orig_git = step_workspaces._git
+
+    async def _guarded_git(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        if _resolves_to_enclosing_checkout(Path(cwd)):
+            raise AssertionError(
+                f"test invoked step_workspaces._git against the enclosing repository checkout ({_ENCLOSING_CHECKOUT}): "
+                f"git {' '.join(args)}"
+            )
+        return await orig_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(step_workspaces, "_in_repository", _guarded_in_repository)
+    monkeypatch.setattr(step_workspaces, "_git", _guarded_git)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _guard_enclosing_checkout_against_looper_git_artifacts() -> Iterator[None]:
+    """Fail the suite if any test creates a new ``refs/heads/looper/*`` ref or ``looper@localhost`` commit
+    in the checkout the suite ran from."""
+    if _ENCLOSING_CHECKOUT is None:
+        yield
+        return
+    before = checkout_looper_artifacts(_ENCLOSING_CHECKOUT)
+    yield
+    after = checkout_looper_artifacts(_ENCLOSING_CHECKOUT)
+    if before is None or after is None:
+        return
+    before_refs, before_commits = before
+    after_refs, after_commits = after
+    new_refs = sorted(ref for ref, oid in after_refs.items() if before_refs.get(ref) != oid)
+    new_commits = sorted(after_commits - before_commits)
+    assert not new_refs and not new_commits, (
+        f"test suite mutated the enclosing checkout ({_ENCLOSING_CHECKOUT}): "
+        f"new refs/heads/looper/*={new_refs}, new looper@localhost commits={new_commits}"
+    )
