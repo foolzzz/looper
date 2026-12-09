@@ -232,6 +232,17 @@ class StatusLines:
         line.done = True
         line.closed.set()
 
+    async def stop(self) -> None:
+        """Close tracked status lines and cancel any lingering trailing edit tasks."""
+        trailing: list[asyncio.Task[None]] = []
+        for line in self._open.values():
+            self._close(line)
+            if line.trailing is not None and not line.trailing.done():
+                trailing.append(line.trailing)
+        self._open.clear()
+        self._finished.clear()
+        await cancel_tasks(trailing)
+
     def tracked(self) -> int:
         return len(self._open)
 

@@ -42,7 +42,7 @@ from .links import task_link
 from .channels.base import PostOutcome
 from .message import (AgentAddress, MessageEnvelope, MessageType, channel_address, manager_address,
                       parse_channel_id)
-from .task_notice import Notice, NotifyChannel, TargetKind, lead, link_line
+from .task_notice import Notice, NotifyChannel, TargetKind, lead, link_line, task_link_line
 from . import task_notice_delivery
 
 logger = logging.getLogger(__name__)
@@ -151,6 +151,30 @@ async def _initial_state(manager_id: str, envelope: MessageEnvelope, target: str
     return "pending", None
 
 
+# Active in-progress task statuses that justify waiting for the batching window (excludes wait-step sleeping tasks).
+_CONCURRENT_STATUSES = tuple(
+    status for status, group in db_tasks.STATUS_GROUPS.items()
+    if group is db_tasks.TaskGroup.IN_PROGRESS and status != "waiting"
+)
+
+
+async def _has_concurrent_tasks(manager_id: str, target_kind: str, channel_id: str, chat: str, *,
+                                besides: str | None) -> bool:
+    """Whether another task for this chat is concurrently running so the batching window should stay open."""
+    from ..db.connection import get_pool
+
+    statuses = list(_CONCURRENT_STATUSES)
+    if target_kind == "web":
+        return bool(await get_pool().fetchval(
+            "SELECT EXISTS (SELECT 1 FROM tasks WHERE manager_id = $1 AND origin_thread = $2 "
+            "AND status = ANY($3::text[]) AND ($4::text IS NULL OR id <> $4))",
+            manager_id, chat, statuses, besides))
+    return bool(await get_pool().fetchval(
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE manager_id = $1 AND origin_channel_id = $2 "
+        "AND chat_id = $3 AND status = ANY($4::text[]) AND ($5::text IS NULL OR id <> $5))",
+        manager_id, channel_id, chat, statuses, besides))
+
+
 async def _record(manager_id: str, task_id: str | None, *, decide: Any = None,
                   **fields: Any) -> store.Recorded | None:
     """The event, or None when there is none to read (no task to name, or the database failed): the caller then
@@ -160,7 +184,13 @@ async def _record(manager_id: str, task_id: str | None, *, decide: Any = None,
 
     async def write() -> store.Recorded:
         state, reason = await decide() if decide is not None else ("skipped", "off")
-        return await store.record(manager_id=manager_id, task_id=task_id, state=state, reason=reason, **fields)
+        window_seconds: float | None = None
+        if state == "pending":
+            concurrent = await _has_concurrent_tasks(
+                manager_id, fields["target_kind"], fields["channel_id"], fields["chat"], besides=task_id)
+            window_seconds = float(store.WINDOW_SECONDS) if concurrent else 0.0
+        return await store.record(manager_id=manager_id, task_id=task_id, state=state, reason=reason,
+                                  window_seconds=window_seconds, **fields)
 
     try:
         recorded = await asyncio.wait_for(write(), DB_TIMEOUT_SECONDS)
@@ -448,15 +478,20 @@ def completion_message(rows: Sequence[Mapping[str, Any]], *, channel_line: str,
 
 def link_block(rows: Sequence[Mapping[str, Any]], *, base: str) -> str:
     """What code adds after the Manager's reply: each task's link (named when there are several), and where a
-    worktree task's work is; as the chat's notice writes them (Lark and the dashboard: a Markdown link)."""
+    worktree task's work is; as the chat's notice writes them (Lark and the dashboard: a Markdown link). Loopback
+    addresses are omitted on remote chat channels."""
     lines = []
     for row in rows:
         payload = _json(row["payload"])
         parsed = parse_channel_id(row["channel_id"])
-        channel = NotifyChannel(parsed.channel_type) if parsed is not None else NotifyChannel.LARK
-        link = link_line(task_link(base, row["task_id"]), channel)
+        if parsed is not None:
+            channel = NotifyChannel(parsed.channel_type)
+            link = task_link_line(base, row["task_id"], channel, group=False)
+        else:
+            link = link_line(task_link(base, row["task_id"]), NotifyChannel.LARK)
         name = " ".join(str(payload.get("name") or "").split())
-        lines.append(f"「{name or row['task_id']}」{link}" if len(rows) > 1 else link)
+        if link:
+            lines.append(f"「{name or row['task_id']}」{link}" if len(rows) > 1 else link)
         if branch := (payload.get("result") or {}).get("branch"):
             lines.append(branch)
     return "\n".join(lines)

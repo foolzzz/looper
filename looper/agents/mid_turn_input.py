@@ -486,9 +486,15 @@ class MidTurnInputs:
             same = self._chat(original) == self._chat(item.envelope)
             # A stopped addition always gets the stopped reply; a web stream always needs its terminal event.
             if not same or self._chat(item.envelope)[0] == "web" or outcome is ReplyOutcome.STOPPED:
-                await self.agent._send_reply(item.envelope,
-                    MERGED_REPLY if same and outcome is ReplyOutcome.ANSWERED else relayed_text,
-                    error=error, outcome=outcome)
+                merged_notice = same and outcome is ReplyOutcome.ANSWERED
+                await self.agent._send_reply(
+                    item.envelope,
+                    MERGED_REPLY if merged_notice else relayed_text,
+                    error=error,
+                    outcome=outcome,
+                    persist=not merged_notice,
+                    ephemeral=merged_notice,
+                )
             item.delivered = True
             if item.token.times is not None and text and error is None:
                 item.token.times.first_reply_at = datetime.now(timezone.utc)
