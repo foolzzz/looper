@@ -972,7 +972,9 @@ def test_dsh_cli_launch_sends_a_gateway_model_id_base_url_and_window(tmp_path, w
     assert configs["agent-default-model"] == {"provider": "deepseek-official", "model": "gateway/custom-model-v2"}
     assert configs["llm-deepseek"]["baseURL"] == "https://gateway.example/llm/v1"
     assert configs["llm-deepseek"]["models"] == [
-        {"id": "gateway/custom-model-v2", **({"contextWindow": window} if window else {})}]
+        {"id": "gateway/custom-model-v2",
+         **({"contextWindow": window} if window else {}),
+         "maxTokens": dsh.session_max_output_tokens(window)}]
     assert configs["compaction-basic"]["summarizationModel"] == "gateway/custom-model-v2"
 
 

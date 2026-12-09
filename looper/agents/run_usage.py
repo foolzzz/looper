@@ -245,11 +245,26 @@ def run_usage(result_event: dict[str, Any] | None, *, before: Usage | None = Non
 
 
 def request_context(event: dict[str, Any]) -> int | None:
-    """The prompt size of the main-loop model request behind an assistant message, else None.
+    """The prompt size of the main-loop model request behind an assistant message or runner usage event, else None.
 
     A subagent's messages (with a ``parent_tool_use_id``) are its own context, not the agent's.
     """
-    if event.get("type") != "assistant" or event.get("parent_tool_use_id"):
+    if event.get("parent_tool_use_id"):
+        return None
+    kind = event.get("type")
+    if kind == "usage":
+        if event.get("request_kind", "turn") != "turn":
+            return None
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        parts = [_count(usage.get(key)) for key in
+                 ("input_tokens", "cache_read_tokens", "cache_creation_tokens")]
+        if parts[0] is None:
+            return None
+        total = sum(part or 0 for part in parts)
+        return total if total > 0 else None
+    if kind != "assistant":
         return None
     message = event.get("message")
     usage = message.get("usage") if isinstance(message, dict) else None

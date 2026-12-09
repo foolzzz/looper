@@ -119,6 +119,15 @@ class TestTokensAndContext:
         assert request_context({"type": "assistant", "message": {"usage": {"input_tokens": "x"}}}) is None
         assert request_context({"type": "user", "message": {"usage": {"input_tokens": 3}}}) is None
 
+    def test_runner_usage_events_report_request_context_for_turn_requests_only(self) -> None:
+        turn_event = {
+            "type": "usage", "request_kind": "turn", "model": "deepseek-flash",
+            "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_tokens": 45000, "cache_creation_tokens": 300},
+        }
+        assert request_context(turn_event) == 1200 + 45000 + 300
+        assert request_context({**turn_event, "request_kind": "compaction"}) is None
+        assert request_context({**turn_event, "usage": {"input_tokens": 0, "cache_read_tokens": 0, "cache_creation_tokens": 0}}) is None
+
 
 class TestCompaction:
     def test_compact_sent_as_a_user_turn_is_a_manual_compaction(self) -> None:

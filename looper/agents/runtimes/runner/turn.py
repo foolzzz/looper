@@ -316,7 +316,8 @@ class RunnerTurn:
         if reason:
             await self._cap(reason)
         return pricing.usage_event(self._model, usage, trace_id=self.trace_id,
-                                   request_id=params["request_id"], usage_complete=complete)
+                                   request_id=params["request_id"], request_kind=params["request_kind"],
+                                   usage_complete=complete)
 
     def stop(self) -> None:
         """Close admission synchronously; finish drains admitted platform work."""

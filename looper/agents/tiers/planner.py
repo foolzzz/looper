@@ -110,6 +110,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
@@ -160,7 +161,7 @@ from ..log_redaction import redact
 from ..project_execution import LessonsMode, ProjectExecution, TaskBudgetAction, format_usd
 from ..run_usage import Usage, compaction, request_context
 from ..room import REF_MAX_CHARS, seat_key
-from ..runtimes import ADAPTERS, CLAUDE_CODE, Capability, InProcessTools, ReadOnly, RuntimeUnsupported
+from ..runtimes import ADAPTERS, CLAUDE_CODE, Capability, InProcessTools, ReadOnly, ReportsContext, RuntimeUnsupported
 from ..runtimes.cursor_agent import cursor_failure
 from ..runtimes.runner.bridge import RpcFailure
 from ..runtimes.runner.protocol import ProtocolError as RunnerProtocolError
@@ -442,6 +443,17 @@ class _TurnFailureContext:
 
 class _SessionNotResumed(Exception):
     """Claude never started the saved session its process was told to resume; the message says so."""
+
+
+class _ContextOverflow(Exception):
+    """The Planner's session exceeded the model's context window; rotate to a fresh session with a resume brief."""
+
+
+PLANNER_CONTEXT_ROTATE_RATIO = 0.85
+PLANNER_UNMEASURED_ROTATE_TURNS = 25
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"exceeds the available context size|context(?:_| )(?:length|window)(?:_| )exceeded|"
+    r"prompt is too long|maximum context length|ran out of room in the model's context window", re.I)
 
 
 @dataclass(frozen=True)
@@ -1122,6 +1134,8 @@ class PlannerAgent:
         self._room_failed: tuple[int, float] = (0, 0.0)
         self._failure_bootstrap_pending = False
         self._failure_bootstrap_events: list[MessageEnvelope] = []
+        self._last_context_tokens: int | None = None
+        self._unmeasured_turns: int = 0
 
     @property
     def agent_id(self) -> str:
@@ -6289,6 +6303,11 @@ class PlannerAgent:
                         and (estimated_cost is None or estimated_cost > budget / 2))):
                 await self._rotate_schedule_session(plan)
                 message = self._plan_message(plan, await self._template_lines(plan))
+        elif plan.session_id:
+            rotate_switch = self._context_rotation_switch(plan, launch)
+            if rotate_switch is not None:
+                await self._claude.stop()
+                await self._drop_session(plan, rotate_switch)
         label = self._directory_label(plan)
         if label == self.agent_id and not plan.session_id:
             # This fresh session is the task's, not the schedule's: the run gave the session up, it is
@@ -6398,6 +6417,30 @@ class PlannerAgent:
                 "the stored session could not be resumed" if self._scheduled else
                 f"its saved session {resuming} could not be resumed", runtime=launch.runtime.type,
                 profile=launch.profile.id))
+            return await self._run_turn(message, retried=True)
+        except _ContextOverflow as exc:
+            if gate_notes:
+                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
+            detail = str(exc)
+            await self._claude.stop()
+            if self._schedule_session_id:
+                self._schedule_session_id = None
+                message = self._plan_message(plan, await self._template_lines(plan))
+            window = launch.settings.resolved_model.model.context_window
+            overflow_switch = (
+                session_switch.context_full(
+                    self._last_context_tokens, int(window * PLANNER_CONTEXT_ROTATE_RATIO),
+                    runtime=launch.runtime.type, profile=launch.profile.id, provider=launch.profile.provider.id)
+                if self._last_context_tokens is not None and window and window > 0
+                else SessionSwitch(
+                    SwitchReason.CONTEXT_FULL, f"context overflow: {detail}"[:300],
+                    old_runtime=launch.runtime.type, new_runtime=launch.runtime.type,
+                    old_profile=launch.profile.id, new_profile=launch.profile.id,
+                    old_provider=launch.profile.provider.id, new_provider=launch.profile.provider.id)
+            )
+            await self._drop_session(plan, overflow_switch)
+            if retried:
+                raise PlannerTurnError(detail, failure=failures.Failure(failures.FailureCause.CONTEXT)) from None
             return await self._run_turn(message, retried=True)
         except BaseException:
             if gate_notes:
@@ -6838,6 +6881,13 @@ class PlannerAgent:
             if result_event is not None:
                 plan.session_totals = self._claude.totals
                 await self._save_session(plan)
+                if last_context is not None:
+                    self._last_context_tokens = last_context
+                    self._unmeasured_turns = 0
+                elif not error and not maintenance:
+                    self._last_context_tokens = None
+                    self._unmeasured_turns += 1
+                await self._save_session_measurements(last_context, turn.usage.cost_usd)
             if self._scheduled and self._schedule_session_writes:
                 if maintenance and compacted is not None:
                     self._schedule_compacted_tokens = compacted.get("post_tokens")
@@ -6848,6 +6898,8 @@ class PlannerAgent:
                 except Exception:
                     logger.exception("cannot record schedule Planner usage for %s", self._task_id)
             if error:
+                if not maintenance and plan.session_id and self._is_context_overflow(result_event, recorder):
+                    raise _ContextOverflow(error)
                 raise PlannerTurnError(error, failure=recorder.failure_signal() if _delivery is not None else None,
                                        network_unavailable=await self._exchange_network_unavailable(recorder),
                                        request_limit=bool(
@@ -6926,11 +6978,59 @@ class PlannerAgent:
         await self._claude.stop()
         await self._drop_session(plan, switch, handoff)
 
+    def _context_rotation_switch(self, plan: TaskPlan, launch: Launch) -> SessionSwitch | None:
+        if isinstance(self._claude, ReportsContext) and self._claude.started and self._claude.context_full:
+            return session_switch.context_full(
+                self._claude.context_tokens or 0, self._claude.context_limit,
+                runtime=plan.session_runtime, profile=plan.session_profile, provider=plan.session_provider)
+        window = launch.settings.resolved_model.model.context_window
+        if self._last_context_tokens is not None and window and window > 0:
+            limit = int(window * PLANNER_CONTEXT_ROTATE_RATIO)
+            if self._last_context_tokens > limit:
+                return session_switch.context_full(
+                    self._last_context_tokens, limit,
+                    runtime=plan.session_runtime, profile=plan.session_profile, provider=plan.session_provider)
+        if self._last_context_tokens is None and self._unmeasured_turns >= PLANNER_UNMEASURED_ROTATE_TURNS:
+            return SessionSwitch(
+                SwitchReason.CONTEXT_FULL,
+                f"session context stayed unmeasured for {self._unmeasured_turns} turns; rotating to keep context bounded",
+                old_runtime=plan.session_runtime, new_runtime=plan.session_runtime,
+                old_profile=plan.session_profile, new_profile=plan.session_profile,
+                old_provider=plan.session_provider, new_provider=plan.session_provider)
+        return None
+
+    def _is_context_overflow(self, result_event: dict[str, Any] | None, recorder: Any) -> bool:
+        if isinstance(self._claude, ReportsContext) and self._claude.context_full:
+            return True
+        if result_event is None:
+            return False
+        runner = result_event.get("runner")
+        if isinstance(runner, dict) and runner.get("error_kind") == "CONTEXT_OVERFLOW":
+            return True
+        if result_event.get("error_kind") == "context_overflow":
+            return True
+        failure = recorder.failure_signal() if hasattr(recorder, "failure_signal") else None
+        if failure is not None and failure.cause is failures.FailureCause.CONTEXT:
+            return True
+        texts = [str(result_event.get("result") or ""), *(str(e) for e in result_event.get("errors") or ())]
+        return any(_CONTEXT_OVERFLOW_RE.search(text) for text in texts)
+
+    async def _save_session_measurements(self, context_tokens: int | None, cost_usd: float | None) -> None:
+        save = getattr(db_agent_sessions, "save_measurements", None)
+        if save is None:
+            return
+        try:
+            await save(self.agent_id, context_tokens=context_tokens, last_turn_cost_usd=cost_usd)
+        except Exception:
+            logger.debug("failed to save session measurements for %s", self.agent_id, exc_info=True)
+
     async def _drop_session(self, plan: TaskPlan, switch: SessionSwitch, handoff: str | None = None) -> None:
         """Forget the saved session, so the next process starts a new one, and journal why (with the handoff
         before it, in one transaction); the new session's first turn gets the resume brief."""
         self._plan_shown = None
         self._gate_side_run_notes = []
+        self._last_context_tokens = None
+        self._unmeasured_turns = 0
         entries = [JournalEntry("", "", handoff, kind=JournalKind.HANDOFF)] if handoff else []
         entries.append(JournalEntry("", "", journal.clip(switch.describe(), journal.SUMMARY_MAX_CHARS),
                                     kind=JournalKind.SESSION_SWITCH))
@@ -8356,6 +8456,9 @@ class PlannerAgent:
             if step.step_id in latest:
                 step.workspace = StepWorkspace.from_row(latest[step.step_id])
         self._plan = plan
+        raw_ctx = session.get("context_tokens")
+        self._last_context_tokens = raw_ctx if type(raw_ctx) is int and raw_ctx > 0 else None
+        self._unmeasured_turns = 0
         await self._refresh_project(plan)
         self._schedule_session_writes = False
         if self._schedule_id:

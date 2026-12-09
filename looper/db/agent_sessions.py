@@ -30,7 +30,7 @@ async def get_session(
     pool = pool or get_pool()
     row = await pool.fetchrow(
         "SELECT session_id, session_totals, runtime_type, provider_id, profile_id, clean_start, "
-        "selected_profile_id, pending_handoff "
+        "selected_profile_id, pending_handoff, context_tokens "
         "FROM agent_sessions WHERE agent_id = $1", agent_id,
     )
     if row is None:
@@ -42,6 +42,8 @@ async def get_session(
              "selected_profile_id": row["selected_profile_id"]}
     if row["pending_handoff"] is not None:
         saved["pending_handoff"] = row["pending_handoff"]
+    if row["context_tokens"] is not None:
+        saved["context_tokens"] = row["context_tokens"]
     return saved
 
 
