@@ -118,7 +118,9 @@ def test_same_bound_group_refuses_another_member_and_allows_the_operator(monkeyp
 
         operator = turn_for(envelope("继续", OP), OP)
         cost_manager.begin_turn(operator)
-        assert await cost_manager.admit(guard, launch) is True
+        with pytest.raises(cg.Denied) as denied:
+            await cost_manager.admit(guard, launch)
+        assert denied.value.reply == cost_manager.DENIAL_REPLY
         assert operator.blocks == []
         cost_manager.system_settings.claim.assert_not_awaited()
         cost_manager.end_turn(operator)

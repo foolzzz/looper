@@ -10,7 +10,7 @@ import logging
 from ..db import system_settings
 from . import cost_guard, cost_guard_settings, session_budget
 from .message import BOT_CHANNEL_TYPES, builtin_channel_id
-from .operator_identity import is_operator, may_act_in_bound_group, operator_sender_id
+from .operator_identity import is_operator, operator_sender_id
 from .ops import Turn, TurnState
 from .turn_context import SpeakerKind
 from .session_switch import SwitchReason
@@ -41,23 +41,10 @@ def end_turn(turn: Turn) -> None:
         _turn.set(None)
 
 
-def _sender_kind(turn: Turn) -> object:
-    payload = turn.envelope.payload if turn.envelope is not None else None
-    context = payload.get("channel_context") if isinstance(payload, dict) else None
-    return context.get("sender_kind") if isinstance(context, dict) else None
-
-
 async def _operator(turn: Turn | None) -> bool:
-    if turn is None or turn.state is not TurnState.ANSWERING or turn.autonomous or turn.client_id is not None:
+    if (turn is None or turn.state is not TurnState.ANSWERING or turn.autonomous
+            or turn.group or turn.client_id is not None):
         return False
-    if turn.group:
-        operator_id = None
-        if turn.channel in BOT_CHANNEL_TYPES:
-            operator_id = await operator_sender_id(turn.channel_id or builtin_channel_id(turn.channel))
-        kind = turn.principal.kind if turn.principal is not None else _sender_kind(turn)
-        return may_act_in_bound_group(
-            bound=turn.envelope is not None and turn.envelope.explicitly_bound_chat,
-            sender=turn.sender, operator_id=operator_id, principal_kind=kind)
     if turn.speaker is not None:
         return turn.speaker is SpeakerKind.OPERATOR
     operator_id = None
@@ -80,9 +67,6 @@ async def admit(guard, launch) -> bool:
     turn = _turn.get()
     if not await _operator(turn):
         raise cost_guard.Denied(reply=DENIAL_REPLY)
-    # The release may run in a group. The dollar figure stays out of a group reply.
-    if turn is not None and turn.group:
-        return True
     day = guard.day or guard.day_start(guard.clock())
     if await system_settings.claim("cost_guard_manager_line", day.isoformat(), pool=guard.pool):
         turn.blocks.append(f"今天的花费已经到了上限（${scope.limit_usd:.2f}），后台任务已暂停")
