@@ -645,7 +645,9 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   were before. The section is composed per turn, so the prompt preview only notes it
 - **Mid-turn operator input** (`mid_turn_input.py`, `manager.mid_turn_input.enabled`, default off):
   operator-only `mid_turn_input.get/update` operations control the switch (`enabled`; null restores off),
-  independently of delivery guard and `chat_settings`. The generated CLI exposes these operations; no chat
+  independently of delivery guard and `chat_settings`. The generated CLI exposes these operations, and Settings → Chat
+  exposes an operator-only **Mid-turn input** selector (`off`, `on_demand`, `all`) backed by `mid_turn_input.get/update`
+  and `mid_turn_steer.get/update`; no chat
   command or Manager tool changes the switch. On, the default Manager dispatches user messages even without
   session routing. At most three plain-text operator messages join an operator's running user turn, only on a
   runtime declaring `MID_TURN_INPUT` and a resident implementing the native input interface (currently the

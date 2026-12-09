@@ -326,6 +326,7 @@ export function AgentProfileForm({
       return;
     }
     setModelError("");
+    setEffortNote("");
     setEffortError("");
     setPluginsError("");
     const body: ProfileFields = {

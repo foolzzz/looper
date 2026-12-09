@@ -291,8 +291,7 @@ def test_an_operator_tool_runs_only_in_the_turn_its_call_is_bound_to(monkeypatch
 
     async def test(pool: Any) -> None:
         await _seed(pool)
-        monkeypatch.setattr(chat_settings, "_stop_enabled", False)
-        assert not chat_settings.stop_enabled()  # even with stop off, operator tools still enforce turn binding
+        assert not chat_settings.stop_enabled()  # the default: other tools run in the turn running when they come
         ops = _ops()
         group = Turn(channel="lark", chat="oc_group", message_id="m-g", sender=OP, group=True,
                      channel_id="channel-lark")
