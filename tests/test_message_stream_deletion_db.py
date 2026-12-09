@@ -159,6 +159,43 @@ def test_daily_retention_drops_only_expired_raw_bodies_and_preserves_text(monkey
     run_db(check, monkeypatch, setup=lambda p: setup(p, tmp_path), timeout=30)
 
 
+def test_retain_bodies_rechecks_extended_retention_days_between_batches(monkeypatch, tmp_path):
+    async def check(pool):
+        aged = sup.NOW - timedelta(days=45)
+        sup.append(tmp_path, "chat_synthetic", *(sup.message(f"m{i}", sent_at=aged) for i in range(5)))
+        await store.save_source("src", {"body_retention_days": 30}, db=pool)
+        await source_service.run_bridge_pass(await store.get_source("src", db=pool), db=pool, now=aged)
+
+        real_transaction = store.transaction
+        batches = 0
+
+        class _ExtendAfterFirstBatch:
+            def __init__(self, db):
+                self._inner = real_transaction(db)
+                self._db = db
+
+            async def __aenter__(self):
+                return await self._inner.__aenter__()
+
+            async def __aexit__(self, *exc):
+                nonlocal batches
+                await self._inner.__aexit__(*exc)
+                batches += 1
+                if batches == 1:
+                    # Extend retention from 30 to 90 days before batch 2 starts.
+                    await store.save_source("src", {"body_retention_days": 90}, db=self._db)
+
+        monkeypatch.setattr(store, "transaction", _ExtendAfterFirstBatch)
+        dropped = await store.retain_bodies("src", now=sup.NOW, db=pool, batch_size=2)
+        assert dropped == 2
+        kept = await pool.fetchval("SELECT count(*) FROM source_events WHERE source_id = 'src' AND body IS NOT NULL")
+        cleared = await pool.fetchval("SELECT count(*) FROM source_events WHERE source_id = 'src' AND body IS NULL")
+        assert (kept, cleared) == (3, 2)
+        assert (await store.get_source("src", db=pool))["retention_last_at"] == sup.NOW
+
+    run_db(check, monkeypatch, setup=lambda p: setup(p, tmp_path), timeout=30)
+
+
 def test_delete_waits_for_an_ingest_chunk_then_removes_its_committed_event(monkeypatch, tmp_path):
     async def check(pool):
         sup.append(tmp_path, "chat_synthetic", sup.message("in_flight"))
