@@ -406,7 +406,7 @@ class SpawnService:
                                     return done_row
                                 continue
                             return await agent_spawns.get(spawn_id, pool=self.pool)
-                        _, lane = await admission.parent_for(row["parent_record_id"])
+                        parent_owner, lane = await admission.parent_for(row["parent_record_id"])
 
                         async def on_wait(message):
                             from ..db import activity
@@ -416,7 +416,8 @@ class SpawnService:
 
                         admission_stack = AsyncExitStack()
                         grant = await admission_stack.enter_async_context(admission.slot(
-                            launch.profile.provider.id, lane, owner=child.agent_id, on_wait=on_wait, task_id=row["task_id"]))
+                            launch.profile.provider.id, lane, owner=child.agent_id, parent=parent_owner,
+                            borrow_parent=False, on_wait=on_wait, task_id=row["task_id"]))
                 elif launch.read_only_mode is ReadOnly.TOOLS or self._has_active(row["task_id"]):
                     # Pre-check task concurrency before preparing an isolated checkout so queued
                     # explorers do not clone and delete the repository on every retry.

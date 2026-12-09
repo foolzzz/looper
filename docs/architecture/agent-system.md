@@ -11607,11 +11607,33 @@ it starts again once only turns block. `--no-force` cancels deployment when
 either the total drain timeout or the turns timeout passes.
 The report's `turns_wait_seconds` is the time since that turns clock started,
 or 0 while it is unset.
-The report counts keepable runs in the final drain status as `kept_before`;
+The report records `drain_scope` (`"turns"` or `"runs"`) whenever a drain runs.
+Passing `--drain-runs` overrides a `CONTROL_PLANE` upgrade to drain with
+`scope="runs"` (up to `--drain-timeout`, without `--turns-timeout` cutoffs or
+keeper detachment/adoption): all active Worker and Reviewer runs—including
+keepable runs—and active Manager/Planner turns are given time to reach a clean
+step boundary before the service stops. `--dry-run --drain-runs` prints
+`drain      runs (wait for all active runs before stopping)` along with any
+active runs. During drain, the dashboard `DrainBanner` shows the live count of
+active runs and turns finishing before restart.
+
+While draining, brand-new top-level turns and runs wait until after restart,
+whereas synchronous in-turn children whose parent turn already holds a running
+account admission slot (such as Explorer subagents and Advisor calls), and
+parents reclaiming a lent slot, remain admitted so the active turn completes
+cleanly instead of deadlocking the drain. After the restart, recovery is
+automatic: any step still active at a drain deadline is ended and dispatched
+again as the same attempt, held chat messages replay from the durable bus
+journal once the service is serving again, and scheduled runs deferred during
+drain (`deferred_by_drain` or unadvanced due cursors) catch up automatically.
+
+The report counts keepable runs in the final drain status as `kept_before`
+(0 when draining with `--drain-runs`);
 only non-keepable runs interrupted at the deadline are listed in `interrupted`,
-with reason `not_keepable`. `cut_turns` lists each Manager or Planner turn cut
+with reason `not_keepable` (or `deadline` for `FULL` and `--drain-runs`).
+`cut_turns` lists each Manager or Planner turn cut
 at that deadline, with its `agent_id` and `role`. Full drains continue to use reason `deadline`.
-After restart, the CLI waits up to 330 seconds for pending adoptions and reports
+After restart on a `turns` drain, the CLI waits up to 330 seconds for pending adoptions and reports
 `adopted` from `keepers.adopted_at_start`, plus `ended_at_start` and
 `failed_after_start` reason counts. If fewer runs were adopted than kept,
 a run was ended at startup, or an adoption failed after startup, it

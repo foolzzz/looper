@@ -11,7 +11,15 @@ export interface SystemStatus {
   checks: SelfCheck[];
   /** True for a browser session (password or sign-in link), which can sign out. */
   can_sign_out: boolean;
-  drain?: { phase: "serving" | "draining" | "drained" };
+  drain?: {
+    phase: "serving" | "draining" | "drained";
+    scope?: "turns" | "runs" | null;
+    waiting?: {
+      runs?: unknown[];
+      manager_turns?: string[];
+      planner_turns?: string[];
+    };
+  };
   turn_binding?: TurnBindingStatus;
   managers?: { id: string; name: string; running: boolean; busy: boolean; healthy: boolean;
     sync: "pending" | "ok"; sync_error?: string; turn_binding: TurnBindingStatus }[];
