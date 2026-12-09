@@ -282,7 +282,7 @@ def test_bot_token_start_warns_once_for_bindings_that_admit_other_bots(
                 assert "permission to receive bot messages" in warnings[0]
                 assert "lark-cli" in warnings[0] and "polling" in warnings[0]
             if channel_type == "lark_bot":
-                assert instance._inbox is None and instance._bot_poll_task is None
+                assert instance._inbox is not None and instance._bot_poll_task is None
         finally:
             await instance.stop()
             await bus.shutdown()

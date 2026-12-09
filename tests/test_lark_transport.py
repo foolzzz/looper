@@ -137,21 +137,25 @@ def test_ingress_attributes_download_and_lock_wait_to_the_right_message(tmp_path
         second = None
         try:
             await asyncio.wait_for(downloading.wait(), 2)
+            # Slow attachment download runs outside _ingress_lock: concurrent operator message
+            # completes immediately without waiting for the download to finish.
             clock[0] = 101.0
             second = asyncio.create_task(adapter._handle_lark_event(_event(
                 message_id="om_second", chat_type="group", mentions=[BOT_MENTION])))
-            await asyncio.sleep(0)
-            assert not second.done()
+            assert await asyncio.wait_for(second, 2) == "handled"
+            assert not first.done()
             clock[0] = 103.0
             release.set()
-            assert await asyncio.gather(first, second) == ["handled", "handled"]
+            assert await asyncio.wait_for(first, 2) == "handled"
             messages = bus.journal.undelivered()
-            assert [m.payload["channel_context"]["message_id"] for m in messages] == ["om_first", "om_second"]
-            one, two = [m.metadata["lark_ingress"] for m in messages]
+            assert [m.payload["channel_context"]["message_id"] for m in messages] == ["om_second", "om_first"]
+            by_id = {m.payload["channel_context"]["message_id"]: m for m in messages}
+            one = by_id["om_first"].metadata["lark_ingress"]
+            two = by_id["om_second"].metadata["lark_ingress"]
             assert one["attachment_download_ms"] == 3000
             assert two["attachment_download_ms"] == 0
             assert one["lock_wait_ms"] == 0
-            assert two["lock_wait_ms"] == 2500
+            assert two["lock_wait_ms"] == 0
             assert one["sender_name_lookup_ms"] == two["sender_name_lookup_ms"] == 500
             for metrics in (one, two):
                 assert "platform_sent_at" not in metrics
@@ -161,8 +165,9 @@ def test_ingress_attributes_download_and_lock_wait_to_the_right_message(tmp_path
                 assert datetime.fromisoformat(metrics["route_decided_at"]).tzinfo is not None
             lines = [r.message for r in caplog.records if r.message.startswith("lark_ingress ")]
             assert len(lines) == 2
-            for line, message in zip(lines, messages):
+            for line in lines:
                 record = json.loads(line.removeprefix("lark_ingress "))
+                message = by_id[record["message_id"]]
                 assert record == {"channel_id": adapter.channel_id,
                                   "message_id": message.payload["channel_context"]["message_id"],
                                   **message.metadata["lark_ingress"]}
@@ -170,6 +175,57 @@ def test_ingress_attributes_download_and_lock_wait_to_the_right_message(tmp_path
         finally:
             release.set()
             await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
+            await adapter.stop()
+            await bus.shutdown()
+
+    asyncio.run(main())
+
+
+def test_slow_attachment_download_on_event_stream_does_not_block_concurrent_operator_message(tmp_path: Path) -> None:
+    async def main() -> None:
+        downloading, release = asyncio.Event(), asyncio.Event()
+        incoming: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        transport = StubTransport()
+
+        async def download(message_id: str, ref: Any, part: Path, *, max_bytes: int) -> None:
+            downloading.set()
+            await release.wait()
+            part.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        async def events() -> AsyncIterator[dict[str, Any]]:
+            while (item := await incoming.get()) is not None:
+                yield item
+
+        transport.download = download
+        transport.events = events  # type: ignore[method-assign]
+        adapter = _adapter(tmp_path, transport)
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter._bus = bus
+        adapter._running = True
+        published = asyncio.Event()
+        bus.subscribe_topic(
+            MessageType.USER_MESSAGE,
+            lambda env: published.set() if env.payload["channel_context"]["message_id"] == "om_urgent" else None,
+        )
+        consumer = asyncio.create_task(adapter._run_event_consumer())
+        try:
+            await incoming.put(_event(message_id="om_slow_img", message_type="image", content="[Image: img_slow]"))
+            await asyncio.wait_for(downloading.wait(), 2)
+            # Operator sends an urgent text message while the large attachment is still downloading.
+            await incoming.put(_event(message_id="om_urgent", content="urgent stop"))
+            await asyncio.wait_for(published.wait(), 2)
+            # The urgent text message reached the bus while the attachment download is still blocked.
+            assert not release.is_set()
+            release.set()
+            await incoming.put(None)
+            await asyncio.wait_for(consumer, 2)
+            ids = [m.payload["channel_context"]["message_id"] for m in bus.journal.undelivered()]
+            assert ids == ["om_urgent", "om_slow_img"]
+        finally:
+            release.set()
+            await incoming.put(None)
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
             await adapter.stop()
             await bus.shutdown()
 
@@ -573,6 +629,25 @@ def test_a_keyed_notice_uses_one_stable_key_per_part(tmp_path: Path) -> None:
             transport.error = LarkCliError("connection failed", error_type="network", not_sent=False)
             unknown = await adapter.notify(OPEN_ID, "告警", idempotency_key="looper-notice-4")
             assert unknown.outcome is PostOutcome.UNKNOWN
+        finally:
+            await adapter.stop()
+
+    asyncio.run(main())
+
+
+def test_unkeyed_oversized_notify_is_split_into_multiple_messages(tmp_path: Path) -> None:
+    long_text = "a" * 2000 + "\n" + "b" * 2000 + "\n" + "c" * 2000
+
+    async def main() -> None:
+        transport = StubTransport()
+        adapter = _adapter(tmp_path, transport)
+        try:
+            receipt = await adapter.notify("oc_team", long_text)
+            assert receipt.success
+            sent = [call[1] for call in transport.calls if call[0] == "send"]
+            assert len(sent) >= 2
+            assert all("idempotency_key" not in item for item in sent)
+            assert "\n".join(item["text"] for item in sent) == long_text
         finally:
             await adapter.stop()
 
