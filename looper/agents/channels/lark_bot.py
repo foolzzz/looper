@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
@@ -15,6 +16,7 @@ from .lark import LarkChannelAdapter, RejectedListener
 from .lark_bot_settings import stored_config
 from .lark_cli import LarkCliError
 from .lark_content import ResourceRef
+from .lark_inbox import LarkInbox
 
 
 from .lark_transport import LarkTransportKind
@@ -36,6 +38,9 @@ class BotTransport:
         self._admit = admit
         self._prefilter = prefilter
         self._stats = StreamStats()
+        self.consumer_started = asyncio.Event()
+        self.inbox: LarkInbox | None = None
+        self._history_chat_types: dict[str, str] = {}
         # Answers a press of a card's button on the long connection (``LarkChannelAdapter._card_action``).
         self.on_card: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
 
@@ -53,6 +58,9 @@ class BotTransport:
 
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
         await self._api.edit(message_id, text=text, markdown=markdown)
+
+    async def delete(self, message_id: str) -> None:
+        await self._api.delete(message_id)
 
     async def react(self, message_id: str) -> None:
         await self._api.react(message_id)
@@ -94,6 +102,51 @@ class BotTransport:
             raise LarkCliError("the message read returned no items")
         return items
 
+    async def _history_chat_type(self, chat_id: str) -> str:
+        if chat_id not in self._history_chat_types:
+            mode = await self.chat_mode(chat_id)
+            if mode not in {"group", "p2p", "topic"}:
+                raise LarkCliError("history chat mode is unavailable to the bot")
+            self._history_chat_types[chat_id] = "p2p" if mode == "p2p" else "group"
+        return self._history_chat_types[chat_id]
+
+    async def list_messages(self, chat_id: str, *, start: float, end: float,
+                            page_token: str = "") -> dict[str, Any]:
+        """A page of the chat's messages in ``[start, end]``, oldest first, as the CLI transport lists them."""
+        from .lark_transport import CliTransport
+
+        chat_type = await self._history_chat_type(chat_id)
+        params: dict[str, Any] = {
+            "container_id_type": "chat",
+            "container_id": chat_id,
+            "start_time": str(int(start)),
+            "end_time": str(math.ceil(end)),
+            "sort_type": "ByCreateTimeAsc",
+            "page_size": 50,
+        }
+        if page_token:
+            params["page_token"] = page_token
+        answer = await self._api.call("GET", "/open-apis/im/v1/messages", params=params)
+        return {**CliTransport._history_page(answer), "chat_type": chat_type}
+
+    async def list_threads(self, chat_id: str, *, page_token: str = "") -> dict[str, Any]:
+        """A page of recent thread roots in a group chat, newest first."""
+        if await self._history_chat_type(chat_id) == "p2p":
+            return {"roots": [], "has_more": False}
+        params: dict[str, Any] = {
+            "container_id_type": "chat",
+            "container_id": chat_id,
+            "sort_type": "ByCreateTimeDesc",
+            "page_size": 50,
+        }
+        if page_token:
+            params["page_token"] = page_token
+        answer = await self._api.call("GET", "/open-apis/im/v1/messages", params=params)
+        page = answer.get("data", answer)
+        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+            raise LarkCliError("history did not return a thread root page")
+        return {**page, "roots": page["items"][:50]}
+
     async def list_thread_messages(self, thread_id: str, *, page_token: str = "") -> dict[str, Any]:
         """A page of the thread's messages, newest first, as the CLI transport lists them."""
         from .lark_transport import CliTransport
@@ -108,9 +161,15 @@ class BotTransport:
     def events(self) -> AsyncIterator[dict[str, Any]]:
         from .lark_stream import stream_events
 
-        return stream_events(self._api, seen=self._seen, admit=self._admit, stats=self._stats,
-                             **({"prefilter": self._prefilter} if self._prefilter is not None else {}),
-                             **({"on_card": self.on_card} if self.on_card is not None else {}))
+        extra: dict[str, Any] = {}
+        if self._prefilter is not None:
+            extra["prefilter"] = self._prefilter
+        if self.on_card is not None:
+            extra["on_card"] = self.on_card
+        if self.inbox is not None:
+            extra["persist"] = self.inbox.accept
+            extra["connected"] = self.consumer_started
+        return stream_events(self._api, seen=self._seen, admit=self._admit, stats=self._stats, **extra)
 
     async def names(self, open_ids: Iterable[str]) -> dict[str, str]:
         return await self._api.names(open_ids)
@@ -119,6 +178,7 @@ class BotTransport:
         return True
 
     async def aclose(self) -> None:
+        self._history_chat_types.clear()
         await self._api.aclose()
 
 
