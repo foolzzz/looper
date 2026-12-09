@@ -1,0 +1,5 @@
+### Fixed
+
+- **Subprocess pipe EOF deadlocks and Keeper descendant leaks**: bounded post-result and post-exit pipe draining in `single_run.run_once` and `PerTurnSession._run_turn` so inherited grandchild pipes no longer hang or drop a completed result; wired `proc_tree.TurnTree` tracking into `Keeper` so descendants spawned in separate process groups are cleaned up when a kept run exits.
+- **Explorer concurrency slot storm, relative symlinks, and kept checkout cleanup**: pre-checked task concurrency slots before creating isolated explorer checkouts and added event-driven slot wakeups in `SpawnService`; allowed internal relative symlinks staying strictly inside the repository root in `explorer_checkout.prepare` while continuing to reject escaping, absolute, or cyclic symlinks; removed `.local/explorers/<id>` checkouts after collecting a kept explorer run.
+- **Task Manager refusal lock release and prepare/verify stop responsiveness**: stopped idle resident sessions when a turn is refused or cancelled so `dir_lock` is released immediately instead of waiting for the idle reclaim timeout, and added cancellation checkpoints across prepare and readback verification.

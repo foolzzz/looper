@@ -116,3 +116,64 @@ def test_recovery_cleanup_preserves_kept_spawns(tmp_path):
     remove_abandoned(root, keep={'kept'})
     assert not (root / 'done').exists()
     assert (root / 'kept/file').read_text() == 'kept'
+
+
+def test_snapshot_allows_internal_relative_symlinks_and_keeps_isolation(tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init')
+    git(repo, 'config', 'user.email', 'test@example.invalid')
+    git(repo, 'config', 'user.name', 'Test')
+    (repo / 'module').mkdir()
+    (repo / 'docs').mkdir()
+    (repo / 'module/data.txt').write_text('original')
+    (repo / 'module/same_dir_link').symlink_to('data.txt')
+    (repo / 'docs/parent_link').symlink_to('../module/data.txt')
+    (repo / 'docs/dir_link').symlink_to('../module', target_is_directory=True)
+    (repo / 'docs/dangling_internal').symlink_to('../module/future.txt')
+    git(repo, 'add', 'module/data.txt', 'module/same_dir_link')
+    git(repo, 'commit', '-m', 'baseline')
+    checkout = prepare(repo, tmp_path / '.local/explorers/internal-links')
+    try:
+        assert (checkout.root / 'module/same_dir_link').is_symlink()
+        assert (checkout.root / 'docs/parent_link').is_symlink()
+        assert (checkout.root / 'docs/parent_link').read_text() == 'original'
+        assert (checkout.root / 'docs/dir_link/data.txt').read_text() == 'original'
+        assert (checkout.root / 'docs/dangling_internal').is_symlink()
+        (checkout.root / 'module/data.txt').write_text('isolated')
+        assert (checkout.root / 'docs/parent_link').read_text() == 'isolated'
+        assert (repo / 'module/data.txt').read_text() == 'original'
+    finally:
+        remove(checkout)
+    assert not checkout.root.exists()
+
+
+@pytest.mark.parametrize('case', [
+    'relative_escape', 'root_escape', 'absolute_inside', 'chained_escape', 'cycle', 'git_metadata',
+])
+def test_snapshot_refuses_escaping_chained_and_absolute_symlinks(tmp_path, case):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init')
+    (repo / 'ordinary').write_text('source')
+    (repo / 'sub').mkdir()
+    outside = tmp_path / 'outside'
+    outside.write_text('secret')
+    if case == 'relative_escape':
+        (repo / 'sub/escape').symlink_to('../../outside')
+    elif case == 'root_escape':
+        (repo / 'escape').symlink_to('../outside')
+    elif case == 'absolute_inside':
+        (repo / 'abs_in').symlink_to((repo / 'ordinary').resolve())
+    elif case == 'chained_escape':
+        (repo / 'sub/to_root').symlink_to('..', target_is_directory=True)
+        (repo / 'sub/escape').symlink_to('to_root/..')
+    elif case == 'cycle':
+        (repo / 'a').symlink_to('b')
+        (repo / 'b').symlink_to('a')
+    elif case == 'git_metadata':
+        (repo / 'sub/gitlink').symlink_to('../.git/HEAD')
+    target = tmp_path / '.local/explorers/refused'
+    with pytest.raises(CheckoutError, match='symbolic links'):
+        prepare(repo, target)
+    assert not target.exists()
