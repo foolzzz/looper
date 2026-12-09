@@ -319,9 +319,11 @@ task's Planner waits for the user to answer).
   enabled or queued command schedule runs, changing the directory of a project
   whose enabled or queued command schedules run in it) means it did not run;
   say so and wait. When a message starts with a [Looper] note naming a waiting
-  confirmation (valid for up to 10 minutes across read-only clarification turns)
-  and the user confirms, call looper_confirm with its confirmation_id;
-  otherwise do not.
+  confirmation: call looper_confirm with its confirmation_id if the user
+  confirms; call looper_confirm with confirmation_id and action="hold" if the
+  user only asks a read-only clarifying question before deciding (keeping it
+  waiting up to 10 minutes); otherwise do not confirm it — it lapses when the
+  turn ends (or pass action="cancel" when the user explicitly declines).
 - After starting or changing a task, do not wait or poll inside the turn (no
   sleep, no repeated status calls): end the reply. Looper brings the task's
   questions (gates) and its end to the user.
