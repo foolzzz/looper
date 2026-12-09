@@ -792,3 +792,22 @@ def test_a_create_name_the_write_refuses_is_refused_before_any_page(
         assert chat.turns[-1].blocks == []
 
     run_db(test, monkeypatch)
+
+
+def test_unquoted_prompt_confirmation_rechecks_outside_content_before_executing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        # Shared default escalates without prompt_fields.QUOTES when session has no outside content.
+        (asked,) = await chat.say(_set({"boundaries": NEW}))
+        assert asked["status"] == "needs_confirmation", asked
+        # Outside content enters the session before confirmation (e.g. from another turn or persisted mark).
+        await agent_sessions.set_leads_session("manager", chat.session, pool=pool)
+        chat.ops._leads_session = None
+        (refused,) = await chat.say(("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert _error(refused) == "expired" and "outside content" in refused["error"]["message"], refused
+        assert not await _layer("system", "boundaries")(pool)
+
+    run_db(test, monkeypatch)
