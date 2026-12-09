@@ -1637,7 +1637,11 @@ def validate_provider(provider: ProviderSpec, model: str, effort: str | None = N
     if not model.strip():
         raise RuntimeUnsupported("DSH requires a model id")
     if effort not in (None, "", *EFFORT_LEVELS):
-        raise RuntimeUnsupported("DSH effort must be off, low, high or max, or empty for high")
+        raise RuntimeUnsupported(
+            "DSH effort must be off, low, high or max, or empty for high "
+            "(max is the highest tier; medium and xhigh are not supported)",
+            field="effort",
+        )
     try:
         _base_url(provider.base_url)
     except RegistryError as exc:
