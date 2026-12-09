@@ -78,11 +78,11 @@ def test_default_off_preserves_chat_settings_view_and_writes(settings):
     async def check():
         await chat_settings.load()
         assert await chat_settings.settings_view() == {
-            "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True,
+            "stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": True,
             "research_order": False, "research_order_is_default": True,
             "ledger_enabled": False, "ledger_enabled_is_default": True}
         assert await chat_settings.update({"research_order": False}) == {
-            "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True,
+            "stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": True,
             "research_order": False, "research_order_is_default": False,
             "ledger_enabled": False, "ledger_enabled_is_default": True}
         assert settings[1] == [{"manager.research_order": "false"}]

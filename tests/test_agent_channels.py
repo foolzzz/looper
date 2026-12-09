@@ -630,10 +630,10 @@ class TestTelegramAllowlist:
         from looper.agents import chat_settings
         from looper.agents.channels.telegram import _BOT_COMMANDS, bot_commands
 
-        assert "stop" not in dict(bot_commands())  # off by default
-        monkeypatch.setattr(chat_settings, "_stop_enabled", True)
-        assert "stop" in dict(bot_commands())
+        assert "stop" in dict(bot_commands())  # on by default
         assert [n for n, _ in bot_commands()] == [n for n, _ in _BOT_COMMANDS]
+        monkeypatch.setattr(chat_settings, "_stop_enabled", False)
+        assert "stop" not in dict(bot_commands())
 
     def test_the_menu_and_help_share_one_list(self) -> None:
         from looper.agents import chat_commands

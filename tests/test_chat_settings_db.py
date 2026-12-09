@@ -1,4 +1,4 @@
-"""The chat's settings on a real PostgreSQL: off with no row, stored through the API, read back at startup.
+"""The chat's settings on a real PostgreSQL: stop on with no row, stored through the API, read back at startup.
 
 Runs only when LOOPER_TEST_DATABASE_URL points at a disposable database.
 """
@@ -22,15 +22,19 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 def test_the_stop_setting_is_stored_and_loaded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     async def test(pool: Any) -> None:
         async with _api(tmp_path, pool, None) as (call, _):
+            assert await chat_settings.load() is True
+            assert (await call("chat_settings.get"))[1]["result"] == {"stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
+            assert (await call("chat_settings.update", {"stop_enabled": False}))[1]["result"] == {
+                "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
+            chat_settings.set_stop_enabled(True)  # a restart: an explicit stored false stays off
             assert await chat_settings.load() is False
-            assert (await call("chat_settings.get"))[1]["result"] == {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
             assert (await call("chat_settings.update", {"stop_enabled": True}))[1]["result"] == {
                 "stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
             chat_settings.set_stop_enabled(False)  # a restart
             assert await chat_settings.load() is True
             assert (await call("chat_settings.update", {"stop_enabled": None}))[1]["result"] == {
-                "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
-            assert await chat_settings.load() is False
+                "stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
+            assert await chat_settings.load() is True
 
     run_db(test, monkeypatch, timeout=30)
 
@@ -85,7 +89,7 @@ def test_the_research_order_setting_is_stored_alone_and_loaded(monkeypatch: pyte
             assert status == 200 and answer["result"]["research_order"] is True
             chat_settings.set_research_order(False)  # a restart
             await chat_settings.load()
-            assert chat_settings.research_order() is True and chat_settings.stop_enabled() is False
+            assert chat_settings.research_order() is True and chat_settings.stop_enabled() is True
             status, answer = await call("chat_settings.update", {"research_order": "yes"})
             assert status == 400 and answer["error"]["code"] == "invalid"
             status, answer = await call("chat_settings.update", {"research_order": None})

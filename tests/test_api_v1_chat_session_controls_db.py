@@ -114,17 +114,17 @@ def test_incompatible_or_missing_profiles_preserve_session(tmp_path, monkeypatch
 
 def test_client_setting_update_is_refused_and_operator_null_restores_default(tmp_path, monkeypatch):
     async def run(pool):
-        monkeypatch.setattr(chat_settings, "_stop_enabled", False)
+        monkeypatch.setattr(chat_settings, "_stop_enabled", True)
         async with _api(tmp_path, pool, _Manager(turn=_turn())) as (call, _):
-            _refused(*await call("chat_settings.update", {"stop_enabled": True}, client=True))
-            assert await chat_settings.load() is False
-            status, readback = await call("chat_settings.get", client=True)
-            assert status == 200 and readback["result"]["stop_enabled"] is False
-            status, answer = await call("chat_settings.update", {"stop_enabled": True})
-            assert status == 200 and answer["result"]["stop_enabled"] is True, answer
+            _refused(*await call("chat_settings.update", {"stop_enabled": False}, client=True))
             assert await chat_settings.load() is True
+            status, readback = await call("chat_settings.get", client=True)
+            assert status == 200 and readback["result"]["stop_enabled"] is True
+            status, answer = await call("chat_settings.update", {"stop_enabled": False})
+            assert status == 200 and answer["result"]["stop_enabled"] is False, answer
+            assert await chat_settings.load() is False
             status, answer = await call("chat_settings.update", {"stop_enabled": None})
-            assert status == 200 and answer["result"] == {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
+            assert status == 200 and answer["result"] == {"stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "research_order_is_default": True, "ledger_enabled": False, "ledger_enabled_is_default": True}
             assert await chat_settings.load() is chat_settings.DEFAULT_STOP_ENABLED
             assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key=$1", chat_settings.STOP_ENABLED_KEY) == 0
     run_db(run, monkeypatch, timeout=30)

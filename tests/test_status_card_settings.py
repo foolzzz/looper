@@ -15,7 +15,7 @@ from looper.agents.ops.clients import ClientOps
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients  # noqa: F401
 from tests.test_operator_auth import TOKEN
 
-_VIEW = {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True,
+_VIEW = {"stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": True,
          "research_order": False, "research_order_is_default": True,
          "ledger_enabled": False, "ledger_enabled_is_default": True}
 _IMPACT = (

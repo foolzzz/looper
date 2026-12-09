@@ -316,10 +316,16 @@ def test_dsh_rejections_reach_registry_and_launch(dsh_policy, changes, model, ef
     from looper.agents.runtimes.dsh import validate_provider
 
     provider = replace(PROVIDER, **changes)
-    with pytest.raises(RegistryError):
+    with pytest.raises(RegistryError) as reg_exc:
         check_pairing(RuntimeSpec("test", "test", dsh_policy.type), provider, model, effort)
-    with pytest.raises(RuntimeUnsupported):
+    if effort in ("medium", "xhigh"):
+        assert reg_exc.value.field == "effort"
+        assert str(reg_exc.value).startswith("DSH effort must be off, low, high or max, or empty for high")
+        assert "max is the highest tier; medium and xhigh are not supported" in str(reg_exc.value)
+    with pytest.raises(RuntimeUnsupported) as run_exc:
         validate_provider(provider, model, effort)
+    if effort in ("medium", "xhigh"):
+        assert run_exc.value.field == "effort"
     with pytest.raises(RuntimeUnsupported):
         dsh_policy.bind_provider(provider, model, effort)
 
@@ -2859,3 +2865,69 @@ def test_profile_problem_rejects_an_effort_dsh_cannot_run(effort):
     object.__setattr__(profile, "effort", effort)  # a stored profile bypasses the constructor's check
     problem = profile_problem(profile, AgentType.MANAGER)
     assert problem is not None and "effort" in problem
+
+
+def test_dsh_profile_create_and_update_reject_xhigh_with_effort_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import profile_registry
+    from tests.db_support import DSN, run_db
+
+    if not DSN:
+        pytest.skip("LOOPER_TEST_DATABASE_URL is not set")
+
+    async def exercise(pool: Any) -> None:
+        from looper.db import profile_registry as db_reg
+
+        dsh_runtime = runtimes.adapter("dsh")
+        await db_reg.insert_builtin_runtime(
+            "rt-dsh-effort-test",
+            {
+                "name": "dsh-effort-test",
+                "type": "dsh",
+                "executable": "",
+                "version": "0.2.2-rc.5",
+                "capabilities": sorted(c.value for c in dsh_runtime.capabilities),
+                "probe_error": None,
+                "launcher": "native",
+            },
+            pool=pool,
+        )
+        created_provider = await profile_registry.create_provider({
+            "name": "dsh-effort-provider",
+            "vendor_type": "custom",
+            "endpoints": [{"protocol": "anthropic-messages", "base_url": "https://api.deepseek.com/anthropic"}],
+            "api_key": "synthetic-key",
+        })
+        provider_id = created_provider["provider"]["provider_id"]
+        created_model = await profile_registry.create_model({
+            "provider_id": provider_id,
+            "name": "deepseek-flash",
+            "protocol": "anthropic-messages",
+        })
+        model_id = created_model["model"]["model_id"]
+
+        with pytest.raises(RegistryError) as create_exc:
+            await profile_registry.create_profile({
+                "name": "dsh-bad-effort",
+                "runtime_id": "rt-dsh-effort-test",
+                "model_id": model_id,
+                "effort": "xhigh",
+            })
+        assert create_exc.value.field == "effort"
+        assert str(create_exc.value).startswith("DSH effort must be off, low, high or max, or empty for high")
+        assert "max is the highest tier; medium and xhigh are not supported" in str(create_exc.value)
+
+        good = await profile_registry.create_profile({
+            "name": "dsh-good-effort",
+            "runtime_id": "rt-dsh-effort-test",
+            "model_id": model_id,
+            "effort": "max",
+        })
+        profile_id = good["profile"]["profile_id"]
+
+        with pytest.raises(RegistryError) as update_exc:
+            await profile_registry.update_profile(profile_id, {"effort": "xhigh"})
+        assert update_exc.value.field == "effort"
+        assert str(update_exc.value).startswith("DSH effort must be off, low, high or max, or empty for high")
+        assert "max is the highest tier; medium and xhigh are not supported" in str(update_exc.value)
+
+    run_db(exercise, monkeypatch, timeout=30)

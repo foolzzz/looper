@@ -168,10 +168,10 @@ def test_turn_reports_a_queued_token_as_received() -> None:
     assert body["turn"]["state"] == "received" and body["turn"]["stopping"] is False
 
 
-def test_stop_setting_is_off_by_default() -> None:
+def test_stop_setting_is_on_by_default() -> None:
     from looper.agents import chat_settings as fresh
 
-    assert fresh.DEFAULT_STOP_ENABLED is False
+    assert fresh.DEFAULT_STOP_ENABLED is True
 
 
 def test_stop_is_refused_and_changes_nothing_when_the_setting_is_off(monkeypatch: pytest.MonkeyPatch) -> None:

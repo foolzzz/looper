@@ -1206,8 +1206,8 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
 
 @pytest.fixture(autouse=True)
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every test starts with the chat's settings at their defaults (``chat_settings``: stopping a reply, completion
-    turns, the delivery layer and the morning brief off), whatever an earlier one set."""
+    """Every test starts with the chat's settings at their reset baseline (``chat_settings``: stopping a reply at its
+    default, completion turns, the delivery layer and the morning brief off), whatever an earlier one set."""
     from looper.agents import chat_settings, persona, session_routing
 
     monkeypatch.setattr(session_routing, "_scenario_routing", {})
