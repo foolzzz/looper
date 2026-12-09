@@ -148,7 +148,7 @@ async def _waiting_in_chat(channel: str, channel_id: str, own: str, limit: int, 
         return [g for g in gates
                 if (g.get("origin_channel_id") == "channel-web"
                     and (g.get("origin_thread") or "session-main") == thread)
-                or g.get("chat_id") == own]
+                or (bool(own) and g.get("chat_id") == own)]
     dashboard = await dashboard_target()
     is_dashboard = dashboard is not None and (dashboard.channel_id, dashboard.target.id) == (channel_id, own)
     gates = await db_user_gates.open_gates(
@@ -242,7 +242,7 @@ async def _gate_by_short_id(
     gate = await db_user_gates.get_by_gate_id(gate_id)
     if gate is None:
         return await _fresh_list(envelope, f"没有 G-{gate_id} 这个关卡。", manager_id, scope)
-    if group:
+    if group or not await is_private_operator_chat(envelope):
         dashboard = await dashboard_target()
         target = gate_chat(gate, dashboard)
         if target is None or (target.channel_id, target.target.id) != (channel_id, own):
@@ -251,7 +251,7 @@ async def _gate_by_short_id(
     if scope.bounded:
         task = await db_tasks.get_task(task_id)
         if task is None or not scope.admits(task):
-            return await _fresh_list(envelope, f"【{name}】的 {label} 不在这个管家的范围里。", manager_id, scope)
+            return await _fresh_list(envelope, f"没有 G-{gate_id} 这个关卡。", manager_id, scope)
     return await _post_command(envelope, task_id=task_id, label=label, name=name, answer=answer,
                                has_planner=has_planner, bus=bus, source=source, manager_id=manager_id, scope=scope)
 

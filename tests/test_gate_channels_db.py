@@ -702,8 +702,10 @@ def test_stable_gate_short_id_and_private_single_gate_shorthand_db(monkeypatch: 
         from looper.agents import gate_commands
         from looper.agents.gate_courier import GateCourier
         from looper.agents.gate_routing import RouteKind, route
+        from looper.agents.serve import seed_channel_configs
         from looper.db import user_gates
 
+        await seed_channel_configs(pool)
         await _task_with_gate(pool, task_id="task-dm", origin="channel-lark", chat=LARK_USER, kind="user",
                               step_id="step-dm-g1", project_name="dm-proj")
         await _task_with_gate(pool, task_id="task-grp", origin="channel-lark", chat=LARK_GROUP, kind="chat",
@@ -729,6 +731,20 @@ def test_stable_gate_short_id_and_private_single_gate_shorthand_db(monkeypatch: 
         gate_commands._snapshots.clear()
         bus = _Bus()
 
+        # 0. Before operator_sender_id is configured, private shortcuts fail closed.
+        unset_direct = await route(_lark_reply(f"G-{dm_gate['gate_id']} PostgreSQL"), has_planner=lambda _: True,
+                                   bus=bus, source=MANAGER_ADDRESS)
+        assert unset_direct.kind is RouteKind.NONE and bus.published == []
+        unset_bare = await gate_commands.handle(
+            _lark_reply("/gate keep 90 days"), "/gate keep 90 days",
+            has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert unset_bare == gate_commands.USAGE and bus.published == []
+
+        # Configure the operator sender id on channel-lark.
+        await pool.execute(
+            "UPDATE channel_configs SET config = config || $1::jsonb WHERE channel_id = 'channel-lark'",
+            json.dumps({"operator_sender_id": LARK_USER}))
+
         # 1. Unprefixed private chat text MUST NOT be hijacked into the waiting gate.
         unprefixed = await route(_lark_reply("PostgreSQL"), has_planner=lambda _: True, bus=bus,
                                  source=MANAGER_ADDRESS)
@@ -741,10 +757,17 @@ def test_stable_gate_short_id_and_private_single_gate_shorthand_db(monkeypatch: 
         colon = await route(_lark_reply(f"G-{dm_gate['gate_id']}: version 16", message_id="om_user_2"),
                             has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
         assert colon.kind is RouteKind.DELIVERED
-        # Group chat unquoted G-<id> is never hijacked.
+        # Group chat unquoted G-<id> and non-operator DM G-<id> / cross-chat /gate G-<id> are refused.
         grp_direct = await route(_lark_reply(f"G-{grp_gate['gate_id']} SQLite", chat=LARK_GROUP, group=True),
                                  has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
         assert grp_direct.kind is RouteKind.NONE
+        other_direct = await route(_lark_reply(f"G-{dm_gate['gate_id']} hijack", chat="oc_other_dm", sender="ou_other"),
+                                   has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert other_direct.kind is RouteKind.NONE
+        other_cross = await gate_commands.handle(
+            _lark_reply(f"/gate G-{dm_gate['gate_id']} hijack", chat="oc_other_dm", sender="ou_other"),
+            f"/gate G-{dm_gate['gate_id']} hijack", has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert other_cross is not None and f"没有 G-{dm_gate['gate_id']}" in other_cross
 
         # 3. Private operator chat with exactly 1 waiting gate originating in that chat accepts /gate <answer>.
         dm_reply = await gate_commands.handle(

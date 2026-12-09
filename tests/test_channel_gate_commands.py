@@ -311,7 +311,19 @@ class TestAnswer:
 
 @pytest.mark.usefixtures("agent_db")
 class TestPrivateShorthandAndStableIds:
-    def test_single_originating_gate_accepts_bare_gate_command_and_end(self, world: _World) -> None:
+    @staticmethod
+    def _set_operator(monkeypatch: pytest.MonkeyPatch, operator_id: str | None) -> None:
+        from looper.agents import operator_identity
+
+        async def operator(channel_id: str) -> str | None:
+            return operator_id
+
+        monkeypatch.setattr(operator_identity, "operator_sender_id", operator)
+
+    def test_single_originating_gate_accepts_bare_gate_command_and_end(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
         world.gates = [
             _gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=12),
             _gate("t2", "g2", "群任务", chat_id="oc_team", origin="channel-lark", gate_id=13),
@@ -326,7 +338,10 @@ class TestPrivateShorthandAndStableIds:
         assert end_text == "已请规划者按现在的结论结束 登录重构 的 g1"
         assert world.posts[-1]["end"] is True and world.posts[-1]["data"] == {"text": ""}
 
-    def test_bare_gate_command_refuses_ambiguity_other_chat_only_and_groups(self, world: _World) -> None:
+    def test_bare_gate_command_refuses_ambiguity_other_chat_only_and_groups(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
         # Only a gate from another chat exists: do not silently answer it; show the list.
         world.gates = [_gate("t2", "g2", "群任务", chat_id="oc_team", origin="channel-lark", gate_id=13)]
         [(text, _)] = world.send("/gate 用 Redis")
@@ -345,7 +360,10 @@ class TestPrivateShorthandAndStableIds:
         [(group_reply, _)] = world.send("/gate 用 Redis", chat_id="oc_team", chat_type="group")
         assert world.posts == [] and group_reply == gate_commands.USAGE
 
-    def test_stable_short_id_works_in_gate_command_and_direct_private_routing(self, world: _World) -> None:
+    def test_stable_short_id_works_in_gate_command_and_direct_private_routing(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
         world.gates = [
             _gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=42),
             _gate("t2", "g2", "报表", chat_id="oc_team", origin="channel-lark", gate_id=43),
@@ -369,34 +387,96 @@ class TestPrivateShorthandAndStableIds:
         assert end_reply == "已请规划者按现在的结论结束 登录重构 的 g1" and world.model == []
         assert world.posts[-1]["end"] is True and world.posts[-1]["data"] == {"text": ""}
 
-    def test_unprefixed_private_text_is_never_hijacked_into_waiting_gate(self, world: _World) -> None:
+    def test_unprefixed_private_text_is_never_hijacked_into_waiting_gate(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
         world.gates = [_gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=42)]
         for text in ("PostgreSQL", "帮我查一下今天的日志", "end", "G-42", "G-999999 summit notes"):
             world.send(text)
         assert world.posts == []
         assert world.model == ["PostgreSQL", "帮我查一下今天的日志", "end", "G-42", "G-999999 summit notes"]
 
-    def test_group_and_non_operator_cannot_use_private_shorthand_or_short_id_routing(
+    def test_private_operator_shortcuts_fail_closed_when_operator_unset_or_lookup_fails(
         self, world: _World, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from looper.agents import operator_identity
 
-        async def operator(channel_id: str) -> str:
-            return "ou_me"
-
-        monkeypatch.setattr(operator_identity, "operator_sender_id", operator)
         world.gates = [_gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=42)]
+
+        # 1. Unset operator_sender_id: direct G-<id> and bare /gate <answer> both fail closed.
+        self._set_operator(monkeypatch, None)
+        world.send("G-42 Redis")
+        assert world.posts == [] and world.model == ["G-42 Redis"]
+        [(unset_cmd, _)] = world.send("/gate Redis")
+        assert world.posts == [] and unset_cmd == gate_commands.USAGE
+
+        # 2. Exception reading operator_sender_id: also fails closed.
+        async def boom(channel_id: str) -> str | None:
+            raise RuntimeError("db unavailable")
+
+        monkeypatch.setattr(operator_identity, "operator_sender_id", boom)
+        world.send("G-42 Redis")
+        assert world.posts == [] and world.model[-1] == "G-42 Redis"
+        [(err_cmd, _)] = world.send("/gate Redis")
+        assert world.posts == [] and err_cmd == gate_commands.USAGE
+
+    def test_group_and_non_operator_cannot_use_private_shorthand_or_cross_chat_short_id(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        world.gates = [
+            _gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=42),
+            _gate("t2", "g2", "同事任务", chat_id="ou_other", origin="channel-lark", gate_id=44),
+        ]
         # Group chat ignores unquoted G-42 (reaches model, never posts to private gate).
         world.send("G-42 Redis", chat_id="oc_team", chat_type="group")
         assert world.posts == [] and world.model == ["G-42 Redis"]
         # Group chat /gate G-42 cannot reach a private gate.
         [(group_cmd, _)] = world.send("/gate G-42 Redis", chat_id="oc_team", chat_type="group")
-        assert world.posts == [] and "没有 G-42" in group_cmd
-        # Non-operator DM cannot use G-42 or bare /gate <answer>.
+        assert world.posts == [] and "没有 G-42" in group_cmd and "登录重构" not in group_cmd
+        # Non-operator DM cannot use G-42, bare /gate <answer>, or cross-chat /gate G-42.
         world.send("G-42 Redis", chat_id="ou_other", sender_id="ou_other")
         assert world.posts == [] and world.model[-1] == "G-42 Redis"
         [(other_cmd, _)] = world.send("/gate Redis", chat_id="ou_other", sender_id="ou_other")
         assert world.posts == [] and other_cmd == gate_commands.USAGE
+        [(other_cross, _)] = world.send("/gate G-42 Redis", chat_id="ou_other", sender_id="ou_other")
+        assert world.posts == [] and "没有 G-42" in other_cross
+        # Non-operator DM can still use /gate G-<id> for a gate originating in its own DM.
+        [(other_own, _)] = world.send("/gate G-44 OK", chat_id="ou_other", sender_id="ou_other")
+        assert other_own == "已交给 同事任务 的 g2" and world.posts[-1]["task_id"] == "t2"
+
+    def test_scoped_manager_short_id_does_not_disclose_out_of_scope_task_title(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        gates = [
+            {**_gate("ta", "g1", "公开项目A", chat_id="ou_me", origin="channel-lark", gate_id=51),
+             "project_id": "proj-a", "task_manager_id": "manager"},
+            {**_gate("tb", "g2", "机密项目B", chat_id="ou_me", origin="channel-lark", gate_id=52),
+             "project_id": "proj-b", "task_manager_id": "manager"},
+        ]
+        world.gates = gates
+
+        async def open_gates(limit: int, *, manager_id: Any = None, project_ids: Any = None, **kwargs: Any) -> Any:
+            scope = TaskFilter(manager_id=manager_id, project_ids=project_ids)
+            return [g for g in gates if scope.admits({"manager_id": g["task_manager_id"],
+                                                     "project_id": g["project_id"]})][:limit]
+
+        async def get_task(task_id: str) -> Any:
+            return next({"id": g["task_id"], "manager_id": g["task_manager_id"],
+                         "project_id": g["project_id"]} for g in gates if g["task_id"] == task_id)
+
+        monkeypatch.setattr(gate_commands.db_user_gates, "open_gates", open_gates)
+        monkeypatch.setattr(gate_commands.db_tasks, "get_task", get_task)
+        envelope = MessageEnvelope.create(
+            source=LARK, target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
+            payload={"channel_context": {"chat_id": "ou_me", "chat_type": "p2p", "sender_id": "ou_me"}})
+        reply = asyncio.run(gate_commands.handle(
+            envelope, "/gate G-52 yes", has_planner=lambda _: True, bus=None,
+            source=MANAGER_ADDRESS, manager_id="manager-scoped", scope=TaskFilter(project_ids=("proj-a",))))
+        assert reply is not None and "没有 G-52" in reply
+        assert "机密项目B" not in reply and "g2" not in reply and world.posts == []
 
 
 @pytest.mark.usefixtures("agent_db")

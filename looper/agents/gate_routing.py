@@ -65,7 +65,7 @@ def parse_short_id(text: str) -> tuple[int, str] | None:
 
 
 async def is_private_operator_chat(envelope: MessageEnvelope) -> bool:
-    """Whether ``envelope`` comes from a private operator chat (DM or web without API client)."""
+    """Whether ``envelope`` comes from a private operator chat (configured operator DM or web without API client)."""
     from . import operator_identity
 
     channel = envelope.source.channel or ""
@@ -85,8 +85,11 @@ async def is_private_operator_chat(envelope: MessageEnvelope) -> bool:
     try:
         operator = await operator_identity.operator_sender_id(envelope.source.agent_id)
     except Exception:
-        operator = None
-    return operator is None or sender == operator
+        logger.warning("could not read the operator's sender id of %s; private operator shortcut refused",
+                       envelope.source.agent_id, exc_info=True)
+        return False
+    return operator_identity.is_operator(
+        channel=channel, group=False, sender=sender, client_id=None, operator_id=operator)
 
 
 class RouteKind(str, Enum):

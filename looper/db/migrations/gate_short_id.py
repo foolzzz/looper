@@ -49,5 +49,5 @@ async def apply(conn: asyncpg.Connection, *, sql: str, state: str) -> bool:
     if not await pending(conn):
         return False
     await conn.execute(_COLUMN_DDL)
-    await conn.execute("INSERT INTO schema_migrations (name) VALUES ($1)", name)
+    await conn.execute("INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING", name)
     return True
