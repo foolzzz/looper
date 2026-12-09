@@ -130,19 +130,29 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
                     assert [{**r, "created_at": None, "updated_at": None} for r in after[table] if r["id"] in added] == [
                         {**r, "created_at": None, "updated_at": None} for r in fresh_rows[table] if r["id"] in added]
                 elif table == "task_user_gates":
-                    # Existing gates retain their discussion purpose and every historical field.
-                    assert after[table] == [{**r, "purpose": "discussion"} for r in before[table]]
+                    # Existing gates retain their discussion purpose, every historical field, and receive unique positive gate_ids.
+                    gate_ids = [r["gate_id"] for r in after[table]]
+                    assert all(isinstance(gid, int) and gid > 0 for gid in gate_ids)
+                    assert len(gate_ids) == len(set(gate_ids))
+                    assert [{k: v for k, v in r.items() if k != "gate_id"} for r in after[table]] == [
+                        {**r, "purpose": "discussion"} for r in before[table]]
                 elif table == "role_configs":
                     assert [row for row in after[table] if row["role"] != "explorer"] == before[table]
                     explorer = [row for row in after[table] if row["role"] == "explorer"]
                     assert len(explorer) == 1
                     assert explorer[0]["max_turns"] == 40 and explorer[0]["timeout_seconds"] == 300
                 elif table == "sequence_state":
-                    # New audit tables add unused sequences; historical values must survive.
+                    # New audit tables add unused sequences; task_user_gates_gate_id_seq advances by backfilled gates.
                     historical = {row["sequencename"] for row in before[table]}
                     added = [row for row in fresh_rows[table] if row["sequencename"] not in historical]
                     assert all(row["last_value"] is None for row in added)
-                    assert after[table] == sorted([*before[table], *added], key=lambda row: row["sequencename"])
+                    expected_added = [
+                        {**row, "last_value": len(before["task_user_gates"]) or None}
+                        if row["sequencename"] == "task_user_gates_gate_id_seq" else row
+                        for row in added
+                    ]
+                    assert after[table] == sorted([*before[table], *expected_added],
+                                                  key=lambda row: row["sequencename"])
                 elif table in ("llm_providers", "llm_provider_endpoints", "llm_models"):
                     # New builtins and additive defaults must leave every historical field intact.
                     key = "id" if table == "llm_providers" else "provider_id"
