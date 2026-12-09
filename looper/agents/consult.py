@@ -153,7 +153,7 @@ class ConsultService:
         self.claude_bin = claude_bin
         self._running: set[asyncio.Task[Any]] = set()
         self._by_task: dict[str, set[asyncio.Task[Any]]] = {}
-        self._cancelling_tasks: set[str] = set()
+        self._cancelling_tasks: dict[str, int] = {}
         self._stopping = False
         self._recovered = False
         self._drain = drain
@@ -645,7 +645,7 @@ class ConsultService:
 
     async def cancel_task(self, task_id: str) -> None:
         """Cancel every queued or running consult for ``task_id`` before task teardown frees worker slots."""
-        self._cancelling_tasks.add(task_id)
+        self._cancelling_tasks[task_id] = self._cancelling_tasks.get(task_id, 0) + 1
         try:
             while tasks := list(self._by_task.get(task_id, ())):
                 await cancel_tasks(tasks, again_after=RECANCEL_SEC)
@@ -663,7 +663,11 @@ class ConsultService:
                     except Exception:
                         logger.debug("task %s: cannot mark consult %s stopped", task_id, row.get("id"), exc_info=True)
         finally:
-            self._cancelling_tasks.discard(task_id)
+            remaining = self._cancelling_tasks.get(task_id, 1) - 1
+            if remaining <= 0:
+                self._cancelling_tasks.pop(task_id, None)
+            else:
+                self._cancelling_tasks[task_id] = remaining
 
     async def stop(self) -> None:
         self._stopping = True

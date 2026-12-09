@@ -410,6 +410,9 @@ class TaskRouter:
 
     async def _run_serialized(self, op: Callable[[], Awaitable[None]]) -> None:
         """Serialize TaskRouter state mutations through its message loop when running, else ``_state_lock``."""
+        if asyncio.current_task() is self._loop_task:
+            await op()
+            return
         if (self._running and self._bus is not None
                 and self._loop_task is not None and not self._loop_task.done()):
             op_id = uuid.uuid4().hex

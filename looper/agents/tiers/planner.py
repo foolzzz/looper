@@ -4151,7 +4151,11 @@ class PlannerAgent:
             if not s.reviews and s.label not in keep and s.step_id not in excluded_ids
             and (s.status == "pending" or s.failure_hold is not None or (s.status == "consulting" and not s.started))
         ]
-        replaced_holds = [s for s in plan.steps if s.failure_hold is not None and not s.reviews and s.label in keep]
+        replaced_holds = [
+            s for s in plan.steps
+            if s.failure_hold is not None and not s.reviews and s.label in keep
+            and s.step_id not in excluded_ids and s.status != "skipped"
+        ]
         replaced_consulting = [
             s for s in plan.steps
             if s.status == "consulting" and not s.started and not s.reviews and s.label in keep
