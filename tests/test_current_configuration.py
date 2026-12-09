@@ -28,15 +28,24 @@ def test_only_current_format_reaches_destination(supplied, path, tmp_path):
 
 @pytest.mark.parametrize("legacy", ["loopx-config/v1", "looper-config/v1", "looper-config/v2", "looper-config/v3"])
 def test_valid_legacy_v1_to_v3_backups_upgrade_cleanly_to_v4(legacy, tmp_path):
+    from looper.agents.profile_registry import Endpoint
+    from looper.agents.runtimes import ApiProtocol
+
     raw = {
         "format": legacy,
         "loopx_version": "2.8.0",
-        "agents": [{"name": "custom-p", "runtime": "claude-code", "effort": "high", "agent_teams": False,
+        "agents": [{"name": "custom-p", "runtime": "pi", "effort": None, "agent_teams": False,
                     "model": {"provider": "acct", "name": "m1", "protocol": "openai"}}],
-        "providers": [{"name": "acct", "vendor_type": "openai", "auth": "api_key", "oauth_runtime_type": None,
-                       "max_concurrency": None, "env": [], "api_key": None,
-                       "protocols": ["openai"], "base_url": "https://api.example.test/v1",
-                       "models": [{"name": "m1"}]}],
+        "providers": [
+            {"name": "acct", "vendor_type": "custom", "auth": "api_key", "oauth_runtime_type": None,
+             "max_concurrency": None, "env": [], "api_key": None,
+             "protocols": ["openai"], "base_url": "https://api.example.test/v1",
+             "models": [{"name": "m1"}]},
+            {"name": "anth", "vendor_type": "custom", "auth": "api_key", "oauth_runtime_type": None,
+             "max_concurrency": None, "env": [], "api_key": None,
+             "protocols": ["anthropic"], "base_url": "https://anth.example.test",
+             "models": [{"name": "claude-legacy"}]},
+        ],
         "settings": {"layers": [{"scope": "system", "harness_prompt": None, "profile": "custom-p",
                                  "env": [], "run_budget_usd": None, "model": "old-model", "effort": "low"}]},
         "channels": [{"channel_type": "telegram", "display_name": "TG", "enabled": False, "config": {}}],
@@ -47,12 +56,42 @@ def test_valid_legacy_v1_to_v3_backups_upgrade_cleanly_to_v4(legacy, tmp_path):
     assert upgraded["format"] == transfer.FORMAT
     assert upgraded["looper_version"] == "2.8.0" and "loopx_version" not in upgraded
     assert len(upgraded["profiles"]) == 1 and "agents" not in upgraded
+    assert upgraded["profiles"][0]["model"]["protocol"] == ApiProtocol.OPENAI_CHAT.value
     assert upgraded["channels"][0]["channel_id"] == "channel-telegram"
     assert upgraded["channels"][0]["manager_id"] == "manager"
-    assert upgraded["providers"][0]["endpoints"] == {"openai": {"base_url": "https://api.example.test/v1"}}
+    assert upgraded["providers"][0]["endpoints"] == {ApiProtocol.OPENAI_CHAT.value: {"base_url": "https://api.example.test/v1"}}
+    assert upgraded["providers"][1]["endpoints"] == {ApiProtocol.ANTHROPIC_MESSAGES.value: {"base_url": "https://anth.example.test"}}
     assert "protocols" not in upgraded["providers"][0] and "base_url" not in upgraded["providers"][0]
-    assert upgraded["models"][0]["provider"] == "acct" and upgraded["models"][0]["name"] == "m1"
+    assert upgraded["models"][0]["provider"] == "acct" and upgraded["models"][0]["protocol"] == ApiProtocol.OPENAI_CHAT.value
+    assert upgraded["models"][1]["provider"] == "anth" and upgraded["models"][1]["protocol"] == ApiProtocol.ANTHROPIC_MESSAGES.value
     assert "model" not in upgraded["settings"]["layers"][0] and "effort" not in upgraded["settings"]["layers"][0]
+
+    # Every upgraded provider endpoint parses cleanly via Endpoint.from_entry and dry-run import adds provider/model/profile.
+    for prov in upgraded["providers"]:
+        for proto, cfg in prov["endpoints"].items():
+            parsed = Endpoint.from_entry({"provider_id": "prov-test", "protocol": proto, **cfg})
+            assert parsed.protocol.value == proto
+
+    async def preview_registry():
+        target = transfer._Target(
+            runtimes={"pi": {"id": "rt-pi", "name": "pi", "type": "pi", "executable": "pi", "builtin": True, "capabilities": []}},
+        )
+        importer = transfer._Importer(None, target, apply=False)
+        for entry in upgraded["providers"]:
+            await importer.provider(entry)
+        for entry in upgraded["models"]:
+            await importer.model(entry)
+        for entry in upgraded["profiles"]:
+            await importer.profile(entry)
+        by_section = {(c.section, c.key): c.action for c in importer.plan.changes}
+        assert by_section[("providers", "acct")] is transfer.Action.ADDED
+        assert by_section[("providers", "anth")] is transfer.Action.ADDED
+        assert by_section[("models", "acct / m1 / openai-chat")] is transfer.Action.ADDED
+        assert by_section[("models", "anth / claude-legacy / anthropic-messages")] is transfer.Action.ADDED
+        assert by_section[("profiles", "custom-p")] is transfer.Action.ADDED
+        assert not any(c.action is transfer.Action.SKIPPED for c in importer.plan.changes)
+
+    asyncio.run(preview_registry())
 
 
 def test_portable_chat_settings_roundtrip_without_secrets_or_local_paths():

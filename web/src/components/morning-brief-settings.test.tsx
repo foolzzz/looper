@@ -136,6 +136,7 @@ it("shows resolved delivery targets when ready and warns when operator IDs are m
     },
   });
   try {
+    expect(readyPage.container.querySelectorAll('[role="status"]')).toHaveLength(1);
     expect(readyPage.container.textContent).toContain("已就绪的投递目标");
     expect(readyPage.container.textContent).toContain("Lark Bot（lark）");
   } finally { readyPage.close(); }
@@ -149,6 +150,7 @@ it("shows resolved delivery targets when ready and warns when operator IDs are m
     },
   });
   try {
+    expect(missingPage.container.querySelectorAll('[role="status"]')).toHaveLength(1);
     expect(missingPage.container.textContent).toContain("缺少操作者 ID");
     expect(missingPage.container.textContent).toContain("Ops TG（telegram）");
     expect(missingPage.container.querySelector('a[href="#settings/channels"]')).not.toBeNull();

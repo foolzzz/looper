@@ -2008,11 +2008,17 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
   const [restartPending, setRestartPending] = useState(false);
   const stopInFlight = useRef(false);
   const [stopPending, setStopPending] = useState(false);
+  const activeTaskId = useRef(taskId);
   const [activityGeneration, setActivityGeneration] = useState(0);
-  useEffect(() => () => {
-    restart.current?.controller.abort();
-    restart.current = null;
-    stopInFlight.current = false;
+  useEffect(() => {
+    activeTaskId.current = taskId;
+    return () => {
+      activeTaskId.current = "";
+      restart.current?.controller.abort();
+      restart.current = null;
+      stopInFlight.current = false;
+      setStopPending(false);
+    };
   }, [taskId]);
   // The gate step a Pipeline node asked to show on the Overview tab, until it is shown.
   const [gateFocus, setGateFocus] = useState<TaskStep | null>(null);
@@ -2070,16 +2076,21 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
 
   const handleStop = async () => {
     if (stopInFlight.current) return;
+    const targetTaskId = taskId;
     stopInFlight.current = true;
     setStopPending(true);
     setActionError("");
     try {
-      await stopTask(taskId);
+      await stopTask(targetTaskId);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      if (activeTaskId.current === targetTaskId) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      stopInFlight.current = false;
-      setStopPending(false);
+      if (activeTaskId.current === targetTaskId) {
+        stopInFlight.current = false;
+        setStopPending(false);
+      }
     }
   };
 

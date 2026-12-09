@@ -919,6 +919,22 @@ def _strip_retired_layer_fields(layers: Any, notes: list[str], prefix: str) -> A
     return cleaned
 
 
+_LEGACY_PROTOCOL_MAP = {
+    "anthropic": "anthropic-messages",
+    "anthropic-messages": "anthropic-messages",
+    "openai": "openai-chat",
+    "openai-chat": "openai-chat",
+    "openai-responses": "openai-responses",
+    "responses": "openai-responses",
+}
+
+
+def _normalize_legacy_protocol(proto: Any, vendor_type: Any = None) -> str:
+    if isinstance(proto, str) and (mapped := _LEGACY_PROTOCOL_MAP.get(proto.strip().lower())):
+        return mapped
+    return "anthropic-messages" if vendor_type in ("anthropic", "claude-subscription") else "openai-chat"
+
+
 def upgrade_document(data: Any, *, label: str = "configuration") -> tuple[dict[str, Any], list[str]]:
     """Upgrade a valid v1–v3 configuration document to v4 in memory.
 
@@ -958,6 +974,7 @@ def upgrade_document(data: Any, *, label: str = "configuration") -> tuple[dict[s
                 channels.append(entry)
         upgraded["channels"] = channels
 
+    provider_vendors: dict[str, Any] = {}
     if isinstance(upgraded.get("providers"), list):
         lifted_models = list(upgraded.get("models") or []) if isinstance(upgraded.get("models"), list) else []
         seen_models = {
@@ -970,6 +987,9 @@ def upgrade_document(data: Any, *, label: str = "configuration") -> tuple[dict[s
                 providers.append(entry)
                 continue
             prov = dict(entry)
+            vendor_type = prov.get("vendor_type")
+            if isinstance(prov.get("name"), str):
+                provider_vendors[prov["name"]] = vendor_type
             base_url = prov.pop("base_url", None)
             protocols = prov.pop("protocols", None)
             legacy_models = prov.pop("models", None)
@@ -977,25 +997,33 @@ def upgrade_document(data: Any, *, label: str = "configuration") -> tuple[dict[s
                 endpoints: dict[str, dict[str, Any]] = {}
                 if isinstance(protocols, Mapping):
                     for proto, cfg in protocols.items():
+                        norm_proto = _normalize_legacy_protocol(proto, vendor_type)
                         if isinstance(cfg, Mapping):
-                            endpoints[str(proto)] = dict(cfg)
+                            endpoints[norm_proto] = dict(cfg)
                         elif isinstance(cfg, str):
-                            endpoints[str(proto)] = {"base_url": cfg}
+                            endpoints[norm_proto] = {"base_url": cfg}
                 elif isinstance(protocols, list):
                     for proto in protocols:
                         if isinstance(proto, str):
-                            endpoints[proto] = {"base_url": base_url} if base_url else {}
+                            norm_proto = _normalize_legacy_protocol(proto, vendor_type)
+                            endpoints[norm_proto] = {"base_url": base_url} if base_url else {}
                 elif isinstance(base_url, str) and base_url:
-                    endpoints["openai"] = {"base_url": base_url}
+                    endpoints[_normalize_legacy_protocol(None, vendor_type)] = {"base_url": base_url}
                 if endpoints:
                     prov["endpoints"] = endpoints
+            elif isinstance(prov.get("endpoints"), Mapping):
+                prov["endpoints"] = {
+                    _normalize_legacy_protocol(proto, vendor_type): cfg
+                    for proto, cfg in prov["endpoints"].items()
+                }
             if isinstance(legacy_models, list) and isinstance(prov.get("name"), str):
-                default_proto = next(iter(prov.get("endpoints") or {}), "openai")
+                default_proto = next(iter(prov.get("endpoints") or {}), _normalize_legacy_protocol(None, vendor_type))
                 for idx, item in enumerate(legacy_models):
                     if isinstance(item, Mapping) and isinstance(item.get("name"), str):
                         model_item = dict(item)
                         model_item.setdefault("provider", prov["name"])
-                        model_item.setdefault("protocol", default_proto)
+                        model_item["protocol"] = _normalize_legacy_protocol(
+                            model_item.get("protocol") or default_proto, vendor_type)
                         model_item.setdefault("catalog_order", idx)
                         key = (model_item["provider"], model_item["protocol"], model_item["name"])
                         if key not in seen_models:
@@ -1004,7 +1032,26 @@ def upgrade_document(data: Any, *, label: str = "configuration") -> tuple[dict[s
             providers.append(prov)
         upgraded["providers"] = providers
         if lifted_models or "models" in upgraded:
-            upgraded["models"] = lifted_models
+            upgraded["models"] = [
+                {**m, "protocol": _normalize_legacy_protocol(m.get("protocol"), provider_vendors.get(m.get("provider", "")))}
+                if isinstance(m, Mapping) and "protocol" in m else m
+                for m in lifted_models
+            ]
+
+    if isinstance(upgraded.get("profiles"), list):
+        profiles = []
+        for entry in upgraded["profiles"]:
+            if isinstance(entry, Mapping) and isinstance(entry.get("model"), Mapping):
+                prof = dict(entry)
+                model_ref = dict(entry["model"])
+                if "protocol" in model_ref:
+                    model_ref["protocol"] = _normalize_legacy_protocol(
+                        model_ref["protocol"], provider_vendors.get(model_ref.get("provider", "")))
+                prof["model"] = model_ref
+                profiles.append(prof)
+            else:
+                profiles.append(entry)
+        upgraded["profiles"] = profiles
 
     if isinstance(upgraded.get("settings"), Mapping):
         settings = dict(upgraded["settings"])

@@ -128,7 +128,6 @@ export function MorningBriefSettingsSection() {
           onChange={(enabled) => { setSettings({ ...settings, enabled }); setSaved(false); }} />
         <span>启用工作日晨报</span>
       </div>
-      {settings.delivery && <DeliveryReadiness delivery={settings.delivery} />}
       <div className="flex min-h-11 items-center gap-3 text-sm">
         <Switch label="晨报附带异常和昨天结束的任务" checked={settings.task_sections} disabled={saving || !!asking}
           onChange={(task_sections) => { setSettings({ ...settings, task_sections }); setSaved(false); }} />

@@ -288,9 +288,9 @@ def test_morning_brief_delivery_status_reports_targets_and_missing_operator_ids(
 
     # 1. Enabled bot with operator_sender_id -> ready without leaking raw sender id
     monkeypatch.setattr(channel_configs, "list_configs", AsyncMock(return_value=[
-        {"channel_id": "lark", "channel_type": "lark", "name": "Ops Lark", "enabled": True,
+        {"channel_id": "lark", "channel_type": "lark", "display_name": "Ops Lark", "enabled": True,
          "config": {"operator_sender_id": "ou_secret_sender_id"}},
-        {"channel_id": "telegram", "channel_type": "telegram", "name": "Ops TG", "enabled": True,
+        {"channel_id": "telegram", "channel_type": "telegram", "display_name": "Ops TG", "enabled": True,
          "config": {}},
     ]))
     status = asyncio.run(morning_brief.delivery_status())
@@ -303,7 +303,7 @@ def test_morning_brief_delivery_status_reports_targets_and_missing_operator_ids(
 
     # 2. Only enabled bot missing operator_sender_id -> not ready
     monkeypatch.setattr(channel_configs, "list_configs", AsyncMock(return_value=[
-        {"channel_id": "telegram", "channel_type": "telegram", "name": "Ops TG", "enabled": True, "config": {}},
+        {"channel_id": "telegram", "channel_type": "telegram", "display_name": "Ops TG", "enabled": True, "config": {}},
     ]))
     status = asyncio.run(morning_brief.delivery_status())
     assert status["ready"] is False and len(status["missing_operator_ids"]) == 1

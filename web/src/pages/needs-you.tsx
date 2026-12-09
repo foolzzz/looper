@@ -254,6 +254,7 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
   const [costOpen, setCostOpen] = useState(false);
   const [costLimit, setCostLimit] = useState(() => suggestedCostLimit(item.facts));
   async function operate(path: string, body: unknown, stuck: string) {
+    if (busy) return;
     setBusy(true); setResumeError("");
     try {
       const result = await callV1(path, body);

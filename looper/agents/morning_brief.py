@@ -501,7 +501,7 @@ async def delivery_status() -> dict[str, Any] | None:
         entry = {
             "channel_id": str(row.get("channel_id") or ""),
             "channel_type": str(channel_type),
-            "name": str(row.get("name") or row.get("channel_id") or ""),
+            "name": str(row.get("display_name") or row.get("name") or row.get("channel_id") or ""),
         }
         if isinstance(value, str) and value.strip():
             targets.append(entry)
