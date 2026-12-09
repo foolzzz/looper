@@ -497,7 +497,18 @@ class MemorySettings:
                 for path in (*target.folders, *([target.index] if target.index else []), *target.files)]
 
 
-def _passes_link(base: Path, relative: str) -> bool:
+# The base of a knowledge vault with no local directory (obs-srv): paths are checked by shape only, and obs-srv
+# enforces what exists and what may be written.
+_VIRTUAL = Path("/.obs-srv-vault")
+
+
+def _is_virtual(base: Path | None) -> bool:
+    return base is None or base == _VIRTUAL or _VIRTUAL in base.parents
+
+
+def _passes_link(base: Path | None, relative: str) -> bool:
+    if _is_virtual(base):
+        return False
     parts = PurePosixPath(relative).parts
     return any(base.joinpath(*parts[:depth]).is_symlink() for depth in range(1, len(parts) + 1))
 
@@ -512,6 +523,8 @@ def _inside(base: Path, relative: str, *, what: str, kind: str, allow_empty: boo
         return base
     if problem := path_problem(relative):
         raise ValueError(f"{what} {relative!r} {problem}")
+    if _is_virtual(base):
+        return base / relative
     if _passes_link(base, relative):
         raise ValueError(f"{what} {relative} is or passes through a symbolic link; Looper writes only to real paths")
     target = base / relative
@@ -601,7 +614,9 @@ def check_settings(raw: Any, vault: Any) -> MemorySettings:
     enabled = raw.get("enabled", False)
     if not isinstance(enabled, bool):
         raise ValueError("enabled must be true or false")
-    base: Path = vault.path
+    base: Path = vault.path if vault.path is not None else _VIRTUAL
+    if _is_virtual(base) and (raw.get("branch") or raw.get("worktree_root")):
+        raise ValueError("branch and worktree_root are for a vault with a git directory; obs-srv commits itself")
     if "root" not in raw:
         raise ValueError("root is required: the memory folder, relative to the knowledge vault ('' for all of it)")
     root_text = raw["root"].strip().rstrip("/") if isinstance(raw["root"], str) else raw["root"]

@@ -11,6 +11,7 @@ import difflib
 from typing import Any
 
 from . import memory_model as model, memory_settings, memory_write, vault
+from .ops import OpError
 
 # Where the revision's changes have not reached the vault yet.
 _UNWRITTEN = frozenset({model.State.PENDING, model.State.CONFIRMED, model.State.WRITING, model.State.BLOCKED,
@@ -30,13 +31,13 @@ async def revision_diffs(state: str, changes: list[dict[str, Any]], db: Any = No
     if state not in _UNWRITTEN:
         return {}, None
     settings, problem = await memory_settings.load(db)
-    config, vault_problem = await vault.load()
+    config, vault_problem = await vault.load_any()
     if settings is None or config is None:
         return {}, "vault_problem" if problem or vault_problem else "not_configured"
     try:
-        after, before = await asyncio.to_thread(memory_write.replay, config.path, changes)
+        after, before = await memory_write.replay_for(config, changes)
     except memory_write.WriteFailure as error:
         return {}, error.reason.value
-    except (ValueError, OSError):
+    except (ValueError, OSError, OpError):
         return {}, "unreadable"
     return {path: unified(path, before[path], data) for path, data in after.items()}, None

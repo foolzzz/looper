@@ -130,7 +130,7 @@ def test_memory_write_attempt_runs_git_outside_db_transaction_and_pool(monkeypat
         state["state"] = "written"
 
     monkeypatch.setattr(memory_write.store, "get", fake_store_get)
-    monkeypatch.setattr(memory_write.vault, "load", fake_vault_load)
+    monkeypatch.setattr(memory_write.vault, "load_any", fake_vault_load)
     monkeypatch.setattr(memory_write.memory_settings, "stored", fake_stored)
     monkeypatch.setattr(memory_write.model, "check_settings", lambda raw, cfg: settings)
     monkeypatch.setattr(memory_write, "_write", fake_write)
