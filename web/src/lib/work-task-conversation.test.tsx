@@ -820,12 +820,77 @@ describe("task conversation", () => {
     expect(container.textContent).not.toContain("回复流已断开");
     expect(input().value).toBe("");
 
-    // After 2.5s poll completes with persisted reply, replying ends and reply text is merged cleanly.
+    // After 2.5s poll completes with persisted reply, replying ends, reply text is merged, and staged draft is released.
     await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
     expect(stopButton()).toBeNull();
     expect(container.textContent).toContain("recovered from db");
     expect(container.textContent).not.toContain("回复流已断开");
+    expect(input().value).toBe("queued while running");
     vi.useRealTimers();
+  });
+
+  it("cancels recovery polling on stopped event without reverting replying to true or showing STREAM_LOST", async () => {
+    vi.useFakeTimers();
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await act(async () => { root.render(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    type("stop me during recovery");
+    key("Enter");
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const sentId = api.sendChat.mock.calls[0]?.[2] as string;
+
+    // Reply stream drops while server reports turn_state="running", entering 2.5s recovery polling.
+    api.fetchChatHistory.mockResolvedValueOnce(
+      idle([row(sentId, "user", "stop me during recovery", "2026-11-25T00:00:00Z")], { turn_state: "running" }),
+    );
+    act(() => { replyDone?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(stopButton()).not.toBeNull();
+
+    // Thread stream delivers a stopped event while recovery timer is armed.
+    api.fetchChatHistory.mockClear();
+    act(() => { threadEmit({ kind: "task.event", payload: { kind: "stopped", method: "control" } }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).not.toContain("回复流已断开");
+
+    // Advancing past the 2.5s recovery poll interval must NOT poll again or flip replying back on.
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(api.fetchChatHistory).not.toHaveBeenCalled();
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).not.toContain("回复流已断开");
+    vi.useRealTimers();
+  });
+
+  it("stops recovery cleanly without STREAM_LOST when polled history already records a stopped event for the turn", async () => {
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await show(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />);
+    await say("abort cleanly");
+    const sentId = api.sendChat.mock.calls[0]?.[2] as string;
+
+    api.fetchChatHistory.mockResolvedValueOnce(idle([
+      row(sentId, "user", "abort cleanly", "2026-11-25T00:00:00Z"),
+      row("ev-stop", "event", JSON.stringify({ kind: "stopped", method: "control" }), "2026-11-25T00:00:01Z"),
+    ], { turn_state: "idle" }));
+
+    act(() => { replyDone?.(); });
+    await flush();
+
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).not.toContain("回复流已断开");
   });
 
   it("shows STREAM_LOST and restores staged draft when reply stream disconnects and server is idle with no reply", async () => {

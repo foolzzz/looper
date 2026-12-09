@@ -118,13 +118,14 @@ describe("ChatPage stability", () => {
     vi.restoreAllMocks();
   });
 
-  it("evicts the oldest chat cache on QuotaExceededError, survives persistent quota errors, and skips writes while streaming", async () => {
+  it("evicts older chat caches in a loop on QuotaExceededError, survives persistent quota errors, and skips writes while streaming", async () => {
     localStorage.setItem("looper-chat-messages-oldest", JSON.stringify([{ id: "o1", role: "user", content: "old", timestamp: 100 }]));
+    localStorage.setItem("looper-chat-messages-middle", JSON.stringify([{ id: "m1", role: "user", content: "mid", timestamp: 150 }]));
     localStorage.setItem("looper-chat-messages-newer", JSON.stringify([{ id: "n1", role: "user", content: "new", timestamp: 200 }]));
 
     const origSetItem = localStorage.setItem.bind(localStorage);
     const quotaKeys: string[] = [];
-    let failCount = 1;
+    let failCount = 2;
     const setItemSpy = vi.spyOn(localStorage, "setItem").mockImplementation((key: string, value: string) => {
       if (key === "looper-chat-messages-sess-current") {
         quotaKeys.push(key);
@@ -147,15 +148,16 @@ describe("ChatPage stability", () => {
     await flush();
     expect(quotaKeys).toHaveLength(0);
 
-    // On answer.final, saveMessages runs once, hits quota, evicts the oldest key, and succeeds on retry.
+    // On answer.final, saveMessages runs, evicts oldest then middle on consecutive quota errors, and succeeds.
     await act(async () => {
       replyStream?.onEvent({ kind: "answer.final", payload: { text: "part 1 part 2", outcome: "answered" } });
       replyStream?.onDone?.();
     });
     await flush();
 
-    expect(quotaKeys).toHaveLength(2);
+    expect(quotaKeys).toHaveLength(3);
     expect(localStorage.getItem("looper-chat-messages-oldest")).toBeNull();
+    expect(localStorage.getItem("looper-chat-messages-middle")).toBeNull();
     expect(localStorage.getItem("looper-chat-messages-newer")).not.toBeNull();
     expect(localStorage.getItem("looper-chat-messages-sess-current")).toContain("part 1 part 2");
 
@@ -233,17 +235,23 @@ describe("ChatPage stability", () => {
 
     expect(api.fetchChatTargets).not.toHaveBeenCalled();
     expect(api.fetchChatSessions).not.toHaveBeenCalled();
+    expect(api.fetchChatMessages).not.toHaveBeenCalled();
+    expect(api.fetchChatTurn).not.toHaveBeenCalled();
     expect(api.watchChat).not.toHaveBeenCalled();
 
     await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
     expect(api.fetchChatTargets).not.toHaveBeenCalled();
     expect(api.fetchChatSessions).not.toHaveBeenCalled();
+    expect(api.fetchChatMessages).not.toHaveBeenCalled();
+    expect(api.fetchChatTurn).not.toHaveBeenCalled();
     expect(api.watchChat).not.toHaveBeenCalled();
 
-    // Activating resumes polling and opens watchChat immediately.
+    // Activating resumes polling, fetches messages, syncs turn, and opens watchChat immediately.
     await render(<ChatPage active />);
     expect(api.fetchChatTargets).toHaveBeenCalledTimes(1);
     expect(api.fetchChatSessions).toHaveBeenCalledTimes(1);
+    expect(api.fetchChatMessages).toHaveBeenCalledTimes(1);
+    expect(api.fetchChatTurn).toHaveBeenCalledTimes(1);
     expect(api.watchChat).toHaveBeenCalledTimes(1);
 
     // Deactivating while idle stops watchChat and pauses timers.
@@ -278,5 +286,35 @@ describe("ChatPage stability", () => {
     expect(host.textContent).toContain("earlier question");
     expect(host.textContent).toContain("brand new question");
     expect(host.textContent).toContain("streaming reply");
+  });
+
+  it("catches up missed autonomous messages and syncs turn when returning from inactive to active", async () => {
+    api.fetchChatMessages.mockResolvedValueOnce([
+      { message_id: "m1", role: "user", content: "initial prompt", created_at: "2026-11-25T00:00:00Z" },
+      { message_id: "m1:reply", role: "assistant", content: "initial reply", created_at: "2026-11-25T00:00:01Z" },
+    ]);
+
+    await render(<ChatPage active />);
+    expect(host.textContent).toContain("initial reply");
+    expect(api.watchChat).toHaveBeenCalledTimes(1);
+
+    // Leave #chat: watchChat closes cleanly.
+    await render(<ChatPage active={false} />);
+    expect(watchStopSpies[0]).toHaveBeenCalledTimes(1);
+
+    // An autonomous message arrives on the server while #chat was inactive.
+    api.fetchChatMessages.mockResolvedValueOnce([
+      { message_id: "m1", role: "user", content: "initial prompt", created_at: "2026-11-25T00:00:00Z" },
+      { message_id: "m1:reply", role: "assistant", content: "initial reply", created_at: "2026-11-25T00:00:01Z" },
+      { message_id: "auto-1", role: "assistant", content: "background task finished", created_at: "2026-11-25T00:05:00Z" },
+    ]);
+    api.fetchChatTurn.mockClear();
+
+    // Returning to #chat catches up history, merges the missed autonomous message, and syncs turn state.
+    await render(<ChatPage active />);
+    expect(host.textContent).toContain("initial reply");
+    expect(host.textContent).toContain("background task finished");
+    expect(api.fetchChatTurn).toHaveBeenCalledTimes(1);
+    expect(api.watchChat).toHaveBeenCalledTimes(2);
   });
 });

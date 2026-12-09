@@ -376,7 +376,8 @@ class WebChannelAdapter(ChannelAdapter):
                         yield {"kind": "heartbeat", "payload": {}}
                         last_heartbeat = now
         finally:
-            self._sse_queues.pop(correlation_id, None)
+            if self._sse_queues.get(correlation_id) is sse_q:
+                self._sse_queues.pop(correlation_id, None)
 
     def close_sse_stream(self, correlation_id: str) -> None:
         self._sse_queues.pop(correlation_id, None)

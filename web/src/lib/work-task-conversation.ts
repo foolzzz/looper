@@ -605,11 +605,20 @@ export function useWorkTaskConversation({
   const genTask = useRef(taskId);
   const nextBefore = useRef<string | null>(null);
   const loadingEarlier = useRef(false);
+  const sendGen = useRef(0);
+  const finalSeen = useRef(false);
+  const sending = useRef(false);
+  const turnStopped = useRef(false);
+  const sendRef = useRef<(text: string) => void>(() => {});
+  const recoveryRef = useRef<{ timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } | null>(null);
   if (genTask.current !== taskId) {
     genTask.current = taskId;
     gen.current += 1;
     nextBefore.current = null;
     loadingEarlier.current = false;
+    sending.current = false;
+    finalSeen.current = false;
+    turnStopped.current = false;
   }
   const reply = useReplyStream(() => ({ id: taskRef.current, threadId: `task-chat:${taskRef.current}` }));
   const replyRef = useRef(reply);
@@ -637,11 +646,6 @@ export function useWorkTaskConversation({
     conversation.setStaged(next);
   };
   const [retry, setRetry] = useState(0);
-  const sendGen = useRef(0);
-  const finalSeen = useRef(false);
-  const sending = useRef(false);
-  const sendRef = useRef<(text: string) => void>(() => {});
-  const recoveryRef = useRef<{ timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } | null>(null);
   const clearRecovery = () => {
     const active = recoveryRef.current;
     if (!active) return;
@@ -653,6 +657,9 @@ export function useWorkTaskConversation({
   useEffect(() => () => {
     replyRef.current.cancel();
     clearRecovery();
+    sending.current = false;
+    finalSeen.current = false;
+    turnStopped.current = false;
   }, [taskId]);
 
   useEffect(() => {
@@ -718,7 +725,11 @@ export function useWorkTaskConversation({
       if (!isActive()) return;
       delayMs = THREAD_RETRY_INITIAL_MS;
       if (event.kind !== "agent.tool" && event.kind !== "task.event") return;
-      if (event.kind === "task.event" && asEvent(event.payload)?.kind === "stopped") sending.current = false;
+      if (event.kind === "task.event" && asEvent(event.payload)?.kind === "stopped") {
+        turnStopped.current = true;
+        sending.current = false;
+        clearRecovery();
+      }
       setLive((current) => {
         if (current.taskId !== taskId) return current;
         const folded = foldLive(current.records, current.eventKeys, event.kind, event.payload);
@@ -842,7 +853,13 @@ export function useWorkTaskConversation({
     const target: ChatTarget = { kind: "task", task_id: taskId };
     sendGen.current += 1;
     const sendToken = sendGen.current;
+    const priorStoppedIds = new Set(
+      liveRef.current.records
+        .filter((record) => record.source === "task-event" && record.kind === "stopped")
+        .map((record) => record.id),
+    );
     finalSeen.current = false;
+    turnStopped.current = false;
     sending.current = true;
     clearRecovery();
     reply.cancel();
@@ -872,7 +889,11 @@ export function useWorkTaskConversation({
       isCurrent: still,
       onEvent: (event) => {
         if (turn !== gen.current || taskRef.current !== taskId || !still.current()) return;
-        if (event.kind === "task.event" && asEvent(event.payload)?.kind === "stopped") sending.current = false;
+        if (event.kind === "task.event" && asEvent(event.payload)?.kind === "stopped") {
+          turnStopped.current = true;
+          sending.current = false;
+          clearRecovery();
+        }
         if (event.kind === "answer.final") {
           clearRecovery();
           finalSeen.current = true;
@@ -904,7 +925,8 @@ export function useWorkTaskConversation({
       },
       onDone: () => {
         if (turn !== gen.current || taskRef.current !== taskId || !still.current()) return;
-        if (finalSeen.current) {
+        if (finalSeen.current || turnStopped.current) {
+          clearRecovery();
           sending.current = false;
           setLive((current) => ({
             ...current,
@@ -931,7 +953,7 @@ export function useWorkTaskConversation({
           restoreDraft();
         };
         const pollRecovery = () => {
-          if (turn !== gen.current || taskRef.current !== taskId || sendToken !== sendGen.current) {
+          if (turn !== gen.current || taskRef.current !== taskId || sendToken !== sendGen.current || turnStopped.current) {
             clearRecovery();
             return;
           }
@@ -940,10 +962,41 @@ export function useWorkTaskConversation({
           const stateBox: { timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } = { ctrl };
           recoveryRef.current = stateBox;
           fetchChatHistory(sessionId, { signal: ctrl.signal }).then((page) => {
-            if (ctrl.signal.aborted || turn !== gen.current || taskRef.current !== taskId || sendToken !== sendGen.current) return;
+            if (ctrl.signal.aborted || turn !== gen.current || taskRef.current !== taskId || sendToken !== sendGen.current || turnStopped.current) return;
             const state = taskTurn(page);
             const parsed = readTaskHistory(page.messages);
             nextBefore.current = page.has_more ? page.next_before : null;
+            const userRowIdx = page.messages.findIndex((row) => row.message_id === id);
+            const turnStoppedInPage = (userRowIdx >= 0 ? page.messages.slice(userRowIdx + 1) : page.messages).some(
+              (row) => row.role === "event"
+                && asEvent(parseContent(row.content))?.kind === "stopped"
+                && (userRowIdx >= 0 || !priorStoppedIds.has(row.message_id)),
+            );
+            if (turnStopped.current || turnStoppedInPage) {
+              turnStopped.current = true;
+              clearRecovery();
+              sending.current = false;
+              setLive((current) => {
+                if (current.taskId !== taskId) return current;
+                const merged = mergeHistory(current.records, current.eventKeys, parsed);
+                const messages = withStopped(mergeServerMessages(parsed.messages, current.messages))
+                  .map((message) => message.id === assistantId ? { ...message, streaming: false } : message);
+                return {
+                  ...current,
+                  messages,
+                  records: merged.records,
+                  eventKeys: merged.keys,
+                  turnState: state,
+                  replying: false,
+                  stopping: false,
+                  phase: "",
+                  notice: current.notice === STOPPING ? "" : current.notice,
+                  earlier: page.has_more ? "ready" : "hidden",
+                  earlierError: "",
+                };
+              });
+              return;
+            }
             if (state === "running") {
               setLive((current) => {
                 if (current.taskId !== taskId) return current;
@@ -990,6 +1043,7 @@ export function useWorkTaskConversation({
                   earlierError: "",
                 };
               });
+              if (stagedRef.current.length > 0) restoreDraft();
               return;
             }
             setLive((current) => {
@@ -1009,7 +1063,7 @@ export function useWorkTaskConversation({
             });
             restoreDraft();
           }).catch(() => {
-            if (ctrl.signal.aborted || turn !== gen.current || taskRef.current !== taskId || sendToken !== sendGen.current) return;
+            if (ctrl.signal.aborted || turn !== gen.current || taskRef.current !== taskId || sendToken !== sendGen.current || turnStopped.current) return;
             markLost();
           });
         };

@@ -352,14 +352,29 @@ function saveMessages(sessionId: string, messages: ChatMessage[]) {
   );
   try {
     localStorage.setItem(key, payload);
+    return;
   } catch {
+    // Fall through to evict older cached chat sessions until storage has space.
+  }
+  let maxEvictions = 0;
+  try {
+    maxEvictions = localStorage.length;
+  } catch {
+    return;
+  }
+  for (let attempt = 0; attempt < maxEvictions; attempt += 1) {
     const victim = oldestCachedMessagesKey(key);
     if (!victim) return;
     try {
       localStorage.removeItem(victim);
-      localStorage.setItem(key, payload);
     } catch {
-      // Storage still full or blocked: keep messages in memory without crashing the page.
+      return;
+    }
+    try {
+      localStorage.setItem(key, payload);
+      return;
+    } catch {
+      // Keep evicting older caches until storage has room or none remain.
     }
   }
 }
@@ -906,19 +921,26 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     scrollToBottom(false);
   }, [viewingShown, scrollToBottom]);
 
-  // Load messages from DB on mount (or a session or Manager change). A Manager's thread is read Manager-scoped, which
-  // also confirms it is this Manager's before it is shown, followed or watched.
+  // Load messages from DB on mount (or a session or Manager change), and catch up missed autonomous messages when
+  // returning to an active Chat page after watchChat was paused while hidden.
+  const loadedThreadRef = useRef<{ managerId: string; sessionId: string } | null>(null);
   useEffect(() => {
-    dbLoadedRef.current = false;
+    if (!keepAlive) return;
     if (!sessionId) {
+      loadedThreadRef.current = null;
       setMessages([]);
       dbLoadedRef.current = true;
       return;
     }
+    const requested = { managerId: currentRef.current.managerId, sessionId };
+    const isCatchUp =
+      loadedThreadRef.current?.managerId === requested.managerId &&
+      loadedThreadRef.current?.sessionId === requested.sessionId;
+    if (isCatchUp && viewing) return;
+    if (!isCatchUp) dbLoadedRef.current = false;
     let alive = true;
     let retry: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
-    const requested = { managerId: currentRef.current.managerId, sessionId };
     const fresh = () =>
       alive &&
       requested.managerId === currentRef.current.managerId &&
@@ -928,12 +950,16 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       const sentAtStart = sendGenRef.current;
       return fetchChatMessages(sessionId, controller.signal, owner).then((dbMsgs) => {
         if (!fresh()) return;
+        loadedThreadRef.current = requested;
         if (owner) setOwnedThread(requested);
         if (dbMsgs.length > 0) {
           const incoming = fromDb(dbMsgs);
-          if (sendGenRef.current !== sentAtStart) setMessages((prev) => mergeChatMessagesById(prev, incoming));
-          else setMessages(incoming);
-        } else {
+          if (isCatchUp || sendGenRef.current !== sentAtStart) {
+            setMessages((prev) => mergeChatMessagesById(prev, incoming));
+          } else {
+            setMessages(incoming);
+          }
+        } else if (!isCatchUp) {
           const local = loadMessages(requested.sessionId);
           if (local.length > 0) {
             if (sendGenRef.current !== sentAtStart) setMessages((prev) => mergeChatMessagesById(prev, local));
@@ -945,11 +971,12 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
         if (!fresh() || (err instanceof Error && err.name === "AbortError")) return;
         if (err instanceof ForeignConversationError) {
           // The stored thread is another Manager's: this Manager starts a new one instead of continuing it.
-          const fresh = newSessionId();
-          setReplacedThread({ managerId: requested.managerId, sessionId: fresh });
-          switchWebSession(fresh);
+          const freshId = newSessionId();
+          setReplacedThread({ managerId: requested.managerId, sessionId: freshId });
+          switchWebSession(freshId);
           return;
         }
+        if (isCatchUp) return;
         // Whose thread it is stays unknown, so a Manager's cached copy is not shown; the check is tried again.
         if (owner) {
           retry = setTimeout(load, TURN_POLL_MS);
@@ -970,7 +997,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, target.id]);
+  }, [sessionId, target.id, keepAlive]);
 
   // What the Manager's Claude says on its own (after background work it started
   // ends) answers no message, so no message's stream carries it: it arrives on
@@ -1116,10 +1143,13 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     stagedRef.current = readStaged(sessionId);
     setStagedState(stagedRef.current);
     setNotice("");
+  }, [sessionId, target.kind, target.id]);
+
+  useEffect(() => {
     stopPoll();
     setServerTurn(null);
-    // A Manager's turn is followed only on a thread confirmed as its own.
-    if (!threadOwned || !threadOpen) return;
+    // A Manager's turn is followed only on a thread confirmed as its own while active.
+    if (!threadOwned || !threadOpen || !keepAlive) return;
     let alive = true;
     const isCurrent = () => alive;
     void syncTurnRef.current(sessionId, isCurrent);
@@ -1129,9 +1159,10 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
+      stopPoll();
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [sessionId, target.kind, target.id, threadOwned, threadOpen]);
+  }, [sessionId, target.kind, target.id, threadOwned, threadOpen, keepAlive]);
 
   const serverTurnHere = serverTurn && serverTurn.sid === sessionId ? serverTurn : null;
   const replying = sending || serverTurnHere !== null;

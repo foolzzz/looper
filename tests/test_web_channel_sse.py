@@ -146,3 +146,22 @@ def test_iter_sse_events_times_out_when_idle_and_cleans_up_queue() -> None:
         assert cid not in adapter._sse_queues
 
     asyncio.run(run())
+
+
+def test_iter_sse_events_finally_does_not_evict_replaced_queue() -> None:
+    async def run() -> None:
+        adapter = WebChannelAdapter()
+        cid = await adapter.begin_reply(None, None, persist=False)
+        original_q = adapter._sse_queues[cid]
+        replacement_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=10)
+
+        original_q.put_nowait({"kind": "answer.final", "payload": {"text": "done"}})
+        stream = adapter.iter_sse_events(cid, timeout=1.0)
+        first = await anext(stream)
+        assert first["kind"] == "answer.final"
+        # Simulate a newer queue registered under the same correlation_id before stream closes.
+        adapter._sse_queues[cid] = replacement_q
+        await stream.aclose()
+        assert adapter._sse_queues.get(cid) is replacement_q
+
+    asyncio.run(run())
