@@ -8,11 +8,13 @@ sends one status message (「⏳ 处理中：思考中 · 0s」), and later phas
 only when the text changed, with a growing gap after the first 30 seconds (a
 phase that arrives sooner is shown by one trailing edit), and at most
 ``MAX_PROGRESS_EDITS`` times; the last says it is still running, with the
-elapsed minutes, and is left until the answer. The
-answer goes as a new message, so the user is notified, and then the status
-message is edited a last time: 「✅ 完成 · 用时 Ns · 工具 N 次」, or 「❌ 出错：…」
-when the turn failed. A failed send or edit is logged once and the line is
-left alone: it never turns into more messages. A reply the Manager sends on
+elapsed minutes, and is left until the answer. On Lark, a short single-bubble
+answer with no intervening chat activity may replace the status message in
+place; otherwise (and always on Telegram) the answer goes as a new message so
+the user is notified, and the status message is edited a last time:
+「✅ 完成 · 用时 Ns · 工具 N 次」, or 「❌ 出错：…」 when the turn failed.
+A failed send or edit is logged once and the line is left alone: it never turns
+into more messages. A reply the Manager sends on
 its own (``autonomous``) has no status message, and a phase that comes after
 its message's answer is ignored. What is tracked is bounded.
 
@@ -109,6 +111,7 @@ def phase_label(payload: Mapping[str, Any]) -> tuple[str, bool] | None:
 class _Line:
     chat: str
     started: float
+    opened_at: float
     label: str
     tools: int
     message_id: str | None = None
@@ -151,7 +154,8 @@ class StatusLines:
         label, tool = phase
         line = self._open.get(correlation_id)
         if line is None:
-            line = _Line(chat=chat, started=self._clock(), label=label, tools=int(tool))
+            now = self._clock()
+            line = _Line(chat=chat, started=now, opened_at=now, label=label, tools=int(tool))
             self._open[correlation_id] = line
             while len(self._open) > OPEN_MAX:
                 _, dropped = self._open.popitem(last=False)
@@ -215,21 +219,27 @@ class StatusLines:
         if line is not None:
             line.has_progress = True
 
-    def replaceable(self, correlation_id: str) -> bool:
+    def opened_at(self, correlation_id: str) -> float | None:
+        """Monotonic timestamp when ``correlation_id``'s open status message was opened, or None."""
+        line = self._open.get(correlation_id)
+        if line is None or line.broken or line.message_id is None:
+            return None
+        return line.opened_at
+
+    def replaceable(self, correlation_id: str, *, max_elapsed: float | None = None) -> bool:
         """Whether this turn has an open, editable status message that can be replaced in place."""
         line = self._open.get(correlation_id)
-        return (
-            line is not None
-            and not line.broken
-            and not line.done
-            and not line.has_progress
-            and line.message_id is not None
-        )
-
-    def has_open(self, correlation_id: str) -> bool:
-        """Whether this turn still has an open status message that can be retracted."""
-        line = self._open.get(correlation_id)
-        return line is not None and not line.broken and not line.has_progress and line.message_id is not None
+        if (
+            line is None
+            or line.broken
+            or line.done
+            or line.has_progress
+            or line.message_id is None
+        ):
+            return False
+        if max_elapsed is not None and (self._clock() - line.opened_at) >= max_elapsed:
+            return False
+        return True
 
     def _retire(self, correlation_id: str) -> None:
         self._open.pop(correlation_id, None)
@@ -242,6 +252,7 @@ class StatusLines:
         correlation_id: str,
         replace_fn: Callable[[str], Awaitable[None]],
         *,
+        max_elapsed: float | None = None,
         mark_broken: Callable[[Exception], bool] | None = None,
     ) -> bool:
         """Replace an open status message in place with the final answer; returns True on success.
@@ -250,14 +261,20 @@ class StatusLines:
         ``line.lock`` so a late edit cannot overwrite the final answer. On failure, returns False so
         the caller can cleanly fall back to sending a new message.
         """
+        if not self.replaceable(correlation_id, max_elapsed=max_elapsed):
+            return False
         line = self._open.get(correlation_id)
-        if line is None or line.broken or line.done or line.has_progress or line.message_id is None:
+        if line is None:
             return False
         self._close(line)
         if line.trailing is not None:
             await asyncio.gather(line.trailing, return_exceptions=True)
         async with line.lock:
-            if line.broken or line.message_id is None:
+            if (
+                line.broken
+                or line.message_id is None
+                or (max_elapsed is not None and (self._clock() - line.opened_at) >= max_elapsed)
+            ):
                 return False
             try:
                 await replace_fn(line.message_id)
@@ -266,28 +283,6 @@ class StatusLines:
                     line.broken = True
                 logger.warning(
                     "%s: could not replace status message %s in place; falling back to new message: %s",
-                    self._channel, line.message_id, exc,
-                )
-                return False
-            self._retire(correlation_id)
-            return True
-
-    async def retract(self, correlation_id: str, delete_fn: Callable[[str], Awaitable[None]]) -> bool:
-        """Delete an open transient status message instead of leaving a closing line; returns True on success."""
-        line = self._open.get(correlation_id)
-        if line is None or line.broken or line.has_progress or line.message_id is None:
-            return False
-        self._close(line)
-        if line.trailing is not None:
-            await asyncio.gather(line.trailing, return_exceptions=True)
-        async with line.lock:
-            if line.broken or line.message_id is None:
-                return False
-            try:
-                await delete_fn(line.message_id)
-            except Exception as exc:
-                logger.warning(
-                    "%s: could not remove transient status message %s: %s",
                     self._channel, line.message_id, exc,
                 )
                 return False

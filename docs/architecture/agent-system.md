@@ -12419,11 +12419,19 @@ implementation supplies it and is retested.
   The Manager emits the first phase before reading a quoted thread, still
   within its ordered, stoppable, replayable preparation; stopping or
   withdrawing during the read closes the line as 「已停止」.
-  The answer goes as a new message, so
-  the user is notified, and the status message is then edited a last time to
-  「✅ 完成 · 用时 Ns · 工具 N 次」, or 「❌ 出错：<reason>」 when the reply carries
-  an `error` (the Manager's failed turns do). A failed send or edit is logged
-  once and the status message is left alone: it never becomes more messages.
+  On Lark, a short normal single-bubble answer (`< 15s` since the status message
+  opened, fitting within Lark's single-message edit limit, with no cards,
+  standalone task progress, or intervening chat messages) replaces the status
+  message in place (`--markdown`). Longer turns (`>= 15s`), turns with
+  intervening chat messages or standalone task progress, cards, multi-part
+  replies, failed or stopped turns, and failed in-place edits (and all Telegram
+  replies) send the answer as a new message at the bottom of the chat so the
+  user is notified in chronological order, and then edit the status message a
+  last time to 「✅ 完成 · 用时 Ns · 工具 N 次」, 「已停止」, or 「❌ 出错：<reason>」
+  when the reply carries an `error` (the Manager's failed turns do); Lark never
+  recalls/deletes the status message on normal replies. A failed send or edit is
+  logged once and the status message is left alone: it never becomes more
+  messages.
   A reply the Manager sends on its own (`autonomous`) has no status message,
   and a phase after its message's answer is ignored; at most 200 status
   messages are open and 1000 answered messages remembered per channel. Lark
