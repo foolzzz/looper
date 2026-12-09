@@ -45,10 +45,15 @@ for turn, line in zip(TURNS, sys.stdin):
     content = json.loads(line)['message']['content']
     open('turns.jsonl', 'a').write(json.dumps(content) + '\\n')
     named = re.search(r'confirmation_id (c-[0-9a-f]+)', content)
+    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'sess-1'}), flush=True)
     answers = []
     for name, arguments in turn:
         text = json.dumps(arguments).replace('<confirmation>', named.group(1) if named else '')
-        result = rpc('tools/call', {'name': name, 'arguments': json.loads(text.replace('<task id>', last_task))})
+        parsed = json.loads(text.replace('<task id>', last_task))
+        call_id = f'toolu_{next(ids)}'
+        print(json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': call_id, 'name': f'mcp__looper__{name}', 'input': parsed}]}}), flush=True)
+        result = rpc('tools/call', {'name': name, 'arguments': parsed, '_meta': {'claudecode/toolUseId': call_id}})
         text = result['result']['content'][0]['text']
         try:
             answer = json.loads(text)
@@ -58,7 +63,6 @@ for turn, line in zip(TURNS, sys.stdin):
                      else None) or last_task
         answers.append(answer)
     reply = json.dumps(answers, ensure_ascii=False)
-    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'sess-1'}), flush=True)
     print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': reply}]}}), flush=True)
     print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'sess-1',
                       'result': reply, 'total_cost_usd': 0.0}), flush=True)
