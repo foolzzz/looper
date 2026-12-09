@@ -281,6 +281,9 @@ class CursorAgentRuntime(RuntimeAdapter):
     read_only = ReadOnly.CHECK
     runtime_cost_capped = False
     can_replace_system_prompt = False
+    probe_env_vars = ("CURSOR_API_URL", "OPENAI_BASE_URL")
+    default_probe_url = "https://api2.cursor.sh"
+    oauth_probe_url = "https://api2.cursor.sh"
 
     @property
     def isolation_id(self) -> str:  # type: ignore[override]
