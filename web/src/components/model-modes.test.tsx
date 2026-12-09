@@ -25,13 +25,13 @@ afterEach(async () => {
   vi.resetAllMocks();
 });
 
-async function render(operator: boolean, selectedMode = mode, records: unknown[] = []) {
+async function render(operator: boolean, selectedMode = mode, records: unknown[] = [], onApplied = () => {}) {
   root = createRoot(container);
   call.mockResolvedValueOnce({
-    modes: [selectedMode], current_key: "claude", assignments: {}, matching_keys: [], operator,
+    modes: [selectedMode], current_key: selectedMode.key, assignments: {}, matching_keys: [], operator,
   });
   if (operator) call.mockResolvedValueOnce({ records });
-  await act(async () => root.render(<ModelModes uses={[]} revision={0} locked={false} onApplied={() => {}} />));
+  await act(async () => root.render(<ModelModes uses={[]} revision={0} locked={false} onApplied={onApplied} />));
 }
 
 function button(text: string) {
@@ -94,4 +94,25 @@ it("lists recent outside runs with choice source and writes the strict switch th
   await act(async () => button("严格限制代理选择：关").click());
   expect(call).toHaveBeenCalledWith("/api/v1/model_modes/update", { key: "claude", strict: true }, { signal: undefined });
   expect(button("严格限制代理选择：开").getAttribute("aria-pressed")).toBe("true");
+});
+
+it("acknowledges side effects when editing an active custom mode and refreshes uses", async () => {
+  const custom = { ...mode, key: "mode-1", name: "Custom", builtin: false, deviations: [] };
+  const onApplied = vi.fn();
+  await render(true, custom, [], onApplied);
+  await act(async () => button("编辑").click());
+  call.mockResolvedValueOnce({
+    status: "needs_acknowledgement", mode: custom, affected_subscriptions: 1,
+    running_steps: { worker: 0, reviewer: 0 }, unchanged_overrides: { total: 0 },
+  });
+  await act(async () => button("保存").click());
+  expect(container.querySelector("dialog")?.open).toBe(true);
+  expect(container.textContent).toContain("需重新确认的订阅 1");
+  call.mockResolvedValueOnce(custom);
+  call.mockResolvedValueOnce({ modes: [custom], current_key: custom.key, assignments: {}, matching_keys: [], operator: true });
+  call.mockResolvedValueOnce({ records: [] });
+  await act(async () => button("确认使用").click());
+  expect(call).toHaveBeenCalledWith("/api/v1/model_modes/update",
+    { name: "Custom", key: "mode-1", assignments: {}, acknowledge: true }, { signal: undefined });
+  expect(onApplied).toHaveBeenCalledTimes(1);
 });

@@ -37,7 +37,8 @@ CALL_SITES = {
     ("agents/v1_domains/project_settings.py", "run", "agent_settings.update_project"): _guarded("impact", "run"),
     # Writes ``{"profile_id": ...}`` alone (spied in test_model_uses_set_db): no env, endpoints or plugins to guard.
     ("agents/model_use_settings.py", "_write", "agent_settings.update_role"): ("profile_only", "_write"),
-    ("agents/model_modes.py", "switch_mode", "agent_setting_layers.put_layer"): ("profile_only", "switch_mode"),
+    ("agents/model_modes.py", "_apply_role_layers", "agent_setting_layers.put_layer"):
+        ("profile_only", "_apply_role_layers"),
     ("agents/v1_domains/providers.py", "run", "profile_registry.create_provider"):
         ("operator_only", "provider_accounts."),
     ("agents/v1_domains/providers.py", "run", "profile_registry.update_provider"):
@@ -188,6 +189,8 @@ PROFILE_CALL_SITES = {
     # The legacy conversion of a layer's effort into a profile copies a profile that can run the task roles, which a
     # profile with plugins cannot (``check_roles``): it never creates one with plugins.
     ("agents/layer_effort.py", "_apply", "insert_profile"): ("no_engine_options", "layer_effort"),
+    # One-click DeepSeek mode materialization creates dsh/deepseek-flash without any engine_options/plugins.
+    ("agents/model_modes.py", "switch_mode", "db.insert_profile"): ("no_engine_options", "switch_mode"),
 }
 PROFILE_SQL_WRITERS = {"db/profile_registry.py", "db/seeds.sql"}
 PROFILE_SQL = re.compile(r"(INSERT\s+INTO|UPDATE)\s+agent_profiles\b")

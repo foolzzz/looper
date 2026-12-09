@@ -277,20 +277,18 @@ def test_assignment_shape_is_checked_on_create_and_update(monkeypatch, use_id, r
     run_db(check, monkeypatch)
 
 
-@pytest.mark.xfail(strict=True, reason="#2178: deepseek mode under the runner-form DSH awaits a decision")
 def test_builtin_deepseek_switches_with_a_complete_runner_binding(monkeypatch):
     from looper.agents.agent_settings import AgentType, load_agent_settings
     from looper.agents.mode_selection import ChoiceSource, run_selection
-    from looper.agents.runtimes import ADAPTERS, dsh
+    from looper.agents.runtimes import ADAPTERS, dsh, pricing
     from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
-    from looper.agents.runtimes.pricing import BUILTIN_PRICES, PRICE_FIELDS
 
     runner = DshRunnerRuntime(None, dsh=None)
 
     async def check(pool):
         await pool.execute(
             "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) "
-            "VALUES ('rt-mode-dsh', 'DSH mode fixture', 'dsh', 'native', $1)",
+            "VALUES ('rt-dsh', 'DSH', 'dsh', 'native', $1)",
             [item.value for item in runner.capabilities])
         await pool.execute(
             "INSERT INTO llm_providers (id, name, auth, vendor_type) "
@@ -298,17 +296,14 @@ def test_builtin_deepseek_switches_with_a_complete_runner_binding(monkeypatch):
         await pool.execute(
             "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
             "VALUES ('provider-mode-dsh', 'anthropic-messages', 'https://api.deepseek.com/anthropic')")
-        for suffix in ("deepseek-v4-pro", "deepseek-flash"):
-            prices = BUILTIN_PRICES[suffix]
-            await pool.execute(
-                "INSERT INTO llm_models (id, provider_id, protocol, name, background_model, "
-                "input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok, cache_write_usd_per_mtok) "
-                "VALUES ($1, 'provider-mode-dsh', 'anthropic-messages', $2, 'deepseek-flash', $3, $4, $5, $6)",
-                f"model-fixture-{suffix}", f"{suffix}[1m]", *(getattr(prices, field) for field in PRICE_FIELDS))
-            await pool.execute(
-                "INSERT INTO agent_profiles (id, name, runtime_id, model_id, effort) "
-                "VALUES ($1, $2, 'rt-mode-dsh', $3, 'high')",
-                f"agent-fixture-{suffix}", f"dsh/{suffix}", f"model-fixture-{suffix}")
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name, background_model) "
+            "VALUES ('model-fixture-deepseek-flash', 'provider-mode-dsh', 'anthropic-messages', "
+            "'deepseek-flash[1m]', 'deepseek-flash')")
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id, effort) "
+            "VALUES ('agent-fixture-deepseek-flash', 'dsh/deepseek-flash', 'rt-dsh', "
+            "'model-fixture-deepseek-flash', 'high')")
 
         async def reasons(use):
             mode = await model_modes.get_mode("deepseek")
@@ -319,9 +314,11 @@ def test_builtin_deepseek_switches_with_a_complete_runner_binding(monkeypatch):
         monkeypatch.setitem(ADAPTERS, "dsh", runner)
         assert "api_key_missing" in await reasons("worker")
         await pool.execute("INSERT INTO llm_provider_secrets VALUES ('provider-mode-dsh', 'synthetic-test-value')")
-        await pool.execute("UPDATE llm_models SET cache_write_usd_per_mtok=NULL WHERE id='model-fixture-deepseek-v4-pro'")
-        assert "prices_incomplete" in await reasons("manager")
-        await pool.execute("UPDATE llm_models SET cache_write_usd_per_mtok=1.32 WHERE id='model-fixture-deepseek-v4-pro'")
+        # Effective pricing via BUILTIN_PRICES passes even with NULL raw columns; clearing BUILTIN_PRICES surfaces prices_incomplete.
+        with monkeypatch.context() as empty_prices:
+            empty_prices.setattr(pricing, "BUILTIN_PRICES", {})
+            assert "prices_incomplete" in await reasons("manager")
+        assert await reasons("explorer") == []
         await pool.execute(
             "UPDATE llm_providers SET env = '[{\"key\":\"REGION\",\"value\":\"fixture\"}]' "
             "WHERE id='provider-mode-dsh'")
@@ -333,9 +330,77 @@ def test_builtin_deepseek_switches_with_a_complete_runner_binding(monkeypatch):
         assert any(item["reason"] == "task_manager_runtime_without_sandbox" for item in result["warnings"])
         chosen = await load_agent_settings(AgentType.WORKER, profile_id=model_modes.CLAUDE["worker"], static=True)
         marker = await run_selection("worker", chosen.profile, ChoiceSource.OPERATOR)
-        assert marker["assigned_profile_id"] == "agent-fixture-deepseek-v4-pro"
+        assert marker["assigned_profile_id"] == "agent-fixture-deepseek-flash"
         assert marker["runtime_differs"] and marker["provider_differs"]
         assert (await model_modes.switch_mode("claude", acknowledge=True))["mode"]["current"]
+    run_db(check, monkeypatch)
+
+
+def test_deepseek_mode_auto_materializes_profile_on_switch(monkeypatch):
+    from looper.agents.runtimes import ADAPTERS
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from tests.subscription_support import source
+
+    runner = DshRunnerRuntime(None, dsh=None)
+
+    async def check(pool):
+        monkeypatch.setitem(ADAPTERS, "dsh", runner)
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) "
+            "VALUES ('rt-dsh', 'DSH', 'dsh', 'native', $1)",
+            [item.value for item in runner.capabilities])
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type) "
+            "VALUES ('provider-ds-auto', 'DeepSeek', 'api_key', 'deepseek')")
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('provider-ds-auto', 'anthropic-messages', 'https://api.deepseek.com/anthropic')")
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name, background_model) "
+            "VALUES ('model-ds-auto', 'provider-ds-auto', 'anthropic-messages', 'deepseek-flash[1m]', 'deepseek-flash')")
+        await pool.execute("INSERT INTO llm_provider_secrets VALUES ('provider-ds-auto', 'synthetic-test-value')")
+
+        # Ready to materialize without any pre-existing dsh/deepseek-flash profile row.
+        preview = await model_modes.get_mode("deepseek")
+        assert preview["usable"] is True
+        assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE name = 'dsh/deepseek-flash'") == 0
+
+        # Needs acknowledgement must NOT materialize the profile prematurely.
+        await pool.execute("INSERT INTO projects(id,name) VALUES ('project-ds','DS fixture')")
+        await source(pool, "ds-source")
+        await pool.execute(
+            "INSERT INTO schedules(id,project_id,name,cron,timezone,requirement,kind) "
+            "VALUES ('ds-schedule','project-ds','DS fixture','0 9 * * *','UTC','Extract','subscription')")
+        await pool.execute(
+            "INSERT INTO subscriptions(schedule_id,source_id,chat_kinds,sender_kinds,max_age_minutes,"
+            "max_events,text_max_chars,output_kind,target_confirmed_at,target_confirmed_version) "
+            "VALUES ('ds-schedule','ds-source','{p2p}','{user}',180,500,200,'push',now(),'fixture')")
+        ack = await model_modes.switch_mode("deepseek")
+        assert ack["status"] == "needs_acknowledgement"
+        assert ack["affected_subscriptions"] == 1
+        assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE name = 'dsh/deepseek-flash'") == 0
+
+        # Acknowledged switch atomically creates dsh/deepseek-flash and writes all role layers.
+        applied = await model_modes.switch_mode("deepseek", acknowledge=True)
+        assert applied["status"] == "applied"
+        assert applied["mode"]["usable"] is True
+        assert applied["mode"]["current"] is True
+        created_id = await pool.fetchval("SELECT id FROM agent_profiles WHERE name = 'dsh/deepseek-flash'")
+        assert created_id is not None
+        assert all(item["profile_id"] == created_id for item in applied["mode"]["items"] if not item["follows"])
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='explorer'") == created_id
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='task_manager'") == created_id
+
+        # Non-unique matching flash models cannot auto-materialize when no profile exists.
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await pool.execute("DELETE FROM agent_profiles WHERE id = $1", created_id)
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name) "
+            "VALUES ('model-ds-auto-2', 'provider-ds-auto', 'anthropic-messages', 'deepseek-flash')")
+        ambiguous = await model_modes.get_mode("deepseek")
+        assert ambiguous["usable"] is False
     run_db(check, monkeypatch)
 
 
@@ -620,5 +685,201 @@ def test_manager_accounting_runs_leave_mode_selection_empty(monkeypatch):
             "SELECT metadata ? 'session_reset' AS new_session, metadata ? 'session_profile' AS profile_choice, "
             "mode_selection FROM llm_records ORDER BY id")
         assert [tuple(row) for row in rows] == [(True, False, None), (False, True, None)]
+
+    run_db(check, monkeypatch)
+
+
+def test_exact_use_id_attribution_for_derived_and_legacy_task_manager_launches(monkeypatch):
+    from looper.agents.agent_settings import Access, AgentType, Launch, load_agent_settings
+    from looper.agents.mode_selection import ChoiceSource, record_launch, selection_for_record
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        alt_sonnet = model_modes.CLAUDE["explorer"]
+        alt_opus = model_modes.CLAUDE["worker"]
+
+        cases = [
+            (AgentType.WORKER, "consult", Access.CONSULT, alt_sonnet, model_modes.CLAUDE["worker"]),
+            (AgentType.REVIEWER, "consult", Access.CONSULT, alt_sonnet, model_modes.CLAUDE["reviewer"]),
+            (AgentType.PLANNER, "gate", Access.FULL, alt_sonnet, model_modes.CLAUDE["planner"]),
+            (AgentType.MANAGER, "manager.background", Access.FULL, alt_sonnet, model_modes.CLAUDE["manager"]),
+            (AgentType.PROCESSOR, "processor.extraction", Access.FULL, alt_sonnet, model_modes.CLAUDE["processor.extraction"]),
+            (AgentType.PROCESSOR, "processor.intent_recognition", Access.FULL, alt_sonnet,
+             model_modes.CLAUDE["processor.intent_recognition"]),
+            (AgentType.PROCESSOR, "processor.leads_backfill", Access.FULL, alt_sonnet,
+             model_modes.CLAUDE["processor.leads_backfill"]),
+            (None, "task_manager", Access.FULL, alt_opus, model_modes.CLAUDE["task_manager"]),
+        ]
+        for role, use_id, access, chosen_id, expected_assigned in cases:
+            settings = await load_agent_settings(
+                role or AgentType.TASK_MANAGER, profile_id=chosen_id, static=True)
+            launch = Launch(settings, role=role, access=access, use_id=use_id)
+            with record_launch(launch, ChoiceSource.OPERATOR):
+                marked = await selection_for_record(pool)
+            assert marked is not None, use_id
+            assert marked["use_id"] == use_id
+            assert marked["assigned_profile_id"] == expected_assigned
+            assert marked["chosen_profile_id"] == chosen_id
+
+        # manager.handoff is exempt from outside-mode attribution.
+        handoff_settings = await load_agent_settings(AgentType.MANAGER, profile_id=alt_sonnet, static=True)
+        handoff_launch = Launch(handoff_settings, role=AgentType.MANAGER, use_id="manager.handoff")
+        with record_launch(handoff_launch, ChoiceSource.OPERATOR):
+            assert await selection_for_record(pool) is None
+
+    run_db(check, monkeypatch)
+
+
+def test_strict_mode_refuses_spawned_processor_and_task_manager_agent_choices(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from looper.agents import processor, spawn
+    from looper.agents.agent_settings import AgentType, load_agent_settings
+    from looper.agents.mode_selection import ChoiceSource
+    from looper.agents.system_prompt import SystemPrompt
+    from looper.agents.tiers.task_manager import RefuseReason, Refused, TaskManagerAgent
+
+    async def check(pool):
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+
+        # 1. Spawned/platform role (advisor) refuses agent-chosen outside-mode profile.
+        alt = model_modes.CLAUDE["explorer"]
+        advisor_settings = replace(
+            await load_agent_settings(AgentType.ADVISOR, profile_id=alt, static=True),
+            profile_chosen_by="role",
+        )
+        child = spawn.ChildRun(
+            kind=spawn.SpawnKind.ADVISOR, run_id="adv-strict",
+            system_prompt=SystemPrompt(text="prompt", layers={}),
+            prompt="hello", timeout_s=10, max_turns=1, role=AgentType.ADVISOR, use_id="advisor",
+        )
+        result = await spawn.run_child(
+            child, parent=spawn.SpawnParent("task-strict-adv", None, None),
+            settings=advisor_settings, cap_usd=1.0, runtime_root=tmp_path,
+        )
+        assert result.failure is spawn.ChildFailure.UNAVAILABLE
+        assert model_modes.CLAUDE["advisor"] in (result.detail or "")
+
+        # 2. Processor extraction refuses agent-chosen outside-mode profile with exact use_id.
+        proc_settings = replace(
+            await load_agent_settings(AgentType.PROCESSOR, profile_id=alt, static=True),
+            profile_chosen_by="role",
+        )
+        monkeypatch.setattr(processor, "load_agent_settings", AsyncMock(return_value=proc_settings))
+        proc_result = await processor.run(
+            owner="ext-strict", instructions="extract", input_text="msg", input_ref={},
+            quiet_word="QUIET", runtime_root=tmp_path, budget_usd=1.0, timeout_s=10,
+            use_id="processor.extraction",
+        )
+        assert proc_result.failure is processor.ProcessorFailure.REFUSED
+        assert model_modes.CLAUDE["processor.extraction"] in (proc_result.detail or "")
+
+        # 3. TaskManager refuses agent-chosen outside-mode profile, while operator choice proceeds past strict check.
+        await pool.execute("INSERT INTO projects(id,name) VALUES ('proj-tm-strict','TM Strict')")
+        await pool.execute(
+            "INSERT INTO tasks(id,project_id,requirement,work_dir,status) "
+            "VALUES ('task-tm-strict','proj-tm-strict','Test','/tmp','ready')")
+        tm_alt = model_modes.CLAUDE["worker"]
+        tm_settings_role = replace(
+            await load_agent_settings(AgentType.TASK_MANAGER, profile_id=tm_alt, static=True),
+            profile_chosen_by="role",
+        )
+        monkeypatch.setattr("looper.agents.tiers.task_manager._off_reason", lambda: None)
+        monkeypatch.setattr("looper.agents.tiers.task_manager.task_manager_settings.load_task_manager_settings",
+                            AsyncMock(return_value=tm_settings_role))
+        agent = TaskManagerAgent(
+            SimpleNamespace(closing=False, runtime_root=tmp_path, ops=None, claude_bin="claude", clock=lambda: 0.0),
+            "task-tm-strict",
+        )
+        agent.loaded = True
+        with pytest.raises(Refused) as exc:
+            await agent._prepare()
+        assert exc.value.reason is RefuseReason.OUTSIDE_MODEL_MODE
+
+        refusals = await pool.fetch(
+            "SELECT selection->>'use_id' AS use_id, selection->>'source' AS source "
+            "FROM model_mode_refusals ORDER BY id")
+        assert [(r["use_id"], r["source"]) for r in refusals] == [
+            ("advisor", "role"),
+            ("processor.extraction", "role"),
+            ("task_manager", "role"),
+        ]
+        assert await pool.fetchval("SELECT count(*) FROM llm_records") == 0
+
+        # Direct operator override on task_manager is NOT refused by strict mode.
+        tm_settings_op = await load_agent_settings(AgentType.TASK_MANAGER, profile_id=tm_alt, static=True)
+        monkeypatch.setattr("looper.agents.tiers.task_manager.task_manager_settings.load_task_manager_settings",
+                            AsyncMock(return_value=tm_settings_op))
+        class PassedStrict(Exception):
+            pass
+        monkeypatch.setattr(agent, "_select_resident", AsyncMock(side_effect=PassedStrict))
+        with pytest.raises(PassedStrict):
+            await agent._prepare()
+        assert await pool.fetchval("SELECT count(*) FROM model_mode_refusals") == 3
+
+    run_db(check, monkeypatch)
+
+
+def test_builtin_strict_toggle_and_active_custom_mode_reapply(monkeypatch):
+    from tests.subscription_support import source
+
+    async def check(pool):
+        # Built-in modes allow strict toggle while keeping name & assignments immutable.
+        for key in ("claude", "deepseek"):
+            toggled = await model_modes.update_mode(key, strict=True)
+            assert toggled["strict"] is True
+            untoggled = await model_modes.update_mode(key, strict=False)
+            assert untoggled["strict"] is False
+            with pytest.raises(OpError) as err:
+                await model_modes.update_mode(key, name="Renamed", strict=True)
+            assert err.value.details["reason"] == "builtin_readonly"
+
+        # Active custom mode edit validates, checks subscription acknowledgement, and re-applies role layers atomically.
+        custom = await model_modes.copy_mode("claude", "Active Custom")
+        key = custom["key"]
+        assert (await model_modes.switch_mode(key, acknowledge=True))["status"] == "applied"
+
+        # Incompatible edit on active custom mode is refused without mutating mode or layers.
+        bad = {**model_modes.CLAUDE, "worker": model_modes.CLAUDE["explorer"]}
+        with pytest.raises(OpError) as bad_err:
+            await model_modes.update_mode(key, assignments=bad, acknowledge=True)
+        assert bad_err.value.details["reason"] == "mode_unusable"
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == model_modes.CLAUDE["worker"]
+
+        # Compatible edit touching processor triggers subscription invalidation acknowledgement first.
+        await pool.execute("INSERT INTO projects(id,name) VALUES ('proj-upd','Upd fixture')")
+        await source(pool, "upd-source")
+        await pool.execute(
+            "INSERT INTO schedules(id,project_id,name,cron,timezone,requirement,kind) "
+            "VALUES ('upd-sched','proj-upd','Upd fixture','0 9 * * *','UTC','Extract','subscription')")
+        await pool.execute(
+            "INSERT INTO subscriptions(schedule_id,source_id,chat_kinds,sender_kinds,max_age_minutes,"
+            "max_events,text_max_chars,output_kind,target_confirmed_at,target_confirmed_version) "
+            "VALUES ('upd-sched','upd-source','{p2p}','{user}',180,500,200,'push',now(),'fixture')")
+        sonnet = model_modes.CLAUDE["explorer"]
+        updated_assignments = {
+            use_id: sonnet if use_id.startswith("processor.") or use_id in ("worker", "reviewer") else val
+            for use_id, val in model_modes.CLAUDE.items()
+        }
+        needs_ack = await model_modes.update_mode(key, assignments=updated_assignments)
+        assert needs_ack["status"] == "needs_acknowledgement"
+        assert needs_ack["affected_subscriptions"] == 1
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == model_modes.CLAUDE["worker"]
+
+        applied = await model_modes.update_mode(key, assignments=updated_assignments, acknowledge=True)
+        assert applied["key"] == key
+        assert applied["current"] is True
+        assert applied["deviations"] == []
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == sonnet
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='reviewer'") == sonnet
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='processor'") == sonnet
 
     run_db(check, monkeypatch)
