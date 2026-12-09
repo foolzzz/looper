@@ -141,3 +141,45 @@ def test_api_cannot_supply_dashboard_provenance(monkeypatch, tmp_path):
             assert status == 400
             assert (await store.get(hold['id'], pool=pool))['state'] == 'pending'
     run_db(body, monkeypatch, timeout=30)
+
+
+@pytest.mark.parametrize('reply_template', ['继续', '继续 C-{id}', '继续 C-{id} 20'])
+def test_operator_dm_bare_and_explicit_continue_updates_budget_and_reports_receipt(monkeypatch, tmp_path, reply_template):
+    async def body(pool):
+        planner, hold = await seed(pool, tmp_path, monkeypatch)
+        bus = MessageBus(runtime_root=tmp_path)
+        planner._bus = bus
+        router = TaskRouter(runtime_root=tmp_path)
+        router._bus = bus
+        platform = Platform(bus=bus, task_router=router)
+        monkeypatch.setattr(cost_holds, '_platform', platform)
+        manager = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+        manager._bus = bus
+        manager.ops = ManagerOps(platform, url='http://127.0.0.1:9/')
+        monkeypatch.setattr(cost_hold_routing.operator_identity, 'operator_sender_id',
+                            AsyncMock(return_value='synthetic-operator'))
+        manager._run_prepared = AsyncMock(side_effect=AssertionError('hold reply reached model'))
+        source = channel_address('lark', 'synthetic-bot')
+        try:
+            text = reply_template.format(id=hold['id'])
+            await manager._handle(MessageEnvelope.create(source=source, target=MANAGER_ADDRESS,
+                message_type=MessageType.USER_MESSAGE, payload={'text': text,
+                    'channel_context': {'sender_id': 'synthetic-operator', 'chat_id': 'synthetic-dm',
+                                        'chat_type': 'p2p'}}))
+            assert (await store.get(hold['id'], pool=pool))['state'] == 'continued'
+            expected_cap = 20.0 if '20' in text else 7.0
+            assert await pool.fetchval("SELECT budget_usd FROM tasks WHERE id='t-flow'") == expected_cap
+            assert (await tasks.get_task('t-flow'))['status'] == 'running'
+            replies = bus.get_queue('synthetic-bot')
+            texts = []
+            while not replies.empty():
+                reply = replies.get_nowait()
+                if reply.message_type is MessageType.AGENT_REPLY:
+                    texts.append(reply.payload['text'])
+            assert any(f"C-{hold['id']}" in msg and f'${expected_cap:g}' in msg for msg in texts), texts
+            event = bus.get_queue(planner.agent_id).get_nowait()
+            assert event.payload['type'] == 'cost_hold_continue'
+            manager._run_prepared.assert_not_awaited()
+        finally:
+            await bus.shutdown()
+    run_db(body, monkeypatch, timeout=30)

@@ -62,6 +62,11 @@ def test_group_hold_requires_one_chat_owner_inside_the_decision(monkeypatch):
         assert await result.action() == cost_hold_routing._GROUP_HOLD
         assert await pool.fetchval("SELECT state FROM cost_holds WHERE id = $1", task_hold["id"]) == "pending"
 
+        bare = await cost_hold_routing.route(message("继续"), platform=SimpleNamespace(bus=None))
+        assert bare is not None and bare.action is not None
+        assert await bare.action() == cost_hold_routing._GROUP_HOLD
+        assert await pool.fetchval("SELECT state FROM cost_holds WHERE id = $1", task_hold["id"]) == "pending"
+
         result = await cost_hold_routing.route(message("停"), platform=SimpleNamespace(bus=None))
         assert result is not None and result.action is not None
         accepted = await result.action()
