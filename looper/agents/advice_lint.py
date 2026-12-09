@@ -72,8 +72,9 @@ _PATHS = re.compile(
     r"|(?<![\w.~/-])~[\w.-]*/[^\s\"'`)]*"
     r"|(?<![\w])[A-Za-z]:\\[^\s\"'`)]*|(?<![\w\\])\\\\[\w.-]+\\[^\s\"'`)]*")
 # HTTP endpoint routes like `POST /api/v1/tasks` or `GET /v1/users/{id}/roles` are API paths, not host paths,
-# unless their first segment is an OS filesystem root.
-_HTTP_ROUTE = re.compile(r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[ \t]+(/[^\s\"'`),;]+)")
+# unless their first segment is an OS filesystem root or they contain parent-directory traversal (`..`).
+# Stop before query strings (`?`), fragments (`#`), and backslashes (`\`) so embedded local paths are still checked.
+_HTTP_ROUTE = re.compile(r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[ \t]+(/[^\s\"'`),;?#\\]+)")
 _HOST_ROOTS = frozenset({
     "applications", "bin", "boot", "cygdrive", "dev", "etc", "home", "lib", "lib64",
     "library", "media", "mnt", "opt", "private", "proc", "root", "run", "sbin",
@@ -252,12 +253,13 @@ def _found(pattern: re.Pattern[str], views: Sequence[_View]) -> list[tuple[int, 
 
 
 def _http_route_spans(text: str) -> list[tuple[int, int]]:
-    """Spans of URI routes preceded by an HTTP method, excluding known OS filesystem roots."""
+    """Spans of URI routes preceded by an HTTP method, excluding OS roots and `..` traversals."""
     spans = []
     for m in _HTTP_ROUTE.finditer(text):
         route = m.group(1)
-        root = route.split("/", 2)[1].lower()
-        if root and root not in _HOST_ROOTS:
+        segments = route.split("/")[1:]
+        root = segments[0].lower() if segments else ""
+        if root and root not in _HOST_ROOTS and ".." not in segments:
             spans.append(m.span(1))
     return spans
 

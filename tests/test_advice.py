@@ -359,6 +359,7 @@ def test_a_long_log_excerpt_and_a_copied_request_are_returned() -> None:
     "Clients poll GET /v1/users/profile and PUT /api/items/123.",
     "Handlers for DELETE /api/v1/tasks/{id}/runs/latest and PATCH /api/v2/settings race.",
     "Probes send HEAD /v1/health/live and OPTIONS /api/v1/cors.",
+    "Clients call GET /api/v1/tasks?limit=10 and GET /api/v1/items?status=open#top.",
 ])
 def test_http_method_uri_routes_are_exempt_from_local_path_lint(text: str) -> None:
     request = parse_request(_request(problem=text))
@@ -372,13 +373,18 @@ def test_http_method_uri_routes_are_exempt_from_local_path_lint(text: str) -> No
     "PUT /var/log/service/app hangs.",
     "PATCH /etc/nginx/conf/site reloads slowly.",
     "POST /api/v1/tasks reads /tmp/cache/state on every call.",
+    "GET /api/v1/files?path=/Users/alice/secret fails with 500.",
+    "POST /api/v1/export?dest=~/private/keys/id_rsa returns 403.",
+    "GET /api/v1/open?file=C:\\Users\\alice\\secret.txt fails.",
+    "GET /api/v1/tasks#section=/var/log/internal stalls.",
+    "GET /api/v1/foo/../../etc/passwd fails.",
 ])
 def test_real_host_paths_stay_caught_even_with_http_methods_present(text: str) -> None:
     request = parse_request(_request(problem=text))
     hits = [h for h in lint(request, secrets=()) if h.category == "local_path"]
     assert len(hits) == 1, hits
     matched = text[hits[0].start:hits[0].end]
-    assert "/api/v1/tasks" not in matched
+    assert "/api/v1/tasks" not in matched and "/api/v1/files" not in matched and "/api/v1/export" not in matched
 
 
 def test_lint_diagnostics_include_line_and_column_without_echoing_matched_text() -> None:
