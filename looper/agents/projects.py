@@ -1363,7 +1363,8 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
     message_type = {"stop": MessageType.TASK_STOP, "cancel": MessageType.TASK_CANCEL,
                     "restart": MessageType.TASK_RESTART, "start_over": MessageType.TASK_RESTART}[action]
     payload: dict[str, Any] = {"task_id": task_id}
-    metadata = {"cancel_by": by.value} if action == "cancel" else None
+    metadata = ({"cancel_by": by.value, **({STOP_RUN_NO: task["run_no"]} if "run_no" in task else {})}
+                if action == "cancel" else None)
     if action == "stop":
         metadata = {STOP_RUN_NO: task["run_no"]}
     if action in ("restart", "start_over"):
