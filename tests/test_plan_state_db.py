@@ -149,6 +149,56 @@ def test_resumable_tasks_and_restart_cleanup(monkeypatch: pytest.MonkeyPatch) ->
     run_db(test, monkeypatch)
 
 
+def test_resumable_planning_tasks_cover_budget_holds_and_pre_plan_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A planning task waiting on budget, a pending cost hold, or a pre-plan active agent_spawn survives restart."""
+    from looper.db import plans, tasks
+
+    async def test(pool: Any) -> None:
+        cases = (
+            ("task-awaiting-budget", "awaiting_budget"),
+            ("task-cost-hold", "planning"),
+            ("task-resolved-hold", "planning"),
+            ("task-open-spawn", "planning"),
+            ("task-finished-spawn", "planning"),
+            ("task-step-spawn", "planning"),
+            ("task-plain-planning", "planning"),
+        )
+        for task_id, status in cases:
+            await _task(pool, task_id, status=status)
+            await plans.save(task_id, plan={"plan_id": f"plan-{task_id}", "status": "planning"}, pool=pool)
+        await plans.save(
+            "task-step-spawn",
+            plan={"plan_id": "plan-task-step-spawn", "status": "planning"},
+            steps=[{"id": "step-1", "index": 0, "instruction": "x"}],
+            pool=pool,
+        )
+        await pool.execute(
+            "INSERT INTO cost_holds (scope, scope_ref, currency, limit_usd, spent_usd, reason, state, task_ids) "
+            "VALUES ('task', 'task-cost-hold', 'provider_priced_usd', 1.0, 1.0, 'budget', 'pending', ARRAY['task-cost-hold'])"
+        )
+        await pool.execute(
+            "INSERT INTO cost_holds (scope, scope_ref, currency, limit_usd, spent_usd, reason, state, task_ids) "
+            "VALUES ('task', 'task-resolved-hold', 'provider_priced_usd', 1.0, 1.0, 'budget', 'continued', ARRAY['task-resolved-hold'])"
+        )
+        await pool.execute(
+            "INSERT INTO agent_spawns (task_id, step_id, kind, brief, inputs, budget_usd, state) "
+            "VALUES ('task-open-spawn', NULL, 'advisor', '{}'::jsonb, '{}'::jsonb, 1.0, 'asking')"
+        )
+        await pool.execute(
+            "INSERT INTO agent_spawns (task_id, step_id, kind, brief, inputs, budget_usd, state, finished_at) "
+            "VALUES ('task-finished-spawn', NULL, 'advisor', '{}'::jsonb, '{}'::jsonb, 1.0, 'failed', now())"
+        )
+        await pool.execute(
+            "INSERT INTO agent_spawns (task_id, step_id, kind, brief, inputs, budget_usd, state) "
+            "VALUES ('task-step-spawn', 'step-1', 'advisor', '{}'::jsonb, '{}'::jsonb, 1.0, 'asking')"
+        )
+
+        resumable = await plans.resumable_task_ids(tasks.ACTIVE_STATUSES, pool=pool)
+        assert resumable == ["task-awaiting-budget", "task-cost-hold", "task-open-spawn"]
+
+    run_db(test, monkeypatch)
+
+
 # --- The one-time import of the state files ---
 
 def test_a_manager_session_dropped_with_new_stays_clean_after_a_restart(
