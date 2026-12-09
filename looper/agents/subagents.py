@@ -40,6 +40,7 @@ class RefusalReason(StrEnum):
     BRIEF = "brief"
     SCOPE = "scope"
     PROFILE = "profile"
+    OUTSIDE_MODEL_MODE = "outside_model_mode"
     READ_ONLY_NOT_ENFORCED = ReadOnlyNotEnforced.reason
     NO_CHECKOUT = "no_checkout"
     LIMIT_RUN = "limit_run"
@@ -238,6 +239,13 @@ class SpawnService:
             if chosen is None:
                 raise Refused(RefusalReason.PROFILE, "profile is not allowed by the project")
             profile = chosen["id"]
+            from .mode_selection import ChoiceSource, OutsideModelMode, check_choice
+
+            source = ChoiceSource.PLANNER if caller.role == "planner" else ChoiceSource.ROLE
+            try:
+                await check_choice("explorer", profile, source, task_id=caller.parent.task_id, pool=self.pool)
+            except OutsideModelMode as exc:
+                raise Refused(RefusalReason.OUTSIDE_MODEL_MODE, str(exc)) from exc
         settings = await load_agent_settings(AgentType.EXPLORER, task["project_id"], profile_id=profile)
         from .projects import choosable_profiles
         allowed, restricted = await choosable_profiles(task["project_id"], pool=self.pool)
@@ -299,7 +307,8 @@ class SpawnService:
                 raise Refused(RefusalReason.BREAKER, "three consecutive explorers failed")
             return await agent_spawns.create(kind="explorer", task_id=caller.parent.task_id,
                 step_id=caller.parent.step_id, parent_record_id=caller.parent.record_id, brief=brief,
-                inputs={"work_dir": str(caller.work_dir.resolve()), "parent_budget_usd": caller.budget_usd},
+                inputs={"work_dir": str(caller.work_dir.resolve()), "parent_budget_usd": caller.budget_usd,
+                        **({"profile_source": source.value} if profile is not None else {})},
                 budget_usd=budget, state=SpawnState.QUEUED, idempotency_key=key,
                 spawner=caller.seat or caller.role, profile_id=settings.profile.id, delivery=delivery.value,
                 parent_spend_known=caller.spent_usd is not None, pool=conn)
@@ -341,6 +350,11 @@ class SpawnService:
                                                  step_id=row["step_id"], profile_id=row["profile_id"])
             if settings.error or settings.profile_error:
                 raise ValueError(settings.error or settings.profile_error)
+            from .mode_selection import ChoiceSource, check_choice
+
+            source = ChoiceSource(row["inputs"]["profile_source"]) if row["inputs"].get("profile_source") else None
+            if source is not None:
+                await check_choice("explorer", settings.profile.id, source, task_id=row["task_id"], pool=self.pool)
             role = await role_configs.get_config("explorer", pool=self.pool) or {}
             if not role.get("enabled", True):
                 raise ValueError("the explorer role is disabled")
@@ -479,7 +493,7 @@ class SpawnService:
                             settings=settings, cap_usd=row["budget_usd"], runtime_root=self.runtime_root,
                             claude_bin=self.claude_bin, cwd=directory, on_record=on_record, on_process=on_process,
                             keeper=self.keeper, on_handle=lambda handle: self._handles.__setitem__(spawn_id, handle),
-                            on_stale=self.on_stale))
+                            on_stale=self.on_stale, **({"choice_source": source} if source else {})))
                         self._children[spawn_id] = child_task
                         wait_started = asyncio.create_task(claimed.wait())
                         try:

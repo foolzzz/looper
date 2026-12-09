@@ -173,6 +173,7 @@ _HELPER_TYPE_ONLY_REASON = (
 TYPE_ONLY_LAUNCH_MODULES: dict[str, str] = {
     "looper/agents/claude_cli.py": _HELPER_TYPE_ONLY_REASON,
     "looper/agents/manager_shell_sandbox.py": _HELPER_TYPE_ONLY_REASON,
+    "looper/agents/mode_selection.py": _HELPER_TYPE_ONLY_REASON,
     "looper/agents/runtimes/__init__.py": _RUNTIME_TYPE_ONLY_REASON,
     "looper/agents/runtimes/acp.py": _RUNTIME_TYPE_ONLY_REASON,
     "looper/agents/runtimes/agy.py": _RUNTIME_TYPE_ONLY_REASON,

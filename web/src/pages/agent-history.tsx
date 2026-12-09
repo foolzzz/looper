@@ -1,3 +1,4 @@
+import { OutsideModeBadge } from "@/components/outside-mode-badge";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -1223,6 +1224,7 @@ function ClaudeRunCard({ initial, defaultOpen }: { initial: RunRecord; defaultOp
           {record.status === "running" && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
           {record.status}
         </Badge>
+        <OutsideModeBadge selection={record.mode_selection} />
         {failureLabel(record) && <Badge variant="outline" title="Why the run failed">{failureLabel(record)}</Badge>}
         <span className="text-muted-foreground">{formatMs(duration)}</span>
         {runProfile(record) && <span className="font-mono text-muted-foreground">{runProfile(record)?.name}</span>}

@@ -16,7 +16,10 @@ FIXTURE = Path(__file__).parent / "fixtures/message_collection_off_bridge.json"
 
 
 # Keep the historical fixture reproducible and record intentional schema changes separately.
+# The export tool description now names v5.
 UPDATED_TOOL_DIGESTS = {
+    "tool/client/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
+    "tool/manager/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
     "tool/client/looper_task_create": "278646a1aa9d3040333d93ab096462aa0fd4c7dd51585a8f4b9cbc9620e1b9fe",
     "tool/manager/looper_task_create": "4bd0595f380fccb800d9502db18f359ad4294a9e22c29c19966e59abf051e9a3",
     "tool/client/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",

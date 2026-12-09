@@ -3653,8 +3653,9 @@ class ManagerAgent:
         try:
             async with db_connection.transaction() as conn:
                 await self._write_session_state(conn)
-                if main:
-                    await db_agent_sessions.select_profile(self.agent_id, chosen, pool=conn)
+                if main:  # the profile chosen for the session is main's
+                    await db_agent_sessions.select_profile(self.agent_id, chosen, pool=conn,
+                        **({"operator": True} if chosen is not None else {}))
                 elif chosen is not None:  # only a named operator session can make another choice
                     await db_operator_sessions.select_profile(self.agent_id, session.route.chat, chosen, conn=conn)
         except Exception as exc:
@@ -3836,7 +3837,8 @@ class ManagerAgent:
             return SessionProfileResult(Effect.CURRENT, profile_id, name, previous,
                                         PROFILE_CURRENT_REPLY.format(name=name))
         try:
-            await db_agent_sessions.select_profile(self.agent_id, profile_id)
+            await db_agent_sessions.select_profile(self.agent_id, profile_id,
+                **({"operator": True} if via == "api" and profile_id is not None else {}))
         except Exception:
             logger.exception("%s: could not save the Agent Profile chosen for its session", self._log)
             raise

@@ -394,6 +394,15 @@ class ConsultService:
             raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.error)
         if settings.profile_error:
             raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.profile_error)
+        if override is None:
+            from .mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+            source = source_for(settings)
+            if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+                try:
+                    await check_choice("consult", settings.profile.id, source, role=agent, task_id=task_id)
+                except OutsideModelMode as exc:
+                    raise _Failed(FallbackReason.RUNTIME_CANNOT, str(exc)) from exc
         before = metadata.get("profile") or {}
         if (settings.profile.runtime.type, settings.profile.provider.id) != (
                 (before.get("runtime") or {}).get("type"), (before.get("provider") or {}).get("id")):

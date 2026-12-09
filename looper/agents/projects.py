@@ -30,6 +30,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Collection
 from typing import Any
 
 import asyncpg
@@ -580,7 +581,7 @@ async def create_task_core(
     template_name: str | None = None, lock_manager: bool = False, named: bool | None = None,
     visible_to: str | None = None, task_filter: db_tasks.TaskFilter | None = None, show_configuration: bool = False,
     template_display: tuple[str, Sequence[tuple[str, str]]] | None = None,
-    conn: Any = None, draft: bool = False,
+    conn: Any = None, draft: bool = False, profiles_chosen_by_role: Collection[str] = (),
 ) -> dict[str, Any]:
     """Place, check and store a ready task for either entry point. Adapters supply channel/template metadata;
     console config, project fields and role overrides share the same persistence path."""
@@ -679,7 +680,8 @@ async def create_task_core(
             source, source_name = "workflow", definition.name
         created = await db_tasks.create_task(**task, project_id=project["id"], pool=conn)
         if selected_profiles:
-            await db_layers.set_profile_overrides(conn, task["task_id"], selected_profiles)
+            await db_layers.set_profile_overrides(conn, task["task_id"], selected_profiles,
+                                                 chosen_by_role=profiles_chosen_by_role)
         if selected_roles:
             from ..db import task_roles as db_roles
             from .tiers.journal import JournalKind, SUMMARY_MAX_CHARS, clip
@@ -1671,7 +1673,8 @@ def _concurrency_limits(raw: Any, *, field: str = "concurrency") -> dict[str, in
     return limits
 
 
-async def set_task_agents(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
+async def set_task_agents(task_id: str, data: dict[str, Any], *,
+                          profiles_chosen_by_role: bool = False) -> dict[str, Any]:
     """Change the task's own choices per role, together: ``profiles`` (an Agent Profile, by id or name, for its
     Planner, Workers or Reviewers) and ``concurrency`` (how many of its Workers or Reviewers run at once) and ``system_prompt_modes`` (append or replace); null drops
     the task's choice of that role, and its layers apply. 400 for a bad field, role or
@@ -1693,7 +1696,8 @@ async def set_task_agents(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
                                      "after a restart, can change its agents")
     profiles = await profile_choices(data.get("profiles"), clearing=True)
     try:
-        await db_layers.set_task_layer(task_id, profiles=profiles, limits=limits, modes=modes)
+        await db_layers.set_task_layer(task_id, profiles=profiles, limits=limits, modes=modes,
+                                       profiles_chosen_by_role=profiles_chosen_by_role)
     except asyncpg.ForeignKeyViolationError:
         raise RequestError(HTTP_404, "the task, or an Agent Profile it chose, was removed meanwhile") from None
     return {"task_id": task_id, "agents": await agents_view(task), **({"note": PROFILES_NOTE} if profiles else {})}

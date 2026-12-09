@@ -9,6 +9,7 @@ from looper.db import llm_records
 from .. import failures
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT
+from ..mode_selection import ChoiceSource
 from ..ops import ErrorCode, OpError
 from ..ops.service import _plain
 
@@ -16,14 +17,22 @@ _NULL_INT = {"type": ["integer", "null"]}
 _NULL_NUMBER = {"type": ["number", "null"]}
 _NULL_OBJECT = {"type": ["object", "null"]}
 _COMPACTIONS = {"type": ["array", "null"], "items": {"type": "object"}}
+_BOOL = {"type": "boolean"}
+_MODE_SELECTION = {"anyOf": [{"type": "null"}, _object({
+    "outside_mode": _BOOL, "mode_id": _STR, "use_id": _STR, "assigned_profile_id": _NULL_STR,
+    "chosen_profile_id": _STR, "source": {"type": "string", "enum": [source.value for source in ChoiceSource]},
+    "runtime_differs": {"type": ["boolean", "null"]}, "provider_differs": {"type": ["boolean", "null"]},
+}, closed=True)]}
 _STATUS = {"type": "string", "enum": [status.value for status in llm_records.RecordStatus]}
-TASK_RUN_ROW = _object({
+_TASK_RUN_FIELDS = {
     "id": _INT, "role": {"type": "string", "enum": ["planner", "worker", "reviewer", "explorer"]},
     "agent_id": _STR, "step_id": _NULL_STR, "status": _STATUS, "created_at": _STR,
     "runtime": _object({"type": _NULL_STR, "name": _NULL_STR}, closed=True),
     "model": _NULL_STR, "effort": _NULL_STR,
     "profile": _object({"name": _NULL_STR, "source": _NULL_STR}, closed=True),
-    "task_role": _NULL_OBJECT, "kind": _NULL_STR, "parent_record_id": {"type": ["integer", "null"]}}, closed=True)
+    "task_role": _NULL_OBJECT, "kind": _NULL_STR, "parent_record_id": _NULL_INT, "mode_selection": _MODE_SELECTION,
+}
+TASK_RUN_ROW = _object(_TASK_RUN_FIELDS, [key for key in _TASK_RUN_FIELDS if key != "mode_selection"], closed=True)
 _RECORD_FIELDS = {
     "id": _INT, "agent_id": _STR, "status": _STATUS,
     **dict.fromkeys(("task_id", "session_id", "input_summary", "output_summary", "input_text", "output_text",
@@ -32,11 +41,11 @@ _RECORD_FIELDS = {
                      "context_tokens", "duration_ms"), _NULL_INT),
     "cost_usd": _NULL_NUMBER, "cost_source": {"type": ["string", "null"], "enum": ["runtime", "provider_price", None]},
     "compactions": _COMPACTIONS, "metadata": _NULL_OBJECT, "created_at": _STR,
-    "task_role": {"type": "object"},
+    "task_role": {"type": "object"}, "mode_selection": _MODE_SELECTION,
     # Why a failed run failed (``failures``), while engine.failure_typing is on; null otherwise.
     "failure_class": {"type": ["string", "null"], "enum": [*(cls.value for cls in failures.FailureClass), None]},
     "failure_cause": {"type": ["string", "null"], "enum": [*(cause.value for cause in failures.FailureCause), None]}}
-_OPTIONAL = ("cost_source", "task_role", "failure_class", "failure_cause")
+_OPTIONAL = ("mode_selection", "cost_source", "task_role", "failure_class", "failure_cause")
 LLM_RECORD = _object(_RECORD_FIELDS, [key for key in _RECORD_FIELDS if key not in _OPTIONAL], closed=True)
 _SUMMARY_FIELDS = {key: value for key, value in _RECORD_FIELDS.items() if key not in ("input_text", "output_text")}
 _SUMMARY_FIELDS.update(input_chars=_INT, output_chars=_INT)
@@ -79,7 +88,7 @@ _ID = {"record_id": {"type": "integer", "minimum": 1}}
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 500}
 OPERATIONS = (
     _op("for_task", {"task_id": _STR}, _object({"runs": _array(TASK_RUN_ROW)})),
-    _op("list", {"agent_id": _STR, "task_id": _STR, "role": _STR, "limit": _LIMIT,
+    _op("list", {"agent_id": _STR, "task_id": _STR, "role": _STR, "limit": _LIMIT, "outside_mode": _BOOL,
                  "offset": {"type": "integer", "minimum": 0}}, _object({"records": _array(LLM_RECORD_SUMMARY)}), []),
     _op("get", _ID, _object({"record": LLM_RECORD})),
     _op("events", {**_ID, "after": {"type": "integer", "minimum": 0}, "limit": {**_LIMIT, "maximum": 5000}},
