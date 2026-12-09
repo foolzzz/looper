@@ -108,6 +108,7 @@ class ReplyProgress:
     def __init__(self, bus: MessageBus | None, envelope: MessageEnvelope) -> None:
         self._message_id = envelope.message_id
         self._resumed = frozenset(envelope.metadata.get("delivered_reply_parts", ()))
+        self._sent: set[str] = set()
         self._stages = dict(envelope.metadata.get("reply_part_stages", {}))
         self._record = getattr(bus, "note_reply_part", None)
         self._record_stage = getattr(bus, "note_reply_part_stage", None)
@@ -115,9 +116,22 @@ class ReplyProgress:
     def resumed(self, part: str) -> bool:
         return part in self._resumed
 
+    def accepted(self, part: str) -> bool:
+        return part in self._resumed or part in self._sent
+
     def stage(self, part: str) -> ReplyPartStage | None:
         stage = self._stages.get(part)
         return ReplyPartStage(stage) if stage is not None else None
+
+    def uncertain(self, part: str) -> bool:
+        return self.stage(part) in (ReplyPartStage.UNCERTAIN, ReplyPartStage.IN_FLIGHT)
+
+    def has_records(self, prefix: str | None = None) -> bool:
+        keys = (*self._resumed, *self._sent, *self._stages)
+        if prefix is None:
+            return bool(keys)
+        lead = f"{prefix}:"
+        return any(key == prefix or key.startswith(lead) for key in keys)
 
     def card_stage(self, part: str) -> ReplyPartStage | None:
         if (stage := self.stage(part)) is not None:
@@ -151,6 +165,7 @@ class ReplyProgress:
         return self._record is not None or bool(self._resumed)
 
     def sent(self, part: str) -> None:
+        self._sent.add(part)
         self._stages.pop(part, None)
         if self._record is not None:
             self._record(self._message_id, part)
@@ -208,6 +223,9 @@ class DeliveryReceipt:
     failure: DeliveryFailure | None = None  # when not ``success``: why, if not SEND_FAILED
     outcome: PostOutcome | None = None
     pending: bool = False
+    # A part failed before the platform could accept it, so the journal keeps the envelope and a later
+    # send resumes it. A platform rejection leaves this false and stays terminal.
+    provably_unsent: bool = False
 
     @classmethod
     def uncertain(cls, channel: str) -> DeliveryReceipt:
