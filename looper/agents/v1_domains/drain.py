@@ -23,7 +23,9 @@ OPERATIONS = (
                       ["scope"], closed=True), DRAIN, risk="write", operator_only=True,
               audit_operator=False),
     Operation("system.drain_status", "POST", "/api/v1/system/drain_status", "Read drain status and blockers.",
-              "Read drain status and blockers. Renew the 30-second controller lease.", _object({}, closed=True), DRAIN, risk="read", operator_only=True),
+              "Read drain status and blockers. Renew the 30-second controller lease. "
+              "pin_keepable pins keepable turns-drain runs that have not reached drained or the server deadline.",
+              _object({"pin_keepable": _BOOL}, [], closed=True), DRAIN, risk="read", operator_only=True),
     Operation("system.drain_cancel", "POST", "/api/v1/system/drain_cancel", "Cancel drain and resume admission.",
               "Cancel drain and resume admission. Resume held messages and runs.",
               _object({}, closed=True), DRAIN, risk="write",
@@ -37,4 +39,4 @@ async def run(server, operation, arguments, principal, headers):
                                    poll_timeout_seconds=DRAIN_POLL_TIMEOUT_SECONDS)
     if operation.operation_id == "system.drain_cancel":
         return server._drain.cancel()
-    return server._drain.poll()
+    return server._drain.poll(pin_keepable=arguments.get("pin_keepable") is True)

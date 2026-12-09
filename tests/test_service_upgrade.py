@@ -807,13 +807,17 @@ def test_full_dry_run_lists_keepable_and_non_keepable_runs(upgrade_host, monkeyp
 
 
 def test_drain_waiting_includes_the_step_a_full_dry_run_prints(tmp_path):
+    from unittest.mock import Mock
+
     from looper.agents.agent_settings import AgentType
+    from looper.agents.kept_run import KeptRun, KeptRunState
     from looper.agents.tiers.worker import WorkerConfig, WorkerPool, WorkerProcess
 
     pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
     started = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    handle = Mock(spec=KeptRun, state=KeptRunState.ATTACHED)
     kept = WorkerProcess("w-keep", "step-keep", "plan", parent_task_id="task-keep", step="build",
-                         since=started, keepable=True)
+                         since=started, keepable=True, handle=handle)
     plain = WorkerProcess("w-plain", "step-plain", "plan", role=AgentType.REVIEWER,
                           parent_task_id="task-plain", step="check", since=started, keepable=False)
     for worker in (kept, plain):

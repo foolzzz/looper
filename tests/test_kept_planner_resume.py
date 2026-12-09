@@ -14,6 +14,52 @@ from looper.agents.message import MessageEnvelope, MessageType, planner_address,
 from looper.agents.tiers.planner import PlanStep, PlannerAgent, ReviewStage, StepReviewRole, TaskPlan
 
 
+def test_restart_after_finished_delivery_before_handover_removal(tmp_path, monkeypatch):
+    from looper.agents.tiers import planner as planner_module
+    from looper.agents.tiers.worker import WorkerConfig, WorkerPool, adopt_finished, kept_handover_path, write_kept_handover
+
+    record = {'worker_id': 'worker-original', 'outcome': 'finished', 'role': 'worker',
+              'task_id': 'step-resume', 'plan_id': 'plan-1', 'parent_task_id': 'task-resume',
+              'message_type': 'work_result', 'result': {'status': 'completed', 'summary': 'done'}}
+    write_kept_handover(tmp_path, 7, [], [record])
+    destination = AsyncMock()
+
+    class ProcessDied(Exception):
+        pass
+
+    def die_before_removal(*args):
+        raise ProcessDied
+
+    async def start():
+        pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+        pool.load_kept_handover()
+
+        async def adopt(run_id, hold):
+            return adopt_finished(pool, run_id, hold)
+
+        planner = PlannerAgent(task_id='task-resume', runtime_root=tmp_path, adopter=adopt)
+        planner._bus = SimpleNamespace()
+        planner._activity = AsyncMock()
+        planner._handle_work_result = destination
+        planner._dispatch_ready = AsyncMock()
+        planner._report_progress = AsyncMock()
+        step = PlanStep(step_id='step-resume', index=0, instruction='finish held work', status='dispatched',
+                        worker_id='worker-original')
+        planner._plan = TaskPlan('plan-1', 'goal-resume', 'resume work', str(tmp_path),
+                                 steps=[step], status='executing')
+        await planner._resume(MessageEnvelope.create(source=planner_address('old'), target=planner.agent_address,
+                                                     message_type=MessageType.TASK_RESUME, payload={}))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(planner_module, 'acknowledge_kept_result', die_before_removal)
+        with pytest.raises(ProcessDied):
+            asyncio.run(start())
+    assert kept_handover_path(tmp_path).exists()
+    asyncio.run(start())
+    assert destination.await_count == 1
+    assert not kept_handover_path(tmp_path).exists()
+
+
 def test_resume_logs_the_actions_taken_from_the_saved_plan(tmp_path, agent_db, caplog):
     from looper.agents.tiers.planner_protocol import Decision, DecisionReply
 
@@ -285,5 +331,95 @@ def test_an_adopted_review_reaching_the_task_cap_stops_before_the_next_review(
         assert not any(message.message_type is MessageType.VERIFY_REQUEST for message in messages)
         assert messages[-1].payload['fail_kind'] == 'task_budget'
         assert agent_db.store.plans['task-resume']['status'] == 'failed'
+
+    asyncio.run(run())
+
+
+def test_a_finished_review_delivers_verify_result_for_a_panel(tmp_path):
+    async def run():
+        handover = {'worker_id': 'reviewer-1', 'outcome': 'finished', 'role': 'reviewer',
+                    'task_id': 'step-panel', 'plan_id': 'plan-1', 'parent_task_id': 'task-resume',
+                    'message_type': 'verify_result',
+                    'result': {'passed': True, 'summary': 'panel accepted', 'reviews': 'security panel'}}
+        adopter = AsyncMock(return_value=AdoptResult(AdoptOutcome.FINISHED, handover=handover))
+        planner = PlannerAgent(task_id='task-resume', runtime_root=tmp_path, adopter=adopter)
+        planner._bus = SimpleNamespace()
+        planner._activity = AsyncMock()
+        planner._handle_verify_result = AsyncMock()
+        planner._handle_work_result = AsyncMock()
+        planner._dispatch_step = AsyncMock()
+        planner._spawn_reviewer = AsyncMock()
+        planner._dispatch_review = AsyncMock()
+        planner._dispatch_ready = AsyncMock()
+        planner._report_progress = AsyncMock()
+        planner._blocked_conditions = AsyncMock()
+        step = PlanStep(step_id='step-panel', index=0, instruction='review the change', status='completed',
+                        worker_id='worker-1', reviewer_id='reviewer-1', reviews='security panel', review=True)
+        planner._plan = SimpleNamespace(status='executing', steps=[step], has_failed=False, is_complete=False,
+                                        progress_summary=lambda: 'running')
+        await planner._resume(MessageEnvelope.create(
+            source=planner_address('old'), target=planner.agent_address,
+            message_type=MessageType.TASK_RESUME, payload={}))
+        adopter.assert_awaited_once_with('reviewer-1', RunHold('task-resume', 'step-panel', AgentType.REVIEWER))
+        planner._handle_work_result.assert_not_awaited()
+        planner._dispatch_step.assert_not_awaited()
+        planner._spawn_reviewer.assert_not_awaited()
+        planner._dispatch_review.assert_not_awaited()
+        delivered = planner._handle_verify_result.await_args.args[0]
+        assert delivered.message_type is MessageType.VERIFY_RESULT
+        assert delivered.payload['reviews'] == step.reviews
+        assert delivered.payload['summary'] == 'panel accepted'
+
+    asyncio.run(run())
+
+
+def test_a_finished_result_is_delivered_only_after_the_live_sibling_is_adopted(
+        tmp_path, monkeypatch, agent_db):
+    from looper.agents.project_execution import ProjectExecution
+    from looper.db import llm_records
+
+    async def run():
+        order = []
+        handover = {'worker_id': 'finished-run', 'outcome': 'finished', 'role': 'worker',
+                    'task_id': 'step-finished', 'plan_id': 'plan-resume', 'parent_task_id': 'task-resume',
+                    'message_type': 'work_result', 'result': {'status': 'completed', 'summary': 'done'}}
+
+        async def adopt(run_id, hold):
+            order.append(('adopt', run_id))
+            if run_id == 'finished-run':
+                return AdoptResult(AdoptOutcome.FINISHED, handover=handover)
+            return AdoptResult(AdoptOutcome.ADOPTED)
+
+        planner = PlannerAgent(task_id='task-resume', runtime_root=tmp_path, adopter=adopt)
+        planner._bus = SimpleNamespace()
+        planner._activity = AsyncMock()
+        planner._execution = ProjectExecution(task_budget_usd=1)
+        stopped = []
+
+        async def stop(plan, spent, cap):
+            stopped.append((spent, cap))
+            plan.status = 'failed'
+
+        planner._stop_at_budget = stop
+        finished_step = PlanStep(step_id='step-finished', index=0, instruction='finished work',
+                                 status='dispatched', worker_id='finished-run')
+        live_step = PlanStep(step_id='step-live', index=1, instruction='live work',
+                             status='dispatched', worker_id='live-run')
+        plan = planner._plan = TaskPlan('plan-resume', 'goal-resume', 'check the cap', str(tmp_path),
+                                        steps=[finished_step, live_step], status='executing')
+
+        async def handle(envelope):
+            order.append('deliver')
+            await planner._within_budget(plan)
+
+        planner._handle_work_result = handle
+        monkeypatch.setattr(llm_records, 'task_costs', AsyncMock(return_value={'task-resume': {'cost_usd': 1}}))
+        await planner._resume(MessageEnvelope.create(
+            source=planner_address('old'), target=planner.agent_address,
+            message_type=MessageType.TASK_RESUME, payload={}))
+        assert order == [('adopt', 'finished-run'), ('adopt', 'live-run'), 'deliver']
+        assert planner._adopted_runs == {'live-run'}
+        assert plan.status == 'executing'
+        assert stopped == []
 
     asyncio.run(run())

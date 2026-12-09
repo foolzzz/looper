@@ -1611,8 +1611,17 @@ async def _run_agent_system_watched(
                                      confinement_host=WorkerConfinementHost(ops.path, ops.database_url, port))
             worker_pool.set_candidates(scan.candidates)
             worker_pool._ended_at_start.update(scan.ended)
+            worker_pool.load_kept_handover()
             if lease is not None:
-                task_router.adopter = worker_pool.adopt
+                async def adopt_kept(run_id, hold):
+                    from .tiers.worker import adopt_finished
+
+                    finished = adopt_finished(worker_pool, run_id, hold)
+                    if finished is not None:
+                        return finished
+                    return await worker_pool.adopt(run_id, hold)
+
+                task_router.adopter = adopt_kept
             fence.worker_pool = worker_pool
             supervisor.register(worker_pool)
 

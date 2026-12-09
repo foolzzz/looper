@@ -251,7 +251,7 @@ from .planner_protocol import (
     reply_contract,
 )
 
-from .worker import WORKER_INPUT_DELIVERY_TIMEOUT
+from .worker import WORKER_INPUT_DELIVERY_TIMEOUT, acknowledge_kept_result, mark_kept_result_delivered
 from ..runtimes.channel import DeliveryResult
 
 logger = logging.getLogger(__name__)
@@ -4352,6 +4352,37 @@ class PlannerAgent:
         await self._activity("phase", f"{len(items)} project learning(s) from the {who} of step {step.index + 1} "
                                       f"({step.label}) saved as a draft to review in project knowledge", category=db_activity.ActivityCategory.PROGRESS)
 
+    async def _deliver_finished_handover(self, run_id: str, record: Mapping[str, Any]) -> bool:
+        """Deliver a result recorded because the run finished before detach. False: the step must run again."""
+        if record.get("delivered") is True:
+            return True
+        logger.info("planner %s run %s finished before detach; delivering its result", self._task_id, run_id)
+        label = "Reviewer" if record.get("role") == AgentType.REVIEWER.value else "Worker"
+        await self._activity("phase", f"{label} {run_id} finished before detach; delivering its result",
+                             worker=run_id, category=db_activity.ActivityCategory.PROGRESS)
+        message_type = record.get("message_type")
+        if message_type == MessageType.VERIFY_RESULT:
+            kind, handler = MessageType.VERIFY_RESULT, self._handle_verify_result
+        elif message_type == MessageType.WORK_RESULT:
+            kind, handler = MessageType.WORK_RESULT, self._handle_work_result
+        else:
+            logger.info("planner %s run %s finished before detach with result type %s; running the step again",
+                        self._task_id, run_id, message_type)
+            return False
+        body = record.get("result")
+        if not isinstance(body, dict):
+            logger.info("planner %s run %s finished before detach without a result; running the step again",
+                        self._task_id, run_id)
+            return False
+        task_id = record.get("task_id") if isinstance(record.get("task_id"), str) else ""
+        plan_id = record.get("plan_id") if isinstance(record.get("plan_id"), str) else ""
+        envelope = MessageEnvelope.create(
+            source=worker_address(run_id), target=self.agent_address, message_type=kind,
+            payload={"task_id": task_id, "plan_id": plan_id, **body})
+        await handler(envelope)
+        mark_kept_result_delivered(self._runtime_root, record)
+        return True
+
     # --- Resuming after a server restart ---
 
     async def _resume(self, envelope: MessageEnvelope) -> None:
@@ -4412,6 +4443,7 @@ class PlannerAgent:
                            step.reviewer_id if status == "completed" else None) == ended_run_id]
         repeat = []
         adopted = 0
+        finished_handovers = []
         for step, status in cut_off:
             if step.status != status:
                 continue
@@ -4437,6 +4469,19 @@ class PlannerAgent:
                 if result.outcome is AdoptOutcome.FAILED:
                     await self._activity("phase", f"{role.value.title()} {run_id} could not carry on across the "
                                          f"restart ({result.failure}); running the step again", worker=run_id, category=db_activity.ActivityCategory.PROGRESS)
+                if result.outcome is AdoptOutcome.FINISHED and isinstance(result.handover, Mapping):
+                    # Deliver only after every cut-off adoption, so a live sibling is adopted
+                    # before a finished result checks the task cap.
+                    finished_handovers.append((step, status, run_id, result.handover))
+                    continue
+                if result.outcome is AdoptOutcome.FINISHED:
+                    logger.info("planner %s run %s finished before detach without a handover; running the step again",
+                                self._task_id, run_id)
+            repeat.append((step, status))
+        for step, status, run_id, record in finished_handovers:
+            if await self._deliver_finished_handover(run_id, record):
+                acknowledge_kept_result(self._runtime_root, run_id)
+                continue
             repeat.append((step, status))
         redispatched = decisions = 0
         try:
