@@ -404,6 +404,129 @@ def test_deepseek_mode_auto_materializes_profile_on_switch(monkeypatch):
     run_db(check, monkeypatch)
 
 
+def test_deepseek_mode_switch_handles_concurrent_profile_creation_races(monkeypatch):
+    """switch_mode re-checks under lock_model and handles UniqueViolationError on insert_profile."""
+    import asyncpg
+    from looper.agents.ops import ErrorCode
+    from looper.agents.runtimes import ADAPTERS
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from looper.db import profile_registry as db_profiles
+
+    runner = DshRunnerRuntime(None, dsh=None)
+
+    async def check(pool):
+        monkeypatch.setitem(ADAPTERS, "dsh", runner)
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) "
+            "VALUES ('rt-dsh', 'DSH', 'dsh', 'native', $1)",
+            [item.value for item in runner.capabilities])
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type) "
+            "VALUES ('provider-ds-race', 'DeepSeek', 'api_key', 'deepseek')")
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('provider-ds-race', 'anthropic-messages', 'https://api.deepseek.com/anthropic')")
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name, background_model) "
+            "VALUES ('model-ds-race', 'provider-ds-race', 'anthropic-messages', 'deepseek-flash[1m]', 'deepseek-flash')")
+        await pool.execute("INSERT INTO llm_provider_secrets VALUES ('provider-ds-race', 'synthetic-test-value')")
+
+        # Race 1: another writer creates dsh/deepseek-flash right as lock_model executes.
+        real_lock_model = db_profiles.lock_model
+        insert_calls = [0]
+        real_insert_profile = db_profiles.insert_profile
+
+        async def counting_insert(*args, **kwargs):
+            insert_calls[0] += 1
+            return await real_insert_profile(*args, **kwargs)
+
+        race1_done = [False]
+
+        async def lock_model_with_concurrent_create(conn, model_id):
+            if not race1_done[0]:
+                race1_done[0] = True
+                # Insert on a separate pool connection to simulate a concurrent create_profile transaction.
+                await pool.execute(
+                    "INSERT INTO agent_profiles (id, name, runtime_id, model_id, effort, agent_teams, web_search) "
+                    "VALUES ('agent-ds-race-1', 'dsh/deepseek-flash', 'rt-dsh', 'model-ds-race', NULL, false, true)")
+            return await real_lock_model(conn, model_id)
+
+        monkeypatch.setattr(db_profiles, "lock_model", lock_model_with_concurrent_create)
+        monkeypatch.setattr(db_profiles, "insert_profile", counting_insert)
+        applied1 = await model_modes.switch_mode("deepseek", acknowledge=True)
+        assert applied1["status"] == "applied"
+        assert insert_calls[0] == 0  # re-check under lock avoided duplicate insert
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == "agent-ds-race-1"
+
+        # Race 2: concurrent insert lands right before insert_profile executes, triggering UniqueViolationError.
+        monkeypatch.setattr(db_profiles, "lock_model", real_lock_model)
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await pool.execute("DELETE FROM agent_profiles WHERE id = 'agent-ds-race-1'")
+
+        race2_done = [False]
+
+        async def insert_profile_with_unique_race(fields, *, pool=None):
+            if not race2_done[0]:
+                race2_done[0] = True
+                # Insert the competing winner on the same connection right before real_insert_profile's savepoint
+                # (a separate connection would block on lock_model's FOR UPDATE row lock).
+                await pool.execute(
+                    "INSERT INTO agent_profiles (id, name, runtime_id, model_id, effort, agent_teams, web_search) "
+                    "VALUES ('agent-ds-race-2', 'dsh/deepseek-flash', 'rt-dsh', 'model-ds-race', NULL, false, true)")
+            return await real_insert_profile(fields, pool=pool)
+
+        monkeypatch.setattr(db_profiles, "insert_profile", insert_profile_with_unique_race)
+        applied2 = await model_modes.switch_mode("deepseek", acknowledge=True)
+        assert applied2["status"] == "applied"
+        assert applied2["mode"]["current"] is True
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == "agent-ds-race-2"
+
+        # Race 3: UniqueViolationError where the winner is deleted before re-read -> CONFLICT, no NULL role layers.
+        monkeypatch.setattr(db_profiles, "insert_profile", real_insert_profile)
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await pool.execute("DELETE FROM agent_profiles WHERE id = 'agent-ds-race-2'")
+        before_worker = await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'")
+        assert before_worker is not None
+
+        async def insert_profile_unique_then_vanished(fields, *, pool=None):
+            raise asyncpg.UniqueViolationError("duplicate key value violates unique constraint")
+
+        monkeypatch.setattr(db_profiles, "insert_profile", insert_profile_unique_then_vanished)
+        with pytest.raises(OpError) as exc_vanished:
+            await model_modes.switch_mode("deepseek", acknowledge=True)
+        assert exc_vanished.value.code is ErrorCode.CONFLICT
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == before_worker
+        assert await pool.fetchval("SELECT active_key FROM model_mode_state") == "claude"
+
+        # Race 4: candidate model replaced before lock_model -> CONFLICT, no NULL role layers.
+        monkeypatch.setattr(db_profiles, "insert_profile", real_insert_profile)
+        race4_done = [False]
+
+        async def lock_model_with_candidate_swap(conn, model_id):
+            if not race4_done[0]:
+                race4_done[0] = True
+                # Swap the flash model out for another valid flash model on a separate connection before lock_model.
+                await pool.execute("DELETE FROM llm_models WHERE id = 'model-ds-race'")
+                await pool.execute(
+                    "INSERT INTO llm_models (id, provider_id, protocol, name, background_model) "
+                    "VALUES ('model-ds-race-new', 'provider-ds-race', 'anthropic-messages', "
+                    "'deepseek-flash[1m]', 'deepseek-flash')")
+            return await real_lock_model(conn, model_id)
+
+        monkeypatch.setattr(db_profiles, "lock_model", lock_model_with_candidate_swap)
+        with pytest.raises(OpError) as exc_swapped:
+            await model_modes.switch_mode("deepseek", acknowledge=True)
+        assert exc_swapped.value.code is ErrorCode.CONFLICT
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == before_worker
+        assert await pool.fetchval("SELECT active_key FROM model_mode_state") == "claude"
+    run_db(check, monkeypatch)
+
+
 @pytest.mark.parametrize("source", ["planner", "role", "operator", "user"])
 def test_outside_mode_run_record(monkeypatch, source):
     from looper.agents.agent_settings import AgentType, Launch, load_agent_settings

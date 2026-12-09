@@ -335,13 +335,6 @@ async def _stored_raw() -> Mapping:
     return value if isinstance(value, Mapping) else {}
 
 
-async def stored_root() -> str | None:
-    """The obs-srv root now stored (None: none, or another backend)."""
-    stored = await _stored_raw()
-    root = stored.get("obs_srv_root") if stored.get("backend") == OBS_SRV else None
-    return root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
-
-
 async def stored_connection() -> dict[str, str | None] | None:
     """The stored obs-srv connection (url, vault, token file, root; empty text is None), or None while another
     backend, or none, is stored."""
@@ -684,9 +677,14 @@ async def search(config: VaultConfig, query: str, limit: int | None = None, *,
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= SEARCH_MAX_LIMIT:
         raise OpError(ErrorCode.INVALID, f"limit must be from 1 to {SEARCH_MAX_LIMIT}")
     if config.backend == OBS_SRV:
+        folders_under = None
         if under is not None:
-            raise OpError(ErrorCode.INVALID, "under is not supported by the obs-srv backend")
-        return await vault_obs_srv.search(config, words, query, limit, snippet_chars=SNIPPET_MAX_CHARS)
+            if not isinstance(under, Sequence) or isinstance(under, (str, bytes)):
+                raise OpError(ErrorCode.INVALID, "under must be a list of vault-relative folders")
+            folders_under = tuple(_relative(config, raw, what="under folder", resolve=False).as_posix()
+                                  for raw in under)
+        return await vault_obs_srv.search(config, words, query, limit, snippet_chars=SNIPPET_MAX_CHARS,
+                                          under=folders_under)
     folders: tuple[PurePosixPath, ...] | None = None
     if under is not None:
         if not isinstance(under, Sequence) or isinstance(under, (str, bytes)):

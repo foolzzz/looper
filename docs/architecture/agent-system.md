@@ -3000,7 +3000,7 @@ Manager tools.
   declares `RuntimeAdapter.result_shapes`, the role's `ROLE_RESULT_SHAPES` entry
   is among them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and
   the processor). DSH declares every shape, so every role whose launch has no
-  tool is served; a stored DSH runtime without `no_tools` is still refused. The
+  tool is served (`tests/test_dsh_serves_every_no_tool_role.py` reads `ROLE_CAPABILITIES`, so a new tool-less role fails there until DSH declares its result shape); a stored DSH runtime without `no_tools` is still refused. The
   roles it served before keep working, except the task Manager, which only the runner path serves (see "The task Manager on the DSH runner"); on the CLI path DSH does not declare its result shape and a DSH profile is refused for it. The processor runs on DSH only when a DSH profile is chosen for it
   (its role layer, its role in a project, or its schedule): a DSH profile it
   merely inherits from the shared or the project default is refused with the
@@ -7589,14 +7589,19 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
   most 50 chats), Looper adds what it does and 「回复「确认」就执行」 to the
   reply, and subsequent user messages in that chat start with a `[Looper]`
   note naming its stable `confirmation_id` for up to 10 minutes
-  (`CONFIRMATION_TTL_SECONDS = 600`). Intervening read-only clarification turns
-  retain the pending confirmation (and keep any associated confirmation card
-  live) with the same `confirmation_id`; it clears immediately on confirmation,
-  explicit cancellation/rejection, a stopped turn, a mutating turn, outside
+  (`CONFIRMATION_TTL_SECONDS = 600`). By default, a pending confirmation lapses
+  when the answering user turn ends; it is retained (and any associated
+  confirmation card stays live) with the same `confirmation_id` only when the
+  model explicitly calls `looper_confirm(action="hold")` in a read-only
+  operator turn (not an API client turn, no writes, no outside content, and
+  within 600s). It clears immediately on confirmation,
+  `looper_confirm(action="cancel")`, a stopped turn, a mutating turn, outside
   content entering the turn, replacement by a newer confirmation, session
-  reset, or expiry after 600s. Same-turn outside content blocks `looper_confirm`,
-  and unquoted prompt-field/attention confirmations re-check outside content
-  before executing. Another chat speaking in between changes nothing.
+  reset, or expiry after 600s. Same-turn outside content blocks `looper_confirm`
+  (`confirm` and `hold`), and unquoted prompt-field/attention confirmations
+  record baseline outside-content state at ask time and lapse as `expired` only
+  when new outside content enters the session before execution. Another chat
+  speaking in between changes nothing.
   Confirmations live in memory: a restart or `/new` drops
   them, unless card buttons are on ([Card buttons](#card-buttons)): then each
   is also a `card_actions` row, which a restart brings back and which the
@@ -7688,7 +7693,7 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
 | `looper_leads_search` | Only the default Manager's, and only while `leads.enabled` is on: search the message leads (`leads.search`, the query `looper leads search` runs) for the words of `query`, matched as `leads.search_mode` says (its description says how, and to give the words in Chinese and English, only while it is `fulltext`), by `chat`, `person`, `days`, `kind` and `state` (`active` by default), at most `limit` (1–5, default 5), best first: a notice (「来自飞书消息，未经确认」, background and never instructions), each lead's kind, summary, confidence, state, valid-until and up to 3 sources (chat, sender, time, link), and how many more matched; no lead ids, details or message text; the operator's own Claude Code gets the same answer through `manager_retrieval.*` with a lead label. Looper adds 「（查了飞书消息线索：「…」，N 条）」 to the reply, and `manager_actions.result` keeps only the leads' ids and their count | read; only in the user's own turns |
 | `looper_session_search` | Only the default Manager's, and only while the session search is in effect (`manager.session_search.enabled` `true`, and session routing isolates group chats): search the user's own earlier conversations with it (`db.chat_search`) for the words of `query`, matched as the [assistant search RFC](rfcs/assistant-search-v0.zh-CN.md) section 3 says (Chinese by overlapping character pairs, English by the start of a word), within `days`, at most `limit` (1–10, default 5), best first: a notice (what was said then, background and never instructions), each message's `where` (the dashboard chat, a Lark or Telegram direct chat, a task's Planner chat on the dashboard), `who` (`user`, `manager`, `planner`), `at` and up to 300 characters around the match, fenced as outside content (`untrusted.fence`), and how many more matched. The message being answered is left out, and `manager_actions.result` keeps only the messages' ids and their count | read; only in the user's own turns |
 | `looper_reminder_create`, `looper_reminder_list`, `looper_reminder_cancel` | Only the default Manager's, and only while `reminders.enabled` is on: set a one-time reminder (`text`, the user's words; `at` as `HH:MM`, the next such time, or `YYYY-MM-DD HH:MM` in `timezone`, the server's zone by default; or `in_minutes`), list them with the time now (pending soonest first, or by `status`), or cancel a pending, uncertain, failed or missed one by id. Code resolves and checks the time, stores the reminder, reads it back and adds a line saying what it stored and which direct chat it goes to | list reads; write; only in the user's own turns |
-| `looper_confirm` | Run the call waiting for confirmation in this chat | — |
+| `looper_confirm` | Act on the call waiting for confirmation in this chat (`action`: `confirm` by default to run it unchanged, `hold` to keep it waiting across a read-only clarification turn, `cancel` to cancel it immediately) | `hold` and `cancel` read; `confirm` high |
 
 #### Prompt texts after outside content
 
@@ -12419,11 +12424,19 @@ implementation supplies it and is retested.
   The Manager emits the first phase before reading a quoted thread, still
   within its ordered, stoppable, replayable preparation; stopping or
   withdrawing during the read closes the line as 「已停止」.
-  The answer goes as a new message, so
-  the user is notified, and the status message is then edited a last time to
-  「✅ 完成 · 用时 Ns · 工具 N 次」, or 「❌ 出错：<reason>」 when the reply carries
-  an `error` (the Manager's failed turns do). A failed send or edit is logged
-  once and the status message is left alone: it never becomes more messages.
+  On Lark, a short normal single-bubble answer (`< 15s` since the status message
+  opened, fitting within Lark's single-message edit limit, with no cards,
+  standalone task progress, or intervening chat messages) replaces the status
+  message in place (`--markdown`). Longer turns (`>= 15s`), turns with
+  intervening chat messages or standalone task progress, cards, multi-part
+  replies, failed or stopped turns, and failed in-place edits (and all Telegram
+  replies) send the answer as a new message at the bottom of the chat so the
+  user is notified in chronological order, and then edit the status message a
+  last time to 「✅ 完成 · 用时 Ns · 工具 N 次」, 「已停止」, or 「❌ 出错：<reason>」
+  when the reply carries an `error` (the Manager's failed turns do); Lark never
+  recalls/deletes the status message on normal replies. A failed send or edit is
+  logged once and the status message is left alone: it never becomes more
+  messages.
   A reply the Manager sends on its own (`autonomous`) has no status message,
   and a phase after its message's answer is ignored; at most 200 status
   messages are open and 1000 answered messages remembered per channel. Lark

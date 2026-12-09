@@ -436,10 +436,13 @@ def _run_a_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planner_claude:
         channel._bus = bus
         channel._running = True
         notice_delivered = asyncio.Event()
+        first_reply_delivered = asyncio.Event()
         real_deliver = channel.deliver
 
         async def deliver(envelope: MessageEnvelope) -> Any:
             receipt = await real_deliver(envelope)
+            if envelope.message_type is MessageType.AGENT_REPLY:
+                first_reply_delivered.set()
             if envelope.message_type is MessageType.CHAT_NOTICE:
                 notice_delivered.set()
             return receipt
@@ -462,6 +465,7 @@ def _run_a_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planner_claude:
         pumping = asyncio.ensure_future(pump())
         await say("build calc", 1)
         await h.until(lambda: agent_db.store.ready)
+        await asyncio.wait_for(first_reply_delivered.wait(), timeout=30)
         await say("开始", 2)
         await h.until(lambda: router._tasks and not router._planners
                       and next(iter(router._tasks.values())).status == "completed", timeout=30)

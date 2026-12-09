@@ -89,7 +89,18 @@ NO_TOOLS_AUDIT = "looper_request_audit"
 # path of whatever the checked installation starts.
 _TOOL_LESS_UNSET_ENV = ("SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "PYTHONPATH")
 DSH_MAX_OUTPUT_TOKENS = 256_000  # DSH's own per-request output default
+DSH_SESSION_MAX_OUTPUT_TOKENS = 32_000  # per-request output ceiling for multi-turn sessions so compaction stays active
 NO_TOOLS_MIN_OUTPUT_TOKENS = 1024
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"exceeds the available context size|context(?:_| )(?:length|window)(?:_| )exceeded|"
+    r"prompt is too long|maximum context length", re.I)
+
+
+def session_max_output_tokens(context_window: int | None) -> int:
+    """Output token ceiling for multi-turn DSH sessions so ``compaction-basic`` keeps a positive message budget."""
+    if not context_window:
+        return DSH_SESSION_MAX_OUTPUT_TOKENS
+    return max(NO_TOOLS_MIN_OUTPUT_TOKENS, min(DSH_SESSION_MAX_OUTPUT_TOKENS, context_window // 4))
 # The private paths and provider overlay are authoritative, even over explicit settings/provider env.
 _DIRECTORY_VARS = frozenset({
     "HOME", *child_env.RUNTIMES,
@@ -668,10 +679,20 @@ class DshRuntime(RuntimeAdapter):
         return None
 
     def failure_signal(self, result_event: dict[str, Any] | None, evidence: Evidence) -> Failure | None:
-        from ..failures import Failure, FailureCause
+        from ..failures import Failure, FailureCause, Signal
 
-        if result_event is not None and result_event.get("is_error") is True and self.rate_limited(result_event):
+        if result_event is None or result_event.get("is_error") is not True:
+            return None
+        runner = result_event.get("runner")
+        if isinstance(runner, dict) and runner.get("error_kind") == "CONTEXT_OVERFLOW":
+            return Failure(FailureCause.CONTEXT)
+        if self._stop_error(result_event).get("code") == "CONTEXT_WINDOW_EXCEEDED":
+            return Failure(FailureCause.CONTEXT)
+        if self.rate_limited(result_event):
             return Failure(FailureCause.RATE_LIMIT)
+        texts = [str(result_event.get("result") or ""), *(str(e) for e in result_event.get("errors") or ())]
+        if any(_CONTEXT_OVERFLOW_RE.search(text) for text in texts):
+            return Failure(FailureCause.CONTEXT, Signal.TEXT)
         return None
 
     def budget_error(self, result_event: dict[str, Any] | None) -> str | None:
@@ -1067,7 +1088,9 @@ def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
     config = {
         "agent-default-model": {"provider": policy.route, "model": policy.model},
         "llm-deepseek": {"apiKeyEnv": KEY_ENV, "baseURL": policy.base_url, "reasoningEffort": policy.effort,
-                         "models": [{"id": policy.model, **({"contextWindow": window} if window else {})}]},
+                         "models": [{"id": policy.model,
+                                     **({"contextWindow": window} if window else {}),
+                                     **({} if launch.no_tools else {"maxTokens": session_max_output_tokens(window)})}]},
         "sandbox-policy": {"mode": "danger-full-access", "workspaceRoot": str(Path(cwd).absolute())},
         "approval": {"policy": "never"},
         "skill-filesystem": {"includeDefaultRoots": False, "customSkillDirs": list(catalog.skill_dirs), "watch": False},

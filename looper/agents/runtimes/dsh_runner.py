@@ -78,6 +78,7 @@ class DshRunnerRuntime(DshRuntime):
     explorer_run_command = True
     isolation_id = "dsh-runner/v1"
     caps_turn_requests = True
+    reports_request_context = True
     # A routed Manager session (``Access.PLATFORM_TOOLS``) runs with no built-in tool: see ``_descriptor``.
     launch_modes = frozenset({LaunchMode.PLATFORM_TOOLS, LaunchMode.FULL})
     # Only the runner path serves a task's own Manager session (resident, in-process task tools, roots checked at

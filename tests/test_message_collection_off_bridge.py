@@ -18,15 +18,16 @@ FIXTURE = Path(__file__).parent / "fixtures/message_collection_off_bridge.json"
 # Keep the historical fixture reproducible and record intentional schema and Manager prompt changes separately.
 # The export tool description now names v5.
 UPDATED_TOOL_DIGESTS = {
-    "contract/manager": "fc5d535018017852eed026ccdb85832857b14fae55f5171075350a54027d4a22",
-    "process/manager": "97d020fef01debd4a839c86be6c5097b461ab59b0d8958dfe59e4d6e36d99071",
-    "prompt/manager": "19d365fda7bd60167e6f175bfe775a97119b622348c48d28868e76badb6b1630",
+    "contract/manager": "5b87c6307dcfe853d7801846ca359aa43259a0943d921a9c9b95d503f3f134d7",
+    "process/manager": "458faa4d3550318215f5bd7814e758193f5fdb1b490b377cb6c7336c441e7a50",
+    "prompt/manager": "ab098e2f8f82837ef70d6a14486cc43c85f548386e95ce0f6a6ffe1ddc02ee9c",
     "tool/client/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
     "tool/manager/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
     "tool/client/looper_task_create": "1fc3e8916e1216ec553a596010858ce8cd1d24bff80664bff401dc2678724b77",
     "tool/manager/looper_task_create": "30acc6f991e15bd193aeba8ab63b136b284729ee190297f074453627357ffcb7",
     "tool/client/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
     "tool/manager/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
+    "tool/manager/looper_confirm": "f973292e40966f9332e2e7e98abeafccf98d9b71c3ae70ba6373f7bbe7b7e38f",
     "tool/client/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
     "tool/manager/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
     "tool/room/looper_room_post": "316c732ca47b3f1f2981058f942078c20e8b26c618e259d0546fdfa2c9f03546",

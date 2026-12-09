@@ -305,3 +305,34 @@ def test_keeper_socket_length_is_checked_before_pool_creation(monkeypatch, tmp_p
                 await serve._run_agent_system_owned(ops=ops, runtime_root=root, work_dir=root)
             init_pool.assert_awaited_once()
     asyncio.run(run())
+
+
+def test_serve_shutdown_and_failed_start_close_vault_obs_srv_client(monkeypatch, tmp_path):
+    """Both graceful shutdown and failed-startup cleanup await vault_obs_srv.aclose()."""
+    from unittest.mock import AsyncMock
+    from looper import db
+    from looper.agents import operator_notes, vault_obs_srv
+    from looper.ops_config import KeeperMode, OpsConfig
+
+    # 1. Failed startup cleanup awaits vault_obs_srv.aclose().
+    async def check_failed_start():
+        aclose = AsyncMock()
+        monkeypatch.setattr(vault_obs_srv, "aclose", aclose)
+        monkeypatch.setattr(operator_notes, "_root", str(tmp_path))
+        monkeypatch.setattr(serve.self_check, "check_database", AsyncMock(return_value=SimpleNamespace(status="ok")))
+        monkeypatch.setattr(db, "init_pool", AsyncMock(side_effect=OSError("boom")))
+        monkeypatch.setattr(db, "close_pool", AsyncMock())
+        ops = OpsConfig(runtime_root=tmp_path, path=tmp_path / "ops.toml", keeper_mode=KeeperMode.OFF)
+        with pytest.raises(OSError, match="boom"):
+            await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path)
+        aclose.assert_awaited_once()
+
+    asyncio.run(check_failed_start())
+
+    # 2. Graceful shutdown path wires await vault_obs_srv.aclose() before close_pool().
+    import inspect
+
+    source = inspect.getsource(serve._run_agent_system_watched)
+    shut_down_section = source.split("async def shut_down() -> None:", 1)[1].split("async def clean_up_failed_start()", 1)[0]
+    assert "await vault_obs_srv.aclose()" in shut_down_section
+    assert shut_down_section.index("await vault_obs_srv.aclose()") < shut_down_section.index("await close_pool()")

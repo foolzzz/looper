@@ -369,7 +369,14 @@ def test_rich_posts_and_unsupported_types_through_the_cli_event_stream(
             await adapter.stop()
             await bus.shutdown()
 
-    by_id = {m.payload["channel_context"]["message_id"]: m for m in asyncio.run(main())}
+    messages = asyncio.run(main())
+    dm_ids = [
+        m.payload["channel_context"]["message_id"]
+        for m in messages
+        if m.payload["channel_context"]["chat_id"] == "oc_dm"
+    ]
+    assert dm_ids == ["om_post", "om_image", "om_file"]
+    by_id = {m.payload["channel_context"]["message_id"]: m for m in messages}
     direct, group, image, file = (by_id["om_post"], by_id["om_group_post"], by_id["om_image"], by_id["om_file"])
     assert direct.payload["text"] == (
         'Weekly\n**Hello** [Spec](https://example.com/spec)\n[image 1]\n\n'

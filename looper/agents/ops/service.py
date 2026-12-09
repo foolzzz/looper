@@ -15,11 +15,13 @@ to ``call``.
   added to the turn's reply. Subsequent user messages in that chat start
   with a note naming its stable ``confirmation_id``; ``looper_confirm`` may
   run it with the exact arguments it was asked with within
-  ``CONFIRMATION_TTL_SECONDS`` (10 minutes). Intervening read-only
-  clarification turns retain the pending confirmation; it clears immediately
-  on confirmation, explicit cancellation/rejection, a stopped turn, a
-  mutating turn, outside content entering the turn, replacement by a newer
-  confirmation, session reset, or expiry after 600s. Confirmations live in
+  ``CONFIRMATION_TTL_SECONDS`` (10 minutes). By default, a pending
+  confirmation lapses when the answering user turn ends; it is retained across
+  a read-only clarification turn only when the model explicitly calls
+  ``looper_confirm(action="hold")`` in that turn (and no writes, outside
+  content, non-operator/API-client actor, stop, replacement, session reset, or
+  expiry after 600s occur). ``looper_confirm(action="cancel")`` clears it
+  immediately. Confirmations live in
   memory: a restart drops them, and the user is asked again; with card buttons
   on (``card_actions``) each is also a ``card_actions`` row, which a restart
   brings back (``restore_confirmations``), the reply carries it as a card with
@@ -47,7 +49,6 @@ import hmac
 import json
 import logging
 import os
-import re
 import secrets
 import subprocess
 import sys
@@ -108,18 +109,6 @@ TAINTING_TOOLS = frozenset({"looper_task_create", "looper_task_instruct", "loope
 CALLS_KEPT = 4096  # the tool_use ids the hook can place in their turn
 CONFIRMATION_TTL_SECONDS = 600
 CONFIRMATION_SECONDS = CONFIRMATION_TTL_SECONDS
-# Explicit user cancellation/rejection phrases that clear a waiting confirmation at end of turn.
-# Questions (containing '?' / '？' or ending in interrogative particles) never match.
-_EXPLICIT_REJECTION = re.compile(
-    r"^(?:"
-    r"(?:取消|算了|不用了?|不要(?:了|改|删|取消|启用|运行|执行|建|做)?|不执行|"
-    r"别(?:改|删|取消|启用|运行|执行|建|做)|先不(?:要|改|删|取消|启用|运行|执行|建|做)?|"
-    r"放弃|拒绝|撤销|等等[，,\s]*(?:先)?不(?:要|改|删|取消|启用|运行|执行))"
-    r"|(?:cancel|abort|never\s*mind|nevermind|no(?:\s+thanks)?|"
-    r"don['’]?t(?:\s+do\s+it)?|reject|decline|skip\s+it|forget\s+it)\b"
-    r")",
-    re.IGNORECASE,
-)
 # The tools that write a text of later runs' system prompts, and so ask first after outside content (``prompt_fields``).
 PROMPT_TEXT_TOOLS = frozenset({"looper_projects", "looper_agent_profiles", "looper_settings"})
 # How long a write call waits for the tool_use of its turn's stream that it matches (the event may trail the call).
@@ -133,11 +122,17 @@ PROBE_TIMEOUT_SECONDS = 20
 
 CONFIRM = Tool(
     name=CONFIRM_TOOL,
-    description="Run the operation the user was asked to confirm, when the user's message you answer confirms it; "
-                "the note before that message gives its confirmation_id. It runs as it was asked, unchanged.",
+    description="Act on the operation the user was asked to confirm, using the confirmation_id from the note before "
+                "the user's message. action=\"confirm\" (default) runs the confirmed operation unchanged; "
+                "action=\"hold\" keeps it waiting across a read-only clarification turn; action=\"cancel\" cancels "
+                "it when declined.",
     schema={"type": "object", "required": ["confirmation_id"], "additionalProperties": False,
-            "properties": {"confirmation_id": {"type": "string", "minLength": 1}}},
+            "properties": {
+                "confirmation_id": {"type": "string", "minLength": 1},
+                "action": {"type": "string", "enum": ["confirm", "hold", "cancel"]},
+            }},
     risk=Risk.HIGH,
+    read_actions=frozenset({"hold", "cancel"}),
     run=lambda call: _never(),
 )
 
@@ -177,6 +172,9 @@ class _Pending:
     impact: str = ""  # what it does, as the block says it
     session_key: str | None = None
     turn_wrote: bool = False  # whether the currently answering turn executed a non-read tool
+    held_turn: str | None = None  # message_id of the answering turn that explicitly held this confirmation
+    outside_at_ask: tuple[str, ...] = ()  # outside-content marks already present when confirmation was asked
+    leads_seq_at_ask: int = 0  # ManagerOps._leads_seq when confirmation was asked
 
 
 # The Manager's tools (a task's Planner has its own, ``ops.planner``).
@@ -320,6 +318,7 @@ class ManagerOps:
         # its parent call's turn), which places the hook's call in its own turn.
         self._call_turns: OrderedDict[str, str] = OrderedDict()
         self._leads_session: str | None = None  # the session that found leads ('' when none has; None: not read)
+        self._leads_seq: int = 0  # incremented each time _found_leads marks leads in this process
         self._call_seen = asyncio.Event()
 
     @property
@@ -732,12 +731,18 @@ class ManagerOps:
                 if _not_operator(turn) or turn.client_id is not None:
                     self._lapse(self._pending.pop(turn.chat_key, None))
                     raise _OperatorOnly(turn)
+                action = arguments.get("action") or "confirm"
+                if action == "cancel":
+                    return await self._cancel_confirmation_call(arguments["confirmation_id"], turn, resolved_session)
+                if action == "hold":
+                    return await self._hold_confirmation_call(arguments["confirmation_id"], turn, resolved_session)
                 return await self._confirm(arguments["confirmation_id"], turn, resolved_session)
             if risk is not Risk.READ and turn.autonomous:
                 raise OpError(ErrorCode.NEEDS_USER_TURN, "Looper changes things only in a turn that answers a user's "
                                                          "message; tell the user what you would do instead")
             if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
+            leads_seq_at_ask = self._leads_seq
             outside = (await self._outside_content(turn)
                        if risk is not Risk.READ and (tool.name in PROMPT_TEXT_TOOLS or tool.name == attention_ack_tools.ACK_TOOL)
                        else ())
@@ -751,7 +756,8 @@ class ManagerOps:
                 if _not_operator(turn) or (turn.client_id is not None and self._scope.manager_id != DEFAULT_MANAGER_ID):
                     raise _OperatorOnly(turn)
                 pending = self._ask(tool, arguments, impact, turn, confirmation=call.confirmation,
-                                    session_key=resolved_session)
+                                    session_key=resolved_session,
+                                    outside_at_ask=outside, leads_seq_at_ask=leads_seq_at_ask)
                 await self._card(pending, turn)
                 action_id = await self._record(turn, tool, arguments, risk, "needs_confirmation",
                                                confirmation_id=pending.id)
@@ -888,7 +894,8 @@ class ManagerOps:
                                              "asked; run the tool again to ask again")
         if ((pending.tool.name in PROMPT_TEXT_TOOLS or pending.tool.name == attention_ack_tools.ACK_TOOL)
                 and not pending.confirmation.get(prompt_fields.QUOTES)
-                and await self._outside_content(turn)):
+                and (bool(set(await self._outside_content(turn)) - set(pending.outside_at_ask))
+                     or self._leads_seq != pending.leads_seq_at_ask)):
             del self._pending[turn.chat_key]
             self._lapse(pending)
             raise OpError(ErrorCode.EXPIRED,
@@ -927,6 +934,77 @@ class ManagerOps:
         await self._finish_card(pending, "ok")
         if watch.shown is not None and isinstance(result, dict):
             result.setdefault("shown_to_user", watch.shown)
+        return {"status": "ok", "result": result}
+
+    async def _cancel_confirmation_call(
+        self, confirmation_id: str, turn: Turn, session_key: str = MAIN_SESSION,
+    ) -> dict[str, Any]:
+        if turn.autonomous:
+            raise OpError(ErrorCode.NEEDS_USER_TURN, "only the user's own message cancels a pending confirmation")
+        pending = self._pending.get(turn.chat_key)
+        if pending is None or pending.id != confirmation_id:
+            if confirmation_id in self._pressed:
+                raise OpError(ErrorCode.CONFLICT, f"the user already answered confirmation {confirmation_id} with "
+                                                  "its card's buttons; it does not run again")
+            raise OpError(ErrorCode.NOT_FOUND, f"no operation waits for confirmation {confirmation_id} in this chat; "
+                                               "run the tool again to ask the user")
+        if turn.principal is not None and (pending.session_key != session_key or pending.asker is None
+                                           or pending.asker.sender != turn.sender):
+            del self._pending[turn.chat_key]
+            self._lapse(pending)
+            raise _NotInitiator(turn)
+        if pending.answer_turn != turn.message_id or self._clock() - pending.at > CONFIRMATION_TTL_SECONDS:
+            del self._pending[turn.chat_key]
+            self._lapse(pending)
+            raise OpError(ErrorCode.EXPIRED, f"confirmation {confirmation_id} lapsed: it is valid for "
+                                             f"{CONFIRMATION_TTL_SECONDS // 60} minutes in a user turn after it was "
+                                             "asked; run the tool again to ask again")
+        self.cancel_confirmation(turn.chat_key)
+        result = {"confirmation_id": confirmation_id, "status": "cancelled"}
+        await self._record(turn, CONFIRM, {"confirmation_id": confirmation_id, "action": "cancel"}, Risk.READ, "ok",
+                           result=result, confirmation_id=confirmation_id, initiator=pending.asker)
+        return {"status": "ok", "result": result}
+
+    async def _hold_confirmation_call(
+        self, confirmation_id: str, turn: Turn, session_key: str = MAIN_SESSION,
+    ) -> dict[str, Any]:
+        if turn.autonomous:
+            raise OpError(ErrorCode.NEEDS_USER_TURN, "only the user's own message holds a pending confirmation")
+        pending = self._pending.get(turn.chat_key)
+        if pending is None or pending.id != confirmation_id:
+            if confirmation_id in self._pressed:
+                raise OpError(ErrorCode.CONFLICT, f"the user already answered confirmation {confirmation_id} with "
+                                                  "its card's buttons; it does not run again")
+            raise OpError(ErrorCode.NOT_FOUND, f"no operation waits for confirmation {confirmation_id} in this chat; "
+                                               "run the tool again to ask the user")
+        if turn.principal is not None and (pending.session_key != session_key or pending.asker is None
+                                           or pending.asker.sender != turn.sender):
+            del self._pending[turn.chat_key]
+            self._lapse(pending)
+            raise _NotInitiator(turn)
+        if turn.outside:
+            del self._pending[turn.chat_key]
+            self._lapse(pending)
+            raise OpError(ErrorCode.FORBIDDEN,
+                          f"confirmation {confirmation_id} cannot be held in a turn that read outside content; "
+                          "run the tool again to ask the user")
+        if pending.turn_wrote:
+            del self._pending[turn.chat_key]
+            self._lapse(pending)
+            raise OpError(ErrorCode.FORBIDDEN,
+                          f"confirmation {confirmation_id} cannot be held in a turn that already made changes; "
+                          "run the tool again to ask the user")
+        if pending.answer_turn != turn.message_id or self._clock() - pending.at > CONFIRMATION_TTL_SECONDS:
+            del self._pending[turn.chat_key]
+            self._lapse(pending)
+            raise OpError(ErrorCode.EXPIRED, f"confirmation {confirmation_id} lapsed: it is valid for "
+                                             f"{CONFIRMATION_TTL_SECONDS // 60} minutes in a user turn after it was "
+                                             "asked; run the tool again to ask again")
+        pending.held_turn = turn.message_id
+        remaining = max(0, int(CONFIRMATION_TTL_SECONDS - (self._clock() - pending.at)))
+        result = {"confirmation_id": confirmation_id, "status": "held", "expires_in_seconds": remaining}
+        await self._record(turn, CONFIRM, {"confirmation_id": confirmation_id, "action": "hold"}, Risk.READ, "ok",
+                           result=result, confirmation_id=confirmation_id, initiator=pending.asker)
         return {"status": "ok", "result": result}
 
     async def _run_confirmed(self, pending: _Pending, turn: Turn, watch: receipts.Watch | None = None) -> Any:
@@ -987,7 +1065,8 @@ class ManagerOps:
             payload: dict[str, Any] = {"chat_key": list(turn.chat_key), "tool": pending.tool.name,
                                        "block": pending.block, "impact": pending.impact, "asked_in": pending.asked_in,
                                        "turn": _turn_record(turn), "card": card.to_dict(),
-                                       "session_key": pending.session_key}
+                                       "session_key": pending.session_key,
+                                       "outside_at_ask": list(pending.outside_at_ask)}
             if (db_actions.masked(pending.arguments) == pending.arguments
                     and db_actions.masked(pending.confirmation) == pending.confirmation):
                 payload.update(arguments=pending.arguments, confirmation=pending.confirmation)
@@ -1108,17 +1187,20 @@ class ManagerOps:
                 await db_cards.lapse([row["token"]])
                 continue
             self._lapse(self._pending.get(key))  # type: ignore[arg-type]
+            outside_at_ask = tuple(item for item in (payload.get("outside_at_ask") or ()) if isinstance(item, str))
             self._pending[key] = _Pending(  # type: ignore[index]
                 id=row["subject"], tool=tool, arguments=dict(payload["arguments"]), block=str(payload["block"]),
                 asked_in=payload.get("asked_in"), at=self._clock() - float(row["age"]),
                 confirmation=dict(payload.get("confirmation") or {}), card=row["token"],
                 asker=_turn_from(payload.get("turn") or {}), impact=str(payload.get("impact") or payload["block"]),
-                session_key=payload.get("session_key"))
+                session_key=payload.get("session_key"), outside_at_ask=outside_at_ask,
+                leads_seq_at_ask=self._leads_seq)
             restored += 1
         return restored
 
     def _ask(self, tool: Tool, arguments: dict[str, Any], impact: str, turn: Turn, *,
-             confirmation: dict[str, Any], session_key: str | None = None) -> _Pending:
+             confirmation: dict[str, Any], session_key: str | None = None,
+             outside_at_ask: tuple[str, ...] = (), leads_seq_at_ask: int = 0) -> _Pending:
         """Register ``tool``'s call for the user to confirm, replacing the chat's earlier one, and show it."""
         earlier = self._pending.pop(turn.chat_key, None)
         self._lapse(earlier)
@@ -1130,7 +1212,8 @@ class ManagerOps:
             block = QuotingBlock(block)
         pending = _Pending(id=f"c-{uuid.uuid4().hex[:12]}", tool=tool, arguments=arguments, block=block,
                            asked_in=turn.message_id, at=self._clock(), confirmation=dict(confirmation),
-                           asker=turn, impact=impact, session_key=session_key)
+                           asker=turn, impact=impact, session_key=session_key,
+                           outside_at_ask=outside_at_ask, leads_seq_at_ask=leads_seq_at_ask)
         self._pending[turn.chat_key] = pending
         while len(self._pending) > CONFIRMATION_CHATS:
             self._lapse(self._pending.pop(next(iter(self._pending))))
@@ -1498,8 +1581,8 @@ class ManagerOps:
 
     def _begin_turn(self, turn: Turn, binding: str | None = None, *, session_key: str = MAIN_SESSION) -> str:
         """``turn`` runs now; the note its message starts with when an operation in its chat waits for the user's
-        word ('' otherwise). Intervening read-only turns retain the pending confirmation for up to
-        ``CONFIRMATION_TTL_SECONDS`` until confirmed, cancelled, replaced, mutated past, or expired.
+        word ('' otherwise). A waiting confirmation lapses when this turn ends unless the model explicitly holds it
+        via ``looper_confirm(action="hold")`` across a read-only clarification turn within ``CONFIRMATION_TTL_SECONDS``.
 
         A turn begun again after it ended is live again, and its calls run; one the user stopped stays stopped."""
         cost_manager.begin_turn(turn)
@@ -1524,11 +1607,13 @@ class ManagerOps:
             return ""
         pending.answer_turn = turn.message_id
         pending.turn_wrote = False
+        pending.held_turn = None
         return (f"[Looper] Your last reply in this chat asked the user to confirm an operation ({pending.tool.name}, "
                 f"confirmation_id {pending.id}); Looper showed them:\n{pending.block}\nIf the message below confirms "
-                f"it, call {CONFIRM_TOOL} with that confirmation_id. Otherwise do not: it stays valid for up to "
-                f"{CONFIRMATION_TTL_SECONDS // 60} minutes across read-only clarification turns until confirmed, "
-                "cancelled, replaced, or expired.")
+                f"it, call {CONFIRM_TOOL} with that confirmation_id. If the user asks a clarifying question before "
+                f"deciding, call {CONFIRM_TOOL} with that confirmation_id and action=\"hold\" to keep it waiting "
+                f"(up to {CONFIRMATION_TTL_SECONDS // 60} minutes). Otherwise it lapses when this turn ends (or pass "
+                f"action=\"cancel\" when declined).")
 
     def stop_turn(self, turn: Turn) -> None:
         """The user stopped ``turn``: its calls still under way run no further, and the confirmation it asked, if
@@ -1544,8 +1629,8 @@ class ManagerOps:
                     turn.blocks.remove(pending.block)
 
     def end_turn(self, turn: Turn) -> None:
-        """``turn`` is over: retain a waiting confirmation across intervening read-only turns within
-        ``CONFIRMATION_TTL_SECONDS``, and lapse it on expiry, explicit rejection, write activity, or outside content."""
+        """``turn`` is over: lapse a waiting confirmation by default; retain it only when explicitly held in this
+        read-only operator turn within ``CONFIRMATION_TTL_SECONDS`` without writes, outside content, or an API client."""
         cost_manager.end_turn(turn)
         if turn.state is TurnState.ANSWERING:
             turn.state = TurnState.ENDED
@@ -1558,15 +1643,17 @@ class ManagerOps:
                 del self._session_turns[key]
         pending = self._pending.get(turn.chat_key)
         if pending is not None and not turn.autonomous and pending.answer_turn == turn.message_id:
-            if (self._clock() - pending.at > CONFIRMATION_TTL_SECONDS
-                    or pending.turn_wrote
-                    or bool(turn.outside)
-                    or _not_operator(turn)
-                    or _is_explicit_rejection(turn)):
+            if (pending.held_turn == turn.message_id
+                    and self._clock() - pending.at <= CONFIRMATION_TTL_SECONDS
+                    and not pending.turn_wrote
+                    and not turn.outside
+                    and not _not_operator(turn)
+                    and turn.client_id is None):
+                pending.answer_turn = None
+                pending.held_turn = None
+            else:
                 del self._pending[turn.chat_key]
                 self._lapse(pending)
-            else:
-                pending.answer_turn = None
 
     def cancel_confirmation(self, chat_key: tuple[str | None, str | None, str | None]) -> bool:
         """Explicitly clear and lapse any waiting confirmation for ``chat_key``."""
@@ -1625,6 +1712,7 @@ class ManagerOps:
             raise OpError(ErrorCode.UNAVAILABLE, "Looper could not record that this session found leads, so it does "
                                                  "not show them; tell the user, and try again later") from exc
         self._leads_session = session
+        self._leads_seq += 1
 
     async def _session_found_leads(self) -> bool:
         """Whether the session the Manager's turn runs in found leads (``_found_leads``)."""
@@ -1941,16 +2029,6 @@ async def _who(turn: Turn) -> Any:
 
 def _message(turn: Turn) -> str:
     return str((turn.envelope.payload.get("text") if turn.envelope is not None else "") or "")
-
-
-def _is_explicit_rejection(turn: Turn) -> bool:
-    """Whether ``turn``'s user message explicitly cancels or rejects a waiting confirmation (never a question)."""
-    text = _message(turn).strip()
-    if not text or "?" in text or "？" in text:
-        return False
-    if text.rstrip("。!！. ").endswith(("吗", "呢")):
-        return False
-    return _EXPLICIT_REJECTION.match(text) is not None
 
 
 async def operator_call(turn: Turn) -> bool:

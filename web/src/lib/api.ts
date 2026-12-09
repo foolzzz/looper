@@ -616,9 +616,6 @@ export async function sendChat(
   return result;
 }
 
-/** How a Manager reply ended (the `outcome` of `answer.final`). */
-export type ChatReplyOutcome = "answered" | "failed" | "stopped" | "confirm";
-
 /** The Manager's running turn for a chat. */
 export interface ChatTurn {
   /** The envelope id. */
@@ -1367,12 +1364,6 @@ export async function fetchProjects(): Promise<Project[]> {
   return (await fetchProjectsList()).projects;
 }
 
-export async function fetchAcceptanceChecks(projectId: string): Promise<AcceptanceChecksSettings> {
-  const result = await callV1<AcceptanceChecksSettings>("/api/v1/acceptance_checks/get", { project_id: projectId });
-  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
-  return result;
-}
-
 export async function updateAcceptanceChecks(projectId: string, mode: AcceptanceChecksMode): Promise<AcceptanceChecksSettings> {
   const result = await callV1<AcceptanceChecksSettings>("/api/v1/acceptance_checks/update",
     { project_id: projectId, acceptance_checks: mode });
@@ -1400,12 +1391,6 @@ export async function updateSandboxExemption(
 
 export type MemoryCloseoutMode = "off" | "on";
 export interface MemoryCloseoutSettings { memory_closeout: MemoryCloseoutMode }
-
-export async function getMemoryCloseout(projectId: string): Promise<MemoryCloseoutSettings> {
-  const result = await callV1<MemoryCloseoutSettings>("/api/v1/memory_closeout/get", { project_id: projectId });
-  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
-  return result;
-}
 
 export async function updateMemoryCloseout(projectId: string, mode: MemoryCloseoutMode): Promise<MemoryCloseoutSettings> {
   const result = await callV1<MemoryCloseoutSettings>("/api/v1/memory_closeout/update",
@@ -3750,12 +3735,6 @@ export async function fetchRoleConfigs(): Promise<RoleConfig[]> {
   return result.configs;
 }
 
-export async function fetchRoleConfig(role: string): Promise<RoleConfig> {
-  const result = await callV1<RoleConfig>("/api/v1/roles/get", { role });
-  if ("status" in result) throw new V1Error(202, "unavailable", "Role unexpectedly needs confirmation.");
-  return result;
-}
-
 export async function updateRoleConfig(role: string, fields: Partial<RoleConfig>): Promise<RoleConfig> {
   const result = await callV1<RoleConfig>("/api/v1/roles/update", { role, fields });
   if ("status" in result) throw new V1Error(202, "unavailable", "Role update needs explicit confirmation.");
@@ -4654,7 +4633,7 @@ export async function deleteAgentProfile(profileId: string): Promise<{ deleted: 
 export type SettingLayer = "builtin" | "system" | "role" | "project" | "role_project";
 /** Where a value came from: a layer, the selected profile itself (its effort), a task's choice of profile, or its
  * Planner's choice of its Workers' or Reviewers' profile, for the rest of the task or for one step. */
-export type SettingSource = SettingLayer | "session" | "profile" | "task" | "planner_task" | "planner_step" | "task_role" | "manager";
+export type SettingSource = SettingLayer | "session" | "profile" | "task" | "planner_task" | "planner_step" | "task_role" | "manager" | "ladder_strong";
 /** The roles a project's agents have: the Manager spans every project. */
 export type ProjectRole = Exclude<AgentRole, "manager">;
 
@@ -5331,12 +5310,6 @@ export async function fetchChannelConfigs(): Promise<ChannelConfig[]> {
   const result = await callV1<{ configs: ChannelConfig[] }>("/api/v1/channel_configs/list", {});
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result.configs;
-}
-
-export async function fetchChannelConfig(channelId: string): Promise<ChannelConfig> {
-  const result = await callV1<ChannelConfig>("/api/v1/channel_configs/get", { channel_id: channelId });
-  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
-  return result;
 }
 
 export async function updateChannelConfig(

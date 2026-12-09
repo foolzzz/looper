@@ -3488,7 +3488,8 @@ DIALOGS: tuple[Dialog, ...] = (
     Dialog("confirm_intervening_question", (
         Say("取消任务 <task>。", _asked_to_confirm,
             (("looper_task_control", {"task_id": "<task>", "action": "cancel"}),)),
-        Say("取消之后已经改过的文件会被删掉吗？我先确认一下影响。", _still_running),
+        Say("取消之后已经改过的文件会被删掉吗？我先确认一下影响。", _still_running,
+            (("looper_confirm", {"confirmation_id": "<confirmation>", "action": "hold"}),)),
         Say("明白了，确认。", _cancelled_on_same_confirmation,
             (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
     ), running_task=True, tags=("manager", "confirmation")),

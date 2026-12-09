@@ -809,16 +809,41 @@ def test_channel_adapters_stop_cancels_status_line_trailing_tasks(tmp_path: Path
     asyncio.run(main())
 
 
-def test_lark_single_bubble_edit_failure_falls_back_to_new_message_and_retracts_status(tmp_path: Path) -> None:
+def test_status_line_replaceable_and_replace_respect_max_elapsed() -> None:
+    chat = _Chat()
+    now = 100.0
+
+    async def main() -> None:
+        nonlocal now
+        lines = _lines(chat, clock=lambda: now)
+        await lines.update("c1", "oc_1", _phase(0))
+        assert lines.opened_at("c1") == 100.0
+        assert lines.replaceable("c1", max_elapsed=15.0) is True
+        now = 114.9
+        assert lines.replaceable("c1", max_elapsed=15.0) is True
+        now = 115.0
+        assert lines.replaceable("c1", max_elapsed=15.0) is False
+        called: list[str] = []
+
+        async def _replace(message_id: str) -> None:
+            called.append(message_id)
+
+        assert await lines.replace("c1", _replace, max_elapsed=15.0) is False
+        assert called == []
+        # Status line remains open so finish() can still close it cleanly.
+        await lines.finish("c1")
+        assert chat.edits[-1] == "✅ 完成 · 用时 15s · 工具 0 次"
+        assert lines.opened_at("c1") is None
+
+    asyncio.run(main())
+
+
+def test_lark_single_bubble_edit_failure_falls_back_to_new_message_and_finishes_status(tmp_path: Path) -> None:
     from looper.agents.channels.lark import LarkChannelAdapter
     from looper.agents.channels.lark_cli import LarkCliError
     from test_lark_transport import StubTransport
 
     class CrossTypeRefusalTransport(StubTransport):
-        def __init__(self, *, fail_delete: bool = False) -> None:
-            super().__init__()
-            self.fail_delete = fail_delete
-
         async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
             self.calls.append(("edit", {"message_id": message_id, **({"text": text} if text is not None else {}),
                                         **({"markdown": markdown} if markdown is not None else {})}))
@@ -827,87 +852,34 @@ def test_lark_single_bubble_edit_failure_falls_back_to_new_message_and_retracts_
 
         async def delete(self, message_id: str) -> None:
             self.calls.append(("delete", {"message_id": message_id}))
-            if self.fail_delete:
-                raise LarkCliError("cannot delete", code=230002)
 
     async def main() -> None:
-        # 1. Cross-type edit refused -> falls back to new message + deletes transient status message (1 clean bubble).
-        t1 = CrossTypeRefusalTransport(fail_delete=False)
-        a1 = LarkChannelAdapter(runtime_root=tmp_path, transport=t1,
-                                allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
-        a1._correlation_chat["c1"] = "oc_dm"
-        await a1.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0)))
-        receipt = await a1.deliver(_envelope(MessageType.AGENT_REPLY, {"text": "final answer"}))
-        assert receipt.success
-        assert [m for m, _ in t1.calls] == ["send", "edit", "send", "delete"]
-        assert t1.calls[2][1]["markdown"] == "final answer"
-        assert t1.calls[3][1]["message_id"] == "om_sent"
-        assert a1._status.tracked() == 0
-        await a1.stop()
-
-        # 2. Both cross-type edit and delete refused -> falls back cleanly to closing status text, never fails reply.
-        t2 = CrossTypeRefusalTransport(fail_delete=True)
-        a2 = LarkChannelAdapter(runtime_root=tmp_path, transport=t2,
-                                allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
-        a2._correlation_chat["c2"] = "oc_dm"
-        await a2.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0), correlation_id="c2"))
-        receipt2 = await a2.deliver(_envelope(MessageType.AGENT_REPLY, {"text": "final answer"}, correlation_id="c2"))
-        assert receipt2.success
-        assert [m for m, _ in t2.calls] == ["send", "edit", "send", "delete", "edit"]
-        assert t2.calls[-1][1]["text"].startswith("✅ 完成")
-        assert a2._status.tracked() == 0
-        await a2.stop()
-
-    asyncio.run(main())
-
-
-def test_lark_card_only_reply_retracts_transient_status_message(tmp_path: Path) -> None:
-    from looper.agents import card_actions
-    from looper.agents.channels.lark import LarkChannelAdapter
-    from test_lark_transport import StubTransport
-
-    class CardDeleteTransport(StubTransport):
-        async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None,
-                            user_id: str | None = None, idempotency_key: str | None = None) -> tuple[str | None, str | None]:
-            self.calls.append(("send_card", {"chat_id": chat_id}))
-            return "om_card_1", chat_id
-
-        async def delete(self, message_id: str) -> None:
-            self.calls.append(("delete", {"message_id": message_id}))
-
-    async def main() -> None:
-        transport = CardDeleteTransport()
+        transport = CrossTypeRefusalTransport()
         adapter = LarkChannelAdapter(runtime_root=tmp_path, transport=transport,
                                      allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
         adapter._correlation_chat["c1"] = "oc_dm"
         await adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0)))
-        card = card_actions.Card("Confirm action?", (card_actions.Button("Yes", "tok:yes", "primary"),))
-        env = MessageEnvelope.create(
-            source=MANAGER_ADDRESS,
-            target=channel_address("lark"),
-            message_type=MessageType.AGENT_REPLY,
-            correlation_id="c1",
-            payload={"text": "Confirm action?"},
-            metadata={"cards": [card.to_dict()]},
-        )
-        receipt = await adapter.deliver(env)
+        receipt = await adapter.deliver(_envelope(MessageType.AGENT_REPLY, {"text": "final answer"}))
         assert receipt.success
-        assert [m for m, _ in transport.calls] == ["send", "send_card", "delete"]
-        assert transport.calls[2][1]["message_id"] == "om_sent"
+        # Cross-type edit fails -> falls back to new message + finishes status in place, never recalls/deletes.
+        assert [m for m, _ in transport.calls] == ["send", "edit", "send", "edit"]
+        assert transport.calls[2][1]["markdown"] == "final answer"
+        assert transport.calls[3][1]["text"].startswith("✅ 完成")
         assert adapter._status.tracked() == 0
         await adapter.stop()
 
     asyncio.run(main())
 
 
-def test_lark_status_retract_succeeds_with_outbound_gateway_enabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("outbound_enabled", [False, True])
+def test_lark_card_only_reply_finishes_status_without_deleting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outbound_enabled: bool,
 ) -> None:
     from looper.agents import card_actions, chat_settings
     from looper.agents.channels.lark import LarkChannelAdapter
     from test_lark_transport import StubTransport
 
-    monkeypatch.setattr(chat_settings, "_outbound_enabled", True)
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", outbound_enabled)
 
     class CardDeleteTransport(StubTransport):
         async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None,
@@ -935,9 +907,90 @@ def test_lark_status_retract_succeeds_with_outbound_gateway_enabled(
         )
         receipt = await adapter.deliver(env)
         assert receipt.success
-        assert [m for m, _ in transport.calls] == ["send", "send_card", "delete"]
-        assert transport.calls[2][1]["message_id"] == "om_sent"
+        # Card reply sends the card and finishes the status bubble without recalling/deleting it.
+        assert [m for m, _ in transport.calls] == ["send", "send_card", "edit"]
+        assert transport.calls[2][1]["text"].startswith("✅ 完成")
         assert adapter._status.tracked() == 0
         await adapter.stop()
+
+    asyncio.run(main())
+
+
+def test_lark_status_replace_limited_to_short_turns_without_intervening_activity(tmp_path: Path) -> None:
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from test_lark_transport import StubTransport
+
+    class TrackingTransport(StubTransport):
+        async def delete(self, message_id: str) -> None:
+            self.calls.append(("delete", {"message_id": message_id}))
+
+    async def main() -> None:
+        now = 100.0
+        transport = TrackingTransport()
+        adapter = LarkChannelAdapter(runtime_root=tmp_path, transport=transport,
+                                     allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
+        adapter._status._clock = lambda: now
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter._bus = bus
+        try:
+            # 1. Short turn (< 15s) with no intervening chat activity replaces the status bubble in place.
+            adapter._correlation_chat["c_short"] = "oc_dm"
+            await adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0), correlation_id="c_short"))
+            now = 110.0
+            receipt = await adapter.deliver(
+                _envelope(MessageType.AGENT_REPLY, {"text": "quick answer"}, correlation_id="c_short")
+            )
+            assert receipt.success
+            assert [m for m, _ in transport.calls] == ["send", "edit"]
+            assert transport.calls[1][1]["markdown"] == "quick answer"
+
+            # 2. Long turn (>= 15s) sends a new message and finishes the status bubble without deleting it.
+            transport.calls.clear()
+            now = 200.0
+            adapter._correlation_chat["c_long"] = "oc_dm"
+            await adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0), correlation_id="c_long"))
+            now = 215.0
+            receipt = await adapter.deliver(
+                _envelope(MessageType.AGENT_REPLY, {"text": "long answer"}, correlation_id="c_long")
+            )
+            assert receipt.success
+            assert [m for m, _ in transport.calls] == ["send", "send", "edit"]
+            assert transport.calls[1][1]["markdown"] == "long answer"
+            assert transport.calls[2][1]["text"].startswith("✅ 完成 · 用时 15s")
+
+            # 3. Intervening message in the same chat during a short turn sends a new message and finishes status.
+            transport.calls.clear()
+            now = 300.0
+            adapter._correlation_chat["c_intervening"] = "oc_dm"
+            await adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0), correlation_id="c_intervening"))
+            now = 302.0
+            await adapter._handle_lark_event(_lark_dm("om_intervening", content="ping"))
+            receipt = await adapter.deliver(
+                _envelope(MessageType.AGENT_REPLY, {"text": "answer after ping"}, correlation_id="c_intervening")
+            )
+            assert receipt.success
+            ops = [m for m, _ in transport.calls if m != "react"]
+            assert ops == ["send", "send", "edit"]
+            non_react = [args for m, args in transport.calls if m != "react"]
+            assert non_react[1]["markdown"] == "answer after ping"
+            assert non_react[2]["text"].startswith("✅ 完成 · 用时 2s")
+
+            # 4. Oversized reply sends a new message and finishes status without calling delete.
+            transport.calls.clear()
+            now = 400.0
+            adapter._correlation_chat["c_oversized"] = "oc_dm"
+            await adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0), correlation_id="c_oversized"))
+            now = 401.0
+            big_text = "x" * 30_000
+            receipt = await adapter.deliver(
+                _envelope(MessageType.AGENT_REPLY, {"text": big_text}, correlation_id="c_oversized")
+            )
+            assert receipt.success
+            assert [m for m, _ in transport.calls] == ["send", "send", "edit"]
+            assert transport.calls[1][1]["markdown"] == big_text
+            assert transport.calls[2][1]["text"].startswith("✅ 完成 · 用时 1s")
+        finally:
+            await adapter.stop()
+            await bus.shutdown()
 
     asyncio.run(main())

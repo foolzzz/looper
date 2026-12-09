@@ -130,16 +130,6 @@ def project_background(raw: Any) -> str:
     return text
 
 
-def json_object(body: bytes) -> dict[str, Any]:
-    try:
-        data = json.loads(body.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        raise RequestError(HTTP_400, "invalid JSON body") from None
-    if not isinstance(data, dict):
-        raise RequestError(HTTP_400, "body must be a JSON object")
-    return data
-
-
 def project_view(row: dict[str, Any], *, include_knowledge_dir: bool = False) -> dict[str, Any]:
     return {
         "project_id": row["id"],
@@ -1756,6 +1746,7 @@ SOURCE_WORDS = {
     Layer.PLANNER_TASK: "规划者为本任务剩下的步骤所选",
     Layer.PLANNER_STEP: "规划者为这一步所选",
     Layer.TASK: "本任务",
+    Layer.LADDER_STRONG: "升级阶梯强模型",
 }
 START_QUESTION = "现在开始吗？回复「开始」就会启动；也可以稍后在 Tasks 页面点 Start。"
 

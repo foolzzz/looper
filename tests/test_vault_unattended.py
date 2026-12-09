@@ -91,12 +91,15 @@ def test_a_folder_that_only_shares_the_prefix_is_not_generated(backend) -> None:
 
 def test_attended_write_keeps_the_writable_rule(backend) -> None:
     make, written = backend
-    config = make(None)
+    config = make(["notes/looper"])
     _write(config, "notes/mine/x.md", attended=True)
     assert written(config, "notes/mine/x.md")
     with pytest.raises(OpError) as caught:
         _write(config, "elsewhere/x.md", attended=True)
     assert caught.value.code is ErrorCode.FORBIDDEN and not written(config, "elsewhere/x.md")
+    empty = make(None)
+    _write(empty, "notes/mine/y.md", attended=True)
+    assert written(empty, "notes/mine/y.md")
 
 
 def test_a_roles_tool_call_is_unattended(backend) -> None:
@@ -113,6 +116,13 @@ def test_a_roles_tool_call_is_unattended(backend) -> None:
                 asyncio.run(call)
             assert caught.value.code is ErrorCode.FORBIDDEN
         assert written(config, path) is ok
+    empty = make(None)
+    with pytest.raises(OpError) as caught:
+        asyncio.run(vault_ops.run_tool(
+            empty, vault_ops.WRITE, {"path": "notes/looper/z.md", "content": "text", "reason": "why"},
+            task_id="t1", who="worker", worker="w1", usage=vault_ops.VaultUsage()))
+    assert caught.value.code is ErrorCode.FORBIDDEN and "none are registered" in str(caught.value)
+    assert not written(empty, "notes/looper/z.md")
 
 
 def test_obs_srv_commit_reason_names_the_task_and_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

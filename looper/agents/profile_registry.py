@@ -721,14 +721,17 @@ def _effort(raw: Any, runtime: RuntimeSpec | None = None) -> str | None:
               tuple(level for adapter in runtimes.ADAPTERS.values() for level in adapter.effort_levels or ()))
     if adapter is not None and levels is not None and raw not in (None, "") and raw not in levels:
         if not levels:
-            raise RegistryError(f"{adapter.label} takes no effort level; leave effort empty")
-        raise RegistryError(f"{adapter.label} effort must be one of {', '.join(levels)}, or empty for the runtime's own")
+            raise RegistryError(f"{adapter.label} takes no effort level; leave effort empty", field="effort")
+        raise RegistryError(
+            f"{adapter.label} effort must be one of {', '.join(levels)}, or empty for the runtime's own",
+            field="effort",
+        )
     if levels is not None and isinstance(raw, str) and raw in levels:
         return raw
     try:
         return effort_level(raw) or None
     except SettingsError as exc:
-        raise RegistryError(str(exc)) from None
+        raise RegistryError(str(exc), field="effort") from None
 
 
 def _api_key(raw: Any) -> str:
@@ -1061,11 +1064,6 @@ def runtime_view(row: Mapping[str, Any], *, server_claude: str = "claude") -> di
         "probe_error": row["probe_error"], "builtin": row["builtin"], "profile_count": row.get("profile_count", 0),
         "created_at": row["created_at"], "updated_at": row["updated_at"],
     }
-
-
-def catalog_entries(models: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Stored catalog entries with every field (one stored before a field existed lacks it: null, unknown)."""
-    return [{**dict.fromkeys(MODEL_FIELDS), **m} for m in models]
 
 
 def provider_view(row: Mapping[str, Any], logins: Mapping[str, Mapping[str, str]] | None = None) -> dict[str, Any]:

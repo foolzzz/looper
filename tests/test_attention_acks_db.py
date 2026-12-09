@@ -419,3 +419,32 @@ def test_the_migration_creates_the_table_and_an_old_database_gets_it(monkeypatch
         assert await pool.fetchval("SELECT count(*) FROM attention_acks") == 0
 
     run_db(check, monkeypatch, timeout=60)
+
+
+def test_undo_ignores_stale_acknowledgements_marked_missing(monkeypatch):
+    async def check(pool):
+        await sup.seed(pool)
+        await schedule(pool, "s0", enabled=True, consecutive_failures=1)
+        await schedule(pool, "s1", enabled=True, consecutive_failures=1)
+        first = await ack(keys=["schedule:s0"])
+        second = await ack(keys=["schedule:s1"])
+        # s1 resolves on its own and housekeeping stamps missing_since on it.
+        await store.sweep("schedules", ["schedule:s0"], NOW, db=pool)
+        assert await store.latest_batch(db=pool) == first["batch_id"]
+        # Undoing latest skips the missing batch (s1) and restores the live one (s0).
+        undone = await attention_acks.undo(latest=True)
+        assert [row["key"] for row in undone["undone"]] == ["schedule:s0"]
+        # With only the missing s1 left, undo reports nothing to undo rather than claiming a restore.
+        assert await store.latest_batch(db=pool) is None
+        with pytest.raises(OpError) as latest_err:
+            await attention_acks.undo(latest=True)
+        assert latest_err.value.code is ErrorCode.NOT_FOUND
+        with pytest.raises(OpError) as batch_err:
+            await attention_acks.undo(batch_id=second["batch_id"])
+        assert batch_err.value.code is ErrorCode.NOT_FOUND
+        with pytest.raises(OpError) as key_err:
+            await attention_acks.undo(keys=["schedule:s1"])
+        assert key_err.value.code is ErrorCode.NOT_FOUND
+        assert await attention._undo_reply() == "没有可撤销的确认。"
+
+    run_db(check, monkeypatch, timeout=30)

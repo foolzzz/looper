@@ -1,13 +1,6 @@
 import type { ProviderNotice, SettingWarning } from "@/lib/api";
 import { callV1, V1Error } from "@/lib/v1";
 
-export type ModelUseGroup =
-  | "conversation"
-  | "task_execution"
-  | "message_processing"
-  | "review_advice"
-  | "memory";
-
 export type ModelUseFollows = "manager" | "previous_session" | "seat" | "planner";
 
 export type ModelUseGlobalLayer = "builtin" | "system" | "role";

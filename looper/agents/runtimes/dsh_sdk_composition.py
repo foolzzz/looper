@@ -28,7 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ... import child_env
-from . import RuntimeUnsupported
+from . import RuntimeUnsupported, dsh
 
 log = logging.getLogger(__name__)
 
@@ -53,7 +53,6 @@ SDK_ONLY_DISABLED = (
     "connection", "deliverable-file-references", "file-reference-local", "file-upload", "office-kit", "present",
     "schedule", "skill-office", "tool-ask-user", "tool-office", "tool-schedule", "workspace", "workspace-dependencies",
 )
-SDK_ONLY_KEPT = ("sdk-app-startup", "sdk-jsonrpc-server", "time-context")
 # Plugins that open a listener or a channel from outside to the session.
 REVERSE_CHANNEL_DISABLED = ("remote-access", "typert", "typert-loader", "typert-gateway")
 REVERSE_CHANNEL_PREFIX = "typert"
@@ -88,7 +87,6 @@ LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash", "ti
 # reads and removes it before any tool runs. (It is a different token from the gateway's: this one authenticates the
 # platform calls to the serve's agent API, the gateway's one authenticates the model requests to the gateway.)
 PLATFORM_TOKEN_FILE_ENV = "DSH_LOOPER_PLATFORM_TOKEN_FILE"
-PLATFORM_TOOL_PREFIX = "looper_"
 # The inherited descriptor that carries a launch's gateway token (see ``dsh_plugins/gateway``). Its number is the
 # only thing in the environment; the plugin removes the variable as it reads the token.
 GATEWAY_FD_ENV = "LOOPER_GATEWAY_FD"
@@ -285,7 +283,9 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     config = {
         "agent-default-model": {"provider": route, "model": model},
         "llm-deepseek": {"apiKeyEnv": key_env, "baseURL": base_url, "reasoningEffort": effort,
-                         "models": [{"id": model, **({"contextWindow": context_window} if context_window else {})}]},
+                         "models": [{"id": model,
+                                     "maxTokens": dsh.session_max_output_tokens(context_window),
+                                     **({"contextWindow": context_window} if context_window else {})}]},
         "sandbox-policy": {"mode": "danger-full-access", "workspaceRoot": str(cwd)},
         "approval": {"policy": "never"},
         "compaction-basic": {"auto": True, "thresholdRatio": .8, "headroomTokens": 65536, "retainRatio": .16,

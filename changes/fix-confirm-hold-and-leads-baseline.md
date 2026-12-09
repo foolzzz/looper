@@ -1,0 +1,4 @@
+### Fixed
+
+- **Default-lapse confirmation safety and typed hold/cancel actions**: Pending high-risk confirmations now lapse at the end of the answering turn by default instead of relying on a prefix rejection regex. `looper_confirm` now accepts an optional `action` (`"confirm"` default, `"hold"` to retain a pending confirmation across a read-only clarification turn within the 10-minute TTL, or `"cancel"` to clear it immediately), and `end_turn` symmetrically checks `turn.client_id is None` alongside operator identity.
+- **Unquoted prompt/project confirmation baseline after leads**: Pending confirmations without `prompt_fields.QUOTES` (such as project deletion) now record the baseline outside-content marks and leads sequence at ask time (persisted across card restoration) and lapse as `expired` only when new outside content enters after asking, so sessions that already searched leads before asking can still confirm cleanly.

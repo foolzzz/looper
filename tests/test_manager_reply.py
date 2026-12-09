@@ -124,7 +124,7 @@ def test_project_directory_contract_matches_the_configured_root(monkeypatch, tmp
     else:
         # The unconfigured contract is byte-identical to the reviewed one (since: a group chat is shown only the
         # question whether to start or enable).
-        assert _sha(contract) == "31d11c994da53a284534fad28129be9029ffb42a000501caa5da30380efd9142"
+        assert _sha(contract) == "0dec74afe91ad2ba218a88c0626334a19d4efeaf9dc51d57a496924c5b71aaea"
 
 
 @pytest.mark.usefixtures("agent_db")

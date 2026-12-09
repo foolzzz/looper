@@ -259,7 +259,6 @@ _PROACTIVE_DELIVERIES = "proactive_deliveries"
 _SCHEDULE_NOTIFICATION_EVENTS = "schedule_notification_events"
 _MANAGER_EVENT_REASONS_MIGRATION = "manager_event_reasons"
 _MANAGER_EVENT_DELIVERY = "manager_event_delivery"
-_SCHEDULE_NOTIFICATION_EVENTS_ONLINE = "schedule_notification_events_online"
 # The reasons a completion event may record (schema.sql's manager events block lists the same).
 _MANAGER_EVENT_REASONS = ("off", "group_chat", "manager_off", "turn_failed", "turn_timeout", "turn_stopped",
                           "empty_reply", "send_failed", "queue_deadline", "restart", "no_chat", "target_changed")

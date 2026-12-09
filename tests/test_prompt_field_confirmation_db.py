@@ -811,3 +811,129 @@ def test_unquoted_prompt_confirmation_rechecks_outside_content_before_executing(
         assert not await _layer("system", "boundaries")(pool)
 
     run_db(test, monkeypatch)
+
+
+def test_unquoted_confirmation_succeeds_when_leads_already_marked_before_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        # Session ALREADY has leads marked before project deletion is asked.
+        (searched,) = await chat.say(SEARCH)
+        assert searched["status"] == "ok", searched
+        (asked,) = await chat.say(("looper_projects", {"action": "delete", "project": "calc"}))
+        assert asked["status"] == "needs_confirmation", asked
+        # No new outside content entered after ask: typed confirmation succeeds.
+        (confirmed,) = await chat.say(("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert confirmed["status"] == "ok", confirmed
+        assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 0
+
+    run_db(test, monkeypatch)
+
+
+def test_unquoted_project_delete_lapses_when_leads_enter_after_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        # Session is NOT marked when project deletion is asked.
+        (asked,) = await chat.say(("looper_projects", {"action": "delete", "project": "calc"}))
+        assert asked["status"] == "needs_confirmation", asked
+        # Leads enter the session in another chat before confirmation.
+        other = Turn(channel="web", chat="other-chat", message_id="m-other")
+        chat.ops.begin_turn(other, binding="b-other")
+        try:
+            res = await chat.ops.call("looper_leads_search", {"query": "release"}, binding="b-other")
+            assert res["status"] == "ok", res
+        finally:
+            chat.ops.end_turn(other)
+        (refused,) = await chat.say(("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert _error(refused) == "expired" and "outside content" in refused["error"]["message"], refused
+        assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 1
+
+    run_db(test, monkeypatch)
+
+
+def test_unquoted_confirmation_lapses_when_new_leads_search_runs_after_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        # Session is ALREADY marked when project deletion is asked.
+        (searched,) = await chat.say(SEARCH)
+        assert searched["status"] == "ok", searched
+        (asked,) = await chat.say(("looper_projects", {"action": "delete", "project": "calc"}))
+        assert asked["status"] == "needs_confirmation", asked
+        # A new leads search finds leads in the same session before _confirm.
+        other = Turn(channel="web", chat="other-chat", message_id="m-other")
+        chat.ops.begin_turn(other, binding="b-other")
+        try:
+            res = await chat.ops.call("looper_leads_search", {"query": "release"}, binding="b-other")
+            assert res["status"] == "ok", res
+        finally:
+            chat.ops.end_turn(other)
+        (refused,) = await chat.say(("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert _error(refused) == "expired" and "outside content" in refused["error"]["message"], refused
+        assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 1
+
+    run_db(test, monkeypatch)
+
+
+def test_restore_confirmations_preserves_outside_at_ask_baseline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def enabled() -> bool:
+        return True
+
+    monkeypatch.setattr(card_actions, "enabled", enabled)
+
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        (searched,) = await chat.say(SEARCH)
+        assert searched["status"] == "ok", searched
+        (asked,) = await chat.say(("looper_projects", {"action": "delete", "project": "calc"}))
+        assert asked["status"] == "needs_confirmation", asked
+        # Simulate restart: restore_confirmations brings back outside_at_ask from the card payload.
+        restarted = _Web(tmp_path, monkeypatch)
+        assert await restarted.ops.restore_confirmations() == 1
+        (confirmed,) = await restarted.say(("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert confirmed["status"] == "ok", confirmed
+        assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 0
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("with_leads", [False, True], ids=["no-leads", "session-leads-marked"])
+def test_restore_confirmations_handles_legacy_card_missing_outside_at_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_leads: bool,
+) -> None:
+    async def enabled() -> bool:
+        return True
+
+    monkeypatch.setattr(card_actions, "enabled", enabled)
+
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        (asked,) = await chat.say(("looper_projects", {"action": "delete", "project": "calc"}))
+        assert asked["status"] == "needs_confirmation", asked
+        # Strip outside_at_ask to simulate a card created before this field existed.
+        await pool.execute("UPDATE card_actions SET payload = payload - 'outside_at_ask' WHERE subject = $1",
+                           asked["confirmation_id"])
+        if with_leads:
+            await agent_sessions.set_leads_session("manager", chat.session, pool=pool)
+        restarted = _Web(tmp_path, monkeypatch)
+        assert await restarted.ops.restore_confirmations() == 1
+        (answer,) = await restarted.say(("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        if with_leads:
+            assert _error(answer) == "expired" and "outside content" in answer["error"]["message"], answer
+            assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 1
+        else:
+            assert answer["status"] == "ok", answer
+            assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 0
+
+    run_db(test, monkeypatch)
