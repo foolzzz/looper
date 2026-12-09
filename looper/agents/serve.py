@@ -1802,7 +1802,8 @@ async def _run_agent_system_watched(
 
             # --- HTTP Server ---
             # Prepare the command runner before HTTP starts or degraded recovery attaches services.
-            await scheduler.prepare()
+            if hasattr(scheduler, "prepare"):
+                await scheduler.prepare()
             check_starting()
 
             if http_server is None:

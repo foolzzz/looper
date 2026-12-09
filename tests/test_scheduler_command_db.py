@@ -791,7 +791,7 @@ def test_serve_prepares_scheduler_command_runner_before_starting_http_server():
 
     def startup_body(body: list[ast.stmt]) -> list[ast.stmt]:
         return [statement for node in body
-                for statement in (startup_body(node.body) if isinstance(node, (ast.Try, ast.With)) else [node])]
+                for statement in (startup_body(node.body) if isinstance(node, (ast.Try, ast.With, ast.If)) else [node])]
 
     calls = [ast.unparse(node.value.value.func) for node in startup_body(run.body)
              if isinstance(node, ast.Expr) and isinstance(node.value, ast.Await)
