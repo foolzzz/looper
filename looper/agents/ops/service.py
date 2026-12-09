@@ -692,9 +692,9 @@ class ManagerOps:
                     raise _OperatorOnly(turn)
             if tool.name == memory_tools.TOOL_NAME and turn.autonomous:
                 raise OpError(ErrorCode.NEEDS_USER_TURN, "a memory proposal needs the user's own turn")
-            if _private_group_tool(tool, active if active is not None and active.group else turn):
-                raise OpError(ErrorCode.FORBIDDEN, _private_group_tool_refusal(tool))
-            if _audience(tool) is Audience.OPERATOR and not await _operator_turn(turn):
+            if _audience(tool) is Audience.OPERATOR and (
+                    _private_group_tool(tool, turn)
+                    or not await _operator_turn(turn)):
                 raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, tool).refusal)
             _check_answering(turn)
             matched_turn = turn if enforced else bound
@@ -859,7 +859,7 @@ class ManagerOps:
             # No card: the same decision as the button, against a binding read now, then run.
             if not await group_confirmation_may_run(
                     pending, turn, manager_id=self._scope.manager_id, confirm=True, claim_card=False):
-                raise OpError(ErrorCode.FORBIDDEN, _group_confirmation_refusal(pending.tool))
+                raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, pending.tool).refusal)
             del self._pending[turn.chat_key]
         else:
             # Claim its card before it leaves memory: a press meanwhile still finds it waiting, so it loses the claim
@@ -872,7 +872,7 @@ class ManagerOps:
                 current = await db_cards.get(pending.card)
                 if (current is not None and current.get("handled_at") is None and not current.get("expired")
                         and _confirmation_requires_binding(pending)):
-                    raise OpError(ErrorCode.FORBIDDEN, _group_confirmation_refusal(pending.tool))
+                    raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, pending.tool).refusal)
                 if self._pending.get(turn.chat_key) is pending:
                     del self._pending[turn.chat_key]
                 raise OpError(ErrorCode.CONFLICT, f"the user already answered confirmation {confirmation_id} with "
@@ -901,8 +901,9 @@ class ManagerOps:
             except OpError:
                 raise OpError(ErrorCode.FORBIDDEN, "the operation was not run: this Manager may no longer do "
                                                    "it") from None
-            if _private_group_tool(tool, turn):
-                raise OpError(ErrorCode.FORBIDDEN, _private_group_tool_refusal(tool))
+            if _private_group_tool(tool, turn) or (
+                    turn.group and _audience(tool) is Audience.OPERATOR and not await _operator_turn(turn)):
+                raise OpError(ErrorCode.FORBIDDEN, cast(RestrictedTool, tool).refusal)
             answer = await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
                                                      confirmation=pending.confirmation, mark_task=self._mark_task), watch)
             result = _plain(answer)
@@ -1016,7 +1017,7 @@ class ManagerOps:
                 # Still unanswered: the binding check refused the claim. An expired card, or one someone else
                 # handled, keeps the handled reply.
                 if current is not None and current.get("handled_at") is None and not current.get("expired"):
-                    refusal = _group_confirmation_refusal(pending.tool)
+                    refusal = cast(RestrictedTool, pending.tool).refusal
                     text = f"❌ 没有执行：{refusal}"
                     return card_actions.Answer(text, "error", card=card.settled(text))
             return card_actions.Answer(card_actions.HANDLED, card=card.settled(card_actions.HANDLED))
@@ -1814,14 +1815,9 @@ def _audience(tool: Tool) -> Audience:
 
 
 def _confirmation_requires_binding(pending: _Pending) -> bool:
-    """A group confirmation is claimed only while its chat is bound to the Manager that asked."""
-    return pending.asker is not None and bool(pending.asker.group)
-
-
-def _group_confirmation_refusal(tool: Tool) -> str:
-    if isinstance(tool, RestrictedTool) and tool.refusal:
-        return tool.refusal
-    return "this group must still be bound to the Manager that asked for confirmation"
+    """A group operator confirmation is claimed only while its own chat is still bound to the card's manager."""
+    asker = pending.asker
+    return asker is not None and bool(asker.group) and _audience(pending.tool) is Audience.OPERATOR
 
 
 async def group_confirmation_may_run(
@@ -1834,7 +1830,8 @@ async def group_confirmation_may_run(
     The button, a typed confirmation that kept a card, and a typed confirmation with no card all ask here.
     A card is decided by the transactional claim (the same path the button uses). A typed confirmation with
     no card reads the binding now, immediately before the caller runs it, and does not trust the binding
-    recorded on the message. Direct-chat confirmations and cancellations keep the caller's existing checks.
+    recorded on the message. Anything that is not a group operator confirmation is allowed; the caller keeps
+    the checks it already has.
     """
     requires = confirm and _confirmation_requires_binding(pending)
     if claim_card and pending.card is not None:
@@ -1865,13 +1862,8 @@ async def _read_bound_manager(channel_id: str, chat_id: str) -> str | None:
 
 
 def _private_group_tool(tool: Tool, turn: Turn) -> bool:
-    return turn.group and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS
-
-
-def _private_group_tool_refusal(tool: Tool) -> str:
-    if isinstance(tool, RestrictedTool) and tool.refusal:
-        return tool.refusal
-    return "this tool is unavailable in group chats"
+    return (turn.group and _audience(tool) is Audience.OPERATOR
+            and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS)
 
 
 async def _who(turn: Turn) -> Any:

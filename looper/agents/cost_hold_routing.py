@@ -116,10 +116,12 @@ async def route(envelope, *, platform):
                 return RouteResult(CROSS_CHAT_REPLY)
     else:
         pending = await store.list_pending()
+        if not pending and not group:
+            return None
         if group:
             pending = [row for row in pending if _same_chat(await hold_chat_owner(None, row), bound_chat)]
-        if not pending:
-            return None
+            if not pending:
+                return RouteResult(CROSS_CHAT_REPLY)
         if len(pending) != 1:
             return RouteResult('有多条花费等待，请回复「继续 C-<id> <新上限美元>」或「停 C-<id>」。')
         number = pending[0]['id']
