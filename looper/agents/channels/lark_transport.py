@@ -912,10 +912,12 @@ class GatedLarkTransport:
         await self.gateway.edit(message_id, lambda: self.inner.edit(message_id, **kwargs))
 
     async def delete(self, message_id: str) -> None:
+        from .outbound import WriteKind
+
         await self._wait_for_startup("delete")
         if not self._enabled():
             return await self.inner.delete(message_id)
-        await self.gateway.write("delete", lambda: self.inner.delete(message_id))
+        await self.gateway.write(WriteKind.DELETE, lambda: self.inner.delete(message_id))
 
     async def aclose(self) -> None:
         await self.gateway.stop()

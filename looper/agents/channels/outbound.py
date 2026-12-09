@@ -80,6 +80,7 @@ class WriteKind(StrEnum):
     SEND = 'send'
     REPLY = 'reply'
     EDIT = 'edit'
+    DELETE = 'delete'
     REACT = 'react'
 
 

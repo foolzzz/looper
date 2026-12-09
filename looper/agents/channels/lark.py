@@ -333,8 +333,8 @@ _ROUTE_CACHE_MISMATCH_LOG = (
 
 
 def _fits_single_bubble(text: str) -> bool:
-    """Whether ``text`` fits within Lark's 30 KB single-message edit limit (with headroom for post JSON)."""
-    return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) <= _SINGLE_BUBBLE_MAX_BYTES
+    """Whether ``text`` fits within Lark's 30 KB single-message edit limit (matching ``LarkApi._message`` JSON)."""
+    return len(json.dumps(text, ensure_ascii=True).encode("utf-8")) <= _SINGLE_BUBBLE_MAX_BYTES
 
 
 @dataclass
@@ -352,7 +352,7 @@ class _PreparedIngress:
     manager_id: str
     metadata: dict[str, Any]
     text: str
-    inbound: lark_content.InboundMessage
+    inbound: lark_content.Inbound
     stop: bool
     ingress: dict[str, Any] | None
 
@@ -527,6 +527,7 @@ class LarkChannelAdapter(ChannelAdapter):
         ready = getattr(self._transport, "consumer_started", None)
         clean = (not self._ingress_lock.locked()
                  and self._in_flight_ingress == 0
+                 and not self._ingress_tasks
                  and ready is not None and ready.is_set())
         stopped_at = time()
         self._running = False
@@ -1811,6 +1812,7 @@ class LarkChannelAdapter(ChannelAdapter):
             if (self._inbox is not None
                     and not self._ingress_lock.locked()
                     and self._in_flight_ingress == 0
+                    and not self._ingress_tasks
                     and ready is not None and ready.is_set()):
                 try:
                     await self._inbox.checkpoint(time())
@@ -1902,14 +1904,16 @@ class LarkChannelAdapter(ChannelAdapter):
             cancelled = True
             raise
         finally:
-            if close := getattr(events, "aclose", None):
-                await close()
-            if self._ingress_tasks:
-                if cancelled or not self._running:
-                    for task in tuple(self._ingress_tasks):
-                        await cancel_and_wait(task, again_after=RECANCEL_SEC)
-                else:
-                    await asyncio.gather(*tuple(self._ingress_tasks), return_exceptions=True)
+            try:
+                if close := getattr(events, "aclose", None):
+                    await close()
+            finally:
+                if self._ingress_tasks:
+                    if cancelled or not self._running:
+                        for task in tuple(self._ingress_tasks):
+                            await cancel_and_wait(task, again_after=RECANCEL_SEC)
+                    else:
+                        await asyncio.gather(*tuple(self._ingress_tasks), return_exceptions=True)
 
     async def _card_press(self, event: dict[str, Any]) -> None:
         try:

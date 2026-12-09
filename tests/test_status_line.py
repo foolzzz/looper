@@ -898,3 +898,46 @@ def test_lark_card_only_reply_retracts_transient_status_message(tmp_path: Path) 
         await adapter.stop()
 
     asyncio.run(main())
+
+
+def test_lark_status_retract_succeeds_with_outbound_gateway_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents import card_actions, chat_settings
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from test_lark_transport import StubTransport
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", True)
+
+    class CardDeleteTransport(StubTransport):
+        async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None,
+                            user_id: str | None = None, idempotency_key: str | None = None) -> tuple[str | None, str | None]:
+            self.calls.append(("send_card", {"chat_id": chat_id}))
+            return "om_card_1", chat_id
+
+        async def delete(self, message_id: str) -> None:
+            self.calls.append(("delete", {"message_id": message_id}))
+
+    async def main() -> None:
+        transport = CardDeleteTransport()
+        adapter = LarkChannelAdapter(runtime_root=tmp_path, transport=transport,
+                                     allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
+        adapter._correlation_chat["c1"] = "oc_dm"
+        await adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0)))
+        card = card_actions.Card("Confirm action?", (card_actions.Button("Yes", "tok:yes", "primary"),))
+        env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS,
+            target=channel_address("lark"),
+            message_type=MessageType.AGENT_REPLY,
+            correlation_id="c1",
+            payload={"text": "Confirm action?"},
+            metadata={"cards": [card.to_dict()]},
+        )
+        receipt = await adapter.deliver(env)
+        assert receipt.success
+        assert [m for m, _ in transport.calls] == ["send", "send_card", "delete"]
+        assert transport.calls[2][1]["message_id"] == "om_sent"
+        assert adapter._status.tracked() == 0
+        await adapter.stop()
+
+    asyncio.run(main())

@@ -1049,3 +1049,25 @@ def test_unknown_transport_write_cannot_bypass_gateway():
     wrapped = GatedLarkTransport(inner, Gateway('synthetic'), enabled=lambda: True)
     with pytest.raises(AttributeError):
         wrapped.delete_message
+
+
+def test_gated_transport_delete_routes_through_outbound_gateway():
+    from looper.agents.channels.lark_transport import GatedLarkTransport
+    from looper.agents.channels.outbound import Gateway
+
+    async def main() -> None:
+        deleted: list[str] = []
+
+        class DeleteTransport(StubTransport):
+            async def delete(self, message_id: str) -> None:
+                deleted.append(message_id)
+
+        gateway = Gateway("channel-lark")
+        wrapped = GatedLarkTransport(DeleteTransport(), gateway, enabled=lambda: True)
+        try:
+            await wrapped.delete("om_transient_1")
+            assert deleted == ["om_transient_1"]
+        finally:
+            await wrapped.aclose()
+
+    asyncio.run(main())
