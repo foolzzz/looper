@@ -18,6 +18,108 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.72] - 2026-12-09
+
+### Internal
+
+- **Dead-code and historical-fixture cleanup**: remove the orphaned `looper/agents/layer_effort.py` module, its test and six unused historical parity/seed fixtures, along with zero-caller Python helpers/constants/imports, a duplicate `ManagerAgent.name` property and unused `web/src/` exports. No runtime behavior changes.
+
+### Fixed
+
+- **DB lock ordering, retention re-read, and runtime hardening**:
+  - `step_check_runs.create_run` now locks the owning `tasks` row (`FOR KEY SHARE`) before `task_steps` (`FOR UPDATE`) to match `tasks.reset_task_for_restart` and `tasks.delete_task`, preventing `DeadlockDetectedError` under concurrent task restarts or deletions.
+  - `message_stream.retain_bodies` now re-reads `app_body_retention_days` and `body_retention_days` under `FOR UPDATE` inside each batch transaction so retention extensions take effect immediately on the next batch.
+  - `MemoryWriteService` now checks candidate existence and identity before creating a worktree and again immediately before Git fast-forward (cleanly discarding the temporary worktree and branch if deleted mid-write), and clears repo reconciliation state on post-Git DB writeback timeouts/failures so the next pass reconciles instead of stranding a candidate in `writing`.
+  - `llmrec.capture` now preserves `error` payloads from Chat Completions SSE frames (marking them `upstream_error`), guards Anthropic `message_start`/`message_delta` `usage` against `null` or non-dict values while filtering `null` fields, and `RunnerTurn.call_tool` requires `wait_seconds` to be finite before extending tool timeouts.
+  - `SpawnService` now coordinates in-process `CANCELLING` transitions with `_clear_active` so queued explorers wake promptly when cancellation completes instead of exiting early to wait for the polling scan.
+
+- **Default-lapse confirmation safety and typed hold/cancel actions**: Pending high-risk confirmations now lapse at the end of the answering turn by default instead of relying on a prefix rejection regex. `looper_confirm` now accepts an optional `action` (`"confirm"` default, `"hold"` to retain a pending confirmation across a read-only clarification turn within the 10-minute TTL, or `"cancel"` to clear it immediately), and `end_turn` symmetrically checks `turn.client_id is None` alongside operator identity.
+- **Unquoted prompt/project confirmation baseline after leads**: Pending confirmations without `prompt_fields.QUOTES` (such as project deletion) now record the baseline outside-content marks and leads sequence at ask time (persisted across card restoration) and lapse as `expired` only when new outside content enters after asking, so sessions that already searched leads before asking can still confirm cleanly.
+
+- **Escalation ladder `llm_record` isolation and diagnostics** (#2392, #2380):
+  - Pass `record_id=None` on deterministic ladder retries and handoff gates (`_ladder_retry`, `_ladder_handoff_gate`), and guard `step_attempts.decide_attempt` with `attempt_id IS NULL` so an `llm_record` already attached to another step's attempt can never be reassigned.
+  - Log warnings with tracebacks when escalation ladder consult lookups fail instead of silently swallowing errors.
+  - Record `ladder_strong` profile source provenance (`Layer.LADDER_STRONG`) on Worker settings and Planner dispatch activity when a step escalates to `ladder_strong_profile`.
+  - Fail the step cleanly at ladder handoff when `user_gates` is disabled (`GatePolicy.OFF` / `UNATTENDED`) instead of opening an unactionable gate that stalls the task.
+  - Recover an `ANSWERED` ladder consult whose retry was cut off by a restart directly into an advisor-guided retry carrying the stored advice, and map `cancelled` consults to `ConsultState.FAILED` so restarts neither drop advisor guidance nor loop advisor consults.
+
+- **Lark per-chat FIFO ingress ordering**: serialize inbound Lark event handling per `chat_id` so text messages or follow-up attachments sent after a slow attachment download publish in arrival order, while keeping other chats and `/stop` commands non-blocking.
+- **Lark short-turn status bubble replacement**: limit in-place status bubble replacement to short normal single-bubble replies (`< 15s`) with no intervening chat messages, and finish the status message in place without recalling/deleting it for longer turns, intervening chat activity, cards, or multi-part replies.
+- **Lark reconnect catch-up coalescing**: coalesce overlapping reconnect catch-up triggers into at most one running pass plus one pending follow-up pass at the earliest boundary instead of stacking unbounded tasks.
+
+- **Private-chat cost hold bare `继续` auto-raises spend limits**: In private operator chats, replying `继续` (when one hold is pending) or `继续 C-<id>` without an explicit dollar amount now routes pending spend holds, auto-computes a higher cap covering spent + launch estimate in the same transaction, persists it to `tasks.budget_usd` or `system_settings`, and reports the newly set limit in the receipt. Group chats and API callers still require an explicit new limit.
+- **Stable `G-<gate_id>` gate addressing and single-gate private `/gate <answer>` shorthand**: Added a database-backed `task_user_gates.gate_id` short ID so `G-<id> <answer>`, `G-<id>: <answer>`, `G-<id> end`, and `/gate G-<id> <answer>` resolve directly across restarts without running `/gates` or quote-replying. When a private operator chat has exactly one waiting gate originating in that chat, `/gate <answer>` and `/gate end` answer it directly without an index while unprefixed chat text continues to route normally to the Manager.
+
+- **Review follow-up hardening** (#2362, #2375, #2379, #2381, #2382, #2384):
+  - Move `schedules.reset_cursor()` source-lock polling outside the database transaction and always wrap `subscriptions.reset_cursor_after()` updates in a transaction/savepoint so SQL errors never break advisory unlock.
+  - Close the shared `vault_obs_srv` HTTP client during server shutdown and failed-startup cleanup.
+  - Exclude expired scheduled tasks that still have active `task_worktrees` or unremoved `step_workspaces` from housekeeping deletion so on-disk git worktrees are never orphaned.
+  - Prevent transient database `TimeoutError`/`ConnectionError` inside `MemoryWriteService._attempt()` (`still_writing()`) from being misclassified as `blocked/vault_problem`; let them defer for reconciliation on the next pass.
+  - Guard `SpawnService.cancel()` so `_clear_active()` is not called when the `ASKING -> CANCELLING` transition fails or misses.
+  - Decouple the Needs You network-pause stop-wait-restart flow from per-item unmount so a 15-second background poll cannot abort `startTask`, and disable continuing a spend hold at its current cap with a hint when `spent_usd >= limit_usd`.
+  - Attach `field="effort"` consistently on all `profile_registry._effort()` validation errors.
+  - Re-check existing profiles under `lock_model` and handle `UniqueViolationError` defensively during `switch_mode("deepseek")` profile auto-materialization.
+  - Add direct unit test coverage for `WebChannelAdapter.close_sse_stream()` active-consumer refcounting and eviction protection.
+
+- **Command schedule runs during startup**: Prepare the standalone command runner before `looper serve` starts accepting HTTP requests (and ensure `Scheduler._start_runner` prepares idempotently) so manual command runs triggered during startup never fail with `"prepare must be called before starting a command runner"`.
+- **Group gate button card claiming**: Claim the gate action card inside the same PostgreSQL transaction as `add_user_message` so a write failure rolls back the card claim instead of leaving a spent button with an unanswered gate, and verify the group gate database path (`from_operator=false`) end to end.
+- **Needs-you acknowledgement undo**: Filter out rows with `missing_since IS NOT NULL` in `attention_acks.latest_batch` and `attention_acks.undo` so undoing never acts on already-disappeared items or reports a false restore.
+- **Release tag dispatch fallback**: Require the commit-bound title `Release <tag> <sha>` for `workflow_dispatch` runs so manual dispatches titled only `Release <tag>` cannot suppress a verified release dispatch.
+- **Step-workspace test isolation**: Guard `step_workspaces.inspect` and `tree_state` against empty `work_dir` resolving to the current working directory, isolate test runs from the enclosing repository checkout, and add a suite-level guard against leaked `refs/heads/looper/*` refs or `looper@localhost` commits.
+- **Recording proxy process-identity diagnostics**: Distinguish unchecked process identity (for example when `ps` cannot be executed under a sandbox) as proxy state `unknown` with a warning log and explicit reason in `llmrec_settings.get` and startup self-checks instead of reporting the proxy as silently unavailable.
+- **Code-fence message splitting and dashboard gate group flag**: Account for the reopened fence prefix and exact delimiter length (including 4+ backtick and tilde fences, plus closing unterminated fences) in `split_message` so parts never exceed the character limit, and preserve `group=True` for group targets in `gate_service._dashboard_chat` and `gate_chat`.
+- **DSH output reservation and Planner context-overflow rotation**: Set a bounded per-model `maxTokens` ceiling for multi-turn DSH sessions so DSH pressure compaction keeps a positive message budget, feed DSH runner `request_end` usage into `request_context`, classify DSH context-overflow refusals, and rotate task Planner sessions cleanly on context overflow or over-budget/unmeasured sessions.
+
+- **Web SSE queue protection and immediate turn capabilities**: Active connected reply streams in `WebChannelAdapter` are now tracked per queue and never evicted when `_sse_queues` exceeds capacity (unattached queues are evicted first); `turn.started` SSE events now emit `can_stop` and `can_steer` immediately so Chat and Work do not wait for the 3-second turn poll; `ChatPage`'s `mergeChatMessagesById` preserves chronological order for out-of-window (>200) messages, mid-thread ephemerals, and unsaved optimistic bubbles; and `useWorkTaskConversation` restores staged drafts across all stop-recovery paths (#2365).
+- **Work page Now bar and 1-step Draft send**: The Work `现在` block now renders Markdown cleanly in a compact collapsible bar across all viewports (keeping open user gates visible and uncapped), and `WorkDraft` now provides immediate optimistic feedback on send and starts the task in one step by default (with an option to save as draft only).
+
+### Changed
+
+- **Default `chat.stop_enabled` to `true`**: stopping a Manager reply (Esc, the Stop button, and `/stop` on Telegram and Lark) is now enabled by default on interruptible runtimes. An explicit stored `false` continues to disable it across upgrades. Per-turn runtimes keep `can_interrupt = false` and still refuse user stops without killing the turn process.
+- **DSH effort validation and Agent Profile UX**: DSH effort validation now returns `field: "effort"` on `RegistryError` while preserving the `"DSH effort must be off, low, high or max, or empty for high"` prefix and clarifying that `max` is the highest tier (`medium` and `xhigh` are not supported). In Settings → Agent Profiles, switching to a runtime that resets an unsupported effort now shows an inline note listing supported tiers, and server `field: "effort"` errors render inline under the Effort selector.
+- **Mid-turn input control in Settings → Chat**: added an operator-only **Mid-turn input** selector (`off` / `on_demand` / `all`) wired to `mid_turn_input.get/update` and `mid_turn_steer.get/update`.
+
+- **Lark ingress concurrency and durable `lark_bot` inbox**: moved inbound Lark attachment downloads outside `_ingress_lock` (and dispatched attachment-bearing stream events concurrently) so large downloads never block concurrent operator messages; wired `lark_bot` to SQLite `LarkInbox` persistence (persisting accepted stream events before `200` ACK) plus startup and reconnect history catch-up; and updated Lark `notify()` to always split oversized messages via `split_message` even without `idempotency_key`.
+- **Single-bubble Lark reply finalization, status-line shutdown, and Telegram `/stop` status**: replaced open Lark status messages in place with the final Markdown answer when a turn fits in a single message (or retracted transient status messages for card-only/fallback replies with graceful fallback on API errors); wired `StatusLines.stop()` into both `LarkChannelAdapter.stop()` and `TelegramChannelAdapter.stop()` to cancel trailing-edit tasks on shutdown; and passed `stopped=True` when finalizing stopped Telegram turns so they display `已停止` instead of `✅ 完成`.
+
+- **Manager confirmation TTL tolerant of intervening read-only turns**: pending
+  high-risk confirmations (`CONFIRMATION_TTL_SECONDS = 600`) now stay valid with
+  their stable short `confirmation_id` across intervening read-only
+  clarification/question turns within the 10-minute window instead of lapsing on
+  the very next non-confirming message. Confirmations still clear immediately on
+  confirmation, explicit cancellation/rejection, a stopped turn, a mutating
+  turn, outside content entering the turn, replacement by a newer confirmation,
+  session reset, or expiry after 600s, preserving sender/chat identity binding,
+  outside-content re-checks, and typed vs button confirmation parity.
+- **One-turn task creation when unambiguous**: when the operator gives a clear
+  execution, build, or fix request for an unambiguous existing project and
+  directory without destructive or external side effects, the Manager now
+  creates and starts the task immediately in one turn
+  (`looper_task_create(..., start=True)`) and replies with a clear receipt
+  (task ID, title, project, and stop/modify reminder). Explicit 1-step
+  confirmation is still required when creating a new project or directory, when
+  the target project/directory or requirement is ambiguous, or when the request
+  carries destructive or external side effects.
+
+- **Planner escalation ladder wiring**: Wire `looper.agents.ladder.next_level` into the Planner's step failure/retry path when a project enables `ladder`, computing durable failure signatures from `step_check_runs`, recording `step_attempts.ladder_level`, and deterministically escalating repeated identical required-check failures (`evidence_retry` -> `Advisor(Source.LADDER)` -> configured strong profile -> handoff user gate) while keeping behavior unchanged when the switch is off.
+- **Cross-component manifest hashing with `.source-fingerprint`**: Restrict the `web/dist/.source-fingerprint` read-skip optimization in `looper.components.manifest_from_directory` so only `web/`-only source files covered by the recorded web fingerprint are skipped and cross-component files (including files under `web/` matched by other components, aliases, or non-dist verify patterns) are always hashed.
+- **Startup login inspection and Lark identity hardening**: Ensure cancellation during Codex/Grok/coco startup login inspection never drops a fork record after disk repair (waiting for `record_problems` before closing the DB pool or preserving disk state if cancelled before inspection begins), and ensure Lark bot startup registration validates that a cached boot identity still matches the row's probed config and cache entry instead of admitting a stale 30s cached app identity.
+
+- **Default behaviour changes (`attention.enabled`):** The Needs you summary (`#todo`, `attention.summary`, and `/todo`) is enabled by default after installation or upgrade when `attention.enabled` has never been set. Existing explicit `false` settings stay off, and `attention.manager_ack.enabled` remains off by default. To turn Needs you off, submit `{"enabled": false}` to the operator-only `attention.settings_update` operation (`loopercli attention settings-update --enabled false`) and confirm the change.
+- **默认行为变更（`attention.enabled`）：** 安装或升级后，未设置 `attention.enabled` 的实例默认开启「需要你处理」（`#todo`、`attention.summary` 与 `/todo`）。已显式设为 `false` 的实例继续保持关闭，`attention.manager_ack.enabled` 仍默认关闭。如需关闭，请通过仅限操作者的 `attention.settings_update` 提交 `{"enabled": false}`（`loopercli attention settings-update --enabled false`）并确认变更。
+- **Needs you inline actions & active-task delete guard:** Needs you cards now also support ending user gate discussions inline (`结束讨论`), continuing spend holds at the current cap (`按原上限继续`), and resolving network-pause failure holds inline (`重启` / `停止`) with accurate reason display; deleting an active task on the Tasks page now polls task status on an in-transition stop error instead of relying on a fixed sleep, and shows loading feedback on confirmation controls.
+
+### Added
+
+- **Confirmed memory writing through `obs-srv`** (#2012): when the knowledge vault uses the `obs-srv` backend, confirmed memory proposals are drafted, previewed, written in one atomic `/v1/apply` with `sha256` preconditions, and recovered from note history on unknown outcomes (timeouts, dropped connections, 5xx) without double-writing. Definite refusals (400/401/403/409) fail immediately with typed detail, unreachable or 429 responses retry up to three claims before blocking, every `obs-srv` request passes through a single root-confined egress with per-route field allowlists, and blocked-commit notices remain listed as `no_local_repository` without running git. `memory_write.enabled` stays off by default until enabled and confirmed via `memory.settings_put`.
+- **中文。** 知识库使用 `obs-srv` 后端时，已确认记忆支持草拟、预览、单次原子 `/v1/apply`（带 `sha256` 前置校验）写入以及基于历史记录的未知结果恢复，不会重复写入；所有 `obs-srv` 请求经单一路径受限出口发送。`memory_write.enabled` 默认关闭；操作者通过 `memory.settings_put` 将 `enabled` 设为 `true` 并确认后才打开；关闭期间写入循环直接返回，不检查文件系统、不运行 git、不向 obs-srv 发请求，也不推进候选状态。
+
+- Mark model runs that use a Profile outside the active mode and show who chose it.
+- Add an optional per-mode strict switch, off by default, that records and refuses explicit agent choices outside the mode.
+
+- Operators can manage and switch built-in and custom model modes from Settings, the API, or the CLI. Switching validates all assignments together and preserves existing scoped overrides.
+- Configuration export v5 carries custom model modes without credentials. Import continues to accept v4.
+
 ## [2.15.71] - 2026-12-08
 
 ### Fixed

@@ -1,5 +1,0 @@
-### Changed
-
-- **Default `chat.stop_enabled` to `true`**: stopping a Manager reply (Esc, the Stop button, and `/stop` on Telegram and Lark) is now enabled by default on interruptible runtimes. An explicit stored `false` continues to disable it across upgrades. Per-turn runtimes keep `can_interrupt = false` and still refuse user stops without killing the turn process.
-- **DSH effort validation and Agent Profile UX**: DSH effort validation now returns `field: "effort"` on `RegistryError` while preserving the `"DSH effort must be off, low, high or max, or empty for high"` prefix and clarifying that `max` is the highest tier (`medium` and `xhigh` are not supported). In Settings → Agent Profiles, switching to a runtime that resets an unsupported effort now shows an inline note listing supported tiers, and server `field: "effort"` errors render inline under the Effort selector.
-- **Mid-turn input control in Settings → Chat**: added an operator-only **Mid-turn input** selector (`off` / `on_demand` / `all`) wired to `mid_turn_input.get/update` and `mid_turn_steer.get/update`.
