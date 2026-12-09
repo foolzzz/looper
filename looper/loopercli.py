@@ -126,14 +126,16 @@ def check_url(url: str) -> str:
     return url.rstrip("/")
 
 
-def _read_private(path: Path) -> bytes:
-    """Read a credential only from the user's own regular file with mode 0600, never a symlink."""
+def _read_private_if_present(path: Path) -> bytes | None:
+    """Read a credential only from the user's own regular file with mode 0600, never a symlink.
+
+    Returns ``None`` if ``path`` does not exist; raises ``ClientError`` if present but unsafe or unreadable.
+    """
     unusable = ClientError(f"{path} must be your own regular file with mode 0600 (run: chmod 600 {path})")
     try:
         fd = os.open(path, _READ_FLAGS)
     except FileNotFoundError:
-        raise ClientError(f"no {path}: create a token in Settings → API clients, then run: "
-                          "loopercli login --url <the dashboard's address>") from None
+        return None
     except OSError as exc:
         if exc.errno == errno.ELOOP:  # a symlink
             raise unusable from None
@@ -149,6 +151,15 @@ def _read_private(path: Path) -> bytes:
         os.close(fd)
     if len(raw) > _MAX_CLIENT_FILE_BYTES:
         raise ClientError(f"{path} is too large for a credential file")
+    return raw
+
+
+def _read_private(path: Path) -> bytes:
+    """Read a credential only from the user's own regular file with mode 0600, never a symlink."""
+    raw = _read_private_if_present(path)
+    if raw is None:
+        raise ClientError(f"no {path}: create a token in Settings → API clients, then run: "
+                          "loopercli login --url <the dashboard's address>")
     return raw
 
 
@@ -536,10 +547,42 @@ def _online_operation(ctx: Context, name: str) -> Generated:
     raise UsageError(f"this Looper version has no {name} operation; upgrade the service")
 
 
+_OPERATOR_TOKEN_HELP = (
+    "operator token file (0600); '-' reads one line from stdin "
+    "(default: $LOOPER_OPERATOR_TOKEN_FILE, ~/.looper/operator-token, or stdin)"
+)
+
+
+def _default_operator_token_path() -> Path:
+    if root := os.environ.get("LOOPER_RUNTIME_ROOT"):
+        return Path(root).expanduser() / "operator-token"
+    return Path.home() / ".looper" / "operator-token"
+
+
+def _uses_stdin_payload_args(args: argparse.Namespace) -> bool:
+    values = vars(args)
+    if values.get("body") == "-":
+        return True
+    return any(key.endswith("__file") and value == "-" for key, value in values.items())
+
+
+def _uses_stdin_payload_argv(argv: Sequence[str]) -> bool:
+    for idx, part in enumerate(argv):
+        if part == "--body" and idx + 1 < len(argv) and argv[idx + 1] == "-":
+            return True
+        if part == "--body=-":
+            return True
+        if part.startswith("--") and part.endswith("-file") and part != "--operator-token-file":
+            if idx + 1 < len(argv) and argv[idx + 1] == "-":
+                return True
+        if part.startswith("--") and not part.startswith("--operator-token-file=") and part.endswith("-file=-"):
+            return True
+    return False
+
+
 def _operator_arguments(parser: Parser) -> None:
     parser.add_argument("--url", default=DEFAULT_URL, help="the running service's loopback address")
-    parser.add_argument("--operator-token-file", default="-", metavar="PATH",
-                        help="operator token file (0600); default '-' reads one line from stdin")
+    parser.add_argument("--operator-token-file", default=None, metavar="PATH", help=_OPERATOR_TOKEN_HELP)
 
 
 def _auth_arguments(parser: Parser) -> None:
@@ -551,15 +594,43 @@ def _auth_arguments(parser: Parser) -> None:
             sub.add_argument("--user", default="admin")
 
 
-def _use_operator(args: argparse.Namespace, ctx: Context) -> None:
-    url = check_url(args.url)
-    if args.operator_token_file == "-":
+def _read_operator_token_bytes(raw: bytes) -> str:
+    try:
+        return raw.decode().strip()
+    except UnicodeError:
+        raise ClientError("the operator token file is not UTF-8") from None
+
+
+def _discover_operator_token() -> str | None:
+    """Resolve an operator token non-interactively from $LOOPER_OPERATOR_TOKEN_FILE or ~/.looper/operator-token."""
+    if env_path := os.environ.get("LOOPER_OPERATOR_TOKEN_FILE"):
+        return _read_operator_token_bytes(_read_private(Path(env_path).expanduser()))
+    raw = _read_private_if_present(_default_operator_token_path())
+    return None if raw is None else _read_operator_token_bytes(raw)
+
+
+def _use_operator(args: argparse.Namespace, ctx: Context, *, stdin_payload: bool = False) -> None:
+    raw_url = getattr(args, "_operator_url", None) or getattr(args, "url", DEFAULT_URL)
+    url = check_url(raw_url)
+    explicit = getattr(args, "operator_token_file", None)
+    uses_stdin_payload = stdin_payload or _uses_stdin_payload_args(args)
+    if explicit == "-":
+        if uses_stdin_payload:
+            raise UsageError("cannot read both --operator-token-file and --body/-file from stdin ('-')")
         token = (getpass.getpass("Operator token: ") if sys.stdin.isatty() else sys.stdin.readline()).strip()
+    elif explicit is not None:
+        token = _read_operator_token_bytes(_read_private(Path(explicit).expanduser()))
     else:
-        try:
-            token = _read_private(Path(args.operator_token_file)).decode().strip()
-        except UnicodeError:
-            raise ClientError("the operator token file is not UTF-8") from None
+        discovered = _discover_operator_token()
+        if discovered is not None:
+            token = discovered
+        else:
+            if uses_stdin_payload:
+                raise UsageError(
+                    "operator token not found at ~/.looper/operator-token and stdin is already used by --body/-file; "
+                    "pass --operator-token-file PATH or set LOOPER_OPERATOR_TOKEN_FILE"
+                )
+            token = (getpass.getpass("Operator token: ") if sys.stdin.isatty() else sys.stdin.readline()).strip()
     if not token or token.startswith(TOKEN_PREFIX) or any(char.isspace() for char in token):
         raise UsageError("an operator token is required; an API client token cannot manage credentials")
     # This Context lives only for this invocation; never write operator credentials to client.json.
@@ -1880,8 +1951,8 @@ def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[
         if "url" in operation.properties:
             parser.add_argument("--server-url", dest="_operator_url", default=DEFAULT_URL,
                                 help="the running service's loopback address")
-            parser.add_argument("--operator-token-file", default="-", metavar="PATH",
-                                help="operator token file (0600); default '-' reads one line from stdin")
+            parser.add_argument("--operator-token-file", default=None, metavar="PATH",
+                                help=_OPERATOR_TOKEN_HELP)
         else:
             _operator_arguments(parser)
     if operation.method == "GET" or not operation.has_body:
@@ -1940,7 +2011,7 @@ def request_body(args: argparse.Namespace, operation: Generated) -> dict[str, An
 def _run_generated(args: argparse.Namespace, ctx: Context) -> int:
     operation: Generated = args._generated
     if operation.operator_only and not ctx.operator:
-        raise UsageError("an operator token is required; use --url and --operator-token-file")
+        _use_operator(args, ctx)
     body = request_body(args, operation) if operation.method == "POST" else None
     if operation.response_media_type == "text/event-stream":
         with contextlib.ExitStack() as cleanup:
@@ -2240,7 +2311,8 @@ def _run(opts: argparse.Namespace, rest: list[str]) -> int:
     needs_document = _needs_document(rest)
     if needs_document or (rest and rest[0] in ("config", "confirm")):
         # Discover generated operator commands with a transient token, before a client file is needed.
-        # A bare --url may be an operation's request field, so only the credential flag selects this mode.
+        # A bare --url may be an operation's request field, so only explicit credential flags or an existing
+        # local operator token (when no client file exists) select this mode.
         if any(part == "--operator-token-file" or part.startswith("--operator-token-file=") for part in rest):
             bootstrap = Parser(add_help=False, allow_abbrev=False)
             _operator_arguments(bootstrap)
@@ -2248,7 +2320,21 @@ def _run(opts: argparse.Namespace, rest: list[str]) -> int:
             operator_args, _ = bootstrap.parse_known_args(rest)
             if operator_args._operator_url is not None:
                 operator_args.url = operator_args._operator_url
-            _use_operator(operator_args, ctx)
+            _use_operator(operator_args, ctx, stdin_payload=_uses_stdin_payload_argv(rest))
+        elif (os.environ.get("LOOPER_OPERATOR_TOKEN_FILE") or not ctx.client_file.exists()) and not (
+            "-h" in rest or "--help" in rest
+        ):
+            discovered = _discover_operator_token()
+            if discovered is not None:
+                bootstrap = Parser(add_help=False, allow_abbrev=False)
+                bootstrap.add_argument("--url", default=DEFAULT_URL)
+                bootstrap.add_argument("--server-url", dest="_operator_url")
+                operator_args, _ = bootstrap.parse_known_args(rest)
+                raw_url = operator_args._operator_url or operator_args.url
+                if not discovered or discovered.startswith(TOKEN_PREFIX) or any(ch.isspace() for ch in discovered):
+                    raise UsageError("an operator token is required; an API client token cannot manage credentials")
+                ctx._api = Api(check_url(raw_url), discovered, ctx.session)
+                ctx.operator = True
     if needs_document:
         try:
             document = _fetch_document(ctx)

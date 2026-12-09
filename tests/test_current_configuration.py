@@ -9,8 +9,7 @@ from looper.agents import config_transfer as transfer
 from tests.db_support import DSN, run_db, v1_api
 
 
-@pytest.mark.parametrize("supplied", [None, "loopx-config/v1", "looper-config/v1", "looper-config/v2",
-                                      "looper-config/v3", "looper-config/v5", "unknown"])
+@pytest.mark.parametrize("supplied", [None, "looper-config/v5", "unknown"])
 @pytest.mark.parametrize("path", ["file", "preview", "apply"])
 def test_only_current_format_reaches_destination(supplied, path, tmp_path):
     data = {"format": supplied} if supplied is not None else {}
@@ -25,6 +24,97 @@ def test_only_current_format_reaches_destination(supplied, path, tmp_path):
     message = str(error.value)
     assert repr(supplied) in message and transfer.FORMAT in message and "v2.13.165" in message
     assert message.index("Import old files") < message.index("upgrade") < message.index("export v4")
+
+
+@pytest.mark.parametrize("legacy", ["loopx-config/v1", "looper-config/v1", "looper-config/v2", "looper-config/v3"])
+def test_valid_legacy_v1_to_v3_backups_upgrade_cleanly_to_v4(legacy, tmp_path):
+    raw = {
+        "format": legacy,
+        "loopx_version": "2.8.0",
+        "agents": [{"name": "custom-p", "runtime": "claude-code", "effort": "high", "agent_teams": False,
+                    "model": {"provider": "acct", "name": "m1", "protocol": "openai"}}],
+        "providers": [{"name": "acct", "vendor_type": "openai", "auth": "api_key", "oauth_runtime_type": None,
+                       "max_concurrency": None, "env": [], "api_key": None,
+                       "protocols": ["openai"], "base_url": "https://api.example.test/v1",
+                       "models": [{"name": "m1"}]}],
+        "settings": {"layers": [{"scope": "system", "harness_prompt": None, "profile": "custom-p",
+                                 "env": [], "run_budget_usd": None, "model": "old-model", "effort": "low"}]},
+        "channels": [{"channel_type": "telegram", "display_name": "TG", "enabled": False, "config": {}}],
+    }
+    file = tmp_path / "legacy.json"
+    file.write_text(json.dumps(raw))
+    upgraded = transfer.read_file(file)
+    assert upgraded["format"] == transfer.FORMAT
+    assert upgraded["looper_version"] == "2.8.0" and "loopx_version" not in upgraded
+    assert len(upgraded["profiles"]) == 1 and "agents" not in upgraded
+    assert upgraded["channels"][0]["channel_id"] == "channel-telegram"
+    assert upgraded["channels"][0]["manager_id"] == "manager"
+    assert upgraded["providers"][0]["endpoints"] == {"openai": {"base_url": "https://api.example.test/v1"}}
+    assert "protocols" not in upgraded["providers"][0] and "base_url" not in upgraded["providers"][0]
+    assert upgraded["models"][0]["provider"] == "acct" and upgraded["models"][0]["name"] == "m1"
+    assert "model" not in upgraded["settings"]["layers"][0] and "effort" not in upgraded["settings"]["layers"][0]
+
+
+def test_portable_chat_settings_roundtrip_without_secrets_or_local_paths():
+    """Export/import covers timezone, reply_language, morning brief, and toggle settings cleanly."""
+
+    class FakeConn:
+        def __init__(self, rows: dict[str, str]):
+            self.rows = dict(rows)
+
+        async def fetchval(self, sql: str, *args):
+            if "to_regclass" in sql:
+                return True
+            return None
+
+        async def fetch(self, sql: str, *args):
+            keys = args[0] if args else []
+            return [{"key": k, "value": v} for k, v in self.rows.items() if k in keys]
+
+        async def execute(self, sql: str, *args):
+            if "INSERT INTO system_settings" in sql:
+                self.rows[args[0]] = args[1]
+
+    async def check():
+        source = FakeConn({
+            "manager.metrics.enabled": "false",
+            "user.timezone": "Asia/Shanghai",
+            "user.reply_language": "en",
+            "morning_brief.enabled": "true",
+            "morning_brief.time": "08:30",
+            "morning_brief.cutoff": "11:30",
+            "morning_brief.task_sections": "true",
+            "attention.enabled": "true",
+            "tasks.conversations.enabled": "true",
+            "tasks.conversations.manager_answers": "false",
+            "manager.session_routing.enabled": "true",
+            "manager.sessions.max_resident": "4",
+        })
+        exported = await transfer.stored_chat_settings(source)
+        assert exported == {
+            "metrics_enabled": False,
+            "timezone": "Asia/Shanghai",
+            "reply_language": "en",
+            "morning_brief_enabled": True,
+            "morning_brief_time": "08:30",
+            "morning_brief_cutoff": "11:30",
+            "morning_brief_task_sections": True,
+            "attention_enabled": True,
+            "tasks_conversations_enabled": True,
+            "tasks_conversations_manager_answers": False,
+            "session_routing_enabled": True,
+            "max_resident": 4,
+        }
+        dest = FakeConn({})
+        importer = transfer._Importer(dest, transfer._Target(), apply=True)
+        await importer.chat(exported)
+        assert await transfer.stored_chat_settings(dest) == exported
+        invalid_importer = transfer._Importer(dest, transfer._Target(), apply=True)
+        await invalid_importer.chat({"unknown_key": "x", "timezone": "Not/AZone"})
+        skipped = [c for c in invalid_importer.plan.changes if c.action is transfer.Action.SKIPPED]
+        assert {c.key for c in skipped} == {"unknown_key", "timezone"}
+
+    asyncio.run(check())
 
 
 @pytest.mark.parametrize("field", ["agents", "loopx_version"])

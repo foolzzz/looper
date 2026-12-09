@@ -12,6 +12,13 @@ from looper.agents import api_v1
 from tests.test_loopercli import FakeLooper, Server, _send, write_client_file
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("LOOPER_OPERATOR_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("LOOPER_RUNTIME_ROOT", raising=False)
+
+
 @pytest.mark.parametrize("source", ["file", "stdin"])
 def test_operator_confirm_keeps_the_request_principal_and_session(tmp_path, monkeypatch, capsys, source):
     token = "transient-chat-policy-operator"
@@ -477,5 +484,78 @@ def test_schedule_runs_output_preserves_absolute_log_path(tmp_path, capsys, as_j
         else:
             assert '"path": ' + json.dumps(log["path"]) in output
             assert '"bytes": 17' in output and '"truncated": false' in output
+    finally:
+        server.close()
+
+
+def test_operator_token_auto_discovers_local_file_and_checks_0600(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "auto-home"
+    token_dir = home / ".looper"
+    token_dir.mkdir(parents=True)
+    token_path = token_dir / "operator-token"
+    token = "auto-discovered-local-operator-token"
+    token_path.write_text(token + "\n")
+    token_path.chmod(0o600)
+    monkeypatch.setenv("HOME", str(home))
+
+    def respond(handler, request):
+        assert request[2]["authorization"] == f"Bearer {token}"
+        if request[1].endswith("openapi.json"):
+            _send(handler, 200, api_v1.document())
+        else:
+            _send(handler, 200, {"status": "ok", "result": {"signed_out": True}})
+
+    server = Server(respond)
+    try:
+        # 1. Works without --operator-token-file when ~/.looper/operator-token is 0600.
+        assert loopercli.main(["auth", "sign-out-everywhere", "--url", server.url]) == 0
+        assert server.requests[-1][1] == "/api/v1/auth/sign_out_everywhere"
+
+        # 2. Works for generated operator_only commands without explicit token flag.
+        client = tmp_path / "client.json"
+        assert loopercli.main(["--client-file", str(client), "morning-brief", "get", "--url", server.url]) == 0
+        assert server.requests[-1][1] == "/api/v1/morning_brief/get"
+
+        # 3. Loose mode (0644) is rejected safely.
+        token_path.chmod(0o644)
+        assert loopercli.main(["auth", "sign-out-everywhere", "--url", server.url]) == 4
+        assert "0600" in capsys.readouterr().err
+
+        # 4. Symlink is rejected safely.
+        real = tmp_path / "real-token"
+        real.write_text(token + "\n")
+        real.chmod(0o600)
+        token_path.unlink()
+        token_path.symlink_to(real)
+        assert loopercli.main(["auth", "sign-out-everywhere", "--url", server.url]) == 4
+        assert "0600" in capsys.readouterr().err
+    finally:
+        server.close()
+
+
+def test_operator_token_stdin_conflicts_with_body_stdin_and_help_matches(tmp_path, monkeypatch, capsys):
+    token = "stdin-token"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(token + "\n{}\n"))
+
+    def respond(handler, request):
+        _send(handler, 200, api_v1.document())
+
+    server = Server(respond)
+    try:
+        client = tmp_path / "client.json"
+        write_client_file(client, server.url)
+        rc = loopercli.main([
+            "--client-file", str(client),
+            "morning-brief", "update", "--url", server.url,
+            "--operator-token-file", "-", "--body", "-",
+        ])
+        assert rc == loopercli.EXIT_USAGE
+        assert "stdin" in capsys.readouterr().err
+
+        # Verify --help text aligns with auto-discovery behavior.
+        assert loopercli.main(["auth", "sign-out-everywhere", "--help"]) == 0
+        help_out = capsys.readouterr().out
+        assert "LOOPER_OPERATOR_TOKEN_FILE" in help_out
+        assert "~/.looper/operator-token" in help_out
     finally:
         server.close()
