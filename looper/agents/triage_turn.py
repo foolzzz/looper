@@ -24,10 +24,11 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from ..db import chat as db_chat, manager_events as store, proactive_deliveries as db_deliveries, triage_events
+from ..db import (chat as db_chat, connection, manager_events as store, proactive_deliveries as db_deliveries,
+                  tasks as db_tasks, triage_events)
 from . import proactive_delivery as delivery, triage_settings, untrusted
 from .channels.base import PostOutcome, PostReceipt
-from .message import channel_thread_id, parse_channel_id
+from .message import channel_thread_id, is_lark, parse_channel_id
 from .reminders import target as notify_target
 from .triage_model import TriageEvent
 from .turn_metrics import ProactiveSource
@@ -204,7 +205,21 @@ async def _existing(batch: UUID) -> Settled:
 async def _last_user_message_at(row: Mapping[str, Any]) -> datetime | None:
     if row["target_kind"] == "web":
         return await db_chat.last_user_message_at(row["chat"])
-    return await db_chat.last_user_message_at(channel_thread_id(row["channel_id"], row["chat"], "manager", "manager"))
+    channel_id, chat = row["channel_id"], row["chat"]
+    sessions = [channel_thread_id(channel_id, chat, "manager", "manager")]
+    parsed = parse_channel_id(channel_id)
+    if parsed is not None and is_lark(parsed.channel_type) and chat.startswith("ou_"):
+        direct = await db_tasks.direct_chat_of(channel_id, chat)
+        if direct:
+            sessions.append(channel_thread_id(channel_id, direct, "manager", "manager"))
+        rows = await connection.get_pool().fetch(
+            "SELECT session_id FROM chat_direct_threads WHERE channel_id = $1 AND sender_id = $2",
+            channel_id, chat)
+        for item in rows:
+            sessions.append(item["session_id"].split("#", 1)[0])
+    times = [at for session in dict.fromkeys(sessions)
+             if (at := await db_chat.last_user_message_at(session)) is not None]
+    return max(times) if times else None
 
 
 async def finish(rows: Sequence[Mapping[str, Any]], *, end: TurnEnd, reply: str | None = None, send: SendFn,

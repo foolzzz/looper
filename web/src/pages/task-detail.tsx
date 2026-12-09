@@ -25,7 +25,6 @@ import {
   Save,
   FolderOpen,
   Folder,
-  History,
   RotateCcw,
   CirclePause,
   Hourglass,
@@ -40,7 +39,7 @@ import { Input } from "@/components/ui/input";
 import { ClampedText } from "@/components/clamped-text";
 import { Markdown } from "@/components/markdown";
 import { ScheduledBadge } from "@/components/scheduled-badge";
-import { historyHref, runRoleLabel } from "@/pages/agent-history";
+import { historyHref } from "@/pages/agent-history";
 import { RunTree } from "@/components/run-tree";
 import { TaskCostBreakdown } from "@/components/task-cost";
 import { CheckpointUnfinished, StepConsults } from "@/components/task-advice";
@@ -86,7 +85,6 @@ import "@xyflow/react/dist/style.css";
 import { useProjects } from "@/lib/use-projects";
 import {
   fetchTaskDetail,
-  fetchTaskActivity,
   fetchTaskActivityWindow,
   fetchTaskConversation,
   streamTaskActivity,
@@ -116,7 +114,6 @@ import {
   type GateState,
   type UserGate,
   type TaskWait,
-  type RunRole,
   type AdvisorConsult,
 } from "@/lib/api";
 
@@ -240,13 +237,6 @@ function phaseBadge(task: Pick<TaskDetail, "status" | "phase" | "waits">, live: 
       <span className={cn("text-sm font-medium", cfg.color)}>{waiting ? waitingPhaseLabel(task.waits) : cfg.label}</span>
     </div>
   );
-}
-
-/** Wall-clock time (24h, seconds) for rows within one task; the date is in the tooltip. */
-function formatClock(iso: string | null) {
-  if (!iso) return "--:--:--";
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleTimeString([], { hour12: false });
 }
 
 function formatDuration(start: string | null, end: string | null) {
@@ -893,8 +883,6 @@ function OverviewTab({
 
       <TaskFindings entries={task.journal || []} />
 
-      <AgentTimeline taskId={task.task_id} runRoles={task.run_roles} />
-
       <LiveActivityFeed taskId={task.task_id} isActive={isActive} />
     </div>
   );
@@ -1224,171 +1212,6 @@ function TaskFindings({ entries: all }: { entries: JournalEntry[] }) {
           );
         })}
       </ol>
-    </div>
-  );
-}
-
-// --- Agent Timeline ---
-
-/** Each agent's events; a run as a role its task's Planner defined is named by it (`runRoles`, by agent id). */
-function AgentTimeline({ taskId, runRoles }: { taskId: string; runRoles?: Record<string, RunRole> }) {
-  const [events, setEvents] = useState<ActivityEvent[]>([]);
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    fetchTaskActivity(taskId, 0, 500)
-      .then(({ activity }) => setEvents(activity))
-      .catch(() => {});
-  }, [taskId]);
-
-  if (events.length === 0) return null;
-
-  const grouped = new Map<string, ActivityEvent[]>();
-  for (const ev of events) {
-    const key = ev.worker || "system";
-    if (!grouped.has(key)) grouped.set(key, []);
-    grouped.get(key)!.push(ev);
-  }
-
-  const agentRole = (name: string) => {
-    const runRole = runRoles?.[name];
-    if (runRole) return runRoleLabel(runRole);
-    if (name.startsWith("planner")) return "Planner";
-    if (name.startsWith("worker")) return "Worker";
-    if (name.startsWith("reviewer")) return "Reviewer";
-    if (name === "system") return "System";
-    return "Agent";
-  };
-
-  const agentColor = (name: string) => {
-    if (name.startsWith("planner")) return "text-blue-400 bg-blue-500/10 border-blue-500/30";
-    if (name.startsWith("worker")) return "text-emerald-400 bg-emerald-500/10 border-emerald-500/30";
-    return "text-muted-foreground bg-muted border-border";
-  };
-
-  const toggle = (agent: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(agent)) next.delete(agent);
-      else next.add(agent);
-      return next;
-    });
-  };
-
-  return (
-    <div>
-      <h3 className="text-sm font-semibold mb-2">Agent Timeline</h3>
-      <div className="space-y-3">
-        {Array.from(grouped.entries()).map(([agent, agentEvents]) => {
-          const first = agentEvents[0];
-          const last = agentEvents[agentEvents.length - 1];
-          const duration = formatDuration(first.created_at, last.created_at);
-          const toolUses = agentEvents.filter((e) => e.kind === "tool_use").length;
-          const errors = agentEvents.filter((e) => e.kind === "error").length;
-          const colors = agentColor(agent);
-          const isOpen = expanded.has(agent);
-
-          return (
-            <div key={agent} className={cn("rounded-lg border overflow-hidden", colors)}>
-              <div className="flex flex-col sm:flex-row sm:items-start">
-              <button
-                type="button"
-                onClick={() => toggle(agent)}
-                onDoubleClick={() => { window.location.hash = historyHref(agent, taskId); }}
-                title="单击展开/折叠，双击打开该 agent 的运行详情（启动命令、输入 prompt、stream-json 事件）"
-                className="min-w-0 flex-1 text-left px-4 py-3 hover:brightness-110 transition-all"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span
-                      className="font-mono text-xs tabular-nums opacity-70"
-                      title={formatTime(first.created_at)}
-                    >
-                      {formatClock(first.created_at)}
-                    </span>
-                    <Bot className="h-4 w-4 shrink-0" />
-                    <span className="min-w-0 break-all text-sm font-medium">{agent}</span>
-                    <Badge variant="outline" className={cn("text-[10px] py-0 h-4 shrink-0", runRoles?.[agent] && "font-mono")}>
-                      {agentRole(agent)}
-                    </Badge>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs opacity-70">
-                    <span>{agentEvents.length} events</span>
-                    {toolUses > 0 && <span>{toolUses} tools</span>}
-                    {errors > 0 && <span className="text-destructive">{errors} errors</span>}
-                    <span>{duration}</span>
-                    <span className="text-[10px]">{isOpen ? "▲" : "▼"}</span>
-                  </div>
-                </div>
-                {!isOpen && (
-                  <div className="mt-2 flex items-center gap-0.5 overflow-x-auto">
-                    {agentEvents.slice(0, 40).map((ev) => (
-                      <div
-                        key={ev.seq}
-                        title={`${ev.kind}: ${ev.summary || ""}\n${formatTime(ev.created_at)}`}
-                        className={cn(
-                          "h-2 w-2 rounded-full shrink-0",
-                          ev.kind === "tool_use" && "bg-primary",
-                          ev.kind === "text" && "bg-foreground/50",
-                          ev.kind === "error" && "bg-destructive",
-                          ev.kind === "phase" && "bg-amber-400",
-                          !["tool_use", "text", "error", "phase"].includes(ev.kind) && "bg-muted-foreground/40",
-                        )}
-                      />
-                    ))}
-                    {agentEvents.length > 40 && (
-                      <span className="text-[10px] text-muted-foreground ml-1">+{agentEvents.length - 40}</span>
-                    )}
-                  </div>
-                )}
-              </button>
-              <a
-                href={historyHref(agent, taskId)}
-                className="mx-4 mb-3 flex shrink-0 items-center gap-1 self-start rounded-md border border-current/30 px-2 py-1 text-xs opacity-80 hover:opacity-100 hover:bg-white/5 sm:m-2.5"
-                title={`Open ${agent}'s session history: launch command, full transcript and activity`}
-              >
-                <History className="h-3.5 w-3.5" />
-                History
-              </a>
-              </div>
-              {isOpen && (
-                <div className="border-t border-inherit px-4 py-2 max-h-[400px] overflow-y-auto space-y-1">
-                  {agentEvents.map((ev) => (
-                    <div
-                      key={ev.seq}
-                      className={cn(
-                        "flex items-start gap-2 rounded px-2 py-1.5 text-xs",
-                        ev.kind === "error" ? "bg-destructive/10" : "hover:bg-white/5",
-                      )}
-                    >
-                      <span
-                        className="shrink-0 font-mono text-[11px] leading-4 tabular-nums text-muted-foreground"
-                        title={formatTime(ev.created_at)}
-                      >
-                        {formatClock(ev.created_at)}
-                      </span>
-                      {activityKindIcon(ev.kind)}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <Badge variant="outline" className="text-[9px] py-0 h-3.5">
-                            {ev.kind}
-                          </Badge>
-                        </div>
-                        <p className={cn(
-                          "mt-0.5 whitespace-pre-wrap break-all",
-                          ev.kind === "error" && "text-destructive",
-                        )}>
-                          {ev.summary || ev.kind}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
     </div>
   );
 }
@@ -2183,8 +2006,20 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
   // The ref locks synchronous clicks; state also keeps every restart control disabled.
   const restart = useRef<Restart | null>(null);
   const [restartPending, setRestartPending] = useState(false);
+  const stopInFlight = useRef(false);
+  const [stopPending, setStopPending] = useState(false);
+  const activeTaskId = useRef(taskId);
   const [activityGeneration, setActivityGeneration] = useState(0);
-  useEffect(() => () => { restart.current?.controller.abort(); restart.current = null; }, [taskId]);
+  useEffect(() => {
+    activeTaskId.current = taskId;
+    return () => {
+      activeTaskId.current = "";
+      restart.current?.controller.abort();
+      restart.current = null;
+      stopInFlight.current = false;
+      setStopPending(false);
+    };
+  }, [taskId]);
   // The gate step a Pipeline node asked to show on the Overview tab, until it is shown.
   const [gateFocus, setGateFocus] = useState<TaskStep | null>(null);
   const openGate = useCallback((step: TaskStep) => {
@@ -2238,6 +2073,26 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
     }, 2000);
     return () => { stopped = true; stop(); };
   }, [taskId, runs]);
+
+  const handleStop = async () => {
+    if (stopInFlight.current) return;
+    const targetTaskId = taskId;
+    stopInFlight.current = true;
+    setStopPending(true);
+    setActionError("");
+    try {
+      await stopTask(targetTaskId);
+    } catch (err) {
+      if (activeTaskId.current === targetTaskId) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (activeTaskId.current === targetTaskId) {
+        stopInFlight.current = false;
+        setStopPending(false);
+      }
+    }
+  };
 
   // A ready task is started; a stopped, failed or cancelled one goes on from its saved plan, or is planned anew.
   const start = async (startOver: boolean) => {
@@ -2332,13 +2187,11 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
           {task && isActiveTask(task) && (
             <button
               type="button"
-              onClick={() => stopTask(taskId).then(
-                () => setActionError(""),
-                (err) => setActionError(err instanceof Error ? err.message : String(err)),
-              )}
-              className="flex items-center gap-1.5 rounded-md border border-warning/50 px-3 py-1.5 text-xs font-medium text-warning hover:bg-warning/10 transition-colors pointer-coarse:-my-2 pointer-coarse:min-h-11"
+              disabled={stopPending}
+              onClick={handleStop}
+              className="flex items-center gap-1.5 rounded-md border border-warning/50 px-3 py-1.5 text-xs font-medium text-warning hover:bg-warning/10 transition-colors disabled:opacity-50 pointer-coarse:-my-2 pointer-coarse:min-h-11"
             >
-              <Pause className="h-3.5 w-3.5" />
+              {stopPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Pause className="h-3.5 w-3.5" />}
               Stop
             </button>
           )}

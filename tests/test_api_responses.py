@@ -231,6 +231,7 @@ async def test_broken_transport_resends_once_and_retains_both_records_without_pa
 
 @pytest.mark.parametrize('usage,expected', [
     ({'input_tokens': 20, 'output_tokens': 5, 'input_tokens_details': {'cached_tokens': 4, 'cache_write_tokens': 3}}, (13, 5, 4, 3, True, 20)),
+    ({'input_tokens': 20, 'output_tokens': 5, 'input_tokens_details': {'cached_tokens': 4}}, (16, 5, 4, 0, True, 20)),
     ({'input_tokens': 20, 'output_tokens': 5}, (None, 5, None, None, False, 20)),
     ({'input_tokens': 2, 'output_tokens': 5, 'input_tokens_details': {'cached_tokens': 4, 'cache_write_tokens': 0}}, (0, 5, 4, 0, False, 2)),
     ({'output_tokens': 5}, (None, 5, None, None, False, None)),
@@ -420,7 +421,7 @@ async def test_default_effort_requests_and_replays_encrypted_reasoning_across_to
 
 @pytest.mark.parametrize('details,read,write', [
     ('missing', None, None), (None, None, None), ({}, None, None),
-    ({'cached_tokens': 4}, 4, None), ({'cache_write_tokens': 3}, None, 3),
+    ({'cache_write_tokens': 3}, None, 3),
     ({'cached_tokens': None, 'cache_write_tokens': 3}, None, 3),
     ({'cached_tokens': 4, 'cache_write_tokens': None}, 4, None)])
 @async_test

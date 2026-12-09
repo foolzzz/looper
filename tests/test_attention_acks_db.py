@@ -270,13 +270,14 @@ def test_the_api_is_the_operators_validates_and_conflicts_while_off(monkeypatch,
         await schedule(pool, "nightly", enabled=True, consecutive_failures=3)
         body = {"keys": ["schedule:nightly"]}
         async with v1_api(tmp_path, pool) as call:
+            await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'false')", attention.ENABLED_KEY)
             for action, arguments in (("attention.ack", body), ("attention.undo", {"keys": ["schedule:nightly"]}),
                                       ("attention.intents_reject", {"filter": {"kinds": ["intents"]}, "expect_count": 0})):
                 status, answer = await call(action, arguments, client=True)
                 assert status == 403, (action, answer)
                 status, answer = await call(action, arguments)
                 assert status == 409 and "not enabled" in str(answer), (action, answer)
-            await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'true')", attention.ENABLED_KEY)
+            await pool.execute("UPDATE system_settings SET value = 'true' WHERE key = $1", attention.ENABLED_KEY)
             for action, arguments in (("attention.ack", body), ("attention.undo", {"keys": ["schedule:nightly"]})):
                 status, answer = await call(action, arguments, client=True)
                 assert status == 403, (action, answer)

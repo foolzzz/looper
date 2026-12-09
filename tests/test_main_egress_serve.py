@@ -82,7 +82,10 @@ sys.exit(main(['serve', '--host', '127.0.0.1', '--port', sys.argv[1], '--runtime
             else:
                 assert events == []
         calls = [json.loads(line) for line in lark_cli_stand_in.read_text().splitlines()]
-        sends = [call for call in calls if any(name in call for name in ("+messages-send", "+messages-reply"))]
-        assert any("REQUESTED_REPLY" in arg for call in sends for arg in call)
-        assert any("AUTONOMOUS_REPLY" in arg for call in sends for arg in call) is not group
+        deliveries = [
+            call for call in calls
+            if any(name in call for name in ("+messages-send", "+messages-reply", "+messages-edit", "patch"))
+        ]
+        assert any("REQUESTED_REPLY" in arg for call in deliveries for arg in call)
+        assert any("AUTONOMOUS_REPLY" in arg for call in deliveries for arg in call) is not group
         assert any("consume" in call for call in calls), "the native lark-cli event consumer must run"

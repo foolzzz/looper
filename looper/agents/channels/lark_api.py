@@ -205,6 +205,9 @@ class LarkApi:
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
         await self.call("PUT", f"/open-apis/im/v1/messages/{quote(message_id, safe='')}", body=self._message(text, markdown))
 
+    async def delete(self, message_id: str) -> None:
+        await self.call("DELETE", f"/open-apis/im/v1/messages/{quote(message_id, safe='')}")
+
     @staticmethod
     def _card(card: dict[str, Any], key: str | None) -> dict[str, Any]:
         key = normalize_key(key)

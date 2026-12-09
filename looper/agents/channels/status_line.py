@@ -117,6 +117,7 @@ class _Line:
     last_edit: float = 0.0
     broken: bool = False  # a send or an edit failed: the line is left alone
     done: bool = False
+    has_progress: bool = False  # standalone task progress messages appeared after the status message
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     trailing: asyncio.Task[None] | None = None
@@ -208,6 +209,91 @@ class StatusLines:
             line.edits += 1
             line.last_edit = self._clock()
 
+    def note_progress(self, correlation_id: str) -> None:
+        """Record that a standalone progress message was sent after this turn's status message."""
+        line = self._open.get(correlation_id)
+        if line is not None:
+            line.has_progress = True
+
+    def replaceable(self, correlation_id: str) -> bool:
+        """Whether this turn has an open, editable status message that can be replaced in place."""
+        line = self._open.get(correlation_id)
+        return (
+            line is not None
+            and not line.broken
+            and not line.done
+            and not line.has_progress
+            and line.message_id is not None
+        )
+
+    def has_open(self, correlation_id: str) -> bool:
+        """Whether this turn still has an open status message that can be retracted."""
+        line = self._open.get(correlation_id)
+        return line is not None and not line.broken and not line.has_progress and line.message_id is not None
+
+    def _retire(self, correlation_id: str) -> None:
+        self._open.pop(correlation_id, None)
+        self._finished[correlation_id] = None
+        while len(self._finished) > FINISHED_MAX:
+            self._finished.popitem(last=False)
+
+    async def replace(
+        self,
+        correlation_id: str,
+        replace_fn: Callable[[str], Awaitable[None]],
+        *,
+        mark_broken: Callable[[Exception], bool] | None = None,
+    ) -> bool:
+        """Replace an open status message in place with the final answer; returns True on success.
+
+        Stops any pending trailing progress edit before running ``replace_fn(message_id)`` under
+        ``line.lock`` so a late edit cannot overwrite the final answer. On failure, returns False so
+        the caller can cleanly fall back to sending a new message.
+        """
+        line = self._open.get(correlation_id)
+        if line is None or line.broken or line.done or line.has_progress or line.message_id is None:
+            return False
+        self._close(line)
+        if line.trailing is not None:
+            await asyncio.gather(line.trailing, return_exceptions=True)
+        async with line.lock:
+            if line.broken or line.message_id is None:
+                return False
+            try:
+                await replace_fn(line.message_id)
+            except Exception as exc:
+                if mark_broken is not None and mark_broken(exc):
+                    line.broken = True
+                logger.warning(
+                    "%s: could not replace status message %s in place; falling back to new message: %s",
+                    self._channel, line.message_id, exc,
+                )
+                return False
+            self._retire(correlation_id)
+            return True
+
+    async def retract(self, correlation_id: str, delete_fn: Callable[[str], Awaitable[None]]) -> bool:
+        """Delete an open transient status message instead of leaving a closing line; returns True on success."""
+        line = self._open.get(correlation_id)
+        if line is None or line.broken or line.has_progress or line.message_id is None:
+            return False
+        self._close(line)
+        if line.trailing is not None:
+            await asyncio.gather(line.trailing, return_exceptions=True)
+        async with line.lock:
+            if line.broken or line.message_id is None:
+                return False
+            try:
+                await delete_fn(line.message_id)
+            except Exception as exc:
+                logger.warning(
+                    "%s: could not remove transient status message %s: %s",
+                    self._channel, line.message_id, exc,
+                )
+                return False
+            self._retire(correlation_id)
+            return True
+
     async def finish(self, correlation_id: str, *, error: str | None = None, stopped: bool = False,
                      send_failed: bool = False) -> None:
         """The message ``correlation_id`` was answered: close its status message (done, stopped, or the error)."""
@@ -231,6 +317,17 @@ class StatusLines:
     def _close(line: _Line) -> None:
         line.done = True
         line.closed.set()
+
+    async def stop(self) -> None:
+        """Close tracked status lines and cancel any lingering trailing edit tasks."""
+        trailing: list[asyncio.Task[None]] = []
+        for line in self._open.values():
+            self._close(line)
+            if line.trailing is not None and not line.trailing.done():
+                trailing.append(line.trailing)
+        self._open.clear()
+        self._finished.clear()
+        await cancel_tasks(trailing)
 
     def tracked(self) -> int:
         return len(self._open)

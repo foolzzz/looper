@@ -568,6 +568,8 @@ class RuntimeAdapter(ABC):
     can_side_run: ClassVar[bool] = True
     # Whether a standalone, tool-bearing child can start through run_command.
     tool_run_command: ClassVar[bool] = True
+    # Whether an explorer child specifically can start through run_command when tool_run_command is False.
+    explorer_run_command: ClassVar[bool] = False
     # Its usage events come while a run goes on (each model request, message or step), so the dashboard shows the
     # run's tokens per minute; False: they come only when a turn ends (Codex, Coco, Cursor), or it is not known.
     streams_usage: ClassVar[bool] = False
@@ -637,6 +639,10 @@ class RuntimeAdapter(ABC):
     # the user can stop the Manager's reply. A session run per turn has no such channel: a stop is refused, never
     # turned into a kill (``ResidentSession.can_interrupt`` says it of a running session).
     can_interrupt: ClassVar[bool] = False
+    # Connectivity-probe defaults when a launch's provider sets no explicit base_url (network_pause.endpoint).
+    probe_env_vars: ClassVar[tuple[str, ...]] = ("OPENAI_BASE_URL", "ANTHROPIC_BASE_URL")
+    default_probe_url: ClassVar[str | None] = None
+    oauth_probe_url: ClassVar[str | None] = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Every adapter's ``environment`` comes out without the knowledge vault's variables (``OBS_*``), whichever
@@ -714,6 +720,45 @@ class RuntimeAdapter(ABC):
 
     def llmrec_upstream(self, launch: Launch) -> str | None:
         """The real model base URL; None means this launch is not covered by request recording."""
+        return None
+
+    def probe_url(self, launch: Launch) -> str | None:
+        """Model API URL to probe for reachability (TCP/TLS only; never sends a request or credentials)."""
+        profile = getattr(launch, "profile", None)
+        provider = getattr(profile, "provider", None)
+        url = getattr(provider, "base_url", None) or ""
+        if url:
+            return url
+        resolved = getattr(profile, "resolved_model", None)
+        endpoint = getattr(resolved, "endpoint", None)
+        if endpoint is not None and getattr(endpoint, "base_url", None):
+            return endpoint.base_url
+        settings = getattr(launch, "settings", None)
+        raw_env = getattr(settings, "env", None) or ()
+        env = dict(raw_env) if raw_env else {}
+        provider_env = dict(getattr(provider, "env", None) or ())
+        merged_env = {**provider_env, **env}
+        protocols = getattr(provider, "protocols", None) or self.protocols
+        model = getattr(resolved, "model", None)
+        model_protocol = getattr(model, "protocol", None)
+        is_anthropic = model_protocol is ApiProtocol.ANTHROPIC_MESSAGES or (
+            model_protocol is None and ApiProtocol.ANTHROPIC_MESSAGES in protocols
+        )
+        env_vars = self.probe_env_vars
+        if env_vars == RuntimeAdapter.probe_env_vars and is_anthropic:
+            env_vars = ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")
+        for variable in env_vars:
+            if merged_env.get(variable):
+                return merged_env[variable]
+        auth = getattr(provider, "auth", None)
+        if auth is AuthKind.OAUTH:
+            return self.oauth_probe_url
+        if self.default_probe_url:
+            return self.default_probe_url
+        if is_anthropic:
+            return "https://api.anthropic.com"
+        if model_protocol is not None or protocols:
+            return "https://api.openai.com"
         return None
 
     def api_model(self, model: str) -> str:

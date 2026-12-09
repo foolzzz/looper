@@ -4,10 +4,15 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NeedsYouPage } from "@/pages/needs-you";
 import { attentionSettingsGet, fetchAttention, type AttentionItem, type AttentionSection, type AttentionSummary } from "@/lib/api-attention";
+import { endGateDiscussion, fetchTaskDetail, postGateMessage, sendChat, startTask, stopTask, type TaskDetail } from "@/lib/api";
 import { callV1, confirmV1, V1Error } from "@/lib/v1";
 
 vi.mock("@/lib/api-attention", async (original) => ({
   ...await original<typeof import("@/lib/api-attention")>(), attentionSettingsGet: vi.fn(), fetchAttention: vi.fn(),
+}));
+vi.mock("@/lib/api", async (original) => ({
+  ...await original<typeof import("@/lib/api")>(),
+  endGateDiscussion: vi.fn(), fetchTaskDetail: vi.fn(), postGateMessage: vi.fn(), sendChat: vi.fn(), startTask: vi.fn(), stopTask: vi.fn(),
 }));
 vi.mock("@/lib/v1", async (original) => ({
   ...await original<typeof import("@/lib/v1")>(), callV1: vi.fn(), confirmV1: vi.fn(),
@@ -519,5 +524,194 @@ describe("Needs you actions", () => {
     await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
     expect(host.querySelector("[role=dialog]")).toBeNull();
     expect(callV1).not.toHaveBeenCalled();
+  });
+
+  it("answers a user gate inline while keeping the jump link and locking while pending", async () => {
+    let finishGate!: () => void;
+    vi.mocked(postGateMessage).mockImplementationOnce(() => new Promise((resolve) => {
+      finishGate = () => resolve({} as never);
+    }));
+    await showSections([okSection("gates", [attentionItem({
+      key: "gate:task-9:step-2", title: "Pick a database", href: "#tasks/task-9?gate=step-2",
+      facts: { step: "step-2", questions: 1 },
+    })])]);
+    expect(host.querySelector('a[href="#tasks/task-9?gate=step-2"]')).not.toBeNull();
+    await act(async () => { buttonNamed(host, "回答关卡").click(); });
+    const input = host.querySelector<HTMLInputElement>('input[aria-label*="回复关卡"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Use PostgreSQL");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const sendBtn = buttonNamed(host, "发送回复");
+    await act(async () => { sendBtn.click(); });
+    expect(postGateMessage).toHaveBeenCalledWith("task-9", "step-2", { text: "Use PostgreSQL" });
+    expect(sendBtn.disabled).toBe(true);
+    await act(async () => { finishGate(); });
+    expect(fetchAttention).toHaveBeenCalledTimes(2);
+  });
+
+  it("resolves web confirmations, cost holds, and failure holds inline and reports errors", async () => {
+    vi.mocked(sendChat).mockResolvedValueOnce({} as never);
+    vi.mocked(callV1)
+      .mockResolvedValueOnce({ status: "needs_confirmation", confirmation_id: "c-cost", session: "s-cost", expires_in_seconds: 60, impact: "raise cap" } as never)
+      .mockResolvedValueOnce({} as never)
+      .mockRejectedValueOnce(new Error("hold release failed"));
+    vi.mocked(confirmV1).mockResolvedValueOnce({} as never);
+
+    await showSections([
+      okSection("confirmations", [attentionItem({
+        key: "confirm:1", title: "Deploy prod", href: "#chat?session=web-1",
+        facts: { channel: "web", manager_id: "manager" },
+      })]),
+      okSection("cost", [attentionItem({
+        key: "cost:42", title: "Daily spend cap", href: "#tasks/task-cost",
+        facts: { reason: "daily_limit", spent_usd: 10, limit_usd: 10 },
+      })]),
+      okSection("failure_holds", [attentionItem({
+        key: "failure:77", title: "Worker failed 3 times", href: "#tasks/task-fail",
+        facts: { failure_id: "77", step_id: "step-a", kind: "environment", streak: 3 },
+      })]),
+    ]);
+
+    // 1. Web confirmation inline approve
+    await act(async () => { buttonNamed(host, "确认").click(); });
+    expect(sendChat).toHaveBeenCalledWith("确认", "web-1", undefined, { kind: "manager", id: "manager" });
+
+    // 2. Cost hold inline extend + confirmV1
+    await act(async () => { buttonNamed(host, "提高上限并继续").click(); });
+    const limitInput = host.querySelector<HTMLInputElement>('input[aria-label^="新花费上限（美元）"]')!;
+    expect(Number(limitInput.value)).toBeGreaterThan(10);
+    await act(async () => { buttonNamed(host, "确认提高并继续").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/cost_holds/decide", {
+      hold_id: 42, decision: "continue", new_limit_usd: Number(limitInput.value), via: "api",
+    });
+    expect(confirmV1).toHaveBeenCalledWith("c-cost", "s-cost");
+
+    // 3. Failure hold inline retry then error feedback on stop
+    await act(async () => { buttonNamed(host, "重试").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/tasks/hold_release", {
+      task_id: "task-fail", step_id: "step-a", failure_id: 77, action: "retry",
+    });
+
+    const stopButtons = [...host.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent === "停止");
+    await act(async () => { stopButtons[stopButtons.length - 1].click(); });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("hold release failed");
+  });
+
+  it("ends a user gate inline, continues a spend hold at current cap, and restarts a network-pause hold via stop -> wait -> restart", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(endGateDiscussion).mockResolvedValueOnce({} as never);
+      vi.mocked(callV1).mockResolvedValueOnce({} as never);
+      vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+      vi.mocked(fetchTaskDetail)
+        .mockResolvedValueOnce({ task_id: "task-net", status: "running", group: "in_progress" } as unknown as TaskDetail)
+        .mockResolvedValueOnce({ task_id: "task-net", status: "stopped", group: "attention" } as unknown as TaskDetail);
+      vi.mocked(startTask).mockResolvedValueOnce(undefined);
+
+      await showSections([
+        okSection("gates", [attentionItem({
+          key: "gate:task-10:step-1", title: "Confirm API shape", href: "#tasks/task-10?gate=step-1",
+          facts: { step: "step-1", questions: 1 },
+        })]),
+        okSection("cost", [attentionItem({
+          key: "cost:55", title: "Task spend cap", href: "#settings/cost", ref: "C-55",
+          facts: { currency: "provider_priced_usd", spent_usd: 5, limit_usd: 5 },
+        })]),
+        okSection("failure_holds", [attentionItem({
+          key: "network_pause:task-net", title: "网络恢复等待已到上限", context: "task-net", href: "#tasks/task-net",
+          facts: { kind: "network", reason: "DNS lookup timed out" },
+        })]),
+      ]);
+
+      // Network pause details show reason and badge instead of "连续失败 0 次"
+      const failureSection = host.querySelector('section[aria-label="运行失败等你处理"]')!;
+      expect(failureSection.textContent).toContain("DNS lookup timed out");
+      expect(failureSection.textContent).toContain("网络暂停");
+      expect(failureSection.textContent).not.toContain("连续失败 0 次");
+
+      // 1. End gate discussion inline (with typed draft text)
+      await act(async () => { buttonNamed(host, "回答关卡").click(); });
+      const gateInput = host.querySelector<HTMLInputElement>('input[aria-label*="回复关卡"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(gateInput, "Proceed with v1");
+        gateInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { buttonNamed(host, "结束讨论").click(); });
+      expect(endGateDiscussion).toHaveBeenCalledWith("task-10", "step-1", "Proceed with v1");
+
+      // 2. Cost hold continue at existing cap
+      await act(async () => { buttonNamed(host, "提高上限并继续").click(); });
+      await act(async () => { buttonNamed(host, "按原上限继续").click(); });
+      expect(callV1).toHaveBeenCalledWith("/api/v1/cost_holds/decide", {
+        hold_id: 55, decision: "continue", via: "api",
+      });
+
+      // 3. Network pause hold inline Restart stops first, polls until inactive, then restarts
+      await act(async () => { buttonNamed(failureSection, "重启").click(); });
+      expect(stopTask).toHaveBeenCalledWith("task-net");
+      expect(fetchTaskDetail).toHaveBeenCalledTimes(1);
+      expect(startTask).not.toHaveBeenCalled();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(fetchTaskDetail).toHaveBeenCalledTimes(2);
+      expect(startTask).toHaveBeenCalledWith("task-net");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports stop errors and polling timeouts on network-pause holds without calling startTask, and tolerates malformed hrefs", async () => {
+    vi.useFakeTimers();
+    try {
+      await showSections([
+        okSection("failure_holds", [
+          attentionItem({
+            key: "network_pause:task-err", title: "网络恢复等待已到上限", context: "task-err", href: "#tasks/task-err",
+            facts: { kind: "network", reason: "Gateway timeout" },
+          }),
+          attentionItem({
+            key: "other-network-item", title: "Malformed href hold", context: "task-fallback", href: "#tasks/%E0%A4%A",
+            facts: { kind: "network", reason: "TLS handshake failed" },
+          }),
+        ]),
+      ]);
+
+      const failureSection = host.querySelector('section[aria-label="运行失败等你处理"]')!;
+      const rows = failureSection.querySelectorAll("li");
+      expect(rows).toHaveLength(2);
+      // Malformed percent-encoding falls back to item.context without throwing during render.
+      expect(rows[1].textContent).toContain("task-fallback");
+
+      // 1. Stop failure surfaces alert and never polls or restarts.
+      vi.mocked(stopTask).mockRejectedValueOnce(new Error("stop refused"));
+      await act(async () => { buttonNamed(rows[0], "重启").click(); });
+      expect(stopTask).toHaveBeenCalledWith("task-err");
+      expect(fetchTaskDetail).not.toHaveBeenCalled();
+      expect(startTask).not.toHaveBeenCalled();
+      expect(rows[0].querySelector('[role="alert"]')?.textContent).toContain("stop refused");
+
+      // 2. Polling timeout surfaces error and never calls startTask.
+      vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+      vi.mocked(fetchTaskDetail).mockResolvedValue({ task_id: "task-err", status: "running", group: "in_progress" } as unknown as TaskDetail);
+      await act(async () => { buttonNamed(rows[0], "重启").click(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+      expect(startTask).not.toHaveBeenCalled();
+      expect(rows[0].querySelector('[role="alert"]')?.textContent).toContain("任务仍在停止中");
+
+      // 3. Unmounting mid-poll aborts cleanly without calling startTask or refetching attention.
+      vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+      const readsBefore = vi.mocked(fetchAttention).mock.calls.length;
+      await act(async () => { buttonNamed(rows[1], "重启").click(); });
+      expect(stopTask).toHaveBeenLastCalledWith("task-fallback");
+      act(() => { root.unmount(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(startTask).not.toHaveBeenCalled();
+      expect(vi.mocked(fetchAttention).mock.calls.length).toBe(readsBefore);
+      // Re-create root so afterEach unmount succeeds cleanly.
+      root = createRoot(host);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

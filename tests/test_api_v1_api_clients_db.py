@@ -24,6 +24,12 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 
 @pytest.mark.parametrize("source", ["stdin", "file"])
 def test_cli_manages_clients_with_transient_operator_auth(tmp_path, monkeypatch, capsys, source):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("LOOPER_OPERATOR_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("LOOPER_RUNTIME_ROOT", raising=False)
+
     async def run(pool):
         async with _api(tmp_path) as (server, call):
             url = f"http://127.0.0.1:{server._port}"

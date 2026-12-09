@@ -116,7 +116,7 @@ def test_a_scope_refusal_naming_a_path_gives_no_spaces(config: vault.VaultConfig
 
 LOOPER = Path(__file__).resolve().parent.parent / "looper"
 SENDERS = {"get", "post", "put", "patch", "delete", "request", "send", "stream"}
-ALLOWED_SITES = {("agents/vault_obs_srv.py", "call", "AsyncClient"), ("agents/vault_obs_srv.py", "call", "get"),
+ALLOWED_SITES = {("agents/vault_obs_srv.py", "_get_client", "AsyncClient"), ("agents/vault_obs_srv.py", "call", "get"),
                  ("agents/vault_obs_srv.py", "call", "post")}
 
 

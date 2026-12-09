@@ -7,6 +7,7 @@ import asyncio
 import functools
 import json
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -171,8 +172,11 @@ def test_a_cancelled_lapsed_or_expired_card_or_buttons_turned_off_run_nothing(
         _, turn = await _ask(ops)
         if how == "cancel":
             assert (await press(_value(turn, "cancel"))).toast == "已取消"
-        elif how == "lapse":  # the user's next message did not confirm it
+        elif how == "lapse":  # the user's next message explicitly rejected it
             following = _turn("om_next")
+            following.envelope = MessageEnvelope.create(
+                source=channel_address("lark_bot", BOT), target=MANAGER_ADDRESS,
+                message_type=MessageType.USER_MESSAGE, payload={"text": "算了，先不删了"})
             ops.begin_turn(following)
             ops.end_turn(following)
             await asyncio.gather(*ops._lapsing)
@@ -184,6 +188,33 @@ def test_a_cancelled_lapsed_or_expired_card_or_buttons_turned_off_run_nothing(
         assert answer.toast == {"off": "按钮已关闭，请打字回复"}.get(how, "已处理") and answer.later is None
         assert await _exists(pool, project)
         assert (await _card_row(pool))[3] == {"cancel": "cancelled", "lapse": "lapsed"}.get(how)
+
+    run_db(test, monkeypatch, timeout=30)
+
+
+def test_intervening_read_only_turn_keeps_card_live_for_button_confirmation(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        project = await _sample(pool)
+        await _switch(pool)
+        ops = _ops()
+        press = _presser(monkeypatch, ops)
+        asked, turn = await _ask(ops)
+        question = _turn("om_question")
+        question.envelope = MessageEnvelope.create(
+            source=channel_address("lark_bot", BOT), target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE, payload={"text": "删掉之后任务记录还在吗？"})
+        note = ops.begin_turn(question)
+        assert asked["confirmation_id"] in note
+        assert (await ops.call("looper_projects", {"action": "list"}))["status"] == "ok"
+        ops.end_turn(question)
+        await asyncio.gather(*ops._lapsing)
+        assert ops.has_confirmation(turn.chat_key)
+        answer = await press(_value(turn))
+        assert answer.toast == "已确认，正在执行" and answer.later is not None
+        await answer.later
+        assert not await _exists(pool, project)
+        assert await _card_row(pool) == (ASKER, "button", "confirm", "ok")
 
     run_db(test, monkeypatch, timeout=30)
 
@@ -368,7 +399,8 @@ def test_a_typed_confirmation_and_a_press_that_race_run_the_call_exactly_once(
 
 
 @pytest.mark.parametrize(("channel", "channel_id", "chat", "other"), [
-    ("lark_bot", BOT, "oc_dm", "oc_team"), ("telegram", "channel-telegram", "4242", "-1004242")])
+    ("lark_bot", BOT, "oc_dm", "oc_team"), ("lark_bot", BOT, "oc_team", "oc_other"),
+    ("telegram", "channel-telegram", "4242", "-1004242")])
 def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, channel: str, channel_id: str,
                                             chat: str, other: str) -> None:
     """The asker's own token pressed from another chat, from a copy of the card's message, or from a message with
@@ -378,7 +410,23 @@ def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, cha
         await _switch(pool)
         ops = _ops()
         monkeypatch.setitem(card_actions._handlers, "confirmation", ops.press)
-        turn = Turn(channel=channel, chat=chat, message_id="m-ask", sender=ASKER, channel_id=channel_id, speaker=SpeakerKind.OPERATOR)
+        group = chat == "oc_team"
+        if group:
+            from looper.agents.channels import chat_routing
+            from looper.agents.serve import seed_channel_configs
+
+            await seed_channel_configs(pool)
+            await chat_routing.bind_chat(channel_id, chat, "manager", pool=pool)
+        envelope = MessageEnvelope.create(
+            source=channel_address(channel, channel_id), target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
+            payload={"text": "Delete sample", "channel_context": {
+                "chat_id": chat, "chat_type": "group" if group else "p2p", "sender_id": ASKER,
+                "sender_kind": "person"}},
+            metadata={"explicit_chat_binding": True} if group else {})
+        turn = Turn(channel=channel, chat=chat, message_id="m-ask", sender=ASKER, channel_id=channel_id,
+                    speaker=SpeakerKind.OPERATOR, group=group, envelope=envelope)
+        confirmed = AsyncMock(wraps=ops._run_confirmed)
+        monkeypatch.setattr(ops, "_run_confirmed", confirmed)
         ops.begin_turn(turn)
         await ops.call("looper_projects", DELETE)
         ops.end_turn(turn)
@@ -397,6 +445,10 @@ def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, cha
         assert await pool.fetchval("SELECT handled_at FROM card_actions") is None
         answer = await press(chat, "m-card")
         await answer.later
+        confirmed.assert_awaited_once()
+        answered_turn = confirmed.call_args.args[1]
+        assert answered_turn.envelope is envelope
+        assert answered_turn.sender == ASKER and answered_turn.group is group
         assert not await _exists(pool, project)
 
     run_db(test, monkeypatch, timeout=30)
@@ -420,7 +472,7 @@ def test_a_claim_that_waited_for_the_rows_lock_past_the_expiry_does_not_handle_i
             await asyncio.sleep(1.0)  # the claim waits for the lock while the card expires
             assert not claim.done()
             await transaction.rollback()
-            assert await claim is False
+            assert await claim is None
         assert await pool.fetchval("SELECT handled_at FROM card_actions WHERE token = 'tok'") is None
 
     run_db(test, monkeypatch, timeout=30)

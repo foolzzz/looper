@@ -1,7 +1,7 @@
 """The chat's system settings (``system_settings``), edited in Settings → Chat.
 
 ``chat.stop_enabled``: whether a reply can be stopped (Esc and the Stop button in the dashboard,
-``POST /api/chat/stop``, ``/stop`` on Telegram and Lark). Experimental, and off by default until the criteria of chat-stop-v2 section 10 are met.
+``POST /api/chat/stop``, ``/stop`` on Telegram and Lark). On by default (an explicit stored false turns it off).
 
 ``manager.completion_turns``: whether a task's end in a direct chat or the dashboard chat is told by the Manager
 in a read-only turn of its own (``dm_only``) instead of the code notice (``dm_only`` is the default, ``off`` the earlier behaviour; manager completion
@@ -54,8 +54,8 @@ Turn context, timezone and reply language have separate operator-only
 
 Stop, completion turns, research order, metrics, delivery guard, outbound writes, turn context, the delivery
 layer, session routing and the morning brief are kept in memory: ``load`` reads them at startup and updates
-refresh them. Until loaded, research order, metrics, the delivery guard and turn context are on; stopping a
-reply, outbound writes, the delivery layer, session routing and the morning brief are off, and the brief's
+refresh them. Until loaded, stopping a reply, research order, metrics, the delivery guard and turn context are on;
+outbound writes, the delivery layer, session routing and the morning brief are off, and the brief's
 time is 09:15. Completion turns are ``dm_only``.
 """
 
@@ -77,7 +77,7 @@ from ..db import ledger as db_ledger
 from ..db import system_settings as db_settings
 
 STOP_ENABLED_KEY = "chat.stop_enabled"
-DEFAULT_STOP_ENABLED = False
+DEFAULT_STOP_ENABLED = True
 COMPLETION_TURNS_KEY = "manager.completion_turns"
 RESEARCH_ORDER_KEY = "manager.research_order"
 DEFAULT_RESEARCH_ORDER = True
@@ -625,7 +625,7 @@ async def load() -> bool:
     _reply_language = stored.get(REPLY_LANGUAGE_KEY, "zh-CN")
     if _reply_language not in ("zh-CN", "en"):
         _reply_language = "zh-CN"
-    set_stop_enabled(stored.get(STOP_ENABLED_KEY) == "true")
+    set_stop_enabled(_stored_flag(stored, STOP_ENABLED_KEY, DEFAULT_STOP_ENABLED))
     set_metrics_enabled(_stored_flag(stored, METRICS_ENABLED_KEY, DEFAULT_METRICS_ENABLED))
     _metrics_explicit = METRICS_ENABLED_KEY in stored
     set_research_order(_stored_flag(stored, RESEARCH_ORDER_KEY, DEFAULT_RESEARCH_ORDER))

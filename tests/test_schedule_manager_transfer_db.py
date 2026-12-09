@@ -52,7 +52,7 @@ def test_schedule_owner_roundtrip_uses_full_identity_and_target_project(
         async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             document = json.loads("".join([chunk async for chunk in transfer.export_chunks(
                 conn, include_projects=True, include_secrets=False)]))
-        assert document["format"] == transfer.V4_FORMAT
+        assert document["format"] == transfer.FORMAT
         assert document["projects"][0]["schedules"][0]["manager"] == "manager-manager"
         assert document["projects"][0]["schedules"][0]["user_gates"] == (user_gates or "off")
         async with fresh_schema() as target:
@@ -80,7 +80,7 @@ def test_omitted_schedule_owner_defaults_and_roundtrips(monkeypatch: pytest.Monk
         async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             exported = json.loads("".join([chunk async for chunk in transfer.export_chunks(
                 conn, include_projects=True, include_secrets=False)]))
-        assert exported["format"] == transfer.V4_FORMAT
+        assert exported["format"] == transfer.FORMAT
         assert set(exported["projects"][0]["schedules"][0]) == {
             "name", "cron", "timezone", "requirement", "overlap", "max_parallel_runs", "catch_up",
             "run_timeout_seconds", "run_budget_usd", "gate_command", "gate_timeout_seconds",

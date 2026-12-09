@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Markdown } from "@/components/markdown";
 import { TaskGates } from "@/components/task-gates";
 import { Button } from "@/components/ui/button";
 import type { TaskDetail, TaskStep, TaskWait, UserGate } from "@/lib/api";
@@ -170,33 +171,64 @@ export function WorkNow({ task, messages, onGateChanged }: {
   const shown = (task.gates ?? []).filter(isGateShown);
   const waiting = shown.some(isGateWaiting);
   const [open, setOpen] = useState(false);
-  // Below 800px the narrative is one line until "展开". The gate stays outside that line, and the block is not
-  // capped at 50dvh, so the question and the answer box are not clipped.
+  // Default collapsed into a compact bar across all widths so the conversation keeps vertical space.
+  // Open gates stay outside the collapsible narrative and uncapped so the question and answer box are never clipped.
   return (
-    <section aria-label="现在" data-now="" className="space-y-2 py-3 max-[800px]:max-h-none max-[800px]:overflow-visible min-[801px]:max-h-[50dvh] min-[801px]:overflow-y-auto">
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">现在</h2>
-        <Button type="button" variant="outline" className="min-[801px]:hidden" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+    <section aria-label="现在" data-now="" className="space-y-2 py-2">
+      <div className="flex items-center gap-2">
+        <h2 className="shrink-0 text-xs font-semibold text-muted-foreground">现在</h2>
+        {!open && (
+          <div
+            data-now-state
+            title={copy.state}
+            className="min-w-0 flex-1 max-h-6 overflow-hidden text-sm [overflow-wrap:anywhere] line-clamp-1"
+          >
+            <Markdown>{copy.state}</Markdown>
+          </div>
+        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="ml-auto shrink-0"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
           {open ? "收起" : "展开"}
         </Button>
       </div>
-      <p data-now-state title={copy.state} className={cn("text-sm [overflow-wrap:anywhere]", !open && "max-[800px]:line-clamp-1")}>{copy.state}</p>
+      {open && (
+        <div
+          data-now-state
+          title={copy.state}
+          className="max-h-[24dvh] overflow-y-auto text-sm [overflow-wrap:anywhere]"
+        >
+          <Markdown>{copy.state}</Markdown>
+        </div>
+      )}
       {copy.errorDetail && (
         <details data-now-error className="text-sm">
           <summary className="min-h-11 cursor-pointer py-2 text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring">详情</summary>
           <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{copy.errorDetail}</p>
         </details>
       )}
-      <div data-now-extra className={cn(!open && "max-[800px]:hidden")}>
+      <div
+        data-now-extra
+        className={cn("space-y-1.5 border-t border-border pt-2 max-h-[30dvh] overflow-y-auto", !open && "hidden")}
+      >
         <h3 className="text-xs font-medium text-muted-foreground">最新结论</h3>
-        <p data-now-conclusion className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{copy.conclusion}</p>
+        <div data-now-conclusion className="text-sm [overflow-wrap:anywhere]">
+          <Markdown>{copy.conclusion}</Markdown>
+        </div>
       </div>
-      <h3 className="text-xs font-medium text-muted-foreground">需要你做什么</h3>
+      {(shown.length > 0 || open) && (
+        <h3 className="text-xs font-medium text-muted-foreground">需要你做什么</h3>
+      )}
       {/* One TaskGates for the whole life of the block, so a reply still being typed survives the gate closing. */}
       {shown.length > 0 && onGateChanged && (
         <TaskGates key="now-gates" task={task} onChanged={onGateChanged} language="zh-CN" />
       )}
-      {!waiting && <p data-now-idle className={cn(!open && "max-[800px]:hidden")}>不需要你操作</p>}
+      {!waiting && <p data-now-idle className={cn("text-xs text-muted-foreground", !open && "hidden")}>不需要你操作</p>}
     </section>
   );
 }

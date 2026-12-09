@@ -95,35 +95,53 @@ def test_set_writes_the_role_layer_through_update_role(monkeypatch) -> None:
     run_db(check, monkeypatch)
 
 
-def test_set_refuses_dsh_runner_profile_for_explorer(monkeypatch) -> None:
+def test_set_accepts_dsh_runner_and_refuses_pi_runner_for_explorer(monkeypatch) -> None:
     from looper.agents.runtimes import ADAPTERS
     from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from looper.agents.runtimes.pi_runner import PiRunnerRuntime
     from looper.db.profile_registry import insert_provider
 
     monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
+    monkeypatch.setitem(ADAPTERS, "pi", PiRunnerRuntime(None, pi=None))
 
     async def check(pool) -> None:
         async with pool.acquire() as conn:
-            provider = await insert_provider(conn, {
+            dsh_provider = await insert_provider(conn, {
                 "name": "Synthetic DSH", "vendor_type": "custom", "auth": "api_key",
                 "oauth_runtime_type": None, "max_concurrency": None,
                 "endpoints": [{"protocol": "anthropic-messages", "base_url": "http://127.0.0.1:9/v1"}],
             }, "synthetic-key")
+            pi_provider = await insert_provider(conn, {
+                "name": "Synthetic Pi", "vendor_type": "custom", "auth": "api_key",
+                "oauth_runtime_type": None, "max_concurrency": None,
+                "endpoints": [{"protocol": "openai-responses", "base_url": "http://127.0.0.1:9/v1"}],
+            }, "synthetic-key")
         await pool.execute(
             "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) "
-            "VALUES ('rt-test-dsh', 'Test DSH', 'dsh', 'native', $1)",
-            [item.value for item in adapter("dsh").capabilities])
+            "VALUES ('rt-test-dsh', 'Test DSH', 'dsh', 'native', $1), "
+            "('rt-test-pi', 'Test Pi', 'pi', 'native', $2)",
+            [item.value for item in adapter("dsh").capabilities],
+            [item.value for item in adapter("pi").capabilities])
         await pool.execute(
             "INSERT INTO llm_models (id, provider_id, name, protocol, input_usd_per_mtok, output_usd_per_mtok, "
             "cache_read_usd_per_mtok, cache_write_usd_per_mtok) "
-            "VALUES ('model-test-dsh', $1, 'deepseek-flash', 'anthropic-messages', 1, 2, 3, 4)", provider)
+            "VALUES ('model-test-dsh', $1, 'deepseek-flash', 'anthropic-messages', 1, 2, 3, 4), "
+            "('model-test-pi', $2, 'gpt-6-sol', 'openai-responses', 1, 2, 3, 4)",
+            dsh_provider, pi_provider)
         await pool.execute(
             "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
-            "VALUES ('profile-test-dsh', 'Test DSH', 'rt-test-dsh', 'model-test-dsh')")
-        refused = await _refused("model_uses.set", {"use_id": "explorer", "profile_id": "profile-test-dsh"})
+            "VALUES ('profile-test-dsh', 'Test DSH', 'rt-test-dsh', 'model-test-dsh'), "
+            "('profile-test-pi', 'Test Pi', 'rt-test-pi', 'model-test-pi')")
+
+        refused = await _refused("model_uses.set", {"use_id": "explorer", "profile_id": "profile-test-pi"})
         assert refused.code is ErrorCode.INVALID
         assert refused.details["reasons"] == ["runtime_lacks_cli_command"]
         assert await _role_rows(pool) == []
+
+        applied = await _call("model_uses.set", {"use_id": "explorer", "profile_id": "profile-test-dsh"})
+        assert applied["status"] == "applied"
+        assert applied["use"]["profile"]["profile_id"] == "profile-test-dsh"
+        assert await _role_rows(pool) == [("explorer", "profile-test-dsh")]
 
     run_db(check, monkeypatch)
 
@@ -484,26 +502,24 @@ def test_a_use_with_no_subscription_binding_never_asks(monkeypatch) -> None:
     run_db(check, monkeypatch)
 
 
-def test_a_shared_default_is_refused_when_a_use_inheriting_it_cannot_run(monkeypatch) -> None:
+def test_a_shared_default_saves_with_warning_when_a_no_tools_use_inheriting_it_cannot_run(monkeypatch) -> None:
     async def check(pool) -> None:
         codex = await _codex_profile(pool)
-        with pytest.raises(SettingsError) as caught:
-            await agent_settings.update_system({"profile_id": codex})
-        assert caught.value.details["reason"] == "default_cannot_run_uses"
-        assert caught.value.details["affected_uses"] == [
-            "processor.subscription", "processor.extraction", "processor.intent_recognition",
-            "processor.leads_backfill"]
-        assert "runtime_lacks_no_tools" in caught.value.details["reasons"]
-        assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers WHERE scope = 'system'") == 0
-        # The v1 operation answers the same refusal, typed.
+        view = await agent_settings.update_system({"profile_id": codex})
+        assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'system'") == codex
+        assert len(view.get("warnings") or []) == 1
+        assert view["warnings"][0]["reason"] == agent_settings.DEFAULT_CANNOT_RUN_USES_REASON
+        assert "processor.subscription" in view["warnings"][0]["message"]
+        # The v1 operation answers the same non-blocking warning, typed.
         from looper.agents.v1_domains import global_settings
         operation = next(op for op in global_settings.OPERATIONS if op.operation_id == "agent_settings.update_system")
-        with pytest.raises(OpError) as refused:
-            await global_settings.run(None, operation, {"values": {"profile_id": codex}}, api_v1.OPERATOR, {})
-        assert refused.value.details["reason"] == "default_cannot_run_uses"
-        # A role layer of its own shadows the default, so the processor is no longer affected.
+        result = await global_settings.run(None, operation, {"values": {"profile_id": codex}}, api_v1.OPERATOR, {})
+        api_v1.validate_arguments(operation.result, result)
+        assert result["warnings"][0]["reason"] == agent_settings.DEFAULT_CANNOT_RUN_USES_REASON
+        # A role layer of its own shadows the default, so the processor is no longer affected and no warning returns.
         await _call("model_uses.set", {"use_id": "processor.extraction", "profile_id": _SONNET})
-        await agent_settings.update_system({"profile_id": codex})
+        clean = await agent_settings.update_system({"profile_id": codex})
+        assert "warnings" not in clean
         assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'system'") == codex
 
     run_db(check, monkeypatch)

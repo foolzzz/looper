@@ -99,7 +99,7 @@ async def active(pool):
 def test_the_tools_are_absent_while_the_switch_or_the_summary_is_off(monkeypatch):
     async def check(pool):
         await world(pool, manager_switch=None, attention_switch=None)
-        for manager_switch, attention_switch in ((None, "true"), ("false", "true"), ("true", None), ("true", "false")):
+        for manager_switch, attention_switch in ((None, None), (None, "true"), ("false", "true"), ("true", "false")):
             await pool.execute("DELETE FROM system_settings WHERE key IN ($1,$2)", tool.SETTING_KEY, attention.ENABLED_KEY)
             for key, value in ((tool.SETTING_KEY, manager_switch), (attention.ENABLED_KEY, attention_switch)):
                 if value is not None:
@@ -112,12 +112,15 @@ def test_the_tools_are_absent_while_the_switch_or_the_summary_is_off(monkeypatch
             for name, arguments in ((ACK, {"action": "preview", "keys": ["schedule:x"]}), (LIST, {})):
                 answer = await call(ops, turn, name, arguments)
                 assert answer["status"] == "error", answer
-        await pool.execute("DELETE FROM system_settings WHERE key IN ($1,$2)", tool.SETTING_KEY, attention.ENABLED_KEY)
-        await pool.execute("INSERT INTO system_settings (key,value) VALUES ($1,'true'),($2,'true')",
-                           tool.SETTING_KEY, attention.ENABLED_KEY)
-        listing = await fresh_ops().current_listing(operator_turn())
-        assert {ACK, UNDO, LIST} <= {item["name"] for item in listing}
-        assert tool.contract_for(listing) == tool.CONTRACT
+        for attention_switch in (None, "true"):
+            await pool.execute("DELETE FROM system_settings WHERE key IN ($1,$2)", tool.SETTING_KEY, attention.ENABLED_KEY)
+            await pool.execute("INSERT INTO system_settings (key,value) VALUES ($1,'true')", tool.SETTING_KEY)
+            if attention_switch is not None:
+                await pool.execute("INSERT INTO system_settings (key,value) VALUES ($1,$2)",
+                                   attention.ENABLED_KEY, attention_switch)
+            listing = await fresh_ops().current_listing(operator_turn())
+            assert {ACK, UNDO, LIST} <= {item["name"] for item in listing}
+            assert tool.contract_for(listing) == tool.CONTRACT
 
     run_with_channel_configs(check, monkeypatch)
 

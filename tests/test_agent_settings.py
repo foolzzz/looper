@@ -659,3 +659,40 @@ def test_a_default_that_declares_no_shapes_still_runs_the_processor(layer: str) 
     assert ADAPTERS[BUILTIN_PROFILE.runtime.type].result_shapes is None
     settings = AgentSettings(profile=BUILTIN_PROFILE, profile_source=Layer[layer])
     assert _inherited_processor_problem(AgentType.PROCESSOR, settings) is None
+
+
+def test_shared_defaults_save_returns_warning_for_no_tools_uses_instead_of_blocking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-Claude shared defaults (lacking NO_TOOLS) save cleanly and surface a typed warning for processor.*."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    from dataclasses import replace
+    from looper.agents import agent_settings, model_uses
+    from looper.db import agent_setting_layers, profile_registry
+
+    base = _profile("gpt-5")
+    codex_profile = replace(
+        base,
+        id="agent-codex",
+        name="codex/gpt-5",
+        runtime=replace(base.runtime, id="rt-codex", name="codex", type="codex", capabilities=frozenset()),
+        effort=None,
+    )
+    fake_layers: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(profile_registry, "get_profile", AsyncMock(return_value={"id": "agent-codex"}))
+    monkeypatch.setattr(model_uses, "_parse_profile", lambda _row: codex_profile)
+    monkeypatch.setattr(agent_setting_layers, "list_layers", AsyncMock(side_effect=lambda _pid: list(fake_layers)))
+
+    warnings = asyncio.run(agent_settings._system_use_warnings({"profile_id": "agent-codex"}))
+    assert len(warnings) == 1
+    assert warnings[0]["reason"] == agent_settings.DEFAULT_CANNOT_RUN_USES_REASON
+    assert "processor.subscription" in warnings[0]["message"]
+    assert warnings[0]["fixes"]
+
+    # Once processor has its own role profile, no warning is produced.
+    monkeypatch.setattr(
+        agent_settings,
+        "index_layers",
+        lambda _rows, _pid: {(Layer.ROLE, AgentType.PROCESSOR): LayerValues(profile=BUILTIN_PROFILE)},
+    )
+    assert asyncio.run(agent_settings._system_use_warnings({"profile_id": "agent-codex"})) == []

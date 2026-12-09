@@ -7,6 +7,7 @@ calls to ``/v1/search``, ``/v1/read`` and ``/v1/apply``. Writes are never retrie
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
 import unicodedata
@@ -267,6 +268,38 @@ def _confine(config: Any, route: str, body: dict[str, Any] | None) -> dict[str, 
     return out
 
 
+_client: httpx.AsyncClient | None = None
+_client_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    """Return a shared HTTP client for the running event loop, with env proxies disabled."""
+    global _client, _client_loop
+    loop = asyncio.get_running_loop()
+    if _client is not None and (_client.is_closed or _client_loop is not loop or _client_loop.is_closed()):
+        _client = None
+        _client_loop = None
+    if _client is None:
+        _client = httpx.AsyncClient(
+            timeout=TIMEOUT_SECONDS,
+            follow_redirects=False,
+            trust_env=False,
+        )
+        _client_loop = loop
+    return _client
+
+
+async def aclose() -> None:
+    """Close and clear the shared obs-srv HTTP client."""
+    global _client, _client_loop
+    client = _client
+    loop = _client_loop
+    _client = None
+    _client_loop = None
+    if client is not None and not client.is_closed and (loop is None or not loop.is_closed()):
+        await client.aclose()
+
+
 async def call(config: Any, route: str, body: dict[str, Any] | None, what: str) -> dict[str, Any]:
     """The only egress to obs-srv: every request of every module is sent here. ``body`` holds paths relative to
     the vault root (a search names its folders in ``under``); they are joined to the root and refused outside it
@@ -277,11 +310,13 @@ async def call(config: Any, route: str, body: dict[str, Any] | None, what: str) 
         headers["Obs-Vault"] = config.vault_name
     writing = route == "/v1/apply"
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
-            if sent is None:
-                response = await client.get(f"{config.obs_url}{route}", headers=headers)
-            else:
-                response = await client.post(f"{config.obs_url}{route}", json=sent, headers=headers)
+        client = _get_client()
+        if sent is None:
+            response = await client.get(f"{config.obs_url}{route}", headers=headers, timeout=TIMEOUT_SECONDS)
+        else:
+            response = await client.post(
+                f"{config.obs_url}{route}", json=sent, headers=headers, timeout=TIMEOUT_SECONDS,
+            )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         # The request was never sent: nothing was written.
         raise Transient(ErrorCode.UNAVAILABLE, f"obs-srv is unreachable for {what}: {type(exc).__name__}") from None

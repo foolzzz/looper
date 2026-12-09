@@ -78,7 +78,7 @@ _WEEKDAYS = "一二三四五六日"
 _BOT_TYPES = frozenset({"telegram", "lark", "lark_bot"})
 _KIND_LABELS = {"gate_reminder": "关卡提醒", "task_notice": "任务通知", "subscription": "订阅推送",
                 "intent": "意图", "completion": "收尾", "user_reminder": "提醒", "metrics_alert": "质量告警",
-                "message_stream_alert": "消息流告警"}
+                "message_stream_alert": "消息流告警", "triage": "事件分流"}
 _REASON_LABELS = {"outside_active_hours": "不在生效时段", "quiet_hours": "免打扰", "daily_cap": "超过当天上限"}
 _DETAIL_MAX = 500
 # The anomalies and ended-tasks sections share this cap (completion ledger RFC section 5.2).
@@ -476,6 +476,50 @@ async def operator_targets() -> list[tuple[str, str]]:
         if isinstance(value, str) and value.strip():
             found.append((row["channel_id"], value.strip()))
     return found
+
+
+async def delivery_status() -> dict[str, Any] | None:
+    """Resolved morning-brief delivery readiness for settings UI, without leaking raw sender IDs.
+
+    Returns ``None`` when the database pool is not initialized.
+    """
+    from ..db import channel_configs
+
+    try:
+        pool = connection.get_pool()
+    except RuntimeError:
+        return None
+
+    targets: list[dict[str, str]] = []
+    missing_operator_ids: list[dict[str, str]] = []
+    for row in await channel_configs.list_configs():
+        channel_type = row.get("channel_type")
+        if not row.get("enabled") or channel_type not in _BOT_TYPES:
+            continue
+        config = row.get("config")
+        value = config.get(OPERATOR_KEY) if isinstance(config, dict) else None
+        entry = {
+            "channel_id": str(row.get("channel_id") or ""),
+            "channel_type": str(channel_type),
+            "name": str(row.get("display_name") or row.get("name") or row.get("channel_id") or ""),
+        }
+        if isinstance(value, str) and value.strip():
+            targets.append(entry)
+        else:
+            missing_operator_ids.append(entry)
+    if not targets:
+        async with pool.acquire() as conn:
+            if await operator_sessions.in_use(pool=conn) and await db_chat.latest_main_web_thread(conn) is not None:
+                targets.append({
+                    "channel_id": WEB_CHANNEL_ID,
+                    "channel_type": "web",
+                    "name": "Web Chat",
+                })
+    return {
+        "ready": bool(targets),
+        "targets": targets,
+        "missing_operator_ids": missing_operator_ids,
+    }
 
 
 async def _brief_targets(conn: Any, day: date) -> list[tuple[str, str]]:

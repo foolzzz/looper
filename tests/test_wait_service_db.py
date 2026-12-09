@@ -139,13 +139,14 @@ def test_first_github_check_only_baselines_then_unchanged_then_changed(
     run_db(test, monkeypatch)
 
 
-@pytest.mark.parametrize(("when", "changes"), [
-    ("checks_finished", {"statusCheckRollup": [{"status": "COMPLETED"}, {"state": "SUCCESS"}]}),
-    ("new_comments", {"comments": [{}], "reviews": [{}]}),
-    ("head_changed", {"state": "MERGED"}),
+@pytest.mark.parametrize(("when", "changes", "immediate"), [
+    ("checks_finished", {"statusCheckRollup": [{"status": "COMPLETED"}, {"state": "SUCCESS"}]}, True),
+    ("new_comments", {"comments": [{}], "reviews": [{}]}, False),
+    ("head_changed", {"state": "MERGED"}, True),
+    ("head_changed", {"state": "CLOSED"}, True),
 ])
-def test_github_first_success_is_only_baseline_even_if_already_ready(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, when: str, changes: dict[str, Any],
+def test_github_first_success_baselines_only_delta_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, when: str, changes: dict[str, Any], immediate: bool,
 ) -> None:
     gh, payload = _gh(tmp_path)
 
@@ -153,13 +154,18 @@ def test_github_first_success_is_only_baseline_even_if_already_ready(
         await _open(pool, check=_check(when), directory=tmp_path)
         _view(payload, **({} if when == "new_comments" else changes))
         loop = _loop(gh=gh)
-        assert await loop.run_once(clock=lambda: NOW) == 0
+        moved = await loop.run_once(clock=lambda: NOW)
         row = await _row()
-        assert (row["checks"], row["last_result"], row["last_output"]) == (
-            1, "not_ready", "baseline: head abcdef0, 0 comments")
-        _view(payload, **changes)
-        assert await loop.run_once(clock=lambda: NOW + timedelta(seconds=300)) == 1
-        assert (await _row())["last_result"] == "ready"
+        if immediate:
+            assert moved == 1
+            assert (row["checks"], row["state"], row["last_result"]) == (1, "ready", "ready")
+        else:
+            assert moved == 0
+            assert (row["checks"], row["last_result"], row["last_output"]) == (
+                1, "not_ready", "baseline: head abcdef0, 0 comments")
+            _view(payload, **changes)
+            assert await loop.run_once(clock=lambda: NOW + timedelta(seconds=300)) == 1
+            assert (await _row())["last_result"] == "ready"
 
     run_db(test, monkeypatch)
 

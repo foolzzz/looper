@@ -50,6 +50,9 @@ async def create_run(task_id: str, step_id: str, check: Mapping[str, Any], attem
         raise ValueError("attempt must be a nonnegative integer")
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
+        # Lock tasks before task_steps to match tasks.reset_task_for_restart and tasks.delete_task.
+        if not await conn.fetchval("SELECT 1 FROM tasks WHERE id=$1 FOR KEY SHARE", task_id):
+            raise ValueError("step does not belong to task")
         if not await conn.fetchval("SELECT id FROM task_steps WHERE id=$1 AND task_id=$2 FOR UPDATE",
                                    step_id, task_id):
             raise ValueError("step does not belong to task")

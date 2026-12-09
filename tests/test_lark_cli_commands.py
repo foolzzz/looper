@@ -369,7 +369,8 @@ def test_rich_posts_and_unsupported_types_through_the_cli_event_stream(
             await adapter.stop()
             await bus.shutdown()
 
-    direct, group, image, file = asyncio.run(main())
+    by_id = {m.payload["channel_context"]["message_id"]: m for m in asyncio.run(main())}
+    direct, group, image, file = (by_id["om_post"], by_id["om_group_post"], by_id["om_image"], by_id["om_file"])
     assert direct.payload["text"] == (
         'Weekly\n**Hello** [Spec](https://example.com/spec)\n[image 1]\n\n'
         '```go\n    fmt.Println(1)\n```\n[file 2: a "q".pdf]')
@@ -408,11 +409,12 @@ def test_in_a_group_the_status_and_the_answer_reply_to_the_message_and_progress_
 
     assert asyncio.run(main()) == [True, True, True]
     calls = _calls(lark_cli_stand_in)
-    status, answer, closing, progress = calls
+    status, final_edit, progress = calls
     assert status[:-1] == reply_command("om_11", text="")[1:-1] and status[-1].startswith("⏳ 处理中")
-    assert answer == reply_command("om_11", markdown="任务已创建：**calc**")[1:]
-    # The status message the reply sent is edited in place.
-    assert closing[:6] == ["im", "+messages-edit", "--as", "bot", "--message-id", "om_r0001"]
+    # Single-bubble finalization replaces the status message in place with the Markdown answer.
+    assert final_edit == [
+        "im", "+messages-edit", "--as", "bot", "--message-id", "om_r0001", "--markdown", "任务已创建：**calc**",
+    ]
     assert progress == send_command(chat_id="oc_group", markdown="进度更新: 0/1 完成")[1:]
 
 

@@ -488,6 +488,14 @@ async def _run_once(*, use_id: str, owner: str, instructions: str, input_text: s
     if problem := _problem(settings, role, use_id=use_id):
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=problem,
                             engine_failure=failures.Failure(failures.FailureCause.PROFILE) if _prepared else None)
+    from .mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+    source = source_for(settings)
+    if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+        try:
+            await check_choice(use_id, settings.profile.id, source, role=role, task_id=None)
+        except OutsideModelMode as exc:
+            return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=str(exc))
     hooks = _prepared.hooks if _prepared is not None else await _read_managed_hooks(settings)
     if hooks is not None and await _refuses_managed_hooks():
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=_managed_refusal(hooks))

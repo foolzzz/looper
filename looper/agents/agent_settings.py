@@ -384,6 +384,8 @@ class LayerValues:
     boundaries: str | None = None  # the system layer's only
     system_prompt_mode: SystemPromptMode | None = None  # a role layer's only
 
+    profile_chosen_by: str | None = None
+
     @classmethod
     def from_row(cls, row: Mapping[str, Any] | None) -> LayerValues:
         """A stored row's values; one that no longer validates is ignored (unset), with a warning."""
@@ -394,6 +396,7 @@ class LayerValues:
         for name, parse in (
             ("harness_prompt", lambda raw: harness_prompt(raw) or None),
             ("profile", _stored_profile),
+            ("profile_chosen_by", str),
             ("env", lambda raw: tuple(environment(raw, unset=row.get("scope") != Layer.SYSTEM.value).items())),
             ("run_budget_usd", budget_usd),
             ("max_concurrency", concurrency),
@@ -571,6 +574,7 @@ class AgentSettings:
     profile_error: str | None = field(default=None, compare=False)
     # Raw model settings for this run; effective fallback prices are never saved as overrides.
     pricing_catalog: tuple[ModelSpec, ...] = ()
+    profile_chosen_by: str | None = field(default=None, compare=False)
 
     @property
     def resolved_model(self) -> ResolvedModel:
@@ -675,6 +679,7 @@ def resolve(role: AgentType | str | None, layers: Mapping[Place, LayerValues],
     agent = AgentType(role) if role is not None else None
     harness = BUILTIN_SETTINGS.harness
     chosen, chosen_source = builtin_profile(agent.value if agent else None), Layer.BUILTIN
+    chosen_by = None
     budget, budget_source = (.50 if agent is AgentType.EXPLORER else None), Layer.BUILTIN
     env: dict[str, tuple[str, Layer]] = {}
     boundaries = layers.get((Layer.SYSTEM, None), EMPTY_LAYER).boundaries
@@ -695,6 +700,7 @@ def resolve(role: AgentType | str | None, layers: Mapping[Place, LayerValues],
         own_profile_layer = layer in (Layer.ROLE, Layer.TASK) if agent is AgentType.TASK_MANAGER else own_role_layer
         if values.profile is not None and own_profile_layer:
             chosen, chosen_source = values.profile, layer
+            chosen_by = values.profile_chosen_by
         if values.run_budget_usd is not None and own_role_layer:
             budget, budget_source = values.run_budget_usd, layer
         for key, value in values.env:
@@ -709,6 +715,7 @@ def resolve(role: AgentType | str | None, layers: Mapping[Place, LayerValues],
         budget, budget_source,
         Boundaries(boundaries, Layer.SYSTEM) if boundaries is not None else BUILTIN_BOUNDARIES,
         system_prompt_mode=mode,
+        profile_chosen_by=chosen_by,
     )
 
 
@@ -1562,29 +1569,39 @@ async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType], 
         raise SettingsError(str(exc)) from None
 
 
-async def update_system(data: Any, *, expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
+DEFAULT_CANNOT_RUN_USES_REASON = "default_cannot_run_uses"
+
+
+async def update_system(data: Any, *, expected_env: Mapping[str, str | None] | None = None,
+                        profile_chosen_by: str | None = None) -> dict[str, Any]:
     from ..db import agent_setting_layers
 
     values = layer_update(data, Layer.SYSTEM)
-    # The processor and the other tool-less uses inherit the shared defaults too: ``_check_system_uses`` refuses a
-    # profile that cannot run one of them while no role layer of its own overrides it.
+    # Tool roles inherit the shared defaults directly; tool-less uses (such as processor.*) also inherit the system
+    # layer when their own role layer is empty, so saving a profile that cannot run no-tools uses is allowed with a
+    # typed warning instead of blocking non-Claude runtimes from being saved as the shared default.
     await _check_profile(values, TOOL_ROLES)
-    await _check_system_uses(values)
-    await agent_setting_layers.put_layer(Layer.SYSTEM.value, None, None, values, expected_env=expected_env)
-    return await settings_view()
+    warnings = await _system_use_warnings(values)
+    await agent_setting_layers.put_layer(Layer.SYSTEM.value, None, None, values, expected_env=expected_env,
+                                         profile_chosen_by=profile_chosen_by)
+    view = await settings_view()
+    if warnings:
+        view["warnings"] = warnings
+    return view
 
 
-async def _check_system_uses(values: Mapping[str, Any]) -> None:
-    """Refuse a shared default that a use point inheriting it could not run, naming those points.
+async def _system_use_warnings(values: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Check non-tool use points inheriting the shared default.
 
     A use inherits the system layer when its chain has one and its own role layer chooses no profile. A role layer
-    with a profile of its own shadows the shared default, so it is not affected. The cap-price and key checks of a
-    launch are not made here: they depend on the provider's price list and key, not on the profile's shape.
+    with a profile of its own shadows the shared default, so it is not affected. Tool-less uses
+    (``Requirement.NO_TOOLS``, e.g. ``processor.*``) return a typed warning so operators can save non-Claude
+    shared defaults and configure a separate profile for those roles; any other incompatible use still refuses.
     """
     if not values.get("profile_id"):
-        return
+        return []
     from ..db import agent_setting_layers, profile_registry
-    from .model_uses import REGISTRY, Incompatibility, _parse_profile, incompatibilities
+    from .model_uses import REGISTRY, Incompatibility, Requirement, _parse_profile, incompatibilities
 
     # What depends on the provider's key, price list or switch is the launch's to say, not the profile's shape.
     _LAUNCH_ONLY = (Incompatibility.PRICE_BLOCKS_CAP, Incompatibility.API_KEY_MISSING,
@@ -1593,9 +1610,10 @@ async def _check_system_uses(values: Mapping[str, Any]) -> None:
     row = await profile_registry.get_profile(values["profile_id"])
     profile = _parse_profile(row) if row else None
     if profile is None:
-        return  # ``_check_profile`` already refused an unregistered or unreadable one
+        return []  # ``_check_profile`` already refused an unregistered or unreadable one
     layers = index_layers(await agent_setting_layers.list_layers(None), None)
-    affected: dict[str, tuple[Incompatibility, ...]] = {}
+    blocking: dict[str, tuple[Incompatibility, ...]] = {}
+    no_tools_affected: dict[str, tuple[Incompatibility, ...]] = {}
     for use in REGISTRY:
         # Explorer and the task Manager list the system layer in their chain, but ``resolve`` takes their profile
         # from their own role layer alone.
@@ -1605,18 +1623,36 @@ async def _check_system_uses(values: Mapping[str, Any]) -> None:
         if layers.get((Layer.ROLE, use.role), EMPTY_LAYER).profile is not None:
             continue
         reasons = tuple(reason for reason in incompatibilities(use, profile) if reason not in _LAUNCH_ONLY)
-        if reasons:
-            affected[use.id] = reasons
-    if affected:
-        codes = sorted({reason.value for reasons in affected.values() for reason in reasons})
+        if not reasons:
+            continue
+        if Requirement.NO_TOOLS in use.requires:
+            no_tools_affected[use.id] = reasons
+        else:
+            blocking[use.id] = reasons
+    if blocking:
+        codes = sorted({reason.value for reasons in blocking.values() for reason in reasons})
         raise SettingsError(
-            f"this default profile cannot run {', '.join(affected)} ({', '.join(codes)}): choose a profile "
+            f"this default profile cannot run {', '.join(blocking)} ({', '.join(codes)}): choose a profile "
             "that can, or give those roles a profile of their own",
-            details={"reason": "default_cannot_run_uses", "affected_uses": list(affected), "reasons": codes})
+            details={"reason": DEFAULT_CANNOT_RUN_USES_REASON, "affected_uses": list(blocking), "reasons": codes})
+    if not no_tools_affected:
+        return []
+    codes = sorted({reason.value for reasons in no_tools_affected.values() for reason in reasons})
+    return [{
+        "reason": DEFAULT_CANNOT_RUN_USES_REASON,
+        "message": (
+            f"Shared defaults saved, but this profile cannot run {', '.join(no_tools_affected)} "
+            f"({', '.join(codes)})."
+        ),
+        "fixes": [
+            "Choose a separate Agent Profile for Processor (with a runtime that supports no-tools runs) "
+            "in Settings → Roles."
+        ],
+    }]
 
 
 async def update_role(role: str, data: Any, *, expected_env: Mapping[str, str | None] | None = None,
-                      operator: bool = False) -> dict[str, Any]:
+                      operator: bool = False, profile_chosen_by: str | None = None) -> dict[str, Any]:
     """Set a role's global layer. ``operator`` says the operator is writing (it lets the task Manager's selection
     move to a runtime without a shell sandbox); every other caller, and a caller that does not say, is not."""
     from ..db import agent_setting_layers
@@ -1636,7 +1672,7 @@ async def update_role(role: str, data: Any, *, expected_env: Mapping[str, str | 
         # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
         before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
         await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env,
-                                             pool=locked)
+                                             pool=locked, profile_chosen_by=profile_chosen_by)
     view = await settings_view()
     if agent is AgentType.MANAGER and "profile_id" in values:
         # The default Manager's Agent Profile save: warn, never refuse, when its runtime cannot run the
@@ -1669,7 +1705,8 @@ async def _provider_notices(before: Any, project_id: str | None = None) -> dict[
 
 
 async def update_project(project_id: str, data: Any, role: str | None = None, *,
-                         expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
+                         expected_env: Mapping[str, str | None] | None = None,
+                         profile_chosen_by: str | None = None) -> dict[str, Any]:
     """Set the project's layer, or with ``role`` that role's layer in the project."""
     import asyncpg
 
@@ -1694,7 +1731,7 @@ async def update_project(project_id: str, data: Any, role: str | None = None, *,
               if agent is AgentType.PROCESSOR and "profile_id" in values else None)
     try:
         await agent_setting_layers.put_layer(scope.value, agent.value if agent else None, project_id, values,
-                                             expected_env=expected_env)
+                                             expected_env=expected_env, profile_chosen_by=profile_chosen_by)
     except asyncpg.ForeignKeyViolationError:  # deleted meanwhile
         raise SettingsNotFound(f"project {project_id!r} not found") from None
     return {**await project_settings_view(project_id), **await _provider_notices(before, project_id)}

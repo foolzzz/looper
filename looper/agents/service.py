@@ -1218,9 +1218,7 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
     # The database-backed status API answers 503 (no JSON status) while serve is degraded; the unauthenticated
     # liveness route then carries the typed degraded body instead.
     degraded_body = host.get_degraded_health(state.port, address=address) if state.port and answer is None else None
-    # A serving process whose checks fail or warn is degraded: the API still answers (exit 0), but a Docker-hosted
-    # database may be why, so the Docker hint applies to this state too, not only when nothing answers. Named
-    # checks_degraded, not degraded, because ``degraded`` is the imported module that renders the liveness body.
+    # Failed checks can indicate a Docker database problem even when the API still answers (exit 0).
     checks_degraded = False
     if state.port is None:
         lines.append("api        unknown port")
@@ -1236,12 +1234,14 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
                      f"(the operator token in {path} was refused)")
     else:
         tasks = answer.get("tasks") or {}
-        failing = [check.get("label", "?") for check in answer.get("checks") or []
-                   if isinstance(check, dict) and check.get("status") in ("fail", "warn")]
+        checks = [check for check in answer.get("checks") or [] if isinstance(check, dict)]
+        failing = [check.get("label", "?") for check in checks if check.get("status") == "fail"]
+        warnings = [check.get("label", "?") for check in checks if check.get("status") == "warn"]
         checks_degraded = bool(failing)
         lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: {answer.get('status', '?')}, "
                      f"{tasks.get('total', '?')} task(s), {tasks.get('running', '?')} running"
-                     + (f"; check problems: {', '.join(failing)}" if failing else ""))
+                     + (f"; check problems: {', '.join(failing)}" if failing else "")
+                     + (f"; check warnings: {', '.join(warnings)}" if warnings else ""))
     lines.extend(_probe_status(host, label, state.runtime_root))
     # Degraded is the process answering, not a healthy service: keep the non-zero exit so monitors notice.
     code = 0 if state.running and answer is not None and degraded_body is None else 1

@@ -342,7 +342,11 @@ def test_status_precedes_a_slow_quote_read_and_closes_even_when_withdrawn(
             assert len(session.turns) == (0 if stop else 1)
             edits = [call[-1] for call in _calls(lark_cli_stand_in) if "+messages-edit" in call]
             assert len(edits) == 1
-            assert (edits[0] == "已停止") if stop else edits[0].startswith("✅ 完成")
+            if stop:
+                assert edits[0] == "已停止"
+            else:
+                # Single-bubble finalization replaces the status message in place with the final answer.
+                assert edits[0] and not edits[0].startswith("⏳") and not edits[0].startswith("✅ 完成")
         finally:
             release.set()
             await asyncio.gather(handling, return_exceptions=True)
@@ -378,14 +382,13 @@ def test_lark_sends_one_status_message_the_answer_then_closes_it(tmp_path: Path,
     calls = _calls(lark_cli_stand_in)
     sends = [c for c in calls if "+messages-send" in c]
     edits = [c for c in calls if "+messages-edit" in c]
-    assert [c[c.index("--chat-id") + 2] for c in sends] == ["--text", "--markdown", "--markdown"]
-    assert sends[0][-1].startswith("⏳ 处理中：思考中") and sends[1][-1] == "| a | b |\n|---|---|"
-    assert sends[2][-1] == "后来想到的"
-    # The closing edit, after the answer, on the status message the first send returned.
-    assert calls.index(edits[-1]) > calls.index(sends[1])
+    # Single-bubble finalization: one status send edited in place to the final Markdown answer, plus the autonomous send.
+    assert [c[c.index("--chat-id") + 2] for c in sends] == ["--text", "--markdown"]
+    assert sends[0][-1].startswith("⏳ 处理中：思考中")
+    assert sends[1][-1] == "后来想到的"
     assert edits[-1] == ["--profile", "other", "im", "+messages-edit", "--as", "bot", "--message-id", "om_0001",
-                         "--text", edits[-1][-1]]
-    assert edits[-1][-1].startswith("✅ 完成 · 用时 ") and edits[-1][-1].endswith("工具 6 次")
+                         "--markdown", "| a | b |\n|---|---|"]
+    assert calls.index(edits[-1]) < calls.index(sends[1])
 
 
 def test_lark_a_failed_turn_closes_the_status_with_the_reason(tmp_path: Path, lark_cli_stand_in: Path) -> None:
@@ -738,3 +741,203 @@ def test_telegram_sends_task_progress_as_messages_of_their_own(tmp_path: Path) -
     assert texts[1:] == ["任务已分解为 3 个步骤，开始执行...", "进度更新: 1/3 完成", "done"]
     assert {kwargs["message_id"] for kind, kwargs in bot.calls if kind == "edit"} == {101}
     assert edits == 2
+
+
+def test_telegram_stopped_turn_closes_status_line_as_stopped() -> None:
+    pytest.importorskip("telegram")
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+
+    bot = _Bot()
+
+    async def main() -> None:
+        adapter = TelegramChannelAdapter(
+            bot_token="0:not-a-token",
+            allowlist=SenderAllowlist("channel-telegram", frozenset({"7"})),
+        )
+        adapter._app = SimpleNamespace(bot=bot)
+        adapter._correlation_chat["c1"] = 7
+        await adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0)))
+        await adapter.deliver(_envelope(MessageType.AGENT_REPLY, {"text": "已停止。", "outcome": "stopped"}))
+
+    asyncio.run(main())
+    edits = [kwargs for kind, kwargs in bot.calls if kind == "edit"]
+    assert len(edits) == 1
+    assert edits[0]["text"] == "已停止"
+    assert "✅" not in edits[0]["text"]
+
+
+def test_channel_adapters_stop_cancels_status_line_trailing_tasks(tmp_path: Path) -> None:
+    pytest.importorskip("telegram")
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+    from test_lark_transport import StubTransport
+
+    async def main() -> None:
+        # Lark adapter stop cancels pending status_line._trail tasks.
+        lark_adapter = LarkChannelAdapter(
+            runtime_root=tmp_path,
+            transport=StubTransport(),
+            allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})),
+        )
+        lark_adapter._correlation_chat["c1"] = "oc_dm"
+        lark_adapter._status._interval = 30.0
+        await lark_adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0)))
+        await lark_adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(1)))
+        lark_trailing = lark_adapter._status._open["c1"].trailing
+        assert lark_trailing is not None and not lark_trailing.done()
+        await lark_adapter.stop()
+        assert lark_trailing.done()
+        assert lark_adapter._status.tracked() == 0
+
+        # Telegram adapter stop cancels pending status_line._trail tasks.
+        bot = _Bot()
+        tg_adapter = TelegramChannelAdapter(
+            bot_token="0:not-a-token",
+            allowlist=SenderAllowlist("channel-telegram", frozenset({"7"})),
+        )
+        tg_adapter._app = SimpleNamespace(bot=bot, updater=None, running=False, shutdown=lambda: asyncio.sleep(0))
+        tg_adapter._correlation_chat["c2"] = 7
+        tg_adapter._status._interval = 30.0
+        await tg_adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0), correlation_id="c2"))
+        await tg_adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(1), correlation_id="c2"))
+        tg_trailing = tg_adapter._status._open["c2"].trailing
+        assert tg_trailing is not None and not tg_trailing.done()
+        await tg_adapter.stop()
+        assert tg_trailing.done()
+        assert tg_adapter._status.tracked() == 0
+
+    asyncio.run(main())
+
+
+def test_lark_single_bubble_edit_failure_falls_back_to_new_message_and_retracts_status(tmp_path: Path) -> None:
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from looper.agents.channels.lark_cli import LarkCliError
+    from test_lark_transport import StubTransport
+
+    class CrossTypeRefusalTransport(StubTransport):
+        def __init__(self, *, fail_delete: bool = False) -> None:
+            super().__init__()
+            self.fail_delete = fail_delete
+
+        async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
+            self.calls.append(("edit", {"message_id": message_id, **({"text": text} if text is not None else {}),
+                                        **({"markdown": markdown} if markdown is not None else {})}))
+            if markdown is not None:
+                raise LarkCliError("cannot change message type", code=230001)
+
+        async def delete(self, message_id: str) -> None:
+            self.calls.append(("delete", {"message_id": message_id}))
+            if self.fail_delete:
+                raise LarkCliError("cannot delete", code=230002)
+
+    async def main() -> None:
+        # 1. Cross-type edit refused -> falls back to new message + deletes transient status message (1 clean bubble).
+        t1 = CrossTypeRefusalTransport(fail_delete=False)
+        a1 = LarkChannelAdapter(runtime_root=tmp_path, transport=t1,
+                                allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
+        a1._correlation_chat["c1"] = "oc_dm"
+        await a1.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0)))
+        receipt = await a1.deliver(_envelope(MessageType.AGENT_REPLY, {"text": "final answer"}))
+        assert receipt.success
+        assert [m for m, _ in t1.calls] == ["send", "edit", "send", "delete"]
+        assert t1.calls[2][1]["markdown"] == "final answer"
+        assert t1.calls[3][1]["message_id"] == "om_sent"
+        assert a1._status.tracked() == 0
+        await a1.stop()
+
+        # 2. Both cross-type edit and delete refused -> falls back cleanly to closing status text, never fails reply.
+        t2 = CrossTypeRefusalTransport(fail_delete=True)
+        a2 = LarkChannelAdapter(runtime_root=tmp_path, transport=t2,
+                                allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
+        a2._correlation_chat["c2"] = "oc_dm"
+        await a2.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0), correlation_id="c2"))
+        receipt2 = await a2.deliver(_envelope(MessageType.AGENT_REPLY, {"text": "final answer"}, correlation_id="c2"))
+        assert receipt2.success
+        assert [m for m, _ in t2.calls] == ["send", "edit", "send", "delete", "edit"]
+        assert t2.calls[-1][1]["text"].startswith("✅ 完成")
+        assert a2._status.tracked() == 0
+        await a2.stop()
+
+    asyncio.run(main())
+
+
+def test_lark_card_only_reply_retracts_transient_status_message(tmp_path: Path) -> None:
+    from looper.agents import card_actions
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from test_lark_transport import StubTransport
+
+    class CardDeleteTransport(StubTransport):
+        async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None,
+                            user_id: str | None = None, idempotency_key: str | None = None) -> tuple[str | None, str | None]:
+            self.calls.append(("send_card", {"chat_id": chat_id}))
+            return "om_card_1", chat_id
+
+        async def delete(self, message_id: str) -> None:
+            self.calls.append(("delete", {"message_id": message_id}))
+
+    async def main() -> None:
+        transport = CardDeleteTransport()
+        adapter = LarkChannelAdapter(runtime_root=tmp_path, transport=transport,
+                                     allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
+        adapter._correlation_chat["c1"] = "oc_dm"
+        await adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0)))
+        card = card_actions.Card("Confirm action?", (card_actions.Button("Yes", "tok:yes", "primary"),))
+        env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS,
+            target=channel_address("lark"),
+            message_type=MessageType.AGENT_REPLY,
+            correlation_id="c1",
+            payload={"text": "Confirm action?"},
+            metadata={"cards": [card.to_dict()]},
+        )
+        receipt = await adapter.deliver(env)
+        assert receipt.success
+        assert [m for m, _ in transport.calls] == ["send", "send_card", "delete"]
+        assert transport.calls[2][1]["message_id"] == "om_sent"
+        assert adapter._status.tracked() == 0
+        await adapter.stop()
+
+    asyncio.run(main())
+
+
+def test_lark_status_retract_succeeds_with_outbound_gateway_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents import card_actions, chat_settings
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from test_lark_transport import StubTransport
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", True)
+
+    class CardDeleteTransport(StubTransport):
+        async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None,
+                            user_id: str | None = None, idempotency_key: str | None = None) -> tuple[str | None, str | None]:
+            self.calls.append(("send_card", {"chat_id": chat_id}))
+            return "om_card_1", chat_id
+
+        async def delete(self, message_id: str) -> None:
+            self.calls.append(("delete", {"message_id": message_id}))
+
+    async def main() -> None:
+        transport = CardDeleteTransport()
+        adapter = LarkChannelAdapter(runtime_root=tmp_path, transport=transport,
+                                     allowlist=SenderAllowlist("channel-lark", frozenset({OPEN_ID})))
+        adapter._correlation_chat["c1"] = "oc_dm"
+        await adapter.deliver(_envelope(MessageType.STATUS_UPDATE, _phase(0)))
+        card = card_actions.Card("Confirm action?", (card_actions.Button("Yes", "tok:yes", "primary"),))
+        env = MessageEnvelope.create(
+            source=MANAGER_ADDRESS,
+            target=channel_address("lark"),
+            message_type=MessageType.AGENT_REPLY,
+            correlation_id="c1",
+            payload={"text": "Confirm action?"},
+            metadata={"cards": [card.to_dict()]},
+        )
+        receipt = await adapter.deliver(env)
+        assert receipt.success
+        assert [m for m, _ in transport.calls] == ["send", "send_card", "delete"]
+        assert transport.calls[2][1]["message_id"] == "om_sent"
+        assert adapter._status.tracked() == 0
+        await adapter.stop()
+
+    asyncio.run(main())

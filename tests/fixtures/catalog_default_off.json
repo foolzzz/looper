@@ -7,15 +7,15 @@
       ],
       [
         "## Your Role",
-        "cf7cc3774bdbaebb43a14989550df41b48b2e937dc238e7402ebe2c40c4af1c5"
+        "5c046770613e90cfb8436e9f9bddf7b3d15b199b55c94fce27b14995e1b36a78"
       ],
       [
         "## Task Creation Flow (IMPORTANT)",
-        "a16e8e0bf007d622363a8fa9072931408a490c4f034d610e3007e2f341a4bc05"
+        "a0edfd0f025ac78e3746ad1e2230d99dc687114dc9e8467e7cb78377d89b9b41"
       ],
       [
         "## Rules",
-        "172af0c4739b0c303a2dca44e00d477e4d2efde930345a98c121083d2f759f0b"
+        "157b3e63d9e2f26ef1b940152ed84e6505cd9ca582b0a4647c73d75eb73c77a3"
       ]
     ],
     "planner": [
@@ -70,7 +70,7 @@
       "each": {
         "looper_overview": "1d92ff1730bfe16f52536b6d54220278b511095d460918633d22e7eaa0c160b7",
         "looper_tasks": "a907ffe7bf4556784e368a21a7884b6793d76cba22da876c89981f73f85e1a4c",
-        "looper_task_create": "582b0fa273665cd405642ede89dc5fbf0e7ba64fe2a2301deab4cd62c1542296",
+        "looper_task_create": "4975494f5acc87b082e9f3c1378c60ab987766132ee7a48fd0b7b658983ebaac",
         "looper_task_control": "87ec1c388dd40a2dfe0db195c08b77df0b1c0a8516ab2fe2d61df0ea2b84d150",
         "looper_task_instruct": "7615452ea0cea807c6d2860a07eb7c343d4a230cbd2cf0e09c57675b94e1f9c4",
         "looper_task_gate_reply": "0bfdd1a5c5cbdc36720004c1626364a197e254c1081e7312ee40c803192dd822",
@@ -81,7 +81,7 @@
         "looper_providers": "e41cb05182735e9fff7ea8bfaa38ef3fafa89a3eab1756eee53c06e10e04c3e4",
         "looper_models": "1d57e1713f8498fab540139c53521e0b21475108b64e7400278a3d78580b99b6",
         "looper_catalog": "a29829d52282642f1df1a48b12e1422c7d76c372fbd8d6275c8dfc6bc597faab",
-        "looper_config_export": "6eda87d8131ee2b8b89ad338e24d9723f0ee2687b30a360f618fc86ad28ddf5d",
+        "looper_config_export": "08e6697f6535dfc85769b39dfbcd06c31c5d82a251b5b378e43922ca8c77fad7",
         "looper_costs": "dffe80c6f8504b28d98d9a686e58c4e12d0428e79fa641a6e96d0932c853de31",
         "looper_settings": "9f36f42a67f30c55b24b2f030f5c5da841eb1b95d75f03ae61ed7811109d294c",
         "looper_schedules": "4cc4d43a3fe8b5915bb1ce684a95f4e6bee6963d1179311e762946600511e0da",
@@ -112,7 +112,7 @@
       "each": {
         "looper_overview": "1d92ff1730bfe16f52536b6d54220278b511095d460918633d22e7eaa0c160b7",
         "looper_tasks": "6e3898fa1d1d38f03aa7aa40088d56a4c84adc1a050e89d3fb270af32fc0bb1d",
-        "looper_task_create": "255d7a4afbddd217421d6092611cb5ce2eb15f245e5b023f01a13482d172922d",
+        "looper_task_create": "b22ee5a56a187b7838ec47cb009ba20f4db9a76cf292939c4de8beb55b84bae8",
         "looper_task_control": "87ec1c388dd40a2dfe0db195c08b77df0b1c0a8516ab2fe2d61df0ea2b84d150",
         "looper_task_instruct": "7615452ea0cea807c6d2860a07eb7c343d4a230cbd2cf0e09c57675b94e1f9c4",
         "looper_task_update": "4fbf4d92cf22d63775b8320be01701f09f6528d6ec2bfd721430313231821840",
@@ -122,7 +122,7 @@
         "looper_providers": "e41cb05182735e9fff7ea8bfaa38ef3fafa89a3eab1756eee53c06e10e04c3e4",
         "looper_models": "1d57e1713f8498fab540139c53521e0b21475108b64e7400278a3d78580b99b6",
         "looper_catalog": "a29829d52282642f1df1a48b12e1422c7d76c372fbd8d6275c8dfc6bc597faab",
-        "looper_config_export": "6eda87d8131ee2b8b89ad338e24d9723f0ee2687b30a360f618fc86ad28ddf5d",
+        "looper_config_export": "08e6697f6535dfc85769b39dfbcd06c31c5d82a251b5b378e43922ca8c77fad7",
         "looper_costs": "dffe80c6f8504b28d98d9a686e58c4e12d0428e79fa641a6e96d0932c853de31",
         "looper_settings": "9f36f42a67f30c55b24b2f030f5c5da841eb1b95d75f03ae61ed7811109d294c",
         "looper_schedules": "4cc4d43a3fe8b5915bb1ce684a95f4e6bee6963d1179311e762946600511e0da",

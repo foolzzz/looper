@@ -120,20 +120,41 @@ def _calls(log: Path) -> list[list[str]]:
 
 
 def _posts(calls: list[list[str]]) -> list[dict[str, str]]:
-    """What the bot posted, in order: each answer, progress message and notice (status lines and edits left out)."""
+    """What the bot posted, in order: each answer, progress message and notice (status lines and text edits left out)."""
     posts = []
+    status_targets: dict[str, str] = {}
+    send_count = 0
+    reply_count = 0
     for argv in calls:
-        if "+messages-reply" not in argv and "+messages-send" not in argv:
+        is_reply = "+messages-reply" in argv
+        is_send = "+messages-send" in argv
+        is_edit = "+messages-edit" in argv
+        if not (is_reply or is_send or is_edit):
             continue
-        flag = "--markdown" if "--markdown" in argv else "--text"
-        body = argv[argv.index(flag) + 1]
-        if flag == "--text" and body.startswith("⏳"):
-            continue
+        if is_send:
+            send_count += 1
+        if is_reply:
+            reply_count += 1
+        if is_edit:
+            if "--markdown" not in argv:
+                continue
+            body = argv[argv.index("--markdown") + 1]
+            message_id = argv[argv.index("--message-id") + 1]
+            to = status_targets.get(message_id, f"edit:{message_id}")
+        else:
+            if "--markdown" not in argv and "--text" not in argv:
+                continue
+            flag = "--markdown" if "--markdown" in argv else "--text"
+            body = argv[argv.index(flag) + 1]
+            to = (f"reply:{argv[argv.index('--message-id') + 1]}" if "--message-id" in argv else
+                  f"chat:{argv[argv.index('--chat-id') + 1]}" if "--chat-id" in argv else
+                  f"user:{argv[argv.index('--user-id') + 1]}")
+            if flag == "--text" and body.startswith("⏳"):
+                status_id = f"om_r{reply_count:04d}" if is_reply else f"om_{send_count:04d}"
+                status_targets[status_id] = to
+                continue
         kind = ("notice" if any(head in body for head in NOTICE) else
                 "progress" if body.startswith(PROGRESS) else "answer")
-        to = (f"reply:{argv[argv.index('--message-id') + 1]}" if "--message-id" in argv else
-              f"chat:{argv[argv.index('--chat-id') + 1]}" if "--chat-id" in argv else
-              f"user:{argv[argv.index('--user-id') + 1]}")
         posts.append({"kind": kind, "to": to, "text": body})
     return posts
 

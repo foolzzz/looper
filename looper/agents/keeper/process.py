@@ -27,6 +27,7 @@ class Keeper:
         self.child_environment = child_environment
         self.run_id = run_dir.name
         self.child: asyncio.subprocess.Process | None = None
+        self._tree: proc_tree.TurnTree | None = None
         self.ready, self.finished = asyncio.Event(), asyncio.Event()
         self.stdin_closed = False
         self._stdin_ready = asyncio.Event()
@@ -78,12 +79,18 @@ class Keeper:
         logger.warning("keeper orphaned run=%s", self.run_id)
         self.request_end(EndReason.ORPHANED)
 
+    async def _end_child(self) -> None:
+        if self._tree is not None:
+            await self._tree.end()
+        elif self.child is not None:
+            await proc_tree.end(self.child, label=f"keeper {self.run_id}")
+
     def request_end(self, reason: EndReason):
         if self.end_reason is not None:
             return
         self.end_reason = reason
         if self.child is not None and self._end_task is None:
-            self._end_task = asyncio.create_task(proc_tree.end(self.child, label=f"keeper {self.run_id}"))
+            self._end_task = asyncio.create_task(self._end_child())
 
     def append_stdin(self, data):
         try:
@@ -102,6 +109,8 @@ class Keeper:
                 self._stdin_ready.clear()
                 try:
                     while data := source.read(CHUNK):
+                        if self._tree is not None:
+                            self._tree.wake()
                         self.child.stdin.write(data)
                         await self.child.stdin.drain()
                     if self.stdin_closed:
@@ -152,9 +161,9 @@ class Keeper:
                 if task is not None and task.done():
                     task.result()
             await asyncio.sleep(0.05)
-        # A reaped child can leave group members behind even when both pipes have closed.
+        # A reaped child can leave group members or tracked process-group descendants behind even when pipes close.
         if self._end_task is None:
-            self._end_task = asyncio.create_task(proc_tree.end(self.child, label=f"keeper {self.run_id}"))
+            self._end_task = asyncio.create_task(self._end_child())
         await self._end_task
         await self._drain(pumps)
         await self.child.wait()
@@ -218,11 +227,17 @@ class Keeper:
                     raise RuntimeError("cannot read the child's start time")
             except (OSError, RuntimeError) as exc:
                 if self.child is not None:
-                    await proc_tree.end(self.child, label=f"keeper {self.run_id}")
+                    await self._end_child()
                 for fd in self.fds.values():
                     os.fsync(fd)
                 self._exited(EndReason.START_FAILED, str(exc)[:300])
                 return 3
+            if self.end_reason is None:
+                tree = await asyncio.to_thread(proc_tree.track, self.child, label=f"keeper {self.run_id}")
+                if tree.seen.get(self.child.pid) is None and child_started is not None:
+                    tree.seen[self.child.pid] = child_started
+                if tree.seen.get(self.child.pid) is not None:
+                    self._tree = tree
             if child_started is not None:
                 self._write_state(state=KeeperState.RUNNING, child_pid=self.child.pid,
                                   child_started=child_started)
@@ -232,8 +247,11 @@ class Keeper:
             self.ready.set()
             if self.server.controller is None:
                 self.controller_detached()
-            if self.end_reason is not None:  # SIGTERM may have arrived while spawn was awaiting.
-                self._end_task = asyncio.create_task(proc_tree.end(self.child, label=f"keeper {self.run_id}"))
+            if self.end_reason is not None:  # SIGTERM may have arrived while spawn or track was awaiting.
+                if self._end_task is None:
+                    self._end_task = asyncio.create_task(self._end_child())
+            elif self._tree is not None:
+                self._tree.start_ticker()
             await self._finish(pumps)
             for fd in self.fds.values():
                 os.fsync(fd)
@@ -248,7 +266,9 @@ class Keeper:
             logger.error("keeper failed run=%s: %s", self.run_id, type(exc).__name__)
             if self.child is not None:
                 try:
-                    await proc_tree.end(self.child, label=f"keeper {self.run_id}")
+                    if self._end_task is None:
+                        self._end_task = asyncio.create_task(self._end_child())
+                    await self._end_task
                 except Exception:
                     logger.error("cannot end keeper child run=%s", self.run_id)
             try:
@@ -269,6 +289,8 @@ class Keeper:
         finally:
             self.ready.set()
             self.finished.set()
+            if self._tree is not None:
+                await self._tree.stop_ticker()
             await self.server.close()
             self.controller_attached()
             for task in [*pumps, self._stdin_task, self._end_task]:

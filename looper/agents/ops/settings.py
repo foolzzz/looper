@@ -667,7 +667,7 @@ async def _vault_connection_guard(values: Mapping[str, Any]) -> None:
 async def _vault_operator(call: Call) -> None:
     from .service import operator_call
 
-    if not await operator_call(call.turn):
+    if call.turn.group or not await operator_call(call.turn):
         raise OpError(ErrorCode.FORBIDDEN, "knowledge vault settings are operator-only")
 
 
@@ -692,17 +692,19 @@ async def _read(place: _Place) -> dict[str, Any]:
 
 
 async def _write(place: _Place, data: dict[str, Any],
-                 expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
+                 expected_env: Mapping[str, str | None] | None = None, *,
+                 profile_chosen_by: str | None = None) -> dict[str, Any]:
     """Set the place's layer as the dashboard does; the view it answers with (as ``_read``). With ``expected_env``,
     only while the layer's environment is that one (``db_layers.EnvChanged`` otherwise)."""
+    provenance = {"profile_chosen_by": profile_chosen_by} if profile_chosen_by else {}
     if place.layer is Layer.SYSTEM:
-        return await answered(agent_settings.update_system(data, expected_env=expected_env))
+        return await answered(agent_settings.update_system(data, expected_env=expected_env, **provenance))
     if place.layer is Layer.ROLE:
         return await answered(agent_settings.update_role(place.role.value if place.role else "", data,
-                                                         expected_env=expected_env))
+                                                         expected_env=expected_env, **provenance))
     return await answered(agent_settings.update_project(place.project_id or "", data,
                                                         role=place.role.value if place.role else None,
-                                                        expected_env=expected_env))
+                                                        expected_env=expected_env, **provenance))
 
 
 def _own(place: _Place, view: Mapping[str, Any]) -> dict[str, Any]:
@@ -732,6 +734,12 @@ async def _set(call: Call) -> dict[str, Any]:
 
     data = await answered(env_guard.layer_data(call.turn.client_id is not None, await _layer_data(place, values),
                                                place.layer, place.role, place.project_id))
+    profile_chosen_by = None
+    if (profile_id := data.get("profile_id")) is not None and call.turn.channel != API_CHANNEL:
+        from ..mode_selection import check_manager_choices
+
+        await check_manager_choices(call.turn, {role.value: profile_id for role in place.affected})
+        profile_chosen_by = "role"
     profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     before = _own(place, await _read(place))
     expected_env: dict[str, str | None] | None = None
@@ -743,7 +751,8 @@ async def _set(call: Call) -> dict[str, Any]:
     timeout_before = await _timeout(place)
     try:
         # The write compares the environment again in its own transaction: a change since the read above wins.
-        view = await _write(place, data, expected_env) if data else None
+        view = await _write(place, data, expected_env, **({"profile_chosen_by": profile_chosen_by}
+                            if profile_chosen_by else {})) if data else None
     except db_layers.EnvChanged:
         raise OpError(ErrorCode.CONFLICT, _ENV_CHANGED) from None
     if "timeout_seconds" in values and place.role is not None:
@@ -833,7 +842,7 @@ async def _view(call: Call) -> dict[str, Any]:
             answer["manager_session"] = session
         from ..failures import FailureTyping, typing_mode
         from .service import operator_call
-        if await typing_mode() is FailureTyping.ACT and await operator_call(call.turn):
+        if await typing_mode() is FailureTyping.ACT and not call.turn.group and await operator_call(call.turn):
             from ..v1_domains import engine_settings
             answer["engine"] = await engine_settings.settings()
         return answer
@@ -980,7 +989,7 @@ async def _engine_operator(call: Call) -> None:
     from .service import operator_call
     if await typing_mode() is not FailureTyping.ACT:
         raise OpError(ErrorCode.CONFLICT, "engine settings in the Manager are available only while act is enabled")
-    if not await operator_call(call.turn):
+    if call.turn.group or not await operator_call(call.turn):
         raise OpError(ErrorCode.FORBIDDEN, "engine settings are operator-only")
 
 

@@ -129,73 +129,73 @@
       }
     },
     {
-      "description": "Create a task, ready and not started, once the user confirmed it. A project that does not exist is created only after the user confirms it too (the answer is needs_confirmation). Looper adds the task's configuration and the question whether to start it to your reply.",
+      "description": "Create a task (and with start=true, start it in the same call). For a clear operator request on an unambiguous existing project and directory with no destructive or external side effects, call with start=true in one turn; leave start out when the user asks not to start. A project that does not exist is created only after the user confirms it (the answer is needs_confirmation). Looper adds the task's configuration (and start question when left ready) to your reply.",
       "name": "looper_task_create",
       "schema": {
-        "additionalProperties": false,
-        "properties": {
-          "base": {
-            "description": "Only when the user named one: the branch, tag or commit a worktree task starts from (default: what the directory has checked out).",
-            "type": "string"
-          },
-          "goal_id": {
-            "description": "A short kebab-case id for the task's goal.",
-            "type": "string"
-          },
-          "profiles": {
-            "description": "An Agent Profile (id or name) the user chose for some of the task's roles.",
-            "properties": {
-              "planner": {
-                "type": "string"
-              },
-              "reviewer": {
-                "type": "string"
-              },
-              "worker": {
-                "type": "string"
-              }
-            },
-            "type": "object"
-          },
-          "project": {
-            "description": "The project's name: an existing one, or a new one the user named.",
-            "minLength": 1,
-            "type": "string"
-          },
-          "requirement": {
-            "description": "The clear requirement, with what the user clarified.",
-            "maxLength": 32000,
-            "minLength": 1,
-            "type": "string"
-          },
-          "start": {
-            "description": "true only when the user asked to start the task too: ask once (\"创建并启动 …？\") instead of the create question, and after their yes it is created and started in this call, with no start question. Leave it out otherwise.",
-            "type": "boolean"
-          },
-          "title": {
-            "description": "A few words naming the task, in the user's language.",
-            "minLength": 1,
-            "type": "string"
-          },
-          "work_dir": {
-            "description": "The absolute directory the user named; leave it out for the project's default. A new project needs one.",
-            "type": "string"
-          },
-          "workspace_mode": {
-            "description": "Only when the user said so: worktree (a git worktree of the directory, on a branch of the task's own, left to the user to merge) or in_place (in the directory itself). Leave it out for the default.",
-            "enum": [
-              "worktree",
-              "in_place"
-            ],
-            "type": "string"
-          }
-        },
+        "type": "object",
         "required": [
           "requirement",
           "title",
           "project"
         ],
-        "type": "object"
+        "additionalProperties": false,
+        "properties": {
+          "requirement": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32000,
+            "description": "The clear requirement, with what the user clarified."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A few words naming the task, in the user's language."
+          },
+          "project": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The project's name: an existing one, or a new one the user named."
+          },
+          "work_dir": {
+            "type": "string",
+            "description": "The absolute directory the user named; leave it out for the project's default. A new project needs one."
+          },
+          "workspace_mode": {
+            "type": "string",
+            "enum": [
+              "worktree",
+              "in_place"
+            ],
+            "description": "Only when the user said so: worktree (a git worktree of the directory, on a branch of the task's own, left to the user to merge) or in_place (in the directory itself). Leave it out for the default."
+          },
+          "base": {
+            "type": "string",
+            "description": "Only when the user named one: the branch, tag or commit a worktree task starts from (default: what the directory has checked out)."
+          },
+          "goal_id": {
+            "type": "string",
+            "description": "A short kebab-case id for the task's goal."
+          },
+          "profiles": {
+            "type": "object",
+            "description": "An Agent Profile (id or name) the user chose for some of the task's roles.",
+            "properties": {
+              "planner": {
+                "type": "string"
+              },
+              "worker": {
+                "type": "string"
+              },
+              "reviewer": {
+                "type": "string"
+              }
+            }
+          },
+          "start": {
+            "type": "boolean",
+            "description": "true to create and start the task in this call (default for a clear operator request on an unambiguous existing project/directory, or after confirming a new project to create and start). Leave it out or false when the user asks to create without starting."
+          }
+        }
       }
     },
     {
@@ -868,7 +868,7 @@
       }
     },
     {
-      "description": "Export looper-config/v4 (profiles, providers, settings, channels, skills, MCP, and scenario Manager definitions and task templates when any exist) to a file on this machine, never with secrets; include_projects adds each project and its schedules.",
+      "description": "Export looper-config/v5 (profiles, providers, settings, channels, skills, MCP, and scenario Manager definitions and task templates when any exist) to a file on this machine, never with secrets; include_projects adds each project and its schedules.",
       "name": "looper_config_export",
       "schema": {
         "additionalProperties": false,

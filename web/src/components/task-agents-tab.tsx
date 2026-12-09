@@ -1,3 +1,4 @@
+import { OutsideModeBadge } from "@/components/outside-mode-badge";
 import { Bot, ChevronRight, Loader2 } from "lucide-react";
 import { TaskAgentsSection } from "@/components/task-agents";
 import { LlmRequestExport } from "@/components/llm-request-export";
@@ -79,6 +80,7 @@ export interface StepRun {
   profile: string | null;
   source: string | null;
   status: LlmRecord["status"];
+  modeSelection?: LlmRecord["mode_selection"];
 }
 
 /** The task's Worker and Reviewer runs (each role's records as `runs.list` answers for it) by step (in
@@ -102,6 +104,7 @@ export function stepRuns(steps: TaskStep[], records: Record<TaskLimitRole, LlmRe
         profile: profile && profileName({ name: profile.name, effort: record.metadata?.model_choice?.effort ?? null }),
         source: profile && sourceName(record.metadata?.presentation?.sources.profile),
         status: record.status,
+        ...(record.mode_selection && { modeSelection: record.mode_selection }),
       };
     });
 }
@@ -143,7 +146,7 @@ export function StepRunsTable({ runs, taskId }: { runs: StepRun[]; taskId: strin
               </td>
               <td className={cn(CELL, run.definedRole && "font-mono")}>{run.role}</td>
               <td className={cn(CELL, "font-mono")}>{run.profile ?? <span className="text-muted-foreground">not recorded</span>}</td>
-              <td className={CELL}>{run.source ?? "–"}</td>
+              <td className={CELL}>{run.source ?? "–"} <OutsideModeBadge selection={run.modeSelection} /></td>
               <td className={CELL}>
                 <Badge variant={STATUS_VARIANTS[run.status]}>{run.status}</Badge>
               </td>
@@ -204,6 +207,7 @@ function RunLine({ record, label, taskId }: { record: LlmRecord; label: string; 
       <span className="font-medium">{label}</span>
       {on && <span className="font-mono text-muted-foreground">{on}</span>}
       <Badge variant={STATUS_VARIANTS[record.status]}>{record.status}</Badge>
+      <OutsideModeBadge selection={record.mode_selection} />
       <span className="text-muted-foreground">{formatWhen(record.created_at)}</span>
       <a
         href={historyHref(record.agent_id, taskId)}

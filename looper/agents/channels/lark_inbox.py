@@ -35,7 +35,8 @@ class CatchupDropReason(str, Enum):
     PAGE_CAP = "page_cap"
     PAGINATION = "pagination"
     PERMISSION = "permission"
-    TOO_LARGE = "too_large"  # one message over the event-size cap that could not be fetched by id
+    TOO_LARGE = "too_large"  # one message whose fetched body still exceeded the event-size cap
+    FETCH_FAILED = "fetch_failed"  # one over-cap event whose body could not be fetched by id
 
 
 class UnhandledReason(str, Enum):
@@ -62,6 +63,8 @@ class LarkInbox(SQLiteInbox):
         self._db.execute("CREATE TABLE IF NOT EXISTS discovery (id INTEGER PRIMARY KEY CHECK (id = 1), start REAL NOT NULL, end REAL NOT NULL)")
         self._db.execute("CREATE TABLE IF NOT EXISTS thread_activity (chat_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
                          "at REAL NOT NULL, PRIMARY KEY (chat_id, thread_id))")
+        self._db.execute("CREATE TABLE IF NOT EXISTS pending_sent_threads (message_id TEXT PRIMARY KEY, "
+                         "chat_id TEXT NOT NULL, parent_id TEXT NOT NULL)")
         self._db.execute("CREATE TABLE IF NOT EXISTS bot_activity (chat_id TEXT PRIMARY KEY, at REAL NOT NULL)")
         for table in ("catchup_debt", "discovery"):
             columns = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
@@ -93,6 +96,9 @@ class LarkInbox(SQLiteInbox):
                          "recorded_at REAL NOT NULL, notified_at REAL)")
         # Message ids and window keys already recorded: a later pass over the same loss adds nothing.
         self._db.execute("CREATE TABLE IF NOT EXISTS catchup_unhandled_seen (key TEXT PRIMARY KEY, at REAL NOT NULL)")
+        # Accepted inbound events persisted before returning 200 ACK; deleted atomically in finish().
+        self._db.execute("CREATE TABLE IF NOT EXISTS pending_events (seq INTEGER PRIMARY KEY, "
+                         "message_id TEXT UNIQUE NOT NULL, event_json TEXT NOT NULL, received_at REAL NOT NULL)")
         self._db.commit()
         row = self._db.execute("SELECT at FROM boundary WHERE id = 1").fetchone()
         self.boundary: float | None = row[0] if row else None
@@ -326,6 +332,36 @@ class LarkInbox(SQLiteInbox):
         return [self._record(row) for row in rows]
 
     @serialized
+    def accept(self, event: dict[str, Any]) -> bool:
+        """Persist an accepted inbound event before acknowledging it; False when already processed or pending."""
+        message_id = event.get("message_id")
+        if not isinstance(message_id, str) or not message_id:
+            return True
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        with self._db:
+            if self._db.execute("SELECT 1 FROM processed WHERE message_id = ?", (message_id,)).fetchone() is not None:
+                return False
+            cursor = self._db.execute(
+                "INSERT OR IGNORE INTO pending_events (message_id, event_json, received_at) VALUES (?, ?, ?)",
+                (message_id, payload, time()),
+            )
+            return cursor.rowcount > 0
+
+    @serialized
+    def pending_events(self) -> list[dict[str, Any]]:
+        """Persisted inbound events not yet finished, oldest first."""
+        rows = self._db.execute("SELECT event_json FROM pending_events ORDER BY seq ASC").fetchall()
+        events: list[dict[str, Any]] = []
+        for (raw,) in rows:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                events.append(parsed)
+        return events
+
+    @serialized
     def processed(self, message_id: str) -> bool:
         return self._db.execute("SELECT 1 FROM processed WHERE message_id = ?", (message_id,)).fetchone() is not None
 
@@ -333,6 +369,7 @@ class LarkInbox(SQLiteInbox):
     def finish(self, message_id: str, *, chat_id: str = "", thread_id: str = "", at: float | None = None) -> None:
         with self._db:
             self._db.execute("INSERT OR IGNORE INTO processed(message_id) VALUES (?)", (message_id,))
+            self._db.execute("DELETE FROM pending_events WHERE message_id = ?", (message_id,))
             self._db.execute("DELETE FROM processed WHERE seq <= (SELECT max(seq) FROM processed) - ?", (PROCESSED_KEPT,))
             if chat_id and thread_id and at is not None:
                 self._store_thread(chat_id, thread_id, at)
@@ -341,6 +378,25 @@ class LarkInbox(SQLiteInbox):
     def remember_thread(self, chat_id: str, thread_id: str, at: float) -> None:
         with self._db:
             self._store_thread(chat_id, thread_id, at)
+
+    @serialized
+    def defer_sent_thread(self, message_id: str, chat_id: str, parent_id: str) -> None:
+        # Pending sends have no age or count cap. Keep each destination until its routing is resolved.
+        with self._db:
+            self._db.execute("INSERT INTO pending_sent_threads VALUES (?, ?, ?) ON CONFLICT(message_id) "
+                             "DO UPDATE SET chat_id = coalesce(nullif(excluded.chat_id, ''), chat_id)",
+                             (message_id, chat_id, parent_id))
+
+    @serialized
+    def pending_sent_route(self, message_id: str) -> tuple[str, str] | None:
+        return self._db.execute("SELECT chat_id, parent_id FROM pending_sent_threads WHERE message_id = ?",
+                                (message_id,)).fetchone()
+
+    @serialized
+    def finish_sent_thread(self, message_id: str | None, chat_id: str, thread_id: str, at: float) -> None:
+        with self._db:
+            self._store_thread(chat_id, thread_id, at)
+            self._db.execute("DELETE FROM pending_sent_threads WHERE message_id = ?", (message_id,))
 
     def _store_thread(self, chat_id: str, thread_id: str, at: float) -> None:
         self._db.execute("INSERT INTO thread_activity VALUES (?, ?, ?) ON CONFLICT(chat_id, thread_id) "

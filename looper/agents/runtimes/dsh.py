@@ -408,6 +408,7 @@ class DshRuntime(RuntimeAdapter):
     protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
     effort_levels = EFFORT_LEVELS
+    default_probe_url = DEFAULT_BASE_URL
     supports_plugins = True
     isolation_id = HOME_LAYOUT_ID
     provider_env_owned = frozenset({KEY_ENV, *_DIRECTORY_VARS})
@@ -1397,7 +1398,7 @@ def mcp_config(library: AgentLibrary, *, role: str | None = None, read_only: boo
     The required runner owns all entries, so there is no second, optional platform MCP activation.
     """
     role = role or library.role
-    bridge_required = role not in (None, "worker", "reviewer")
+    bridge_required = role not in (None, "worker", "reviewer", "explorer")
     if not library.mcp_config:
         # ConsultService intentionally resumes with no library or expired source-run token.
         # Workers and reviewers have no platform tools when both room and vault are off.
@@ -1636,7 +1637,11 @@ def validate_provider(provider: ProviderSpec, model: str, effort: str | None = N
     if not model.strip():
         raise RuntimeUnsupported("DSH requires a model id")
     if effort not in (None, "", *EFFORT_LEVELS):
-        raise RuntimeUnsupported("DSH effort must be off, low, high or max, or empty for high")
+        raise RuntimeUnsupported(
+            "DSH effort must be off, low, high or max, or empty for high "
+            "(max is the highest tier; medium and xhigh are not supported)",
+            field="effort",
+        )
     try:
         _base_url(provider.base_url)
     except RegistryError as exc:

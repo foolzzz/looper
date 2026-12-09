@@ -42,7 +42,22 @@ export function createWorkConversationStore() {
   const states = new Map<string, ConversationState>();
   const caches = new Map<string, CachedConversation>();
   const listeners = new Set<() => void>();
+  const storageTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let selected = "";
+  const writeStorage = (key: string, value: ConversationState) => {
+    // Input history comes from server messages again on reload, like the conversation itself.
+    try { sessionStorage.setItem(key, JSON.stringify({ ...value, history: [] })); } catch { /* Memory stays writable. */ }
+  };
+  const cancelStorageTimer = (key: string) => {
+    const timer = storageTimers.get(key);
+    if (timer !== undefined) { clearTimeout(timer); storageTimers.delete(key); }
+  };
+  const flush = (key: string) => {
+    if (!storageTimers.has(key)) return;
+    cancelStorageTimer(key);
+    const value = states.get(key);
+    if (value) writeStorage(key, value);
+  };
   const read = (key: string) => {
     if (!states.has(key)) {
       let value = initial();
@@ -57,9 +72,25 @@ export function createWorkConversationStore() {
   const patch = (key: string, update: Partial<ConversationState>) => {
     const value = { ...read(key), ...update };
     states.set(key, value);
-    // Input history comes from server messages again on reload, like the conversation itself.
-    try { sessionStorage.setItem(key, JSON.stringify({ ...value, history: [] })); } catch { /* Memory stays writable. */ }
+    cancelStorageTimer(key);
+    writeStorage(key, value);
     listeners.forEach(listener => listener());
+  };
+  const patchView = (key: string, view: View, options?: { deferStorage?: boolean }) => {
+    // Update view in place without notifying listeners so scroll never triggers full React re-renders.
+    const value = read(key);
+    value.view = view;
+    if (options?.deferStorage) {
+      cancelStorageTimer(key);
+      storageTimers.set(key, setTimeout(() => {
+        storageTimers.delete(key);
+        const latest = states.get(key);
+        if (latest) writeStorage(key, latest);
+      }, 200));
+    } else {
+      cancelStorageTimer(key);
+      writeStorage(key, value);
+    }
   };
   const cached = (key: string) => {
     const value = caches.get(key);
@@ -67,8 +98,7 @@ export function createWorkConversationStore() {
     return value;
   };
   return {
-    read, patch, cached,
-    patchView: (key: string, view: View) => patch(key, { view }),
+    read, patch, patchView, flush, cached,
     subscribe: (callback: () => void) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
     select: (key: string) => { selected = key; },
     cache: (key: string, update: Partial<CachedConversation>) => {
@@ -92,7 +122,11 @@ export function createWorkConversationStore() {
         caches.delete(oldest);
       }
     },
-    clear: () => { states.clear(); caches.clear(); selected = ""; },
+    clear: () => {
+      for (const timer of storageTimers.values()) clearTimeout(timer);
+      storageTimers.clear();
+      states.clear(); caches.clear(); selected = "";
+    },
   };
 }
 type Store = ReturnType<typeof createWorkConversationStore>;
@@ -189,18 +223,18 @@ export function useWorkConversationViewport(identity: WorkIdentity, ready: boole
     const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
     resize?.observe(element);
     const mutation = new MutationObserver(update);
-    mutation.observe(element, { childList: true, subtree: true, characterData: true });
+    mutation.observe(element, { childList: true, subtree: true });
     const snapshot = () => {
-      if (!visible() || !isReady.current || !restored) return;
+      if (!visible() || !isReady.current || !restored) { store.flush(key); return; }
       capture(); store.patch(key, { view, ...(displayed ? { left: displayed } : {}) });
     };
     const pagehide = () => snapshot();
     const scrolled = () => {
       if (!visible() || !isReady.current || !restored) return;
       if (element.scrollTop !== positionedTop) followBottom = true;
-      capture(); store.patchView(key, view);
+      capture(); store.patchView(key, view, { deferStorage: true });
     };
-    element.addEventListener("scroll", scrolled);
+    element.addEventListener("scroll", scrolled, { passive: true });
     window.addEventListener("pagehide", pagehide);
     adjust.current = update;
     send.current = { key, run: () => { forceBottom = true; followBottom = true; update(); } };
@@ -209,10 +243,11 @@ export function useWorkConversationViewport(identity: WorkIdentity, ready: boole
       alive = false;
       // Use the last displayed snapshot; the next selection may already own the DOM.
       if (restored) store.patch(key, { view, ...(displayed ? { left: displayed } : {}) });
+      else store.flush(key);
       resize?.disconnect(); mutation.disconnect(); element.removeEventListener("scroll", scrolled);
       window.removeEventListener("pagehide", pagehide); adjust.current = null; send.current = null;
     };
   }, [key, store]);
-  useLayoutEffect(() => { adjust.current?.(); });
+  useLayoutEffect(() => { if (ready) adjust.current?.(); }, [key, store, ready]);
   return { viewport, divider, afterSend: () => { if (send.current?.key === key) send.current.run(); } };
 }

@@ -171,6 +171,26 @@ def test_every_other_turn_is_refused_and_recorded(monkeypatch: pytest.MonkeyPatc
     run_with_channel_configs(test, monkeypatch)
 
 
+def test_a_person_operator_in_a_group_still_cannot_search_leads(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _seed(pool)
+        message = MessageEnvelope.create(
+            source=channel_address("lark", "channel-lark"), target=manager_address("manager"),
+            message_type=MessageType.USER_MESSAGE,
+            metadata={"explicit_chat_binding": True},
+            payload={"text": "search", "channel_context": {
+                "sender_id": OP, "sender_kind": "person", "chat_id": "oc_group", "chat_type": "group"}})
+        turn = Turn(channel="lark", chat="oc_group", message_id="m-1", sender=OP, group=True,
+                    channel_id="channel-lark", envelope=message)
+        ops = _ops()
+        answer = await _search(ops, turn)
+        assert answer["status"] == "error" and answer["error"]["message"] == (
+            "message leads are searched only in the user's own direct chat or on the dashboard")
+        assert TOOL not in _names(await ops.current_listing(turn))
+
+    run_with_channel_configs(test, monkeypatch)
+
+
 def test_the_operators_own_direct_chat_searches(monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(pool: Any) -> None:
         await _seed(pool)
