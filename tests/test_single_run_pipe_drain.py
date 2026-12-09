@@ -184,17 +184,19 @@ sys.exit(1)
         _kill_if_alive(grandchild_pid)
 
 
-def test_single_run_preserves_result_if_overall_timeout_expires_during_post_result_drain(
+def test_single_run_preserves_result_if_overall_timeout_expires_during_post_exit_drain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(single_run, "PIPE_DRAIN_SEC", 5.0)
     monkeypatch.setattr(proc_tree, "TERM_GRACE_SEC", 0.2)
-    script = """\
-import json, sys, time
+    pid_file = tmp_path / "late-drain.pid"
+    script = f"""\
+import json, subprocess, sys
 sys.stdin.readline()
-print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's3'}), flush=True)
-print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'kept on late drain'}), flush=True)
-time.sleep(30)
+grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+open({str(pid_file)!r}, 'w').write(str(grandchild.pid))
+print(json.dumps({{'type': 'system', 'subtype': 'init', 'session_id': 's3'}}), flush=True)
+print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'kept on late drain'}}), flush=True)
 """
     launch = _launch()
     command = _command(fake_claude(tmp_path / "claude-late-drain", script), tmp_path, launch)
@@ -207,9 +209,45 @@ time.sleep(30)
         )
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 6
-    assert finished.timed_out is False
-    assert finished.result is not None
-    assert finished.result["result"] == "kept on late drain"
-    assert recorder.output_text == "kept on late drain"
-    assert recorder.error is None
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+    try:
+        assert elapsed < 6
+        assert finished.timed_out is False
+        assert finished.result is not None
+        assert finished.result["result"] == "kept on late drain"
+        assert recorder.output_text == "kept on late drain"
+        assert recorder.error is None
+        assert not _alive(grandchild_pid)
+    finally:
+        _kill_if_alive(grandchild_pid)
+
+
+def test_single_run_times_out_when_main_process_closes_pipes_and_hangs_without_exiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(single_run, "PIPE_DRAIN_SEC", 0.2)
+    monkeypatch.setattr(proc_tree, "TERM_GRACE_SEC", 0.2)
+    script = """\
+import json, os, sys, time
+sys.stdin.readline()
+print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's4'}), flush=True)
+print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'main still hung'}), flush=True)
+os.close(1)
+os.close(2)
+time.sleep(60)
+"""
+    launch = _launch()
+    command = _command(fake_claude(tmp_path / "claude-wait-exit", script), tmp_path, launch)
+    recorder = _FakeRecorder()
+    started = time.monotonic()
+    finished = asyncio.run(
+        single_run.run_once(
+            recorder, command, cwd=str(tmp_path), prompt="hello", launch=launch,
+            timeout=0.8, what="the test run", label="test-single-run-wait-exit",
+        )
+    )
+    elapsed = time.monotonic() - started
+    assert 0.7 <= elapsed < 6
+    assert finished.timed_out is True
+    assert finished.result is None
+    assert recorder.error is not None and "ran over" in recorder.error

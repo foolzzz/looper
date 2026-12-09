@@ -413,7 +413,7 @@ class PerTurnSession(ABC):
         stderr.cancel()
         await asyncio.gather(stderr, return_exceptions=True)
         if (self._end_task is not None or pipes_hung or stderr_timed_out
-                or process.returncode is None or len(tree.seen) > 1):
+                or process.returncode is None or len(getattr(tree, "seen", ())) > 1):
             if process.returncode is not None and (pipes_hung or stderr_timed_out):
                 _close_pipes(process)
             await self._end_tree(process, tree)

@@ -781,6 +781,9 @@ class TaskManagerAgent:
                 raise
             finally:
                 unregister()
+                if not read_task.done():
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
             _check_cancel(cancel)
             mismatches = task_manager_readback.compare(readback, expected)
         except task_manager_readback.ReadbackUnavailable as exc:
@@ -1149,7 +1152,7 @@ class TaskManagerPool:
         finally:
             task_manager_refs.close_turn(request.task_id)  # a turn that failed before its ref report
             async with self._lock:
-                agent.busy, agent.running, agent.last_used = False, None, self.clock()
+                agent.busy, agent.running, agent.started_for_turn, agent.last_used = False, None, None, self.clock()
                 self._active.pop(request.task_id, None)
                 self._available.notify_all()
                 await self._dispatch()

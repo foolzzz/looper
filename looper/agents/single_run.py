@@ -223,8 +223,6 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
                     known.update(await proc_tree.begin_end(process))
                     if not process.stdin.is_closing():
                         process.stdin.close()
-                    if drain_deadline is None:
-                        drain_deadline = loop.time() + PIPE_DRAIN_SEC
         finally:
             if not exited.done():
                 exited.cancel()
@@ -237,7 +235,6 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
                     pass
 
     async def run() -> None:
-        nonlocal drain_timed_out
         if on_process is not None:
             await on_process(process)
         try:
@@ -245,14 +242,10 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
         except (BrokenPipeError, ConnectionResetError, RuntimeError):
             pass
         await read()
+        # A live main process must still exit within the overall timeout; once it has exited, do not call
+        # process.wait(), which blocks on inherited pipe EOF even after waitpid has reaped the child.
         if process.returncode is None:
-            loop = asyncio.get_running_loop()
-            wait_sec = max(0.0, drain_deadline - loop.time()) if drain_deadline is not None else PIPE_DRAIN_SEC
-            try:
-                async with asyncio.timeout(wait_sec):
-                    await _exited(process)
-            except TimeoutError:
-                drain_timed_out = True
+            await _exited(process)
 
     error: str | None = None
     failure: failures.Failure | None = None
@@ -260,7 +253,7 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
         try:
             await asyncio.wait_for(run(), timeout=timeout)
         except asyncio.TimeoutError:
-            if result is None:
+            if result is None or process.returncode is None:
                 error = f"{what} ran over {timeout:g} s"
                 failure = failures.TIMED_OUT
                 return Finished(None, started, True)
