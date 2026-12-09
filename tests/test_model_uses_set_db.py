@@ -484,26 +484,24 @@ def test_a_use_with_no_subscription_binding_never_asks(monkeypatch) -> None:
     run_db(check, monkeypatch)
 
 
-def test_a_shared_default_is_refused_when_a_use_inheriting_it_cannot_run(monkeypatch) -> None:
+def test_a_shared_default_saves_with_warning_when_a_no_tools_use_inheriting_it_cannot_run(monkeypatch) -> None:
     async def check(pool) -> None:
         codex = await _codex_profile(pool)
-        with pytest.raises(SettingsError) as caught:
-            await agent_settings.update_system({"profile_id": codex})
-        assert caught.value.details["reason"] == "default_cannot_run_uses"
-        assert caught.value.details["affected_uses"] == [
-            "processor.subscription", "processor.extraction", "processor.intent_recognition",
-            "processor.leads_backfill"]
-        assert "runtime_lacks_no_tools" in caught.value.details["reasons"]
-        assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers WHERE scope = 'system'") == 0
-        # The v1 operation answers the same refusal, typed.
+        view = await agent_settings.update_system({"profile_id": codex})
+        assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'system'") == codex
+        assert len(view.get("warnings") or []) == 1
+        assert view["warnings"][0]["reason"] == agent_settings.DEFAULT_CANNOT_RUN_USES_REASON
+        assert "processor.subscription" in view["warnings"][0]["message"]
+        # The v1 operation answers the same non-blocking warning, typed.
         from looper.agents.v1_domains import global_settings
         operation = next(op for op in global_settings.OPERATIONS if op.operation_id == "agent_settings.update_system")
-        with pytest.raises(OpError) as refused:
-            await global_settings.run(None, operation, {"values": {"profile_id": codex}}, api_v1.OPERATOR, {})
-        assert refused.value.details["reason"] == "default_cannot_run_uses"
-        # A role layer of its own shadows the default, so the processor is no longer affected.
+        result = await global_settings.run(None, operation, {"values": {"profile_id": codex}}, api_v1.OPERATOR, {})
+        api_v1.validate_arguments(operation.result, result)
+        assert result["warnings"][0]["reason"] == agent_settings.DEFAULT_CANNOT_RUN_USES_REASON
+        # A role layer of its own shadows the default, so the processor is no longer affected and no warning returns.
         await _call("model_uses.set", {"use_id": "processor.extraction", "profile_id": _SONNET})
-        await agent_settings.update_system({"profile_id": codex})
+        clean = await agent_settings.update_system({"profile_id": codex})
+        assert "warnings" not in clean
         assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'system'") == codex
 
     run_db(check, monkeypatch)

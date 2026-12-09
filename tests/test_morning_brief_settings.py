@@ -269,3 +269,48 @@ def test_task_sections_is_off_by_default_stored_loaded_and_reset(settings):
         assert chat_settings.morning_brief_task_sections() is False
         assert len(writes) >= 1
     asyncio.run(check())
+
+
+def test_morning_brief_delivery_status_reports_targets_and_missing_operator_ids(monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+    from looper.agents import morning_brief
+    from looper.db import channel_configs, chat as db_chat, connection, operator_sessions
+
+    class FakePool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield object()
+
+    monkeypatch.setattr(connection, "get_pool", lambda: FakePool())
+    monkeypatch.setattr(operator_sessions, "in_use", AsyncMock(return_value=False))
+    monkeypatch.setattr(db_chat, "latest_main_web_thread", AsyncMock(return_value=None))
+
+    # 1. Enabled bot with operator_sender_id -> ready without leaking raw sender id
+    monkeypatch.setattr(channel_configs, "list_configs", AsyncMock(return_value=[
+        {"channel_id": "lark", "channel_type": "lark", "name": "Ops Lark", "enabled": True,
+         "config": {"operator_sender_id": "ou_secret_sender_id"}},
+        {"channel_id": "telegram", "channel_type": "telegram", "name": "Ops TG", "enabled": True,
+         "config": {}},
+    ]))
+    status = asyncio.run(morning_brief.delivery_status())
+    assert status == {
+        "ready": True,
+        "targets": [{"channel_id": "lark", "channel_type": "lark", "name": "Ops Lark"}],
+        "missing_operator_ids": [{"channel_id": "telegram", "channel_type": "telegram", "name": "Ops TG"}],
+    }
+    assert "ou_secret_sender_id" not in json.dumps(status)
+
+    # 2. Only enabled bot missing operator_sender_id -> not ready
+    monkeypatch.setattr(channel_configs, "list_configs", AsyncMock(return_value=[
+        {"channel_id": "telegram", "channel_type": "telegram", "name": "Ops TG", "enabled": True, "config": {}},
+    ]))
+    status = asyncio.run(morning_brief.delivery_status())
+    assert status["ready"] is False and len(status["missing_operator_ids"]) == 1
+
+    # 3. Web Chat fallback when operator session and web thread exist
+    monkeypatch.setattr(operator_sessions, "in_use", AsyncMock(return_value=True))
+    monkeypatch.setattr(db_chat, "latest_main_web_thread", AsyncMock(return_value="session-1"))
+    status = asyncio.run(morning_brief.delivery_status())
+    assert status["ready"] is True
+    assert status["targets"] == [{"channel_id": "channel-web", "channel_type": "web", "name": "Web Chat"}]

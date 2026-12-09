@@ -7,8 +7,20 @@ import { MorningBriefSettingsSection } from "./morning-brief-settings";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 afterEach(() => vi.unstubAllGlobals());
 
-async function mount(fail = false, settings: { enabled: boolean; time: string; cutoff: string | { kind: "end_of_day" }; task_sections: boolean } =
-  { enabled: false, time: "09:15", cutoff: "12:00", task_sections: false }) {
+async function mount(
+  fail = false,
+  settings: {
+    enabled: boolean;
+    time: string;
+    cutoff: string | { kind: "end_of_day" };
+    task_sections: boolean;
+    delivery?: {
+      ready: boolean;
+      targets: { channel_id: string; channel_type: string; name: string }[];
+      missing_operator_ids: { channel_id: string; channel_type: string; name: string }[];
+    };
+  } = { enabled: false, time: "09:15", cutoff: "12:00", task_sections: false },
+) {
   const requests: { path: string; body: Record<string, unknown>; session: string }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
     requests.push({ path, body: JSON.parse(String(init.body)),
@@ -112,4 +124,33 @@ it("keeps failed settings unavailable and offers a retry", async () => {
     expect(page.requests).toHaveLength(2);
     expect(page.requests[1].path).toBe("/api/v1/morning_brief/get");
   } finally { page.close(); }
+});
+
+it("shows resolved delivery targets when ready and warns when operator IDs are missing", async () => {
+  const readyPage = await mount(false, {
+    enabled: true, time: "09:15", cutoff: "12:00", task_sections: false,
+    delivery: {
+      ready: true,
+      targets: [{ channel_id: "lark", channel_type: "lark", name: "Lark Bot" }],
+      missing_operator_ids: [],
+    },
+  });
+  try {
+    expect(readyPage.container.textContent).toContain("已就绪的投递目标");
+    expect(readyPage.container.textContent).toContain("Lark Bot（lark）");
+  } finally { readyPage.close(); }
+
+  const missingPage = await mount(false, {
+    enabled: true, time: "09:15", cutoff: "12:00", task_sections: false,
+    delivery: {
+      ready: false,
+      targets: [],
+      missing_operator_ids: [{ channel_id: "telegram", channel_type: "telegram", name: "Ops TG" }],
+    },
+  });
+  try {
+    expect(missingPage.container.textContent).toContain("缺少操作者 ID");
+    expect(missingPage.container.textContent).toContain("Ops TG（telegram）");
+    expect(missingPage.container.querySelector('a[href="#settings/channels"]')).not.toBeNull();
+  } finally { missingPage.close(); }
 });
